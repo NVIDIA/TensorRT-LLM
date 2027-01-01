@@ -9,6 +9,7 @@ still differ from the reference backend.
 
 import functools
 from collections.abc import Callable
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -777,7 +778,14 @@ def _ptr(dtype, address: int = 0):
 
 
 @functools.cache
-def _compile(rows: int, hidden: int, sinkhorn_iters: int, device: int, tf32: bool) -> Callable:
+def _compile(
+    rows: int,
+    hidden: int,
+    sinkhorn_iters: int,
+    device: int,
+    tf32: bool,
+    smem_carveout: int = SM107_DECODE_SMEM_CARVEOUT,
+) -> Callable:
     # The driver applies the shared memory preference to the loaded kernel on one device.
     with torch.cuda.device(device):
         cls = MhcCoefficientTf32Kernel if tf32 else MhcCoefficientFmaKernel
@@ -800,24 +808,48 @@ def _compile(rows: int, hidden: int, sinkhorn_iters: int, device: int, tf32: boo
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
             options="--opt-level 2",
         )
-        set_smem_carveout(fn, SM107_DECODE_SMEM_CARVEOUT)
-    _COMPILED.add((rows, hidden, sinkhorn_iters, device, tf32))
+        set_smem_carveout(fn, smem_carveout)
+    _COMPILED.add((rows, hidden, sinkhorn_iters, device, tf32, smem_carveout))
     return fn
 
 
+def _carveout(smem_carveout: Optional[int]) -> int:
+    return SM107_DECODE_SMEM_CARVEOUT if smem_carveout is None else smem_carveout
+
+
 def compile_all(
-    hidden: int, sinkhorn_iters: int, *, device: int | None = None, tf32_rows: int | None = None
+    hidden: int,
+    sinkhorn_iters: int,
+    *,
+    device: int | None = None,
+    tf32_rows: int | None = None,
+    smem_carveout: Optional[int] = None,
 ) -> None:
     """Prewarm FMA for each row count except the optional TF32 MMA shape."""
     if device is None:
         device = torch.cuda.current_device()
     for rows in range(1, MAX_ROWS + 1):
-        _compile(rows, hidden, sinkhorn_iters, device, rows == tf32_rows)
+        _compile(rows, hidden, sinkhorn_iters, device, rows == tf32_rows, _carveout(smem_carveout))
 
 
-def compiled(rows: int, hidden: int, sinkhorn_iters: int, *, tf32: bool = False) -> bool:
+def compiled(
+    rows: int,
+    hidden: int,
+    sinkhorn_iters: int,
+    *,
+    tf32: bool = False,
+    smem_carveout: Optional[int] = None,
+) -> bool:
     """Check whether the requested variant is ready for graph capture on this device."""
-    return (rows, hidden, sinkhorn_iters, torch.cuda.current_device(), tf32) in _COMPILED
+    key = (
+        rows,
+        hidden,
+        sinkhorn_iters,
+        torch.cuda.current_device(),
+        tf32,
+        _carveout(smem_carveout),
+    )
+    return key in _COMPILED
 
 
 def mhc_coefficients_fma(
@@ -834,15 +866,19 @@ def mhc_coefficients_fma(
     release_after_wait: bool = False,
     *,
     tf32: bool = False,
+    smem_carveout: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(pre, post, comb)`` of a boundary from its BF16 residual ``[M, 4 * hidden]`` (``M <= 8``);
     ``weight`` is FP32 with the reference mixer's precision (``prepare_fma_weight`` for TF32),
     and ``counter`` is ``fma_counter``'s. ``release_after_wait``
     lets dependents launch from the dependency wait on, for consumers that read the coefficients
-    after their own wait. Set tf32 only for weights rounded by prepare_fma_weight."""
+    after their own wait. Set tf32 only for weights rounded by prepare_fma_weight.
+    ``smem_carveout``: launch carveout (%), None: the decode default."""
     rows, k = residual.shape
     dev = residual.device
-    kernel = _compile(rows, k // MULT, sinkhorn_iters, residual.get_device(), tf32)
+    kernel = _compile(
+        rows, k // MULT, sinkhorn_iters, residual.get_device(), tf32, _carveout(smem_carveout)
+    )
     pre, post = torch.empty(2, rows, MULT, dtype=torch.float32, device=dev)
     comb = torch.empty(rows, MULT * MULT, dtype=torch.float32, device=dev)
     columns = TF32_COLUMNS if tf32 else COLUMNS

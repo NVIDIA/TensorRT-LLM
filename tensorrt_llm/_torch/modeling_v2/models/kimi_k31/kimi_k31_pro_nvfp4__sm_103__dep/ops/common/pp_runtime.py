@@ -772,8 +772,8 @@ def _bound_pp_prefix_search(planner, scheduler=None) -> None:
         orig_req_snap = mgr.request_prefix_snapshot
         fresh_reusable = [0]
 
-        def _capture_fresh_probe(target):
-            val = orig_probe(target)
+        def _capture_fresh_probe(target, max_depth=None):
+            val = orig_probe(target, max_depth=max_depth)
             if target.py_request_id == req.py_request_id:
                 fresh_reusable[0] = int(val or 0)
             return val

@@ -49,7 +49,8 @@ row masks small.
 Hot-expert copies: a layer with extra slots keeps at most one copy of each expert per rank.
 A copy move consumes one slot of the budget. A swap consumes two.
 Hot experts get copies while that lowers the predicted peak load.
-The tile model assigns spare slots by marginal cost. Other planners give them to the coldest experts.
+The tile model assigns spare slots by marginal cost. Other planners first split every copy heavier
+than half the mean rank load, then give the slots left to the coldest experts.
 Each copy carries the same expert weights. The backend spreads each expert's picks over its copies.
 
 Row passes: a layer registers under the row space of its MoE input (``"main"``: the step's tokens).
@@ -75,6 +76,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, NamedTuple, Optional, Se
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 from tensorrt_llm.logger import logger
 
@@ -92,6 +94,8 @@ if TYPE_CHECKING:
 _LOG = "[MoePlace]"
 # Rows per forward and pass that the min_pos row mask covers; later rows never count.
 _MASK_ROWS = 16384
+# Bytes of a pass's live-row bound in the live-row inputs (an int32, each 16-byte aligned).
+_BOUND_BYTES = 16
 # Bytes of incoming slots a rank stages per transfer group (its outgoing slots take as much again).
 _STAGING_BYTES = 256 << 20
 # CTAs of the slot-exchange communicator: NCCL keeps P2P buffers per channel and peer outside torch.
@@ -137,7 +141,22 @@ _SLOT_PARAM_NAMES = (
     "act_alpha",
     "act_beta",
     "act_clamp",
+    # MegaMoE weight scale codes and the alphas that carry their base exponents (per slot, like the scales).
+    "mega_fc1_scale_codes",
+    "mega_fc2_scale_codes",
+    "mega_fc1_code_alpha",
+    "mega_fc2_code_alpha",
 )
+
+
+class _LiveSlot(NamedTuple):
+    """A pinned slot of the live-row inputs (the device buffer's layout), its views and its upload's event."""
+
+    host: torch.Tensor  # uint8
+    mask: Optional[torch.Tensor]  # int8 [passes, _MASK_ROWS]
+    bounds_np: np.ndarray  # int32: pass p's bound at p * _BOUND_BYTES // 4
+    mask_np: Optional[np.ndarray]
+    event: torch.cuda.Event
 
 
 class RouteCounters(NamedTuple):
@@ -556,7 +575,8 @@ def target_copies(
 ) -> np.ndarray:
     """Split the heaviest copy while this lowers the larger of mean rank load and peak copy cost.
 
-    The tile model assigns spare slots by marginal cost. Otherwise, the coldest experts get extra copies.
+    The tile model assigns spare slots by marginal cost. Otherwise, a copy heavier than half the mean
+    rank load splits further, and the coldest experts get the slots left.
     """
     lam = np.asarray(lam, dtype=np.float64)
     copies = np.ones(lam.size, dtype=np.int64)
@@ -587,6 +607,17 @@ def target_copies(
             per_copy[e] = next_weight[e]
             next_weight[e] = weight(lam[e] / (copies[e] + 1))
         return copies
+    # Such a copy leaves its rank little room for its other slots or for a shift in traffic.
+    while left:
+        cand = np.where(copies < ep_size, per_copy, -np.inf)
+        h = int(np.argmax(cand))
+        if cand[h] * ep_size <= 0.5 * total:
+            break
+        split = float(weight(lam[h] / (copies[h] + 1)))
+        total += split * (copies[h] + 1) - per_copy[h] * copies[h]
+        per_copy[h] = split
+        copies[h] += 1
+        left -= 1
     for e in np.lexsort((np.arange(lam.size), lam)):
         if left == 0:
             break
@@ -750,6 +781,7 @@ try:
         BLOCK_E: tl.constexpr,
         ROWS: tl.constexpr,
         ROW_MASK: tl.constexpr,
+        HAS_LOGITS: tl.constexpr,
     ):
         if tl.load(flag_ptr) == 0:
             return
@@ -767,12 +799,15 @@ try:
                     g = row + row_offset
                     live = (g < mask_len) & (tl.load(mask_ptr + g, mask=g < mask_len, other=0) != 0)
                 if live:
-                    lg = tl.load(
-                        logits_ptr + row * logit_stride + offs_e,
-                        mask=offs_e < NUM_EXPERTS,
-                        other=0.0,
-                    )
-                    if tl.max(tl.abs(lg.to(tl.float32)), axis=0) > 0.0:
+                    keep = True
+                    if HAS_LOGITS:
+                        lg = tl.load(
+                            logits_ptr + row * logit_stride + offs_e,
+                            mask=offs_e < NUM_EXPERTS,
+                            other=0.0,
+                        )
+                        keep = tl.max(tl.abs(lg.to(tl.float32)), axis=0) > 0.0
+                    if keep:
                         for k in tl.static_range(TOP_K):
                             e = tl.load(ids_ptr + row * TOP_K + k)
                             if (e >= 0) & (e < NUM_EXPERTS):
@@ -783,12 +818,14 @@ except ImportError:  # pragma: no cover - CPU-only environments
 
 
 def count_routing(
-    expert_ids: torch.Tensor, counters: RouteCounters, router_logits: torch.Tensor
+    expert_ids: torch.Tensor, counters: RouteCounters, router_logits: Optional[torch.Tensor]
 ) -> None:
     """Add the expert picks of the live rows of ``expert_ids`` [rows, top_k] to ``counters.hist``.
 
     Row ``i`` (row ``counters.row_offset + i`` of the forward) counts while the flag is set, the row
     is below the live-row bound, its mask byte is set (with a mask) and its logits are not all zero.
+    ``router_logits`` None (a router that keeps no logits): every such row counts, so a caller marks
+    its padding rows by expert id -1, which no row counts.
     One launch; inside a CUDA graph it exits after one load once the flag is cleared."""
     rows, top_k = expert_ids.shape
     num_experts = counters.hist.numel()
@@ -801,20 +838,21 @@ def count_routing(
     rows_per_prog = 1 if rows <= 2048 else 4
     _count_kernel[(triton.cdiv(rows, rows_per_prog),)](
         ids,
-        router_logits,
+        router_logits if router_logits is not None else ids,
         counters.hist,
         counters.flag,
         counters.bound,
         mask if mask is not None else ids,
         rows,
         int(counters.row_offset),
-        router_logits.stride(0),
+        router_logits.stride(0) if router_logits is not None else 0,
         mask.numel() if mask is not None else 0,
         TOP_K=top_k,
         NUM_EXPERTS=num_experts,
         BLOCK_E=triton.next_power_of_2(num_experts),
         ROWS=rows_per_prog,
         ROW_MASK=mask is not None,
+        HAS_LOGITS=router_logits is not None,
     )
 
 
@@ -878,8 +916,10 @@ class WarmupPlacementController:
         self._flag: Optional[torch.Tensor] = None
         self._bounds: List[torch.Tensor] = []  # per row pass: int32 [1] live-row bound
         self._row_mask: Optional[torch.Tensor] = None
-        self._mask_ring: List[Tuple[torch.Tensor, torch.cuda.Event]] = []
-        self._mask_slot = 0
+        # The bounds, then the row masks, in one device buffer, and pinned slots for their uploads.
+        self._live_inputs: Optional[torch.Tensor] = None
+        self._live_ring: List[_LiveSlot] = []
+        self._live_slot = 0
         self._mask_overflow_logged = False
         self._step = -1
         self._draft_len = 0
@@ -1015,19 +1055,7 @@ class WarmupPlacementController:
         with torch.inference_mode(False):
             self._hist = torch.zeros((len(self.layers), emax), dtype=torch.int32, device=dev)
             self._flag = torch.zeros(1, dtype=torch.int32, device=dev)
-            self._bounds = [
-                torch.full((1,), -1, dtype=torch.int32, device=dev) for _ in self._passes
-            ]
-            if self.settings.min_pos > 0:
-                shape = (len(self._passes), _MASK_ROWS)
-                self._row_mask = torch.zeros(shape, dtype=torch.int8, device=dev)
-                self._mask_ring = [
-                    (
-                        maybe_pin_memory(torch.zeros(shape, dtype=torch.int8, device="cpu")),
-                        torch.cuda.Event(),
-                    )
-                    for _ in range(4)
-                ]
+            self._allocate_live_inputs(dev)
         self._group = self._make_exchange_group()
         s = self.settings
         deadline = "" if s.deadline_step is None else f", a last round at step {s.deadline_step}"
@@ -1037,6 +1065,51 @@ class WarmupPlacementController:
             f"{s.interval_steps} steps once {s.min_rows} new rows are counted, at most "
             f"{s.max_migrations} time(s){deadline}"
         )
+
+    def _allocate_live_inputs(self, device: torch.device) -> None:
+        """The per-pass live-row bounds (-1: none) and, with ``min_pos``, row masks in one device
+        buffer, and the pinned ring that uploads them."""
+        mask_rows = _MASK_ROWS if self.settings.min_pos > 0 else 0
+        size = len(self._passes) * (_BOUND_BYTES + mask_rows)
+        self._live_inputs = torch.zeros(size, dtype=torch.uint8, device=device)
+        self._bounds, self._row_mask = self._live_views(self._live_inputs)
+        for bound in self._bounds:
+            bound.fill_(-1)
+        self._live_ring = []
+        for _ in range(4):
+            host = maybe_pin_memory(torch.zeros(size, dtype=torch.uint8, device="cpu"))
+            words = host[: len(self._passes) * _BOUND_BYTES].view(torch.int32).numpy()
+            mask = self._live_views(host)[1]
+            mask_np = None if mask is None else mask.numpy()
+            self._live_ring.append(_LiveSlot(host, mask, words, mask_np, torch.cuda.Event()))
+
+    def _live_views(
+        self, inputs: torch.Tensor
+    ) -> Tuple[List[torch.Tensor], Optional[torch.Tensor]]:
+        """The per-pass int32 [1] bounds and the int8 [passes, _MASK_ROWS] row masks (None in a
+        buffer without them) of a live-row inputs buffer."""
+        passes = len(self._passes)
+        head = passes * _BOUND_BYTES
+        words = inputs[:head].view(torch.int32)
+        step = _BOUND_BYTES // words.element_size()
+        bounds = [words[p * step : p * step + 1] for p in range(passes)]
+        if inputs.numel() == head:
+            return bounds, None
+        return bounds, inputs[head:].view(torch.int8).view(passes, _MASK_ROWS)
+
+    def _upload_live_rows(
+        self, slot: _LiveSlot, bounds: Sequence[int], nbytes: int, after: torch.cuda.Event
+    ) -> None:
+        """Write the passes' ``bounds`` into ``slot``, then copy its first ``nbytes`` to the device on
+        a side stream that starts at ``after``; the current stream waits for the copy."""
+        slot.bounds_np[:: _BOUND_BYTES // 4][: len(bounds)] = bounds
+        current = torch.cuda.current_stream()
+        side = private_stream(current.device.index, "warmup_placement_upload")
+        side.wait_event(after)
+        with torch.cuda.stream(side):
+            self._live_inputs[:nbytes].copy_(slot.host[:nbytes], non_blocking=True)
+            slot.event.record()
+        current.wait_event(slot.event)
 
     def _make_ep_comm(self) -> Intracomm:
         from tensorrt_llm._utils import mpi_comm
@@ -1099,13 +1172,20 @@ class WarmupPlacementController:
         """Whether the per-step live-row inputs are still needed."""
         return self._finalized and (self._counting() or (self.frozen and self._can_readapt()))
 
-    def set_live_rows(self, requests: ScheduledRequests, draft_len: int) -> None:
+    def set_live_rows(
+        self,
+        requests: ScheduledRequests,
+        draft_len: int,
+        after: Optional[torch.cuda.Event] = None,
+    ) -> None:
         """Every pass's live-row bound and, with ``min_pos``, row mask for the next forward. Main
         pass: context rows, then ``1 + draft_len`` rows per generation request (``real_rows_of``'s
         order). Another pass: its ``rows_per_request`` per live generation request, in the same
         order; a forward with live context requests does not count there. With ``min_pos`` context
         rows and the rows of generation requests with fewer than ``min_pos`` generated tokens are
-        masked out. The masks go up through a pinned ring on the current stream."""
+        masked out. The masks go up through a pinned ring on the current stream; with ``after`` (an
+        event recorded where the forward's own work starts) bounds and masks go up in one copy beside
+        that work (``_upload_live_rows``)."""
         if not self._counting():
             if (
                 self.frozen
@@ -1116,8 +1196,12 @@ class WarmupPlacementController:
                 self._post_freeze_rows.append(real_rows_of(requests, draft_len))
             return
         if self._step % self.settings.count_every_steps:
-            for bound in self._bounds:
-                bound.fill_(0)
+            if after is None:
+                for bound in self._bounds:
+                    bound.fill_(0)
+            else:
+                slot = self._next_live_slot()
+                self._upload_live_rows(slot, [0] * len(self._bounds), self._bounds_bytes(), after)
             return
         # The next round uses the draft length of the last counted forward.
         self._draft_len = int(draft_len or 0)
@@ -1130,12 +1214,16 @@ class WarmupPlacementController:
         for pid, rows in live.items():
             if self._counting_since is not None:
                 self._live_rows[pid].append(rows)
-            self._bounds[pid].fill_(rows)
+            if after is None:
+                self._bounds[pid].fill_(rows)
+        bounds = [live[pid] for pid in range(len(self._bounds))]
         if self._row_mask is None:
+            if after is not None:
+                slot = self._next_live_slot()
+                self._upload_live_rows(slot, bounds, self._bounds_bytes(), after)
             return
-        host, event = self._mask_ring[self._mask_slot]
-        event.synchronize()  # this pinned slot's previous upload has finished
-        mall = host.numpy()
+        slot = self._next_live_slot()
+        mall = slot.mask_np
         mall[:] = 0
         m = mall[0]
         n = m.size
@@ -1157,9 +1245,21 @@ class WarmupPlacementController:
         if end > n and not self._mask_overflow_logged:
             self._mask_overflow_logged = True
             logger.warning(f"{_LOG} {end} live rows > {n} masked rows; later rows do not count")
-        self._row_mask.copy_(host, non_blocking=True)
-        event.record()
-        self._mask_slot = (self._mask_slot + 1) % len(self._mask_ring)
+        if after is None:
+            self._row_mask.copy_(slot.mask, non_blocking=True)
+            slot.event.record()
+            return
+        self._upload_live_rows(slot, bounds, slot.host.numel(), after)
+
+    def _next_live_slot(self) -> _LiveSlot:
+        """The next pinned ring slot, once its previous upload has finished."""
+        slot = self._live_ring[self._live_slot]
+        self._live_slot = (self._live_slot + 1) % len(self._live_ring)
+        slot.event.synchronize()
+        return slot
+
+    def _bounds_bytes(self) -> int:
+        return len(self._bounds) * _BOUND_BYTES
 
     # ------------------------------------------------------------------ schedule
     def _mean_live_rows_ep(self, samples: Sequence[int]) -> Optional[float]:
@@ -1884,11 +1984,19 @@ def active() -> bool:
     return any(c.active for c in list(_controllers))
 
 
-def set_live_rows(requests: ScheduledRequests, draft_len: int) -> None:
-    """The live-row bounds (and ``min_pos`` row masks) of the next forward for every controller."""
+def counting() -> bool:
+    """Whether any controller counts, so that ``set_live_rows`` uploads live-row inputs."""
+    return any(c._counting() for c in list(_controllers))
+
+
+def set_live_rows(
+    requests: ScheduledRequests, draft_len: int, after: Optional[torch.cuda.Event] = None
+) -> None:
+    """The live-row bounds (and ``min_pos`` row masks) of the next forward for every controller;
+    ``after`` as in ``WarmupPlacementController.set_live_rows``."""
     for c in list(_controllers):
         if c.active:
-            c.set_live_rows(requests, draft_len)
+            c.set_live_rows(requests, draft_len, after)
 
 
 def real_rows_of(requests: ScheduledRequests, draft_len: int) -> int:

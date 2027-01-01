@@ -460,6 +460,68 @@ class _FP8QueryTactic(NamedTuple):
 
 QB_OUT_FEATURES, QB_IN_FEATURES = 32768, 1280
 
+# SM107: from this many rows the 64-head Q-B with a unit alpha runs on the TMEM-A kernel (`qb_tmem_a_sm107`), which
+# writes the K64 256x256 tile's E4M3 bytes (the 1024..2048-row form below) faster at every context-chunk size.
+_SM107_TMEM_A_MIN_ROWS = 1024
+# SM107 decode steps of this many rows (up to the context form) take the same kernel under PDL when the caller shares
+# the step's RoPE rows (built per call, the table costs what the kernel saves at decode rows).
+_SM107_TMEM_A_DECODE_MIN_ROWS = 768
+# SM107 decode rows on the K64 MXFP8 MMA where it beats the autotuned K32 tactics: (first row, last row, tile, cluster).
+_SM107_DECODE_QB_BANDS = (
+    (17, 64, (128, 256), (1, 1)),
+    (257, 384, (128, 256), (1, 1)),
+)
+# The most SM107 decode rows that release their dependents early: the decode steps of attention-DP ranks.
+_SM107_DECODE_EARLY_RELEASE_MAX_ROWS = 256
+
+
+def qb_rope_rows_used(m: int, n: int, k: int) -> bool:
+    """Whether ``fp8_query_gemm(unit_alpha=True)`` of ``m`` rows over an ``[n, k]`` weight reads ``rope_rows`` (the
+    SM107 TMEM-A kernel's rows: context steps from 1024 rows, decode steps from 768 given the step's shared rows)."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    return (
+        IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        and get_sm_version() == 107
+        and (n, k) == (QB_OUT_FEATURES, QB_IN_FEATURES)
+        and m >= _SM107_TMEM_A_DECODE_MIN_ROWS
+    )
+
+
+def _sm107_decode_qb_band(m: int, n: int, k: int) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """``(tile, cluster)`` of the SM107 K64 Q-B decode band covering ``m`` rows, else None."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    if (n, k) != (QB_OUT_FEATURES, QB_IN_FEATURES) or not (
+        IS_CUTLASS_DSL_RUBIN_AVAILABLE and get_sm_version() == 107
+    ):
+        return None
+    for lo, hi, tile, cluster in _SM107_DECODE_QB_BANDS:
+        if lo <= m <= hi:
+            return tile, cluster
+    return None
+
+
+def _sm107_decode_early_pdl_mode(m: int, n: int, k: int) -> int:
+    """``early_pdl_mode`` 1 (dependents launch after the TMA warp's last load) for an SM107 64-head Q-B decode step of
+    at most `_SM107_DECODE_EARLY_RELEASE_MAX_ROWS` rows under PDL, else 0."""
+    from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+
+    return int(
+        TRTLLM_ENABLE_PDL
+        and m <= _SM107_DECODE_EARLY_RELEASE_MAX_ROWS
+        and (n, k) == (QB_OUT_FEATURES, QB_IN_FEATURES)
+        and get_sm_version() == 107
+    )
+
+
+def qb_rope_rows(positions: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
+    """The SM107 TMEM-A Q-B kernel's RoPE operand: each row's 64 (cos, sin) values at its position, ``[16, M, 4]``
+    float32. A step's layers that share the positions and the table can share it (``fp8_query_gemm(rope_rows=)``)."""
+    m = positions.shape[0]
+    return cos_sin.index_select(0, positions.long()).view(m, 16, 4).permute(1, 0, 2).contiguous()
+
+
 # Curated Low-M / Mid-M / High-M FP8 Q-B persistent CuTe DSL tactics.
 # Indices are stable for AutoTuner JSON cache serialization (append-only).
 _FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
@@ -707,7 +769,9 @@ class FP8QueryGemmRunner(TunableRunner):
         quant_q: torch.Tensor | None = None,
         amax: torch.Tensor | None = None,
         output_padded_rows: int = 0,
+        early_pdl_mode: int = 0,
     ) -> bool:
+        """``early_pdl_mode``: the PDL trigger of a tactic that has none of its own (launch timing only)."""
         activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin = inputs
         m = activation.shape[0]
         n = weight.shape[0]
@@ -731,6 +795,8 @@ class FP8QueryGemmRunner(TunableRunner):
             cfg = _FP8QueryTactic(tile, cluster, b_evict_first=(m <= 1408))
         else:
             cfg = _FP8_QUERY_TACTICS[tactic]
+        if early_pdl_mode and not cfg.early_pdl_mode:
+            cfg = cfg._replace(early_pdl_mode=early_pdl_mode)
         return _run_fp8_query_gemm(
             activation,
             activation_scale,
@@ -768,6 +834,9 @@ def fp8_query_gemm(
     cluster: tuple[int, int] | None = None,
     output_padded_rows: int = 0,
     tune: bool | None = None,
+    rope_rows: torch.Tensor | None = None,
+    unit_alpha: bool = False,
+    early_release: bool = False,
 ) -> bool:
     """``query_gemm_rope`` emitting only its unit-scale E4M3 Q, and optionally Q's amax.
 
@@ -775,6 +844,10 @@ def fp8_query_gemm(
     ``q``. With ``amax`` (int32), also raises ``amax[0]`` (zero on entry) to the FP32 bits
     of ``amax(|q|)``. Returns False, writing nothing, while a graph capture would have to
     compile it.
+
+    ``unit_alpha``: ``alpha`` is an immutable one, so SM107 may run the 64-head Q-B on its TMEM-A kernel (no alpha).
+    ``rope_rows``: ``qb_rope_rows(positions, cos_sin)`` shared by a step's layers (built per call otherwise).
+    ``early_release``: every reader of ``quant_q`` waits for this grid; SM107 decode Q-B releases dependents early.
     """
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 
@@ -794,6 +867,73 @@ def fp8_query_gemm(
         )
     ):
         raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
+    decode = m < _SM107_TMEM_A_MIN_ROWS
+    if (
+        unit_alpha
+        and amax is None
+        and tile is None
+        and cluster is None
+        and qb_rope_rows_used(m, n, k)
+        and (rope_rows is not None or not decode)
+        and all(
+            t.data_ptr() % 16 == 0
+            for t in (activation, activation_scale, weight, weight_scale, quant_q)
+        )
+    ):
+        from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+
+        from .qb_tmem_a_sm107 import qb_tmem_a_sm107_compiled, run_qb_tmem_a_sm107
+
+        # Decode steps run under PDL with evict-first weights; dependents launch early only under early_release.
+        forms = (
+            {"use_pdl": True, "early_ld_mode": 2 if early_release else 0, "b_evict_first": True}
+            if decode and TRTLLM_ENABLE_PDL
+            else {}
+        )
+        if not torch.cuda.is_current_stream_capturing() or qb_tmem_a_sm107_compiled(
+            m, activation.device.index, **forms
+        ):
+            rows = rope_rows if rope_rows is not None else qb_rope_rows(positions, cos_sin)
+            if (
+                rows.shape != (16, m, 4)
+                or rows.dtype != torch.float32
+                or not rows.is_contiguous()
+                or rows.data_ptr() % 16
+            ):
+                raise ValueError(
+                    "CSA2 FP8 query: rope_rows must be qb_rope_rows(positions, cos_sin)"
+                )
+            if run_qb_tmem_a_sm107(
+                activation, activation_scale, weight, weight_scale, rows, quant_q, **forms
+            ):
+                return True
+    band = (
+        _sm107_decode_qb_band(m, n, k)
+        if tile is None and cluster is None and amax is None
+        else None
+    )
+    early = (
+        _sm107_decode_early_pdl_mode(m, n, k)
+        if early_release and tile is None and cluster is None
+        else 0
+    )
+    if band is not None:
+        return _run_fp8_query_gemm(
+            activation,
+            activation_scale,
+            weight,
+            weight_scale,
+            alpha,
+            positions,
+            cos_sin,
+            quant_q,
+            amax,
+            tile=band[0],
+            cluster=band[1],
+            early_pdl_mode=early,
+            use_sm107_mma=True,
+            output_padded_rows=output_padded_rows,
+        )
     # SM107 runs the prefill-sized DS-V4.1 Q-B on its K64 MXFP8 MMA with 256x256 tiles.
     use_sm107_mma = (
         IS_CUTLASS_DSL_RUBIN_AVAILABLE
@@ -868,6 +1008,7 @@ def fp8_query_gemm(
         quant_q=quant_q,
         amax=amax,
         output_padded_rows=output_padded_rows,
+        early_pdl_mode=early,
     )
 
 

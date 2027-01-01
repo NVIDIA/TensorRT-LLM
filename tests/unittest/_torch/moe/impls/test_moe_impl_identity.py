@@ -137,6 +137,7 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe import (
     MegaMoECuteDsl,
     MegaMoEDeepGemm,
     TrtllmCutedslMegaMoeNvfp4Impl,
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
     BACKEND_FAMILY,
@@ -650,6 +651,36 @@ def test_adaptive_eplb_runs_the_mxfp4_mtp_layer_as_plain_ep(backend, leaf) -> No
     )
     assert impl_class_for(balanced) is TrtllmCutedslMegaMoeNvfp4Impl
     assert balanced.load_balancer_off is None and balanced.deployment is deployment
+
+
+def test_megamoe_cutedsl_mxfp4_layer_falls_back_where_its_leaf_cannot_build(monkeypatch) -> None:
+    """On SM107 the MXFP4 MegaMoE leaf serves MEGAMOE_CUTEDSL's W4A8_MXFP4_MXFP8 layers; a layer it cannot build
+    degrades to the CUTLASS leaf at resolution, and a draft layer keeps its BF16 combine and the leaf."""
+    from tensorrt_llm._torch.moe.fused_moe.moe_resolution import build_moe_deployment
+
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
+    environment = dataclasses.replace(_megamoe_cutedsl_deployment().env, sm=107)
+    problem = _megamoe_cutedsl_problem(QuantAlgo.W4A8_MXFP4_MXFP8)
+
+    def resolve(deployment_changes=None, **config_fields):
+        model_config = ModelConfig(**config_fields)
+        model_config.moe_backend = MoeTestFamily.MEGAMOE_CUTEDSL.value
+        deployment = build_moe_deployment(model_config, num_experts=8, environment=environment)
+        deployment = dataclasses.replace(deployment, **(deployment_changes or {}))
+        return resolve_moe_impl(model_config, problem=problem, deployment=deployment)
+
+    served = resolve()
+    assert impl_class_for(served) is TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl
+    draft = resolve(use_low_precision_moe_combine=True, is_speculative_draft=True)
+    assert impl_class_for(draft) is TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl
+    monkeypatch.setenv("MEGAMOE_UGPU_LAYOUT", "expert_half")
+    localized = resolve()
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT")
+    online = dict(eplb_enabled=True, eplb_mode="standard", eplb_online=True, num_slots=12)
+    for report in (resolve(use_low_precision_moe_combine=True), resolve(online), localized):
+        assert impl_class_for(report) is TrtllmCutlassW4a8Mxfp4Mxfp8Impl
+        assert report.degraded and report.degraded_from.legacy_backend == served.winner
 
 
 def test_create_moe_builds_the_mxfp4_mtp_layer_outside_the_adaptive_balancer(monkeypatch) -> None:

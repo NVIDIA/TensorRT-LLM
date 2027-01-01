@@ -26,6 +26,9 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "cublas_mm(Tensor mat_a, Tensor mat_b, Tensor? bias, ScalarType? out_dtype,"
         " int output_buffer_kind=0, int[]? group=None) -> (Tensor out)");
+    m.class_<tensorrt_llm::torch_ext::CublasLtBf16GemmRunner>("CublasLtBf16GemmRunner")
+        .def(torch::init<>())
+        .def("run_gemm", &tensorrt_llm::torch_ext::CublasLtBf16GemmRunner::runGemm);
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

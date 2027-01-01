@@ -17,8 +17,10 @@ Bands:
   `post`/`pre` rtol 1e-4 + atol 1e-3, `comb` rtol 1e-3 + atol 5e-3.
 * `residual_cur` (the post update, the function of `hc_post_mapping`): 2 bf16 units elementwise, 0.2 ulp RMS.
 * `h`: the collapse is rounded to bf16 before the norm in the kernel and in the reference; fp32 vs float64
-  accumulation can flip that rounding (1 ulp) and the output rounding adds one: 2 ulp elementwise, 0.2-0.3 ulp RMS
-  (3 ulp / 0.5 ulp RMS where `h` collapses the kernel's own `residual_cur` with TF32-class mixes upstream).
+  accumulation can flip that rounding (1 ulp) and the output rounding adds one: 2 ulp of the element, which is up to
+  4 units of the row scale `assert_within_ulp` measures in (an element in the binade of its row's largest magnitude
+  has an ulp of up to 2^-7 of it), 0.2-0.5 ulp RMS. Behind a post update the reference collapses the kernel's own
+  `residual_cur` (gated on its own), so its differences do not add to these.
 """
 
 import importlib
@@ -39,10 +41,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundar
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
     MIN_ROWS,
     hc_mega_boundary,
+    quantizes_ffn,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (  # noqa: E501
     _norm,
     hc_post_collapse_norm,
+    shared_add_pair,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre import hc_pre
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_mapping import (  # noqa: E501
@@ -94,10 +98,10 @@ def _pre_mapping_args(n, d, cell):
             NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
 
 
-def _boundary_args(n, d, post, cell):
+def _boundary_args(n, d, post, cell, fp32=None):
     o = _operands(n, d, cell, post)
     return (o["x_prev"], o["res"], o["post_p"], o["comb_p"], o["pre_mix"], o["fn"],
-            hc_boundary.prepare_weight(o["fn"]), o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
+            hc_boundary.prepare_weight(o["fn"], fp32=fp32), o["scale"], o["base"], o["norm_w"], HC, ITERS, RMS_EPS,
             NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
 
 
@@ -107,15 +111,17 @@ def _mega_args(n, d, cell):
             o["norm_w"], HC, ITERS, RMS_EPS, NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
 
 
-def _check_boundary(got, ref):
+def _check_boundary(got, ref, pre_mix, norm_w):
     cur, pre, post, comb, h = got
-    rcur, rpre, rpost, rcomb, rh = ref
+    rcur, rpre, rpost, rcomb, _ = ref
     assert [t.dtype for t in got] == [torch.bfloat16] + [torch.float32] * 3 + [torch.bfloat16]
     assert_within_ulp(cur, rcur, element_ulp=2.0, rms_ulp=0.2)
     torch.testing.assert_close(pre, rpre.float(), **_TF32_MIXES["pre"])
     torch.testing.assert_close(post, rpost.float(), **_TF32_MIXES["pre"])
     torch.testing.assert_close(comb, rcomb.float(), **_TF32_MIXES["comb"])
-    assert_within_ulp(h, rh, element_ulp=3.0, rms_ulp=0.5)
+    # against the reference collapse and norm of the kernel's own `residual_cur` (gated above)
+    rh = _norm(hc_pre.reference(cur, pre_mix), norm_w, NORM_EPS)
+    assert_within_ulp(h, rh, element_ulp=4.0, rms_ulp=0.5)
 
 
 @pytest.mark.parametrize(
@@ -133,7 +139,7 @@ def test_pre_mapping_cells(cell, certifying):  # noqa: F811
         return
     for g, r in zip(got[:3], ref[:3]):
         torch.testing.assert_close(g, r, atol=2e-6, rtol=1e-5)
-    assert_within_ulp(got[3], ref[3], element_ulp=2.0, rms_ulp=0.2)
+    assert_within_ulp(got[3], ref[3], element_ulp=4.0, rms_ulp=0.2)
 
 
 @_SM10X
@@ -163,10 +169,18 @@ def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
 @_SM10X
 @pytest.mark.parametrize("cell", hc_boundary.CELLS, ids=[c.why[:44] for c in hc_boundary.CELLS])
 def test_boundary_cells(cell, certifying):  # noqa: F811
-    certifying(hc_boundary)
     s = cell.spec
-    args = _boundary_args(s["n"], s["d"], s["post"], cell)
-    _check_boundary(hc_boundary(*args), hc_boundary.reference(*args))
+    if s.get("fp32") and _CAPABILITY not in ((10, 3), (10, 7)):
+        pytest.skip("the stored FP32 mixer form runs on SM103 and SM107")
+    certifying(hc_boundary)
+    args = _boundary_args(s["n"], s["d"], s["post"], cell, s.get("fp32"))
+    got = hc_boundary(*args)
+    _check_boundary(got, hc_boundary.reference(*args), args[4], args[9])
+    if s.get("fp32"):
+        # the kernel rounds the stored FP32 mixer as the TF32 copy holds it: the same bits
+        tf32 = _boundary_args(s["n"], s["d"], s["post"], cell, False)
+        for a, b in zip(got, hc_boundary(*tf32)):
+            assert torch.equal(a, b)
 
 
 @_SM10X
@@ -200,7 +214,9 @@ def test_prewarm_compiles_every_tile_of_an_eager_step_once():
         for rows in (tile * kernel.CLUSTERS, max(1, (tile - 1) * kernel.CLUSTERS + 1)):
             for post in (False, True):
                 for mx in (False, True):
-                    assert kernel.compiled(5120, post, ITERS, rows, mxfp8=mx), (
+                    assert kernel.compiled(
+                        5120, post, ITERS, rows, mxfp8=mx, fp32=hc_boundary.fp32_weight()
+                    ), (
                         tile,
                         rows,
                         post,
@@ -209,16 +225,9 @@ def test_prewarm_compiles_every_tile_of_an_eager_step_once():
     assert hc_boundary_prewarm(torch.device(DEV), 5120, ITERS) == ()
 
 
-@_SM103
-@pytest.mark.parametrize(
-    "cell", hc_mega_boundary.CELLS, ids=[c.why[:44] for c in hc_mega_boundary.CELLS]
+_MEGA = pytest.mark.skipif(
+    _CAPABILITY not in ((10, 3), (10, 7)), reason="DeepGEMM's mega_mhc on SM103 or SM107"
 )
-def test_mega_boundary_cells(cell, certifying):  # noqa: F811
-    certifying(hc_mega_boundary)
-    s = cell.spec
-    args = _mega_args(s["n"], s["d"], cell)
-    assert hc_mega_boundary.available(s["n"], s["d"])
-    _check_boundary(hc_mega_boundary(*args), hc_mega_boundary.reference(*args))
 
 
 # MV2-EXCEPTION(unit-test): verifies hc_mega_boundary prewarm creates the default capture stream before CUDA graph
@@ -243,6 +252,154 @@ def test_mega_boundary_capture_after_eager_launches_before_any_graph(monkeypatch
         assert torch.equal(got, want)
 
 
+def _ordered_e4m3(b: torch.Tensor) -> torch.Tensor:
+    """E4M3 bytes as integers in value order (-0 and +0 equal): adjacent codes differ by 1."""
+    b = b.contiguous().view(torch.uint8).to(torch.int16)
+    mag = b & 0x7F
+    return torch.where((b & 0x80) != 0, -mag, mag)
+
+
+def _ordered_e2m1(b: torch.Tensor) -> torch.Tensor:
+    """Packed E2M1 nibbles `[n, k]` as integers in value order, `[n, 2k]` (both nibbles of a byte sit in one 16-wide
+    scale block, so their order does not matter here)."""
+    b = b.contiguous().view(torch.uint8).to(torch.int16)
+
+    def ordered(x):
+        mag = x & 0x7
+        return torch.where((x & 0x8) != 0, -mag, mag)
+
+    return torch.stack([ordered(b & 0xF), ordered(b >> 4)], -1).flatten(-2)
+
+
+def _check_ffn_copies(got, ref, n, d, h_got, h_ref):
+    """The FFN copies against the reference's: scales within one code (at most 1% of blocks off), NVFP4 within one E2M1
+    code and FP8 within two E4M3 roundings where scales agree."""
+    fp4, fp4_sf, fp8, fp8_sf = got
+    r4, r4_sf, r8, r8_sf = ref
+    for name, a, b, block in (
+        ("fp4 scales", fp4_sf, r4_sf, 16),
+        ("fp8 scales", fp8_sf, r8_sf, 128),
+    ):
+        a = a.contiguous().view(torch.uint8).view(n, d // block).to(torch.int16)
+        b = b.contiguous().view(torch.uint8).view(n, d // block).to(torch.int16)
+        if name == "fp4 scales":  # E4M3 scales
+            a, b = _ordered_e4m3(a.to(torch.uint8)), _ordered_e4m3(b.to(torch.uint8))
+        diff = (a - b).abs()
+        assert int(diff.max()) <= 1, f"{name}: a scale {int(diff.max())} codes off the reference's"
+        assert float((diff > 0).float().mean()) <= 0.01, (
+            f"{name}: {float((diff > 0).float().mean()):.4f} of blocks off"
+        )
+    same4 = (
+        fp4_sf.contiguous().view(torch.uint8).view(n, d // 16)
+        == r4_sf.contiguous().view(torch.uint8).view(n, d // 16)
+    ).repeat_interleave(16, dim=1)
+    d4 = (_ordered_e2m1(fp4) - _ordered_e2m1(r4)).abs()
+    assert int(d4[same4].max()) <= 1, (
+        "fp4: a value more than one code off the reference's under the same scale"
+    )
+    e_got = fp8_sf.contiguous().view(torch.uint8).view(n, d // 128)
+    same8 = (e_got == r8_sf.contiguous().view(torch.uint8).view(n, d // 128)).repeat_interleave(
+        128, dim=1
+    )
+    s8 = torch.exp2(e_got.float() - 127.0).repeat_interleave(128, dim=1)
+    x_got = fp8.contiguous().view(torch.float8_e4m3fn).float() * s8
+    x_ref = r8.contiguous().view(torch.float8_e4m3fn).float() * s8
+    hg, hr = h_got.float(), h_ref.bfloat16().float()
+    bound = (hg - hr).abs() + 2.0**-4 * (hg.abs() + hr.abs()) + 2.0**-9 * s8
+    over = ((x_got - x_ref).abs() > bound) & same8
+    assert not bool(over.any()), (
+        f"fp8 1x128: {int(over.sum())} values outside the two roundings' band, worst "
+        f"{float(((x_got - x_ref).abs() - bound)[over].max()):.3e} over"
+    )
+
+
+def _check_ffn_copies_cell(s, cell):
+    """`nvfp4`: the same launch also writes the FFN's NVFP4 and FP8 1x128 copies."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (
+        nvfp4_fp8_quantize,
+    )
+
+    args = _mega_args(s["n"], s["d"], cell)
+    plain = hc_mega_boundary(*args)
+    g = (448.0 * 6.0 / plain[4].float().abs().amax()).reshape(1).float()
+    got = hc_mega_boundary(*args, nvfp4=g)
+    assert len(got) == 6
+    for a, b in zip(got[:5], plain):
+        assert torch.equal(a, b), "the boundary's outputs move with the copies (split count)"
+    want = nvfp4_fp8_quantize(plain[4], g)
+    for name, a, b in zip(("fp4", "fp4 scales", "fp8 1x128", "fp8 scales"), got[5], want):
+        assert a.shape == b.shape and a.stride() == b.stride(), name
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), name
+    # the entry's own reference with `nvfp4`: the boundary outputs in their bands, the copies within one code step
+    ref = hc_mega_boundary.reference(*args, nvfp4=g)
+    _check_boundary(got[:5], ref[:5], args[4], args[8])
+    _check_ffn_copies(got[5], ref[5], s["n"], s["d"], got[4], ref[4])
+
+
+def _pulled(n, d, gen, zero_bytes=0):
+    """Token-row EP2 partials (own, peer; some rows zero: tokens without an expert on that rank) and the addend."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pulled_post_mapping import (
+        PulledRows,
+    )
+
+    own = (torch.randn(n, d, generator=gen, device=DEV) * 0.5).bfloat16()
+    peer = (torch.randn(n, d, generator=gen, device=DEV) * 0.5).bfloat16()
+    own[torch.rand(n, generator=gen, device=DEV) < 0.1] = 0
+    peer[torch.rand(n, generator=gen, device=DEV) < 0.1] = 0
+    addend = torch.randn(n, d, generator=gen, device=DEV).bfloat16()
+    zero = zeroed = None
+    if zero_bytes:
+        zero = torch.full((zero_bytes,), 9, dtype=torch.uint8, device=DEV)
+        zeroed = torch.zeros(1, dtype=torch.int64, device=DEV)
+    return PulledRows(own, peer, None, None, 0, addend, n, zero, zeroed)
+
+
+def _check_pulled_cell(s, cell):
+    """`pulled`: the post update's X pulled from the two EP2 token-row partials (SM107)."""
+    gen = gen_for(cell)
+    rows = _pulled(s["n"], s["d"], gen)
+    o = _operands(s["n"], s["d"], cell)
+    args = (rows, o["res"], o["post_p"], o["comb_p"], o["pre_mix"], o["fn"], o["scale"], o["base"], o["norm_w"], HC,
+            ITERS, RMS_EPS, NORM_EPS, HC_EPS, POST_MULT)  # fmt: skip
+    assert hc_mega_boundary.available(s["n"], s["d"])
+    if s.get("bf16", True):
+        _check_boundary(
+            hc_mega_boundary(*args), hc_mega_boundary.reference(*args), args[4], args[8]
+        )
+        return
+    # the MXFP8 copy alone: the boundary's own outputs in their bands, `h` as the bf16 launch writes it, and the copy
+    # `mxfp8_quantize` of that `h`
+    got = hc_mega_boundary(*args, mxfp8=True, bf16=False)
+    ref = hc_mega_boundary.reference(*args, mxfp8=True, bf16=False)
+    assert got[4] is None and ref[4] is None
+    with_h = hc_mega_boundary(*args, mxfp8=True)
+    _check_boundary(got[:4] + (with_h[4],), ref[:4] + (None,), args[4], args[8])
+    _assert_mxfp8_copy(with_h[4], got[5])
+
+
+@_MEGA
+@pytest.mark.parametrize(
+    "cell", hc_mega_boundary.CELLS, ids=[c.why[:44] for c in hc_mega_boundary.CELLS]
+)
+def test_mega_boundary_cells(cell, certifying):  # noqa: F811
+    s = cell.spec
+    if s.get("pulled") and _CAPABILITY != (10, 7):
+        pytest.skip("DeepGEMM's pulled-X mega_mhc (SM107 TMEM shifted kernel)")
+    if s.get("nvfp4") and not quantizes_ffn():
+        pytest.skip("SM107's TMEM shifted mega mHC writes the FFN copies")
+    certifying(hc_mega_boundary)
+    if s.get("pulled"):
+        _check_pulled_cell(s, cell)
+    elif s.get("nvfp4"):
+        _check_ffn_copies_cell(s, cell)
+    else:
+        args = _mega_args(s["n"], s["d"], cell)
+        assert hc_mega_boundary.available(s["n"], s["d"])
+        _check_boundary(
+            hc_mega_boundary(*args), hc_mega_boundary.reference(*args), args[4], args[8]
+        )
+
+
 def _post_collapse_args(n, d, post, cell):
     gen = gen_for(cell)
     res = torch.randn(n, HC, d, generator=gen, device=DEV).bfloat16()
@@ -265,6 +422,8 @@ def test_post_collapse_norm_cells(cell, certifying):  # noqa: F811
     s = cell.spec
     mx, late = s.get("mxfp8", False), s.get("residual_after_wait", False)
     args = _post_collapse_args(s["n"], s["d"], s["post"], cell)
+    if s.get("pair"):
+        args = (_pair_of(args[0], cell), *args[1:])
     got = hc_post_collapse_norm(*args, mxfp8=mx, residual_after_wait=late)
     ref = hc_post_collapse_norm.reference(*args, mxfp8=mx)
     assert len(got) == len(ref) == (3 if mx else 2)
@@ -273,9 +432,33 @@ def test_post_collapse_norm_cells(cell, certifying):  # noqa: F811
     # `h` against the reference collapse and norm of the kernel's own `residual_cur` (gated above): over a reference
     # `residual_cur` the post update's own 2 units would leak into `h` at large row counts
     h_ref = _norm(hc_pre.reference(got[0], args[4]), args[5], args[6])
-    assert_within_ulp(got[1], h_ref, element_ulp=2.0, rms_ulp=0.3)
+    assert_within_ulp(got[1], h_ref, element_ulp=4.0, rms_ulp=0.3)
     if mx:
         _assert_mxfp8_copy(got[1], got[2])
+
+
+def _pair_of(x, cell):
+    """An FFN's (routed, shared) outputs summing to about `x`'s scale: random rows plus signed zeros, exact
+    cancellation, FP32 RNE ties, subnormals and the largest BF16 values."""
+    n, d = x.shape
+    gen = gen_for(cell, salt=1)
+    routed = torch.randn(n, d, generator=gen, device=DEV).bfloat16()
+    shared = (torch.randn(n, d, generator=gen, device=DEV) * 0.25).bfloat16()
+    bf = torch.bfloat16
+    special = [
+        (-0.0, -0.0),
+        (0.0, -0.0),
+        (-0.0, 0.0),
+        (1.5, -1.5),
+        (1.0, 2.0**-8),  # an exact tie between two BF16 values: rounds to even
+        (1.0 + 2.0**-7, 2.0**-8),  # the other side of the tie
+        (2.0**-130, 2.0**-131),  # subnormals
+        (3.3895313892515355e38, -3.3895313892515355e38),
+    ]
+    for j, (a, b) in enumerate(special):
+        routed[:, j] = torch.tensor(a, dtype=bf)
+        shared[:, j] = torch.tensor(b, dtype=bf)
+    return shared_add_pair(routed, shared)
 
 
 def _assert_mxfp8_copy(h, copy, scales_exact=False):
@@ -348,7 +531,7 @@ def test_post_scale_and_row_ranges_are_refused():
     ok = _boundary_args(6, 5120, True, cell)
     hc_boundary.is_valid(*ok)
     refused(hc_boundary, ok, 15, 1.0, "post scale")
-    refused(hc_boundary, ok, 6, ok[6].float(), "prepare_weight")
+    refused(hc_boundary, ok, 6, ok[6].double(), "prepare_weight")
     with pytest.raises(AssertionError, match="single-pass range"):
         hc_boundary.is_valid(*_boundary_args(1024, 5120, True, cell))
 

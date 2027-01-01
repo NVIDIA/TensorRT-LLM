@@ -561,15 +561,23 @@ ULP).
 
 Set `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` before worker startup to disable these SM103 CSA2 paths.
 It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM103 mHC RMSNorm, row quantization and QNorm+SWA kernels.
+On SM107 it also turns off the incremental page-table forms of the CSA2 cache manager.
 Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
 Some fallback reductions can differ by up to one BF16 ULP.
 Restart workers after changing the setting to refresh graph nodes and workspace reservations.
 The FP4 schedules preserve the FP32 reduction order. Each 32-head row doubles
 the first 24 ReLU values and halves their weights, including on the static path.
 
-The same switch also disables incremental page-table updates across batch sizes,
-packed uploads of changed rows, and the attention-DP unchanged-page check.
-The cache manager reads this switch when it creates the page tables.
+On SM103 and SM107 the cache manager updates page tables incrementally across
+batch sizes, uploads changed rows packed and off the model's stream, copies only
+the changed rows of the owner tables, and checks attention-DP batches for
+unchanged page storage. The same switch disables these on both; the cache
+manager reads it when it creates the page tables. A disaggregated generation
+server whose steps hold one request (the model publishes
+`csa2_single_request_generation` in `ModelConfig.extra_attrs`) converts and
+copies its one live row over a scalar bound on SM103. With five-token DSpark
+drafts on a TP-only layout it also replays a changed row's conversion from
+pinned staging in a CUDA graph (`single_row_replay.py`).
 
 The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,

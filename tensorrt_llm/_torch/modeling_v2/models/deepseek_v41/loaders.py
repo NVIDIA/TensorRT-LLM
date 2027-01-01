@@ -18,8 +18,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fc1_scale
     fold_block_scales,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values
 
-BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
+from .fp8_weights import BLOCK, checkpoint_projection
+
 SF_BLOCK = 16  # NVFP4: one e4m3 scale per 16 elements along K
 
 
@@ -63,9 +65,9 @@ def pad_cols(t: torch.Tensor, cols: int) -> torch.Tensor:
 
 
 def dequant_block32(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """FP8 [R, C] weight with a [ceil(R/32), ceil(C/32)] UE8M0 scale -> bf16 [R, C]."""
+    """FP8 [R, C] weight with a [ceil(R/32), ceil(C/32)] UE8M0 scale (raw bytes or multipliers) -> bf16 [R, C]."""
     r, c = w.shape
-    sf = s.float().repeat_interleave(BLOCK, 0)[:r].repeat_interleave(BLOCK, 1)[:, :c]
+    sf = block_scale_values(s).repeat_interleave(BLOCK, 0)[:r].repeat_interleave(BLOCK, 1)[:, :c]
     return (w.float() * sf).to(torch.bfloat16)
 
 
@@ -98,26 +100,38 @@ def load_mxfp8(a, name: str, weights: dict, key: str, device, rows=None, cols=No
     getattr(a, name + "_s").data.copy_(scale)
 
 
-def load_o_a(a, weights: dict, key: str, device, rows) -> None:
-    """The grouped `wo_a` rows `rows = (first, end)` of this rank as E4M3 with 128x128 power-of-two block scales.
+@torch.no_grad()
+def load_o_a(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    weights: dict,
+    key: str,
+    device,
+    rows: tuple[int, int],
+) -> None:
+    """Load the grouped output rows that belong to this attention rank."""
+    if scale.dtype == torch.uint8:
+        first, end = rows
+        w, codes = checkpoint_projection(weights, key.removesuffix(".weight"), device)
+        if (
+            not 0 <= first < end <= w.shape[0]
+            or first % BLOCK
+            or end % BLOCK
+            or weight.shape != (end - first, w.shape[1])
+            or scale.shape != (end - first, w.shape[1] // BLOCK)
+        ):
+            raise ValueError(f"{key}: invalid K32 row shard {rows} for weight {w.shape}")
+        weight.copy_(w[first:end])
+        scale.copy_(codes[first // BLOCK : end // BLOCK].repeat_interleave(BLOCK, 0))
+        return
 
-    The checkpoint stores it with 32x32 UE8M0 scales; the engine's O-A kernels read 128x128 blocks, so (as the engine's
-    loader does) the bf16 values are requantized to power-of-two block multipliers.
-    """
     w = weights[key].to(device)
     assert w.dtype == torch.float8_e4m3fn
-    s = (
-        weights[key[: -len("weight")] + "scale"]
-        .to(device)
-        .float()
-        .repeat_interleave(32, 0)[: w.shape[0]]
-    )
-    dense = (w.float() * s.repeat_interleave(32, 1)[:, : w.shape[1]])[rows[0] : rows[1]].to(
-        torch.bfloat16
-    )
-    q, scale = requantize_block128(dense)
-    a.wo_a.data.copy_(q)
-    a.wo_a_scale.data.copy_(scale)
+    block_scale = weights[key[: -len("weight")] + "scale"].to(device)
+    dense = dequant_block32(w, block_scale)[rows[0] : rows[1]]
+    q, multipliers = requantize_block128(dense)
+    weight.copy_(q)
+    scale.copy_(multipliers)
 
 
 def load_global_projections(a, weights: dict, p: str, device) -> None:
@@ -143,7 +157,9 @@ def load_attention(a, weights: dict, p: str, device) -> None:
     load_mxfp8(a, "wq_a", weights, p + "wq_a.weight", device)
     load_mxfp8(a, "wq_b", weights, p + "wq_b.weight", device, rows=(h0 * a.hd, h1 * a.hd))
     load_mxfp8(a, "wkv", weights, p + "wkv.weight", device)
-    load_o_a(a, weights, p + "wo_a.weight", device, (g0 * a.o_rank, g1 * a.o_rank))
+    load_o_a(
+        a.wo_a, a.wo_a_scale, weights, p + "wo_a.weight", device, (g0 * a.o_rank, g1 * a.o_rank)
+    )
     load_mxfp8(a, "wo_b", weights, p + "wo_b.weight", device, cols=(g0 * a.o_rank, g1 * a.o_rank))
     if a.is_owner:
         load_global_projections(a, weights, p, device)
@@ -157,7 +173,7 @@ def load_head(shell, weights: dict) -> None:
     head = weights["head.weight"]
     rows = shell.lm_head.weight.shape[0]
     if rows != head.shape[0]:
-        start = shell.model.mapping.tp_rank * rows
+        start = shell.lm_head.tp_rank * rows
         head = head[start : start + rows]
     shell.lm_head.weight.data.copy_(head)
 

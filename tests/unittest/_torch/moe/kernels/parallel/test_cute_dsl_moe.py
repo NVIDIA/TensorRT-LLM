@@ -5175,6 +5175,250 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
     assert match > 0.999, f"fused vs two-op match ratio {match:.5f}"
 
 
+@pytest.mark.skipif(
+    get_sm_version() != 107,
+    reason="This test is only supported on Rubin (SM 107) GPUs",
+)
+@pytest.mark.parametrize("num_tokens", [6144, 49152])
+def test_nvfp4_fc12_fused_rubin_tactics_agree_bitwise(num_tokens: int):
+    """Every fused FC12 tactic writes the same output bytes when each output row receives at most one addend."""
+    hidden, inter_dim, num_experts, num_local, top_k = 5120, 2304, 384, 192, 6
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(num_tokens)
+
+    def rand_bytes(shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, device=dev, dtype=torch.uint8, generator=g)
+
+    fc1_w = rand_bytes((num_local, 2 * inter_dim, hidden // 2))
+    fc1_s = rand_bytes((num_local, 2 * inter_dim, hidden // 16), 0x30, 0x40)
+    fc2_w = rand_bytes((num_local, hidden, inter_dim // 2))
+    fc2_s = rand_bytes((num_local, hidden, inter_dim // 16), 0x30, 0x40)
+    # one local expert per token (5 % of the tokens: none), the other picks remote
+    local = torch.randint(0, num_local, (num_tokens, 1), device=dev, generator=g)
+    remote = (
+        torch.multinomial(
+            torch.ones(num_tokens, num_experts - num_local, device=dev), top_k, generator=g
+        )
+        + num_local
+    )
+    no_local = torch.rand(num_tokens, device=dev, generator=g) < 0.05
+    ids = torch.cat([local, remote[:, : top_k - 1]], 1)
+    ids[no_local] = remote[no_local]
+    ids = ids.to(torch.int32).contiguous()
+    scales = (torch.rand(num_tokens, top_k, device=dev, generator=g) * 0.3 + 0.05).contiguous()
+    # 512 rows past the view, NaN-poisoned (E4M3 0xFF), as are the rows of tokens without a local expert
+    x_rows = rand_bytes((num_tokens + 512, hidden // 2))
+    x_sf_rows = rand_bytes((num_tokens + 512, hidden // 16), 0x30, 0x40)
+    x_rows[num_tokens:] = 0xFF
+    x_sf_rows[num_tokens:] = 0xFF
+    x, x_sf = x_rows[:num_tokens], x_sf_rows[:num_tokens]
+    x[no_local] = 0xFF
+    x_sf[no_local] = 0xFF
+
+    outputs = {}
+    for tile_size, mma_n in ((256, 256), (256, 128), (128, 128)):
+        (
+            tile_to_group,
+            tile_to_mn_limit,
+            expanded_to_permuted,
+            permuted_to_expanded,
+            _,
+            num_tiles,
+        ) = torch.ops.trtllm.moe_sort(
+            token_selected_experts=ids,
+            token_final_scales=scales,
+            num_experts=num_experts,
+            top_k=top_k,
+            local_expert_offset=0,
+            local_num_experts=num_local,
+            tile_tokens_dim=tile_size,
+        )
+        out = torch.full((num_tokens, hidden), float("nan"), dtype=torch.bfloat16, device=dev)
+        torch.ops.trtllm.cute_dsl_nvfp4_fc12_fused_rubin(
+            input=x.view(torch.float4_e2m1fn_x2),
+            fc1_weight=fc1_w.view(torch.float4_e2m1fn_x2),
+            input_scale=x_sf,
+            fc1_weight_scale=fc1_s,
+            fc1_alpha=torch.full((num_local,), 1e-3, device=dev),
+            tile_idx_to_group_idx=tile_to_group,
+            tile_idx_to_mn_limit=tile_to_mn_limit,
+            permuted_idx_to_expanded_idx=permuted_to_expanded,
+            num_non_exiting_tiles=num_tiles,
+            global_sf=torch.ones(1, device=dev),
+            fc2_weight=fc2_w.view(torch.float4_e2m1fn_x2),
+            fc2_weight_scale=fc2_s,
+            fc2_alpha=torch.full((num_local,), 1e-3, device=dev),
+            output=out,
+            token_final_scales=scales,
+            expanded_idx_to_permuted_idx=expanded_to_permuted,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_local,
+            local_expert_offset=0,
+            tile_size=tile_size,
+            swiglu_limit=10.0,
+            ep_size=1,
+            enable_alltoall=False,
+            scaling_vector_size=16,
+            precomputed_tactic=_fc12_fused_rubin_tactic(tile_size, mma_n),
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out.float()).all(), f"tactic {tile_size}x{mma_n}: non-finite output"
+        assert not out[no_local].any(), f"tactic {tile_size}x{mma_n}: rows without a local expert"
+        assert out[~no_local].abs().sum(1).gt(0).float().mean() > 0.99
+        outputs[(tile_size, mma_n)] = out
+    ref = outputs[(128, 128)].view(torch.int16)
+    for key, out in outputs.items():
+        assert torch.equal(out.view(torch.int16), ref), f"tactic {key} differs from 128x128"
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107,
+    reason="This test is only supported on Rubin (SM 107) GPUs",
+)
+@pytest.mark.parametrize(
+    "tile_size,mma_n",
+    [(256, 256), (256, 128), (128, 256)],
+    ids=["2cta_n256", "2cta_n128", "1cta_n256"],
+)
+@pytest.mark.parametrize(
+    "num_tokens,num_experts",
+    [(4096, 8), (1300, 5), (257, 1), (5000, 64)],
+    ids=["long_experts", "partial_tiles", "single_tile", "short_experts"],
+)
+@pytest.mark.parametrize(
+    "sfa_blocked,token_smem",
+    [(True, False), (False, True), (True, True)],
+    ids=["sfa_blocked", "token_smem", "both"],
+)
+def test_nvfp4_fc12_fused_rubin_gather_staging_is_bitwise(
+    tile_size, mma_n, num_tokens, num_experts, sfa_blocked, token_smem
+):
+    """The FC1 gather's staging options give bitwise the unstaged result."""
+    from tensorrt_llm._torch.moe.kernels.rubin.rubin_contiguous_grouped_blockscaled_gemm_fused_fc12 import (
+        fc12_sfa_block,
+    )
+
+    sf_vec_size, top_k = 16, 1
+    hidden_size, interm_size = 2048, 1536
+    fc1_n = 2 * interm_size
+    torch.manual_seed(3)
+    token_selected_experts = torch.randint(
+        0, num_experts, (num_tokens, top_k), dtype=torch.int32, device="cuda"
+    )
+    token_final_scales = torch.rand(num_tokens, top_k, device="cuda", dtype=torch.float32) + 0.5
+    (
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        expanded_idx_to_permuted_idx,
+        permuted_idx_to_expanded_idx,
+        _total_num_padded_tokens,
+        num_non_exiting_tiles,
+    ) = torch.ops.trtllm.moe_sort(
+        token_selected_experts=token_selected_experts,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_expert_offset=0,
+        local_num_experts=num_experts,
+        tile_tokens_dim=tile_size,
+    )
+    a = torch.randint(0, 256, (num_tokens, hidden_size // 2), dtype=torch.uint8, device="cuda")
+    a_sf = torch.randint(
+        0x30, 0x41, (num_tokens, hidden_size // sf_vec_size), dtype=torch.uint8, device="cuda"
+    )
+    b1 = torch.randint(
+        0, 256, (num_experts, fc1_n, hidden_size // 2), dtype=torch.uint8, device="cuda"
+    )
+    b1_sf = torch.randint(
+        0x30,
+        0x41,
+        (num_experts, fc1_n, hidden_size // sf_vec_size),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    b2 = torch.randint(
+        0, 256, (num_experts, hidden_size, interm_size // 2), dtype=torch.uint8, device="cuda"
+    )
+    b2_sf = torch.randint(
+        0x30,
+        0x41,
+        (num_experts, hidden_size, interm_size // sf_vec_size),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    fc1_alpha = torch.full((num_experts,), 0.003, dtype=torch.float32, device="cuda")
+    fc2_alpha = torch.full((num_experts,), 0.003, dtype=torch.float32, device="cuda")
+    global_sf = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    fp4 = torch.float4_e2m1fn_x2
+    cluster_m = tile_size // 128
+
+    # the blocked copy against a torch reference on the live tiles
+    m = permuted_idx_to_expanded_idx.numel()
+    scale_k = hidden_size // sf_vec_size
+    blk = torch.full((m * scale_k,), 0xFF, dtype=torch.uint8, device="cuda")
+    fc12_sfa_block(
+        a_sf,
+        permuted_idx_to_expanded_idx,
+        tile_idx_to_mn_limit,
+        num_non_exiting_tiles,
+        blk,
+        top_k=top_k,
+        tile_size=tile_size,
+        orig_m=num_tokens,
+        scale_k=scale_k,
+    )
+    nt = int(num_non_exiting_tiles.item())
+    rows = torch.arange(nt * tile_size, device="cuda")
+    valid = rows < tile_idx_to_mn_limit[:nt].long().repeat_interleave(tile_size)
+    tok = torch.where(valid, permuted_idx_to_expanded_idx[: nt * tile_size].long() // top_k, 0)
+    ref_blk = a_sf[tok].view(nt * tile_size // 128, 128, scale_k // 16, 16).clone()
+    ref_blk[~valid.view(-1, 128)] = 0
+    assert torch.equal(blk[: nt * tile_size * scale_k], ref_blk.permute(0, 2, 1, 3).reshape(-1))
+
+    def run(blocked: bool, staged: bool) -> torch.Tensor:
+        out = torch.zeros(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda")
+        torch.ops.trtllm.cute_dsl_nvfp4_fc12_fused_rubin(
+            input=a.view(fp4),
+            fc1_weight=b1.view(fp4),
+            input_scale=a_sf,
+            fc1_weight_scale=b1_sf,
+            fc1_alpha=fc1_alpha,
+            tile_idx_to_group_idx=tile_idx_to_group_idx,
+            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
+            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles=num_non_exiting_tiles,
+            global_sf=global_sf,
+            fc2_weight=b2.view(fp4),
+            fc2_weight_scale=b2_sf,
+            fc2_alpha=fc2_alpha,
+            output=out,
+            token_final_scales=token_final_scales,
+            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            local_expert_offset=0,
+            tile_size=tile_size,
+            swiglu_limit=10.0,
+            ep_size=1,
+            enable_alltoall=False,
+            scaling_vector_size=sf_vec_size,
+            precomputed_tactic=repr(
+                ((tile_size, mma_n, 256), (tile_size, mma_n, 128), (cluster_m, 1))
+            ),
+            sfa_blocked=blocked,
+            token_smem=staged,
+        )
+        return out
+
+    ref = run(False, False)
+    assert torch.isfinite(ref.float()).all() and ref.float().abs().mean() > 0
+    out = run(sfa_blocked, token_smem)
+    assert torch.equal(out, ref), f"{int((out != ref).sum())} of {ref.numel()} elements differ"
+    assert torch.equal(run(sfa_blocked, token_smem), ref)
+
+
 @pytest.mark.parametrize("locality_domain", [False, True], ids=["leaf", "locality_domain"])
 def test_rubin_nvfp4_fc1_ops_reject_nan_swiglu_limit(locality_domain: bool):
     # The Python implementation is exercised directly on CPU tensors: both ops

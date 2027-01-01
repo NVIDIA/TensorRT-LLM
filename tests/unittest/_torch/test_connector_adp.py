@@ -1371,6 +1371,7 @@ def test_idle_fleet_polls_saves_without_new_traffic(outcome: str) -> None:
         executor.waiting_queue.__len__.return_value = 0
         executor.request_broadcaster = MagicMock()
         executor.request_broadcaster.broadcast.return_value = []
+        executor.request_broadcaster.holds_requests = False
         executor._pop_from_waiting_queue = MagicMock(side_effect=partial(_admit_nothing, executor))
         executor.executor_request_queue.get_from_request_queue = MagicMock(return_value=[])
         executor._enable_non_overlap_adp_forward_intent = True

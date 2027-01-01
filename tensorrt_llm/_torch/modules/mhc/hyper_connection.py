@@ -158,6 +158,11 @@ def _boundary_kernel(device: torch.device, hidden_size: int):
     return mhc_boundary if mhc_boundary.MhcBoundaryKernel.supports(hidden_size) else None
 
 
+def _keeps_stored_mixer() -> bool:
+    """Whether the mixer kernels read the stored FP32 ``fn`` (SM103, SM107), not TF32 copies."""
+    return get_sm_version() in (103, 107)
+
+
 # Context-sized batches whose FFN input also feeds an FP8 1x128 consumer (the shared expert's DeepGEMM).
 FP8_1X128_MIN_ROWS = 1024
 # From here the tcgen05 coefficient kernel holds far fewer SMs than the mma.sync one.
@@ -262,8 +267,8 @@ class mHC(nn.Module):
         # with a prepared copy of `fn` that the post-load hooks build and refresh.
         self.single_pass_boundary = single_pass_boundary
         self._boundary_weight: Optional[torch.Tensor] = None
-        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows,
-        # SM100/SM103).
+        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows on
+        # SM100/SM103, from 65 rows on SM107).
         self._coeff_counters: Optional[torch.Tensor] = None
         # The weight and arrival counters of the tcgen05 coefficient kernel (split boundaries from
         # ``_tc_min_rows()`` rows), built by ``prewarm_boundary`` or ``coefficient_kernel_ready``.
@@ -277,30 +282,37 @@ class mHC(nn.Module):
 
     @torch.no_grad()
     def _prepare_fma_weight(self, fp32: bool) -> torch.Tensor:
-        """Keep FP32 weights for SM107 and the SM103 cluster kernel's six-row alternative.
+        """Keep the stored FP32 mixer on SM103/SM107 (or for ``fp32``), aliasing contiguous weights.
 
-        Other FMA paths use TF32 weights to match their GEMM reference.
+        The FMA mixer on SM100 uses TF32-rounded weights to match its GEMM reference.
         """
-        if fp32:
+        if fp32 or _keeps_stored_mixer():
             return self.fn.detach().contiguous()
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
         return fma.prepare_fma_weight(self.fn)
 
+    def _tc_weight_values(self, kernel) -> torch.Tensor:
+        """The tcgen05 coefficient weight: an exact BF16 split of ``fn``, else its TF32 parts."""
+        if _keeps_stored_mixer():
+            return kernel.prepare_coefficient_weight_exact(self.fn)
+        return kernel.prepare_coefficient_weight(self.fn)
+
     @torch.no_grad()
     def cache_derived_state(self) -> None:
         if self._fma_weight is not None:
             weight = self._prepare_fma_weight(self._fma_fp32)
-            # SM107 and the SM103 six-row FP32 path can alias the parameter.
-            # If the address changes, refresh the captured storage before other streams read it.
+            # SM103 and SM107 alias the parameter. If the address changes, refresh the captured
+            # storage before other streams read it.
             if weight.data_ptr() != self._fma_weight.data_ptr():
                 self._fma_weight.copy_(weight)
                 torch.cuda.current_stream().synchronize()
         kernel = self.single_pass_boundary and _boundary_kernel(self.fn.device, self.hidden_size)
         if not kernel or self.mult != kernel.MULT:
             return
-        prepared = kernel.prepare_boundary_weight(self.fn)
-        if self._coeff_counters is None and is_blackwell_datacenter():
+        # The kernels round the stored FP32 mixer to TF32 themselves, with the same bits.
+        prepared = kernel.prepare_boundary_weight(self.fn, fp32=_keeps_stored_mixer())
+        if self._coeff_counters is None and (is_blackwell_datacenter() or get_sm_version() == 107):
             self._coeff_counters = kernel.coefficient_counters(self.fn.device)
         if self._boundary_weight is None:
             self._boundary_weight = prepared
@@ -308,7 +320,7 @@ class mHC(nn.Module):
             # In place: captured CUDA graphs keep the address.
             self._boundary_weight.copy_(prepared)
         if self._tc_weight is not None:
-            self._tc_weight.copy_(kernel.prepare_coefficient_weight(self.fn))
+            self._tc_weight.copy_(self._tc_weight_values(kernel))
         # The boundary kernel reads this weight, scale and base before its PDL wait, so their
         # writes must be complete before the next launch.
         torch.cuda.current_stream().synchronize()
@@ -320,10 +332,14 @@ class mHC(nn.Module):
         """Build the tcgen05 coefficient kernel's weight and counters; False where it cannot run."""
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-        if self._coeff_counters is None or not tc.MhcCoefficientTcKernel.supports(self.hidden_size):
+        if (
+            self._coeff_counters is None
+            or not is_blackwell_datacenter()
+            or not tc.MhcCoefficientTcKernel.supports(self.hidden_size)
+        ):
             return False
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
-        weight = kernel.prepare_coefficient_weight(self.fn)
+        weight = self._tc_weight_values(kernel)
         self._tc_counters = tc.coefficient_counters(self.fn.device)
         self._tc_max_rows = self._tc_counters.numel() * tc.GROUP
         # Prewarm can fail and be retried. Publish the readiness marker last.
@@ -349,7 +365,12 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
             return 0
-        count = kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        count = kernel.prewarm(
+            self.hidden_size,
+            self.sinkhorn_iters,
+            max_tokens,
+            fp32=self._boundary_weight.dtype == torch.float32,
+        )
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
         if (
@@ -357,7 +378,8 @@ class mHC(nn.Module):
             and torch.cuda.get_device_capability(self.fn.device) == (10, 3)
             and (self._tc_weight is not None or self._build_tc_state())
         ):
-            count += tc.prewarm(self.hidden_size, self.sinkhorn_iters)
+            exact = self._tc_weight.shape[0] == tc.N_EXACT
+            count += tc.prewarm(self.hidden_size, self.sinkhorn_iters, exact=exact)
         return count
 
     def _single_pass_boundary(
@@ -396,7 +418,13 @@ class mHC(nn.Module):
         if not 0 < tokens <= limit or (
             capturing
             and not kernel.compiled(
-                self.hidden_size, x_prev is not None, self.sinkhorn_iters, tokens, deferred, mxfp8
+                self.hidden_size,
+                x_prev is not None,
+                self.sinkhorn_iters,
+                tokens,
+                deferred,
+                mxfp8,
+                self._boundary_weight.dtype == torch.float32,
             )
         ):
             return None
@@ -723,12 +751,15 @@ class mHC(nn.Module):
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
 
+        exact = self._tc_weight.shape[0] == tc.N_EXACT
         if self._use_tc_v2(num_tokens) and (
             not capturing
-            or tc.compiled(self.hidden_size, self.sinkhorn_iters, v2.MhcCoefficientTcV2Kernel)
+            or tc.compiled(
+                self.hidden_size, self.sinkhorn_iters, v2.MhcCoefficientTcV2Kernel, exact
+            )
         ):
             return v2.mhc_coefficients_tc_v2
-        if not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters):
+        if not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters, exact=exact):
             return tc.mhc_coefficients_tc
         return None
 
@@ -774,7 +805,11 @@ class mHC(nn.Module):
         if self._coeff_counters is None:
             return False
         kernel = _boundary_kernel(self._coeff_counters.device, self.hidden_size)
-        return not capturing or kernel.coefficients_compiled(self.hidden_size, self.sinkhorn_iters)
+        return not capturing or kernel.coefficients_compiled(
+            self.hidden_size,
+            self.sinkhorn_iters,
+            fp32=self._boundary_weight is not None and self._boundary_weight.dtype == torch.float32,
+        )
 
     def _small_coefficients_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows as one small-batch launch
@@ -1396,7 +1431,7 @@ class mHC(nn.Module):
         residual_flat = residual.view(-1, n, hidden)
         B = residual_flat.shape[0]
 
-        if self._coeff_counters is not None and do_multi_stream():
+        if self._coeff_counters is not None and is_blackwell_datacenter() and do_multi_stream():
             from .mhc_lowm import LOWM_MAX_TOKENS, mhc_post_update, split_max_tokens
 
             # Decode batches that take split boundaries above low M: one CuTe DSL launch, the same

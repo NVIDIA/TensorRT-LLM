@@ -1,0 +1,1784 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""ModelingV2 target: deepseek-v4.1-flash-nvfp4 / sm_107 / dep2, the context servers of SM107 disaggregated serving.
+
+Two ranks with attention DP: the attention block is replicated, the experts and the Engram tables are split two ways
+and the experts exchange rows over the NVLink one-sided all-to-all. Context steps with a bounded decoder replay plan run
+from the breakable two-pass CUDA graphs of `prefill_graphs.py`.
+"""
+
+import contextlib
+import dataclasses
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+from transformers import PretrainedConfig
+
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather as cat_allgather
+from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import (
+    reducescatter as cat_reducescatter,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.image_input import (
+    refuse_image_request,
+    refuse_image_step,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_decoder_replay import (
+    csa2_complete_encoder_replay,
+    csa2_encoder_recovery,
+    csa2_encoder_replay_tokens,
+    csa2_replay_plan,
+    csa2_replay_policy,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+    csa2_mxfp8_gemm_prewarm,
+    mxfp8_swizzled_scales,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
+    csa2_rope_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+    csa2_stock_rope_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.comm.engine_comm import (
+    engine_allgather,
+    engine_alltoallv_tokens,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.embedding.token_embedding import (
+    token_embedding,
+    token_embedding_create,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_history_slots import (
+    EngramHistorySlots,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
+    engram_lookup_packed,
+    engram_packed_projection,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_table.table import (
+    ShardedFp8MultiHeadEmbedding,
+    engram_table_mxfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
+    MoeKernel,
+    cute_dsl_moe_nvfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (
+    dsv4_route,
+    dsv4_route_nvfp4_quant,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_router_gemm_topk import (
+    dsv4_router_gemm_topk,
+    dsv4_router_gemm_topk_min_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (
+    megamoe_slot_table,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_placement import (
+    megamoe_placement_register,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.moe_a2a import (
+    INVALID_EXPERT,
+    MoeA2AWorkspace,
+    moe_a2a_combine,
+    moe_a2a_combine_payload,
+    moe_a2a_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.moe_pull_combine import (
+    moe_pull_ensure_zero,
+    moe_pull_handshake,
+    moe_pull_zero_region,
+    moe_token_row_map,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (
+    MIN_ROWS as FFN_QUANT_MIN_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (
+    nvfp4_fp8_quantize,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.engram_gate import (
+    engram_gate,
+    engram_gate_kv,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
+    FFN_COPIES_MIN_ROWS,
+    hc_mega_boundary,
+    hc_mega_boundary_prewarm,
+    pulls_x,
+    quantizes_ffn,
+    takes_pulled,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_mapping import (
+    hc_post_mapping,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre import hc_pre
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_mapping import (
+    hc_pre_mapping,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pulled_post_mapping import (
+    PulledRows,
+    hc_pulled_post_mapping,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import step_hooks
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.moe.fused_moe.communication.pull_combine import (
+    PullCombineRegions,
+    PullCombineSync,
+)
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxDecoderHoldPolicy, RuntimeHooks
+from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
+from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm.bindings import internal as _tllm_internal
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.logger import logger
+
+from ..common import Fp8Rows, KvPools, text_model_config
+from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
+from ..limits import checkpoint_dir, dep2_refused, require_peer_memory
+from ..loaders import load_head
+from ..shared_expert import K32SharedExpert
+from ..swa_tables import engine_swa_tables
+from . import weights as _weights
+from .attention import StepCtx, _Attention, bf16_stand_in
+from .ops.moe.moe_a2a_push import STAGE_ROWS as _PUSH_STAGE_ROWS
+from .ops.moe.moe_a2a_push import PushDispatch, moe_a2a_push_dispatch, push_layout
+from .ops.moe.route_slots import route_slots
+from .prefill_graphs import (
+    DecoderPassGraph,
+    EncoderPassGraph,
+    PassGraphPool,
+    forks_any_size,
+    forks_in_capture,
+)
+
+_BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
+_HC_POST_MULT = 2.0  # post-mix scale of the Hyper-Connections (`post = 2 * sigmoid(.)`)
+_RING = ENGRAM_RING  # positions of history per slot (the family's ring)
+_MAX_REQS = 4096
+# rows of an eager generation step on the paged path (a CUDA-graph step: any)
+_PAGED_MAX_ROWS = 4096
+
+
+class _Engram(nn.Module):
+    """Adds a gated n-gram lookup into the residual stream (layers 1 and 14)."""
+
+    # `load` fills the pinned host table in place, which only the regular checkpoint load supports
+    _requires_regular_checkpoint_loading = True
+
+    def __init__(self, cfg, mapping, hash_index: int):
+        super().__init__()
+        self.mapping = mapping
+        self.hash_index = hash_index
+        self.hc = cfg.hc_mult
+        self.dim = cfg.hidden_size
+        self.head_dim = cfg.engram_head_dim
+        self.cfg = cfg  # the checkpoint's quantization config picks the table format at load (`engram_table_mxfp4`)
+        self.eps = cfg.rms_norm_eps
+        self.bucket_sizes = engram_buckets(cfg)[1][hash_index]
+        # The table stays FP8 as stored, in pinned host memory (see `load`).
+        self.table = None
+        self.q_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
+        self.k_weight = nn.Parameter(torch.ones(self.hc, self.dim), requires_grad=False)
+        self.qk_weight = None
+        # Side stream of the table gather's prefetch
+        self.prefetch_stream: Optional[torch.cuda.Stream] = None
+
+    def load(self, weights, prefix: str, device, share_key: Optional[str]) -> None:
+        emb = weights[prefix + "embed.weight"]
+        sc = weights[prefix + "embed.scale"]
+        # MXFP4 tables: E2M1 pairs, D / 2 bytes a row
+        mxfp4 = engram_table_mxfp4(self.cfg, prefix)
+        self.table = ShardedFp8MultiHeadEmbedding(
+            list_of_N=list(self.bucket_sizes),
+            D=self.head_dim,
+            block_size=_BLOCK,
+            dtype=torch.bfloat16,
+            tp_size=self.mapping.tp_size,
+            tp_rank=self.mapping.tp_rank,
+            share_key=share_key,
+            mxfp4=mxfp4,
+        )
+        self.table.to(
+            device
+        )  # the offsets buffer follows the model to the GPU; the host tables stay put
+        self.table.load_weights(
+            {
+                "weight": Fp8Rows(emb, torch.uint8 if mxfp4 else torch.float8_e4m3fn),
+                "scale": Fp8Rows(sc, torch.float8_e8m0fnu),
+            }
+        )
+        w = weights[prefix + "wkv.weight"].to(device)
+        block_sc = weights[prefix + "wkv.scale"].to(device)
+        # the checkpoint's E4M3 WKV, its 32-row scale tiles expanded per row (bytes unchanged)
+        sc = block_sc.view(torch.uint8) if block_sc.dtype != torch.uint8 else block_sc
+        self.wkv_q = w.view(torch.float8_e4m3fn).contiguous()
+        self.wkv_s = sc.repeat_interleave(32, 0)[: w.shape[0]].contiguous()
+        self.wkv_sw = mxfp8_swizzled_scales(self.wkv_s)
+        self.wkv_alpha = torch.ones(1, dtype=torch.float32, device=device)
+        self.q_weight.data.copy_(weights[prefix + "q_weight"])
+        self.k_weight.data.copy_(weights[prefix + "k_weight"])
+        # the gate kernel's cached q_weight * k_weight
+        self.qk_weight = (self.q_weight.float() * self.k_weight.float()).contiguous()
+
+    def forward(
+        self, x: torch.Tensor, ids: torch.Tensor, all_rank_num_tokens, live=None
+    ) -> torch.Tensor:
+        """x [n, hc, d]; ids [n, cols] -> x + gate * value. `live`: the pass graph replay's `PassLive` this break runs
+        in (None outside a replay)."""
+        sizes = all_rank_num_tokens
+        # this rank's heads of every token as packed MXFP8 rows (in a replay `prefetch` gathered them already)
+        rows = self._take_prefetch(live)
+        if rows is None:
+            rows = self._gather_rows(engine_allgather(ids, self.mapping, 0, sizes))
+        kv = engram_packed_projection(
+            self._shards(rows, sizes),
+            self.wkv_q,
+            self.wkv_s,
+            self.wkv_sw,
+            self.wkv_alpha,
+        )
+        return self._gate(x, kv)
+
+    def _gather_rows(self, gathered: torch.Tensor) -> torch.Tensor:
+        """This rank's heads of every gathered token as packed MXFP8 rows (the table's UVA gather)."""
+        weight, scale = self.table.storage()
+        return engram_lookup_packed(
+            weight.view(torch.uint8), scale.view(torch.uint8), gathered, self.table.offsets,
+            head_start=self.table.head_start, local_heads=self.table.num_local_heads,
+            block_size=self.table.block_size, num_ctas=_ENGRAM_CTAS, mxfp4=self.table.mxfp4,
+        )  # fmt: skip
+
+    def _shards(self, rows: torch.Tensor, sizes) -> torch.Tensor:
+        """`[ws, n, row_bytes]`: every head shard's rows of this rank's `n` tokens, received by an all-to-all."""
+        counts = [int(c) for c in sizes]
+        return engine_alltoallv_tokens(
+            rows, counts, list(self.mapping.tp_group), self.mapping.tp_rank
+        )
+
+    def prefetch(self, live) -> None:
+        """From the previous layer's attention break in a pass graph replay: gather the table rows on `prefetch_stream`
+        into the replay's `live`, where this layer's engram break takes them (`_take_prefetch`)."""
+        if live.counts is None or self.prefetch_stream is None:
+            return
+        ids = live.engram_ids[: live.rows, self.hash_index]
+        gathered = engine_allgather(ids, self.mapping, 0, live.counts)
+        side = self.prefetch_stream
+        side.wait_stream(torch.cuda.current_stream())
+        gathered.record_stream(side)
+        with torch.cuda.stream(side):
+            rows = self._gather_rows(gathered)
+            event = torch.cuda.Event()
+            event.record()
+        rows.record_stream(torch.cuda.current_stream())
+        live.engram_rows[self.hash_index] = (event, rows)
+
+    def _take_prefetch(self, live) -> Optional[torch.Tensor]:
+        """The rows `prefetch` gathered in this replay, joined into the current stream; None without a prefetch."""
+        pre = None if live is None else live.engram_rows.pop(self.hash_index, None)
+        if pre is None:
+            return None
+        event, rows = pre
+        torch.cuda.current_stream().wait_event(event)
+        return rows
+
+    def _gate(self, x: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """x + gate * value from the fused k | v projection (stock's gate kernel when the stream is contiguous)."""
+        if x.is_contiguous() and kv.is_contiguous():
+            return engram_gate_kv(x, kv, self.q_weight, self.k_weight, self.qk_weight, self.eps)
+        key, value = torch.split(kv, [self.hc * self.dim, self.dim], dim=-1)
+        return engram_gate(
+            x,
+            key.unflatten(-1, (self.hc, self.dim)),
+            value,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            None,
+        )
+
+
+_ENGRAM_CTAS = 132  # CTAs of the packed table gather
+
+_SF_VEC = 16
+# Rows of an expert call from which the grouped GEMMs take 256-row 2-CTA tiles, the faster tile there
+_MOE_TILE256_MIN_ROWS = 12288  # 12K
+# Rows of a rank's step from which the shared expert overlaps the routed experts on a side stream
+_SHARED_OVERLAP_MIN_ROWS = 12288  # 12K
+# Those steps fork onto the highest-priority stream, so the shared expert's CTAs run beside the dispatch's
+_SE_PRIORITY = -(1 << 6)  # mapped to the device's highest priority
+
+
+def _priority_stream() -> torch.cuda.Stream:
+    """The highest-priority side stream for the encoder pass's shared expert, built at load."""
+    stream = torch.cuda.Stream(priority=_SE_PRIORITY)
+    logger.info(
+        f"dep2 shared expert: steps from {_SHARED_OVERLAP_MIN_ROWS} rows fork onto a priority {stream.priority} side "
+        "stream (SM107; the default-priority one keeps the smaller steps' forks)"
+    )
+    return stream
+
+
+# From this many rows the attention boundary also writes the q_a | kv GEMM's MXFP8 input; below it the store costs more.
+_BOUNDARY_MXFP8_MIN_ROWS = 8192  # 8K
+# Rows of the busiest rank from which the combine pulls the peer's partials (`_pull_combine`)
+_PULL_COMBINE_MIN_ROWS = 1024  # 1K
+# SM107 EP2 fence steps of this many rows of the busiest rank dispatch in tiles; below it one CTA per token is as fast.
+_PUSH_DISPATCH_MIN_ROWS = 8192  # 8K
+
+
+def _engage_push_dispatch(cfg, layers, a2a: MoeA2AWorkspace) -> None:
+    """SM107 EP2: large fence steps dispatch in tiles (`moe_a2a_push_dispatch`), compiled here because an encoder pass
+    graph captures the dispatch."""
+    from .kernels import moe_a2a_push as push_kernel
+
+    h, k = cfg.hidden_size, cfg.num_experts_per_tok
+    row_bytes = (h // 2, h // _SF_VEC, 4 * k, 4 * k)
+    push_kernel.prewarm(row_bytes, k, _PUSH_STAGE_ROWS)
+    push = PushDispatch(push_layout(a2a.metainfo), _PUSH_DISPATCH_MIN_ROWS)
+    for layer in layers:
+        layer.moe.push = push
+    logger.info(
+        f"DeepSeek-V4.1 dep2 experts dispatch steps from {_PUSH_DISPATCH_MIN_ROWS} rows of the busiest rank in "
+        "128-token tiles (SM107)"
+    )
+
+
+class _Moe(nn.Module):
+    """Routed experts on the NVFP4 CuTe-DSL grouped GEMMs, split `moe_ep_size` ways; the ranks' tokens travel over the
+    all-to-all (a step wider than its workspace: all-gather, experts, reduce-scatter)."""
+
+    def __init__(
+        self,
+        cfg,
+        mapping,
+        aux_stream: torch.cuda.Stream,
+        *,
+        kernel: MoeKernel,
+        layer_idx: int,
+        priority_stream: torch.cuda.Stream,
+    ):
+        super().__init__()
+        self.cfg, self.topk = cfg, cfg.num_experts_per_tok
+        self.kernel = kernel
+        # The EP2 pull combine's handshake and regions, and this layer's region parity (set by `_build_a2a`)
+        self.pull_sync: Optional[PullCombineSync] = None
+        self.pull_regions: Optional[PullCombineRegions] = None
+        # the partials at their tokens' rows (set by `ModelingV2Core._build_a2a`)
+        self.token_rows = False
+        self.parity = layer_idx % 2
+        # the shared expert's side stream of the steps that overlap it with the routed experts (`_fork_shared`)
+        self.aux_stream = aux_stream
+        # the large steps' fork stream (see `_priority_stream`)
+        self.priority_stream = priority_stream
+        self._routed_event, self._shared_event = torch.cuda.Event(), torch.cuda.Event()
+        self._forked = None
+        self.a2a: Optional[MoeA2AWorkspace] = (
+            None  # the target's shared all-to-all workspace (`ModelingV2Core`)
+        )
+        self.group = list(range(mapping.world_size))
+        self.local = cfg.n_routed_experts // mapping.moe_ep_size
+        self.offset = mapping.moe_ep_rank * self.local
+        self.inter_t = _weights.padded_inter(cfg.moe_intermediate_size)
+        h, e, i = cfg.hidden_size, self.local, self.inter_t
+        f8, u8, f32 = torch.float8_e4m3fn, torch.uint8, torch.float32
+
+        def buf(*shape, dtype):
+            return nn.Parameter(torch.empty(*shape, dtype=dtype), requires_grad=False)
+
+        self.gate_weight = buf(cfg.n_routed_experts, h, dtype=torch.bfloat16)
+        self.gate_bias = buf(cfg.n_routed_experts, dtype=f32)
+        self.fc1_w = buf(e, 2 * i, h // 2, dtype=u8)
+        self.fc1_s = buf(e, 2 * i, h // _SF_VEC, dtype=f8)
+        self.fc2_w = buf(e, h, i // 2, dtype=u8)
+        self.fc2_s = buf(e, h, i // _SF_VEC, dtype=f8)
+        self.o1_gate = buf(e, dtype=f32)
+        self.g1 = buf(1, dtype=f32)
+        # the CuTe-DSL grouped GEMMs read fp32 routing weights
+        self.weights_dtype = torch.float32
+        # From this many quantized rows the router GEMM also routes (`dsv4_router_gemm_topk`); None: never.
+        self.router_in_gemm_rows = dsv4_router_gemm_topk_min_rows(
+            h, cfg.n_routed_experts, self.topk
+        )
+        # FC2's dequant scalars and the FC1 output's NVFP4 global scale (one for every expert)
+        self.fc2_alpha = buf(e, dtype=f32)
+        self.fc2_global = buf(1, dtype=f32)
+        self.placement = None
+        self.register_buffer("expert_to_slot", None, persistent=False)
+        # the tiled fence dispatch where `ModelingV2Core._build_a2a` engages it (`PushDispatch`), else None
+        self.push = None
+
+    def register_placement(self) -> None:
+        """Give the engine every per-expert operand in the grouped GEMM layout."""
+        experts = self.cfg.n_routed_experts
+        self.placement = megamoe_placement_register(
+            self,
+            experts,
+            self.topk,
+            self.local,
+            range(experts),
+            self._placement_changed,
+            slot_names={
+                "w3_w1_weight": "fc1_w",
+                "w3_w1_weight_scale": "fc1_s",
+                "w2_weight": "fc2_w",
+                "w2_weight_scale": "fc2_s",
+                "fc31_alpha": "o1_gate",
+                "fc2_alpha": "fc2_alpha",
+            },
+        )
+        if self.placement is None:
+            raise RuntimeError("DEP2 could not register its routed experts for warmup placement")
+
+    def _placement_changed(self, assignments: list[int]) -> None:
+        """Update the inverse permutation in place after the controller moves all six operands."""
+        experts = self.cfg.n_routed_experts
+        if sorted(assignments) != list(range(experts)):
+            raise ValueError("DEP2 requires one copy of each expert")
+        table = megamoe_slot_table(assignments, experts, 0, device="cpu")
+        if self.expert_to_slot is None:
+            self.expert_to_slot = table.to(self.fc1_w.device)
+        else:
+            self.expert_to_slot.copy_(table)
+
+    def _route_quant(self, x: torch.Tensor, pre=None, unrouted=None):
+        """Routing and the NVFP4 quantization of `x`'s rows, one launch: (ids, weights, x_fp4, x_sf). `pre`: `x`
+        already quantized (x_fp4, x_sf), as the FFN boundary's `nvfp4_fp8_quantize` hands it; routing alone then."""
+        scale, wdt = self.cfg.routed_scaling_factor, self.weights_dtype
+        rows = self.router_in_gemm_rows
+        if pre is not None and rows is not None and x.shape[0] >= rows:
+            # the router GEMM routes in its epilogue (the ids and weights `dsv4_route` gives) and keeps no logits
+            logits = None
+            ids, weights = dsv4_router_gemm_topk(
+                x, self.gate_weight, self.gate_bias, self.topk, scale
+            )
+            routed = (ids, weights, *pre)
+        else:
+            logits = cublas_mm(x, self.gate_weight.t(), None, torch.float32)
+            if pre is not None:
+                routed = (
+                    *dsv4_route(logits, self.gate_bias, self.topk, scale, x.shape[1], wdt),
+                    *pre,
+                )
+            else:
+                routed = dsv4_route_nvfp4_quant(
+                    logits, self.gate_bias, x, self.g1, self.topk, scale, wdt
+                )
+        if self.placement is None:
+            return routed
+        ids, weights, data, scales = routed
+        if unrouted is not None:
+            ids = torch.where(unrouted, INVALID_EXPERT, ids)
+        # without logits every row counts but the -1 ids of the padding rows (`unrouted`)
+        slots = route_slots(ids, logits, self.expert_to_slot, self.placement.counters())
+        return slots, weights, data, scales
+
+    def _run_experts(
+        self, ids, w, xq, xsf, out=None, zeroed: bool = False, row_map=None
+    ) -> torch.Tensor:
+        """The routed experts over routed, quantized rows (this rank's partial sum) into `out`, which comes `zeroed`;
+        `row_map`: the row of `out` each row goes to (fused FC12)."""
+        return cute_dsl_moe_nvfp4(
+            xq, xsf, ids, w, self.fc1_w, self.fc1_s, self.fc2_w, self.fc2_s, self.o1_gate, self.fc2_alpha,
+            self.fc2_global, self.cfg.swiglu_limit, self.cfg.n_routed_experts, self.offset, out,
+            256 if ids.shape[0] >= _MOE_TILE256_MIN_ROWS else 128,
+            kernel=self.kernel, zeroed=zeroed, row_map=row_map,
+        )  # fmt: skip
+
+    def _fork_stream(self, rows: int) -> torch.cuda.Stream:
+        """The fork stream of a `rows`-row step: the priority one from `_SHARED_OVERLAP_MIN_ROWS` rows, else the
+        default. Each fork waits on a main-stream event, so a fork's output block is reused only after its add."""
+        return self.priority_stream if rows >= _SHARED_OVERLAP_MIN_ROWS else self.aux_stream
+
+    def _fork_shared(self, x: torch.Tensor, shared):
+        """Start `shared(x)` on the side stream after what the current stream has issued (the routing)."""
+        main = torch.cuda.current_stream()
+        self._routed_event.record(main)
+        side = self._fork_stream(x.shape[0])
+        with torch.cuda.stream(side):
+            self._routed_event.wait()
+            # no `x.record_stream`: `x` stays referenced until `_join_shared` (a recorded stream holds its block longer)
+            out = shared(x)
+            self._shared_event.record()
+        # no `out.record_stream`: the side stream reuses `out`'s block only after the next fork's wait for the add
+        self._forked = out
+        return out
+
+    def _join_shared(self, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """`out`, after the side stream produced it when it is the forked shared output."""
+        if out is not None and out is self._forked:
+            self._shared_event.wait(torch.cuda.current_stream())
+            self._forked = None
+        return out
+
+    def _forward_a2a(
+        self,
+        x: torch.Tensor,
+        counts,
+        addend: Optional[torch.Tensor],
+        shared=None,
+        pre=None,
+        unrouted: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Route and quantize this rank's rows, dispatch them, run this rank's experts into the combine region and
+        combine the partial sums back; a rank without rows dispatches one row routed nowhere."""
+        a, n, h = self.a2a, x.shape[0], self.cfg.hidden_size
+        rows = max(max(1, int(c)) for c in counts)
+        if n:
+            ids, w, xq, xsf = self._route_quant(x, pre, unrouted)
+            # a pass graph's padding rows go to no expert
+            if unrouted is not None and self.placement is None:
+                ids = torch.where(unrouted, INVALID_EXPERT, ids)
+            if shared is not None:  # passed only when the step forks (see `forward`)
+                addend = self._fork_shared(x, shared)
+        else:
+            ids = torch.full((1, self.topk), INVALID_EXPERT, dtype=torch.int32, device=x.device)
+            w = torch.zeros(1, self.topk, dtype=self.weights_dtype, device=x.device)
+            xq = torch.zeros(1, h // 2, dtype=torch.uint8, device=x.device)
+            xsf = torch.zeros(1, h // _SF_VEC, dtype=torch.uint8, device=x.device)
+        payloads = [t.contiguous() for t in (xq.view(torch.uint8), xsf.view(torch.uint8), ids, w)]
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import _TIMEOUT_PROXY
+
+        (rq, rsf, rids, rw), offset = moe_a2a_push_dispatch(
+            payloads[2], payloads, 2, a.workspace, a.metainfo, rows, a.ep_rank, a.ep_size,
+            self.cfg.n_routed_experts, a.sentinel_max_rows, self.push, _TIMEOUT_PROXY.handshake_timeout_seconds(),
+        )  # fmt: skip
+        region = moe_a2a_combine_payload(a.workspace, a.metainfo, a.ep_rank, a.ep_size, rows, h)
+        # (rank-shared inputs only: every rank takes the same combine)
+        if (
+            self.pull_sync is not None
+            and _PULL_COMBINE_MIN_ROWS <= rows <= a.max_rows
+            and rows > a.sentinel_max_rows
+        ):
+            # the layer parity's region, zeroed here only where the previous layer's pull did not zero it
+            p = self.parity
+            if p:
+                region = self.pull_regions.region(a.ep_rank)[: region.numel() * 2]
+                region = region.view(torch.bfloat16).view(a.ep_size * rows, h)
+            moe_pull_ensure_zero(self.pull_regions, p, region.view(torch.uint8).view(-1))
+            from tensorrt_llm._torch.autotuner import AutoTuner
+
+            # a warm-up's autotuning profiles the experts on this region more than once: they zero it themselves
+            tuning = AutoTuner.get().is_tuning_mode
+            row_map = None
+            if self.token_rows and not tuning:
+                # both ranks' routes are complete: the dispatch waited for the peer's completion flag
+                row_map = moe_token_row_map(
+                    self._routes(a.ep_rank, payloads[2].shape[0]),
+                    self._routes(1 - a.ep_rank, int(counts[1 - a.ep_rank])),
+                    a.ep_rank,
+                    rows,
+                )
+            partial = self._run_experts(
+                rids, rw, rq, rsf, region, zeroed=not tuning, row_map=row_map
+            )
+            return self._pull_combine(
+                partial, n, rows, offset, addend, p, token_rows=row_map is not None
+            )
+        # the experts write the workspace's region after their own memset
+        self.pull_regions.invalidate(0)
+        partial = self._run_experts(rids, rw, rq, rsf, region)
+        out = moe_a2a_combine(
+            partial,
+            max(n, 1),
+            a.workspace,
+            a.metainfo,
+            rows,
+            a.ep_rank,
+            a.ep_size,
+            self.topk,
+            offset,
+            a.sentinel_max_rows,
+            True,
+        )
+        out = out if n else out[:0]
+        return out if addend is None else out + self._join_shared(addend)
+
+    def _routes(self, rank: int, num_tokens: int):
+        """`rank`'s dispatch routes of its `num_tokens` tokens: target ranks and send indices, each `[num_tokens,
+        top_k]` int32 in its workspace (the peer's over NVLink), as stock's `NVLinkOneSided._routes`."""
+        a, thop = self.a2a, _tllm_internal.thop
+        views = []
+        for which in (
+            thop.MOE_A2A_TOPK_TARGET_RANKS_OFFSET_INDEX,
+            thop.MOE_A2A_TOPK_TARGET_INDICES_OFFSET_INDEX,
+        ):
+            start = int(a.metainfo[int(which)])
+            words = a.workspace[rank, start : start + num_tokens * self.topk * 4].view(torch.int32)
+            views.append(words.view(num_tokens, self.topk))
+        return views[0], views[1]
+
+    def _pull_combine(
+        self,
+        partial: torch.Tensor,
+        n: int,
+        rows: int,
+        offset: int,
+        addend: Optional[torch.Tensor],
+        parity: int,
+        token_rows: bool = False,
+    ):
+        """Stock's `NVLinkOneSided._combine_pull` on this target's workspace; the sum, the shared expert's output and
+        the other region's zeroing are left to the consumer (`PulledRows`). Every rank handshakes, even without rows."""
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import _TIMEOUT_PROXY
+
+        a, h = self.a2a, partial.shape[-1]
+        thop = _tllm_internal.thop
+        ws, meta, rank = a.workspace, a.metainfo, a.ep_rank
+        nbytes = a.ep_size * rows * h * partial.element_size()
+        regions = self.pull_regions
+
+        def region_bytes(r: int, i: int) -> torch.Tensor:
+            return regions.region(r)[:nbytes] if i else ws[r, offset : offset + nbytes]
+
+        # The handshake also takes the native prepare-combine's round step, which keeps later native rounds in parity.
+        flag = int(meta[int(thop.MOE_A2A_FLAG_VAL_OFFSET_INDEX)])
+        moe_pull_handshake(
+            self.pull_sync,
+            _TIMEOUT_PROXY.handshake_timeout_seconds(),
+            ws[rank, flag : flag + 4].view(torch.int32),
+        )
+        addend = self._join_shared(addend)
+        # The handshake orders this after the peer's FC2 of this layer, which follows its pull of the previous layer.
+        zero = region_bytes(rank, 1 - parity)
+        zeroed = regions.zeroed[1 - parity : 2 - parity]
+        if n == 0:
+            # this rank zeroes nothing: its next layer's `ensure_zero` does
+            regions.invalidate(1 - parity)
+            out = partial.new_empty(0, h)
+            return out if addend is None else addend[:0]
+        peer = region_bytes(1 - rank, parity).view(partial.dtype).view(a.ep_size, rows, h)
+        if token_rows:
+            # this rank's tokens' partials are the first rows of its block on both ranks (zero where none)
+            return PulledRows(
+                partial.view(a.ep_size, rows, h)[rank, :n], peer[rank, :n], None, None, rank,
+                None if addend is None else addend.contiguous(), n, zero, zeroed,
+            )  # fmt: skip
+        target = []
+        for which in (
+            thop.MOE_A2A_TOPK_TARGET_RANKS_OFFSET_INDEX,
+            thop.MOE_A2A_TOPK_TARGET_INDICES_OFFSET_INDEX,
+        ):
+            start = int(meta[int(which)])
+            target.append(
+                ws[rank, start : start + n * self.topk * 4].view(torch.int32).view(n, self.topk)
+            )
+        # the consumer sums the partials (valid until this rank's next dispatch): `_rows` / `_post`
+        return PulledRows(
+            partial.view(a.ep_size, rows, h)[rank], peer[rank], target[0], target[1], rank,
+            None if addend is None else addend.contiguous(), n, zero, zeroed,
+        )  # fmt: skip
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens,
+        addend: Optional[torch.Tensor] = None,
+        shared=None,
+        pre=None,
+        unrouted: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The routed experts' output plus the shared expert's: `addend`, else `shared(x)` (overlapped on large steps).
+        `pre`: `x` already quantized to NVFP4 (x_fp4, x_sf)."""
+        top = max(int(c) for c in all_rank_num_tokens)
+        if top == 0 and shared is not None:
+            addend, shared = shared(x), None
+        if top == 0:
+            out = x.new_empty(0, x.shape[-1])
+            return out if addend is None else out + addend
+        # every rank sees the same counts, so every rank takes the same path
+        if top <= self.a2a.max_rows:
+            # MV2-EXCEPTION(target): whether this step is being captured (an eager step, or a pass graph's capture) is
+            # the step's input; a capture forks the shared expert only where the pass graphs fork (`forks_in_capture`).
+            capturing = torch.cuda.is_current_stream_capturing()
+            fork = (
+                shared is not None
+                and (
+                    x.shape[0] >= _SHARED_OVERLAP_MIN_ROWS
+                    # a pass graph that forks at any row count (the SM107 decoder pass, `forks_any_size`)
+                    or (capturing and forks_any_size())
+                )
+                and (not capturing or forks_in_capture())
+            )
+            if shared is not None and not fork:
+                addend, shared = shared(x), None
+            return self._forward_a2a(x, all_rank_num_tokens, addend, shared, pre, unrouted)
+        # a step of more rows per rank than the workspace holds: the all-gather / reduce-scatter
+        if shared is not None:
+            addend = shared(x)
+        routed = self._forward_collectives(x, all_rank_num_tokens, pre, unrouted)
+        return routed if addend is None else routed + addend
+
+    def _forward_collectives(
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens,
+        pre=None,
+        unrouted=None,
+    ) -> torch.Tensor:
+        # each rank routes and quantizes its own rows; every rank runs its experts over all ranks' quantized rows
+        n = x.shape[0]
+        rows = max(int(c) for c in all_rank_num_tokens)
+        xp = x if rows == n else F.pad(x, [0, 0, 0, rows - n])
+        if self.placement is not None and rows > n:
+            if unrouted is None:
+                unrouted = torch.arange(rows, device=x.device)[:, None] >= n
+            else:
+                unrouted = F.pad(unrouted, (0, 0, 0, rows - n), value=True)
+        rq = self._route_quant(xp, pre if rows == n else None, unrouted)
+        gathered = [cat_allgather(t.contiguous(), None, self.group) for t in rq]
+        routed = cat_reducescatter(self._run_experts(*gathered), None, self.group)
+        return routed if rows == n else torch.split(routed, [n, rows - n], dim=0)[0]
+
+
+@dataclass
+class _LayerContext(StepCtx):
+    """Carry the draft capture destination and the source rows for this pass."""
+
+    spec_metadata: Optional[DSparkSpecMetadata] = None
+    capture_rows: Optional[torch.Tensor] = None
+
+    def capture(self, layer_idx: int, residual: torch.Tensor) -> None:
+        spec = self.spec_metadata
+        if spec is not None and spec.is_layer_capture(layer_idx):
+            spec.maybe_capture_hidden_states(
+                layer_idx, residual.flatten(1), row_indices=self.capture_rows
+            )
+
+
+class _Layer(nn.Module):
+    def __init__(
+        self,
+        model_config: ModelConfig,
+        layer_idx: int,
+        aux_stream_dict,
+        engram_slot,
+        priority_stream: torch.cuda.Stream,
+    ):
+        super().__init__()
+        cfg = model_config.pretrained_config
+        self.layer_idx = layer_idx
+        self.mapping = model_config.mapping
+        self.dim = cfg.hidden_size
+        self.hc = cfg.hc_mult
+        self.sinkhorn = cfg.hc_sinkhorn_iters
+        self.hc_eps = cfg.hc_eps
+        self.norm_eps = cfg.rms_norm_eps
+
+        self.attn = _Attention(cfg, layer_idx, self.mapping)
+        sparse = getattr(model_config, "sparse_attention_config", None)
+        self.attn.heuristic_topk = bool(getattr(sparse, "enable_heuristic_topk", False))
+        self.attn.prefill_self_sampling = bool(getattr(sparse, "use_self_sampling_topk", True))
+        self.attn_norm = nn.Parameter(
+            torch.ones(self.dim, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.ffn_norm = nn.Parameter(
+            torch.ones(self.dim, dtype=torch.bfloat16), requires_grad=False
+        )
+        mix = (2 + self.hc) * self.hc
+        for n in ("attn", "ffn"):
+            setattr(
+                self,
+                f"hc_{n}_fn",
+                nn.Parameter(torch.empty(mix, self.hc * self.dim), requires_grad=False),
+            )
+            setattr(self, f"hc_{n}_base", nn.Parameter(torch.empty(mix), requires_grad=False))
+            setattr(self, f"hc_{n}_scale", nn.Parameter(torch.empty(3), requires_grad=False))
+        kernel = (
+            MoeKernel.RUBIN_FC12 if model_config.moe_backend == "CUTEDSL_FC12" else MoeKernel.RUBIN
+        )
+        self.moe = _Moe(
+            cfg,
+            self.mapping,
+            aux_stream_dict[AuxStreamType.MoeShared],
+            kernel=kernel,
+            layer_idx=layer_idx,
+            priority_stream=priority_stream,
+        )
+        if model_config.moe_load_balancer is not None:
+            self.moe.register_placement()
+        self.shared = K32SharedExpert(self.dim, cfg.moe_intermediate_size, cfg.swiglu_limit)
+        self.engram = _Engram(cfg, self.mapping, engram_slot) if engram_slot is not None else None
+        # whether steps from `FFN_COPIES_MIN_ROWS` rows take the FFN input's NVFP4 / FP8 copies from the boundary
+        self._ffn_copies = quantizes_ffn()
+        # The next layer's engram, whose table gather runs beside this layer's attention in a pass graph
+        self._next_engram: Optional[_Engram] = None
+        # Side stream that zeroes a pull combine's other region beside this layer's attention
+        self._zero_stream: Optional[torch.cuda.Stream] = None
+
+    def _ffn(
+        self,
+        x: torch.Tensor,
+        all_rank_num_tokens,
+        unrouted: Optional[torch.Tensor] = None,
+        quantized: Optional[tuple] = None,
+    ) -> torch.Tensor:
+        # MV2-EXCEPTION(target): `ready` is "not being captured, or already compiled": whether this step is captured is
+        # its input, and a capture cannot compile the kernel (its first eager call does).
+        if quantized is not None or (
+            x.shape[0] >= FFN_QUANT_MIN_ROWS and nvfp4_fp8_quantize.ready(x.shape[1])
+        ):
+            # one quantization for both consumers: NVFP4 for the routed experts, FP8 1x128 for the shared expert
+            fp4, sf, a, a_sf = (
+                quantized if quantized is not None else nvfp4_fp8_quantize(x, self.moe.g1)
+            )
+
+            # may run on the MoE's side stream: the closure keeps `a` / `a_sf` alive until the MoE joins it
+            def shared(_x):
+                return self.shared.forward_fp8(a, a_sf)
+
+            return self.moe(x, all_rank_num_tokens, shared=shared, pre=(fp4, sf), unrouted=unrouted)
+        return self.moe(x, all_rank_num_tokens, shared=self.shared, unrouted=unrouted)
+
+    def _boundary(
+        self,
+        which: str,
+        h,
+        residual,
+        post,
+        comb,
+        pre_mix,
+        mxfp8: bool = False,
+        nvfp4=None,
+        bf16: bool = True,
+    ):
+        """The previous sub-layer's post update and this one's mixes, collapse and norm: one `mega_mhc` launch for large
+        steps, else two. -> (residual, pre, post, comb, input[, the launch's MXFP8 input or FFN copies, else None])."""
+        fn, scale, base = (getattr(self, f"hc_{which}_{k}") for k in ("fn", "scale", "base"))
+        norm = self.attn_norm if which == "attn" else self.ffn_norm
+        args = (self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT)
+        # MV2-EXCEPTION(target): `available` reads this step's row count and whether it is captured on a stream the
+        # kernel already ran on (or runs under the autotuner's tuning pass): step input, so it stays per call.
+        if hc_mega_boundary.available(residual.shape[0], self.dim):
+            # token-row partials go to the kernel as they are (its pulled X); any other pull is summed first
+            x_prev = h if takes_pulled(h) else _rows(h)
+            return hc_mega_boundary(
+                x_prev, residual, post, comb, pre_mix, fn, scale, base, norm, *args, mxfp8=mxfp8,
+                nvfp4=nvfp4, bf16=bf16 or not mxfp8,
+            )  # fmt: skip
+        x = _post(h, residual, post, comb)
+        out = (x, *hc_pre_mapping(x, pre_mix, fn, scale, base, norm, *args))
+        return out + (None,) if mxfp8 else out
+
+    def publish_global(self, x, pre_mix, ctx) -> None:
+        """Bounded-replay boundary (the last unpooled KV owner): publish the compressed KV and index-key rows
+        of every row of the step, before the rows are narrowed to the final window."""
+        h = hc_pre_mapping(
+            x, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm,
+            self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT,
+        )[3]  # fmt: skip
+        self.attn.publish_global(h, ctx)
+
+    def idle(self, counts) -> None:
+        """A rank with no rows in the decoder half still joins the experts' collectives of its peers."""
+        self.moe(self.attn_norm.new_empty(0, self.dim), counts)
+
+    def _detach_zero(self, pending, live):
+        """The zeroing that consuming `pending` would launch, detached for `_zero_fork` as `(zero, zeroed)`; None
+        without anything to zero, when tuning, or under a capture other than a pass graph's."""
+        if pending is None:
+            return None
+        h = pending[0]
+        if not isinstance(h, PulledRows) or h.zero is None:
+            return None
+        from tensorrt_llm._torch.autotuner import AutoTuner
+
+        if AutoTuner.get().is_tuning_mode or (
+            live is None and torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        job = (h.zero, h.zeroed)
+        h.zero = h.zeroed = None
+        return job
+
+    def _zero_fork(self, job):
+        """Eager: `moe_pull_zero_region(*job)` on the side stream behind what the current stream issued (the
+        handshake that lets this rank zero the region, and the boundary) -> its event, or None."""
+        if job is None:
+            return None
+        side = self._zero_stream
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            moe_pull_zero_region(*job)
+            event = torch.cuda.Event()
+            event.record()
+        return event
+
+    @staticmethod
+    def _zero_join(event) -> None:
+        if event is not None:
+            torch.cuda.current_stream().wait_event(event)
+
+    def _engram_live(self, x: torch.Tensor, live) -> torch.Tensor:
+        """The engram inside a pass graph: an eager break over this rank's live rows of `x`, in place (with the live
+        per-rank counts its collectives exchange); nothing during the graphs' warm runs and captures."""
+
+        def apply(states: torch.Tensor) -> None:
+            if live.counts is None:
+                return
+            rows = live.rows
+            states[:rows].copy_(
+                self.engram(
+                    states[:rows],
+                    live.engram_ids[:rows, self.engram.hash_index],
+                    live.counts,
+                    live=live,
+                )
+            )
+
+        eager_on_graph(apply)(x)
+        return x
+
+    def _attn_live(
+        self, h: torch.Tensor, residual: torch.Tensor, live, zero_job=None, h_mx=None
+    ) -> torch.Tensor:
+        """Attention in a pass graph: an eager break over this rank's live rows (stock's `_forward_live_rows`); padding
+        rows come out zero. `zero_job` runs beside it; `h_mx` is the boundary's MXFP8 input (its live prefix used)."""
+        out = torch.empty_like(h)
+
+        def attend(states: torch.Tensor, x: torch.Tensor, dest: torch.Tensor, *mx) -> None:
+            zeroing = self._zero_fork(zero_job)
+            if self._next_engram is not None:
+                self._next_engram.prefetch(live)
+            rows = live.rows
+            if rows:
+                # Read this replay's capture buffer and row map inside the attention break.
+                live.ctx.capture(self.layer_idx, x[:rows])
+                x_mx = None
+                if mx:  # the live rows' values and their 128-row scale tiles
+                    x_mx = (mx[0][:rows], mx[1][: -(-rows // 128) * 128 * (states.shape[1] // 32)])
+                got = self.attn(states[:rows], live.ctx, out=dest[:rows], x_mxfp8=x_mx)
+                if got.data_ptr() != dest.data_ptr():
+                    dest[:rows].copy_(got)
+            if rows < dest.shape[0]:
+                dest[rows:].zero_()
+            self._zero_join(zeroing)
+
+        eager_on_graph(attend)(h, residual, out, *(h_mx or ()))
+        return out
+
+    def forward(
+        self,
+        x,
+        pre_mix,
+        ctx,
+        attn_metadata,
+        engram_ids,
+        counts,
+        pending=None,
+        live=None,
+        unrouted: Optional[torch.Tensor] = None,
+    ):
+        """-> (x, next pre_mix, this layer's deferred FFN post update), applying `pending`, the previous layer's.
+        `counts`: every attention-DP rank's rows here; `live`: a pass graph replay's `PassLive`."""
+        if x.shape[0] == 0 and self.engram is None:
+            self.idle(counts)
+            return x, pre_mix, None
+        zero_job = self._detach_zero(pending, live)  # zeroed beside this layer's attention instead
+        if self.engram is not None:
+            x = resolve_hc(x, pending)  # the engram adds into the materialized residual
+            pending = None
+            if live is not None:
+                x = self._engram_live(x, live)
+            else:
+                x = self.engram(
+                    x, engram_ids[:, self.engram.hash_index], attn_metadata.all_rank_num_tokens
+                )
+        h_mx = None  # the q_a | kv GEMM's MXFP8 input, when the one-kernel boundary wrote it
+        if pending is not None:
+            # MV2-EXCEPTION(target): the step's row count picks whether the boundary also writes the GEMM's MXFP8
+            # input (always for layers that read only it); every value a consumer reads is the same bit for bit.
+            reads = self.attn.reads_bf16_input
+            mx = not reads or x.shape[0] >= _BOUNDARY_MXFP8_MIN_ROWS
+            got = self._boundary(
+                "attn", *pending[:1], x, *pending[1:], pre_mix, mxfp8=mx, bf16=reads
+            )
+            x, a_pre, a_post, a_comb, h = got[:5]
+            h_mx = got[5] if mx else None
+            if h is None:
+                h = bf16_stand_in(h_mx, self.dim)
+        else:
+            a_pre, a_post, a_comb, h = hc_pre_mapping(
+                x, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm,
+                self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT,
+            )  # fmt: skip
+        if live is None:
+            ctx.capture(self.layer_idx, x)
+            zeroing = self._zero_fork(zero_job)
+            h = self.attn(h, ctx, x_mxfp8=h_mx)
+            self._zero_join(zeroing)
+        else:
+            h = self._attn_live(h, x, live, zero_job, h_mx)
+        # the FFN's NVFP4 / FP8 1x128 copies from the boundary's launch, for the rows `_ffn` quantizes
+        g1 = self.moe.g1 if self._ffn_copies and x.shape[0] >= FFN_COPIES_MIN_ROWS else None
+        got = self._boundary("ffn", h, x, a_post, a_comb, a_pre, nvfp4=g1)
+        x, f_pre, f_post, f_comb, h = got[:5]
+        h = self._ffn(h, counts, unrouted, quantized=got[5] if len(got) > 5 else None)
+        return x, f_pre, (h, f_post, f_comb)
+
+
+def _rows(h):
+    """A sub-layer output as rows: an EP2 pull combine left to its consumer (`PulledRows`) is summed here."""
+    return h.materialize() if isinstance(h, PulledRows) else h
+
+
+def _post(h, residual: torch.Tensor, post, comb) -> torch.Tensor:
+    """`hc_post_mapping`, summing a pulled combine's partials in the same launch (`hc_pulled_post_mapping`)."""
+    if isinstance(h, PulledRows):
+        return hc_pulled_post_mapping(h, residual, post, comb)
+    return hc_post_mapping(h, residual, post, comb)
+
+
+def resolve_hc(x: torch.Tensor, pending) -> torch.Tensor:
+    """Apply a deferred FFN post update (the third output of `_Layer.forward`) to the residual `x`."""
+    return x if pending is None else _post(pending[0], x, pending[1], pending[2])
+
+
+def _h2d(a, dev) -> torch.Tensor:
+    """A host array (or CPU tensor) on `dev` through pinned memory, without waiting for the stream."""
+    t = a if isinstance(a, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(a))
+    if t.is_cuda:
+        return t
+    return maybe_pin_memory(t).to(dev, non_blocking=True)
+
+
+def _replay_policy(cfg, model_config: ModelConfig):
+    """Use the engine's bounded replay window for both attention and the embedded draft."""
+    return csa2_replay_policy(cfg, model_config, captures=True)
+
+
+class ModelingV2Core(DecoderModel):
+    # The engine never captures a whole-body prefill graph: `PrefillTarget` runs eagerly or replays the pass graphs
+    supports_prefill_cuda_graph = False
+
+    def __init__(self, model_config: ModelConfig):
+        super().__init__(model_config)
+        cfg = model_config.pretrained_config
+        self.cfg = cfg
+        self.mapping = model_config.mapping
+        self.hc = cfg.hc_mult
+        self.norm_eps = cfg.rms_norm_eps
+        # the checkpoint directory: the Engram tokenizer and the node-shared table key
+        self.checkpoint_dir = checkpoint_dir(model_config)
+        self.aux_stream_dict = {k: torch.cuda.Stream() for k in AuxStreamType}
+        priority_stream = _priority_stream()
+        self.embed_tokens = token_embedding_create(
+            cfg.vocab_size, cfg.hidden_size, torch.bfloat16, masked_kernel=True
+        )
+        slots = {lid: i for i, lid in enumerate(cfg.engram_layer_ids)}
+        self.layers = nn.ModuleList(
+            [
+                _Layer(model_config, i, self.aux_stream_dict, slots.get(i), priority_stream)
+                for i in range(cfg.num_hidden_layers)
+            ]
+        )
+        self.norm = nn.Parameter(
+            torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
+        )
+        self._a2a_rows = int(model_config.max_num_tokens)
+        self.a2a: Optional[MoeA2AWorkspace] = None  # built in `post_load` (`_build_a2a`)
+        # whether a layer's pull combine hands token-row partials to the next boundary (set by `_build_a2a`)
+        self._pulled_x = False
+        # the executor reads these names (the private decoder pages, the replay recovery)
+        self.decoder_replay_split, self.decoder_replay_window = _replay_policy(cfg, model_config)
+        self.ced_kv_precompute = self.decoder_replay_split is not None
+        self._replay_logged = False
+        # the breakable pass graphs (`_forward_bcg`) under `prefill_cuda_graph_backend: breakable` with a bounded replay
+        self._bcg = bool(model_config.extra_attrs.get("breakable_prefill_cuda_graph", False))
+        self._prefill_graph = self._bcg and self.decoder_replay_split is not None
+        # this step's Encoder recovery `(hist_end, floor)` per request row (`csa2_encoder_recovery`)
+        self._recovery = None
+        self._recovery_logged = False
+        self._enc_graph: Optional[EncoderPassGraph] = (
+            None  # breakable pass graphs (`_forward_bcg`), built on first use
+        )
+        self._dec_graph: Optional[DecoderPassGraph] = None
+        self.engram_hash: Optional[EngramHash] = None
+        # Engram look-back state: a ring of ids per request row, held until the engine releases the request
+        self.engram_slots: Optional[EngramHistorySlots] = None
+        self._prev_reqs = 0
+        self._fwd_stream: Optional[torch.cuda.Stream] = (
+            None  # the stream the forward runs on (set by the first forward)
+        )
+        # this step's SWA page tables: the engine's (`engine_swa_tables`), bound by every forward
+        self._swa_tables: Optional[torch.Tensor] = None
+        self._prefill = PrefillTarget()
+        self._decode = DecodeTarget()
+
+    def _build_a2a(self) -> MoeA2AWorkspace:
+        """The experts' all-to-all workspace shared by every layer, sized for the step's token budget, with the EP2 pull
+        combine and the tiled dispatch; collective, built once in `post_load`."""
+        m = self.mapping
+        h, k = self.cfg.hidden_size, self.cfg.num_experts_per_tok
+        rows = self._a2a_rows
+        a2a = moe_a2a_workspace(
+            m,
+            rows,
+            k,
+            [h // 2, h // _SF_VEC, 4 * k, 4 * k],
+            2 * h,
+            h,  # fp32 routing weights
+            self.cfg.n_routed_experts,
+        )
+        for layer in self.layers:
+            layer.moe.a2a = a2a
+        logger.info(
+            f"DeepSeek-V4.1 dep2 experts on the NVLink all-to-all: {rows} rows per rank, "
+            f"{a2a.workspace.shape[1] / 2**20:.0f} MiB per rank, sentinel transport up to "
+            f"{a2a.sentinel_max_rows} rows per rank"
+        )
+        # the EP2 pull combine and its second combine region (collective: two MNNVL allocations and a barrier)
+        nbytes = int(a2a.metainfo[int(_tllm_internal.thop.MOE_A2A_COMBINE_INPUT_SIZE_INDEX)])
+        sync, regions = PullCombineSync(m, m.moe_ep_rank), PullCombineRegions(m, nbytes)
+        # each pull's consumer zeroes the other region beside the next attention (`_Layer._zero_fork`)
+        zero_stream = torch.cuda.Stream()
+        for layer in self.layers:
+            layer.moe.pull_sync, layer.moe.pull_regions = sync, regions
+            layer._zero_stream = zero_stream
+        # token-row partials where the next boundary reads them itself (no Engram layer between; pulled-X FC12)
+        if pulls_x():
+            last, taken = len(self.layers) - 1, 0
+            for li, layer in enumerate(self.layers):
+                layer.moe.token_rows = (
+                    layer.moe.kernel is MoeKernel.RUBIN_FC12
+                    and li < last
+                    and self.layers[li + 1].engram is None
+                )
+                taken += layer.moe.token_rows
+            self._pulled_x = taken > 0
+            if taken:
+                logger.info(
+                    f"DeepSeek-V4.1 dep2: {taken} layers' pull combines leave token-row partials to the next "
+                    "attention boundary's one-kernel mHC (pulled X)"
+                )
+        logger.info(
+            f"DeepSeek-V4.1 dep2 experts combine by pulling the peer's partials from {_PULL_COMBINE_MIN_ROWS} "
+            f"rows of the busiest rank, alternating two zeroed combine regions (+{nbytes / 2**20:.0f} MiB of "
+            "NVLink memory per rank)"
+        )
+        if rows >= _PUSH_DISPATCH_MIN_ROWS:
+            _engage_push_dispatch(self.cfg, self.layers, a2a)
+        return a2a
+
+    # ---- weights: see weights.py ---------------------------------------------------
+    def load(self, weights: dict) -> None:
+        _weights.load(self, weights)
+
+    def post_load(self) -> None:
+        for layer in self.layers:
+            if layer.engram is not None:
+                layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
+        # In a pass graph an engram's table gather runs beside the previous layer's attention on one shared side
+        # stream, only before the bounded replay's split (the encoder pass's replays carry the engram ids).
+        split = self.decoder_replay_split
+        prefetch = None
+        for i, layer in enumerate(self.layers[1:], 1):
+            if layer.engram is not None and (split is None or i < split):
+                prefetch = prefetch or torch.cuda.Stream()
+                layer.engram.prefetch_stream = prefetch
+                self.layers[i - 1]._next_engram = layer.engram
+        logger.info(
+            "modeling_v2 deepseek_v41 engram config: "
+            + ", ".join(
+                f"{k}={getattr(self.cfg, k, '<missing>')!r}"
+                for k in (
+                    "engram_layer_ids",
+                    "engram_vocab_size",
+                    "engram_num_embeddings",
+                    "engram_max_ngram_size",
+                    "engram_n_heads",
+                    "engram_head_dim",
+                    "engram_pad_token_id",
+                    "engram_compressed_vocab_size",
+                )
+            )  # fmt: skip
+        )
+        self.engram_hash = EngramHash(self.cfg, self.checkpoint_dir, torch.device("cuda"))
+        if self.a2a is None:
+            self.a2a = self._build_a2a()
+        dev = torch.device("cuda")
+        for layer in self.layers:
+            if layer.moe.placement is not None:
+                layer.moe._placement_changed(list(range(self.cfg.n_routed_experts)))
+            layer.attn.prep_projections(dev)
+        c = self.cfg
+        rs = c.rope_scaling
+        n_pos = c.max_position_embeddings
+        # the engine's [positions, rope dims] fp32 tables (`csa2_stock_rope_table`)
+        self.rope = {
+            0: csa2_stock_rope_table(
+                csa2_rope_table(
+                    c.qk_rope_head_dim,
+                    n_pos,
+                    0,
+                    c.rope_theta,
+                    rs["factor"],
+                    rs["beta_fast"],
+                    rs["beta_slow"],
+                    dev,
+                )
+            ),
+            1: csa2_stock_rope_table(
+                csa2_rope_table(
+                    c.qk_rope_head_dim,
+                    n_pos,
+                    rs["original_max_position_embeddings"],
+                    c.compress_rope_theta,
+                    rs["factor"],
+                    rs["beta_fast"],
+                    rs["beta_slow"],
+                    dev,
+                )
+            ),
+        }
+        self.engram_slots = EngramHistorySlots(_RING, self.engram_hash.pad_id, _MAX_REQS, dev)
+
+    @property
+    def hist(self) -> torch.Tensor:
+        return self.engram_slots.hist
+
+    @property
+    def req_slot(self) -> torch.Tensor:
+        return self.engram_slots.req_slot
+
+    def release_request_state(self, request_id: int) -> None:
+        """Engine hook (completion, cancellation): the request's look-back row is free for the next request."""
+        if self.engram_slots is not None:
+            self.engram_slots.release(request_id)
+
+    def on_step(self, scheduled_requests, kvm) -> None:
+        """Engine hook, outside graph capture: give every request of the step a history slot, seeding a new request's
+        ring with its `max_n - 1` committed tokens before the step (later steps keep it on the device)."""
+        reqs = list(scheduled_requests.context_requests) + list(
+            scheduled_requests.generation_requests
+        )
+        # every request the rank can hold has a row
+        self.engram_slots.reserve(int(getattr(kvm, "max_batch_size", 0) or 0))
+        live = {r.py_request_id for r in reqs}
+        look = self.cfg.engram_max_ngram_size - 1
+        slots, seed_slot, seed_pos, seed_tok = [], [], [], []
+        for r in reqs:
+            rid = r.py_request_id
+            s, new = self.engram_slots.acquire(rid, live)
+            if new:
+                if getattr(r, "is_context_init_state", False):
+                    # an Encoder replay recomputes its historical rows first: the step starts at the replay start
+                    p0 = int(
+                        getattr(r, "context_current_position", 0)
+                    ) - csa2_encoder_replay_tokens(r)
+                else:
+                    p0 = r.get_num_tokens(0) - 1
+                # only the look-back tokens (`get_tokens` would marshal the request's whole history)
+                lo = max(0, p0 - look)
+                toks = r.get_tokens_range(0, lo, p0) if p0 > lo else []
+                for k, pos in enumerate(range(lo, p0)):
+                    seed_slot.append(s)
+                    seed_pos.append(pos % _RING)
+                    seed_tok.append(int(toks[k]))
+            slots.append(s)
+        dev = self.hist.device
+        if seed_slot:
+
+            def t(v):
+                return maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
+                    dev, non_blocking=True
+                )
+
+            self.hist[t(seed_slot), t(seed_pos)] = self.engram_hash.token_map[t(seed_tok)].to(
+                self.hist.dtype
+            )
+        n = max(len(slots), self._prev_reqs)
+        pad = np.full(n, self.engram_slots.dummy, dtype=np.int32)
+        pad[: len(slots)] = slots
+        self.req_slot[:n].copy_(maybe_pin_memory(torch.from_numpy(pad)), non_blocking=True)
+        self._prev_reqs = len(slots)
+
+    # ---- forward -------------------------------------------------------------------
+    def _select_target(self, step: "_Step", attn_metadata) -> "PrefillTarget | DecodeTarget":
+        """`DecodeTarget` for short uniform generation-only steps (any width on CUDA-graph metadata), else
+        `PrefillTarget`."""
+        graph = bool(getattr(attn_metadata, "is_cuda_graph", False))
+        decode = (
+            step.uniform
+            and getattr(attn_metadata, "num_contexts", 1) == 0
+            and (step.n <= _PAGED_MAX_ROWS or graph)
+        )
+        return self._decode if decode else self._prefill
+
+    def forward(
+        self,
+        attn_metadata,
+        input_ids=None,
+        position_ids=None,
+        inputs_embeds=None,
+        lora_params=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if lora_params is not None:  # as the built-in model's attention: no LoRA
+            raise NotImplementedError("the DeepSeek-V4.1 modeling_v2 targets do not implement LoRA")
+        # Encoder recovery: a resumed request recomputes its last Encoder rows; the plan is consumed after the forward
+        requests = kwargs.pop("context_requests", None)
+        spec = kwargs.get("spec_metadata")
+        if isinstance(spec, DSparkSpecMetadata):
+            # Both passes use the plan that the attention-DP ranks agreed on before the step.
+            plan = attn_metadata.decoder_replay_plan
+            spec.context_capture_lens = (
+                None
+                if plan is None
+                else tuple(int(v) for v in plan.replay_seq_lens[: attn_metadata.num_contexts])
+            )
+        nreq = len(attn_metadata.seq_lens)
+        self._recovery = csa2_encoder_recovery(requests, nreq)
+        if self._recovery is not None and not self._recovery_logged and any(self._recovery[0]):
+            self._recovery_logged = True
+            hist = sum(csa2_encoder_replay_tokens(r) for r in requests)
+            logger.info(
+                f"DeepSeek-V4.1 dep2 Encoder recovery engaged: {hist} historical rows recomputed in this step"
+            )
+        try:
+            out = self._forward(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs)
+        finally:
+            self._recovery = None
+        if requests:
+            csa2_complete_encoder_replay(requests)
+        return out
+
+    def _forward(
+        self, attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs
+    ) -> torch.Tensor:
+        assert input_ids is not None, "the raw token ids (the Engram hashes them)"
+        assert inputs_embeds is None, "the SM107 dep2 target serves text only"
+        # MV2-EXCEPTION(modelcore): the JIT kernels compile on the first eager forward (the engine's warm-up), where the
+        # device is current and no capture runs; each prewarm is once per process and device and returns at once after.
+        csa2_mxfp8_gemm_prewarm(input_ids.device)
+        # every split-K form of the one-kernel HC boundary (DeepGEMM JIT), pulled-X ones where layers hand token rows
+        hc_mega_boundary_prewarm(
+            input_ids.device,
+            self.cfg.hidden_size,
+            pulled=self._pulled_x,
+            ffn_copies=quantizes_ffn(),
+        )
+        n = input_ids.shape[0]
+        seq_lens = attn_metadata.seq_lens
+        seq_lens = seq_lens.tolist() if hasattr(seq_lens, "tolist") else list(seq_lens)
+        nreq = len(seq_lens)
+        self._swa_tables = engine_swa_tables(attn_metadata, self.cfg.num_hidden_layers)
+        positions = position_ids.reshape(-1).to(torch.int32).contiguous()
+        dev = input_ids.device
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing:
+            self._fwd_stream = torch.cuda.current_stream()
+        uniform = len(set(seq_lens)) == 1
+        if uniform:  # uniform (generation, CUDA graph): no host data baked in
+            L = seq_lens[0]
+            tok_req = torch.arange(n, device=dev) // L
+            idx_in = torch.arange(n, device=dev) % L
+            cs = positions - idx_in.to(positions.dtype)
+            ce = cs + L
+            bounds = [(r * L, (r + 1) * L) for r in range(nreq)]
+        else:
+            total = int(sum(seq_lens))
+            idx = np.concatenate(
+                [np.repeat(np.arange(nreq), seq_lens), np.full(n - total, nreq - 1)]
+            ).astype(np.int64)
+            lens = np.concatenate(
+                [np.repeat(seq_lens, seq_lens), np.ones(n - total, dtype=np.int64)]
+            )
+            starts = np.concatenate([[0], np.cumsum(seq_lens)])
+            tok_req = _h2d(idx, dev)
+            first = _h2d(starts[:-1].astype(np.int64), dev)
+            cs = positions[first][tok_req]
+            ce = cs + _h2d(lens, dev).to(positions.dtype)
+            bounds = [(int(starts[r]), int(starts[r + 1])) for r in range(nreq)]
+        step = _Step(
+            n=n, nreq=nreq, positions=positions, tok_req=tok_req, cs=cs, ce=ce, bounds=bounds,
+            uniform=uniform, capturing=capturing, spec_metadata=kwargs.get("spec_metadata"),
+        )  # fmt: skip
+        return self._select_target(step, attn_metadata).forward(
+            self, step, attn_metadata, input_ids, **kwargs
+        )
+
+    def _run_layers(self, step: "_Step", ctx: _LayerContext, attn_metadata, input_ids, **kwargs):
+        """Embedding, the layers and the final norm; with a bounded replay plan the layers from `decoder_replay_split`
+        run the plan's rows only, scattered back to the step's rows (zero where they did not run)."""
+        positions, n = step.positions, step.n
+        slot = self.req_slot[step.tok_req].long()
+        engram_ids = self.engram_hash.lookback(input_ids, positions, slot, self.hist)
+        h = token_embedding(self.embed_tokens, input_ids)
+        x = torch.stack([h] * self.hc, dim=1)  # one batched copy (`repeat` runs a strided one)
+        pre_mix = x.new_zeros(n, self.hc, dtype=torch.float32)
+        pre_mix[:, 0] = 1.0
+        plan = (
+            None
+            if self.decoder_replay_split is None
+            else getattr(attn_metadata, "decoder_replay_plan", None)
+        )
+        counts, rows = attn_metadata.all_rank_num_tokens, None
+        pending = None  # the previous layer's FFN post update, applied by the next boundary (`_Layer.forward`)
+        for li, layer in enumerate(self.layers):
+            if plan is not None and li == self.decoder_replay_split:
+                if plan.replay_all_rank_num_tokens is None:
+                    raise ValueError(
+                        "exchange the attention-DP token counts after prepare_adp_inputs()"
+                    )
+                counts = plan.replay_all_rank_num_tokens
+                x, pending = resolve_hc(x, pending), None
+                if sum(counts) == 0:
+                    # no rank runs the decoder half; the owner's compressed rows are still published for later readers
+                    if x.shape[0]:
+                        layer.publish_global(x, pre_mix, ctx)
+                    return h.new_zeros(n, h.shape[-1])
+                x, pre_mix, ctx, rows = self._enter_decoder(layer, x, pre_mix, ctx, plan)
+            x, pre_mix, pending = layer(x, pre_mix, ctx, attn_metadata, engram_ids, counts, pending)
+        x = resolve_hc(x, pending)
+        h = hc_pre(x, pre_mix) if x.shape[0] else x.new_empty(0, h.shape[-1])
+        h = flashinfer_rmsnorm(h, self.norm, self.norm_eps) if h.shape[0] else h
+        if rows is None:
+            return h
+        return h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
+
+    def _enter_decoder(self, layer, x, pre_mix, ctx: _LayerContext, plan):
+        """The bounded-replay boundary: publish the owner layer's compressed rows of every row, keep the plan's rows
+        and apply its per-request SWA floors."""
+        dev = x.device
+        floors = _h2d(np.asarray(plan.swa_floors, dtype=np.int32), dev)
+        if (
+            not plan.replays_local_tokens
+        ):  # every row is kept; the floors still hide window rows of earlier chunks
+            return x, pre_mix, dataclasses.replace(ctx, floor=floors[ctx.rid]), None
+        lens = [int(v) for v in plan.replay_seq_lens.tolist()]
+        rows = _h2d(plan.rows, dev).to(torch.int64)
+        layer.publish_global(x, pre_mix, ctx)
+        x, pre_mix = x.index_select(0, rows), pre_mix.index_select(0, rows)
+        if rows.numel() == 0:
+            return x, pre_mix, ctx, rows
+        pos, rid, ce = (
+            ctx.pos.index_select(0, rows),
+            ctx.rid.index_select(0, rows),
+            ctx.ce.index_select(0, rows),
+        )
+        begin = np.concatenate([[0], np.cumsum(lens)[:-1]]).astype(np.int64)
+        first = _h2d(np.repeat(begin, lens), dev)
+        segs = [
+            (int(begin[r]), int(begin[r]) + lens[r], r, span)
+            for _, _, r, span in ctx.segs
+            if lens[r] > 0
+        ]
+        dctx = _LayerContext(
+            pos=pos, rid=rid, cs=pos.index_select(0, first), ce=ce, segs=segs, kvm=ctx.kvm, rope=ctx.rope,
+            nreq=ctx.nreq, paged=False, cache=ctx.cache, published=True, floor=floors[rid],
+            spec_metadata=ctx.spec_metadata, capture_rows=rows,
+        )  # fmt: skip
+        return x, pre_mix, dctx, rows
+
+    def make_replay_plan(self, attn_metadata, all_token_states_required: bool, requests=None):
+        """The step's bounded-replay plan (`csa2_replay_plan`): which rows of each context chunk run the decoder half,
+        or None."""
+        plan = csa2_replay_plan(self, attn_metadata, all_token_states_required, requests)
+        if plan is not None and plan.replays_local_tokens and not self._replay_logged:
+            self._replay_logged = True
+            logger.info(
+                f"DeepSeek-V4.1 decoder bounded replay engaged: {plan.num_replay_tokens} of {plan.num_encoder_tokens} "
+                f"rows run from layer {self.decoder_replay_split}."
+            )
+        return plan
+
+    # ---- breakable two-pass prefill graphs (`prefill_graphs.py`) -------------------------------------------------
+    def _forward_bcg(
+        self, step: "_Step", ctx: _LayerContext, attn_metadata, input_ids
+    ) -> Optional[torch.Tensor]:
+        """A step with a decoder replay plan from the two pass graphs at the largest rank's buckets, or None to run it
+        eagerly; decided from the exchanged counts alone, so every attention-DP rank decides alike."""
+        if step.capturing or not self._prefill_graph:
+            return None
+        plan = getattr(attn_metadata, "decoder_replay_plan", None)
+        counts = [int(c) for c in (attn_metadata.all_rank_num_tokens or ())]
+        if plan is None or plan.replay_all_rank_num_tokens is None or not counts:
+            return None
+        dcounts = [int(c) for c in plan.replay_all_rank_num_tokens]
+        # MV2-EXCEPTION(modelcore): the pass graphs are built once, at the first step with a replay plan (the warm-up);
+        # each captures all its buckets at its first replay, again only after the autotuner's tuning pass reset them.
+        if self._enc_graph is None:
+            pool = PassGraphPool()
+            self._enc_graph = EncoderPassGraph(self._encoder_body, pool, len(counts))
+            self._dec_graph = DecoderPassGraph(
+                self._decoder_body, pool, len(counts), self.decoder_replay_window
+            )
+        max_tokens = int(getattr(attn_metadata, "max_num_tokens", None) or self._a2a_rows)
+        max_reqs = int(getattr(attn_metadata, "max_num_requests", None) or _MAX_REQS)
+        enc = self._enc_graph.select(counts, max_tokens)
+        dec = self._dec_graph.select(dcounts, max_tokens, max_reqs)
+        if enc is None or dec is None:
+            return None
+        n = step.n
+        slot = self.req_slot[step.tok_req].long()
+        engram_ids = self.engram_hash.lookback(input_ids, step.positions, slot, self.hist)
+        x, pre_mix = self._enc_graph.replay(
+            enc, (token_embedding(self.embed_tokens, input_ids),), n, ctx, engram_ids, counts
+        )
+        x, pre_mix, dctx, rows = self._enter_decoder(
+            self.layers[self.decoder_replay_split], x, pre_mix, ctx, plan
+        )
+        (h,) = self._dec_graph.replay(dec, (x, pre_mix), x.shape[0], dctx, None, dcounts)
+        return h.clone() if rows is None else h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        """Release the pass graphs on executor teardown (`release_nccl_window_owners`: when the last holder resets)."""
+        for pass_graph in (self._enc_graph, self._dec_graph):
+            if pass_graph is not None:
+                pass_graph.reset(release_nccl_window_owners=release_nccl_window_owners)
+
+    def _encoder_body(self, h: torch.Tensor, live, counts, padding):
+        """The encoder pass graph's body: embeddings -> the residual stream entering `decoder_replay_split`."""
+        x = torch.stack([h] * self.hc, dim=1)
+        pre_mix = x.new_zeros(h.shape[0], self.hc, dtype=torch.float32)
+        pre_mix[:, 0] = 1.0
+        pending = None
+        for layer in self.layers[: self.decoder_replay_split]:
+            x, pre_mix, pending = layer(
+                x, pre_mix, None, None, None, counts, pending, live=live, unrouted=padding
+            )
+        return resolve_hc(x, pending), pre_mix
+
+    def _decoder_body(self, x: torch.Tensor, pre_mix: torch.Tensor, live, counts, padding):
+        """The decoder pass graph's body: the replayed layers, the final collapse and norm."""
+        pending = None
+        for layer in self.layers[self.decoder_replay_split :]:
+            x, pre_mix, pending = layer(
+                x, pre_mix, None, None, None, counts, pending, live=live, unrouted=padding
+            )
+        x = resolve_hc(x, pending)
+        return (flashinfer_rmsnorm(hc_pre(x, pre_mix), self.norm, self.norm_eps),)
+
+    def _step_ctx(self, step: "_Step", attn_metadata, segs, paged: bool) -> _LayerContext:
+        return _LayerContext(
+            pos=step.positions, rid=step.tok_req, cs=step.cs, ce=step.ce, segs=segs,
+            kvm=KvPools(attn_metadata.kv_cache_manager, self._swa_tables), rope=self.rope,
+            nreq=step.nreq, paged=paged, spec_metadata=step.spec_metadata,
+        )  # fmt: skip
+
+
+@dataclass
+class _Step:
+    """The step's token -> request bookkeeping, built once by `ModelingV2Core.forward`."""
+
+    n: int
+    nreq: int
+    positions: torch.Tensor  # [n] int32 absolute positions
+    tok_req: torch.Tensor  # [n] request row of each token
+    cs: torch.Tensor  # [n] first position of the token's request in this step
+    ce: torch.Tensor  # [n] one past its last position
+    bounds: Sequence  # (first token, one past the last) per request
+    uniform: bool  # every request has the same number of tokens
+    capturing: bool  # inside CUDA-graph capture
+    spec_metadata: Optional[DSparkSpecMetadata] = None
+
+
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable two-pass prefill graphs (``_forward_bcg``)."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+def _warmup_placement(feature: MoeLoadBalancer) -> bool:
+    """The engine uses static slots for warmup placement. Routing requires traffic counters."""
+    return feature.mode == "static" and feature.moe_ep_size == 2
+
+
+@MoeLoadBalancer.supported(when=_warmup_placement)
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
+class PrefillTarget:
+    """The general case: context rows (chunks), a mixed batch, or any step too wide for the paged indexer."""
+
+    def forward(
+        self, core: ModelingV2Core, step: _Step, attn_metadata, input_ids, **kwargs
+    ) -> torch.Tensor:
+        assert not step.capturing, "only generation steps are captured"
+        # one past each request's last position, from the host's cached lengths (positions are cached + offset); a
+        # device read here would drain the stream before every context step
+        cached = getattr(
+            getattr(attn_metadata, "kv_cache_params", None), "num_cached_tokens_per_seq", None
+        )
+        if cached is not None and len(cached) >= len(step.bounds):
+            spans = [int(cached[r]) + (b - a) for r, (a, b) in enumerate(step.bounds)]
+        else:
+            spans = (
+                torch.stack([step.positions[b - 1] for _, b in step.bounds]).long() + 1
+            ).tolist()
+        segs = [(a, b, r, int(spans[r])) for r, (a, b) in enumerate(step.bounds)]
+        ctx = core._step_ctx(step, attn_metadata, segs=segs, paged=False)
+        if (
+            core._recovery is not None
+        ):  # Encoder recovery: SWA reads from the recovery floor, historical rows unpublished
+            swa_read_floor = int(core._recovery[1][0]) if len(segs) == 1 else 0
+            hist_end, floor = (
+                _h2d(np.asarray(v, dtype=np.int32), step.positions.device) for v in core._recovery
+            )
+            ctx = dataclasses.replace(
+                ctx,
+                swa_read_floor=swa_read_floor,
+                floor=floor[ctx.rid],
+                publish=ctx.pos >= hist_end[ctx.rid],
+            )
+        out = core._forward_bcg(step, ctx, attn_metadata, input_ids) if core._bcg else None
+        return (
+            out
+            if out is not None
+            else core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
+        )
+
+
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill graph that leaves generation steps uncompiled."""
+    return not feature.compiles_decode
+
+
+@MoeLoadBalancer.supported(when=_warmup_placement)
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
+class DecodeTarget:
+    """Short uniform generation steps: lengths stay on the device (CUDA-graph safe), paged indexer kernel."""
+
+    def forward(
+        self, core: ModelingV2Core, step: _Step, attn_metadata, input_ids, **kwargs
+    ) -> torch.Tensor:
+        ctx = core._step_ctx(step, attn_metadata, segs=[], paged=True)
+        # an attention-DP peer of a context step replays the same pass graphs, so the collectives match on every rank
+        out = core._forward_bcg(step, ctx, attn_metadata, input_ids) if core._bcg else None
+        return (
+            out
+            if out is not None
+            else core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
+        )
+
+
+#: Decoder-tail batching of the SM107 context servers with speculative decoding (scheduler/ctx_decoder_batch.py).
+_SM107_CTX_DECODER_HOLD = CtxDecoderHoldPolicy(max_rows=4096, max_times=3, forced_chunking=True)
+
+
+def context_server_hooks(spec_config) -> dict:
+    """The context-server ``RuntimeHooks`` fields this target adds at load with speculative decoding: decoder-tail
+    batching, the deferred KV close of finished context-only requests and rank-paired context passes."""
+    if spec_config is not None:
+        return {
+            "ctx_decoder_hold": _SM107_CTX_DECODER_HOLD,
+            "defer_context_only_release": True,
+            "ctx_pass_pairing": True,
+        }
+    return {}
+
+
+class ModelingV2DeepseekV41FlashNvfp4Sm107Dep2(
+    SpecDecOneEngineForCausalLM[ModelingV2Core, PretrainedConfig]
+):
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        """The built-in step hooks, the speculative set when the engine builds the embedded draft, with the
+        context-server fields (`RuntimeHooks` documents each field set below)."""
+        hooks = dataclasses.replace(
+            step_hooks(self.spec_config),
+            iteration_timing_one_event=True,
+            merge_tuned_tactics_across_ranks=True,
+            lean_request_loops=True,
+        )
+        overrides = getattr(self, "_context_server_hooks", None)
+        return dataclasses.replace(hooks, **overrides) if overrides else hooks
+
+    def __init__(self, model_config: ModelConfig):
+        # what routing declines (`limits.dep2_refused`), for a construction routing did not see: `auto` then falls back
+        refused = dep2_refused(model_config, sm_version=107)
+        if refused:
+            raise NoTarget(f"the deepseek_v41 dep2 target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
+        model_config = text_model_config(model_config)
+        cfg = model_config.pretrained_config
+        super().__init__(
+            ModelingV2Core(model_config),
+            model_config,
+            hidden_size=cfg.hidden_size,
+            vocab_size=cfg.vocab_size,
+        )
+        self._context_server_hooks = context_server_hooks(self.spec_config)
+
+    def forward(
+        self,
+        attn_metadata,
+        input_ids=None,
+        position_ids=None,
+        inputs_embeds=None,
+        return_context_logits: bool = False,
+        spec_metadata=None,
+        lora_params=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """The engine's forward, handing the core the step's `context_requests`, whose Encoder recovery plans it
+        consumes."""
+        refuse_image_step(kwargs.get("multimodal_params"))
+        if self.spec_worker is not None:
+            return super().forward(
+                attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                return_context_logits=return_context_logits,
+                spec_metadata=spec_metadata,
+                lora_params=lora_params,
+                **kwargs,
+            )
+        output = self.model(
+            input_ids=input_ids,
+            attn_metadata=attn_metadata,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            spec_metadata=spec_metadata,
+            lora_params=lora_params,
+            context_requests=kwargs.get("context_requests"),
+        )
+        return self.logits_processor.forward(
+            output, self.lm_head, attn_metadata, return_context_logits
+        )
+
+    def validate_request(self, request) -> None:
+        """Engine hook at admission: a context request with image input is refused (text only)."""
+        refuse_image_request(request)
+
+    def prepare_adp_inputs(
+        self, attn_metadata, *, all_token_states_required: bool, requests=None
+    ) -> None:
+        """Engine hook, before the attention-DP count exchange: fix which rows of each context chunk run the decoder
+        half, so the exchange carries the decoder row counts of every rank (the experts' collectives use them)."""
+        attn_metadata.decoder_replay_plan = self.model.make_replay_plan(
+            attn_metadata, all_token_states_required, requests
+        )
+
+    def release_request_state(self, request_id: int) -> None:
+        """Engine hook (completion, cancellation, a warm-up dummy): the request's Engram look-back row is freed."""
+        self.model.release_request_state(request_id)
+
+    def prepare_request_inputs(
+        self, scheduled_requests, attn_metadata, promoted_context_request_ids
+    ) -> None:
+        """Engine hook, called outside graph capture before the step's inputs are built."""
+        # on the forward's stream, so the writes follow the previous step's reads of the slot map and ring
+        stream = self.model._fwd_stream
+        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            self.model.on_step(scheduled_requests, attn_metadata.kv_cache_manager)
+
+    def load_weights(self, weights, *args, **kwargs) -> None:
+        self.model.load(weights)
+        load_head(self, weights)
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self.model.post_load()

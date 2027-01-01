@@ -32,7 +32,8 @@ namespace kernels::csa2SparseContext
 //! entries of indices[t], clamped to [1, maxKeys]; entries outside [0, bankRows) read row 0, which the bank keeps
 //! zero. Q and the bank are E4M3. Logits are (Q K^T) * bmm1Scale[0] and the output is softmax(logits) V * bmm2Scale[0]
 //! with the attention sink in the denominator; P is rounded to E4M3 (x448) for the PV product, as in the trtllm-gen
-//! FP8 context kernel. The output is BF16 [numTokens, 64, 512].
+//! FP8 context kernel. The output is BF16 [numTokens, 64, 512], or the o_a projection's E4M3 input made of it
+//! (OutputMode).
 //!
 //! Q may also be given in BF16 together with the staging quant scale: the kernel then quantizes it on load to exactly
 //! the bytes the context FP8 quantizer (quantizeCopyInputToFp8Kernel) writes, e4m3(rn_satfinite(float(q) * qScale)),
@@ -86,10 +87,10 @@ struct Csa2SparseContextParams
     int64_t outTokenStride{0};       //!< In elements; a multiple of 8.
     int64_t outHeadStride{0};        //!< In elements; a multiple of 8.
 
-    //! OutputMode::kFp8Block128: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
-    //! and 128-channel block an FP32 scale max(amax, 1e-12) / 448 and E4M3 values; the last 64 channels of a head are
-    //! rotated back in GPT-J pairs at the token's position first. Head h is head h % headsPerGroup of group
-    //! h / headsPerGroup.
+    //! OutputMode::kFp8Block128: the o_a projection's E4M3 input (inverseRopeFp8Quant of out) with one FP32 scale
+    //! max(amax, 1e-12) / 448 per head and 128-channel block. The three- and four-slot kernels quantize the FP32
+    //! output on every architecture. The SM103 engine (E4M3 Q, at most 128 keys) rounds the output to BF16 first.
+    //! Head h is head h % headsPerGroup of group h / headsPerGroup.
     void* fp8Out{nullptr};     //!< E4M3 [groups, numTokens, headsPerGroup * 512], unit channel stride, 32-B aligned.
     int64_t fp8GroupStride{0}; //!< In bytes; a multiple of 32.
     int64_t fp8TokenStride{0}; //!< In bytes; a multiple of 32.
@@ -103,13 +104,21 @@ struct Csa2SparseContextParams
     float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
     int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
 
-    //! OutputMode::kMxfp8: grouped O-A input matching mxfp8_quantize for context and inverse_rope_mxfp8 for decode.
+    //! OutputMode::kMxfp8: grouped O-A input. SM103 engine context tiles match mxfp8_quantize; decode and the
+    //! SM100-family context kernel are bit-exact to projection.inverse_rope_mxfp8 of the BF16 output. Head h is head
+    //! h % 8 of group h / 8; the last 64 channels of a head are rotated back in GPT-J pairs at the token's position
+    //! (positions, ropeCosSin above) and rounded to BF16 before their 32-channel blocks are quantized.
     void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
     void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };
 
 //! Whether this build carries the kernel for the current device (an SM100-family GPU with a matching image).
 bool isSupported();
+
+//! Sets the kernel's shared-memory attributes on the current device ahead of its first launch (a launch sets them
+//! once otherwise). Returns whether the four-slot KV ring is available: on SM107 it needs the oversized shared-memory
+//! mode, which the driver may refuse; launches then run three slots, which write the same bytes.
+bool prepare();
 
 //! Whether the SM103 exact-softmax Sparse MLA engine is available on the current device.
 bool isSm103EngineSupported();

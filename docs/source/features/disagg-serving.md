@@ -389,6 +389,8 @@ Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do no
 A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
+A fleet that reaches its coordinator through the Unix socket bounds the `/select` calls that each fleet worker's context and generation routers have in flight. Each router may hold three quarters of the socket's accept queue (`min(16384, net.core.somaxconn)`) divided by twice `num_workers`, and at least 32. Further placements wait in the worker for a free slot instead of connecting, since a connect to a full accept queue fails with `[Errno 107] Transport endpoint is not connected`. That wait counts toward `--request_timeout`, so a coordinator that stops answering fails each request within that timeout. Fleets that reach the coordinator over TCP, and generation routers with `max_requests_per_server`, are not bounded. The coordinator logs a warning when `net.core.somaxconn` caps its accept queue below 2048.
+
 #### Generation admission by predicted output length
 
 With `output_length_prediction: {}` (predictor `ridge`, the default) or `{predictor: ridge_gbm}` at the top level of the disaggregated config, the coordinator learns reply lengths online and the orchestrator sets the `priority` of every completion and chat completion generation request from the predicted length (shorter first; `max_tokens` is never read). `/v1/responses` requests have no `priority` field and are not predicted: with pooled dispatch (below) they wait for a seat at the prior's priority, any `priority` the client sends with them is ignored, and generation servers give them the default priority. A reply with `n` sequences is learned as the length of one sequence. Replies without a conversation ID train the global models (median, ridge, trees) but have no per-conversation history (see the conversation-ID note below). A streamed request's generation leg always asks for usage, which is how its length is learned; if the client did not ask for it, the final usage chunk is dropped from its stream, and a stream that ends without that chunk is not learned. In a fleet, a generation router placed by the coordinator gets the prediction inside `/select`, without an extra round trip; other fleets ask the coordinator's `/output_length`, which also takes the finished replies' lengths in batches and rejects lengths that are not numbers of tokens in [0, 2^24]. A request the coordinator fails to predict gets the prior's priority, and so does a request that conditional disaggregation serves without a context phase. Prediction needs `schedule_style: context_first` (the prompt length comes from the context phase); the server refuses to start with `generation_first`. `ridge_gbm` adds a gradient-boosted tree ensemble, fitted in a separate process with scikit-learn, which is not a TensorRT-LLM dependency: the server checks at startup that it can fit and export the trees, and refuses to start otherwise. Generation servers order their waiting queue by the priority with `scheduler_config: {waiting_queue_policy: priority, waiting_queue_max_wait_s: 60}`; the cap lets a request that waited that long go first.
@@ -771,6 +773,17 @@ The option requires KV cache manager V2 and the overlap scheduler
 configurations are rejected at startup. It affects only generation-only
 requests, so it has no effect on context servers or aggregated serving (startup
 logs a warning when the server has no cache transceiver).
+
+A model can ask for the same deferral on context servers
+(`RuntimeHooks.defer_context_only_release`; the DeepSeek-V4.1 SM107 DEP2 target,
+`flash_nvfp4__sm_107__dep2`, sets it with speculative decoding): the KV cache of
+a finished context-only request (its KV sent, or its transfer failed) is
+released after the next forward is enqueued. A request released while still live
+(a failed admission, a dropped allocation, a preemption) is released at once.
+When a context allocation runs out of pages while released caches are still
+pending, the scheduler releases them and retries that admission once, before it
+skips the request or gives up a started one; the same holds for generation-only
+deferral.
 
 ### Bounding the graceful stop of a server
 

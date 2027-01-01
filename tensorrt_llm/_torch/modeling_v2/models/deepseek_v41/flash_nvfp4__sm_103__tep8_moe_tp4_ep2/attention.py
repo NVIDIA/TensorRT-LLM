@@ -16,12 +16,15 @@ device tables (rewritten before each replay).
 import collections
 import contextlib
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16_lowm_proj import (
     csa2_bf16_lowm_proj,
 )
@@ -49,12 +52,17 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
     csa2_indexer_topk_packed,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+    _lowm_fits,
     csa2_mxfp8_epilogue_rope,
     csa2_mxfp8_linear,
+    csa2_mxfp8_pack_n16_k64,
+    csa2_mxfp8_packs_n16_k64,
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    csa2_o_a_lowm,
     csa2_o_a_mxfp8_scales,
+    csa2_o_lowm_pair,
     csa2_o_projection,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
@@ -74,9 +82,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._utils import maybe_pin_memory
 
+from ..fp8_weights import grouped_o_a_parameters
+from ..limits import replica_deterministic_select
+from ..ops.attention.csa2_index_query_pack import csa2_index_query_pack, csa2_index_query_pack_prime
 from ..ops.attention.csa2_logits_schedule import csa2_logits_schedule
 from ..ops.attention.csa2_q_norm import csa2_q_norm
+from ..ops.residual.hc_lowm import hc_ob_deferrable, hc_ob_unprojected
 from ..swa_tables import swa_table_static
+
+if TYPE_CHECKING:
+    from .modeling import LoadFacts
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
 SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
@@ -89,6 +104,16 @@ SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
 
 _WINDOW_ROWS = 128
 _DIRECT_MAX_ROWS = 16  # rows the engine's direct decode serves in one launch
+# rows of a low-latency decode step: one request's token and its five drafts
+LL_ROWS = 6
+# main keys (index top-k) the SM103 six-row decode, O-A and full-logits forms are built for
+_SM103_FORM_TOPK = 512
+# grouped O-A weight (groups per rank, rank, input width) the SM103 six-row O-A launch is built for
+_SM103_OA_SHAPE = (1, 1024, 4096)
+# The SM103 index-query packing's (index heads, head dim, q-LoRA rank, RoPE dims) and (candidate block, blocks)
+_SM103_IDXQ_PACK_SHAPE = ((32, 128, 1280, 64), (8, 2048))
+# decode steps of up to this many rows resolve their window slots one row per CTA (where the op has that form)
+_SWA_ROW_CTA_ROWS = 16
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
 
 
@@ -187,8 +212,9 @@ def _swa_plan(ctx: StepCtx, ratios) -> Tuple[torch.Tensor, torch.Tensor, torch.T
         tables = ctx.kvm.swa_tables
         desc, ratio_t, floors = swa_table_static(tables, ratios)
         ctx.swa = csa2_swa_slots(
-            ctx.pos, ctx.rid, tables, desc, ratio_t, floors[: ctx.nreq], _WINDOW_ROWS, _WINDOW_ROWS
-        )
+            ctx.pos, ctx.rid, tables, desc, ratio_t, floors[: ctx.nreq], _WINDOW_ROWS, _WINDOW_ROWS,
+            _SWA_ROW_CTA_ROWS,
+        )  # fmt: skip
     return ctx.swa
 
 
@@ -219,6 +245,52 @@ def _rows_per_request(ctx: StepCtx) -> int:
 # tables and the buffers built for it are not kept past its replacement. A uniform step (what the CUDA graphs capture)
 # keeps its buffers per step shape, at the addresses its graph reads (bounded by the batch sizes times the rows per
 # request); eager steps of mixed lengths reuse at most `_MIXED_PLANS` shapes, the least recently used first out.
+def prefetch_step_plans(
+    ctx: "StepCtx", sources, ratios, stream: Optional[torch.cuda.Stream], readers=()
+) -> bool:
+    """Issue the step's window and owner plans on `stream` (layer 0 joins the first, the first owner the second).
+    False where it does not apply (nothing issued)."""
+    if not (ctx.paged and stream is not None and do_multi_stream()):
+        return False
+    if ctx.swa is not None or "owners" in ctx.cache:
+        return False
+    cur = torch.cuda.current_stream()
+    fork, window_done, done = torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
+    fork.record(cur)
+    with torch.cuda.stream(stream):
+        stream.wait_event(fork)
+        _swa_plan(ctx, ratios)
+        window_done.record(stream)
+        _owner_plan(ctx, sources, ratios)
+        done.record(stream)
+    for t in ctx.swa:
+        for r in readers:
+            if r is not None and isinstance(t, torch.Tensor):
+                t.record_stream(r)
+    ctx.cache["plans_ready"] = window_done
+    ctx.cache["owners_ready"] = done
+    return True
+
+
+def _join_step_plans(ctx: "StepCtx") -> None:
+    """The first reader of the step's window plan on this stream joins its stream (once per step)."""
+    done = ctx.cache.pop("plans_ready", None)
+    if done is not None:
+        cur = torch.cuda.current_stream()
+        cur.wait_event(done)
+        for t in ctx.swa or ():
+            if isinstance(t, torch.Tensor):
+                t.record_stream(cur)
+
+
+def join_owner_plan(ctx: "StepCtx") -> None:
+    """The first reader of the step's owner plan on this stream joins the plans' stream (once per step; its owner
+    buffers persist across steps). The step's end joins it too, for a step whose layers read no owner plan."""
+    done = ctx.cache.pop("owners_ready", None)
+    if done is not None:
+        torch.cuda.current_stream().wait_event(done)
+
+
 _OWNER_PLAN = "_modeling_v2_v41_owner_plans"
 _MIXED_PLANS = 8
 
@@ -448,6 +520,15 @@ class _Attention(nn.Module):
         self.owner = max((s for s in srcs if s <= layer_idx), default=None) if self.ratio else None
         self.is_owner = layer_idx in srcs
         self.is_index_source = layer_idx in cfg.index_source_layer_ids
+        # whether a later Reuse layer of this index source's ratio reads its selections
+        self._has_image_reader = False
+        if self.is_index_source and self.ratio:
+            for i in range(layer_idx + 1, len(self.ratios)):
+                if i in srcs or i in cfg.index_source_layer_ids:
+                    break
+                if self.ratios[i] == self.ratio:
+                    self._has_image_reader = True
+                    break
         cand = cfg.candidate_source_layer_id
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
@@ -460,6 +541,10 @@ class _Attention(nn.Module):
         # attention TP: heads and output groups split over the group; `forward` returns this rank's partial sum, which
         # the layer reduces with its own all-reduce
         self.tp, self.tp_rank = mapping.tp_size, mapping.tp_rank
+        # One of the TP16 layout's two attention replicas: both must pick the same keys (deterministic top-k).
+        self.deterministic_select = replica_deterministic_select(mapping)
+        # The TP16 layout's one-request decode: the full-logits kernel loads the index pages L2 evict-first.
+        self.full_logits_evict_first = self.deterministic_select
         # The engine's MQA-logits budget of the context indexer (`TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET`, the engine's
         # own variable that also sizes its logits workspace): read once here, as the engine reads it at load.
         self.logits_budget = get_indexer_mqa_logits_elem_budget()
@@ -501,12 +586,13 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built by `post_load`
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
-        od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.w_qkv_n16_k64: Optional[torch.Tensor] = (
+            None  # its SM103 packed decode copy (`post_load`)
         )
+        self._sm103_early_qkv = False
+        od = self.n_heads * self.hd // self.o_groups
+        # The checkpoint's E4M3 bytes and its 32x32 scales as per-row K32 codes.
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(self.gl * self.o_rank, od)
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
             buf(self.dim, self.gl * self.o_rank // 32, dtype=torch.uint8),
@@ -529,12 +615,77 @@ class _Attention(nn.Module):
             )
             self.i_wproj = buf(self.index_heads, self.dim)
 
-    def post_load(self) -> None:
-        """After the weights are loaded: the fused q_a | kv weight, the swizzled scales the quantized GEMMs read, and
-        (ratio-2 owners) the bf16 value | gate weight of the compressor (no fp32 concat is kept)."""
+    def post_load(self, facts: "LoadFacts") -> None:
+        """After the weights are loaded: the fused q_a | kv weight, the swizzled scales, the compressor's weights and
+        the SM103 forms the load-time `facts` decide."""
         self._prep_projections(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
+        # The LL TEP16 server's six-row forms, each on the layers its kernels take (8 heads, a 128-row window)
+        ll = facts.ll_tep16 and self.tp == 8 and self.hl == 8 and self.window == 128
+        # Keys-as-M decode: an index source exports its decoded main rows for the Reuse layers of its owner and ratio
+        self._sm103_image = ll
+        # The q_a | kv launch reads a copy of the weight in the low-M kernel's load order
+        packs = bool(ll and csa2_mxfp8_packs_n16_k64(self.w_qkv, self.q_rank))
+        if packs:
+            packed = csa2_mxfp8_pack_n16_k64(self.w_qkv)
+            if self.w_qkv_n16_k64 is None:
+                self.w_qkv_n16_k64 = packed
+            else:
+                self.w_qkv_n16_k64.copy_(packed)  # captured graphs read this buffer
+        else:
+            self.w_qkv_n16_k64 = None
+        self._sm103_early_qkv = bool(
+            packs
+            and not self.is_index_source
+            and not self.is_owner
+            and self.ratio in (1, 2)
+            and get_env_enable_pdl()
+        )
+        # The direct decode rotates the output's RoPE channels back, so the O-A reads its input as is
+        self._sm103_rotate_oa = bool(
+            ll
+            and not self.is_index_source
+            and self.ratio in (1, 2)
+            and self.index_topk == _SM103_FORM_TOPK
+            and self.rd == 64
+            and tuple(self.o_a_w.shape) == _SM103_OA_SHAPE
+            and self.o_a_sf.dtype == torch.uint8
+        )
+        self._sm103_early_oa = self._sm103_rotate_oa and get_env_enable_pdl()
+        self._oa_default_occupancy = self._sm103_early_oa and not self.is_owner
+        # An owner's index weights join this stream at its indexer, their one reader, not at its cache store
+        self._weights_at_indexer = facts.ll_tep16
+        # The six-row decode kernel forms of one request per step
+        self._sm103_single_request = facts.ll_tep16
+        # An index source scores its six rows with the full-logits kernel, released early by its store under PDL
+        self._sm103_full_logits = bool(
+            ll
+            and self.ratio
+            and self.is_index_source
+            and not self.uses_cands
+            and self.index_heads == 32
+            and self.index_topk == _SM103_FORM_TOPK
+            and self.heuristic_topk
+            and get_env_enable_pdl()
+        )
+        # A candidate consumer of ratio 1 packs its six rows' index queries in its index Q-B
+        self._sm103_idxq_pack = bool(
+            ll
+            and self.uses_cands
+            and self.index_topk == _SM103_FORM_TOPK
+            and get_env_enable_pdl()
+            and not self.is_owner
+            and self.ratio == 1
+            and (
+                (self.index_heads, self.index_hd, self.q_rank, self.rd),
+                (self.cand_block, self.cand_topk),
+            )
+            == _SM103_IDXQ_PACK_SHAPE
+            and self.i_wq_b.is_contiguous()
+            and IS_CUTLASS_DSL_AVAILABLE
+            and sm103_indexer_supported(self.i_wq_b.device)
+        )
 
     # ---- helpers -----------------------------------------------------------------
     def _prep_projections(self, dev):
@@ -554,7 +705,7 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
 
@@ -622,8 +773,9 @@ class _Attention(nn.Module):
             ),
         )
 
-    def _index_topk(self, ctx, x, q, pos, w=None):
-        """`q`: the index queries as the fused store quantized them, (data, scales)."""
+    def _index_topk(self, ctx, x, q, pos, w=None, full_logits_required: bool = False):
+        """`q`: the store's quantized index queries; `full_logits_required`: the store released the indexer
+        (`_store_releases_logits`)."""
         o = self.owner
         if w is None:
             w = self._index_weights(x)
@@ -678,10 +830,17 @@ class _Attention(nn.Module):
                 publish_done=self._cand_event if side is not None else None,
                 mask_unmapped=not self.uses_cands,  # as the engine: unallocated pages masked before the top-k
                 cand_decode_topk=True,
-                # the built-in attention-TP selection chain (#22366): the DeepGEMM-masked page table (no mask launch)
-                # and the per-row cluster GVR that also finalizes the selection
+                # the built-in attention-TP chain: the DeepGEMM-masked page table and a finalizing per-row cluster GVR
                 tp_chain=self.tp > 1,
                 masked_blocks=None if self.uses_cands else ctx.cache.get(("masked", o)),
+                deterministic=self.deterministic_select,
+                full_logits_required=full_logits_required,
+                after_logits=ctx.cache.pop(("after_logits", self.layer), None),
+                full_logits_evict_first=self.full_logits_evict_first,
+                # a consumer's one-launch select may gather its candidate rows before its PDL wait: they are final
+                reindex_pdl_hoist=self.uses_cands,
+                reindex_warp_counts=self._sm103_single_request,
+                short_owner_scan=self._sm103_single_request,
             )  # as the engine at decode: the multi-CTA block top-k of the candidates
             if side is not None:
                 if not consumer_select_fused(pos.shape[0], cands, self.index_topk):
@@ -714,6 +873,7 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
+                deterministic=self.deterministic_select,
             )
         else:
             # a candidate consumer (dep2's): the step's descriptors once per owner, tiles as wide as the logits budget
@@ -735,15 +895,78 @@ class _Attention(nn.Module):
                 tile=_prefill_tile(width, self.logits_budget),
                 desc=desc,
                 heuristic=self.prefill_self_sampling,
+                deterministic=self.deterministic_select,
             )
         if self.is_cand_source:
             ctx.cands = cands
         ctx.topk = idx
 
     # ---- forward -----------------------------------------------------------------
-    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
-        """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM."""
-        return self._forward_fused(x, ctx, x_mxfp8)
+    def _main_image_step(self, n: int) -> bool:
+        """Whether a decode step of `n` rows can share decoded main rows across layers: the SM103 six-row step."""
+        return self._sm103_image and n == LL_ROWS
+
+    def _main_image_bytes(self, n: int, main_width: int, dev) -> int:
+        """Bytes per row of an index source's main-row image (the engine's `main_rows_bytes`), 0 where it does not
+        apply (`_main_image_step`, `_SM103_FORM_TOPK` selections and a Reuse layer that reads them)."""
+        if (
+            not self._main_image_step(n)
+            or main_width != _SM103_FORM_TOPK
+            or not self._has_image_reader
+        ):
+            return 0
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import main_rows_bytes
+
+        return main_rows_bytes(self.hl, self.window, main_width, dev)
+
+    def _store_releases_logits(self, ctx: StepCtx, n: int) -> bool:
+        """Whether this index source's cache write releases its indexer early: a decode step of the six rows, whose
+        full-logits kernel (`_sm103_full_logits`) reads before its wait only rows written earlier. Timing only."""
+        return bool(ctx.paged and self._sm103_full_logits and n == LL_ROWS)
+
+    def _idxq_pack_applies(self, ctx: StepCtx, n: int) -> bool:
+        """Whether this candidate consumer packs its index queries in its index Q-B (window rows on the side stream) in
+        a decode step of the six rows (`_sm103_idxq_pack`); its one-launch reindex select then follows the index Q-B."""
+        # MV2-EXCEPTION(target): graph-captured vs eager is this step's input: the low-M kernel takes decode-graph
+        # steps only (`_lowm_fits`)
+        return bool(
+            self._sm103_idxq_pack
+            and n == LL_ROWS
+            and ctx.paged
+            and ctx.cands is not None
+            and consumer_select_fused(n, ctx.cands, self.index_topk)
+            and _lowm_fits(n, self.i_wq_b.shape[0], self.i_wq_b.shape[1], self.i_wq_b)
+        )
+
+    def prime_index_query_pack(self, rope: torch.Tensor) -> None:
+        """At load, before any capture: build this layer's SM103 six-row index Q-B packing (`_sm103_idxq_pack`) for the
+        compressed-KV RoPE table `rope` the steps pass (`StepCtx.rope[1]`)."""
+        if self._sm103_idxq_pack:
+            csa2_index_query_pack_prime(LL_ROWS, self.i_wq_b, rope.shape[0])
+
+    def _main_image_in(self, ctx: StepCtx, n: int):
+        """The image a Reuse layer copies its main rows from (its source's: same owner and ratio, same rows), or
+        None."""
+        if not (self.ratio and not self.is_index_source and self._main_image_step(n)):
+            return None
+        owner, ratio, image = ctx.cache.get("rows", (None, None, None))
+        s_owner, s_ratio, slots = ctx.cache.get("slots", (None, None, None))
+        if (
+            image is None
+            or slots is None
+            or (owner, ratio) != (self.owner, self.ratio)
+            or (s_owner, s_ratio) != (self.owner, self.ratio)
+            or image.shape[0] != n
+        ):
+            return None
+        return image
+
+    def forward(
+        self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, o_b_in_boundary: bool = False
+    ) -> torch.Tensor:
+        """`x_mxfp8`: `x` already quantized by the mHC boundary. `o_b_in_boundary`: the next boundary takes the O-B
+        projection, so a low-M pair decode-graph step returns the O-A latent (`ObUnprojected`) instead of the sum."""
+        return self._forward_fused(x, ctx, x_mxfp8, o_b_in_boundary)
 
     def _compress(
         self, ctx: StepCtx, x: torch.Tensor, pos: torch.Tensor
@@ -766,6 +989,7 @@ class _Attention(nn.Module):
                 ctx.cache[key] = slices, _context_owner_plan(ctx, owners, self.ratios, slices)
             slices, plan = ctx.cache[key]
             x = x[slices[0]] if len(slices) == 1 else torch.cat([x[s] for s in slices])
+        join_owner_plan(ctx)
         _, slots, first, _, _, starts, ends, cu_comp = plan["owners"][L]
         if self.ratio == 2:
             src = csa2_bf16_lowm_proj(
@@ -821,7 +1045,9 @@ class _Attention(nn.Module):
         )
         csa2_store_rows(None, main, index, None)
 
-    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def _forward_fused(
+        self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, o_b_in_boundary: bool = False
+    ) -> torch.Tensor:
         """Same math as `_forward_torch`; cache rows are quantized and published by one fused launch, ropes run in
         place, attention and the indexer use the engine's kernels, o_a is one grouped bmm."""
         L, pos, n, dev = self.layer, ctx.pos, x.shape[0], x.device
@@ -850,14 +1076,18 @@ class _Attention(nn.Module):
         if side is not None and full:
             fork, done = self._side_events
             with torch.cuda.stream(side):
-                # The step's paged descriptors and this layer's logits schedule read only the step's metadata (which the
-                # side stream already follows): issued ahead of the wait for this layer's input, off its critical path.
+                # descriptors and logits schedule read only step metadata: issue them before the layer input
                 desc = (
                     self._index_desc(ctx)
                     if self.is_index_source and ("desc", self.owner) not in ctx.cache
                     else None
                 )
-                if self.is_index_source and not self.uses_cands:
+                # the full-logits kernel that a releasing store hands the indexer to reads no schedule
+                if (
+                    self.is_index_source
+                    and not self.uses_cands
+                    and not self._store_releases_logits(ctx, n)
+                ):
                     lsched = csa2_logits_schedule(self._index_desc(ctx)[1], _rows_per_request(ctx))
                 # A Reindex consumer of the one-launch select: its source's published candidate blocks' index rows go
                 # to L2 while this layer projects (the built-in `prefetch_candidate_pages`, #22465), once published.
@@ -915,6 +1145,9 @@ class _Attention(nn.Module):
             self.q_rank,
             x_mxfp8=x_mxfp8,
             native_eager=True,
+            sm103_ll=self._sm103_single_request,
+            weight_n16_k64=self.w_qkv_n16_k64,
+            early_qkv=self._sm103_early_qkv,
         )
         # generation steps run the engine's direct decode (single launch up to 16 rows, as its CSA2 module does; more
         # rows in chunks); it rotates the query as it loads it, unless q_b's
@@ -926,14 +1159,19 @@ class _Attention(nn.Module):
         )
         # a FULL layer whose Q-B takes the small-M kernel normalizes the latent once, as stock's `_project_query_latent`
         # (both Q-Bs read the normalized bf16 rows); other layers fold the norm into their Q-B kernel
-        if full and csa2_mxfp8_epilogue_rope(n, self.wq_b):
+        norm_once = full and csa2_mxfp8_epilogue_rope(n, self.wq_b)
+        if norm_once:
             q_in, q_norm = csa2_q_norm(qr_raw, self.q_norm, self.eps), None
+            idx_in, idx_norm = q_in, None
         else:
             q_in, q_norm = qr_raw, (self.q_norm, self.eps)
+            idx_in, idx_norm = q_in, q_norm
         side_q = side is not None and not full
         # Index-source / owner layers project the attention query on the side stream after their compression (the
         # engine's late query of FULL layers: off this stream's chain to the indexer; the attention waits for it).
         late_q = side is not None and full
+        # A candidate consumer's index Q-B packs its index queries; its window rows go out on the side stream.
+        idxq_pack = late_q and idx_norm is None and self._idxq_pack_applies(ctx, n)
         if side_q:
             fork, done = self._side_events
             fork.record()
@@ -954,10 +1192,11 @@ class _Attention(nn.Module):
                 0,
                 None if rope_in_decode else (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
                 q_norm,
+                sm103_ll=self._sm103_single_request,
             ).view(n, self.hl, self.hd)
             if side_q:
                 done.record()
-            elif late_q:
+            elif late_q and not idxq_pack:
                 self._q_events[1].record()
         if side_q or late_q:
             q.record_stream(torch.cuda.current_stream())
@@ -965,28 +1204,52 @@ class _Attention(nn.Module):
         # a context chunk of a < 64-head rank attends as stock's backend does (E4M3 staging + trtllm-gen context FMHA):
         # its rows are published in the pool first and read back through the window slots, as there
         if ctx.paged:  # generation: attention reads the window straight from the pool
+            _join_step_plans(ctx)  # (the plans built on their own stream, `prefetch_step_plans`)
             reads, writes, visible = _swa_plan(ctx, self.ratios)
             swa_slots = writes[L]
         else:
             ctx_reads, swa_slots = _swa_context_slots(ctx, L, self.ratios)
         swa = (swa_pool, swa_slots, kv_raw, (self.kv_norm, self.eps), (pos, rope_q, self.rd))
-        main = index = index_q = None
-        if (
+        main = index = index_q = packed_early = None
+        if idxq_pack:
+            # the index Q-B with its index-query packing (bit for bit the cache write's split job of its bf16 output)
+            data, scales = csa2_index_query_pack(
+                idx_in,
+                self.i_wq_b,
+                self.i_wq_b_s,
+                self.sw["i_q_b"],
+                pos,
+                rope_c.view(-1, 2, self.rd // 2),
+                rms_norm=idx_norm,
+            )
+            # per head: E2M1 data bytes and a UE8M0 scale per 32 channels
+            packed_early = (
+                data.view(n, self.index_heads, self.index_hd // 2),
+                scales.view(n, self.index_heads, self.index_hd // 32),
+            )
+            with torch.cuda.stream(side):
+                # this layer's window rows, behind its late query on the side stream (the decode joins both below)
+                for t in (kv_raw, swa_slots):
+                    t.record_stream(side)
+                csa2_store_rows(swa, None, None, None)
+                self._q_events[1].record()
+        elif (
             self.ratio and self.is_index_source
         ):  # this stream's half, next to the side stream's (joined below)
             index_q = csa2_mxfp8_linear(
-                q_in,
+                idx_in,
                 self.i_wq_b,
                 self.i_wq_b_s,
                 self.sw["i_q_b"],
                 self.alpha,
                 0,
                 (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
-                q_norm,
+                idx_norm,
+                sm103_ll=self._sm103_single_request,
             ).view(n, self.index_heads, self.index_hd)
         if side is not None and full:
             torch.cuda.current_stream().wait_event(self._side_events[1])
-            if wstream is not None:
+            if wstream is not None and not self._weights_at_indexer:
                 torch.cuda.current_stream().wait_event(self._weights_done)
             for t in (side_w, *(comp or ())):
                 if t is not None:
@@ -1001,19 +1264,50 @@ class _Attention(nn.Module):
                 (self.i_knorm, self.eps),
                 (first, rope_c, self.rd),
             )
-        packed_q = csa2_store_rows(swa, main, index, index_q)
+        # A Reuse layer copies in its source's decoded main rows; its cache write releases the decode after its wait.
+        image_in = self._main_image_in(ctx, n) if ctx.paged else None
+        # the store in front of the full-logits indexer releases it after its own wait (one decision for both)
+        logits_early = self._store_releases_logits(ctx, n)
+        if idxq_pack:
+            packed_q = packed_early  # (the window rows went out on the side stream)
+        else:
+            packed_q = csa2_store_rows(
+                swa, main, index, index_q, release_after_wait=image_in is not None or logits_early
+            )
         if side_q:
             torch.cuda.current_stream().wait_event(self._side_events[1])
 
         main_pool = main_table = topk = None
         if self.ratio:
             if self.is_index_source:
-                self._index_topk(ctx, x, packed_q, pos, side_w)
+                # MV2-EXCEPTION(target): where the index weights join this stream is fixed at load; on SM103 the store
+                # ahead waits for the compressed rows alone (the same kernels and bits either way)
+                if wstream is not None and self._weights_at_indexer:
+                    torch.cuda.current_stream().wait_event(self._weights_done)
+                # the SM103 six-row scorer joins its head weights here and loads nothing before its wait
+                self._index_topk(ctx, x, packed_q, pos, side_w, full_logits_required=logits_early)
             o = self.owner
             main_pool, main_table, topk = _pool(ctx, o, GLOBAL), _table(ctx, o, GLOBAL), ctx.topk
         if late_q:
             torch.cuda.current_stream().wait_event(self._q_events[1])
         _note(self, ctx, "direct_decode" if ctx.paged else "staged_context", "fused-rows")
+        rows_out = None
+        # MV2-EXCEPTION(target): a low-M pair decode-graph step defers the O-B to the next boundary (fixed at load).
+        ob_deferred = bool(
+            n
+            and o_b_in_boundary
+            and hc_ob_deferrable(n, self.wo_b, self.wo_b_s)
+            and csa2_o_lowm_pair(n, self.o_a_w, self.wo_b, self.wo_b_s)
+        )
+        # a six-row step's decode rotates its output's RoPE channels back where its O-A reads that output as is
+        rotate_oa = bool(
+            self._sm103_rotate_oa
+            and ob_deferred
+            and rope_in_decode
+            and n == LL_ROWS
+            and image_in is not None
+        )
+        o_rope = ob_deferred and rope_in_decode and rotate_oa
         if not ctx.paged:
             main_logical = main_mapping = None
             if self.ratio:
@@ -1051,6 +1345,11 @@ class _Attention(nn.Module):
                         n, -(-topk.shape[1] // 64) * 64, dtype=torch.int64, device=dev
                     )
                     ctx.cache["slots"] = (self.owner, self.ratio, slots_out)
+                    # the decoded main rows too, for the Reuse layers of this owner and ratio
+                    image = self._main_image_bytes(n, slots_out.shape[1], dev)
+                    if image:
+                        rows_out = torch.empty(n, image, dtype=torch.uint8, device=dev)
+                    ctx.cache["rows"] = (self.owner, self.ratio, rows_out)
                 else:
                     owner, ratio, rows = ctx.cache.get("slots", (None, None, None))
                     main_slots = rows if (owner, ratio) == (self.owner, self.ratio) else None
@@ -1072,7 +1371,19 @@ class _Attention(nn.Module):
                 q_rope=(pos, rope_q) if rope_in_decode else None,
                 slots_out=slots_out,
                 main_slots=main_slots,
+                rows_out=rows_out,
+                rows_in=image_in,
+                o_rope=o_rope,
+                paired_rows=self._sm103_single_request,
             )
+        if ob_deferred:
+            latent = csa2_o_a_lowm(
+                att.view(n, -1), pos, rope_q, self.o_a_w, self.o_a_sf, rotated_back=o_rope,
+                early_oa=rotate_oa and self._sm103_early_oa,
+                oa_default_occupancy=rotate_oa and self._oa_default_occupancy,
+                sm103_ll=self._sm103_single_request,
+            )  # fmt: skip
+            return hc_ob_unprojected(latent, self.wo_b, self.wo_b_s)
         # inverse RoPE + grouped o_a + o_b: the low-M pair over a bf16 latent at decode sizes, else over an MXFP8 latent
         out = (
             csa2_o_projection(

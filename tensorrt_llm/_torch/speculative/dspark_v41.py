@@ -7,26 +7,41 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
 
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ..modules.multi_stream_utils import private_stream
 from ..pyexecutor import device_copy
+from . import interface
 from .dspark import DSparkSpecMetadata, DSv4DSparkWorker
+from .interface import _RNG_SLOT_SPAN, tail_bookkeep_draft_len
 
 if TYPE_CHECKING:
     from ..attention.backends.interface import AttentionMetadata
     from ..models.modeling_dspark_v41 import DSv41DSparkForCausalLM
     from ..pyexecutor.resource_manager import ResourceManager
+    from .interface import SpecMetadata
 
 
 class _DraftMetadataHostBuffer(TypedDict):
     event: torch.cuda.Event
     indices: NotRequired[torch.Tensor]
     values: NotRequired[torch.Tensor]
+
+
+@triton.jit
+def _copy_live_rows(src, dst, slot, dummy, words: tl.constexpr, block: tl.constexpr) -> None:
+    # One slot owns every row; a graph replay can switch it to the dummy (padding) slot.
+    live = tl.load(slot) != dummy
+    i = tl.program_id(0) * block + tl.arange(0, block)
+    value = tl.load(src + i, mask=(i < words) & live, other=0)
+    tl.store(dst + i, value, mask=i < words)
 
 
 class DSparkCopySite(device_copy.CopySiteEnum):
@@ -38,6 +53,9 @@ class DSparkCopySite(device_copy.CopySiteEnum):
 
 class DSv41DSparkWorker(DSv4DSparkWorker):
     """Seed and consume embedded draft KV owned by the CSA2 cache manager."""
+
+    # Set by enable_single_request_rows.
+    _single_request_rows: bool = False
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -105,6 +123,87 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             self._slot_upload.invalidate()
         if self._capacity_upload is not None:
             self._capacity_upload.invalidate()
+
+    def enable_single_request_rows(self) -> None:
+        """Captured one-request steps read the draft block's Philox state from the per-token rows and zero the
+        padding slot's logits in the copy (both bitwise the stock results)."""
+        self._single_request_rows = True
+        logger.info("[DSpark] single-request sampler rows on")
+
+    def _single_request_draft_len(
+        self, spec_metadata: "SpecMetadata", num_contexts: int, batch_size: int | None
+    ) -> int:
+        """The draft length when a captured step's one request owns the per-token rows, else 0."""
+        if not (
+            self._single_request_rows
+            and spec_metadata.is_cuda_graph
+            and spec_metadata.advanced_sampling_mode.is_fused
+        ):
+            return 0
+        return tail_bookkeep_draft_len(spec_metadata, num_contexts, batch_size)
+
+    def _rng_state_per_request(
+        self,
+        spec_metadata: "SpecMetadata",
+        start: int = 0,
+        end: int | None = None,
+        repeat: int = 1,
+        *,
+        slot: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        draft_len = self._single_request_draft_len(spec_metadata, start, end)
+        if draft_len and repeat == draft_len and slot == spec_metadata.rng_draft_slot(0):
+            # Token row r holds the request's seed and its offset + r * span (`tail_bookkeep_draft_len`), so the rows
+            # shifted by the draft slot are the stock expansion's values.
+            return (
+                spec_metadata.seeds[:repeat],
+                spec_metadata.offsets[:repeat] + slot * _RNG_SLOT_SPAN,
+            )
+        return super()._rng_state_per_request(spec_metadata, start, end, repeat, slot=slot)
+
+    def _zero_padding_rows(
+        self,
+        logits: torch.Tensor,
+        spec_metadata: "SpecMetadata",
+        num_contexts: int,
+        batch_size: int,
+        rows_per_request: int,
+        *,
+        packed_verify: bool = False,
+    ) -> torch.Tensor:
+        draft_len = self._single_request_draft_len(spec_metadata, num_contexts, batch_size)
+        slot_ids = spec_metadata.batch_slot_ids if draft_len else None
+        if (
+            slot_ids is not None
+            and logits.dim() == 2
+            and logits.shape[0] == rows_per_request == draft_len + int(packed_verify)
+            # Cheap padding rows (`set_cheap_padding_rows`) get a one-hot logit, which the copy does not write.
+            and not interface._CHEAP_PADDING_ROWS
+            and interface._PADDING_FILL_OVERRIDE is None
+            and spec_metadata.dummy_slot_row > 0
+            and slot_ids.numel() > 0
+            and slot_ids.device == logits.device
+            and logits.is_cuda
+            and logits.is_contiguous()
+            and logits.dtype in (torch.bfloat16, torch.float32)
+            and logits.shape[1] * logits.element_size() % 4 == 0
+            and logits.data_ptr() % 4 == 0
+        ):
+            out = torch.empty_like(logits)
+            src = logits.view(torch.int32)
+            words, block = src.numel(), 1024
+            _copy_live_rows[(triton.cdiv(words, block),)](
+                src, out.view(torch.int32), slot_ids, spec_metadata.dummy_slot_row, words, block
+            )
+            return out
+        return super()._zero_padding_rows(
+            logits,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+            rows_per_request,
+            packed_verify=packed_verify,
+        )
 
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
@@ -647,6 +746,13 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     else:
                         self._private_context_history.pop(rid, None)
             first = last
+
+    def _context_draft_cache(self, rows: torch.Tensor) -> dict:
+        return {
+            "kv_pages": self._draft_kv_buffers,
+            "block_tables": self._draft_block_tables.index_select(0, rows),
+            "capacities": self._draft_capacities.index_select(0, rows),
+        }
 
     def _follow_target_step(
         self,

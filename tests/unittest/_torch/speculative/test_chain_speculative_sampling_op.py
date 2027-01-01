@@ -113,6 +113,58 @@ def test_rows_with_the_same_rng_state_agree_wherever_they_sit(rows: int) -> None
         assert torch.equal(tokens, first_tokens) and torch.equal(num, first_num)
 
 
+def test_cluster_rejection_matches_single_block_on_replay() -> None:
+    """A single request on SM103 runs the cluster kernel, also from a replayed graph. Its tokens
+    match the single-CTA kernel at every rejection position and at the bonus."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Cluster rejection sampling requires SM103")
+
+    depth, vocab = 5, 129280
+    # The last 4096-entry tile of the vocabulary is partial.
+    tail = vocab % 4096
+    # The first draw of this seed is exactly 1.0f: an accepted draft with p == q must stay accepted.
+    seed = 6267487
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        draft = torch.zeros((1, depth, vocab), dtype=torch.float32, device=DEV)
+        draft[:, :, 0] = 1
+        ids = torch.zeros((1, depth), dtype=torch.int32, device=DEV)
+        target = torch.zeros((1, depth + 1, vocab), dtype=torch.float32, device=DEV)
+        target[:, :, -1] = 1
+        rng = _rng(1, seed=seed)
+        # The first eager call sets up the cluster kernel before the capture.
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+            rejection_sampling_one_model(draft, ids, target, *rng)
+            torch.cuda.synchronize()
+        names = [event.name for event in profile.events()]
+        assert any("chainSpeculativeSamplingClusterKernel" in name for name in names), names
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            tokens, counts = rejection_sampling_one_model(draft, ids, target, *rng)
+
+        for pos in range(depth + 1):
+            # The drafts before pos are accepted. Target token 0 has no mass at pos, so a draft there
+            # is rejected. Dense rows put target and residual mass in every tile. The bonus row has
+            # mass only in the partial tile, so its scan lands there.
+            target[:, :pos].copy_(draft[:, :pos])
+            if pos < depth:
+                target[:, pos] = _probs(1, vocab, seed=pos)
+                target[:, pos, 0] = 0
+                draft[:, pos] = _probs(1, vocab, seed=100 + pos)
+                draft[:, pos, 0] = 1
+            else:
+                target[:, pos] = 0
+                target[:, pos, -tail:] = _probs(1, tail, seed=pos)
+            # Two requests take the single-CTA kernel; each row depends only on its own seed and offset.
+            reference, sizes = rejection_sampling_one_model(
+                *_repeat(2, draft[0], ids[0], target[0]), *_rng(2, seed=seed)
+            )
+            graph.replay()
+            assert sizes.tolist() == [pos + 1, pos + 1]
+            assert torch.equal(counts, sizes[:1])
+            assert torch.equal(tokens, reference[:1])
+
+
 def test_offset_moves_the_stream() -> None:
     num_draft, vocab, rows = 4, 1000, 64
     draft_probs, draft_tokens, target_probs = _repeat(rows, *_request(num_draft, vocab))

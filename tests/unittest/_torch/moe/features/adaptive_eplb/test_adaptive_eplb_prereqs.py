@@ -57,8 +57,18 @@ def _tactics(table):
         "_SM107_GENPHASE_TACTICS": {32: None, 64: None},
         "_SM107_GENPHASE_MAX_TOKENS_PER_RANK": 1024,
     }
-    _load(CUSTOM_OP, ["_sm107_tactic_bucket", "_sm107_kimi_k3_problem_key"], namespace)
+    _load(
+        CUSTOM_OP,
+        [
+            "_sm107_tactic_bucket",
+            "_sm107_key_shape",
+            "_SM107_GENPHASE_SHAPE_BUCKETS",
+            "_sm107_kimi_k3_problem_key",
+        ],
+        namespace,
+    )
     namespace["_SM107_GENPHASE_SHAPE_TACTICS"] = table(namespace["_sm107_kimi_k3_problem_key"])
+    namespace["_SM107_GENPHASE_LAUNCH_TACTICS"] = {}
     _load(CUSTOM_OP, ["_sm107_genphase_shape_tactic"], namespace)
     return namespace
 

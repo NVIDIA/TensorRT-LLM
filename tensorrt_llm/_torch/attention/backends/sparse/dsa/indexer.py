@@ -103,30 +103,60 @@ _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
 # with another in-process executor replaying a CUDA graph that runs Python host functions
 # on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
+# Per-device bounded form of that pool (``pool_bytes`` given), never replaced, for the same reason.
+_MQA_BOUNDED_POOLS: dict[int, torch.cuda.MemPool] = {}
 _MQA_LOGITS_POOLS_LOCK = Lock()
 
 
+def _bounded_mqa_logits_pool(device: torch.device, pool_bytes: int) -> torch.cuda.MemPool:
+    """The device's ``use_on_oom`` pool for FP32 logits of up to ``pool_bytes`` (the caller's bound): one segment,
+    seeded at the first call; an out-of-memory allocation elsewhere may use its free bytes."""
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    pool = _MQA_BOUNDED_POOLS.get(key)
+    if pool is not None:
+        return pool
+    pool = torch.cuda.MemPool(use_on_oom=True)
+    from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+    monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
+    try:
+        with torch.cuda.use_mem_pool(pool, device=device):
+            torch.empty(pool_bytes, dtype=torch.uint8, device=device)
+    except torch.OutOfMemoryError:
+        pass  # unseeded: the pool grows on demand, as the unbounded one does
+    _MQA_BOUNDED_POOLS[key] = pool
+    logger.debug(f"MQA logits pool on cuda:{key}: seeded {pool_bytes / (1 << 30):.2f} GiB")
+    return pool
+
+
 def _run_mqa_logits(
-    device: torch.device, max_seqlen_k: int, run: Callable[[], torch.Tensor]
+    device: torch.device,
+    max_seqlen_k: int,
+    run: Callable[[], torch.Tensor],
+    pool_bytes: int = 0,
 ) -> torch.Tensor:
-    """Reuse a pool for varying compressed-logit widths, with one retry on device OOM."""
+    """Reuse a pool for varying compressed-logit widths, with one retry on device OOM: ``_bounded_mqa_logits_pool``
+    seeded with ``pool_bytes`` (the largest logits of any call), else a segment per larger width seen."""
     if max_seqlen_k <= 0 or torch.cuda.is_current_stream_capturing():
         return run()
     device_index = torch.cuda.current_device() if device.index is None else device.index
     with _MQA_LOGITS_POOLS_LOCK:
-        pool = _MQA_LOGITS_POOLS.get(device_index)
-        if pool is None:
-            pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
-            from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+        if pool_bytes > 0:
+            pool = _bounded_mqa_logits_pool(device, pool_bytes)
+        else:
+            pool = _MQA_LOGITS_POOLS.get(device_index)
+            if pool is None:
+                pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
+                from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
 
-            monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
+                monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
     try:
         with torch.cuda.use_mem_pool(pool, device=device):
             return run()
     except RuntimeError as exc:
         if out_of_memory_kind(exc) is not OomKind.DEVICE:
             raise
-    with _MQA_LOGITS_POOLS_LOCK:
+    with _MQA_LOGITS_POOLS_LOCK:  # (the bounded pool stays)
         if _MQA_LOGITS_POOLS.get(device_index) is pool:
             del _MQA_LOGITS_POOLS[device_index]
     del pool

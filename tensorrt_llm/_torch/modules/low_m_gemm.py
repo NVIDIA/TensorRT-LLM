@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, ove
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import pad_up
 
@@ -23,6 +23,9 @@ from ..autotuner import (
 from ..cute_dsl_utils import graph_safe_from_dlpack
 from ..flashinfer_utils import get_env_enable_pdl
 from . import low_m_mma_gemm
+
+# TRTLLM_ENABLE_PDL, read once at import: no per-call environment read on the forward path (P0.2).
+_ENABLE_PDL = get_env_enable_pdl()
 
 _BACKEND_ENV = "TRTLLM_LOW_M_GEMM_BACKEND"
 
@@ -1054,8 +1057,8 @@ def lowm_fp8_mma_fits(m: int, n: int, k: int) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def lowm_mma_options() -> Tuple[bool, bool]:
-    """``(bf16_dequant, swap_ab)`` of the MMA kernel; both give the plain kernel's bits."""
-    return is_blackwell_datacenter(), is_blackwell_datacenter()
+    """``(bf16_dequant, swap_ab)`` of the MMA kernel, both on the SM100 family; both give the plain kernel's bits."""
+    return is_sm_100f(), is_sm_100f()
 
 
 @functools.lru_cache(maxsize=None)
@@ -1128,6 +1131,12 @@ def _compiled_mma(
     index_pack: bool = False,
     out_swiglu_limit: float = 0.0,
     release_after_wait: bool = False,
+    a_rope_smem: bool = False,
+    release_at_exit: bool = False,
+    packed_n16_k64: bool = False,
+    prefix_chunks: int = 0,
+    prefix_store: bool = False,
+    default_occupancy: bool = False,
 ):
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
@@ -1154,6 +1163,12 @@ def _compiled_mma(
         index_pack=index_pack,
         out_swiglu_limit=out_swiglu_limit,
         release_after_wait=release_after_wait,
+        a_rope_smem=a_rope_smem,
+        release_at_exit=release_at_exit,
+        packed_n16_k64=packed_n16_k64,
+        prefix_chunks=prefix_chunks,
+        prefix_store=prefix_store,
+        default_occupancy=default_occupancy,
     )
     dev = torch.device("cuda")
     groups = n // group_n if group_n else 1
@@ -1212,7 +1227,7 @@ def _compiled_mma(
 # (``lowm_tiles``, the CSA2 query tiles) must change only at a bucket boundary, so that all the
 # row counts of a bucket ask for the same kernel.
 _MMA_ROW_BUCKETS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 48, 64)
-# The arguments after M of every _compiled_mma call outside decode CUDA graphs so far, as
+# The arguments after M of every bucketed _compiled_mma call outside decode CUDA graphs so far, as
 # (positional, keyword items). Append-only, and bounded by the distinct GEMM shapes and options.
 _MMA_SIGNATURES: Dict[Tuple[tuple, tuple], None] = {}
 # (M, arguments after M) of every kernel built through _mma_kernel or the prewarm.
@@ -1242,7 +1257,8 @@ def _mma_kernel(m: int, *args, **kwargs) -> Tuple[Any, int]:
     """The MMA kernel ``_compiled_mma`` builds for a call with ``m`` rows, and its row count.
 
     Outside a decode CUDA graph pass a call is recorded for ``prewarm_mma_row_buckets`` and gets
-    the kernel of its row bucket, unless its exact row count already has one.
+    the kernel of its row bucket, unless its exact row count already has one or it is an exact-shape
+    early weight conversion (``prefix_chunks``).
     """
     signature = (args, tuple(kwargs.items()))
     graph_pass = _decode_graph_pass()
@@ -1250,7 +1266,7 @@ def _mma_kernel(m: int, *args, **kwargs) -> Tuple[Any, int]:
     if route is not None:
         return route
     rows = m
-    if 1 <= m <= _MMA_ROW_BUCKETS[-1] and not graph_pass:
+    if 1 <= m <= _MMA_ROW_BUCKETS[-1] and not graph_pass and not kwargs.get("prefix_chunks"):
         _MMA_SIGNATURES.setdefault(signature, None)
         if (m, signature) not in _MMA_BUILT:
             rows = next(rows for rows in _MMA_ROW_BUCKETS if rows >= m)
@@ -1452,6 +1468,8 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = ...,
     release_after_wait: bool = ...,
     mma_options: tuple[bool, bool] | None = ...,
+    sm107_ll: bool = ...,
+    rope_ready: bool = ...,
 ) -> torch.Tensor: ...
 
 
@@ -1470,6 +1488,8 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = ...,
     release_after_wait: bool = ...,
     mma_options: tuple[bool, bool] | None = ...,
+    sm107_ll: bool = ...,
+    rope_ready: bool = ...,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -1487,6 +1507,11 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = None,
     release_after_wait: bool = False,
     mma_options: tuple[bool, bool] | None = None,
+    release_at_exit: bool = False,
+    sm107_ll: bool = False,
+    rope_ready: bool = False,
+    packed_n16_k64: bool = False,
+    prefix_chunks: int = 0,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     """y = x @ dequant(weight).T for small M, in BF16.
 
@@ -1505,9 +1530,25 @@ def mxfp8_lowm_linear(
     weight and the result ``swiglu(x @ dequant(weight).T, swiglu_limit=L)`` ``[M, I]``, bit for
     bit. ``release_after_wait``: dependents are released after this launch's dependency wait.
     ``mma_options`` overrides (BF16 dequantization, operand swap) for this call.
+    ``release_at_exit``: dependents launch only at this launch's completion (no early trigger).
+    ``sm107_ll``: a one-request decode call (fixed at load) that takes the ``lowm_decode_sm107`` parts.
+    ``rope_ready``: the RoPE positions and table are final early, so an ``sm107_ll`` launch reads them before its wait.
+    ``packed_n16_k64`` (two tiles): ``weight``'s bytes in ``[N/16, K/64, 16, 64]`` order (``pack_n16_k64``).
+    ``prefix_chunks`` (with PDL): each warp converts the weights of its first that many K chunks before the dependency
+    wait (the same bits).
     """
     m, k = x.shape
     n = weight.shape[0]
+    if packed_n16_k64 and not (
+        n % 16 == 0
+        and k % 64 == 0
+        and n_tiles == 2
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+    ):
+        raise ValueError(
+            "the N16 K64 layout takes a contiguous E4M3 weight of 16 x 64 blocks, two tiles"
+        )
     if n % (8 * n_tiles):
         raise ValueError(f"N={n} is not a multiple of {8 * n_tiles}")
     out_swiglu_limit = 0.0
@@ -1517,12 +1558,44 @@ def mxfp8_lowm_linear(
         if split_n or rope is not None or rms_norm is not None or scale_swizzled or n_tiles != 1:
             raise ValueError("swiglu_out_limit takes a plain launch")
         out_swiglu_limit = float(swiglu_out_limit)
+    if not (out_swiglu_limit or release_after_wait or packed_n16_k64):
+        # SM107 low-M parts for batch-1 decode shapes (lowm_decode_sm107, lowm_qkva_sm107); None falls through
+        from ..kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_linear
+        from ..kernels.blackwell.lowm_qkva_sm107 import lowm_qkva_sm107_gemm
+
+        y = lowm_decode_sm107_linear(
+            x,
+            weight,
+            scale_lin,
+            split_n=split_n,
+            rope=rope,
+            scale_swizzled=scale_swizzled,
+            rms_norm=rms_norm,
+            use_pdl=_ENABLE_PDL,
+            sm107_ll=sm107_ll,
+            release_at_exit=release_at_exit,
+            rope_ready=rope_ready,
+        )
+        if y is None and split_n and rope is None and rms_norm is None and not release_at_exit:
+            y = lowm_qkva_sm107_gemm(
+                x,
+                weight,
+                scale_lin,
+                split_n=split_n,
+                scale_swizzled=scale_swizzled,
+                use_pdl=_ENABLE_PDL,
+            )
+        if y is not None:
+            return y
     bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
+    pdl = get_env_enable_pdl()
+    if prefix_chunks and not pdl:
+        raise ValueError("the early weight conversion runs before a PDL launch's dependency wait")
     fn, rows = _mma_kernel(
         m,
         n,
         k,
-        get_env_enable_pdl(),
+        pdl,
         split_n,
         0,
         0 if rope is None else rope[2],
@@ -1535,6 +1608,10 @@ def mxfp8_lowm_linear(
         swap_ab=swap_ab,
         out_swiglu_limit=out_swiglu_limit,
         release_after_wait=release_after_wait,
+        **({"release_at_exit": True} if release_at_exit else {}),
+        **({"packed_n16_k64": True} if packed_n16_k64 else {}),
+        # MXFP8 scales are UE8M0: the prefix converts without the warp vote.
+        **({"prefix_chunks": prefix_chunks, "prefix_store": True} if prefix_chunks else {}),
     )
     x, x_view = _a_operand(x, rows)
     if out_swiglu_limit:
@@ -1566,6 +1643,14 @@ def mxfp8_lowm_linear(
     return (out, out2) if split_n else out
 
 
+def pack_n16_k64(weight: torch.Tensor) -> torch.Tensor:
+    """``weight`` E4M3 ``[N, K]`` (N a multiple of 16, K of 64) with its bytes in ``[N/16, K/64, 16, 64]`` order: the
+    layout of ``mxfp8_lowm_linear(packed_n16_k64=True)`` (a load-time copy)."""
+    n, k = weight.shape
+    blocks = weight.contiguous().view(torch.uint8).view(n // 16, 16, k // 64, 64)
+    return blocks.transpose(1, 2).contiguous().view(torch.float8_e4m3fn).view(n, k)
+
+
 def _is_bf16_value(value: float) -> bool:
     """Whether ``value`` (rounded to FP32) is exactly a BF16 value."""
     import struct
@@ -1590,36 +1675,69 @@ def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[f
     )
 
 
-def mxfp8_lowm_index_query(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale_swizzled: torch.Tensor,
-    positions: torch.Tensor,
-    cos_sin: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """RoPE'd index queries ``x @ dequant(weight).T`` as ``(data int8 [M, H, 64], scales uint8
-    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``."""
-    m, k = x.shape
-    n = weight.shape[0]
-    if n % 128:
-        raise ValueError(f"N={n} is not a whole number of 128-wide heads")
-    heads = n // 128
+def _index_query_kernel(n: int, k: int, rope_rows: int) -> Tuple[tuple, dict]:
+    """The ``_mma_kernel`` arguments after M of ``mxfp8_lowm_index_query``'s MMA launch."""
     bf16_dequant, swap_ab = lowm_mma_options()
-    fn, rows = _mma_kernel(
-        m,
-        n,
-        k,
-        get_env_enable_pdl(),
-        0,
-        0,
-        128,
-        cos_sin.shape[0],
+    return (n, k, get_env_enable_pdl(), 0, 0, 128, rope_rows), dict(
         scale_swizzled=True,
         n_tiles=4,
         bf16_dequant=bf16_dequant,
         swap_ab=swap_ab,
         index_pack=True,
     )
+
+
+def prime_lowm_index_query(m: int, weight: torch.Tensor, rope_rows: int) -> None:
+    """Build ``mxfp8_lowm_index_query``'s MMA kernel of exactly ``m`` rows at load, so a decode-graph capture of it
+    launches without compiling (``prewarm_mma_row_buckets`` does not record it)."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "the index-query kernel is built at load, not during a CUDA-graph capture"
+        )
+    args, kwargs = _index_query_kernel(weight.shape[0], weight.shape[1], rope_rows)
+    _compiled_mma(m, *args, **kwargs)
+    with _MMA_LOCK:
+        _MMA_BUILT.add((m, (args, tuple(kwargs.items()))))
+
+
+def mxfp8_lowm_index_query(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_swizzled: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    sm107_ll: bool = False,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
+    rope_ready: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """RoPE'd index queries ``x @ dequant(weight).T`` as ``(data int8 [M, H, 64], scales uint8
+    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``.
+    ``sm107_ll``: a one-request decode on ``lowm_decode_sm107_index_query`` (the same bits), where ``rms_norm`` (gamma,
+    eps) packs the queries of ``rms_norm(x) * gamma``. ``rope_ready``: as ``mxfp8_lowm_linear``'s."""
+    m, k = x.shape
+    n = weight.shape[0]
+    if n % 128:
+        raise ValueError(f"N={n} is not a whole number of 128-wide heads")
+    if sm107_ll:
+        from ..kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_index_query
+
+        packed = lowm_decode_sm107_index_query(
+            x,
+            weight,
+            scale_swizzled,
+            positions,
+            cos_sin,
+            use_pdl=_ENABLE_PDL,
+            rms_norm=rms_norm,
+            rope_ready=rope_ready,
+        )
+        if packed is not None:
+            return packed
+    if rms_norm is not None:
+        raise ValueError("the packed index queries fold the norm on the SM107 LL kernel only")
+    heads = n // 128
+    args, kwargs = _index_query_kernel(n, k, cos_sin.shape[0])
+    fn, rows = _mma_kernel(m, *args, **kwargs)
     x, x_view = _a_operand(x, rows)
     data = torch.empty((rows, heads, 64), dtype=torch.uint8, device=x.device)
     scales = torch.empty((rows, heads, 4), dtype=torch.uint8, device=x.device)
@@ -1711,6 +1829,11 @@ def fp8_grouped_lowm(
     inverse_rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
     n_tiles: int = 1,
     release_after_wait: bool = False,
+    mma_options: tuple[bool, bool] | None = None,
+    rope_smem: bool = False,
+    *,
+    prefix_chunks: int = 0,
+    default_occupancy: bool = False,
 ) -> torch.Tensor:
     """Grouped small-M GEMM over FP8 weights.
 
@@ -1722,18 +1845,25 @@ def fp8_grouped_lowm(
     64 columns of every head of x back as they load, as ``mla_rope_inplace(inverse=True)``.
     ``n_tiles``: 8-column tiles per CTA (``group_n`` a multiple of ``8 * n_tiles``), same result.
     ``release_after_wait``: dependents are released after this launch's dependency wait.
+    ``mma_options``: as :func:`mxfp8_lowm_linear`'s. ``rope_smem`` (with ``inverse_rope``): each CTA stages
+    its rows' cos/sin table rows in shared memory once (the same result). ``prefix_chunks`` (with PDL): each warp
+    converts the weights of its first that many K chunks before the dependency wait; ``default_occupancy``: the
+    compiler picks the register allocation. Both give the plain launch's bits.
     """
     m = x.shape[0]
     n, k = weight.shape
     if (group_n or n) % (8 * n_tiles):
         raise ValueError(f"N={group_n or n} is not a multiple of {8 * n_tiles}")
     block128 = scale.dtype == torch.float32
-    bf16_dequant, swap_ab = lowm_mma_options()
+    bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
+    pdl = get_env_enable_pdl()
+    if prefix_chunks and not pdl:
+        raise ValueError("the early weight conversion runs before a PDL launch's dependency wait")
     fn, rows = _mma_kernel(
         m,
         n,
         k,
-        get_env_enable_pdl(),
+        pdl,
         0,
         group_n,
         scale_block128=block128,
@@ -1743,6 +1873,9 @@ def fp8_grouped_lowm(
         bf16_dequant=bf16_dequant,
         swap_ab=swap_ab,
         release_after_wait=release_after_wait,
+        **({"a_rope_smem": True} if rope_smem and inverse_rope is not None else {}),
+        **({"prefix_chunks": prefix_chunks} if prefix_chunks else {}),
+        **({"default_occupancy": True} if default_occupancy else {}),
     )
     x, x_view = _a_operand(x, rows)
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)

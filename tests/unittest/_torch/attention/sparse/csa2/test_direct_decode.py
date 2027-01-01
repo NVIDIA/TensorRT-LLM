@@ -480,14 +480,15 @@ def test_exported_slots_replace_the_mapping_bitwise(rows, heads):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 keys-as-M attention",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SM100/SM103/SM107 keys-as-M attention",
 )
 @torch.inference_mode()
 def test_exported_main_rows_replace_the_decode_bitwise():
     """An index source storing its decoded main rows is unchanged, and a Reuse launch loading them
     (the pool overwritten meanwhile) equals the one decoding them from the exported slots, eagerly
-    and in graph replays."""
+    and in graph replays (on SM107 the Reuse launches load their main rows before the wait)."""
     rows = 6
     case = _case(rows, 8, 128, 512, mapped=True, seed=46)
     q, swa, si, main, mi, sink, mapping = case
@@ -524,6 +525,138 @@ def test_exported_main_rows_replace_the_decode_bitwise():
         mi.copy_(mi.flip(1))
         graph.replay()
         check()
+
+
+SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 keys-as-M attention",
+)
+
+
+@SM107
+@pytest.mark.parametrize("rows,main_width", [(6, 512), (6, 0), (1, 512), (16, 512)])
+@torch.inference_mode()
+def test_sm107_bf16x2_row_decode_is_bitwise(monkeypatch, rows, main_width):
+    """SM107 keys-as-M launches decode their key rows with BF16x2 products (exact, as the FP32 products before their
+    BF16 rounding): the same bits as the FP32-product decode, mapped and over exported slots."""
+    case = _case(rows, 8, 128, main_width, mapped=True, seed=70 + rows)
+    if main_width:
+        slots = torch.empty(rows, main_width, dtype=torch.int64, device="cuda")
+        got = _bits(_run(case, slots_out=slots)).clone()
+    else:
+        got = _bits(_run(case)).clone()
+    kernel_type = direct_decode._kernel_type()
+
+    def fp32_rows(*config):
+        return kernel_type(*config[:-1], False)
+
+    monkeypatch.setattr(direct_decode, "_kernel_type", lambda: fp32_rows)
+    monkeypatch.setattr(direct_decode, "_COMPILED", {})
+    assert torch.equal(_bits(_run(case)), got)
+    _assert_close_to_fp32(_run(case), _reference(case))
+
+
+@SM107
+@pytest.mark.parametrize("main_width", [512, 0])
+@torch.inference_mode()
+def test_sm107_ready_window_rows_are_bitwise(main_width):
+    """``swa_ready`` (the query, the window slots and the window rows final before the preceding launch): the window
+    rows decode before the dependency wait, the same bits as the plain launch, eagerly and in graph replays."""
+    rows = 6
+    case = _case(rows, 8, 128, main_width, mapped=True, seed=80 + main_width)
+    q, swa, si, main, mi, sink, mapping = case
+    outputs = [torch.empty_like(q) for _ in range(3)]
+
+    def forward():
+        _run(case, output=outputs[0])
+        _run(case, output=outputs[1], inputs_ready=True)
+        _run(case, output=outputs[2], inputs_ready=True, swa_ready=True)
+
+    def check():
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(outputs[1]), _bits(outputs[0]))
+        assert torch.equal(_bits(outputs[2]), _bits(outputs[0]))
+        _assert_close_to_fp32(outputs[2], _reference(case))
+
+    forward()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward()
+    for trial in range(2):
+        q.copy_((torch.randn_like(q, dtype=torch.float32) * (trial + 1) * 0.5).to(torch.bfloat16))
+        swa.copy_(swa.roll(1, 0))
+        graph.replay()
+        check()
+
+
+@SM107
+@pytest.mark.parametrize("rows", [6, 8])
+@torch.inference_mode()
+def test_sm107_cluster16_matches_the_8_cta_launch(rows):
+    """``cluster16`` matches the 8-CTA launch up to its rounding, deterministically; its exported, image-fed,
+    ready-row and rotated-back forms keep their bits, eagerly and in graph replays."""
+    if rows > direct_decode.cluster16_max_rows(torch.cuda.current_device()):
+        pytest.skip(f"this device places fewer than {rows} 16-CTA clusters at once")
+    case = _case(rows, 8, 128, 512, mapped=True, seed=120 + rows)
+    q, swa, si, main, mi, sink, mapping = case
+    ll = dict(cluster16=True, smem_carveout=0)
+    image = direct_decode.main_rows_bytes(8, 128, 512, q.device)
+    slots = torch.empty(rows, 512, dtype=torch.int64, device="cuda")
+    main_rows = torch.full((rows, image), 0xFF, dtype=torch.uint8, device="cuda")
+    reuse = (q, swa, si, main, slots, sink, None)
+    # Quarter-turn RoPE: the rotated-back output is the plain one with RoPE pairs swapped and negated.
+    pair = torch.arange(32, device="cuda")
+    turns = (torch.arange(rows, device="cuda")[:, None] + pair + pair // 4 + pair // 16) % 4
+    cos = torch.tensor([1.0, 0.0, -1.0, 0.0], device="cuda")[turns]
+    sin = torch.tensor([0.0, 1.0, 0.0, -1.0], device="cuda")[turns]
+    rope = (torch.arange(rows, device="cuda", dtype=torch.int32), torch.cat((cos, sin), 1))
+    outputs = [torch.empty_like(q) for _ in range(7)]
+
+    def forward():
+        _run(case, output=outputs[0], **ll)
+        _run(case, output=outputs[1], slots_out=slots, rows_out=main_rows, **ll)
+        slots.add_(0)
+        _run(reuse, output=outputs[2], main_ready=True, **ll)
+        # A launch that decoded the pool instead of loading the rows would now differ.
+        main.bitwise_not_()
+        _run(reuse, output=outputs[3], main_ready=True, rows_in=main_rows, **ll)
+        main.bitwise_not_()
+        _run(case, output=outputs[4], inputs_ready=True, swa_ready=True, query_rope=rope, **ll)
+        _run(case, output=outputs[5], query_rope=rope, output_rope=True, **ll)
+        _run(case, output=outputs[6])
+
+    def check():
+        torch.cuda.synchronize()
+        plain, eight = outputs[0], outputs[6]
+        for out in outputs[1:4]:
+            assert torch.equal(_bits(out), _bits(plain))
+        x, y = outputs[4][..., 448::2].float(), outputs[4][..., 449::2].float()
+        rotated = outputs[4].clone()
+        rotated[..., 448::2] = (x * cos[:, None] + y * sin[:, None]).bfloat16()
+        rotated[..., 449::2] = (y * cos[:, None] - x * sin[:, None]).bfloat16()
+        assert torch.equal(_bits(outputs[5]), _bits(rotated))
+        _assert_close_to_fp32(plain, _reference(case))
+        torch.testing.assert_close(
+            plain.float(), eight.float(), rtol=2**-7, atol=2**-7 * eight.float().abs().max().item()
+        )
+        # The 16-CTA launch ran: its softmax and merge round differently.
+        assert not torch.equal(_bits(plain), _bits(eight))
+
+    forward()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forward()
+    for trial in range(2):
+        q.copy_((torch.randn_like(q, dtype=torch.float32) * (trial + 1) * 0.5).to(torch.bfloat16))
+        mi.copy_(mi.flip(1))
+        graph.replay()
+        check()
+        first = _bits(outputs[0]).clone()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(outputs[0]), first)
 
 
 @pytest.mark.parametrize("swa_width,main_width", [(16, 16), (128, 128)])
@@ -977,3 +1110,46 @@ def test_sm103_pdl_waits_for_positions(monkeypatch: pytest.MonkeyPatch) -> None:
             assert torch.equal(_bits(ctrl_b), _bits(ref_b))
             assert torch.equal(ctrl_q.view(torch.uint8), ref_lq.view(torch.uint8))
             assert torch.equal(ctrl_s, ref_ls)
+
+
+@torch.inference_mode()
+def test_sm103_paired_cache_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The paired decode reuses the same row images as the default one, eagerly and under graph replay."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 paired cache rows required")
+    rows = 6
+    case = _case(rows, 8, 128, 512, mapped=True, seed=219)
+    q, swa, si, main, _, sink, _ = case
+    image_bytes = direct_decode.main_rows_bytes(8, 128, 512, q.device)
+    positions = torch.arange(rows, dtype=torch.int32, device=q.device)
+    angles = torch.arange(rows * 32, device=q.device, dtype=torch.float32).reshape(rows, 32)
+    rope = (positions, torch.stack((angles.cos(), angles.sin()), dim=1))
+    slots = torch.empty((rows, 512), dtype=torch.int64, device=q.device)
+    image = torch.empty((rows, image_bytes), dtype=torch.uint8, device=q.device)
+    reuse = (q, swa, si, main, slots, sink, None)
+    monkeypatch.setattr(direct_decode, "get_env_enable_pdl", lambda: True)
+
+    def run(paired):
+        first = _run(case, query_rope=rope, slots_out=slots, rows_out=image, paired_rows=paired)
+        slots.add_(0)
+        last = _run(
+            reuse,
+            query_rope=rope,
+            main_ready=True,
+            rows_in=image,
+            output_rope=True,
+            paired_rows=paired,
+        )
+        return first, last
+
+    first, last = run(False)
+    expected = (first, last, slots.clone(), image.clone())
+    run(True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        first, last = run(True)
+    image.fill_(255)
+    slots.fill_(-1)
+    graph.replay()
+    for actual, reference in zip((first, last, slots, image), expected, strict=True):
+        assert torch.equal(_bits(actual), _bits(reference))

@@ -285,6 +285,18 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
         "deployment (multi-node perf and natural-acceptance GSM8K accuracy coverage run via "
         "qa/perf/llm_perf_multinode.yml)"
     ),
+    "deepseek_v41/flash_nvfp4__sm_107__tep16_moe_tp4_ep4": (
+        "TP16 as two TP8 attention replicas over MoE TP4 x EP4 on 16 Rubin GPUs (four trays, an MPI "
+        "launch), which no CI stage or QA launcher starts"
+    ),
+    "deepseek_v41/flash_nvfp4__sm_107__dep2": (
+        "the two-GPU DEP2 context servers of disaggregated Rubin deployments with a DEP16 generation "
+        "server (24 or 30 Rubin GPUs), which no CI stage or QA launcher starts"
+    ),
+    "deepseek_v41/flash_nvfp4__sm_107__dep16": (
+        "a disaggregated DEP16 generation server (16 Rubin GPUs on four trays) behind DEP2 context "
+        "servers, which no CI stage or QA launcher starts"
+    ),
 }
 
 
@@ -469,6 +481,46 @@ _NO_CI_STAGE = {
         "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
         "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "flash_nvfp4__sm_107__dep2/test_modeling_v2_dep2_pull_combine_2gpu.py"
+    ): (
+        "2 ranks on sm_107 (the EP2 pull combine); CI has only the single-GPU GR100 stage "
+        "(auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "flash_nvfp4__sm_107__dep16/test_modeling_v2_sm107_dep16_megamoe_genphase.py"
+    ): (
+        "4 ranks on sm_107 (EP4 MegaMoE generation phase); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "flash_nvfp4__sm_107__dep16/test_modeling_v2_sm107_dep16_engram_beside.py"
+    ): (
+        "4 ranks on sm_107 (attention-DP Engram exchange); CI has only the single-GPU GR100 stage "
+        "(auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "ops/residual/test_modeling_v2_hc_allreduce_post_collapse_norm_mnnvl16.py"
+    ): "16 ranks over four trays (MNNVL fabric cells); no CI stage runs 16 ranks",
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_107__tep16_moe_tp4_ep4/"
+        "ops/residual/test_modeling_v2_tep16_hc_allreduce_rsar.py"
+    ): (
+        "16 ranks over four nodes on sm_107 (TP16 all-reduce); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
+        "ops/comm/test_modeling_v2_tep8_tp16_logit_gather.py"
+    ): "16 ranks over four trays on sm_103 (MNNVL multicast gather); no CI stage runs 16 ranks",
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
+        "test_modeling_v2_tep8_tp16_nonfinite_flag.py"
+    ): "16 ranks over four trays on sm_103 (TP16 verify-row flag); no CI stage runs 16 ranks",
 }
 
 

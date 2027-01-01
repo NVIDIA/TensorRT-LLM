@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: flashmla-csa2
+description: CSA2 sparse decode headers of a DeepSeek-V4.1 Modeling V2 target, derived from the SM100 head64 sparse decode of FlashMLA (deepseek-ai/FlashMLA, MIT)
+# The version is the FlashMLA commit that the build fetches, which has the head64 decode that these copies derive from.
+# The build fetches FlashMLA under the name flashmla, so this entry has a name of its own.
+version: 15f13e5030374295491c5ce31b02d7e63a7772c6
+# tensorrt-llm.yml maps the Modeling V2 source directories. A match on the file name has priority.
+basename_matches:
+- csa2SparseDecodeScKernel.cuh
+- csa2SparseDecodeScUtils.cuh

@@ -61,6 +61,7 @@ def _core(mod, vocab=64):
         engram_slots=EngramHistorySlots(mod._RING, -7, mod._MAX_REQS, DEV),
         cfg=NS(engram_max_ngram_size=3), _prev_reqs=0, _prev_ids=None, _staging={},
         engram_hash=NS(token_map=torch.arange(vocab, device=DEV, dtype=torch.int64) * 3),
+        _host_token_map=None,
     )  # fmt: skip
 
 
@@ -219,3 +220,44 @@ def test_a_released_request_rescheduled_in_the_same_rows_is_reseeded(target):
         (len(a.tokens) - 3, len(a.tokens) - 1)
     ]  # seeded again: the look-back of a new request
     assert int(core.req_slot[0]) == core.engram_slots.row_of(1)
+
+
+def test_tep8_seed_fills_match_base():
+    """A one-request generation server's host token map (`_fill_seeds` writes steps of at most four values): every step
+    of random admissions, releases, ring wraps and padding leaves `hist` and `req_slot` exactly as the device upload
+    path does."""
+    import random
+
+    mod = _mod("tep8_moe_tp4_ep2")
+    base, fast = _core(mod), _core(mod)
+    fast._host_token_map = fast.engram_hash.token_map.cpu().numpy()
+    fills = []
+
+    def fill_seeds(*args):
+        fills.append(args[0])
+        mod.ModelingV2Core._fill_seeds(fast, *args)
+
+    fast._fill_seeds = fill_seeds
+    rng = random.Random(3)
+    active, next_id = [], 1
+    for _ in range(300):
+        if len(active) < 5 and (not active or rng.random() < 0.3):
+            # Histories of every length mod the ring: the seeds wrap around its end.
+            active.append(_Req(next_id, [rng.randrange(64) for _ in range(rng.randrange(1, 40))]))
+            next_id += 1
+        elif active and rng.random() < 0.2:
+            done = active.pop(rng.randrange(len(active)))
+            for core in (base, fast):
+                mod.ModelingV2Core.release_request_state(core, done.py_request_id)
+        if len(active) > 1 and rng.random() < 0.2:
+            rng.shuffle(active)
+        for core in (base, fast):
+            mod.ModelingV2Core.on_step(
+                core,
+                NS(context_requests=[], generation_requests=list(active)),
+                NS(max_batch_size=8),
+            )
+        torch.cuda.synchronize()
+        assert torch.equal(fast.hist, base.hist)
+        assert torch.equal(fast.req_slot, base.req_slot)
+    assert fills

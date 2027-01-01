@@ -15,9 +15,24 @@
 # the License.
 #
 
-# deepseek_v41 native code. Each target keeps its own in <target>/csrc/; see the
-# modeling_v2 README.
+# deepseek_v41 native code: the SM107 lineage of the CSA2 sparse decode, shared
+# by the dep16 and dep2 ModelCores (107a holds the SM107 instances; 100f lets
+# every SM100-family build load the library). Target code lives in
+# <target>/csrc/.
 add_modeling_v2_family(deepseek_v41)
+
+add_modeling_v2_shared(
+  deepseek_v41
+  ARCHS 100f 107a
+  SOURCES *.cu *.cpp)
+
+# The flags of the engine's kernels/csa2SparseDecode.
+set_source_files_properties(
+  csa2SparseDecodeSc.cu PROPERTIES COMPILE_OPTIONS
+                                   "--use_fast_math;--expt-relaxed-constexpr")
+
+add_modeling_v2_target(deepseek_v41 flash_nvfp4__sm_107__dep2 ARCHS 100f 107a)
+add_modeling_v2_target(deepseek_v41 flash_nvfp4__sm_107__dep16 ARCHS 100f 107a)
 
 # DeepSeek-V4.1-Flash (native release) on RTX PRO 6000 (SM120), TP4 attention
 # with MoE TP2 x EP2.

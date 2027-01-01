@@ -532,6 +532,53 @@ def test_tokens_and_probs_agree_with_the_probs_only_op() -> None:
     torch.testing.assert_close(probs_both, probs_only, atol=1e-6, rtol=1e-5)
 
 
+def test_split_sampler_preserves_rows_at_decode_batch_sizes() -> None:
+    """Compare the SM103 verification and draft kernels with the generic split kernels."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The fixed-width split kernels require SM103")
+
+    dev = "cuda"
+    vocab = 129280
+    generator = torch.Generator(device=dev).manual_seed(7)
+    logits = torch.randn(7, vocab, generator=generator, device=dev)
+    # Exercise the scratch header, the split boundary and the final partial block.
+    logits[0].fill_(-torch.inf)
+    logits[0, [0, 1, 31]] = 0
+    logits[1].fill_(-torch.inf)
+    logits[1, [vocab // 8 - 1, vocab // 8, vocab - 1]] = 0
+    temps, top_ks, top_ps, min_ps = _params(7, device=dev)
+    seeds = torch.arange(7, device=dev, dtype=torch.int64)
+    offsets = seeds * 32
+    verify = logits.bfloat16()
+
+    def sample(n: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return fused.fused_sample_from_logits_with_probs(
+            logits[:n],
+            temps[:n],
+            top_ks[:n],
+            top_ps[:n],
+            min_ps[:n],
+            seed=seeds[:n],
+            offset=offsets[:n],
+        )
+
+    # One extra row selects the generic kernels. Keep the same per-row Philox inputs.
+    expected = fused.fused_compute_probs_from_logits(verify, temps, top_ks, top_ps, min_ps)
+    expected_ids, expected_probs = sample(6)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as profile:
+        actual = fused.fused_compute_probs_from_logits(
+            verify[:6], temps[:6], top_ks[:6], top_ps[:6], min_ps[:6]
+        )
+        ids, probs = sample(5)
+        torch.cuda.synchronize()
+    names = [event.name for event in profile.events()]
+    assert any("smallBatchSplitStatsKernel<__nv_bfloat16, true>" in name for name in names), names
+    assert any("smallBatchSplitFinalizeKernel<float, true, true>" in name for name in names), names
+    assert torch.equal(actual, expected[:6])
+    assert torch.equal(ids, expected_ids[:5])
+    assert torch.equal(probs, expected_probs[:5])
+
+
 def test_same_seed_and_offset_reproduce_the_same_tokens() -> None:
     dev = "cuda"
     torch.manual_seed(0)

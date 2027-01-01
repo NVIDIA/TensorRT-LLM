@@ -42,6 +42,17 @@ th::Tensor cublas_scaled_mm(th::Tensor const& mat_a, th::Tensor const& mat_b, th
 th::Tensor& cublas_scaled_mm_out(th::Tensor const& mat_a, th::Tensor const& mat_b, th::Tensor const& scale_a,
     th::Tensor const& scale_b, std::optional<at::Tensor> const& bias, th::Tensor& out, int64_t epilogue = 0,
     std::optional<at::Tensor> const& d_scale = std::nullopt);
+
+//! BF16 out = x @ w^T (FP32 accumulation, BF16 or FP32 out) on cuBLASLt with a chosen algo. A tactic is an SM count
+//! target (0: none) followed by the algo's config ids (algo, tile, stages, split-K, reduction, CTA swizzle, custom
+//! option, cluster shape, optionally inner shape); an empty tactic, or ids this cuBLAS rejects, runs the heuristic's
+//! best (a rejected tactic logs a warning once per problem).
+class CublasLtBf16GemmRunner : public torch::CustomClassHolder
+{
+public:
+    //! Writes x @ w^T into out (rows of a unit inner stride; out may be row-strided) on the current stream.
+    void runGemm(th::Tensor const& x, th::Tensor const& w, th::Tensor out, std::vector<int64_t> const& tactic) const;
+};
 } // namespace torch_ext
 
 TRTLLM_NAMESPACE_END

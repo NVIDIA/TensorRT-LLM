@@ -200,10 +200,10 @@ class DSv4RouteNvfp4QuantKernel:
     skipped). ``mxfp8`` also writes each token as MXFP8. Without ``quant`` the launch only routes
     (an input the producer already quantized). With ``num_local`` the tables cover the experts
     ``[local_start, local_start + num_local)`` of an expert-parallel rank, numbered from 0; with
-    ``dynamic_ep`` = (rank, 2) both ranks hold all experts and the tables cover this rank's share of
-    the used ones (``home_first_owner``). ``pdl`` launches it as a programmatic dependent of the
-    previous kernel. With ``splits`` > 1 the logits are K-chunk partials ``[splits, tokens,
-    experts]``, summed s = 0 .. splits-1 as they load.
+    ``dynamic_ep`` = (rank, N), N in ``DYNAMIC_EP_SIZES``, every rank holds all experts and the tables
+    cover this rank's share of the used ones (``home_first_owner``). ``pdl`` launches it as a
+    programmatic dependent of the previous kernel. With ``splits`` > 1 the logits are K-chunk
+    partials ``[splits, tokens, experts]``, summed s = 0 .. splits-1 as they load.
     """
 
     group_size = 16
@@ -245,6 +245,10 @@ class DSv4RouteNvfp4QuantKernel:
             or (count_mask and not count)
             or (replicas and not remap)
             or (drop_rows and not staged)
+            or (
+                dynamic_ep[1] > 1
+                and (dynamic_ep[1] not in DYNAMIC_EP_SIZES or num_experts % dynamic_ep[1])
+            )
         ):
             raise ValueError(
                 f"expected experts divisible by {warp} ({warp * ROUTING_TABLES_MAX_TOKENS} to "
@@ -858,8 +862,19 @@ class DSv4RouteNvfp4QuantKernel:
     def home_first_owner(
         self, below_s: cute.Tensor, total: Int32, below: Int32, expert: Int32
     ) -> Int32:
-        """The EP rank of the two that runs used ``expert``: each keeps up to ceil(used / 2) of its
-        half's used experts, lowest first, and gives the rest to the other."""
+        """The EP rank that runs used ``expert`` (``home_first_split``): homes keep up to ceil(used / N) of their used
+        experts, lowest first, and the overflow fills spare capacity in rank order (the two-rank rule at N = 2)."""
+        n = self.dynamic_ep_size
+        if cutlass.const_expr(n == 2):
+            owner = self._two_rank_owner(below_s, total, below, expert)
+        else:
+            owner = self._n_rank_owner(below_s, total, below, expert)
+        return owner
+
+    @cute.jit
+    def _two_rank_owner(
+        self, below_s: cute.Tensor, total: Int32, below: Int32, expert: Int32
+    ) -> Int32:
         half = self.num_experts // 2
         home = Int32(0)
         kept = below
@@ -870,6 +885,41 @@ class DSv4RouteNvfp4QuantKernel:
         if kept >= (total + Int32(1)) // Int32(2):
             owner = Int32(1) - home
         return owner
+
+    @cute.jit
+    def _n_rank_owner(
+        self, below_s: cute.Tensor, total: Int32, below: Int32, expert: Int32
+    ) -> Int32:
+        n = self.dynamic_ep_size
+        span = self.num_experts // n
+        cap = (total + Int32(n - 1)) // Int32(n)
+        # Used experts below each home's first expert, the overflow below each home, spare capacity below each rank.
+        starts = [Int32(0)]
+        for h in cutlass.range_constexpr(n - 1):
+            starts.append(Int32(below_s[(h + 1) * span]))
+        starts.append(total)
+        spare_below = [Int32(0)]
+        over_below = [Int32(0)]
+        for h in cutlass.range_constexpr(n):
+            used = starts[h + 1] - starts[h]
+            kept = cutlass.min(used, cap)
+            spare_below.append(spare_below[h] + (cap - kept))
+            over_below.append(over_below[h] + (used - kept))
+        home = Int32(0)
+        start = Int32(0)
+        over = Int32(0)
+        for h in cutlass.range_constexpr(n - 1):
+            inside = expert >= Int32((h + 1) * span)
+            home = cutlass.select_(inside, Int32(h + 1), home)
+            start = cutlass.select_(inside, starts[h + 1], start)
+            over = cutlass.select_(inside, over_below[h + 1], over)
+        idx = below - start
+        # An overflow expert's position in the overflow order, and the rank whose spare slots take it.
+        position = over + idx - cap
+        taker = Int32(0)
+        for r in cutlass.range_constexpr(n - 1):
+            taker = taker + cutlass.select_(position >= spare_below[r + 1], Int32(1), Int32(0))
+        return cutlass.select_(idx >= cap, taker, home)
 
     @cute.jit
     def route_with_tables(
@@ -1243,11 +1293,41 @@ def _max_ctas(num_tokens: int, top_k: int, num_experts: int, tile: int) -> int:
 
 
 def routing_table_max_ctas(num_tokens: int, top_k: int, num_experts: int, dynamic_ep) -> int:
-    """The most CTAs a rank's tables of the two-rank dynamic split assign: half of the used experts,
-    rounded up, as a table's rows fit one CTA per expert; 0 without it, the kernels' worst case."""
+    """The most CTAs a rank's tables of the N-rank dynamic split (``dynamic_ep`` = (rank, N)) assign: ceil(used / N),
+    one CTA per expert; 0 without it (the kernels' worst case)."""
     if dynamic_ep is None:
         return 0
-    return (min(num_tokens * top_k, num_experts) + 1) // 2
+    n = int(dynamic_ep[1])
+    return (min(num_tokens * top_k, num_experts) + n - 1) // n
+
+
+#: EP ranks the dynamic split serves (``home_first_owner``): 2 and 4, each with homes of whole 32-expert words.
+DYNAMIC_EP_SIZES = (2, 4)
+
+
+def home_first_split(used_experts, num_experts: int, n: int) -> dict:
+    """Reference of the N-rank dynamic split (``home_first_owner``) as ``{expert: rank}``: each rank keeps up to
+    ceil(used / n) of its home's used experts, lowest first, and the overflow fills spare capacity in rank order."""
+    used = sorted(set(int(e) for e in used_experts))
+    span = num_experts // n
+    cap = -(-len(used) // n)
+    homes = [[e for e in used if e // span == h] for h in range(n)]
+    owner = {}
+    overflow = []
+    for h, es in enumerate(homes):
+        for i, e in enumerate(es):
+            if i < cap:
+                owner[e] = h
+            else:
+                overflow.append(e)
+    j = 0
+    for r in range(n):
+        for _ in range(cap - min(len(homes[r]), cap)):
+            if j < len(overflow):
+                owner[overflow[j]] = r
+                j += 1
+    assert j == len(overflow)
+    return owner
 
 
 def _check_dynamic_ep(
@@ -1256,12 +1336,15 @@ def _check_dynamic_ep(
     with_routing_tables: bool,
 ) -> None:
     if dynamic_ep is not None and (
-        tuple(dynamic_ep) not in ((0, 2), (1, 2))
+        len(tuple(dynamic_ep)) != 2
+        or int(dynamic_ep[1]) not in DYNAMIC_EP_SIZES
+        or not 0 <= int(dynamic_ep[0]) < int(dynamic_ep[1])
         or local_experts is not None
         or not with_routing_tables
     ):
         raise ValueError(
-            f"dynamic expert parallelism {dynamic_ep} needs 2 ranks and tables over every expert"
+            f"dynamic expert parallelism {dynamic_ep} needs (rank, N) with N in {DYNAMIC_EP_SIZES}, "
+            "0 <= rank < N, and tables over every expert"
         )
 
 
@@ -1352,11 +1435,12 @@ def dsv4_route_nvfp4_quant(
     one_cluster: bool = False,
     live_row_word: Optional[torch.Tensor] = None,
     native_sm103: bool = False,
+    pdl: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """DeepSeek-V4 routing and NVFP4 input quantization in one launch, bitwise ``routing.apply``
     then ``fp4_quantize``; ``with_routing_tables`` also returns ``run_moe``'s routing tables for
     ``routing_tiles``, over the experts ``local_experts`` = (first, count) of an expert-parallel
-    rank if given, or with ``dynamic_ep`` = (rank, 2) over this rank's share of the experts in use
+    rank if given, or with ``dynamic_ep`` = (rank, N) over this rank's share of the experts in use
     (every rank holding every expert). ``one_cluster``: a table launch of a shape
     ``dsv4_route_one.applies`` takes routes in one cluster.
 
@@ -1381,6 +1465,8 @@ def dsv4_route_nvfp4_quant(
     shapes, the router GEMM, approximate sqrt-softplus top-k routing, and bitwise ``fp4_quantize``
     run in a single fused kernel; otherwise the router GEMM is materialized and falls back to the
     standard fused route+quant kernel).
+
+    ``pdl``: launch as a PDL dependent on every GPU, not only SM103 (the kernel waits before any global access).
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
@@ -1520,7 +1606,7 @@ def dsv4_route_nvfp4_quant(
                     num_local=num_local,
                     pdl=bool(TRTLLM_ENABLE_PDL)
                     and not with_routing_tables
-                    and _cuda_sm_version(device) == 103,
+                    and (pdl or _cuda_sm_version(device) == 103),
                     cta_scoring=cta_scoring,
                     splits=splits,
                     dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
@@ -1641,7 +1727,7 @@ def dsv4_route_nvfp4_quant(
             num_local=num_local,
             pdl=bool(TRTLLM_ENABLE_PDL)
             and not with_routing_tables
-            and _cuda_sm_version(device) == 103,
+            and (pdl or _cuda_sm_version(device) == 103),
             cta_scoring=cta_scoring,
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),

@@ -286,6 +286,7 @@ class DecoderMetadata:
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
         self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
+        self.spec_metadata.padding_onehot_fills = self.runtime_hooks.padding_onehot_fills
         if self.runtime_hooks.dspark_ancestral_override:
             enable = getattr(
                 getattr(self.model, "spec_worker", None), "enable_ancestral_override", None
@@ -296,6 +297,10 @@ class DecoderMetadata:
             logger.info(
                 "Sampled-step Philox uploads: written by the steady MTP stager on its steps, "
                 "else staged into the step-input pack when one is open"
+            )
+        elif self.runtime_hooks.steady_stage_rng:
+            logger.info(
+                "Sampled-step Philox uploads: written by the steady MTP stager on its steps"
             )
         if self.runtime_hooks.spec_small_h2d:
             logger.info(
@@ -683,14 +688,7 @@ def set_spec_metadata_all_rank_num_tokens(
     # sequence contributes one token per iteration).
     spec_metadata.all_rank_num_tokens = spec_all_rank_num_tokens
     spec_metadata.all_rank_num_seqs = all_rank_num_seqs
-    # DSpark can draft only after the target processes the current bonus token,
-    # because it consumes captured target-layer hidden states for that token.
-    # Prefill computes hidden states for prompt tokens; the first generated token
-    # is sampled from the last prompt logits and has not itself passed through the
-    # target layers. Thus context requests seed the rolling window but do not run
-    # the draft. On mixed steps, num_seqs therefore over-counts the draft MoE
-    # workload; gen-only per-rank counts keep the FUSED_COMM (DeepGEMM MegaMoE)
-    # chunk loop identical across EP ranks.
+    # DSpark under attention DP drafts no context requests: gen-only counts keep the MegaMoE chunk loop rank-uniform.
     if all_rank_num_gens is not None:
         spec_metadata.all_rank_num_gens = all_rank_num_gens
     # Each rank picks its draft length from its own batch, so a rank whose

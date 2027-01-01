@@ -15,24 +15,46 @@
 # mega_mhc: wave-aware split count, and y_tiled_sf written in CUTLASS's 128x4 scale-factor layout with
 # TensorRT-LLM's scale rule (DeepSeek-V4.1 mHC). Shifted mHC keeps each task's X1 in tensor memory until its
 # m-block's statistics complete; SM107 runs it as its own kernel, sm107_shifted_mega_mhc.
+# SM107 over several waves of tasks: the fewest splits whose X1 fits tensor memory, if that adds no K-block steps.
+# SM107 can also write the NVFP4 and FP8 1x128 copies that an NVFP4 MoE with an FP8 shared expert reads.
+# SM107 pre-only mode (x, post_mix, comb_res_mix and new_residual None) maps a residual that is already up to date.
 
+# SM107 pulled X (x_own, x_peer): the post update forms X from a two-rank MoE combine's partials, the peer's
+# read over NVLink, as bf16(bf16(x_own + x_peer) + x) with FP32 sums.
+# Three IO stages with one coefficient stage fit its shared memory in a block's opt-in limit.
 diff --git a/csrc/apis/mega_mhc.hpp b/csrc/apis/mega_mhc.hpp
-index 1cbc0c8..554935c 100644
+index 1cbc0c8..f8be620 100644
 --- a/csrc/apis/mega_mhc.hpp
 +++ b/csrc/apis/mega_mhc.hpp
-@@ -12,15 +12,28 @@
+@@ -12,15 +12,60 @@
  
  namespace mhc_layout = layout::mega_mhc;
  
 -static uint32_t get_num_splits(const uint32_t num_m_blocks, const uint32_t hidden, const uint32_t num_sms) {
+-    if (heuristics_runtime->get_deterministic_algorithms())
+-        return mhc_layout::kDefaultNumSplits;
 +static uint32_t get_num_splits(const uint32_t num_m_blocks, const uint32_t hidden, const uint32_t num_sms,
-+                               const bool is_shifted) {
++                               const bool is_shifted, const bool use_tmem_x1, const bool whole_fp8_1x128_blocks) {
 +    // Shifted keeps a task's X1 in tensor memory beside the accumulators, which fits 10 K blocks
 +    const uint32_t num_k_blocks = hidden / mhc_layout::BLOCK_K;
 +    const uint32_t min_num_splits = is_shifted ? math::ceil_div(num_k_blocks, 10u) : 1u;
-     if (heuristics_runtime->get_deterministic_algorithms())
--        return mhc_layout::kDefaultNumSplits;
-+        return cute::max(mhc_layout::kDefaultNumSplits, min_num_splits);
++    // FP8 1x128 outputs need equal tasks of whole 128-element blocks
++    const auto is_valid = [&](const uint32_t& splits) {
++        return not whole_fp8_1x128_blocks or (num_k_blocks % splits == 0 and num_k_blocks / splits % 2 == 0);
++    };
++    if (heuristics_runtime->get_deterministic_algorithms()) {
++        // The nearest valid count, upward first
++        const uint32_t default_num_splits = cute::max(mhc_layout::kDefaultNumSplits, min_num_splits);
++        for (uint32_t splits = default_num_splits; splits <= mhc_layout::kNumMaxSplits; ++ splits) {
++            if (is_valid(splits))
++                return splits;
++        }
++        for (uint32_t splits = default_num_splits - 1; splits >= min_num_splits; -- splits) {
++            if (is_valid(splits))
++                return splits;
++        }
++        DG_HOST_UNREACHABLE("No split count holds whole FP8 1x128 blocks");
++    }
  
      // Fewest splits that still reach the shortest possible longest task
 -    const uint32_t num_k_blocks = hidden / mhc_layout::BLOCK_K;
@@ -46,22 +68,85 @@ index 1cbc0c8..554935c 100644
 +    // that still leaves each SM fewer K blocks
 +    const uint32_t num_waves = math::ceil_div(num_m_blocks * num_splits, num_sms);
 +    const uint32_t num_fewer_splits = (num_waves - 1) * num_sms / num_m_blocks;
-+    if (num_fewer_splits >= min_num_splits and (num_waves - 1) * math::ceil_div(num_k_blocks, num_fewer_splits) <
-+            num_waves * math::ceil_div(num_k_blocks, num_splits))
-+        return num_fewer_splits;
-+    return num_splits;
++    const bool take_fewer_splits = num_fewer_splits >= min_num_splits and
++        (num_waves - 1) * math::ceil_div(num_k_blocks, num_fewer_splits) <
++            num_waves * math::ceil_div(num_k_blocks, num_splits);
++    const uint32_t chosen_num_splits = take_fewer_splits ? num_fewer_splits : num_splits;
++
++    // A TMEM Shifted task also waits about one K block for its m-block's split statistics, so over several waves
++    // the fewest splits whose X1 fits tensor memory can finish first
++    const auto get_num_steps = [&](const uint32_t& splits) {
++        return math::ceil_div(num_m_blocks * splits, num_sms) * (math::ceil_div(num_k_blocks, splits) + 1);
++    };
++    if (use_tmem_x1 and is_valid(min_num_splits) and get_num_steps(min_num_splits) <= get_num_steps(chosen_num_splits))
++        return min_num_splits;
++    if (is_valid(chosen_num_splits))
++        return chosen_num_splits;
++    uint32_t valid_num_splits = 0;
++    for (uint32_t splits = min_num_splits; splits <= mhc_layout::kNumMaxSplits; ++ splits) {
++        if (is_valid(splits) and (valid_num_splits == 0 or get_num_steps(splits) < get_num_steps(valid_num_splits)))
++            valid_num_splits = splits;
++    }
++    DG_HOST_ASSERT(valid_num_splits > 0);
++    return valid_num_splits;
  }
  
  static const torch::Tensor& get_split_barriers(const torch::TensorOptions& options) {
-@@ -70,6 +83,7 @@
+@@ -43,11 +88,11 @@
+  * with optional FP8 E4M3 casting.
+  *
+  * Args:
+- *     x                              [T,H]                             BF16
++ *     x                              [T,H] BF16 | None
+  *     residual                       [T,hc_mult,H]                     BF16
+  *     shifted_prev_mix               [T,hc_mult,1] FP32 | None
+- *     post_mix                       [T,hc_mult,1]                     FP32
+- *     comb_res_mix                   [T,hc_mult,hc_mult]               FP32
++ *     post_mix                       [T,hc_mult,1] FP32 | None
++ *     comb_res_mix                   [T,hc_mult,hc_mult] FP32 | None
+  *     fn                             [hc_mult*(hc_mult+2),hc_mult*H]   FP32
+  *     mix_scales                     [3]                               FP32
+  *     mix_bases                      [hc_mult*(hc_mult+2)]             FP32
+@@ -60,7 +105,7 @@
+  *     rmsnorm_weight                 [H]                               BF16
+  *     rmsnorm_eps                    float
+  *     rmsnorm_scale                  float
+- *     new_residual                   [T,hc_mult,H]                     BF16
++ *     new_residual                   [T,hc_mult,H] BF16 | None
+  *     new_prev_mix                   [T,hc_mult,1] FP32 | None
+  *     new_post_mix                   [T,hc_mult,1]                     FP32
+  *     new_comb_res_mix               [T,hc_mult,hc_mult]               FP32
+@@ -70,27 +115,52 @@
   *     y_routed_sf                    [T,H/128] int32 | None
   *     y_shared_sf                    [T,H/128] int32 | None
   *     shared_sf_block_m              int
 + *     y_tiled_sf                     [align(T,128)*H/32] UInt8 | None
++ *     y_nvfp4                        [T,H/2] UInt8 | None
++ *     y_nvfp4_sf                     [T,H/16] UInt8 | None
++ *     nvfp4_global_scale             [1] FP32 | None
++ *     y_fp8_1x128                    [T,H] E4M3 | None
++ *     y_fp8_1x128_sf                 [T,H/512] int32 | None
   *
   * Returns:
   *     None
-@@ -84,7 +98,10 @@
+  *
+  * Notes:
+  *     shifted_prev_mix and new_prev_mix are both tensors for shifted mHC and
+- *     both None for normal mHC. Split-K is selected per invocation: 16 with
+- *     deterministic algorithms; otherwise the fewest unequal whole-block splits
+- *     that reach the shortest longest producer task. FP8 gran_k is 32, with four
+- *     UE8M0 scaling factors packed into each int32.
++ *     both None for normal mHC. Shifted mHC on SM107 maps a residual that is
++ *     already up to date (pre-only) when x, post_mix, comb_res_mix and
++ *     new_residual are all None. Split-K is selected per invocation: 16 with
++ *     deterministic algorithms (the nearest valid count with FP8 1x128 outputs);
++ *     otherwise the fewest unequal whole-block splits
++ *     that reach the shortest longest producer task; the SM107 TMEM Shifted
++ *     kernel takes the fewest splits whose X1 fits tensor memory instead when
++ *     that costs no more K-block steps, counting one step per task for its
++ *     split statistics. FP8 gran_k is 32, with four UE8M0 scaling factors
++ *     packed into each int32.
+  *     y_bf16 and y_fp8 are independent optional outputs; at least one is required.
   *     With y_fp8, supply exactly either y_gemm_sf alone, or y_routed_sf and
   *     y_shared_sf together. y_gemm_sf is TMA-aligned column-major,
   *     y_routed_sf is contiguous row-major, and y_shared_sf is the Mega MoE
@@ -70,20 +155,60 @@ index 1cbc0c8..554935c 100644
 + *     them, receives the SF bytes in CUTLASS's block-scaled 128x4 layout (the swizzled MXFP8 SF
 + *     that TensorRT-LLM's GEMMs read) with TensorRT-LLM's scale rule (no 2^-22 floor); its
 + *     padding rows are left untouched.
++ *     The SM107 TMEM Shifted kernel can also write the copies an NVFP4 MoE with an FP8 shared
++ *     expert reads, with TensorRT-LLM's arithmetic: y_nvfp4 (E2M1, two per byte) with E4M3
++ *     scales per 16 elements y_nvfp4_sf under nvfp4_global_scale, as fp4_quantize(y, scale, 16)
++ *     unswizzled; and y_fp8_1x128 with UE8M0 scales per 128 elements packed four per int32,
++ *     MN-major (y_fp8_1x128_sf stride(0) == 1), as fp8_quantize_1x128_packed_ue8m0(y). Either
++ *     excludes y_fp8. FP8 1x128 splits the hidden into equal tasks of whole 128-element blocks,
++ *     which can change the split count and so the summation order of the statistics.
++ *     x_own and x_peer ([T,H] BF16, rows of stride H; x_peer may be a peer GPU's memory) pull
++ *     the post update's input as a two-rank MoE combine would form it: the post update reads
++ *     bf16(bf16(x_own + x_peer) + x), each sum in FP32. SM107 TMEM Shifted kernel only.
   */
- static void mega_mhc(const torch::Tensor& x,
+-static void mega_mhc(const torch::Tensor& x,
++static void mega_mhc(const std::optional<torch::Tensor>& x,
                       const torch::Tensor& residual,
-@@ -112,14 +129,16 @@
+                      const std::optional<torch::Tensor>& shifted_prev_mix,
+-                     const torch::Tensor& post_mix,
+-                     const torch::Tensor& comb_res_mix,
++                     const std::optional<torch::Tensor>& post_mix,
++                     const std::optional<torch::Tensor>& comb_res_mix,
+                      const torch::Tensor& fn,
+                      const torch::Tensor& mix_scales,
+                      const torch::Tensor& mix_bases,
+@@ -103,7 +173,7 @@
+                      const torch::Tensor& rmsnorm_weight,
+                      const float& rmsnorm_eps,
+                      const float& rmsnorm_scale,
+-                     const torch::Tensor& new_residual,
++                     const std::optional<torch::Tensor>& new_residual,
+                      const std::optional<torch::Tensor>& new_prev_mix,
+                      const torch::Tensor& new_post_mix,
+                      const torch::Tensor& new_comb_res_mix,
+@@ -112,20 +182,37 @@
                       const std::optional<torch::Tensor>& y_gemm_sf,
                       const std::optional<torch::Tensor>& y_routed_sf,
                       const std::optional<torch::Tensor>& y_shared_sf,
 -                     const int& shared_sf_block_m) {
 -    // Shifted state is all-or-nothing; FP8 uses either GEMM SF or routed and shared SF together
 +                     const int& shared_sf_block_m,
-+                     const std::optional<torch::Tensor>& y_tiled_sf) {
++                     const std::optional<torch::Tensor>& y_tiled_sf,
++                     const std::optional<torch::Tensor>& y_nvfp4,
++                     const std::optional<torch::Tensor>& y_nvfp4_sf,
++                     const std::optional<torch::Tensor>& nvfp4_global_scale,
++                     const std::optional<torch::Tensor>& y_fp8_1x128,
++                     const std::optional<torch::Tensor>& y_fp8_1x128_sf,
++                     const std::optional<torch::Tensor>& x_own,
++                     const std::optional<torch::Tensor>& x_peer) {
 +    // Shifted state is all-or-nothing; FP8 uses either GEMM SF, routed and shared SF together, or tiled SF
      const bool is_shifted = shifted_prev_mix.has_value();
      DG_HOST_ASSERT(is_shifted == new_prev_mix.has_value());
++    // Pre-only maps a residual that is already up to date: no x, post_mix, comb_res_mix or new_residual
++    const bool is_pre_only = not x.has_value();
++    DG_HOST_ASSERT(post_mix.has_value() != is_pre_only and comb_res_mix.has_value() != is_pre_only and
++                   new_residual.has_value() != is_pre_only);
++    DG_HOST_ASSERT(is_shifted or not is_pre_only);
      DG_HOST_ASSERT(y_routed_sf.has_value() == y_shared_sf.has_value());
      DG_HOST_ASSERT(not (y_gemm_sf.has_value() and y_routed_sf.has_value()));
 +    DG_HOST_ASSERT(not (y_tiled_sf.has_value() and (y_gemm_sf.has_value() or y_routed_sf.has_value())));
@@ -92,8 +217,74 @@ index 1cbc0c8..554935c 100644
 +    DG_HOST_ASSERT(y_fp8.has_value() == (y_gemm_sf.has_value() or y_routed_sf.has_value() or y_tiled_sf.has_value()));
      DG_HOST_ASSERT(y_shared_sf.has_value() ? shared_sf_block_m > 0 : shared_sf_block_m == 0);
  
-     const auto [num_tokens, hidden] = get_shape<2>(x);
-@@ -223,7 +242,21 @@
+-    const auto [num_tokens, hidden] = get_shape<2>(x);
+-    const auto [residual_tokens, residual_num_routes, residual_hidden] = get_shape<3>(residual);
+-    const auto [post_mix_tokens, post_mix_num_routes, post_mix_width] = get_shape<3>(post_mix);
+-    const auto [comb_mix_tokens, comb_mix_rows, comb_mix_cols] = get_shape<3>(comb_res_mix);
++    const auto [num_tokens, num_routes_in_residual, hidden] = get_shape<3>(residual);
++    const auto [post_mix_tokens, post_mix_num_routes, post_mix_width] = get_shape<3>(post_mix.value_or(new_post_mix));
++    const auto [comb_mix_tokens, comb_mix_rows, comb_mix_cols] = get_shape<3>(comb_res_mix.value_or(new_comb_res_mix));
++    if (x.has_value()) {
++        const auto [x_tokens, x_hidden] = get_shape<2>(x.value());
++        DG_HOST_ASSERT(x_tokens == num_tokens and x_hidden == hidden);
++    }
+     const auto [fn_num_outputs, fn_hidden] = get_shape<2>(fn);
+     const auto [num_mix_scales] = get_shape<1>(mix_scales);
+     const auto [num_mix_bases] = get_shape<1>(mix_bases);
+@@ -140,16 +227,16 @@
+     DG_HOST_ASSERT(num_tokens <= static_cast<int>(mhc_layout::kNumMaxTokens));
+     DG_HOST_ASSERT(hidden > 0 and hidden % (mhc_layout::kDefaultNumSplits * mhc_layout::BLOCK_K) == 0);
+     DG_HOST_ASSERT(num_sinkhorn_iters >= 1);
+-    DG_HOST_ASSERT(num_tokens == residual_tokens and num_tokens == post_mix_tokens and num_tokens == comb_mix_tokens);
+-    DG_HOST_ASSERT(num_routes == residual_num_routes and num_routes == post_mix_num_routes and
++    DG_HOST_ASSERT(num_tokens == post_mix_tokens and num_tokens == comb_mix_tokens);
++    DG_HOST_ASSERT(num_routes == num_routes_in_residual and num_routes == post_mix_num_routes and
+                    num_routes == comb_mix_rows and num_routes == comb_mix_cols);
+-    DG_HOST_ASSERT(hidden == residual_hidden and post_mix_width == 1);
++    DG_HOST_ASSERT(post_mix_width == 1);
+     DG_HOST_ASSERT(num_hc_outputs == fn_num_outputs and fn_hidden == num_routes * hidden);
+     DG_HOST_ASSERT(num_mix_scales == 3 and num_mix_bases == num_hc_outputs);
+     DG_HOST_ASSERT(rmsnorm_hidden == hidden);
+-    DG_HOST_ASSERT(new_residual.sizes() == residual.sizes());
+-    DG_HOST_ASSERT(new_post_mix.sizes() == post_mix.sizes());
+-    DG_HOST_ASSERT(new_comb_res_mix.sizes() == comb_res_mix.sizes());
++    DG_HOST_ASSERT(not new_residual.has_value() or new_residual->sizes() == residual.sizes());
++    DG_HOST_ASSERT(new_post_mix.sizes() == post_mix.value_or(new_post_mix).sizes());
++    DG_HOST_ASSERT(new_comb_res_mix.sizes() == comb_res_mix.value_or(new_comb_res_mix).sizes());
+ 
+     if (is_shifted) {
+         const auto [prev_tokens, prev_num_routes, prev_width] = get_shape<3>(shifted_prev_mix.value());
+@@ -157,22 +244,24 @@
+         DG_HOST_ASSERT(new_prev_mix->sizes() == shifted_prev_mix->sizes());
+     }
+ 
+-    const auto device = x.device();
++    const auto device = residual.device();
+     const auto check_dense = [&](const torch::Tensor& tensor, const torch::ScalarType& dtype) {
+         DG_HOST_ASSERT(tensor.scalar_type() == dtype);
+         DG_HOST_ASSERT(tensor.is_contiguous());
+         DG_HOST_ASSERT(tensor.device() == device);
+     };
+ 
+-    check_dense(x, torch::kBFloat16);
+     check_dense(residual, torch::kBFloat16);
+-    check_dense(post_mix, torch::kFloat);
+-    check_dense(comb_res_mix, torch::kFloat);
++    if (not is_pre_only) {
++        check_dense(x.value(), torch::kBFloat16);
++        check_dense(post_mix.value(), torch::kFloat);
++        check_dense(comb_res_mix.value(), torch::kFloat);
++        check_dense(new_residual.value(), torch::kBFloat16);
++    }
+     check_dense(fn, torch::kFloat);
+     check_dense(mix_scales, torch::kFloat);
+     check_dense(mix_bases, torch::kFloat);
+     check_dense(rmsnorm_weight, torch::kBFloat16);
+-    check_dense(new_residual, torch::kBFloat16);
+     check_dense(new_post_mix, torch::kFloat);
+     check_dense(new_comb_res_mix, torch::kFloat);
+     if (is_shifted) {
+@@ -223,23 +312,84 @@
      DG_HOST_ASSERT(jit->device.get_arch_major() == 10);
      const auto num_sms = runtime->get_num_sms();
      const auto num_m_blocks = mhc_layout::Workspace<>::get_num_m_blocks(static_cast<uint32_t>(num_tokens));
@@ -104,8 +295,44 @@ index 1cbc0c8..554935c 100644
 +        hidden <= mhc_layout::kNumMaxSplits * 10 * mhc_layout::BLOCK_K and
 +        (not y_bf16.has_value() or reinterpret_cast<uintptr_t>(y_bf16->data_ptr()) % 32 == 0) and
 +        (not y_fp8.has_value() or reinterpret_cast<uintptr_t>(y_fp8->data_ptr()) % 32 == 0);
++    DG_HOST_ASSERT(use_tmem_x1 or not is_pre_only);
++    // MoE copies: NVFP4 and FP8 1x128 of the normalized output, from the TMEM Shifted kernel only
++    DG_HOST_ASSERT(y_nvfp4.has_value() == y_nvfp4_sf.has_value() and y_nvfp4.has_value() == nvfp4_global_scale.has_value());
++    DG_HOST_ASSERT(y_fp8_1x128.has_value() == y_fp8_1x128_sf.has_value());
++    if (y_nvfp4.has_value() or y_fp8_1x128.has_value())
++        DG_HOST_ASSERT(use_tmem_x1 and not y_fp8.has_value());
++    const auto check_bytes = [&](const torch::Tensor& tensor, const int& num_bytes_per_token, const int& alignment) {
++        const auto [output_tokens, output_bytes] = get_shape<2>(tensor);
++        DG_HOST_ASSERT(output_tokens == num_tokens and output_bytes == num_bytes_per_token);
++        DG_HOST_ASSERT(tensor.element_size() == 1 and tensor.is_contiguous() and tensor.device() == device);
++        DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignment == 0);
++    };
++    if (y_nvfp4.has_value()) {
++        check_bytes(y_nvfp4.value(), hidden / 2, 16);
++        check_bytes(y_nvfp4_sf.value(), hidden / 16, 2);
++        DG_HOST_ASSERT(nvfp4_global_scale->numel() == 1);
++        check_dense(nvfp4_global_scale.value(), torch::kFloat);
++    }
++    DG_HOST_ASSERT(x_own.has_value() == x_peer.has_value());
++    if (x_own.has_value()) {
++        DG_HOST_ASSERT(use_tmem_x1 and not is_pre_only);
++        for (const auto& part: {x_own.value(), x_peer.value()}) {
++            const auto [part_tokens, part_hidden] = get_shape<2>(part);
++            DG_HOST_ASSERT(part_tokens == num_tokens and part_hidden == hidden);
++            DG_HOST_ASSERT(part.scalar_type() == torch::kBFloat16 and part.stride(1) == 1 and part.stride(0) == hidden);
++            DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(part.data_ptr()) % 16 == 0);
++        }
++        DG_HOST_ASSERT(x_own->device() == device);
++    }
++    if (y_fp8_1x128.has_value()) {
++        check_bytes(y_fp8_1x128.value(), hidden, 32);
++        const auto [sf_tokens, num_sf_words] = get_shape<2>(y_fp8_1x128_sf.value());
++        DG_HOST_ASSERT(sf_tokens == num_tokens and num_sf_words == hidden / 512);
++        DG_HOST_ASSERT(y_fp8_1x128_sf->scalar_type() == torch::kInt and y_fp8_1x128_sf->device() == device);
++        DG_HOST_ASSERT(y_fp8_1x128_sf->stride(0) == 1 and y_fp8_1x128_sf->stride(1) >= num_tokens);
++    }
 +    const auto num_splits = get_num_splits(num_m_blocks, static_cast<uint32_t>(hidden), static_cast<uint32_t>(num_sms),
-+                                           is_shifted);
++                                           is_shifted, use_tmem_x1, y_fp8_1x128.has_value());
 +    // A CTA holding a third task of one m-block would wait on its own X1 drain
 +    DG_HOST_ASSERT(not is_shifted or num_splits <= 2 * static_cast<uint32_t>(num_sms));
 +    // Shifted Norm stores whole 32-byte sectors
@@ -116,7 +343,20 @@ index 1cbc0c8..554935c 100644
      const auto num_mhc_scratch_bytes = mhc_layout::Workspace<>::get_num_scratch_bytes(num_m_blocks, num_splits);
  
      const bool needs_bf16_scratch = not y_bf16.has_value() and is_shifted;
-@@ -240,6 +273,17 @@
+-    const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * x.element_size() : 0;
++    const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * residual.element_size() : 0;
+     const auto scratch = torch::empty({static_cast<int64_t>(num_mhc_scratch_bytes) + num_bf16_scratch_bytes},
+-                                      x.options().dtype(torch::kByte));
+-    const auto& split_barriers = get_split_barriers(x.options());
++                                      residual.options().dtype(torch::kByte));
++    const auto& split_barriers = get_split_barriers(residual.options());
+ 
+     // Shifted FP8 is derived from rounded BF16, so FP8-only calls borrow the scratch tail for that numerical boundary.
+     const auto y_bf16_storage = needs_bf16_scratch ? scratch.narrow(0, num_mhc_scratch_bytes, num_bf16_scratch_bytes).
+                                                      view(torch::kBFloat16).view({num_tokens, hidden})
+-                                                   : y_bf16.value_or(x);
++                                                   : y_bf16.has_value() ? y_bf16.value() : x.value();
+ 
      // GEMM and routed SF differ only in strides and share one primary writer.
      const auto& y_primary_sf = y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
  
@@ -134,7 +374,7 @@ index 1cbc0c8..554935c 100644
      sm100_mega_mhc(
          x, residual, post_mix, comb_res_mix, shifted_prev_mix,
          fn, mix_scales, mix_bases,
-@@ -247,8 +291,9 @@
+@@ -247,8 +397,10 @@
          rmsnorm_weight, rmsnorm_eps,
          new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
          y_bf16_storage, y_bf16.has_value(), scratch, split_barriers,
@@ -142,22 +382,30 @@ index 1cbc0c8..554935c 100644
 -        shared_sf_block_m, rmsnorm_scale, num_tokens, hidden, num_splits, num_sms);
 +        y_fp8, y_primary_sf, y_tiled_sf.has_value() ? y_tiled_sf_words : y_shared_sf,
 +        y_tiled_sf.has_value() ? static_cast<int>(mhc_layout::kTiledSFBlockM) : shared_sf_block_m,
-+        rmsnorm_scale, num_tokens, hidden, num_splits, num_sms, use_tmem_x1);
++        rmsnorm_scale, num_tokens, hidden, num_splits, num_sms, use_tmem_x1,
++        y_nvfp4, y_nvfp4_sf, nvfp4_global_scale, y_fp8_1x128, y_fp8_1x128_sf, x_own, x_peer);
  }
  
  static void register_apis(pybind11::module_& m) {
-@@ -281,7 +326,8 @@
+@@ -281,7 +433,15 @@
          py::arg("y_gemm_sf") = std::nullopt,
          py::arg("y_routed_sf") = std::nullopt,
          py::arg("y_shared_sf") = std::nullopt,
 -        py::arg("shared_sf_block_m") = 0);
 +        py::arg("shared_sf_block_m") = 0,
-+        py::arg("y_tiled_sf") = std::nullopt);
++        py::arg("y_tiled_sf") = std::nullopt,
++        py::arg("y_nvfp4") = std::nullopt,
++        py::arg("y_nvfp4_sf") = std::nullopt,
++        py::arg("nvfp4_global_scale") = std::nullopt,
++        py::arg("y_fp8_1x128") = std::nullopt,
++        py::arg("y_fp8_1x128_sf") = std::nullopt,
++        py::arg("x_own") = std::nullopt,
++        py::arg("x_peer") = std::nullopt);
  }
  
  } // namespace deep_gemm::mega_mhc
 diff --git a/csrc/jit_kernels/impls/sm100_mega_mhc.hpp b/csrc/jit_kernels/impls/sm100_mega_mhc.hpp
-index 3be09f3..d9a9a68 100644
+index 3be09f3..3594bee 100644
 --- a/csrc/jit_kernels/impls/sm100_mega_mhc.hpp
 +++ b/csrc/jit_kernels/impls/sm100_mega_mhc.hpp
 @@ -4,6 +4,7 @@
@@ -168,25 +416,102 @@ index 3be09f3..d9a9a68 100644
  
  #include "../../runtime/jit.hpp"
  #include "../heuristics/sm100.hpp"
-@@ -31,7 +32,7 @@
+@@ -14,14 +15,14 @@
+ namespace mhc_layout = layout::mega_mhc;
+ 
+ static void sm100_mega_mhc(
+-    const torch::Tensor& x, const torch::Tensor& residual,
+-    const torch::Tensor& post_mix, const torch::Tensor& comb_res_mix,
++    const std::optional<torch::Tensor>& x, const torch::Tensor& residual,
++    const std::optional<torch::Tensor>& post_mix, const std::optional<torch::Tensor>& comb_res_mix,
+     const std::optional<torch::Tensor>& shifted_prev_mix, const torch::Tensor& fn,
+     const torch::Tensor& mix_scales, const torch::Tensor& mix_bases,
+     const float& hc_norm_eps, const float& hc_pre_eps, const float& hc_post_scale,
+     const float& sinkhorn_eps, const int& num_sinkhorn_iters,
+     const torch::Tensor& rmsnorm_weight, const float& rmsnorm_eps,
+-    const torch::Tensor& new_residual,
++    const std::optional<torch::Tensor>& new_residual,
+     const std::optional<torch::Tensor>& new_prev_mix, const torch::Tensor& new_post_mix,
+     const torch::Tensor& new_comb_res_mix, const torch::Tensor& y_bf16,
+     const bool& store_bf16,
+@@ -31,8 +32,13 @@
      const std::optional<torch::Tensor>& y_primary_sf,
      const std::optional<torch::Tensor>& y_shared_sf,
      const int& shared_sf_block_m, const float& rmsnorm_scale,
 -    const int& num_tokens, const int& hidden, const int& num_splits, const int& num_sms) {
-+    const int& num_tokens, const int& hidden, const int& num_splits, const int& num_sms, const bool use_tmem_x1) {
++    const int& num_tokens, const int& hidden, const int& num_splits, const int& num_sms, const bool use_tmem_x1,
++    const std::optional<torch::Tensor>& y_nvfp4, const std::optional<torch::Tensor>& y_nvfp4_sf,
++    const std::optional<torch::Tensor>& nvfp4_global_scale,
++    const std::optional<torch::Tensor>& y_fp8_1x128, const std::optional<torch::Tensor>& y_fp8_1x128_sf,
++    const std::optional<torch::Tensor>& x_own, const std::optional<torch::Tensor>& x_peer) {
      const bool is_shifted = shifted_prev_mix.has_value();
++    const bool is_pulled_x = x_own.has_value();
  
      const auto make_hidden_tma_desc = [&](const torch::Tensor& tensor) {
-@@ -50,7 +51,7 @@
+         return make_tma_2d_desc(tensor, hidden, num_tokens, mhc_layout::BLOCK_K, mhc_layout::BLOCK_M,
+@@ -50,7 +56,9 @@
              static_cast<int>(tensor.stride(0)), swizzle_mode);
      };
  
 -    const auto smem_size = static_cast<int>(sizeof(mhc_layout::SharedStorage));
-+    const auto smem_size = static_cast<int>((use_tmem_x1 ? sizeof(layout::mega_mhc_tmem::SharedStorage) : sizeof(mhc_layout::SharedStorage)));
++    const auto smem_size = static_cast<int>(
++        is_pulled_x ? sizeof(layout::mega_mhc_tmem::SharedStoragePulledX)
++                    : (use_tmem_x1 ? sizeof(layout::mega_mhc_tmem::SharedStorage) : sizeof(mhc_layout::SharedStorage)));
      DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
  
      if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
-@@ -107,7 +108,29 @@
+@@ -63,21 +71,26 @@
+ 
+     // Tensor maps use fastest-moving dimensions first. Residual and Fn expose
+     // the HC route as a third dimension without materializing transposed views.
++    // Pre-only calls point the unused input maps at tensors of the same shape; the kernel never reads them.
++    const bool is_pre_only = not x.has_value();
+     const auto tensor_map_residual = make_residual_tma_desc(residual);
+-    const auto tensor_map_x = make_hidden_tma_desc(x);
++    const auto tensor_map_x = make_hidden_tma_desc(is_pre_only ? y_bf16 : x.value());
+     const auto tensor_map_fn = make_tma_3d_desc(
+         fn,
+         hidden, mhc_layout::kNumHCOutputs, mhc_layout::kNumRoutes,
+         mhc_layout::BLOCK_K, mhc_layout::kNumHCOutputs, mhc_layout::kNumRoutes,
+         static_cast<int>(fn.stride(0)), hidden,
+         mhc_layout::kSwizzleMode, 0, true);
+-    const auto tensor_map_post_mix = make_coeff_tma_desc(post_mix, mhc_layout::kNumRoutes, 0);
++    const auto tensor_map_post_mix = make_coeff_tma_desc(post_mix.value_or(new_post_mix), mhc_layout::kNumRoutes, 0);
+     const auto tensor_map_comb_res_mix = make_coeff_tma_desc(
+-        comb_res_mix, mhc_layout::kNumRoutes * mhc_layout::kNumRoutes, mhc_layout::kSwizzleMode / 2);
++        comb_res_mix.value_or(new_comb_res_mix), mhc_layout::kNumRoutes * mhc_layout::kNumRoutes, mhc_layout::kSwizzleMode / 2);
+     const auto tensor_map_shifted_prev_mix = make_coeff_tma_desc(
+-        is_shifted ? shifted_prev_mix.value() : post_mix, mhc_layout::kNumRoutes, 0);
+-    const auto tensor_map_new_residual = make_residual_tma_desc(new_residual);
+-    const auto tensor_map_y_bf16 = make_hidden_tma_desc(is_shifted ? y_bf16 : x);
++        is_shifted ? shifted_prev_mix.value() : post_mix.value(), mhc_layout::kNumRoutes, 0);
++    const auto tensor_map_new_residual = make_residual_tma_desc(new_residual.value_or(residual));
++    const auto tensor_map_y_bf16 = make_hidden_tma_desc(is_shifted ? y_bf16 : x.value());
++    // A pulled X reads the two partials beside x; otherwise the maps alias x and are never read.
++    const auto tensor_map_x_own = is_pulled_x ? make_hidden_tma_desc(x_own.value()) : tensor_map_x;
++    const auto tensor_map_x_peer = is_pulled_x ? make_hidden_tma_desc(x_peer.value()) : tensor_map_x;
+ 
+     const mhc_layout::MixArgs mix_args = {
+         .scales = mix_scales.data_ptr<float>(),
+@@ -94,7 +107,7 @@
+     const mhc_layout::NormArgs norm_args = {
+         .num_tokens = static_cast<uint32_t>(num_tokens),
+         .weight = reinterpret_cast<const nv_bfloat16*>(rmsnorm_weight.data_ptr()),
+-        .new_residual = reinterpret_cast<const nv_bfloat16*>(new_residual.data_ptr()),
++        .new_residual = reinterpret_cast<const nv_bfloat16*>(new_residual.value_or(residual).data_ptr()),
+         .eps = rmsnorm_eps,
+         .scale = rmsnorm_scale,
+         .y_bf16 = reinterpret_cast<nv_bfloat16*>(y_bf16.data_ptr()),
+@@ -104,10 +117,44 @@
+         .y_primary_sf_stride_word = y_primary_sf.has_value() ? y_primary_sf->stride(1) : 0,
+         .y_shared_sf = y_shared_sf.has_value() ? reinterpret_cast<uint32_t*>(y_shared_sf->data_ptr<int32_t>()) : nullptr,
+         .y_shared_sf_stride_word = y_shared_sf.has_value() ? y_shared_sf->stride(1) : 0,
++        .y_nvfp4 = y_nvfp4.has_value() ? static_cast<uint8_t*>(y_nvfp4->data_ptr()) : nullptr,
++        .y_nvfp4_sf = y_nvfp4_sf.has_value() ? static_cast<uint8_t*>(y_nvfp4_sf->data_ptr()) : nullptr,
++        .nvfp4_global_scale = nvfp4_global_scale.has_value() ? nvfp4_global_scale->data_ptr<float>() : nullptr,
++        .y_fp8_1x128 = y_fp8_1x128.has_value() ? reinterpret_cast<__nv_fp8_e4m3*>(y_fp8_1x128->data_ptr()) : nullptr,
++        .y_fp8_1x128_sf = y_fp8_1x128_sf.has_value() ? static_cast<uint8_t*>(y_fp8_1x128_sf->data_ptr()) : nullptr,
++        .y_fp8_1x128_sf_stride = y_fp8_1x128_sf.has_value() ? y_fp8_1x128_sf->stride(1) : 0,
      };
  
      // Compile
@@ -201,7 +526,7 @@ index 3be09f3..d9a9a68 100644
 +static void __instantiate_kernel() {{
 +    auto ptr = reinterpret_cast<void*>(&sm107_mhc::sm107_shifted_mega_mhc_impl<
 +        {}, {}, {},
-+        {}, {}, {}, {}u, {}
++        {}, {}, {}, {}u, {}, {}, {}, {}, {}
 +    >);
 +}};
 +)",
@@ -210,14 +535,20 @@ index 3be09f3..d9a9a68 100644
 +        store_bf16,
 +        norm_args.y_fp8 != nullptr,
 +        static_cast<uint32_t>(shared_sf_block_m),
-+        use_tmem_x1));
++        use_tmem_x1,
++        norm_args.y_nvfp4 != nullptr,
++        norm_args.y_fp8_1x128 != nullptr,
++        is_pre_only,
++        is_pulled_x));
 +
 +    } else {
++        DG_HOST_ASSERT(norm_args.y_nvfp4 == nullptr and norm_args.y_fp8_1x128 == nullptr and not is_pre_only and
++                       not is_pulled_x);
 +        kernel = jit->compile("sm100_mega_mhc", std::format(R"(
  #include <deep_gemm/impls/sm100_mega_mhc.cuh>
  
  using namespace deep_gemm;
-@@ -115,7 +138,7 @@
+@@ -115,7 +162,7 @@
  static void __instantiate_kernel() {{
      auto ptr = reinterpret_cast<void*>(&sm100_mega_mhc_impl<
          {}, {}, {},
@@ -226,17 +557,80 @@ index 3be09f3..d9a9a68 100644
      >);
  }};
  )",
-@@ -123,7 +146,9 @@
+@@ -123,27 +170,52 @@
          mix_args.new_prev_mix != nullptr,
          store_bf16,
          norm_args.y_fp8 != nullptr,
 -        shared_sf_block_m));
+-
+-    // Launch
+-    jit->launch(
+-        kernel, {
+-            .num_smem_bytes = smem_size,
+-            .grid_dim = dim3(num_sms, 1, 1),
+-            .block_dim = dim3(mhc_layout::kNumThreads, 1, 1),
+-        },
+-        tensor_map_residual,
+-        tensor_map_x,
+-        tensor_map_fn,
+-        tensor_map_post_mix,
+-        tensor_map_comb_res_mix,
+-        tensor_map_shifted_prev_mix,
+-        tensor_map_new_residual,
+-        tensor_map_y_bf16,
+-        mix_args,
+-        norm_args,
+-        scratch.data_ptr(),
+-        reinterpret_cast<uint64_t*>(split_barriers.data_ptr()));
 +        static_cast<uint32_t>(shared_sf_block_m)));
 +
 +    }
++
++    // Launch: the TMEM kernel also takes the two partial maps
++    if (use_tmem_x1) {
++        jit->launch(
++            kernel, {
++                .num_smem_bytes = smem_size,
++                .grid_dim = dim3(num_sms, 1, 1),
++                .block_dim = dim3(mhc_layout::kNumThreads, 1, 1),
++            },
++            tensor_map_residual,
++            tensor_map_x,
++            tensor_map_fn,
++            tensor_map_post_mix,
++            tensor_map_comb_res_mix,
++            tensor_map_shifted_prev_mix,
++            tensor_map_new_residual,
++            tensor_map_y_bf16,
++            tensor_map_x_own,
++            tensor_map_x_peer,
++            mix_args,
++            norm_args,
++            scratch.data_ptr(),
++            reinterpret_cast<uint64_t*>(split_barriers.data_ptr()));
++    } else {
++        jit->launch(
++            kernel, {
++                .num_smem_bytes = smem_size,
++                .grid_dim = dim3(num_sms, 1, 1),
++                .block_dim = dim3(mhc_layout::kNumThreads, 1, 1),
++            },
++            tensor_map_residual,
++            tensor_map_x,
++            tensor_map_fn,
++            tensor_map_post_mix,
++            tensor_map_comb_res_mix,
++            tensor_map_shifted_prev_mix,
++            tensor_map_new_residual,
++            tensor_map_y_bf16,
++            mix_args,
++            norm_args,
++            scratch.data_ptr(),
++            reinterpret_cast<uint64_t*>(split_barriers.data_ptr()));
++    }
+ }
  
-     // Launch
-     jit->launch(
+ } // namespace deep_gemm
 diff --git a/deep_gemm/include/deep_gemm/epilogue/sm100_mega_mhc.cuh b/deep_gemm/include/deep_gemm/epilogue/sm100_mega_mhc.cuh
 index 24960b7..0818a90 100644
 --- a/deep_gemm/include/deep_gemm/epilogue/sm100_mega_mhc.cuh
@@ -766,10 +1160,10 @@ index 24960b7..0818a90 100644
  
 diff --git a/deep_gemm/include/deep_gemm/epilogue/sm107_shifted_mega_mhc.cuh b/deep_gemm/include/deep_gemm/epilogue/sm107_shifted_mega_mhc.cuh
 new file mode 100644
-index 0000000..7972353
+index 0000000..265b510
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/epilogue/sm107_shifted_mega_mhc.cuh
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,530 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -935,8 +1329,8 @@ index 0000000..7972353
 +
 +// Shifted Mix workers share one CTA task queue. Tickets keep the CTA's token set and their m-block order: ticket t
 +// takes the (t / 4)-th grid stride of token residue t % 4.
-+template <uint32_t kHidden, uint32_t kNumSMs, uint32_t kNumSplits>
-+CUTLASS_DEVICE void run_shifted_mix_worker(SharedStorage& smem, const Workspace<kNumSplits>& workspace,
++template <uint32_t kHidden, uint32_t kNumSMs, uint32_t kNumSplits, typename Storage>
++CUTLASS_DEVICE void run_shifted_mix_worker(Storage& smem, const Workspace<kNumSplits>& workspace,
 +                                           uint64_t* gmem_split_barriers, const MixArgs& mix_args,
 +                                           const uint32_t& num_tokens, const uint32_t& lane_idx) {
 +    while (true) {
@@ -965,13 +1359,100 @@ index 0000000..7972353
 +    return buffer_idx == 0 ? (16u << 16) : kX1TmemStartColumn;
 +}
 +
++// Per-half absolute maxima of a pack's eight BF16 values.
++CUTLASS_DEVICE uint32_t get_bf16x2_absmax(const uint4& pack) {
++    const auto pairs = reinterpret_cast<const nv_bfloat162*>(&pack);
++    const auto absmax = __hmax2(__hmax2(__habs2(pairs[0]), __habs2(pairs[1])), __hmax2(__habs2(pairs[2]), __habs2(pairs[3])));
++    return *reinterpret_cast<const uint32_t*>(&absmax);
++}
++
++CUTLASS_DEVICE void unpack_bf16x8(const uint4& pack, float (&values)[8]) {
++    const auto pairs = reinterpret_cast<const nv_bfloat162*>(&pack);
++    #pragma unroll
++    for (uint32_t i = 0; i < 4; ++ i) {
++        const float2 pair = __bfloat1622float2(pairs[i]);
++        values[2 * i] = pair.x;
++        values[2 * i + 1] = pair.y;
++    }
++}
++
++// The NVFP4 scale of a 16-element block from its two packs' BF16x2 absolute maxima, with the arithmetic of
++// TensorRT-LLM's fp4_quantize (approximate reciprocals, the zero test that keeps denormals): returns the factor that
++// maps the block's values to E2M1 and writes its E4M3 scale byte.
++CUTLASS_DEVICE float get_nvfp4_output_scale(const uint32_t& absmax, const uint32_t& other_absmax,
++                                            const float& global_scale, uint32_t& sf) {
++    float os;
++    asm("{\n.reg .b32 a, m;\n.reg .b16 lo, hi, mh, e, sfh;\n.reg .f32 r6, vmax, s, rg, zero;\n.reg .pred z;\n"
++        "max.bf16x2 a, %3, %2;\nmov.b32 {lo, hi}, a;\nmax.bf16 mh, lo, hi;\n"
++        "cvt.u32.u16 m, mh;\nshl.b32 m, m, 16;\nmov.b32 vmax, m;\n"
++        "rcp.approx.ftz.f32 r6, 0f40C00000;\nmul.rn.f32 s, vmax, r6;\nmul.rn.f32 s, %4, s;\n"
++        "mov.f32 zero, 0f00000000;\ncvt.rn.satfinite.e4m3x2.f32 e, zero, s;\n"
++        "cvt.u32.u16 %1, e;\nand.b32 %1, %1, 255;\n"
++        "cvt.rn.f16x2.e4m3x2 a, e;\nmov.b32 {sfh, lo}, a;\ncvt.f32.f16 s, sfh;\n"
++        "rcp.approx.ftz.f32 rg, %4;\nmul.rn.f32 s, s, rg;\nrcp.approx.ftz.f32 s, s;\n"
++        "setp.eq.f32 z, vmax, zero;\nselp.f32 %0, zero, s, z;\n}"
++        : "=&f"(os), "=&r"(sf)
++        : "r"(absmax), "r"(other_absmax), "f"(global_scale));
++    return os;
++}
++
++// E2M1 word of a pack under its block's NVFP4 output scale.
++CUTLASS_DEVICE uint32_t get_nvfp4_word(const uint4& pack, const float& os) {
++    const auto pairs = reinterpret_cast<const nv_bfloat162*>(&pack);
++    float2 v[4];
++    #pragma unroll
++    for (uint32_t i = 0; i < 4; ++ i)
++        v[i] = __fmul2_rn(__bfloat1622float2(pairs[i]), {os, os});
++    uint32_t word;
++    asm("{\n.reg .b8 b0, b1, b2, b3;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\ncvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\ncvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
++        "mov.b32 %0, {b0, b1, b2, b3};\n}"
++        : "=r"(word)
++        : "f"(v[0].x), "f"(v[0].y), "f"(v[1].x), "f"(v[1].y), "f"(v[2].x), "f"(v[2].y), "f"(v[3].x), "f"(v[3].y));
++    return word;
++}
++
++// The UE8M0 scale byte of a 128-element block of absolute maximum `amax` and the factor that maps its values to E4M3,
++// with the arithmetic of TensorRT-LLM's fp8_quantize_1x128_packed_ue8m0 (fast-math products, the factor from ex2).
++CUTLASS_DEVICE float get_fp8_1x128_output_scale(const float& amax, uint32_t& sf) {
++    float q;
++    asm("{\n.reg .f32 a, r, s;\n.reg .b16 e;\n.reg .pred z;\n"
++        "max.f32 a, %2, 0f2EDBE6FF;\nrcp.approx.ftz.f32 r, 0f43E00000;\nmul.ftz.f32 s, a, r;\n"
++        "cvt.rp.satfinite.ue8m0x2.f32 e, 0f00000000, s;\ncvt.u32.u16 %1, e;\nand.b32 %1, %1, 255;\n"
++        "setp.eq.u32 z, %1, 0;\ncvt.rn.f32.u32 s, %1;\nsub.ftz.f32 s, 0f42FE0000, s;\n"
++        "ex2.approx.ftz.f32 s, s;\nselp.f32 %0, 0f3F800000, s, z;\n}"
++        : "=&f"(q), "=&r"(sf)
++        : "f"(amax));
++    return q;
++}
++
++// E4M3 bytes of a pack under its block's FP8 1x128 output scale.
++CUTLASS_DEVICE uint2 get_fp8_1x128_words(const uint4& pack, const float& q) {
++    float v[8];
++    unpack_bf16x8(pack, v);
++    uint2 words;
++    asm("{\n.reg .f32 f<8>;\n.reg .b16 h<4>;\n"
++        "mul.ftz.f32 f0, %2, %10;\nmul.ftz.f32 f1, %3, %10;\nmul.ftz.f32 f2, %4, %10;\n"
++        "mul.ftz.f32 f3, %5, %10;\nmul.ftz.f32 f4, %6, %10;\nmul.ftz.f32 f5, %7, %10;\n"
++        "mul.ftz.f32 f6, %8, %10;\nmul.ftz.f32 f7, %9, %10;\n"
++        "cvt.rn.satfinite.e4m3x2.f32 h0, f1, f0;\ncvt.rn.satfinite.e4m3x2.f32 h1, f3, f2;\n"
++        "cvt.rn.satfinite.e4m3x2.f32 h2, f5, f4;\ncvt.rn.satfinite.e4m3x2.f32 h3, f7, f6;\n"
++        "mov.b32 %0, {h0, h1};\nmov.b32 %1, {h2, h3};\n}"
++        : "=r"(words.x), "=r"(words.y)
++        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]), "f"(q));
++    return words;
++}
++
 +// Shifted Norm: the CTA that produced a task's X1 normalizes it from tensor memory once the m-block's X1 statistics
 +// complete. WG5 (worker 0) drains every task's buffer in order; on the CTA's last task the two retired Post workers
-+// take every third K block as well. Each thread owns one row of its warp's lane quadrant and, per K block, one
-+// 32-element SF group: tensor memory holds a row's hidden pairs in consecutive columns.
++// take every third unit of K blocks as well. Each thread owns one row of its warp's lane quadrant and, per K block, one
++// 32-element SF group: tensor memory holds a row's hidden pairs in consecutive columns. A unit is one K block, or the
++// two K blocks of a 128-element FP8 block, whose two SF groups per K block sit in lanes l and l + 16.
 +template <uint32_t kHidden, uint32_t kNumSMs, uint32_t kNumRegisters, bool kStoreBF16, bool kStoreFP8,
-+          uint32_t SF_BLOCK_M, uint32_t kX1TmemStartColumn, uint32_t kNumSplits>
-+CUTLASS_DEVICE void run_shifted_norm_worker(SharedStorage& smem, const Workspace<kNumSplits>& workspace,
++          uint32_t SF_BLOCK_M, uint32_t kX1TmemStartColumn, bool kStoreNVFP4, bool kStoreFP8x128, uint32_t kNumSplits,
++          typename Storage>
++CUTLASS_DEVICE void run_shifted_norm_worker(Storage& smem, const Workspace<kNumSplits>& workspace,
 +                                            uint64_t* gmem_split_barriers, const NormArgs& norm_args,
 +                                            const uint32_t& tmem_base, const uint32_t& num_tasks,
 +                                            const uint32_t& worker_idx, const uint32_t& warp_idx_in_wg,
@@ -982,7 +1463,11 @@ index 0000000..7972353
 +    constexpr uint32_t kNumX1TmemColumnsPerKBlock = BLOCK_K / 2;
 +    constexpr uint32_t kNumRowsPerWarp = BLOCK_M / kNumWarpsPerWG;
 +    constexpr uint32_t kNumPacksPerGroup = kHiddenPerSF / (2 * kNumBF16PairsPerLane);
++    constexpr uint32_t kHiddenPerFP8x128Block = 128;
++    constexpr uint32_t kNumKBlocksPerUnit = kStoreFP8x128 ? kHiddenPerFP8x128Block / BLOCK_K : 1;
 +    DG_STATIC_ASSERT(BLOCK_K == 2 * kHiddenPerSF and kNumRowsPerWarp == 16, "One K block is two SF groups of 16 rows");
++    DG_STATIC_ASSERT(not kStoreFP8x128 or (kNumLongSplits == 0 and kNumKBlocksPerSplit % kNumKBlocksPerUnit == 0),
++                     "FP8 1x128 blocks must not straddle split tasks");
 +    if (blockIdx.x >= num_tasks)
 +        return;
 +
@@ -990,6 +1475,9 @@ index 0000000..7972353
 +    const uint32_t num_cta_tasks = math::ceil_div(num_tasks - blockIdx.x, kNumSMs);
 +    const uint32_t row_idx = warp_idx_in_wg * kNumRowsPerWarp + lane_idx % kNumRowsPerWarp;
 +    const uint32_t group_idx_in_k_block = lane_idx / kNumRowsPerWarp;
++    float nvfp4_global_scale = 0.0f;
++    if constexpr (kStoreNVFP4)
++        nvfp4_global_scale = *norm_args.nvfp4_global_scale;
 +    for (uint32_t cta_task_idx = worker_idx == 0 ? 0 : num_cta_tasks - 1; cta_task_idx < num_cta_tasks; ++ cta_task_idx) {
 +        const uint32_t task_idx = blockIdx.x + cta_task_idx * kNumSMs;
 +        const uint32_t split_idx = task_idx % kNumSplits;
@@ -999,8 +1487,12 @@ index 0000000..7972353
 +        const uint32_t buffer_idx = cta_task_idx % kNumX1Buffers;
 +        const bool is_last_task = cta_task_idx + 1 == num_cta_tasks;
 +
-+        const uint32_t first_k_block_idx = is_last_task ? worker_idx : 0;
-+        const uint32_t k_block_step = is_last_task ? kNumWorkers : 1;
++        const uint32_t first_k_block_idx = (is_last_task ? worker_idx : 0) * kNumKBlocksPerUnit;
++        const uint32_t unit_step = is_last_task ? kNumWorkers : 1;
++        const auto get_next_k_block_idx = [&](const uint32_t& k_block_idx) {
++            return (k_block_idx + 1) % kNumKBlocksPerUnit != 0 ? k_block_idx + 1
++                                                                : k_block_idx + 1 + (unit_step - 1) * kNumKBlocksPerUnit;
++        };
 +        const auto get_hidden_idx = [&](const uint32_t& k_block_idx) {
 +            return task_k_begin + k_block_idx * BLOCK_K + group_idx_in_k_block * kHiddenPerSF;
 +        };
@@ -1036,75 +1528,158 @@ index 0000000..7972353
 +        if constexpr (SF_BLOCK_M > 0)
 +            shared_sf_row_idx = get_shared_sf_row_idx<kHidden, SF_BLOCK_M>(token_idx);
 +
++        // Whole 32-byte sectors per store: a partly written sector costs L2 a DRAM fill.
++        const auto store_256 = [](void* ptr, const uint4& lo, const uint4& hi) {
++            alignas(32) const uint4 values[2] = {lo, hi};
++            *reinterpret_cast<ptx::longlong4_t*>(ptr) = *reinterpret_cast<const ptx::longlong4_t*>(values);
++        };
 +        const uint32_t x1_tmem_addr = tmem_base + get_x1_tmem_offset<kX1TmemStartColumn>(buffer_idx);
-+        for (uint32_t k_block_idx = first_k_block_idx; k_block_idx < num_task_k_blocks; k_block_idx += k_block_step) {
-+            // Threads 0-15 take the K block's first SF group of rows 0-15, threads 16-31 its second.
-+            uint32_t x1[kHiddenPerSF / 2];
++        // Threads 0-15 take a K block's first SF group of rows 0-15, threads 16-31 its second.
++        const auto load_x1 = [&](const uint32_t& k_block_idx, uint32_t (&x1)[kHiddenPerSF / 2]) {
 +            cute::SM100_TMEM_LOAD_16dp32b16x::copy(
 +                x1_tmem_addr + k_block_idx * kNumX1TmemColumnsPerKBlock,
 +                x1[0], x1[1], x1[2], x1[3], x1[4], x1[5], x1[6], x1[7],
 +                x1[8], x1[9], x1[10], x1[11], x1[12], x1[13], x1[14], x1[15]);
 +            cutlass::arch::fence_view_async_tmem_load();
-+            const bool has_next_k_block = k_block_idx + k_block_step < num_task_k_blocks;
-+            uint4 next_weights[kNumPacksPerGroup];
-+            if (has_next_k_block)
-+                load_weights(k_block_idx + k_block_step, next_weights);
-+            if (is_valid_token) {
-+                const uint32_t hidden_idx = get_hidden_idx(k_block_idx);
-+                const uint64_t output_offset = static_cast<uint64_t>(token_idx) * kHidden + hidden_idx;
-+                uint4 packs[kNumPacksPerGroup];
++        };
++        const auto normalize = [&](const uint32_t (&x1)[kHiddenPerSF / 2], const uint4 (&weights)[kNumPacksPerGroup],
++                                   uint4 (&packs)[kNumPacksPerGroup]) {
++            #pragma unroll
++            for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx) {
++                const auto weight_pairs = reinterpret_cast<const nv_bfloat162*>(&weights[pack_idx]);
++                const auto x1_pairs = reinterpret_cast<const nv_bfloat162*>(x1 + pack_idx * kNumBF16PairsPerLane);
++                const auto values = reinterpret_cast<nv_bfloat162*>(&packs[pack_idx]);
 +                #pragma unroll
-+                for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx) {
-+                    const auto weight_pairs = reinterpret_cast<const nv_bfloat162*>(&weights[pack_idx]);
-+                    const auto x1_pairs = reinterpret_cast<const nv_bfloat162*>(x1 + pack_idx * kNumBF16PairsPerLane);
-+                    const auto values = reinterpret_cast<nv_bfloat162*>(&packs[pack_idx]);
-+                    #pragma unroll
-+                    for (uint32_t pair_idx = 0; pair_idx < kNumBF16PairsPerLane; ++ pair_idx)
-+                        values[pair_idx] = normalize_bf16_pair(x1_pairs[pair_idx], weight_pairs[pair_idx], rms_scale);
++                for (uint32_t pair_idx = 0; pair_idx < kNumBF16PairsPerLane; ++ pair_idx)
++                    values[pair_idx] = normalize_bf16_pair(x1_pairs[pair_idx], weight_pairs[pair_idx], rms_scale);
++            }
++        };
++        for (uint32_t unit_k_block_idx = first_k_block_idx; unit_k_block_idx < num_task_k_blocks;
++             unit_k_block_idx += unit_step * kNumKBlocksPerUnit) {
++            float unit_amax = 0.0f;
++            #pragma unroll 1
++            for (uint32_t k_block_idx_in_unit = 0; k_block_idx_in_unit < kNumKBlocksPerUnit; ++ k_block_idx_in_unit) {
++                const uint32_t k_block_idx = unit_k_block_idx + k_block_idx_in_unit;
++                uint32_t x1[kHiddenPerSF / 2];
++                load_x1(k_block_idx, x1);
++                const uint32_t next_k_block_idx = get_next_k_block_idx(k_block_idx);
++                const bool has_next_k_block = next_k_block_idx < num_task_k_blocks;
++                uint4 next_weights[kNumPacksPerGroup];
++                if (has_next_k_block)
++                    load_weights(next_k_block_idx, next_weights);
++                uint4 packs[kNumPacksPerGroup];
++                uint32_t fp4_sf_pair = 0;
++                if (is_valid_token) {
++                    const uint32_t hidden_idx = get_hidden_idx(k_block_idx);
++                    const uint64_t output_offset = static_cast<uint64_t>(token_idx) * kHidden + hidden_idx;
++                    normalize(x1, weights, packs);
++                    if constexpr (kStoreBF16) {
++                        store_256(norm_args.y_bf16 + output_offset, packs[0], packs[1]);
++                        store_256(norm_args.y_bf16 + output_offset + 16, packs[2], packs[3]);
++                    }
++                    if constexpr (kStoreFP8) {
++                        // The amax tree of the lane-parallel form: four 8-element packs, (0, 2) and (1, 3) first.
++                        nv_bfloat16 pack_amaxes[kNumPacksPerGroup];
++                        #pragma unroll
++                        for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
++                            pack_amaxes[pack_idx] = math::get_packed_bf16_amax(reinterpret_cast<const nv_bfloat162(&)[4]>(packs[pack_idx]));
++                        const uint32_t sf_exp = get_sf_exp<SF_BLOCK_M>(
++                            __hmax(__hmax(pack_amaxes[0], pack_amaxes[2]), __hmax(pack_amaxes[1], pack_amaxes[3])));
++                        const auto sf_inv = __bfloat162bfloat162(math::get_ue8m0_sf_inv<nv_bfloat16>(sf_exp));
++                        uint32_t fp8_values[kNumPacksPerGroup * 2];
++                        #pragma unroll
++                        for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx) {
++                            const auto bf16x2 = reinterpret_cast<const nv_bfloat162*>(&packs[pack_idx]);
++                            fp8_values[pack_idx * 2] = math::scale_bf16x2_into_fp8x4(bf16x2[0], bf16x2[1], sf_inv, sf_inv);
++                            fp8_values[pack_idx * 2 + 1] = math::scale_bf16x2_into_fp8x4(bf16x2[2], bf16x2[3], sf_inv, sf_inv);
++                        }
++                        store_256(norm_args.y_fp8 + output_offset, make_uint4(fp8_values[0], fp8_values[1], fp8_values[2], fp8_values[3]),
++                                  make_uint4(fp8_values[4], fp8_values[5], fp8_values[6], fp8_values[7]));
++
++                        // Byte k of a packed SF word is its k-th 32-element group.
++                        const uint32_t sf_word_idx = hidden_idx / kHiddenPerSFWord;
++                        const uint32_t sf_byte_idx = hidden_idx / kHiddenPerSF % (kHiddenPerSFWord / kHiddenPerSF);
++                        if constexpr (SF_BLOCK_M != kTiledSFBlockM)
++                            reinterpret_cast<uint8_t*>(norm_args.y_primary_sf + token_idx * norm_args.y_primary_sf_stride_token +
++                                                       sf_word_idx * norm_args.y_primary_sf_stride_word)[sf_byte_idx] = sf_exp;
++                        if constexpr (SF_BLOCK_M > 0)
++                            reinterpret_cast<uint8_t*>(norm_args.y_shared_sf + static_cast<int64_t>(sf_word_idx) * norm_args.y_shared_sf_stride_word +
++                                                       shared_sf_row_idx)[sf_byte_idx] = sf_exp;
++                    }
++                    uint32_t absmaxes[kNumPacksPerGroup];
++                    if constexpr (kStoreNVFP4 or kStoreFP8x128) {
++                        #pragma unroll
++                        for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
++                            absmaxes[pack_idx] = get_bf16x2_absmax(packs[pack_idx]);
++                    }
++                    if constexpr (kStoreNVFP4) {
++                        // Two 16-element NVFP4 blocks: packs (0, 1) and (2, 3).
++                        uint32_t fp4_sf[2];
++                        const float os_0 = get_nvfp4_output_scale(absmaxes[0], absmaxes[1], nvfp4_global_scale, fp4_sf[0]);
++                        const float os_1 = get_nvfp4_output_scale(absmaxes[2], absmaxes[3], nvfp4_global_scale, fp4_sf[1]);
++                        *reinterpret_cast<uint4*>(norm_args.y_nvfp4 + output_offset / 2) =
++                            make_uint4(get_nvfp4_word(packs[0], os_0), get_nvfp4_word(packs[1], os_0),
++                                       get_nvfp4_word(packs[2], os_1), get_nvfp4_word(packs[3], os_1));
++                        fp4_sf_pair = fp4_sf[0] | (fp4_sf[1] << 8);
++                    }
++                    if constexpr (kStoreFP8x128) {
++                        #pragma unroll
++                        for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
++                            unit_amax = fmaxf(unit_amax, fmaxf(__uint_as_float(absmaxes[pack_idx] << 16),
++                                                               __uint_as_float(absmaxes[pack_idx] & 0xffff0000u)));
++                    }
 +                }
-+                // Whole 32-byte sectors per store: a partly written sector costs L2 a DRAM fill.
-+                const auto store_256 = [](void* ptr, const uint4& lo, const uint4& hi) {
-+                    alignas(32) const uint4 values[2] = {lo, hi};
-+                    *reinterpret_cast<ptx::longlong4_t*>(ptr) = *reinterpret_cast<const ptx::longlong4_t*>(values);
-+                };
-+                if constexpr (kStoreBF16) {
-+                    store_256(norm_args.y_bf16 + output_offset, packs[0], packs[1]);
-+                    store_256(norm_args.y_bf16 + output_offset + 16, packs[2], packs[3]);
++                if constexpr (kStoreNVFP4) {
++                    // Lane l writes the scale bytes of both SF groups of its row's K block as one word.
++                    const uint32_t other_sf_pair = __shfl_xor_sync(0xffffffff, fp4_sf_pair, kNumRowsPerWarp);
++                    if (is_valid_token and group_idx_in_k_block == 0)
++                        *reinterpret_cast<uint32_t*>(norm_args.y_nvfp4_sf + (static_cast<uint64_t>(token_idx) * kHidden +
++                                                                             get_hidden_idx(k_block_idx)) / 16) =
++                            fp4_sf_pair | (other_sf_pair << 16);
 +                }
-+                if constexpr (kStoreFP8) {
-+                    // The amax tree of the lane-parallel form: four 8-element packs, (0, 2) and (1, 3) first.
-+                    nv_bfloat16 pack_amaxes[kNumPacksPerGroup];
++                if constexpr (kStoreFP8x128) {
++                    // The FP8 pass reads the normalized values back from the X1 columns they replace.
++                    const auto values = reinterpret_cast<const uint32_t*>(packs);
++                    cute::SM100_TMEM_STORE_16dp32b16x::copy(
++                        values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7],
++                        values[8], values[9], values[10], values[11], values[12], values[13], values[14], values[15],
++                        x1_tmem_addr + k_block_idx * kNumX1TmemColumnsPerKBlock);
++                }
++                if (has_next_k_block) {
 +                    #pragma unroll
 +                    for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
-+                        pack_amaxes[pack_idx] = math::get_packed_bf16_amax(reinterpret_cast<const nv_bfloat162(&)[4]>(packs[pack_idx]));
-+                    const uint32_t sf_exp = get_sf_exp<SF_BLOCK_M>(
-+                        __hmax(__hmax(pack_amaxes[0], pack_amaxes[2]), __hmax(pack_amaxes[1], pack_amaxes[3])));
-+                    const auto sf_inv = __bfloat162bfloat162(math::get_ue8m0_sf_inv<nv_bfloat16>(sf_exp));
-+                    uint32_t fp8_values[kNumPacksPerGroup * 2];
-+                    #pragma unroll
-+                    for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx) {
-+                        const auto bf16x2 = reinterpret_cast<const nv_bfloat162*>(&packs[pack_idx]);
-+                        fp8_values[pack_idx * 2] = math::scale_bf16x2_into_fp8x4(bf16x2[0], bf16x2[1], sf_inv, sf_inv);
-+                        fp8_values[pack_idx * 2 + 1] = math::scale_bf16x2_into_fp8x4(bf16x2[2], bf16x2[3], sf_inv, sf_inv);
-+                    }
-+                    store_256(norm_args.y_fp8 + output_offset, make_uint4(fp8_values[0], fp8_values[1], fp8_values[2], fp8_values[3]),
-+                              make_uint4(fp8_values[4], fp8_values[5], fp8_values[6], fp8_values[7]));
-+
-+                    // Byte k of a packed SF word is its k-th 32-element group.
-+                    const uint32_t sf_word_idx = hidden_idx / kHiddenPerSFWord;
-+                    const uint32_t sf_byte_idx = hidden_idx / kHiddenPerSF % (kHiddenPerSFWord / kHiddenPerSF);
-+                    if constexpr (SF_BLOCK_M != kTiledSFBlockM)
-+                        reinterpret_cast<uint8_t*>(norm_args.y_primary_sf + token_idx * norm_args.y_primary_sf_stride_token +
-+                                                   sf_word_idx * norm_args.y_primary_sf_stride_word)[sf_byte_idx] = sf_exp;
-+                    if constexpr (SF_BLOCK_M > 0)
-+                        reinterpret_cast<uint8_t*>(norm_args.y_shared_sf + static_cast<int64_t>(sf_word_idx) * norm_args.y_shared_sf_stride_word +
-+                                                   shared_sf_row_idx)[sf_byte_idx] = sf_exp;
++                        weights[pack_idx] = next_weights[pack_idx];
 +                }
 +            }
-+            if (has_next_k_block) {
-+                #pragma unroll
-+                for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
-+                    weights[pack_idx] = next_weights[pack_idx];
++
++            if constexpr (kStoreFP8x128) {
++                // Lanes l and l + 16 hold the row's other SF group of each K block.
++                cutlass::arch::fence_view_async_tmem_store();
++                const float block_amax = fmaxf(unit_amax, __shfl_xor_sync(0xffffffff, unit_amax, kNumRowsPerWarp));
++                uint32_t sf;
++                const float q = get_fp8_1x128_output_scale(block_amax, sf);
++                #pragma unroll 1
++                for (uint32_t k_block_idx_in_unit = 0; k_block_idx_in_unit < kNumKBlocksPerUnit; ++ k_block_idx_in_unit) {
++                    const uint32_t k_block_idx = unit_k_block_idx + k_block_idx_in_unit;
++                    // The tensor-memory load is warp-wide; tail rows past the tokens skip the rest.
++                    uint4 packs[kNumPacksPerGroup];
++                    load_x1(k_block_idx, reinterpret_cast<uint32_t(&)[kHiddenPerSF / 2]>(packs));
++                    if (is_valid_token) {
++                        uint2 fp8_words[kNumPacksPerGroup];
++                        #pragma unroll
++                        for (uint32_t pack_idx = 0; pack_idx < kNumPacksPerGroup; ++ pack_idx)
++                            fp8_words[pack_idx] = get_fp8_1x128_words(packs[pack_idx], q);
++                        const uint32_t hidden_idx = get_hidden_idx(k_block_idx);
++                        store_256(norm_args.y_fp8_1x128 + static_cast<uint64_t>(token_idx) * kHidden + hidden_idx,
++                                  make_uint4(fp8_words[0].x, fp8_words[0].y, fp8_words[1].x, fp8_words[1].y),
++                                  make_uint4(fp8_words[2].x, fp8_words[2].y, fp8_words[3].x, fp8_words[3].y));
++                    }
++                }
++                if (is_valid_token and group_idx_in_k_block == 0) {
++                    const uint32_t block_idx = (task_k_begin + unit_k_block_idx * BLOCK_K) / kHiddenPerFP8x128Block;
++                    norm_args.y_fp8_1x128_sf[(static_cast<int64_t>(block_idx / 4) * norm_args.y_fp8_1x128_sf_stride +
++                                              token_idx) * 4 + block_idx % 4] = static_cast<uint8_t>(sf);
++                }
 +            }
 +        }
 +
@@ -1458,10 +2033,10 @@ index eaf618c..24651bf 100644
  
 diff --git a/deep_gemm/include/deep_gemm/impls/sm107_shifted_mega_mhc.cuh b/deep_gemm/include/deep_gemm/impls/sm107_shifted_mega_mhc.cuh
 new file mode 100644
-index 0000000..cf50115
+index 0000000..d2ef303
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/impls/sm107_shifted_mega_mhc.cuh
-@@ -0,0 +1,739 @@
+@@ -0,0 +1,789 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -1501,9 +2076,13 @@ index 0000000..cf50115
 +
 +// Persistent mHC with static grid-stride roles and TMA-native layouts.
 +// Norm receives one arrival only after Shifted X1 statistics are committed.
++// kPreOnly maps a residual that is already up to date: no X, post or comb inputs and no new residual.
++// kPulledX takes X as a pull combine would form it: bf16(bf16(own + peer) + X) from the routed experts' two
++// partials of each token (the peer's over NVLink) and X, the shared expert's output.
 +template <uint32_t kHidden, uint32_t kNumSplits, uint32_t kNumSMs,
 +          bool kIsShifted, bool kStoreBF16, bool kStoreFP8, uint32_t SF_BLOCK_M,
-+          bool kUseRuntimePostWorker = false>
++          bool kUseRuntimePostWorker = false, bool kStoreNVFP4 = false, bool kStoreFP8x128 = false,
++          bool kPreOnly = false, bool kPulledX = false>
 +CUTLASS_GLOBAL void __launch_bounds__(kNumThreads, 1)
 +    sm107_shifted_mega_mhc_impl(const __grid_constant__ cute::TmaDescriptor tensor_map_residual,
 +                        const __grid_constant__ cute::TmaDescriptor tensor_map_x,
@@ -1513,6 +2092,8 @@ index 0000000..cf50115
 +                        const __grid_constant__ cute::TmaDescriptor tensor_map_shifted_prev_mix,
 +                        const __grid_constant__ cute::TmaDescriptor tensor_map_new_residual,
 +                        const __grid_constant__ cute::TmaDescriptor tensor_map_y_bf16,
++                        const __grid_constant__ cute::TmaDescriptor tensor_map_x_own,
++                        const __grid_constant__ cute::TmaDescriptor tensor_map_x_peer,
 +                        const __grid_constant__ MixArgs mix_args,
 +                        const __grid_constant__ NormArgs norm_args,
 +                        void* gmem_scratch,
@@ -1528,6 +2109,8 @@ index 0000000..cf50115
 +                     "Splits must contain nonempty, aligned K blocks");
 +    DG_STATIC_ASSERT(SF_BLOCK_M == 0 or kStoreFP8, "Shared SF requires FP8 output");
 +    DG_STATIC_ASSERT(kIsShifted, "TMEM mHC requires Shifted mode");
++    DG_STATIC_ASSERT(not (kStoreFP8 and kStoreFP8x128), "One FP8 output layout at a time");
++    DG_STATIC_ASSERT(not (kPulledX and kPreOnly), "A pulled X feeds the post update");
 +
 +    // Task geometry
 +    constexpr uint32_t kNumKBlocksPerSplit = kHidden / BLOCK_K / kNumSplits;
@@ -1595,7 +2178,10 @@ index 0000000..cf50115
 +
 +    // Shared memory
 +    extern __shared__ __align__(kSwizzleAlignment) uint8_t smem_buffer[];
-+    auto& smem = *reinterpret_cast<SharedStorage*>(smem_buffer);
++    using Storage = cute::conditional_t<kPulledX, layout::mega_mhc_tmem::SharedStoragePulledX, SharedStorage>;
++    constexpr uint32_t kIOStages = kPulledX ? layout::mega_mhc_tmem::kNumPulledXIOStages : kNumIOStages;
++    constexpr uint32_t kCoeffStages = kPulledX ? layout::mega_mhc_tmem::kNumPulledXCoeffStages : kNumCoeffStages;
++    auto& smem = *reinterpret_cast<Storage*>(smem_buffer);
 +
 +    const auto init_barriers = [](auto& barriers, const uint32_t count) {
 +        #pragma unroll
@@ -1614,6 +2200,10 @@ index 0000000..cf50115
 +                                      &tensor_map_shifted_prev_mix, &tensor_map_new_residual,
 +                                      &tensor_map_y_bf16})
 +            cute::prefetch_tma_descriptor(tensor_map);
++        if constexpr (kPulledX) {
++            cute::prefetch_tma_descriptor(&tensor_map_x_own);
++            cute::prefetch_tma_descriptor(&tensor_map_x_peer);
++        }
 +
 +        init_barriers(smem.full_io_barriers, 1);
 +        init_barriers(smem.empty_io_barriers, 1);
@@ -1695,10 +2285,22 @@ index 0000000..cf50115
 +                    tma::copy<BLOCK_K, BLOCK_M, kSwizzleMode, nv_bfloat16, true>(
 +                        &tensor_map_residual, &smem.full_io_barriers[stage_idx],
 +                        reinterpret_cast<nv_bfloat16*>(smem.residual[stage_idx][0]), k_idx, m_idx);
-+                    tma::copy<BLOCK_K, BLOCK_M, kSwizzleMode, nv_bfloat16>(
-+                        &tensor_map_x, &smem.full_io_barriers[stage_idx],
-+                        reinterpret_cast<nv_bfloat16*>(smem.x[stage_idx]), k_idx, m_idx);
-+                    smem.full_io_barriers[stage_idx].arrive_and_expect_tx(sizeof(smem.residual[0]) + sizeof(smem.x[0]));
++                    if constexpr (not kPreOnly) {
++                        tma::copy<BLOCK_K, BLOCK_M, kSwizzleMode, nv_bfloat16>(
++                            &tensor_map_x, &smem.full_io_barriers[stage_idx],
++                            reinterpret_cast<nv_bfloat16*>(smem.x[stage_idx]), k_idx, m_idx);
++                    }
++                    if constexpr (kPulledX) {
++                        tma::copy<BLOCK_K, BLOCK_M, kSwizzleMode, nv_bfloat16>(
++                            &tensor_map_x_own, &smem.full_io_barriers[stage_idx],
++                            reinterpret_cast<nv_bfloat16*>(smem.x_own[stage_idx]), k_idx, m_idx);
++                        tma::copy<BLOCK_K, BLOCK_M, kSwizzleMode, nv_bfloat16>(
++                            &tensor_map_x_peer, &smem.full_io_barriers[stage_idx],
++                            reinterpret_cast<nv_bfloat16*>(smem.x_peer[stage_idx]), k_idx, m_idx);
++                    }
++                    smem.full_io_barriers[stage_idx].arrive_and_expect_tx(sizeof(smem.residual[0]) +
++                                                                          (kPreOnly ? 0 : sizeof(smem.x[0])) +
++                                                                          (kPulledX ? 2 * sizeof(smem.x[0]) : 0));
 +                });
 +        } else if (warp_idx == 1) {
 +            // Warp 1: Fn TMA-load worker
@@ -1764,19 +2366,22 @@ index 0000000..cf50115
 +            }
 +        } else {
 +            // Warp 3: output-store, coefficient-prefetch, and Norm-arrival worker
-+            RingPipeline<kNumIOStages> io_pipeline;
-+            RingPipeline<kNumCoeffStages> coeff_pipeline;
++            RingPipeline<kIOStages> io_pipeline;
++            RingPipeline<kCoeffStages> coeff_pipeline;
 +
 +            const auto issue_coeff_tma = [&](const uint32_t& m_idx, const uint32_t& stage_idx) {
-+                tma::copy<kNumRoutes, BLOCK_M, 0, float>(&tensor_map_post_mix, &smem.full_coeff_barriers[stage_idx],
-+                                                        smem.post_coeff[stage_idx][0], 0u, m_idx);
-+                tma::copy<kNumRoutes * kNumRoutes, BLOCK_M, kSwizzleMode / 2, float>(
-+                    &tensor_map_comb_res_mix, &smem.full_coeff_barriers[stage_idx], smem.comb_coeff[stage_idx][0], 0u, m_idx);
++                if constexpr (not kPreOnly) {
++                    tma::copy<kNumRoutes, BLOCK_M, 0, float>(&tensor_map_post_mix, &smem.full_coeff_barriers[stage_idx],
++                                                            smem.post_coeff[stage_idx][0], 0u, m_idx);
++                    tma::copy<kNumRoutes * kNumRoutes, BLOCK_M, kSwizzleMode / 2, float>(
++                        &tensor_map_comb_res_mix, &smem.full_coeff_barriers[stage_idx], smem.comb_coeff[stage_idx][0], 0u, m_idx);
++                }
 +                if constexpr (kIsShifted)
 +                    tma::copy<kNumRoutes, BLOCK_M, 0, float>(&tensor_map_shifted_prev_mix, &smem.full_coeff_barriers[stage_idx],
 +                                                             smem.pre_coeff[stage_idx][0], 0u, m_idx);
-+                smem.full_coeff_barriers[stage_idx].arrive_and_expect_tx(sizeof(smem.post_coeff[0]) + sizeof(smem.comb_coeff[0]) +
-+                                                                         (kIsShifted ? sizeof(smem.pre_coeff[0]) : 0));
++                smem.full_coeff_barriers[stage_idx].arrive_and_expect_tx(
++                    (kPreOnly ? 0 : sizeof(smem.post_coeff[0]) + sizeof(smem.comb_coeff[0])) +
++                    (kIsShifted ? sizeof(smem.pre_coeff[0]) : 0));
 +            };
 +
 +            // The coefficient ring advances once per task, independently of the per-block IO ring.
@@ -1816,7 +2421,10 @@ index 0000000..cf50115
 +
 +                    const uint32_t k_idx = get_task_k_begin(split_idx) + k_block_idx * BLOCK_K;
 +                    const uint32_t m_idx = m_block_idx * BLOCK_M;
-+                    if (cute::elect_one_sync()) {
++                    if constexpr (kPreOnly) {
++                        if (cute::elect_one_sync())
++                            smem.empty_io_barriers[io_stage_idx].arrive();
++                    } else if (cute::elect_one_sync()) {
 +                        // New residual is re-read by the fused Normal workers, so it stays in L2
 +                        // (EVICT_LAST); Shifted consumes it only in the next layer.
 +                        ptx::tma_store_3d(&tensor_map_new_residual, smem.residual[io_stage_idx][0],
@@ -1877,9 +2485,9 @@ index 0000000..cf50115
 +            const uint32_t first_row_idx = get_first_row_idx();
 +            const uint32_t row_indices[kNumTokenRowsPerLane] = {first_row_idx, first_row_idx + kNumRowGroupsPerWarp};
 +
-+            RingPipeline<kNumIOStages> io_pipeline;
++            RingPipeline<kIOStages> io_pipeline;
 +            RingPipeline<kNumAStages> a_pipeline;
-+            RingPipeline<kNumCoeffStages> coeff_pipeline;
++            RingPipeline<kCoeffStages> coeff_pipeline;
 +            RingPipeline<kNumX1Buffers> x1_pipeline;
 +
 +            // Each Post worker maps to one WG; offset them so their A stages interleave.
@@ -1902,13 +2510,14 @@ index 0000000..cf50115
 +                    if constexpr (kIsShifted)
 +                        row_pre_coeff[route_idx] = {smem.pre_coeff[coeff_stage_idx][row_indices[0]][route_idx],
 +                                                    smem.pre_coeff[coeff_stage_idx][row_indices[1]][route_idx]};
-+                    row_post_coeff[route_idx] = {smem.post_coeff[coeff_stage_idx][row_indices[0]][route_idx],
-+                                                 smem.post_coeff[coeff_stage_idx][row_indices[1]][route_idx]};
++                    if constexpr (not kPreOnly)
++                        row_post_coeff[route_idx] = {smem.post_coeff[coeff_stage_idx][row_indices[0]][route_idx],
++                                                     smem.post_coeff[coeff_stage_idx][row_indices[1]][route_idx]};
 +                }
 +
 +                float2 row_comb_coeff[kNumRoutes * kNumRoutes];
 +                #pragma unroll
-+                for (uint32_t coeff_idx = 0; coeff_idx < kNumRoutes * kNumRoutes; ++ coeff_idx)
++                for (uint32_t coeff_idx = 0; coeff_idx < kNumRoutes * kNumRoutes and not kPreOnly; ++ coeff_idx)
 +                    row_comb_coeff[coeff_idx] = {load_comb_coeff(smem.comb_coeff[coeff_stage_idx][row_indices[0]], row_indices[0], coeff_idx),
 +                                                 load_comb_coeff(smem.comb_coeff[coeff_stage_idx][row_indices[1]], row_indices[1], coeff_idx)};
 +
@@ -1944,8 +2553,19 @@ index 0000000..cf50115
 +                        float2 residual[kNumTokenRowsPerLane][kNumRoutes];
 +                        #pragma unroll
 +                        for (uint32_t row_idx = 0; row_idx < kNumTokenRowsPerLane; ++ row_idx) {
-+                            x[row_idx] = __bfloat1622float2(
-+                                smem.x[io_stage_idx][get_bf16x2_offset(row_indices[row_idx], hidden_pair_idx)]);
++                            if constexpr (not kPreOnly) {
++                                const uint32_t x_offset = get_bf16x2_offset(row_indices[row_idx], hidden_pair_idx);
++                                x[row_idx] = __bfloat1622float2(smem.x[io_stage_idx][x_offset]);
++                                if constexpr (kPulledX) {
++                                    // The partials' FP32 sum rounded to BF16, then X added and rounded again
++                                    const float2 own = __bfloat1622float2(smem.x_own[io_stage_idx][x_offset]);
++                                    const float2 peer = __bfloat1622float2(smem.x_peer[io_stage_idx][x_offset]);
++                                    const float2 routed = __bfloat1622float2(
++                                        __float22bfloat162_rn(ptx::add_rn_f32x2(own, peer)));
++                                    x[row_idx] = __bfloat1622float2(
++                                        __float22bfloat162_rn(ptx::add_rn_f32x2(x[row_idx], routed)));
++                                }
++                            }
 +                            #pragma unroll
 +                            for (uint32_t input_route_idx = 0; input_route_idx < kNumRoutes; ++ input_route_idx)
 +                                residual[row_idx][input_route_idx] = __bfloat1622float2(
@@ -1963,22 +2583,26 @@ index 0000000..cf50115
 +                        for (uint32_t row_idx = 0; row_idx < kNumTokenRowsPerLane; ++ row_idx) {
 +                            #pragma unroll
 +                            for (uint32_t output_route_idx = 0; output_route_idx < kNumRoutes; ++ output_route_idx) {
-+                                const float2 post = row_post_coeff[output_route_idx];
-+                                const float post_coeff = row_idx == 0 ? post.x : post.y;
 +                                auto& post_value = post_values[output_route_idx][row_idx];
-+                                post_value = __fmul2_rn(x[row_idx], {post_coeff, post_coeff});
-+                                #pragma unroll
-+                                for (uint32_t input_route_idx = 0; input_route_idx < kNumRoutes; ++ input_route_idx) {
-+                                    const uint32_t comb_idx = input_route_idx * kNumRoutes + output_route_idx;
-+                                    const float2 comb = row_comb_coeff[comb_idx];
-+                                    const float coeff = row_idx == 0 ? comb.x : comb.y;
-+                                    post_value = __ffma2_rn(residual[row_idx][input_route_idx], {coeff, coeff}, post_value);
++                                if constexpr (kPreOnly) {
++                                    post_value = residual[row_idx][output_route_idx];
++                                } else {
++                                    const float2 post = row_post_coeff[output_route_idx];
++                                    const float post_coeff = row_idx == 0 ? post.x : post.y;
++                                    post_value = __fmul2_rn(x[row_idx], {post_coeff, post_coeff});
++                                    #pragma unroll
++                                    for (uint32_t input_route_idx = 0; input_route_idx < kNumRoutes; ++ input_route_idx) {
++                                        const uint32_t comb_idx = input_route_idx * kNumRoutes + output_route_idx;
++                                        const float2 comb = row_comb_coeff[comb_idx];
++                                        const float coeff = row_idx == 0 ? comb.x : comb.y;
++                                        post_value = __ffma2_rn(residual[row_idx][input_route_idx], {coeff, coeff}, post_value);
++                                    }
++                                    // NOTES: this BF16 round is the shared numerical boundary for all consumers.
++                                    const nv_bfloat162 post_value_bf16 = __float22bfloat162_rn(post_value);
++                                    post_value = __bfloat1622float2(post_value_bf16);
++                                    smem.residual[io_stage_idx][output_route_idx][
++                                        get_bf16x2_offset(row_indices[row_idx], hidden_pair_idx)] = post_value_bf16;
 +                                }
-+                                // NOTES: this BF16 round is the shared numerical boundary for all consumers.
-+                                const nv_bfloat162 post_value_bf16 = __float22bfloat162_rn(post_value);
-+                                post_value = __bfloat1622float2(post_value_bf16);
-+                                smem.residual[io_stage_idx][output_route_idx][
-+                                    get_bf16x2_offset(row_indices[row_idx], hidden_pair_idx)] = post_value_bf16;
 +                                hc_norm_sqr_sums[row_idx] = __ffma2_rn(post_value, post_value, hc_norm_sqr_sums[row_idx]);
 +                                if constexpr (kIsShifted) {
 +                                    const float2 pre = row_pre_coeff[output_route_idx];
@@ -2180,7 +2804,8 @@ index 0000000..cf50115
 +        const uint32_t wg_idx = warp_idx / kNumWarpsPerWG;
 +        if ((wg_idx >= kFirstPostWGIdx and wg_idx < kWorkspaceEpilogueWGIdx) or wg_idx == kNormWGIdx) {
 +            epilogue::mega_mhc_tmem::run_shifted_norm_worker<kHidden, kNumSMs, kNumShiftedNormRegisters,
-+                                                        kStoreBF16, kStoreFP8, SF_BLOCK_M, kX1TmemStartColumn>(
++                                                        kStoreBF16, kStoreFP8, SF_BLOCK_M, kX1TmemStartColumn,
++                                                        kStoreNVFP4, kStoreFP8x128>(
 +                smem, workspace, gmem_split_barriers, norm_args, tmem_base, num_tasks,
 +                wg_idx == kNormWGIdx ? 0 : wg_idx - kFirstPostWGIdx + 1, warp_idx % kNumWarpsPerWG, lane_idx);
 +        } else if (wg_idx == kWorkspaceEpilogueWGIdx or wg_idx == kMixWGIdx) {
@@ -2202,7 +2827,7 @@ index 0000000..cf50115
 +} // namespace deep_gemm::sm107_mhc
 +#pragma clang diagnostic pop
 diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh b/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
-index de59a59..cf9a652 100644
+index de59a59..aab6ffb 100644
 --- a/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
 +++ b/deep_gemm/include/deep_gemm/layout/mega_mhc.cuh
 @@ -13,6 +13,9 @@
@@ -2227,7 +2852,23 @@ index de59a59..cf9a652 100644
  static constexpr uint32_t kNumWarpsPerWG = 4;
  static constexpr uint32_t kNumThreads = 6 * kNumWarpsPerWG * 32;
  
-@@ -147,8 +153,8 @@
+@@ -67,6 +73,15 @@
+     int64_t y_primary_sf_stride_word;
+     uint32_t* y_shared_sf;
+     int64_t y_shared_sf_stride_word;
++    // MoE boundary outputs of the SM107 TMEM Shifted kernel: NVFP4 E2M1 [T, H / 2] with E4M3 scales [T, H / 16] under
++    // a global scale, and FP8 E4M3 [T, H] with UE8M0 scales per 128 elements (block b of token t at byte
++    // 4 * (b / 4 * stride + t) + b % 4)
++    uint8_t* y_nvfp4;
++    uint8_t* y_nvfp4_sf;
++    const float* nvfp4_global_scale;
++    __nv_fp8_e4m3* y_fp8_1x128;
++    uint8_t* y_fp8_1x128_sf;
++    int64_t y_fp8_1x128_sf_stride;
+ };
+ 
+ // View over global split partial scratch.
+@@ -147,8 +162,8 @@
      alignas(Barrier) Barrier full_fn_barriers[kNumFnStages];
      alignas(Barrier) Barrier empty_fn_barriers[kNumFnStages];
  
@@ -2238,7 +2879,7 @@ index de59a59..cf9a652 100644
  
      alignas(Barrier) Barrier full_accum_barriers[kNumAccumStages];
      alignas(Barrier) Barrier empty_accum_barriers[kNumAccumStages];
-@@ -161,9 +167,17 @@
+@@ -161,9 +176,17 @@
  
      // Gate each split's Mix arrival on all WG3 warps and, in Normal, the output-store worker.
      alignas(Barrier) Barrier mix_arrival_barrier;
@@ -2259,30 +2900,31 @@ index de59a59..cf9a652 100644
  } // namespace deep_gemm::layout::mega_mhc
 diff --git a/deep_gemm/include/deep_gemm/layout/mega_mhc_tmem.cuh b/deep_gemm/include/deep_gemm/layout/mega_mhc_tmem.cuh
 new file mode 100644
-index 0000000..dba25ff
+index 0000000..78e47fe
 --- /dev/null
 +++ b/deep_gemm/include/deep_gemm/layout/mega_mhc_tmem.cuh
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,73 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
 +#include <deep_gemm/layout/mega_mhc.cuh>
 +namespace deep_gemm::layout::mega_mhc_tmem {
 +using namespace layout::mega_mhc;
-+struct SharedStorage {
++template <uint32_t kIOStages, uint32_t kCoeffStages = kNumCoeffStages>
++struct SharedStorageT {
 +    using Barrier = cutlass::arch::ClusterTransactionBarrier;
 +
 +    // Route-major TMA layouts keep every 64 x 64 destination contiguous.
-+    alignas(kSwizzleAlignment) nv_bfloat162 residual[kNumIOStages][kNumRoutes][BLOCK_M * BLOCK_K / 2];
-+    alignas(kSwizzleAlignment) nv_bfloat162 x[kNumIOStages][BLOCK_M * BLOCK_K / 2];
++    alignas(kSwizzleAlignment) nv_bfloat162 residual[kIOStages][kNumRoutes][BLOCK_M * BLOCK_K / 2];
++    alignas(kSwizzleAlignment) nv_bfloat162 x[kIOStages][BLOCK_M * BLOCK_K / 2];
 +
 +    // Each Fn TMA fills all routes for one 32-element TF32 swizzle atom.
 +    alignas(kSwizzleAlignment) float fn[kNumFnStages][BLOCK_K / kFnAtomK][kNumRoutes][kNumHCOutputs * kFnAtomK];
 +
 +    // Coeff tensors retain their TMA-native per-token layouts.
-+    alignas(kSwizzleMode) float pre_coeff[kNumCoeffStages][BLOCK_M][kNumRoutes];
-+    alignas(kSwizzleMode) float post_coeff[kNumCoeffStages][BLOCK_M][kNumRoutes];
-+    alignas(kSwizzleMode) float comb_coeff[kNumCoeffStages][BLOCK_M][kNumRoutes * kNumRoutes];
++    alignas(kSwizzleMode) float pre_coeff[kCoeffStages][BLOCK_M][kNumRoutes];
++    alignas(kSwizzleMode) float post_coeff[kCoeffStages][BLOCK_M][kNumRoutes];
++    alignas(kSwizzleMode) float comb_coeff[kCoeffStages][BLOCK_M][kNumRoutes * kNumRoutes];
 +
 +    // Post workers own independent partials reduced before the Mix/Norm barrier arrivals.
 +    alignas(kSwizzleMode) float hc_norm_sqr_sums[2][BLOCK_M];
@@ -2291,9 +2933,9 @@ index 0000000..dba25ff
 +    alignas(kSwizzleMode) float normal_scratch[BLOCK_M];
 +
 +    // Full/empty pairs connect static roles without CTA-wide block-boundary synchronization.
-+    alignas(Barrier) Barrier full_io_barriers[kNumIOStages];
-+    alignas(Barrier) Barrier empty_io_barriers[kNumIOStages];
-+    alignas(Barrier) Barrier store_ready_io_barriers[kNumIOStages];
++    alignas(Barrier) Barrier full_io_barriers[kIOStages];
++    alignas(Barrier) Barrier empty_io_barriers[kIOStages];
++    alignas(Barrier) Barrier store_ready_io_barriers[kIOStages];
 +
 +    alignas(Barrier) Barrier full_fn_barriers[kNumFnStages];
 +    alignas(Barrier) Barrier empty_fn_barriers[kNumFnStages];
@@ -2304,8 +2946,8 @@ index 0000000..dba25ff
 +    alignas(Barrier) Barrier full_accum_barriers[kNumAccumStages];
 +    alignas(Barrier) Barrier empty_accum_barriers[kNumAccumStages];
 +
-+    alignas(Barrier) Barrier full_coeff_barriers[kNumCoeffStages];
-+    alignas(Barrier) Barrier empty_coeff_barriers[kNumCoeffStages];
++    alignas(Barrier) Barrier full_coeff_barriers[kCoeffStages];
++    alignas(Barrier) Barrier empty_coeff_barriers[kCoeffStages];
 +
 +    alignas(Barrier) Barrier full_stats_barrier;
 +    alignas(Barrier) Barrier empty_stats_barrier;
@@ -2323,7 +2965,36 @@ index 0000000..dba25ff
 +    alignas(uint32_t) uint32_t next_mix_task_ticket;
 +};
 +
++using SharedStorage = SharedStorageT<kNumIOStages>;
++
++// A pulled X's routed partials, staged beside X (the shared expert's output) in the same IO stages. Three IO stages fit
++// a block's opt-in shared memory (227 KB) with one coefficient stage, which the Post workers release at task start.
++static constexpr uint32_t kNumPulledXIOStages = 3;
++static constexpr uint32_t kNumPulledXCoeffStages = 1;
++struct SharedStoragePulledX: SharedStorageT<kNumPulledXIOStages, kNumPulledXCoeffStages> {
++    alignas(kSwizzleAlignment) nv_bfloat162 x_own[kNumPulledXIOStages][BLOCK_M * BLOCK_K / 2];
++    alignas(kSwizzleAlignment) nv_bfloat162 x_peer[kNumPulledXIOStages][BLOCK_M * BLOCK_K / 2];
++};
++
 +} // namespace deep_gemm::layout::mega_mhc_tmem
+diff --git a/deep_gemm/include/deep_gemm/ptx/utils.cuh b/deep_gemm/include/deep_gemm/ptx/utils.cuh
+index 5ef3f46..2d4763a 100644
+--- a/deep_gemm/include/deep_gemm/ptx/utils.cuh
++++ b/deep_gemm/include/deep_gemm/ptx/utils.cuh
+@@ -52,6 +52,13 @@
+     return ret;
+ }
+ 
++// Round-to-nearest FP32 adds that keep subnormals, whatever the compiler's flush-to-zero setting
++CUTLASS_DEVICE float2 add_rn_f32x2(const float2& a, const float2& b) {
++    float2 c;
++    asm("add.rn.f32 %0, %2, %4;\n\tadd.rn.f32 %1, %3, %5;" : "=f"(c.x), "=f"(c.y) : "f"(a.x), "f"(a.y), "f"(b.x), "f"(b.y));
++    return c;
++}
++
+ CUTLASS_DEVICE nv_bfloat162 cvt_relu_bf16x2_f32(const float2& v) {
+ #if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+     uint32_t packed;
 diff --git a/deep_gemm/include/deep_gemm/scheduler/mega_mhc.cuh b/deep_gemm/include/deep_gemm/scheduler/mega_mhc.cuh
 index 8685c44..64cfef5 100644
 --- a/deep_gemm/include/deep_gemm/scheduler/mega_mhc.cuh

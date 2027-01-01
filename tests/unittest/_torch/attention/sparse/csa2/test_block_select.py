@@ -98,6 +98,7 @@ def test_block_select_matches_topk_decode(monkeypatch, next_n, graph_width):
         _utils._plan_indexer(metadata)
     if next_n >= 4 and not graph_width:
         monkeypatch.setattr(csa2_metadata, "BLOCK_SELECT_FULL_MIN_ROWS", 1)
+        monkeypatch.setattr(csa2_metadata, "BLOCK_SELECT_FULL_MIN_ROWS_SM107", 1)
     scored = {}
     scorer = source if publishing else plain
     paged = scorer._paged_mqa_logits

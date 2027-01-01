@@ -118,8 +118,8 @@ from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
     token_buckets,
 )
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
-    _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
     _megamoe_ugpu_die_smid_mask,
+    _sm107_genphase_max_tokens_per_rank,
     megamoe_activation_sf_bytes_per_row,
     megamoe_before_enqueue,
 )
@@ -1712,16 +1712,20 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             raise ValueError(
                 f"MEGAMOE_UGPU_LAYOUT={layout} requires static experts and ep_size > 1"
             )
-        if (
-            layout == "expert_half"
-            and max(self._maxt_buckets) > _SM107_GENPHASE_MAX_TOKENS_PER_RANK
-        ):
+        genphase_limit = _sm107_genphase_max_tokens_per_rank(
+            (
+                self.hidden_size,
+                self.intermediate_size_per_partition,
+                int(self.routing_method.experts_per_token),
+            )
+        )
+        if layout == "expert_half" and max(self._maxt_buckets) > genphase_limit:
             # Above the generation-phase buckets the generic kernel claims experts in index
             # order, so with each half of the experts on one die it streams one die's HBM
             # at a time (up to ~28% slower MoE at 2K tokens/rank on VR200).
             logger.warning_once(
                 "MEGAMOE_UGPU_LAYOUT=expert_half speeds up MoE steps of at most "
-                f"{_SM107_GENPHASE_MAX_TOKENS_PER_RANK} tokens per rank, but slows larger ones "
+                f"{genphase_limit} tokens per rank, but slows larger ones "
                 "(prefill, chunked context) by up to ~28%. Prefer it for decode-only workers; "
                 "use n_split where the model's shapes allow it.",
                 key="megamoe_ugpu_expert_half_prefill",

@@ -54,6 +54,7 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::csa2_stage_dequant_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sparse_context", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sparse_context_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::csa2_sparse_context_prepare", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_sparse_decode", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sparse_decode_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_sparse_decode_workspace_size", c10::DispatchKey::CompositeImplicitAutograd, true},

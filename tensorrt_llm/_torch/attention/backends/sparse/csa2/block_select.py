@@ -22,6 +22,35 @@ _PACKED = 4
 _BINS = 256
 _COARSE = 128
 _PAGE = 64
+# Rows per SM past which 512-thread publications use `_select_fast` (same picks; narrow owner rows always use it).
+_FAST_ROWS_PER_SM = 2
+#: Histogram bins (and digit bits) of a `_select_fast` round, keys of its compaction list.
+_HBINS = 2048
+_HDIG = 11
+_LIST_CAP = 1024
+#: The first round's range is at most this many keys below the largest (8 binary orders of FP32 values: bins
+#: of 1/256 order); the keys below it are counted only if the k-th key lies there (then a round over them).
+_SPAN_CAP = (1 << 26) - 1
+# `_select_fast`'s shared words after the histogram: the compaction list, the block reduction (4 x 16 warps), the
+# warp-resolve staging (32), the per-lane dummy words of the branch-free histogram adds (32).
+_AUX_LIST = _HBINS
+_AUX_RED = _AUX_LIST + _LIST_CAP
+_AUX_SMALL = _AUX_RED + 64
+_AUX_DUMMY = _AUX_SMALL + 32
+_AUX_WORDS = _AUX_DUMMY + 32
+#: Publication rows an SM holds at 512 threads; a larger batch that fits one wave of 256-thread rows at three
+#: per SM (``_PUBLISH_WAVE_ROWS_PER_SM``), or at four (``_PUBLISH_256_ROWS_PER_SM``), publishes on 256 threads.
+_PUBLISH_ROWS_PER_SM = 2
+_PUBLISH_WAVE_ROWS_PER_SM = 3
+_PUBLISH_256_ROWS_PER_SM = 4
+#: 256-thread rows an SM holds; larger plain batches cap the registers for a fourth.
+_ROWS_PER_SM = 3
+# One-wave owner rows: an SM holding at most 1024 threads fits four 256-thread rows, so past four rows per SM the rows
+# narrow to 192 threads (five per SM) or 160 (six per SM) instead of running a second wave; the picks are the same.
+#: Threads an SM holds where the narrow rows apply; other SMs keep the 256-thread rows.
+_OWNER_WAVE_SM_THREADS = 1024
+#: 256-thread owner rows an SM holds before the narrow rows apply.
+_OWNER_WAVE_ROWS_PER_SM = 4
 
 # SM103 launch bands. The mid-batch publication uses the short 512-thread tile.
 _SM103_MID_ROWS = range(64, 257)
@@ -63,6 +92,50 @@ def _first_tiers(width: int, threads: int) -> tuple[int, ...]:
         if 4 * tiers[-1] * threads >= blocks:
             break
     return tuple(tiers)
+
+
+def _tiers3(width: int) -> tuple[int, ...]:
+    """256-thread ``_first_tiers`` on at most three tiers (the first and the last two); a row takes the smallest that
+    fits."""
+    tiers = _first_tiers(width, 256)
+    return tiers if len(tiers) <= 3 else (tiers[0],) + tiers[-2:]
+
+
+def _owner_wave_threads(rows: int, width: int, sms: int, sm_threads: int) -> int:
+    """Threads per row of a plain selection of ``rows`` rows past four 256-thread rows per SM (0: 256 threads)."""
+    if sm_threads != _OWNER_WAVE_SM_THREADS or rows <= _OWNER_WAVE_ROWS_PER_SM * sms:
+        return 0
+    threads = 192 if rows <= 5 * sms else (160 if rows <= 6 * sms else 0)
+    return threads if threads and len(_first_tiers(width, threads)) <= 3 else 0
+
+
+def _launch_form(
+    rows: int, width: int, publish_k: int, sms: int, sm_threads: int
+) -> tuple[int, int, tuple[int, ...], bool]:
+    """(threads, minimum CTAs per SM, first tiers, fast select) of ``rows`` rows; every form selects the same picks."""
+    if publish_k > 0:
+        wave3 = _PUBLISH_ROWS_PER_SM * sms < rows <= _PUBLISH_WAVE_ROWS_PER_SM * sms
+        if wave3 and len(_first_tiers(width, 256)) <= 3:
+            return 256, 3, _first_tiers(width, 256), False
+        if _PUBLISH_WAVE_ROWS_PER_SM * sms < rows <= _PUBLISH_256_ROWS_PER_SM * sms:
+            # 256-thread rows at four per SM (one wave) instead of 512-thread rows at two (two waves).
+            return 256, 4, _tiers3(width), False
+        fast = rows > _FAST_ROWS_PER_SM * sms
+        # The fast select's 512-thread publication fits one row per SM; past one wave it caps registers for two.
+        return 512, 2 if fast and rows > sms else 0, _first_tiers(width, 512), fast
+    narrow = _owner_wave_threads(rows, width, sms, sm_threads)
+    if narrow:
+        return narrow, _OWNER_WAVE_SM_THREADS // narrow, _first_tiers(width, narrow), True
+    return 256, 4 if rows > _ROWS_PER_SM * sms else 0, _first_tiers(width, 256), False
+
+
+@functools.lru_cache(maxsize=None)
+def _rule_geometry(device_index: int) -> tuple[int, int] | None:
+    """(SMs, threads an SM holds) of an SM107 device, read once; None elsewhere (the 256 / 512-thread rows apply)."""
+    if torch.cuda.get_device_capability(device_index) != (10, 7):
+        return None
+    props = torch.cuda.get_device_properties(device_index)
+    return props.multi_processor_count, props.max_threads_per_multi_processor
 
 
 def block_select_supported(width: int, top_k: int, publish_k: int = 0) -> bool:
@@ -109,6 +182,7 @@ def block_select_backend(
 def _kernel_type():
     import cutlass
     import cutlass.cute as cute
+    from cutlass._mlir.dialects import llvm
     from cutlass.cute.typing import Float32, Int32, Int64, Uint32
     from cutlass.cutlass_dsl import T, const_expr, dsl_user_op
     from cutlass.utils.smem_allocator import SmemAllocator
@@ -154,6 +228,158 @@ def _kernel_type():
             )
         )
 
+    @dsl_user_op
+    def hist_inplay(key, lo, span, shift, hist, *, loc=None, ip=None) -> None:
+        """Count ``key`` into bin ``(key - lo) >> shift`` of the shared histogram if ``key - lo <= span`` (unsigned)."""
+        asm(
+            None,
+            [
+                Uint32(key).ir_value(loc=loc, ip=ip),
+                Uint32(lo).ir_value(loc=loc, ip=ip),
+                Uint32(span).ir_value(loc=loc, ip=ip),
+                Int32(shift).ir_value(loc=loc, ip=ip),
+                Int32(hist).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\t.reg .b32 d, a;\n\t"
+            "sub.u32 d, $0, $1;\n\t"
+            "setp.le.u32 p, d, $2;\n\t"
+            "shr.u32 d, d, $3;\n\t"
+            "mad.lo.u32 a, d, 4, $4;\n\t"
+            "@p red.shared.add.u32 [a], 1;\n\t}",
+            "r,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def hist_inplay_nb(key, lo, span, shift, hist, dummy, *, loc=None, ip=None) -> None:
+        """``hist_inplay`` without a predicated atomic (ptxas would branch around it): an out-of-play key adds 0 to
+        its lane's ``dummy`` word."""
+        asm(
+            None,
+            [
+                Uint32(key).ir_value(loc=loc, ip=ip),
+                Uint32(lo).ir_value(loc=loc, ip=ip),
+                Uint32(span).ir_value(loc=loc, ip=ip),
+                Int32(shift).ir_value(loc=loc, ip=ip),
+                Int32(hist).ir_value(loc=loc, ip=ip),
+                Int32(dummy).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\t.reg .b32 d, a, v;\n\t"
+            "sub.u32 d, $0, $1;\n\t"
+            "setp.le.u32 p, d, $2;\n\t"
+            "shr.u32 d, d, $3;\n\t"
+            "mad.lo.u32 a, d, 4, $4;\n\t"
+            "selp.u32 a, a, $5, p;\n\t"
+            "selp.u32 v, 1, 0, p;\n\t"
+            "red.shared.add.u32 [a], v;\n\t}",
+            "r,r,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def compact_inplay(key, lo, span, ctr, lst, *, loc=None, ip=None) -> None:
+        """Append ``key`` to the shared list at ``lst`` (slot from the counter at ``ctr``) when ``key - lo <= span``."""
+        asm(
+            None,
+            [
+                Uint32(key).ir_value(loc=loc, ip=ip),
+                Uint32(lo).ir_value(loc=loc, ip=ip),
+                Uint32(span).ir_value(loc=loc, ip=ip),
+                Int32(ctr).ir_value(loc=loc, ip=ip),
+                Int32(lst).ir_value(loc=loc, ip=ip),
+            ],
+            # (n is defined on every path: a register written only under the predicate would keep its old value,
+            # which ptxas then carries, and spills, across every inlined copy)
+            "{\n\t.reg .pred p;\n\t.reg .b32 d, n, a;\n\t"
+            "sub.u32 d, $0, $1;\n\t"
+            "setp.le.u32 p, d, $2;\n\t"
+            "mov.u32 n, 0;\n\t"
+            "@p atom.shared.add.u32 n, [$3], 1;\n\t"
+            "mad.lo.u32 a, n, 4, $4;\n\t"
+            "@p st.shared.u32 [a], $0;\n\t}",
+            "r,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def tally_key(key, cnt, npin, kmin, kmax, *, loc=None, ip=None):
+        """Count a nonzero ``key`` (a pinned 0xFFFFFFFF one apart) and widen [kmin, kmax] to the others, branch-free."""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [
+                Uint32(key).ir_value(loc=loc, ip=ip),
+                Int32(cnt).ir_value(loc=loc, ip=ip),
+                Int32(npin).ir_value(loc=loc, ip=ip),
+                Uint32(kmin).ir_value(loc=loc, ip=ip),
+                Uint32(kmax).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred z, f, m;\n\t"
+            "setp.ne.u32 z, $4, 0;\n\t"
+            "setp.eq.u32 f, $4, 0xffffffff;\n\t"
+            "and.pred m, z, !f;\n\t"
+            "@z add.u32 $0, $0, 1;\n\t"
+            "@f add.u32 $1, $1, 1;\n\t"
+            "@m min.u32 $2, $2, $4;\n\t"
+            "@m max.u32 $3, $3, $4;\n\t}",
+            "=r,=r,=r,=r,r,0,1,2,3",
+            loc=loc,
+            ip=ip,
+        )
+        return (
+            Int32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip)),
+            Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), out, [2], loc=loc, ip=ip)),
+            Uint32(llvm.extractvalue(T.i32(), out, [3], loc=loc, ip=ip)),
+        )
+
+    @dsl_user_op
+    def bit_length(x, *, loc=None, ip=None) -> Int32:
+        """Bits of unsigned ``x`` (0 for 0)."""
+        return Int32(
+            asm(
+                T.i32(),
+                [Uint32(x).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b32 b;\n\tbfind.u32 b, $1;\n\tadd.s32 $0, b, 1;\n\t}",
+                "=r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def ballot(pred, *, loc=None, ip=None) -> Uint32:
+        """The warp's lanes with a nonzero ``pred``."""
+        return Uint32(
+            asm(
+                T.i32(),
+                [Int32(pred).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $1, 0;\n\tvote.sync.ballot.b32 $0, p, 0xffffffff;\n\t}",
+                "=r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def popc(x, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            asm(
+                T.i32(),
+                [Uint32(x).ir_value(loc=loc, ip=ip)],
+                "popc.b32 $0, $1;",
+                "=r,r",
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def bar_warp(*, loc=None, ip=None) -> None:
+        asm(None, [], "bar.warp.sync 0xffffffff;", "", loc=loc, ip=ip)
+
     class BlockSelect:
         def __init__(
             self,
@@ -162,14 +388,22 @@ def _kernel_type():
             threads: int,
             first: tuple,
             use_pdl: bool,
+            min_blocks: int = 0,
+            fast: bool = False,
         ):
             self.top_k = top_k
             self.publish_k = publish_k
             self.threads = threads
             self.warps = threads // 32
+            # Keys per thread of the last level's packed select: 1024 per row below 256 threads too.
+            self.packed = _PACKED if threads >= 256 else -(-(_PACKED * 256) // threads)
             self.first = first
             self.sel_cap = max(top_k, publish_k)
             self.use_pdl = use_pdl
+            # Minimum CTAs per SM of the launch (0: none), which caps the registers for that residency.
+            self.min_blocks = min_blocks
+            # Every level selects with `_select_fast` (else `_select`).
+            self.fast = fast
 
         @cute.jit
         def __call__(
@@ -215,6 +449,7 @@ def _kernel_type():
                 block=[self.threads, 1, 1],
                 stream=stream,
                 use_pdl=self.use_pdl,
+                min_blocks_per_mp=self.min_blocks,
             )
 
         # ------------------------------------------------------------------ keys
@@ -507,8 +742,13 @@ def _kernel_type():
                             red_shared_u32(span + 4, high, "max")
                     cute.arch.sync_threads()
                     # The other buffers were last read in the previous pass, before this barrier.
-                    if tidx < _BINS:
-                        sHist[((p + 1) % 2) * _BINS + tidx] = Int32(0)
+                    if const_expr(self.threads >= _BINS):
+                        if tidx < _BINS:
+                            sHist[((p + 1) % 2) * _BINS + tidx] = Int32(0)
+                    else:
+                        for r in cutlass.range_constexpr(-(-_BINS // self.threads)):
+                            if tidx + r * self.threads < _BINS:
+                                sHist[((p + 1) % 2) * _BINS + tidx + r * self.threads] = Int32(0)
                     if tidx == 0:
                         sSpan[((p + 1) % 2) * 2] = Int32(-1)
                         sSpan[((p + 1) % 2) * 2 + 1] = Int32(0)
@@ -573,9 +813,249 @@ def _kernel_type():
                                 thr = prefix
                                 ties = need
             # A selection stopping after an even pass leaves its counts in the first histogram.
-            if tidx < _BINS:
-                sHist[tidx] = Int32(0)
+            if const_expr(self.threads >= _BINS):
+                if tidx < _BINS:
+                    sHist[tidx] = Int32(0)
+            else:
+                for r in cutlass.range_constexpr(-(-_BINS // self.threads)):
+                    if tidx + r * self.threads < _BINS:
+                        sHist[tidx + r * self.threads] = Int32(0)
             return thr, ties, count
+
+        # ------------------------------------------------------------ fast select
+
+        @cute.jit
+        def _block_reduce4(self, tidx, cnt, npin, kmin, kmax, sHist):
+            """Block totals of ``cnt`` and ``npin``, the minimum of ``kmin`` and the maximum of ``kmax`` (unsigned)."""
+            lane = tidx % 32
+            warp = tidx // 32
+            c = warp_sum(cnt)
+            q = warp_sum(npin)
+            mn = reduce_warp(kmin, "min")
+            mx = reduce_warp(kmax, "max")
+            if lane == 0:
+                sHist[_AUX_RED + warp] = c
+                sHist[_AUX_RED + 16 + warp] = Int32(mn)
+                sHist[_AUX_RED + 32 + warp] = Int32(mx)
+                sHist[_AUX_RED + 48 + warp] = q
+            cute.arch.sync_threads()
+            total = Int32(0)
+            pins = Int32(0)
+            lo = Uint32(0xFFFFFFFF)
+            hi = Uint32(0)
+            for w in cutlass.range_constexpr(self.warps):
+                total = total + sHist[_AUX_RED + w]
+                pins = pins + sHist[_AUX_RED + 48 + w]
+                a = Uint32(sHist[_AUX_RED + 16 + w])
+                b = Uint32(sHist[_AUX_RED + 32 + w])
+                if a < lo:
+                    lo = a
+                if b > hi:
+                    hi = b
+            return total, pins, lo, hi
+
+        @cute.jit
+        def _hist_choose(self, need, sHist, sCtl, sWarp, tidx):
+            """(bin, remaining, bin count, keys counted) of the ``need``-th largest key, scanning bins from the top;
+            each bin is read and zeroed by its owner thread."""
+            if const_expr(_HBINS % self.threads == 0):
+                bpt: cutlass.Constexpr = _HBINS // self.threads
+                local = Int32(0)
+                for j in cutlass.range_constexpr(bpt):
+                    local = local + sHist[_HBINS - 1 - bpt * tidx - j]
+                above, total = self._block_scan(tidx, local, sWarp)
+                if (above < need) & (need <= above + local):
+                    # (the owner re-reads its bins: no per-thread count array held across the scan)
+                    remaining = need - above
+                    for j in cutlass.range_constexpr(bpt):
+                        cj = sHist[_HBINS - 1 - bpt * tidx - j]
+                        if (remaining > 0) & (remaining <= cj):
+                            sCtl[8] = _HBINS - 1 - bpt * tidx - j
+                            sCtl[9] = remaining
+                            sCtl[10] = cj
+                        remaining = remaining - cj
+                for j in cutlass.range_constexpr(bpt):
+                    sHist[_HBINS - 1 - bpt * tidx - j] = Int32(0)
+            else:
+                # Narrow rows (192 / 160 threads): ceil(bins / threads) bins per thread from the top, the last
+                # thread's run cut at bin 0 (the same scan order, so the same choice).
+                bpr: cutlass.Constexpr = -(-_HBINS // self.threads)
+                local = Int32(0)
+                for j in cutlass.range_constexpr(bpr):
+                    if bpr * tidx + j < _HBINS:
+                        local = local + sHist[_HBINS - 1 - bpr * tidx - j]
+                above, total = self._block_scan(tidx, local, sWarp)
+                if (above < need) & (need <= above + local):
+                    remaining = need - above
+                    for j in cutlass.range_constexpr(bpr):
+                        if bpr * tidx + j < _HBINS:
+                            cj = sHist[_HBINS - 1 - bpr * tidx - j]
+                            if (remaining > 0) & (remaining <= cj):
+                                sCtl[8] = _HBINS - 1 - bpr * tidx - j
+                                sCtl[9] = remaining
+                                sCtl[10] = cj
+                            remaining = remaining - cj
+                for j in cutlass.range_constexpr(bpr):
+                    if bpr * tidx + j < _HBINS:
+                        sHist[_HBINS - 1 - bpr * tidx - j] = Int32(0)
+            cute.arch.sync_threads()
+            return sCtl[8], sCtl[9], sCtl[10], total
+
+        @cute.jit
+        def _warp_resolve(self, n, lo, span, need, sHist, sCtl, tidx):
+            """(v, ties): the ``need``-th largest of at most 32 list keys in [lo, lo + span], resolved by warp 0, and
+            how many keys equal to v are taken."""
+            if tidx < 32:
+                lane = tidx
+                below = (Uint32(1) << Uint32(lane)) - Uint32(1)
+                base = Int32(0)
+                for i in cutlass.range(0, n, 32, unroll=1):
+                    x = Uint32(0)
+                    m = Int32(0)
+                    if i + lane < n:
+                        x = Uint32(sHist[_AUX_LIST + i + lane])
+                        if (x - lo) <= span:
+                            m = Int32(1)
+                    bal = ballot(m)
+                    if m != Int32(0):
+                        sHist[_AUX_SMALL + base + popc(bal & below)] = Int32(x)
+                    base = base + popc(bal)
+                bar_warp()
+                x = Uint32(0)
+                if lane < base:
+                    x = Uint32(sHist[_AUX_SMALL + lane])
+                g = Int32(0)
+                e = Int32(0)
+                for j in cutlass.range_constexpr(32):
+                    y = Uint32(shfl_idx(Int32(x), j))
+                    if y > x:
+                        g = g + 1
+                    if y == x:
+                        e = e + 1
+                if (lane < base) & (g < need) & (need <= g + e):
+                    sCtl[11] = Int32(x)
+                    sCtl[12] = need - g
+            cute.arch.sync_threads()
+            return Uint32(sCtl[11]), sCtl[12]
+
+        @cute.jit
+        def _select_fast(
+            self,
+            keys,
+            per: cutlass.Constexpr,
+            k: cutlass.Constexpr,
+            sHist,
+            sCtl,
+            sWarp,
+            tidx,
+        ):
+            """``_select``'s top-``k`` set by 11-bit histogram rounds over the range still in play, finished by one warp
+            over at most 32 listed keys (the threshold may differ from ``_select``'s; the set does not)."""
+            hist_base = Int32(sHist.iterator.toint())
+            list_base = hist_base + Int32(4 * _AUX_LIST)
+            dummy = hist_base + Int32(4 * _AUX_DUMMY) + Int32(4) * (tidx % 32)
+            ctr = Int32(sCtl.iterator.toint()) + Int32(4 * 15)
+            # Pinned keys (0xFFFFFFFF) are counted apart, so that the range in play is the other keys'.
+            cnt = Int32(0)
+            npin = Int32(0)
+            kmin = Uint32(0xFFFFFFFF)
+            kmax = Uint32(0)
+            for e in cutlass.range_constexpr(per):
+                cnt, npin, kmin, kmax = tally_key(keys[e], cnt, npin, kmin, kmax)
+            if tidx == 0:
+                sCtl[15] = Int32(0)
+            total, pins, lo, hi = self._block_reduce4(tidx, cnt, npin, kmin, kmax, sHist)
+            count = cutlass.min(total, Int32(k))
+            thr = Uint32(0)
+            ties = Int32(0)
+            need = Int32(k) - pins
+            done = Int32(0)
+            if total <= Int32(k):
+                done = Int32(1)
+            elif pins >= Int32(k):
+                thr = Uint32(0xFFFFFFFF)
+                ties = Int32(k)
+                done = Int32(1)
+            in_list = Int32(0)
+            nlist = Int32(0)
+            for r in cutlass.range(5, unroll=1):
+                if done == Int32(0):
+                    if hi == lo:
+                        # every key in play is equal: it is the k-th key
+                        thr = lo
+                        ties = need
+                        done = Int32(1)
+                if done == Int32(0):
+                    # the first round covers at most _SPAN_CAP keys below the largest (a far outlier, e.g. a negative
+                    # value among positive ones, would otherwise widen every bin)
+                    lo_e = lo
+                    if (r == Int32(0)) & (hi - lo > Uint32(_SPAN_CAP)):
+                        lo_e = hi - Uint32(_SPAN_CAP)
+                    span = hi - lo_e
+                    shift = bit_length(span) - Int32(_HDIG)
+                    if shift < Int32(0):
+                        shift = Int32(0)
+                    if in_list == Int32(0):
+                        for e in cutlass.range_constexpr(per):
+                            hist_inplay_nb(keys[e], lo_e, span, shift, hist_base, dummy)
+                    else:
+                        for i in cutlass.range(tidx, nlist, self.threads, unroll=1):
+                            hist_inplay(Uint32(sHist[_AUX_LIST + i]), lo_e, span, shift, hist_base)
+                    cute.arch.sync_threads()
+                    b, rem, cb, counted = self._hist_choose(need, sHist, sCtl, sWarp, tidx)
+                    new_lo = lo_e + (Uint32(b) << Uint32(shift))
+                    width_m1 = (Uint32(1) << Uint32(shift)) - Uint32(1)
+                    new_hi = hi
+                    if hi - new_lo > width_m1:
+                        new_hi = new_lo + width_m1
+                    if counted < need:
+                        # the k-th key lies below the capped range: every key in it is taken
+                        need = need - counted
+                        hi = lo_e - Uint32(1)
+                    elif rem == cb:
+                        # the bin's keys are all taken: every key from its lower edge up
+                        thr = new_lo - Uint32(1)
+                        ties = Int32(0)
+                        done = Int32(1)
+                    elif shift == Int32(0):
+                        thr = new_lo
+                        ties = rem
+                        done = Int32(1)
+                    else:
+                        need = rem
+                        lo = new_lo
+                        hi = new_hi
+                        if (in_list == Int32(0)) & (cb <= Int32(_LIST_CAP)):
+                            for e in cutlass.range_constexpr(per):
+                                compact_inplay(keys[e], lo, hi - lo, ctr, list_base)
+                            cute.arch.sync_threads()
+                            in_list = Int32(1)
+                            nlist = cb
+                        if cb <= Int32(32):
+                            thr, ties = self._warp_resolve(
+                                nlist, lo, hi - lo, need, sHist, sCtl, tidx
+                            )
+                            done = Int32(1)
+            return thr, ties, count
+
+        @cute.jit
+        def _sel(
+            self,
+            keys,
+            per: cutlass.Constexpr,
+            k: cutlass.Constexpr,
+            sHist,
+            sSpan,
+            sCtl,
+            sWarp,
+            tidx,
+        ):
+            """``_select_fast`` or ``_select``, as the launch selects."""
+            if const_expr(self.fast):
+                thr, ties, c = self._select_fast(keys, per, k, sHist, sCtl, sWarp, tidx)
+            else:
+                thr, ties, c = self._select(keys, per, k, sHist, sSpan, sCtl, sWarp, tidx)
+            return thr, ties, c
 
         @cute.jit
         def _emit(
@@ -658,7 +1138,7 @@ def _kernel_type():
             thr = Uint32(0)
             ties = Int32(0)
             c = Int32(0)
-            if total <= _PACKED * self.threads:
+            if total <= self.packed * self.threads:
                 slot = before
                 for e in cutlass.range_constexpr(per):
                     if keys[e] != Uint32(0):
@@ -666,15 +1146,16 @@ def _kernel_type():
                         sPackIdx[slot] = per * tidx + e
                         slot = slot + 1
                 cute.arch.sync_threads()
-                packed = cute.make_rmem_tensor(cute.make_layout((_PACKED,)), Uint32)
-                for j in cutlass.range_constexpr(_PACKED):
+                npk: cutlass.Constexpr = self.packed
+                packed = cute.make_rmem_tensor(cute.make_layout((npk,)), Uint32)
+                for j in cutlass.range_constexpr(npk):
                     packed[j] = Uint32(0)
-                    if _PACKED * tidx + j < total:
-                        packed[j] = Uint32(sPackKey[_PACKED * tidx + j])
-                thr, ties, c = self._select(packed, _PACKED, k, sHist, sSpan, sCtl, sWarp, tidx)
+                    if npk * tidx + j < total:
+                        packed[j] = Uint32(sPackKey[npk * tidx + j])
+                thr, ties, c = self._sel(packed, npk, k, sHist, sSpan, sCtl, sWarp, tidx)
                 self._emit(
                     packed,
-                    _PACKED,
+                    npk,
                     thr,
                     ties,
                     sWarp,
@@ -686,7 +1167,7 @@ def _kernel_type():
                     sPackIdx,
                 )
             else:
-                thr, ties, c = self._select(keys, per, k, sHist, sSpan, sCtl, sWarp, tidx)
+                thr, ties, c = self._sel(keys, per, k, sHist, sSpan, sCtl, sWarp, tidx)
                 self._emit(keys, per, thr, ties, sWarp, tidx, fan, parents, target, to_global)
             return c
 
@@ -712,15 +1193,15 @@ def _kernel_type():
             """Level 1 with ``per`` keys per thread (sSelA lists the k blocks, increasing)."""
             first = cute.make_rmem_tensor(cute.make_layout((per,)), Uint32)
             self._load_first(first, per, coarse, n32, n128, pin32, row_bm32, row_valid, tidx)
-            thr, ties, c = self._select(first, per, k, sHist, sSpan, sCtl, sWarp, tidx)
+            thr, ties, c = self._sel(first, per, k, sHist, sSpan, sCtl, sWarp, tidx)
             if coarse:
                 self._emit(first, per, thr, ties, sWarp, tidx, 0, None, sSelB, None)
-                per4: cutlass.Constexpr = 4 * k // self.threads
+                per4: cutlass.Constexpr = 4 * (-(-k // self.threads))
                 children = cute.make_rmem_tensor(cute.make_layout((per4,)), Uint32)
                 self._load_children32(
                     children, per4, c, sSelB, n32, pin32, thr, row_bm32, row_valid, tidx
                 )
-                thr, ties, c = self._select(children, per4, k, sHist, sSpan, sCtl, sWarp, tidx)
+                thr, ties, c = self._sel(children, per4, k, sHist, sSpan, sCtl, sWarp, tidx)
                 self._emit(children, per4, thr, ties, sWarp, tidx, 4, sSelB, sSelA, None)
             else:
                 self._emit(first, per, thr, ties, sWarp, tidx, 0, None, sSelA, None)
@@ -858,15 +1339,18 @@ def _kernel_type():
             smem = SmemAllocator()
             sSelA = smem.allocate_tensor(Int32, cute.make_layout((self.sel_cap,)), 16)
             sSelB = smem.allocate_tensor(Int32, cute.make_layout((self.sel_cap,)), 16)
-            sHist = smem.allocate_tensor(Int32, cute.make_layout((2 * _BINS,)), 16)
+            hist_words: cutlass.Constexpr = _AUX_WORDS if self.fast else 2 * _BINS
+            sHist = smem.allocate_tensor(Int32, cute.make_layout((hist_words,)), 16)
             sSpan = smem.allocate_tensor(Int32, cute.make_layout((4,)), 16)
             sWarp = smem.allocate_tensor(Int32, cute.make_layout((self.warps,)), 16)
-            sCtl = smem.allocate_tensor(Int32, cute.make_layout((8,)), 16)
+            # The fast select's resolve words 8..15 exist only in its programs.
+            ctl_words: cutlass.Constexpr = 16 if self.fast else 8
+            sCtl = smem.allocate_tensor(Int32, cute.make_layout((ctl_words,)), 16)
             # Also the publication's block keys between its second level and its top_k blocks.
-            pack_cap: cutlass.Constexpr = max(_PACKED * threads, publish_k)
+            pack_cap: cutlass.Constexpr = max(self.packed * threads, publish_k)
             sPackKey = smem.allocate_tensor(Int32, cute.make_layout((pack_cap,)), 16)
-            sPackIdx = smem.allocate_tensor(Int32, cute.make_layout((_PACKED * threads,)), 16)
-            for i in cutlass.range(tidx, 2 * _BINS, threads):
+            sPackIdx = smem.allocate_tensor(Int32, cute.make_layout((self.packed * threads,)), 16)
+            for i in cutlass.range(tidx, hist_words, threads):
                 sHist[i] = Int32(0)
             if tidx == 0:
                 sSpan[0] = Int32(-1)
@@ -928,7 +1412,7 @@ def _kernel_type():
                     row_logits,
                     vis,
                 )
-                thr, ties, c = self._select(
+                thr, ties, c = self._sel(
                     blocks8, per_pub, publish_k, sHist, sSpan, sCtl, sWarp, tidx
                 )
                 self._emit(
@@ -954,9 +1438,7 @@ def _kernel_type():
                 self._load_listed8(
                     listed, per_listed, c, sSelB, sPackKey, pin8, row_valid, tidx, row_logits, vis
                 )
-                thr, ties, c = self._select(
-                    listed, per_listed, top_k, sHist, sSpan, sCtl, sWarp, tidx
-                )
+                thr, ties, c = self._sel(listed, per_listed, top_k, sHist, sSpan, sCtl, sWarp, tidx)
                 self._emit(listed, per_listed, thr, ties, sWarp, tidx, 1, sSelB, sSelA, None)
                 level3 = sSelA
             else:
@@ -976,7 +1458,7 @@ def _kernel_type():
                     sWarp,
                     tidx,
                 )
-                per8: cutlass.Constexpr = 4 * top_k // threads
+                per8: cutlass.Constexpr = 4 * (-(-top_k // threads))
                 blocks8 = cute.make_rmem_tensor(cute.make_layout((per8,)), Uint32)
                 self._load_blocks8(
                     blocks8,
@@ -991,11 +1473,11 @@ def _kernel_type():
                     row_logits,
                     vis,
                 )
-                thr, ties, c = self._select(blocks8, per8, top_k, sHist, sSpan, sCtl, sWarp, tidx)
+                thr, ties, c = self._sel(blocks8, per8, top_k, sHist, sSpan, sCtl, sWarp, tidx)
                 self._emit(blocks8, per8, thr, ties, sWarp, tidx, 4, sSelA, sSelB, None)
                 level3 = sSelB
             # The top_k positions of the top_k 8-position blocks (increasing).
-            per1: cutlass.Constexpr = 8 * top_k // threads
+            per1: cutlass.Constexpr = 8 * (-(-top_k // threads))
             positions = cute.make_rmem_tensor(cute.make_layout((per1,)), Uint32)
             self._load_positions(positions, per1, c, level3, vis, thr, row_logits, tidx)
             row_out = Int64(out.toint()) + Int64(row) * out_stride * 4
@@ -1020,6 +1502,9 @@ def _kernel_type():
             if const_expr(self.use_pdl):
                 griddepcontrol_launch_dependents()
 
+    BlockSelect.kernel.set_name_prefix(
+        BlockSelect.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
     return BlockSelect
 
 
@@ -1090,8 +1575,12 @@ def _launch(width, top_k, publish_k, tensors, device):
     rows = visible.numel()
     positions, sparse_ids, counts = publication if publication is not None else (visible,) * 3
     use_pdl = get_env_enable_pdl()
-    threads = block_select_threads(publish_k > 0)
-    first = _first_tiers(width, threads)
+    geometry = _rule_geometry(device.index)
+    if geometry is None:
+        threads = block_select_threads(publish_k > 0)
+        min_blocks, first, fast = 0, _first_tiers(width, threads), False
+    else:
+        threads, min_blocks, first, fast = _launch_form(rows, width, publish_k, *geometry)
 
     def pointer(tensor, dtype, align):
         return make_ptr(
@@ -1121,14 +1610,14 @@ def _launch(width, top_k, publish_k, tensors, device):
         cutlass.Int32(positions.shape[1] if publication is not None else 0),
         cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
     )
-    key = (device.index, top_k, publish_k, threads, first, use_pdl)
+    key = (device.index, top_k, publish_k, threads, first, use_pdl, min_blocks, fast)
     compiled = _COMPILED.get(key)
     if compiled is None:
         import cutlass.cute as cute
 
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up the CSA2 block selection before CUDA Graph capture")
-        kernel = _kernel_type()(top_k, publish_k, threads, first, use_pdl)
+        kernel = _kernel_type()(top_k, publish_k, threads, first, use_pdl, min_blocks, fast)
         compiled = _COMPILED[key] = cute.compile(kernel, *args)
     compiled(*args)
 

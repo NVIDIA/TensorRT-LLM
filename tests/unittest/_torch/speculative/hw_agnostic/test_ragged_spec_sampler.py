@@ -660,6 +660,7 @@ def test_rejection_retains_request_local_bonus_distribution(
         metadata.use_rejection_sampling = True
         metadata.is_all_greedy_sample = False
         metadata.draft_probs = slot_probs
+        metadata.draft_prob_lens = None
         metadata.draft_probs_vocab_size = metadata.draft_probs_last_dim = stored_vocab
         metadata.full_draft_probs = scratch
         metadata.d2t_target_indices = None
@@ -1163,7 +1164,9 @@ def test_dspark_forward_publishes_execution_not_confidence_flag(return_confidenc
 
     worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
     worker.spec_config = types.SimpleNamespace(max_draft_len=1)
-    worker.mapping = types.SimpleNamespace(enable_attention_dp=False, pp_size=1, cp_size=1)
+    worker.mapping = types.SimpleNamespace(
+        enable_attention_dp=False, pp_size=1, cp_size=1, has_pp=lambda: False
+    )
     worker.return_confidence = return_confidence
     worker.guided_decoder = None
     worker._d2t = None

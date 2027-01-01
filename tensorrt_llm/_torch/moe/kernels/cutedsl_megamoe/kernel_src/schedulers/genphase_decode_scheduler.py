@@ -243,7 +243,7 @@ def _lead_slot_token_blocks(mapping, slot: Int32) -> Int32:
 @cute.jit
 def _lead_slot_owner(mapping, slot: Int32) -> Int32:
     """expert_half: the owner of a load-sorted slot, the cursors' rule (fc12_mapping ``_owner_owns_slot``): its
-    expert's half ``[owner * E / 2, (owner + 1) * E / 2)``, the half the host placed on that die."""
+    expert's half (``owner == 2 * e // E``; die 0 takes the larger part of an odd count), placed on that die."""
     return (mapping.expert_remap[slot] * Int32(mapping.owner_count)) // Int32(mapping.expert_count)
 
 
@@ -567,8 +567,6 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                 f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of two cluster "
                 f"feature tiles ({2 * feature_tile} rows)."
             )
-        if self.die_aware == "expert_half" and self.expert_count % 2:
-            raise ValueError("die_aware expert_half needs an even local expert count (each die owns an expert half).")
 
     def register_smem_regions(self, smem_workspace: SmemWorkspace) -> None:
         """Register the work transport and the cluster claim-broadcast channel."""

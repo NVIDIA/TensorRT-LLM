@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Pieces of the deepseek_v41 targets' shells that do not depend on the parallel layout: the text model of a
-vision-bearing config, the KV pools of the engine's CSA2CacheManager, a row view of raw FP8 checkpoint bytes, and the
-FP8 small-M opt-in of the engine-built DSpark draft model."""
+vision-bearing config, the KV pools of the engine's CSA2CacheManager, a row view of raw FP8 checkpoint bytes, the
+FP8 small-M opt-in of the engine-built DSpark draft model and the family ops a target hands that draft after load."""
 
 import copy
 
@@ -85,3 +85,26 @@ def opt_into_small_m_gemm(model: nn.Module) -> None:
     for module in model.modules():
         if isinstance(module, Linear):
             module.use_fp8_small_m_gemm = True
+
+
+# Draft rows per rank whose MoE pair the dep target adds inside the post update.
+_DRAFT_PAIR_POST_MAX_ROWS = 1024
+
+
+def arm_dspark_draft(shell: nn.Module) -> None:
+    """After load: hand the engine-built DSpark draft the family's SM107 ops (Markov position and block, small-M
+    projection) and the MoE pair's row bound; no draft: nothing to arm."""
+    from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkForCausalLM
+
+    # (the one-engine shell declares draft_model: None, or the draft the engine built)
+    draft = shell.draft_model
+    if not isinstance(draft, DSv4DSparkForCausalLM):
+        return
+    from .ops.spec.dspark_markov_chain import v41_dspark_markov_chain
+    from .ops.spec.dspark_smallm_gemm import v41_dspark_smallm_gemm
+    from .ops.spec.dspark_w2_argmax import v41_dspark_w2_argmax
+
+    draft.set_markov_position_op(v41_dspark_w2_argmax)
+    draft.set_markov_chain_op(v41_dspark_markov_chain)
+    draft.set_projection_gemm_op(v41_dspark_smallm_gemm)
+    draft.set_pair_post_max_rows(_DRAFT_PAIR_POST_MAX_ROWS)

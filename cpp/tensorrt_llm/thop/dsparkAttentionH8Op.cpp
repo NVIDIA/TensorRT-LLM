@@ -67,7 +67,7 @@ bool supportsMetadata(at::Tensor const& q, at::Tensor const& draftKv, at::Tensor
 //! Use the native kernel only for the SM103 BF16 layout. The caller owns the fallback.
 std::optional<at::Tensor> tryDsparkAttentionH8(at::Tensor const& q, at::Tensor const& draftKv, at::Tensor const& pages,
     at::Tensor const& tables, at::Tensor const& positions, at::Tensor const& validLengths, at::Tensor const& capacities,
-    at::Tensor const& sink, at::Tensor const& freqs, double scale, bool pdl)
+    at::Tensor const& sink, at::Tensor const& freqs, double scale, bool pdl, bool earlyRelease)
 {
     if (!q.is_cuda()
         || !supportsMetadata(q, draftKv, pages, tables, positions, validLengths, capacities, sink, freqs, scale))
@@ -112,6 +112,7 @@ std::optional<at::Tensor> tryDsparkAttentionH8(at::Tensor const& q, at::Tensor c
         .pageSize = static_cast<int>(pages.size(1)),
         .scaleLog2 = static_cast<float>(scale * kLog2e),
         .usePdl = pdl,
+        .releaseEarly = pdl && earlyRelease,
     };
     C10_CUDA_CHECK(h8::launch(params, at::cuda::getCurrentCUDAStream(device.index())));
     return output;
@@ -119,7 +120,7 @@ std::optional<at::Tensor> tryDsparkAttentionH8(at::Tensor const& q, at::Tensor c
 
 std::optional<at::Tensor> dsparkAttentionH8Meta(at::Tensor const& q, at::Tensor const& draftKv, at::Tensor const& pages,
     at::Tensor const& tables, at::Tensor const& positions, at::Tensor const& validLengths, at::Tensor const& capacities,
-    at::Tensor const& sink, at::Tensor const& freqs, double scale, bool /*pdl*/)
+    at::Tensor const& sink, at::Tensor const& freqs, double scale, bool /*pdl*/, bool /*earlyRelease*/)
 {
     // CUDA hardware and address checks are deferred to the real launch.
     if (!supportsMetadata(q, draftKv, pages, tables, positions, validLengths, capacities, sink, freqs, scale))
@@ -138,7 +139,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
         "try_dspark_attention_h8_sm103(Tensor q, Tensor draft_kv, Tensor pages, Tensor tables, Tensor positions, "
-        "Tensor valid_lengths, Tensor capacities, Tensor sink, Tensor freqs, float scale, bool pdl) -> Tensor?");
+        "Tensor valid_lengths, Tensor capacities, Tensor sink, Tensor freqs, float scale, bool pdl, "
+        "bool early_release=False) -> Tensor?");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)

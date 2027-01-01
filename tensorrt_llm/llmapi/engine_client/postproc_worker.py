@@ -16,6 +16,8 @@ from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
                                bucket_responses_by_frontend, is_llm_response)
+from ...executor.worker_gc import (FreezePostprocHeap,
+                                   disable_postprocess_worker_gc)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..tokenizer import TransformersTokenizer, load_hf_tokenizer
@@ -416,6 +418,10 @@ class PostprocWorker(PostprocProcessor):
 
             if not isinstance(inputs, list):
                 inputs = [inputs]
+            if inputs and isinstance(inputs[0], FreezePostprocHeap):
+                # The worker's message, sent alone (RuntimeHooks.postproc_frozen_heap_gc).
+                disable_postprocess_worker_gc()
+                continue
 
             for inp in inputs:
                 if inp is None:

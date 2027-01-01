@@ -352,6 +352,12 @@ class MoEDeployment:
     # actually serve it is ``env.has_dep(MoEDep.LOCALITY_DOMAIN)``.
     locality_domain_requested: bool = False
     force_dynamic_quantization: bool = False
+    # Standard EPLB that migrates expert weights while serving (``layer_updates_per_iter`` above 0).
+    eplb_online: bool = False
+    # The layer's MegaMoE combine wire format (``resolve_megamoe_combine_format``).
+    megamoe_combine_format: str = "bf16"
+    # The MegaMoE die-localized weight layout (``megamoe_ugpu_layout``).
+    megamoe_ugpu_layout: str = "none"
 
     @property
     def smart_router(self) -> bool:

@@ -11,9 +11,10 @@ owner-slot refresh (`CSA2TrtllmMetadata._resolve_owner_slots`):
   first position, and for a ratio-2 owner its compression batch (request starts, ends, cumulative group counts).
 - `csa2_compressor_project`: the owner's `(latent, index_k)` of those groups from the step's projected rows `src`
   (`[rows, 1024]` value | gate at ratio 2, `[rows, 512]` at ratio 1), as `CSA2Compressor.project` dispatches:
-  a step of at most `COMPRESS_DECODE_MAX_ROWS` rows runs the engine's one-launch `_compress_project_kernel` (state
-  update, pooling, RMSNorm, index-K projection); a larger one the engine's `compressor_prefill_reduction` (ratio 2),
-  RMSNorm and the index-K GEMM. Row `g < groups` of the outputs is group `g`; later rows are zero.
+  a step of at most `COMPRESS_DECODE_MAX_ROWS` rows (at ratio 2 at most the caller's `fuse_max_rows`) runs the
+  engine's one-launch `_compress_project_kernel` (state update, pooling, RMSNorm, index-K projection); a larger one
+  the engine's `compressor_prefill_reduction` (ratio 2), RMSNorm and the index-K GEMM. Row `g < groups` of the
+  outputs is group `g`; later rows are zero.
 
 The target publishes row `g` at `slots[g]` with the RoPE of `first[g]` (`csa2_store_rows`).
 """
@@ -163,13 +164,30 @@ class Csa2CompressorProject(OpWrapper):
     `ends` / `starts` int32 `[requests]` (the batch of `csa2_owner_slots`), `cu_seq` int32 `[requests + 1]` the
     step's row offsets, `cu_comp` int32 `[requests + 1]` the cumulative group counts, `max_outputs` the most groups a
     request completes (a host bound, `ceil(rows per request / ratio)`). The state pools / tables are the
-    compressor-state pools of the owner (`128` rows per page)."""
+    compressor-state pools of the owner (`128` rows per page). `fuse_max_rows` (a boundary the caller fixes at load):
+    the most rows of a ratio-2 step on the one-launch kernel, `COMPRESS_DECODE_MAX_ROWS` (the engine's) unless raised;
+    the one launch sums the RMSNorm's squares and the index-K products in its own order (Tier B: at most one bf16 ulp
+    from the three launches). `plan_ready` (timing only): the batch metadata, the state tables and the earlier steps'
+    state rows were final before the launch's producer started, so the one ratio-2 launch reads them before its
+    dependency wait and only `src` after it (the same bytes)."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107, Arch.SM_120})
     CELLS = (
         Cell(
             why="dep8 c7000 ratio 2: 40 requests of four rows (the reduction path)",
             spec=dict(ratio=2, requests=40, rows=4),
+        ),
+        Cell(
+            why="dep16 SM107 MID decode, ratio 2: 51 requests of five rows on the one launch (fuse_max_rows 384)",
+            spec=dict(ratio=2, requests=51, rows=5, fuse_max_rows=384),
+        ),
+        Cell(
+            why="dep16 SM107 decode, ratio 2: 76 requests of five rows (380) on the one launch (fuse_max_rows 384)",
+            spec=dict(ratio=2, requests=76, rows=5, fuse_max_rows=384),
+        ),
+        Cell(
+            why="dep16 SM107 decode, ratio 2: 77 requests of five rows (385) past fuse_max_rows 384: the reduction",
+            spec=dict(ratio=2, requests=77, rows=5, fuse_max_rows=384),
         ),
         Cell(
             why="dep8 ratio 1 (layer 20): 40 requests of four rows",
@@ -221,9 +239,22 @@ class Csa2CompressorProject(OpWrapper):
         eps: float,
         wk: torch.Tensor,
         ratio: int,
+        fuse_max_rows: int = COMPRESS_DECODE_MAX_ROWS,
+        plan_ready: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         rows, d = src.shape[0], norm_w.shape[0]
-        if _fuses(src, state_kv, state_score, table_kv, table_score, ends, norm_w, wk, ratio):
+        if _fuses(
+            src,
+            state_kv,
+            state_score,
+            table_kv,
+            table_score,
+            ends,
+            norm_w,
+            wk,
+            ratio,
+            fuse_max_rows,
+        ):
             return _compress_project(
                 src,
                 state_kv,
@@ -238,6 +269,7 @@ class Csa2CompressorProject(OpWrapper):
                 eps,
                 wk,
                 ratio,
+                plan_ready,
             )
         if ratio == 1:
             latent = src
@@ -270,6 +302,8 @@ class Csa2CompressorProject(OpWrapper):
         eps: float,
         wk: torch.Tensor,
         ratio: int,
+        fuse_max_rows: int = COMPRESS_DECODE_MAX_ROWS,
+        plan_ready: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Group by group in fp32: the pair's softmax-weighted value (a position before the request's start read from
         the state pools) rounded to bf16, RMSNorm, projection; then every row of the step into the state pools."""
@@ -326,6 +360,8 @@ class Csa2CompressorProject(OpWrapper):
         eps: float,
         wk: torch.Tensor,
         ratio: int,
+        fuse_max_rows: int = COMPRESS_DECODE_MAX_ROWS,
+        plan_ready: bool = False,
     ) -> None:
         d = norm_w.shape[0]
         assert (
@@ -353,14 +389,17 @@ class Csa2CompressorProject(OpWrapper):
             )
 
 
-def _fuses(src, state_kv, state_score, table_kv, table_score, ends, norm_w, wk, ratio) -> bool:
-    """`CSA2Compressor._fuses`: one launch for decode-sized steps."""
+def _fuses(
+    src, state_kv, state_score, table_kv, table_score, ends, norm_w, wk, ratio, max_rows
+) -> bool:
+    """`CSA2Compressor._fuses`: one launch for decode-sized steps (up to `max_rows` rows at ratio 2, the engine's
+    `COMPRESS_DECODE_MAX_ROWS` at ratio 1)."""
     # MV2-EXCEPTION(op): the engine's one-launch `_compress_project_kernel` is the main path of decode-sized steps;
     # longer steps fall back to the pooling + rmsnorm + projection launches, as the engine's compressor does.
     rows = src.shape[0]
     if not (
         src.is_cuda
-        and 0 < rows <= COMPRESS_DECODE_MAX_ROWS
+        and 0 < rows <= (max_rows if ratio == 2 else COMPRESS_DECODE_MAX_ROWS)
         and wk.dtype == norm_w.dtype == torch.bfloat16
         and wk.is_contiguous()
         and wk.shape[1] == norm_w.shape[0]
@@ -395,8 +434,10 @@ def _compress_project(
     eps,
     wk,
     ratio,
+    plan_ready=False,
 ):
-    """`CSA2Compressor._compress_project`: the engine's `_compress_project_kernel`, one launch."""
+    """`CSA2Compressor._compress_project`: the engine's `_compress_project_kernel`, one launch (`plan_ready`: its
+    ratio-2 batch metadata and state rows load before its dependency wait under PDL)."""
     import triton
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import (
@@ -415,7 +456,7 @@ def _compress_project(
     pdl = _pdl()
     _compress_project_kernel[(rows, wk.shape[0] // _N_BLOCK)](
         src, src.stride(0), *paged, batch, max_blocks, page_size, norm_w, eps, wk, latent, index_k, d, wk.shape[0],
-        ratio, triton.next_power_of_2(batch + 1), _N_BLOCK, pdl,
+        ratio, triton.next_power_of_2(batch + 1), _N_BLOCK, pdl, bool(plan_ready) and ratio == 2 and pdl,
         num_warps=4, enable_fp_fusion=False, launch_pdl=pdl,
     )  # fmt: skip
     return latent, index_k

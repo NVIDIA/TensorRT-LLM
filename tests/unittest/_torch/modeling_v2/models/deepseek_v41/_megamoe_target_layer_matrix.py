@@ -3,16 +3,18 @@
 """GPU matrix of a generation target's MegaMoE layer (`megamoe._MegaMoe` + `weights.load_megamoe_*`) on four GPUs (EP4).
 
 Like `_cute_dsl_megamoe_nvfp4_op_matrix.py` this is its own launcher: the kernel exchanges tokens over NVLink, so it
-cannot run in one process. `TARGET=dep python _megamoe_target_layer_matrix.py` re-executes itself under
-`mpirun`, one rank per device of CUDA_VISIBLE_DEVICES, under a deadline.
+cannot run in one process. `TARGET=dep python _megamoe_target_layer_matrix.py` (`TARGET=dep16` for the SM107
+target) re-executes itself under `mpirun`, one rank per device of CUDA_VISIBLE_DEVICES, under a deadline.
 
 What runs is the TARGET's code, end to end for one layer: `resolve`-style config, `MegaMoeBuild` (every bucket's
 symmetric regions), the checkpoint loaders on a synthetic checkpoint in the checkpoint's own names (128 experts at
-H=5120, I=2304, a pure function of the expert id), `prime`, then `_MegaMoe.forward` on rows per rank `[64, 17, 0, 1]` (a
-busy rank, a short one, an idle one, a single row). Checked against a plain-torch fp32 reference that dequantizes the
-checkpoint tensors (clamped SwiGLU in real units, routing weight before the FC2 requantization, MXFP8 shared expert),
+H=5120, I=2304, a pure function of the expert id), `prime`, then `_MegaMoe.forward` on rows per rank `[200, 17, 0, 1]`
+(a busy rank, a short one, an idle one, a single row; the 256 rung). Checked against a plain-torch fp32 reference that
+dequantizes the checkpoint tensors (clamped SwiGLU in real units, routing weight before the FC2 requantization, MXFP8
+shared expert),
 with the engine MegaMoE tolerance (`|d| <= 0.15 + 0.1 |ref|` for >= 92% of elements): routed-only (relative RMS 0.0023
 at the op), with the fused FP8 shared expert (0.017), and with copies against one copy (identical bytes: same answer).
+The dep16 target runs a separate shared expert, so its fused case is left out.
 """
 
 import importlib
@@ -30,8 +32,13 @@ assert torch.cuda.is_available(), "the MegaMoE kernel requires CUDA devices"
 _WORKER_FLAG = "--rank-worker"
 DEADLINE_S = 2000
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
+# TARGET -> (its ModelCore, whether its MegaMoE fuses the shared expert)
+_TARGETS = {
+    "dep": ("flash_nvfp4__sm_103__dep", True),
+    "dep16": ("flash_nvfp4__sm_107__dep16", False),
+}
 HIDDEN, INTER, EXPERTS, TOP_K, CLAMP = 5120, 2304, 128, 6, 5.0
-ROWS = [64, 17, 0, 1]
+ROWS = [200, 17, 0, 1]
 PREFIX = "layers.9.ffn."
 RTOL, ATOL, PERCENT = 0.1, 0.15, 0.92
 DEV = "cuda"
@@ -147,11 +154,14 @@ def _all_ok(ok, what):
 
 
 def _build_layer(target, slots, fused, ck, mapping):
-    mega = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__{target}.megamoe")
-    wts = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__{target}.weights")
+    core, fuses = _TARGETS[target]
+    mega = importlib.import_module(f"{_FAMILY}.{core}.megamoe")
+    wts = importlib.import_module(f"{_FAMILY}.{core}.weights")
+    # the fused shared expert and a configured placement are fields of the SM103 config only
+    sm103 = dict(fused_shared=fused, initial_assignments=None) if fuses else {}
     mc = mega.MegaMoeConfig(
         ep_size=WORLD, ep_rank=RANK, num_experts=EXPERTS, num_slots=slots, top_k=TOP_K, hidden=HIDDEN, inter=INTER,
-        clamp=CLAMP, combine_format="bf16", fused_shared=fused, max_tokens=256, initial_assignments=None,
+        clamp=CLAMP, combine_format="bf16", max_tokens=256, **sm103,
     )  # fmt: skip
     cfg = NS(routed_scaling_factor=1.5, swiglu_limit=CLAMP)
     build = mega.MegaMoeBuild(mc, mapping, torch.device(DEV))
@@ -231,11 +241,14 @@ def _run(target):
     ck = _Checkpoint()
     x = _inputs()
     outs = {}
-    for label, slots, fused in (
+    cases = (
         ("routed, one copy", 128, False),
         ("routed + fused shared, copies", 136, True),
         ("routed, copies", 136, False),
-    ):
+    )
+    if not _TARGETS[target][1]:
+        cases = tuple(c for c in cases if not c[2])
+    for label, slots, fused in cases:
         _say(label)
         layer = _build_layer(target, slots, fused, ck, mapping)
         out = layer(x, ROWS).clone()
@@ -298,7 +311,7 @@ def _spawn_ranks() -> None:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     assert visible, "set CUDA_VISIBLE_DEVICES to the devices this run owns, e.g. 0,1,2,3"
     world_size = len([d for d in visible.split(",") if d.strip()])
-    assert world_size == 4 and os.environ.get("TARGET") == "dep"
+    assert world_size == 4 and os.environ.get("TARGET") in _TARGETS
     command = [
         "mpirun",
         "--oversubscribe",

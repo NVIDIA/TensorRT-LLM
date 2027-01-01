@@ -140,11 +140,14 @@ def _mega_projection(linear, *, gate_up_intermediate: Optional[int]):
     rows, cols = weight.shape
     if cols % _FP8_BLOCK:
         return None
-    row_scales = _ue8m0_row_scales(scale, rows, cols)
-    if row_scales is None:
-        return None
-    row_scales = row_scales.repeat_interleave(_FP8_BLOCK // _MXFP8_BLOCK, dim=1)
-    row_scales = row_scales[:, : cols // _MXFP8_BLOCK]
+    if scale.dtype == torch.uint8 and scale.shape == (rows // _MXFP8_BLOCK, cols // _MXFP8_BLOCK):
+        row_scales = scale.repeat_interleave(_MXFP8_BLOCK, dim=0)
+    else:
+        row_scales = _ue8m0_row_scales(scale, rows, cols)
+        if row_scales is None:
+            return None
+        row_scales = row_scales.repeat_interleave(_FP8_BLOCK // _MXFP8_BLOCK, dim=1)
+        row_scales = row_scales[:, : cols // _MXFP8_BLOCK]
     if gate_up_intermediate is not None:
         weight = _interleave_gate_up(weight, gate_up_intermediate)
         row_scales = _interleave_gate_up(row_scales, gate_up_intermediate)
@@ -154,7 +157,7 @@ def _mega_projection(linear, *, gate_up_intermediate: Optional[int]):
 def build_shared_expert_weights(shared_experts, hidden_size: int) -> Optional[dict]:
     """MegaMoE-format weights of a gated FP8 block-scale MLP, or None if it cannot be fused.
 
-    The 128x128 block scales become per-row, per-32 UE8M0 scales; every dequantized weight is unchanged.
+    Expand 32x32 or 128x128 blocks to per-row UE8M0 scales without changing the weights.
     """
     gate_up_proj = getattr(shared_experts, "gate_up_proj", None)
     down_proj = getattr(shared_experts, "down_proj", None)

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -45,6 +46,9 @@ from .modeling_deepseekv41 import (
     _MOE_CUTE_FC2_ROWS,
     DeepseekV41DecoderLayer,
     DeepseekV41WeightLoader,
+    _has_k32_dense_fp8,
+    _k32_shared_expert_quant_configs,
+    _keeps_stored_weights,
     _remap_deepseek_v41_checkpoint_keys,
     _v41_load_coverage,
     _v41_tensor_dtype,
@@ -111,7 +115,15 @@ _DRAFT_EXPERT_KEY = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.
 
 def _draft_experts_as_nvfp4(draft_moe_backend: str | None) -> bool:
     """Whether the draft's MXFP4 routed experts load as NVFP4 (an explicit MegaMoE draft)."""
-    return draft_moe_backend == "MEGAMOE_CUTEDSL"
+    if draft_moe_backend != "MEGAMOE_CUTEDSL":
+        return False
+    if _keeps_stored_weights():
+        raise ValueError(
+            "speculative_config.moe_backend MEGAMOE_CUTEDSL would re-encode the draft's MXFP4 "
+            "experts as NVFP4 at load; on SM103 pick a draft MoE backend that runs MXFP4 "
+            "(TRTLLM, MEGAMOE_DEEPGEMM)"
+        )
+    return True
 
 
 def _materialize(value) -> torch.Tensor:
@@ -250,6 +262,8 @@ def remap_dspark_v41_draft_keys(
     quantization_config: dict | None = None,
     pretrained_config=None,
     nvfp4_experts: bool = False,
+    *,
+    native_k32: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Load every draft stage using the target's checked V4.1 quantization layout.
 
@@ -289,6 +303,7 @@ def remap_dspark_v41_draft_keys(
         num_hidden_layers=num_stages,
         kv_lora_rank=kv_lora_rank,
         quantization_config=quantization_config,
+        native_k32=native_k32,
     )
     return {
         name.replace("model.layers.", "mtp_layers.", 1): weight for name, weight in remapped.items()
@@ -345,6 +360,7 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
     block_cls = DSv41DSparkBlock
     uses_lagged_pre = True
     checkpoint_fp8_block_size = 32
+    context_kv_only = False
     # V4.1 keeps BF16 fallback weights alongside its eligible batched MXFP8 paths.
     supports_fp8_attn_projections = False
     # Reference DSparkBlock.forward_head passes collapsed x to confidence,
@@ -412,14 +428,26 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
         if text_config is not None:
             text_config.__dict__.pop("layer_descriptors", None)
         object.__setattr__(draft_config, "pretrained_config", config)
+        native_k32 = (
+            not self.context_kv_only
+            and (get_sm_version() == 107 or _keeps_stored_weights())
+            and _has_k32_dense_fp8(model_config)
+        )
+        if native_k32:
+            layers = range(config.num_hidden_layers, config.num_hidden_layers + stage_count)
+            draft_config = draft_config.copy_with(
+                quant_config_dict=_k32_shared_expert_quant_configs(model_config, layers)
+            )
         super().__init__(
             draft_config,
             aux_stream_dict,
-            num_stages,
+            stage_count,
             block_size,
             draft_moe_selection=draft_moe_selection,
+            mxfp8_head_copy=not _keeps_stored_weights(),
         )
         self._attn_params["q_b_norm_enabled"] = False
+        self.native_k32 = native_k32
         draft_moe_backend = draft_moe_selection.backend if draft_moe_selection is not None else None
         self.nvfp4_experts = _draft_experts_as_nvfp4(draft_moe_backend)
 
@@ -613,9 +641,24 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
     def __init__(
         self, draft_config: ModelConfig, *args, is_context_worker: bool = False, **kwargs
     ) -> None:
+        from ...llmapi.llm_args import MoeLoadBalancerConfig
+
+        balancer = draft_config.moe_load_balancer if is_context_worker else None
+        # A one-copy placement learned by the context server has no draft expert slots.
+        target_only = (
+            is_context_worker
+            and isinstance(balancer, MoeLoadBalancerConfig)
+            and balancer.warmup_placement is not None
+            and balancer.warmup_placement.min_pos == 0
+            and balancer.layer_updates_per_iter == 0
+            and balancer.initial_global_assignments is None
+            and balancer.num_slots == draft_config.pretrained_config.n_routed_experts
+            and draft_config.mapping.moe_ep_size == draft_config.mapping.world_size == 2
+            and get_sm_version() == 107
+        )
         draft_model_cls = (
             _DSv41DSparkContextDraftModel
-            if is_context_worker and getattr(draft_config, "moe_load_balancer", None) is None
+            if is_context_worker and (balancer is None or target_only)
             else self.draft_model_cls
         )
         super().__init__(draft_config, *args, draft_model_cls=draft_model_cls, **kwargs)
@@ -635,6 +678,16 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
             if missing:
                 raise ValueError(f"V4.1 DSpark checkpoint is missing context KV weights: {missing}")
             weights = {name: value for name, value in weights.items() if name in names}
+        elif self.dspark_model.native_k32:
+            # Both the loader and the draft attention cache read these checkpoint tensors.
+            weights = {
+                name: _materialize(value)
+                if name.startswith("mtp.")
+                and (".attn." in name or name.startswith("mtp.0.main_proj."))
+                else value
+                for name, value in weights.items()
+            }
+        native_k32 = self.dspark_model.native_k32
         remapped = remap_dspark_v41_draft_keys(
             weights,
             self.num_stages,
@@ -642,6 +695,7 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
             getattr(self.config, "quantization_config", None),
             pretrained_config=self.config,
             nvfp4_experts=self.dspark_model.nvfp4_experts,
+            native_k32=native_k32,
         )
         last = self.dspark_model.mtp_layers[-1]
         required = [
@@ -672,10 +726,17 @@ class DSv41DSparkForCausalLM(DSv4DSparkForCausalLM):
                 f"unconsumed keys {unexpected[:8]}; unfed parameters {unfed[:8]}"
             )
         self.dspark_model.post_load_weights(weights)
+        if native_k32:
+            # A direct draft refit does not run the target's recursive post-load pass.
+            for stage in self.dspark_model.mtp_layers:
+                stage.mlp.cache_derived_state()
         if context_kv_only:
             logger.info(f"[DSpark V4.1] loaded {self.num_stages} context-KV-only draft stages")
             return
-        logger.info(f"[DSpark V4.1] loaded {self.num_stages} lagged-pre draft stages")
+        logger.info(
+            f"[DSpark V4.1] loaded {self.num_stages} lagged-pre draft stages "
+            f"(native K32 shared experts and grouped output: {native_k32})"
+        )
 
 
 __all__ = [

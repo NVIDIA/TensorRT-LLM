@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The dep and tep8 targets opt its shell's `Linear` modules into the FP8 small-M kernel race as stock's
+"""The dep, tep8 and tep16 targets opt its shell's `Linear` modules into the FP8 small-M kernel race as stock's
 `DeepseekV4ForCausalLM.__init__` does (`use_fp8_small_m_gemm = True` on every `Linear` once the shell, and with it the
 engine's DSpark draft model, is built).
 
@@ -29,7 +29,9 @@ from tensorrt_llm.quantization.utils.fp8_utils import resmooth_to_fp8_e8m0
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 TARGETS = (
     "flash_nvfp4__sm_103__dep",
+    "flash_nvfp4__sm_107__dep16",
     "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
+    "flash_nvfp4__sm_107__tep16_moe_tp4_ep4",
     "flash_nvfp4__sm_103__default",
 )
 DEV = "cuda"
@@ -70,7 +72,14 @@ def test_every_linear_opts_in(target, monkeypatch):
     monkeypatch.setattr(shell, "__init__", shell_init)
     for hook in ("__post_init__", "__pp_init__"):  # the shell's quant-config and pipeline passes
         monkeypatch.setattr(cls, hook, lambda self: None, raising=False)
-    stub_core = lambda cfg: nn.Sequential(Linear(64, 32, bias=False))  # noqa: E731
+
+    def stub_core(cfg):
+        core = nn.Sequential(Linear(64, 32, bias=False))
+        core.mapping = core.attn_mapping = cfg.mapping  # one attention group: no TP replicas
+        # the load-time facts the tep8 target reads from its core: no low-latency server here
+        core.facts = SimpleNamespace(ll_tep16=False)
+        return core
+
     if target == "flash_nvfp4__sm_103__default":
         monkeypatch.setattr(mod, "_path", lambda mapping: SimpleNamespace(ModelingV2Core=stub_core))
         mapping = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, gpus_per_node=4)

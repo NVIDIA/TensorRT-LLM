@@ -170,23 +170,31 @@ def test_unsupported_configuration_fails_closed(env, field, value, ep_size) -> N
 
 
 @pytest.mark.parametrize(
-    "layout,buckets,warns",
+    "layout,buckets,shape,limit",
     [
-        ("expert_half", [64, 1024, 4096], True),
-        ("expert_half", [64, 1024], False),
-        ("n_split", [64, 1024, 4096], False),
+        ("expert_half", [64, 1024, 4096], None, 1024),
+        ("expert_half", [64, 1024], None, None),
+        ("n_split", [64, 1024, 4096], None, None),
+        # DeepSeek-V4.1-Flash's generation-phase buckets reach 4096 rows per rank.
+        ("expert_half", [64, 1024, 4096], (5120, 2304, 6), None),
+        ("expert_half", [64, 1024, 4096, 8192], (5120, 2304, 6), 4096),
     ],
 )
 def test_expert_half_warns_when_it_also_serves_larger_steps(
-    env, monkeypatch, layout, buckets, warns
+    env, monkeypatch, layout, buckets, shape, limit
 ) -> None:
     warn = Mock()
     monkeypatch.setattr(backend_module.logger, "warning_once", warn)
     backend = _backend()
+    if shape is not None:
+        backend.hidden_size, backend.intermediate_size_per_partition = shape[:2]
+        backend.routing_method.top_k = shape[2]
     backend.ep_size = 2
     backend._maxt_buckets = buckets
     backend._configure_ugpu_localization(layout)
-    assert warn.called == warns
+    assert warn.called == (limit is not None)
+    if limit is not None:
+        assert f"at most {limit} tokens per rank" in warn.call_args.args[0]
 
 
 # Weight placement and lifetime
@@ -232,7 +240,7 @@ def test_expert_half_preserves_standard_layout_and_reports_partial_boundary_page
 
 @pytest.mark.parametrize(
     "shape,mode",
-    [((3, 256, 64), "expert_half"), ((4, 255, 64), "n_split"), ((2, 512, 64), "bad")],
+    [((2, 16, 64), "expert_half"), ((4, 255, 64), "n_split"), ((2, 512, 64), "bad")],
 )
 def test_layout_rejects_unsafe_shapes_before_cuda(shape, mode):
     with pytest.raises(ValueError):

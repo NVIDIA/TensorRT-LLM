@@ -17,6 +17,10 @@ from cutlass.cute.typing import Numeric, Pointer, Type
 from ..._utils import env_switch, get_sm_version
 from ...logger import logger
 from ..attention.kernels.blackwell.dspark.attention import DSparkAttention
+from ..attention.kernels.blackwell.dspark.split_kv_attention import (
+    dspark_split_kv_applies,
+    dspark_split_kv_attention,
+)
 from ..autotuner import AutoTuner, DynamicTensorSpec
 from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE, sm_reserve
 from ..kernels.blackwell.utils import make_ptr
@@ -65,9 +69,11 @@ _dspark_attention_kernel_cache: dict[tuple[int, int, int, str, bool], Callable[.
 
 
 def _attention_pdl(pdl: bool, arch_str: str) -> bool:
-    from ..flashinfer_utils import get_env_enable_pdl
+    """Whether the attention launch is a programmatic dependent (SM100/103/107); only its setup runs before the wait.
+    `TRTLLM_ENABLE_PDL` as read once at import, not per launch."""
+    from ..kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 
-    return pdl and arch_str in ("sm_100", "sm_103") and get_env_enable_pdl()
+    return pdl and arch_str in ("sm_100", "sm_103", "sm_107") and TRTLLM_ENABLE_PDL
 
 
 def _get_dspark_h8_op(
@@ -140,6 +146,8 @@ def _compile_dspark_attention(
             history_page_size=page_size,
             num_heads=num_heads,
             use_pdl=use_pdl,
+            # SM107 attends to the window and draft keys in one softmax pass.
+            fold_draft=arch_str == "sm_107",
         )
         wrapper = kernel.wrapper
     # Scalars and typed, aligned compile-only pointers define the runtime ABI.
@@ -188,10 +196,13 @@ def fused_dsv4_dspark_attention(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early_release: bool = False,
 ) -> torch.Tensor:
     """Attend to a 128-token context window and fuse the inverse-RoPE epilogue.
 
-    PDL takes effect on SM100 and SM103 when enabled.
+    PDL takes effect on SM100, SM103 and SM107 when enabled. ``early_release`` (SM103 native kernel with PDL): the
+    launch releases its dependents after its own dependency wait, so the next launch must wait before reading the
+    output. On SM107 small batches of 8 heads take ``split_kv_attention`` (P rounded per key slice).
 
     Every page intersecting the live context interval
     ``[max(0, position - valid_length), min(position, capacity))`` must be mapped.
@@ -287,8 +298,23 @@ def fused_dsv4_dspark_attention(
     q_ptr, draft_ptr, pages_ptr = q.data_ptr(), draft_block.data_ptr(), kv_pages.data_ptr()
     if any(ptr % 16 for ptr in (q_ptr, draft_ptr, pages_ptr)):
         raise ValueError("DSpark query, draft and pages must have 16-byte-aligned base addresses")
+    if dspark_split_kv_applies(batch, block, heads, q.device):
+        return dspark_split_kv_attention(
+            q,
+            draft_block,
+            kv_pages,
+            block_tables,
+            positions,
+            valid_lengths,
+            capacities,
+            attn_sink,
+            inverse_rope_freqs,
+            softmax_scale,
+            use_pdl=_attention_pdl(pdl, "sm_107"),
+        )
     native = _get_dspark_h8_op(q.device, heads, batch)
     if native is not None:
+        release = early_release and _attention_pdl(pdl, "sm_103")
         result = native(
             q,
             draft_block,
@@ -301,6 +327,7 @@ def fused_dsv4_dspark_attention(
             inverse_rope_freqs,
             softmax_scale,
             _attention_pdl(pdl, "sm_103"),
+            release,
         )
         if result is not None:
             return result
@@ -349,6 +376,7 @@ def _(
     inverse_rope_freqs: torch.Tensor,
     softmax_scale: float,
     pdl: bool = False,
+    early_release: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(q)
 

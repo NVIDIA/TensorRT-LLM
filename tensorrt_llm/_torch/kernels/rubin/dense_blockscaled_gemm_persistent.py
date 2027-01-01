@@ -55,6 +55,11 @@ if __name__ == "__main__":
     sys.path.insert(0, os.path.join(current_dir, ".."))
 
 from ..blackwell.dense_blockscaled_gemm_persistent import Sm100BlockScaledPersistentDenseGemmKernel
+from ..blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
 
 
 @cute.jit
@@ -237,6 +242,11 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         scheduler_type: Type = None,
         split_k: int = 1,
         split_k_partials: bool = False,
+        alpha_is_one: bool = False,
+        pdl_preload_operand: Literal["none", "b", "a"] = "none",
+        pdl_preload_k: int = 0,
+        early_launch_dependents: bool = False,
+        early_trigger: bool = False,
     ):
         super().__init__(sf_vec_size, (mma_tiler[0], mma_tiler[1]), cluster_shape_mn)
 
@@ -278,6 +288,17 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
             raise ValueError(f"split_k must be >= 1, got {split_k}")
         self.split_k = split_k
         self.split_k_partials = split_k_partials
+        self._native_pdl = bool(
+            TRTLLM_ENABLE_PDL
+            and type(self) is Sm107BlockScaledPersistentDenseGemmKernel
+            and (alpha_is_one or pdl_preload_operand != "none" or early_launch_dependents)
+        )
+        self._alpha_is_one = bool(alpha_is_one)
+        self.pdl_preload_operand = pdl_preload_operand if self._native_pdl else "none"
+        self.pdl_preload_k = int(pdl_preload_k) if self.pdl_preload_operand in ("a", "b") else 0
+        self._early_launch_dependents = bool(early_launch_dependents and self._native_pdl)
+        # Early dependents launch after the TMA warp's last load; each still waits for this grid to complete.
+        self._trigger_first = bool(self._early_launch_dependents and early_trigger)
 
     def _split_k_range(self, k_tile_cnt, l_coord):
         """Return ``(k_tile_begin, k_tiles)`` of the split-K slice at scheduler L ``l_coord``.
@@ -1184,7 +1205,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         self.shared_storage = SharedStorage
 
         # Launch the kernel synchronously
-        self.kernel(
+        launcher = self.kernel(
             tiled_mma,
             tiled_mma_bkeep,
             tiled_mma_breuse,
@@ -1212,13 +1233,24 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
             self.tile_sched_params,
             epilogue_op,
             alpha,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
-            stream=stream,
-            min_blocks_per_mp=1,
         )
+        if cutlass.const_expr(self._native_pdl):
+            launcher.launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+                min_blocks_per_mp=1,
+                use_pdl=True,
+            )
+        else:
+            launcher.launch(
+                grid=grid,
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(*self.cluster_shape_mn, 1),
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
         return
 
     # GPU device kernel
@@ -1256,12 +1288,12 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         is_a_mcast: bool,
         is_b_mcast: bool,
         alpha: cute.Tensor,
+        epilogue_args=None,
     ):
         """
         GPU device kernel implementation performing the Persistent batched GEMM computation.
+        ``epilogue_args`` passes a subclass's extra kernel arguments to its ``_epilogue_tile``.
         """
-        alpha_value = alpha[0].to(self.c_dtype)
-
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
 
@@ -1562,6 +1594,75 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
+            pdl_preload_cnt = min(self.pdl_preload_k, self.num_ab_stage)
+            pdl_did_preload = cutlass.Int32(0)
+            if cutlass.const_expr(
+                self._native_pdl and self.pdl_preload_operand in ("a", "b") and pdl_preload_cnt > 0
+            ):
+                if work_tile.is_valid_tile:
+                    cur0 = work_tile.tile_idx
+                    mc0 = (
+                        cur0[0] // cute.size(tiled_mma.thr_id.shape),
+                        cur0[1],
+                        cur0[2],
+                    )
+                    k0_start, k0_cnt = self._split_k_range(k_tile_cnt, mc0[2])
+                    if k0_cnt >= pdl_preload_cnt:
+                        if cutlass.const_expr(self.split_k > 1 and not self.split_k_partials):
+                            mc0 = (mc0[0], mc0[1], mc0[2] // self.split_k)
+                        preload_state = pipeline.make_pipeline_state(
+                            pipeline.PipelineUserType.Producer, self.num_ab_stage
+                        )
+                        if cutlass.const_expr(self.pdl_preload_operand == "b"):
+                            tBgB0 = tBgB[(None, mc0[1], None, mc0[2])]
+                            sn0 = (
+                                mc0[1] // 2
+                                if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64)
+                                else mc0[1]
+                            )
+                            tBgSFB0 = tBgSFB[(None, sn0, None, mc0[2])]
+                            for p in cutlass.range_constexpr(pdl_preload_cnt):
+                                ab_pipeline.producer_acquire(preload_state)
+                                mbar_p = ab_pipeline.producer_get_barrier(preload_state)
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB0[(None, k0_start + p)],
+                                    tBsB[(None, preload_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=b_full_mcast_mask,
+                                )
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB0[(None, k0_start + p)],
+                                    tBsSFB[(None, preload_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=sfb_full_mcast_mask,
+                                )
+                                preload_state.advance()
+                        else:
+                            tAgA0 = tAgA[(None, mc0[0], None, mc0[2])]
+                            tAgSFA0 = tAgSFA[(None, mc0[0], None, mc0[2])]
+                            for p in cutlass.range_constexpr(pdl_preload_cnt):
+                                ab_pipeline.producer_acquire(preload_state)
+                                mbar_p = ab_pipeline.producer_get_barrier(preload_state)
+                                cute.copy(
+                                    tma_atom_a,
+                                    tAgA0[(None, k0_start + p)],
+                                    tAsA[(None, preload_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=a_full_mcast_mask,
+                                )
+                                cute.copy(
+                                    tma_atom_sfa,
+                                    tAgSFA0[(None, k0_start + p)],
+                                    tAsSFA[(None, preload_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                )
+                                preload_state.advance()
+                        pdl_did_preload = cutlass.Int32(1)
+            if cutlass.const_expr(self._native_pdl):
+                griddepcontrol_wait()
 
             while work_tile.is_valid_tile:
                 # Get tile coord from tile scheduler
@@ -1614,13 +1715,58 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
 
                 # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt
                 ab_producer_state.reset_count()
+                if cutlass.const_expr(
+                    self._native_pdl
+                    and self.pdl_preload_operand in ("a", "b")
+                    and pdl_preload_cnt > 0
+                ):
+                    if pdl_did_preload != 0:
+                        if cutlass.const_expr(self.pdl_preload_operand == "b"):
+                            for p in cutlass.range_constexpr(pdl_preload_cnt):
+                                mbar_p = ab_pipeline.producer_get_barrier(ab_producer_state)
+                                cute.copy(
+                                    tma_atom_a,
+                                    tAgA_slice[(None, k_tile_start + p)],
+                                    tAsA[(None, ab_producer_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=a_full_mcast_mask,
+                                )
+                                cute.copy(
+                                    tma_atom_sfa,
+                                    tAgSFA_slice[(None, k_tile_start + p)],
+                                    tAsSFA[(None, ab_producer_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=sfa_full_mcast_mask,
+                                )
+                                ab_producer_state.advance()
+                        else:
+                            for p in cutlass.range_constexpr(pdl_preload_cnt):
+                                mbar_p = ab_pipeline.producer_get_barrier(ab_producer_state)
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB_slice[(None, k_tile_start + p)],
+                                    tBsB[(None, ab_producer_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=b_full_mcast_mask,
+                                )
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_slice[(None, k_tile_start + p)],
+                                    tBsSFB[(None, ab_producer_state.index)],
+                                    tma_bar_ptr=mbar_p,
+                                    mcast_mask=sfb_full_mcast_mask,
+                                )
+                                ab_producer_state.advance()
+                        pdl_did_preload = cutlass.Int32(0)
+
+                rem_k_tiles = tile_k_cnt - ab_producer_state.count
                 peek_ab_empty_status = cutlass.Boolean(1)
                 if ab_producer_state.count < tile_k_cnt:
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
                 #
                 # Tma load loop
                 #
-                for k_tile in cutlass.range(0, tile_k_cnt, 1, unroll=1):
+                for k_tile in cutlass.range(0, rem_k_tiles, 1, unroll=1):
                     # Conditionally wait for AB buffer empty
                     ab_pipeline.producer_acquire(ab_producer_state, peek_ab_empty_status)
 
@@ -1697,7 +1843,13 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
             #
             # Wait A/B buffer empty
             #
+            if cutlass.const_expr(self._trigger_first):
+                griddepcontrol_launch_dependents()
             ab_pipeline.producer_tail(ab_producer_state)
+            if cutlass.const_expr(
+                self._native_pdl and self._early_launch_dependents and not self._trigger_first
+            ):
+                griddepcontrol_launch_dependents()
 
         #
         # Specialized MMA warp
@@ -1948,6 +2100,10 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem.wait_for_alloc()
+            if cutlass.const_expr(not self._alpha_is_one):
+                if cutlass.const_expr(self._native_pdl):
+                    griddepcontrol_wait()
+                alpha_value = alpha[0].to(self.c_dtype)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1997,8 +2153,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
                     work_tile = tile_sched.get_current_work()
                 epi_tiles_executed += 1
 
-                acc_consumer_state = utils.gemm.sm100.epilogue_tma_store(
-                    self,
+                acc_consumer_state = self._epilogue_tile(
                     tidx,
                     warp_idx,
                     tma_atom_c,
@@ -2007,14 +2162,19 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
                     tCgC,
                     epi_tile,
                     epi_tiles_executed,
-                    lambda x: epilogue_op(alpha_value * _retire_tmem_loads(x)),
+                    (lambda x: epilogue_op(_retire_tmem_loads(x)))
+                    if self._alpha_is_one
+                    else (lambda x: epilogue_op(alpha_value * _retire_tmem_loads(x))),
                     mma_tile_coord_mnl,
                     acc_consumer_state,
                     acc_pipeline,
                     c_pipeline,
+                    epilogue_args,
                 )
 
             c_pipeline.producer_tail()
+            if cutlass.const_expr(self._native_pdl and not self._early_launch_dependents):
+                griddepcontrol_launch_dependents()
 
         #
         # Specialized scheduler warp (CLC dynamic only)
@@ -2043,6 +2203,42 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         if warp_idx < self.mma_warp_id:
             tmem.relinquish_alloc_permit()
             tmem.free(tmem.retrieve_ptr(self.acc_dtype))
+
+    def _epilogue_tile(
+        self,
+        tidx,
+        warp_idx,
+        tma_atom_c,
+        tCtAcc,
+        sC,
+        tCgC,
+        epi_tile,
+        epi_tiles_executed,
+        epilogue_op,
+        mma_tile_coord_mnl,
+        acc_consumer_state,
+        acc_pipeline,
+        c_pipeline,
+        epilogue_args,
+    ):
+        """Epilogue warps' work for one output tile; returns the advanced accumulator state. A subclass with its own
+        epilogue overrides it (``epilogue_args``: its extra kernel arguments, from ``kernel_impl``)."""
+        return utils.gemm.sm100.epilogue_tma_store(
+            self,
+            tidx,
+            warp_idx,
+            tma_atom_c,
+            tCtAcc,
+            sC,
+            tCgC,
+            epi_tile,
+            epi_tiles_executed,
+            epilogue_op,
+            mma_tile_coord_mnl,
+            acc_consumer_state,
+            acc_pipeline,
+            c_pipeline,
+        )
 
     # GPU device kernel
     @cute.kernel

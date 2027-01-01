@@ -74,6 +74,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modules/test_engram_fabric.py::test_engram_fabric
   # Its four-rank Engram exchange (l0_b300's single-GPU ops/engram entry ignores it).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_adp_exchange.py TIMEOUT (30)
+  # The entry's four-rank all-reduce boundary cells (its 16-rank cells wait in _NO_CI_STAGE).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_allreduce_post_collapse_norm.py TIMEOUT (30)
   # The DeepSeek-R1 target's routed experts over the alltoall of wide expert parallelism.
   - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_modeling_v2_deepseek_alltoall.py
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_identity_vs_mtp3[dep4]
@@ -167,9 +169,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (60)
   # The dep target's MegaMoE layer (its megamoe.py + weights.py loaders) at EP4 against a plain-torch reference;
   # also runs alone.
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py TIMEOUT (60)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_megamoe_target_layer.py TIMEOUT (60)
   # The dep target's MegaMoE layers under the engine's warmup expert placement: one round over 4 EP ranks.
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_megamoe_placement.py TIMEOUT (30)
   # DeepSeek-V4.1-Flash dep2's expert all-to-all (moe_a2a dispatch / combine) at EP2 over NVLink; its own mpirun, runs alone.
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py TIMEOUT (30)
   # The same all-to-all against the engine's NVLinkOneSided (its sentinel transport for small steps): bitwise; runs alone.

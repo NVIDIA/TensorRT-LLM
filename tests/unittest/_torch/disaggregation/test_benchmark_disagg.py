@@ -750,6 +750,8 @@ class MockPadDummyExecutor:
     `_pad_attention_dp_dummy_request`.
     """
 
+    _lean_request_loops = False
+
     def __init__(
         self,
         *,

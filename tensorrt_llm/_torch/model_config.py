@@ -481,6 +481,11 @@ class MoESelection:
                                                quant_config=quant_config)
 
 
+def megamoe_ugpu_layout() -> str:
+    """The MegaMoE die-localized weight layout ``MEGAMOE_UGPU_LAYOUT`` selects (``none`` when unset)."""
+    return os.environ.get("MEGAMOE_UGPU_LAYOUT", "none")
+
+
 def resolve_megamoe_combine_format(model_config: "ModelConfig",
                                    *,
                                    low_precision: Optional[bool] = None) -> str:
@@ -492,7 +497,7 @@ def resolve_megamoe_combine_format(model_config: "ModelConfig",
         low_precision = getattr(model_config, "use_low_precision_moe_combine",
                                 False)
     # Localized SM107 weights require BF16. Explicit overrides still undergo layout validation.
-    localized = os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none"
+    localized = megamoe_ugpu_layout() != "none"
     default = "16e2m1xbf16" if low_precision and not localized else "bf16"
     return os.environ.get("MEGAMOE_COMBINE_FORMAT", default)
 
@@ -1605,10 +1610,6 @@ class ModelConfig(Generic[TConfig]):
             "modules_to_not_convert":
             hf_quant_config.get("modules_to_not_convert"),
         }
-        if block_size != (128, 128):
-            logger.info("DeepSeek-V4.1: grouped output and shared-expert FP8 "
-                        "weights are requantized from "
-                        f"{list(block_size)} to [128, 128] at load.")
         return ModelConfig.load_hf_quant_config(as_128, 'TRTLLM')[0]
 
     @staticmethod

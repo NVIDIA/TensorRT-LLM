@@ -34,6 +34,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspa
     megamoe_pick_bucket,
     megamoe_shared_workspace_bytes,
     megamoe_token_buckets,
+    megamoe_topk_idx_buffer,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -140,13 +141,15 @@ def test_stage_inputs_cells(cell, certifying):  # noqa: F811
     weights = torch.rand(n, TOP_K, device=DEV, generator=g)
     x = torch.randint(0, 256, (n, HIDDEN // 2), device=DEV, generator=g, dtype=torch.uint8)
     xsf = torch.randint(0, 256, (n, HIDDEN // 16), device=DEV, generator=g, dtype=torch.uint8)
-    idx = torch.full((max_t, TOP_K), 12345, dtype=torch.int64, device=DEV)
+    idx = megamoe_topk_idx_buffer(max_t, TOP_K, DEV).fill_(12345)
     w = torch.full((max_t, TOP_K), 9.0, dtype=torch.float32, device=DEV)
     act = torch.full((max_t, HIDDEN // 2), 0x77, dtype=torch.uint8, device=DEV)
     sf = torch.full((max_t, HIDDEN // 16), 0x66, dtype=torch.uint8, device=DEV)
     megamoe_stage_inputs(slots, weights, idx, w, x, xsf, act, sf)
-    ref_idx, ref_w = megamoe_stage_inputs.reference(slots, weights, max_t)
-    assert torch.equal(idx, ref_idx) and torch.equal(w, ref_w)
+    expected_dtype = torch.int32 if torch.cuda.get_device_capability() == (10, 7) else torch.int64
+    ref_idx, ref_w = megamoe_stage_inputs.reference(slots, weights, max_t, expected_dtype)
+    torch.testing.assert_close(idx, ref_idx, rtol=0, atol=0)
+    assert torch.equal(w, ref_w)
     assert torch.equal(act[:n], x) and torch.equal(sf[:n], xsf)
     assert (act[n:] == 0x77).all() and (sf[n:] == 0x66).all(), (
         "activation rows past n are not written"
@@ -156,10 +159,10 @@ def test_stage_inputs_cells(cell, certifying):  # noqa: F811
 def test_routing_only_form():
     slots = torch.randint(0, 400, (5, TOP_K), device=DEV, dtype=torch.int32)
     weights = torch.rand(5, TOP_K, device=DEV)
-    idx = torch.full((64, TOP_K), 12345, dtype=torch.int64, device=DEV)
+    idx = megamoe_topk_idx_buffer(64, TOP_K, DEV).fill_(12345)
     w = torch.full((64, TOP_K), 9.0, dtype=torch.float32, device=DEV)
     megamoe_stage_inputs(slots, weights, idx, w)
-    assert torch.equal(idx[:5], slots.long()) and (idx[5:] == -1).all()
+    assert torch.equal(idx[:5], slots) and (idx[5:] == -1).all()
     assert torch.equal(w[:5], weights) and (w[5:] == 0).all(), (
         "the routing-only form stages the weights too"
     )
@@ -170,7 +173,7 @@ def test_routing_only_form():
 )
 def test_token_buckets_cells(cell, certifying):  # noqa: F811
     certifying(megamoe_token_buckets)
-    args = (cell.spec["max_num_tokens"], 103)
+    args = (cell.spec["max_num_tokens"], cell.spec.get("sm_version", 103))
     assert megamoe_token_buckets(*args) == list(cell.spec["expected"])
     assert megamoe_token_buckets.reference(*args) == list(cell.spec["expected"])
 
@@ -178,8 +181,9 @@ def test_token_buckets_cells(cell, certifying):  # noqa: F811
 def test_the_ladder_matches_the_engines():
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoECuteDsl
 
-    for n in (1, 150, 1280, 5000):
-        assert megamoe_token_buckets(n, 103) == MegaMoECuteDsl._resolve_maxt_buckets(
+    sm = 107 if torch.cuda.get_device_capability() == (10, 7) else 103
+    for n in (0, 1, 150, 256, 320, 1024, 1280, 5000):
+        assert megamoe_token_buckets(n, sm) == MegaMoECuteDsl._resolve_maxt_buckets(
             n, flash_decode=False
         )
 
@@ -202,8 +206,9 @@ def test_shared_workspace_probe_depends_on_the_launch_problem():
     )  # fmt: skip
     small, _ = megamoe_shared_workspace_bytes(max_tokens_per_rank=256, **kw)
     large, _ = megamoe_shared_workspace_bytes(max_tokens_per_rank=1024, **kw)
-    lowp, _ = megamoe_shared_workspace_bytes(
-        max_tokens_per_rank=256, combine_format="32e4m3xe8m0", **kw
-    )
     assert small > 0 and large > small, "the workspace grows with the bucket"
-    assert lowp != small, "the combine wire format changes the workspace"
+    if torch.cuda.get_device_capability() != (10, 7):
+        lowp, _ = megamoe_shared_workspace_bytes(
+            max_tokens_per_rank=256, combine_format="32e4m3xe8m0", **kw
+        )
+        assert lowp != small, "the combine wire format changes the workspace"

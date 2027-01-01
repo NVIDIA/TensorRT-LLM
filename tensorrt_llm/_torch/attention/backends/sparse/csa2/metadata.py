@@ -90,6 +90,13 @@ _SPLIT_ROW_MIN_REQUESTS = 4
 # CuTe block selection pays off above this many source rows, or from the FULL floor without publication.
 BLOCK_SELECT_SOURCE_MIN_ROWS = 64
 BLOCK_SELECT_FULL_MIN_ROWS = 256
+# SM107's FULL layers block-select from this many rows: there selection beats mask + Top-K + finalize below 256 too.
+BLOCK_SELECT_FULL_MIN_ROWS_SM107 = 180
+
+
+def _sm100_family_forms() -> bool:
+    """Whether this device bounds its decode table copies by row (SM100 / SM103 / SM107)."""
+    return is_blackwell_datacenter() or get_sm_version() == 107
 
 
 def _indexer_sm_version(device: torch.device | None) -> int:
@@ -111,13 +118,14 @@ def block_select_batch(
     backend = block_select_backend(rows, width, top_k, publish_k, device)
     if backend == "sm103":
         return True
+    sm = _indexer_sm_version(device)
+    full_min_rows = BLOCK_SELECT_FULL_MIN_ROWS_SM107 if sm == 107 else BLOCK_SELECT_FULL_MIN_ROWS
     if (
         backend is None
         or rows <= BLOCK_SELECT_SOURCE_MIN_ROWS
-        or (publish_k == 0 and rows < BLOCK_SELECT_FULL_MIN_ROWS)
+        or (publish_k == 0 and rows < full_min_rows)
     ):
         return False
-    sm = _indexer_sm_version(device)
     return is_blackwell_datacenter(sm) or sm == 107
 
 
@@ -321,6 +329,73 @@ def full_prefill_worthwhile(rows: int, keys: int) -> bool:
     )
 
 
+# Ship rows only for a net predicted gain of 300 us per ratio-2 owner layer: a margin of twice the fixed exchange cost.
+PEER_OFFLOAD_MIN_GAIN_US = 300.0
+# Fused prefill selection time per scored (query row, key) pair of a ratio-2 owner layer (GB300 fit).
+_PEER_OFFLOAD_US_PER_ROW_KEY = 2.7e-6
+# One exchange: launches, plus the shipped bytes over NVLink at ~500 GB/s.
+_PEER_OFFLOAD_FIXED_US = 150.0
+_PEER_OFFLOAD_US_PER_BYTE = 2e-6
+# Shipped query rows come in multiples of this.
+PEER_OFFLOAD_ROW_QUANTUM = 1024
+# Offer columns: eligible, cost (us), group, rows, first row's prefix, keys, the fused runner's key capacity.
+PEER_OFFLOAD_FIELDS = 7
+# Bytes of one shipped query row per head (MXFP4 query, its scale word, FP32 weight) and of one key (+ scale).
+_PEER_OFFLOAD_ROW_HEAD_BYTES = 72
+_PEER_OFFLOAD_KEY_BYTES = 68
+
+
+@dataclass(frozen=True)
+class CSA2PeerOffload:
+    """The DEP2 indexer offload of fused group ``group`` (``keys`` keys) on each owner layer of this pass. The sender
+    scores rows ``[0, split)``, and the receiver scores rows ``[split, rows)`` after ``prefix + split`` tokens."""
+
+    sender: int
+    receiver: int
+    owners: tuple[int, ...]
+    group: int
+    split: int
+    rows: int
+    prefix: int
+    keys: int
+
+
+def _row_keys(rows: int, prefix: int, keys: int) -> float:
+    """Keys a ratio-2 owner's fused selection scores for ``rows`` query rows after ``prefix`` tokens, capped at
+    ``keys``."""
+    return rows * min(keys, (prefix + (rows + 1) / 2) / 2)
+
+
+def plan_peer_offload(
+    columns: list[list[int]], heads: int, top_k: int, owners: tuple[int, ...]
+) -> CSA2PeerOffload | None:
+    """The offload that both ranks derive from the exchanged offers, or None. It ships the tail of the costlier rank's
+    fused group that most lowers the slower rank, net of the exchange, if that gain reaches PEER_OFFLOAD_MIN_GAIN_US."""
+    eligible, cost, group, rows, prefix, keys, capacity = columns[:PEER_OFFLOAD_FIELDS]
+    if len(cost) != 2 or not all(eligible):
+        return None
+    sender = int(cost[1] > cost[0])
+    receiver = 1 - sender
+    if group[sender] < 0 or keys[sender] > capacity[receiver]:
+        return None
+    heavy, light = float(cost[sender]), float(cost[receiver])
+    total, first, width = rows[sender], prefix[sender], keys[sender]
+    best_us, best_split = heavy, None
+    for split in range(total - PEER_OFFLOAD_ROW_QUANTUM, -1, -PEER_OFFLOAD_ROW_QUANTUM):
+        shipped = total - split
+        moved = _PEER_OFFLOAD_US_PER_ROW_KEY * _row_keys(shipped, first + split, width)
+        payload = shipped * (heads * _PEER_OFFLOAD_ROW_HEAD_BYTES + top_k * 4)
+        exchange = _PEER_OFFLOAD_FIXED_US + _PEER_OFFLOAD_US_PER_BYTE * (
+            payload + width * _PEER_OFFLOAD_KEY_BYTES
+        )
+        slower = max(heavy - moved, light + moved) + exchange
+        if slower < best_us:
+            best_us, best_split = slower, split
+    if best_split is None or heavy - best_us < PEER_OFFLOAD_MIN_GAIN_US:
+        return None
+    return CSA2PeerOffload(sender, receiver, owners, group[sender], best_split, total, first, width)
+
+
 @dataclass
 class CSA2IndexerGroup:
     """One packed indexer group over query rows ``[first, last)``.
@@ -479,6 +554,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_swa_fork: tuple | None = None
     # A decode forward's SWA slot refresh launches at its first CSA2 layer's start.
     _csa2_swa_fork_armed: bool = False
+    # The stream a captured step's next live-endpoint refresh runs on (``fork_live_endpoint_refresh``).
+    _csa2_live_fork_stream: torch.cuda.Stream | None = None
+    # That refresh's done event, until the model takes it (``take_live_endpoint_fork``).
+    _csa2_live_fork: torch.cuda.Event | None = None
     # Set by ``_allocate``: (the allocation, the extra pool's first 512-element row) when both staging
     # pools are one bank for the ``gen_fmha`` core.
     gen_fmha_bank: tuple[torch.Tensor, int] | None = None
@@ -506,6 +585,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     csa2_global_max_positions: dict[int, int]
     csa2_kv_sources: dict[int, int | None]
     decoder_replay_plan: DecoderReplayPlan | None = None
+    csa2_indexer_offload: CSA2PeerOffload | None = None
     # Whole-prompt endpoints, frozen before overlap scheduling advances requests.
     # Unlike prompt_lens, these are not the current context chunk lengths.
     decoder_context_ends: tuple[int, ...] | None = None
@@ -531,9 +611,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self.runtime_features = features
 
     def get_adp_token_counts(self) -> list[int]:
-        """Input rows, decoder rows, and whether this rank's replay plan must run.
+        """Input rows, decoder rows, and whether this rank's replay plan must run; then, when the
+        cache arms the peer offload, this rank's offer.
 
-        The last count is 1 when the local plan rewrites metadata (row compaction,
+        The third count is 1 when the local plan rewrites metadata (row compaction,
         SWA floors or a private decoder cache), so this rank enters the decoder
         replay whatever its peers' counts are.
         """
@@ -543,7 +624,81 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             plan.num_replay_tokens if plan and plan.replays_local_tokens else input_tokens
         )
         required = int(plan is not None and plan.updates_local_metadata)
-        return [input_tokens, decoder_tokens, required]
+        counts = [input_tokens, decoder_tokens, required]
+        if self.kv_cache_manager.indexer_peer_offload:
+            counts += self._peer_offload_offer()
+        return counts
+
+    def _peer_offload_owners(self) -> tuple[int, ...]:
+        """Ratio-2 FULL owners whose prefill selection may use the fused runner."""
+        layout = self.kv_cache_manager.layout
+        return tuple(
+            sorted(
+                {
+                    layer.kv_source
+                    for layer in (layout.layer(index) for index in layout.index_source_layer_ids)
+                    if layer.mode == CSA2Mode.FULL
+                    and layout.compress_ratios[layer.kv_source] == 2
+                    and layer.kv_source != layout.candidate_source_layer_id
+                }
+            )
+        )
+
+    def _peer_offload_offer(self) -> list[int]:
+        """This rank's ``PEER_OFFLOAD_FIELDS`` offer columns; a context prepare deferred to the first CSA2 layer
+        runs first, so they describe this pass's groups."""
+        none = [0, 0, -1, 0, 0, 0, 0]
+        owners = self._peer_offload_owners()
+        if not owners or self.is_cuda_graph or torch.cuda.is_current_stream_capturing():
+            return none
+        if self._csa2_pending_prepare is not None:
+            self._prepare_deferred()
+        if self._csa2_pending_owner_tables is not None:
+            self._prepare_pending_owner_tables()
+        if any(owner not in self.csa2_indexer_groups for owner in owners):
+            return none
+        capacity = int(self.kv_cache_manager.throwaway_topk.num_keys)
+        contexts = self.csa2_num_context_requests
+        width = self.csa2_global_max_positions[owners[0]]
+        cost = _PEER_OFFLOAD_US_PER_ROW_KEY * sum(
+            _row_keys(end - begin, prefix, width)
+            for (begin, end), prefix in zip(
+                self.csa2_request_query_ranges[:contexts],
+                self.csa2_request_start_positions[:contexts],
+            )
+        )
+        groups = [self.csa2_indexer_groups[owner] for owner in owners]
+
+        def shape(group):
+            return (group.lo, group.hi, group.keys, group.throwaway_prefix_len)
+
+        best, best_keys = -1, 0.0
+        for index, group in enumerate(groups[0]):
+            if (
+                not group.is_prefill
+                or group.sizes is not None
+                or group.throwaway_prefix_len is None
+                or any(
+                    len(other) <= index or shape(other[index]) != shape(group)
+                    for other in groups[1:]
+                )
+            ):
+                continue
+            row_keys = _row_keys(group.hi - group.lo, group.throwaway_prefix_len, group.keys)
+            if row_keys > best_keys:
+                best, best_keys = index, row_keys
+        if best < 0:
+            return [1, int(cost), -1, 0, 0, 0, capacity]
+        group = groups[0][best]
+        return [
+            1,
+            int(cost),
+            best,
+            group.hi - group.lo,
+            group.throwaway_prefix_len,
+            group.keys,
+            capacity,
+        ]
 
     def set_adp_token_counts(self, counts: list[list[int]]) -> list[int]:
         """Keep or drop the replay plan by one decision that every attention-DP rank shares.
@@ -551,8 +706,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         A replaying rank runs the decoder half's MoE collectives from the decoder-pass
         graph at its bucket's static shapes, so every peer -- an idle rank running a
         dummy step included -- must replay alongside it. An identity plan is dropped
-        only when no rank requires its plan and no rank compacts rows.
+        only when no rank requires its plan and no rank compacts rows. With the peer
+        offload on, the trailing offer columns give this pass's ``csa2_indexer_offload``.
         """
+        self.csa2_indexer_offload = None
+        if self.kv_cache_manager.indexer_peer_offload:
+            offers, counts = counts[3:], counts[:3]
+            if all(offers[0]):
+                layout = self.kv_cache_manager.layout
+                self.csa2_indexer_offload = plan_peer_offload(
+                    offers, layout.index_heads, layout.index_topk, self._peer_offload_owners()
+                )
         input_counts, decoder_counts, required = counts
         plan = self.decoder_replay_plan
         if plan is None:
@@ -575,6 +739,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_deferred_decode_outputs = False
         self._csa2_steady_snapshot = None
         self.decoder_replay_plan = None
+        self.csa2_indexer_offload = None
         self.decoder_context_ends = None
         params = self.sparse_metadata_params
         if isinstance(params, CSA2MetadataParams):
@@ -2063,6 +2228,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         self._csa2_deferred_decode_outputs = False
         self._csa2_context_geometry = None
+        self.csa2_indexer_offload = None
         if self.is_cuda_graph and hasattr(self, "_csa2_replay_capture_signature"):
             pending = getattr(self, "_csa2_pending_replay", None)
             signature = (
@@ -2148,9 +2314,66 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_pending_prepare = None
         manager = self.kv_cache_manager
         assert isinstance(manager, CSA2CacheManager)
+        # The row replay of a joining request's conversion may also do its table copy and starts.
+        tail = self._join_tail() if manager.lean_joins and prompt_lens is not None else None
         with manager._swa_publication_scope() as publication:
-            super().prepare_steady_decode_step(kv_lens, prompt_lens)
-            self.prepare_csa2(swa_publication=publication)
+            if tail is None:
+                super().prepare_steady_decode_step(kv_lens, prompt_lens)
+            else:
+                # The step's block-offset copy, the last work of the base prepare, runs here with the tail.
+                manager._deferred_block_offsets = []
+                try:
+                    super().prepare_steady_decode_step(kv_lens, prompt_lens)
+                finally:
+                    block_offsets, manager._deferred_block_offsets = (
+                        manager._deferred_block_offsets,
+                        None,
+                    )
+                for args in block_offsets:
+                    manager.copy_batch_block_offsets(*args, join_tail=tail)
+            self.prepare_csa2(swa_publication=publication, join_tail=tail)
+
+    def _join_tail(self):
+        """The JoinTail of a one-row graph step whose request replaces the previous one, or None.
+
+        Its starts and copy are those of the steady remap; a full prepare writes the same starts."""
+        from .single_row_replay import JoinTail
+
+        manager = self.kv_cache_manager
+        plan = self._csa2_steady_refresh
+        snapshot = self._csa2_steady_snapshot
+        if (
+            manager.row_replay is None
+            or not self.is_cuda_graph
+            or self.num_contexts
+            or len(self.request_ids) != 1
+            or plan is None
+            or snapshot is None
+            or snapshot[0] == tuple(self.request_ids)
+            or hasattr(self, "_csa2_pending_replay")
+            or hasattr(self, "_csa2_pending_swa_floors")
+            or hasattr(self, "_csa2_source_batch")
+        ):
+            return None
+        _, targets, _, descriptors, max_rows, _, swa_targets, _ = plan
+        if not targets or swa_targets or descriptors is None or max_rows != 1:
+            return None
+        block = manager.tokens_per_block
+        columns = (manager.max_seq_len + block - 1) // block
+        table = self._device_descriptors("page_table_refresh", descriptors)
+        query_base = self._get_csa2_buffer("query_base", (1,), torch.int32)
+        source_base = self._get_csa2_buffer("source_base", (1,), torch.int32)
+        replay_starts = self._get_csa2_buffer("replay_starts", (1,), torch.int64)
+        key = (
+            table.data_ptr(),
+            table.shape,
+            columns,
+            query_base.data_ptr(),
+            source_base.data_ptr(),
+            replay_starts.data_ptr(),
+        )
+        start = int(self.kv_cache_params.num_cached_tokens_per_seq[0])
+        return JoinTail(key, table, columns, query_base, source_base, replay_starts, start, 0)
 
     def _graph_buffer(self, key: str, shape: tuple, dtype: torch.dtype) -> torch.Tensor | None:
         arena = self._graph_arena(_GRAPH_BUF_ARENA)
@@ -2207,6 +2430,29 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if staging is None:
             staging = self._csa2_host_staging = {}
         copy_host_to_device(staging, key, destination, value)
+
+    def _upload_joined_starts(self, start: int, replay_start: int, tail=None) -> None:
+        """The query, source and replay starts of a one-row steady step that a request joined, as the
+        coalesced upload writes them: by the conversion's replay of the step's JoinTail ``tail``, or by fills."""
+        query_base = self._get_csa2_buffer("query_base", (1,), torch.int32)
+        source_base = self._get_csa2_buffer("source_base", (1,), torch.int32)
+        replay = self._get_csa2_buffer("replay_starts", (1,), torch.int64)
+        self._csa2_query_base = query_base
+        self.csa2_replay_start_positions = replay
+        if (
+            tail is not None
+            and tail.done
+            and tail.query_base is query_base
+            and tail.source_base is source_base
+            and tail.replay_starts is replay
+            and (tail.start, tail.replay_start) == (start, replay_start)
+        ):
+            # The conversion's replay wrote these values.
+            return
+        # Fills take the value as a kernel argument: no staging, no copy.
+        query_base.fill_(start)
+        source_base.fill_(start)
+        replay.fill_(replay_start)
 
     def _copy_csa2_tensor(self, key: str, value) -> torch.Tensor:
         if isinstance(value, np.ndarray):
@@ -2381,8 +2627,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tracked: PageTableBounds, targets, lives, rows: int
     ) -> np.ndarray | None:
         """Per row, the columns a copy of ``lives``-bounded sources into ``targets`` must cover (both
-        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off SM100/SM103."""
-        if not is_blackwell_datacenter():
+        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off SM100/SM103/SM107."""
+        if not _sm100_family_forms():
             return None
         bound = np.zeros(rows, dtype=np.int64)
         for target, live in zip(targets, lives):
@@ -2411,15 +2657,33 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .....pyexecutor import device_copy
         from . import kernel
 
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         writes = None
         if use_row_bounds and descriptors is not None:
-            manager = cast("CSA2CacheManager", self.kv_cache_manager)
             if all(live is lives[0] for live in lives):
                 writes = manager.batch_table_writes()
         tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
         if tracked is None:
             tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
         try:
+            if (
+                key == "page_table_refresh"
+                and max_rows == 1
+                and use_row_bounds
+                and descriptors is not None
+                and uploads is None
+                and writes is not None
+                and self.is_cuda_graph
+                and not self.num_contexts
+                and (replay := manager.row_replay) is not None
+                and replay.can_publish(manager)
+            ):
+                # The bank owns these targets. A full copy also clears stale columns after a shrink.
+                # Forget the old bounds so a subsequent fallback cannot reuse their write serials.
+                tracked.forget_all(targets)
+                kernel.copy_tables_(self._device_descriptors(key, descriptors), 1, max_columns)
+                replay.after_publication(manager)
+                return
             if descriptors is None:
                 torch._foreach_copy_(targets, sources)
                 if uploads is not None:
@@ -2449,7 +2713,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     if bounds is not None and dirty is None:
                         columns = uploads.copy("table_copy_columns", bounds)
                     uploads._upload_pending()
-                if bounds is not None and columns is None:
+                if (
+                    bounds is not None
+                    and uploads is None
+                    and max_rows == 1
+                    and writes is not None
+                    and manager.single_row_page_tables
+                ):
+                    # A nonempty change set can contain only row zero. The bound covers any stale tail.
+                    width = min(max_columns, int(bounds[0]))
+                    dirty = None
+                elif bounds is not None and columns is None:
                     # A bucket stores either all bounds or the compact indices and bounds.
                     capacity = max(max_rows, 2 * limit)
                     if dirty is not None:
@@ -2457,15 +2731,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     width = min(max_columns, int(bounds.max(initial=0)))
                     if dirty is not None:
                         bounds = np.concatenate((dirty.astype(np.int32), bounds))
-                    columns = self._get_csa2_buffer(
-                        "steady_table_copy_columns", (capacity,), torch.int32
-                    )[: len(bounds)]
                     site = device_copy.CopySite.CSA2_STEADY_TABLE_COLUMNS
-                    device_copy.copy(
-                        site, columns, torch.from_numpy(bounds), snapshot=maybe_pin_memory
-                    )
-                    if device_copy.CHECK_MODE:
-                        device_copy.expect_landed(site, columns)
+                    if writes is not None:
+                        # Row serials: the incremental page-table forms, whose uploads leave the stream.
+                        columns = manager.upload_for_next_launch(torch.from_numpy(bounds), site)
+                    else:
+                        columns = self._get_csa2_buffer(
+                            "steady_table_copy_columns", (capacity,), torch.int32
+                        )[: len(bounds)]
+                        device_copy.copy(
+                            site, columns, torch.from_numpy(bounds), snapshot=maybe_pin_memory
+                        )
+                        if device_copy.CHECK_MODE:
+                            device_copy.expect_landed(site, columns)
                     if dirty is not None:
                         indices, columns = columns[: len(dirty)], columns[len(dirty) :]
                 kernel.copy_tables_(
@@ -2484,6 +2762,47 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tracked.prune()
         for target, live in zip(targets, lives):
             tracked.record(target, live, writes)
+
+    def _replay_refresh(self, manager, targets, descriptors, page_count, tail=None) -> bool:
+        """The row-replay branch of ``_copy_page_tables`` for a one-row steady refresh without SWA
+        copies, with the same reads, writes and bounds; False when that branch does not apply.
+        ``tail``: the step's JoinTail, whose copy the conversion's replay may have done."""
+        from . import kernel
+
+        replay = manager.row_replay
+        inputs = manager._batch_conversion_inputs
+        if (
+            replay is None
+            or inputs is None
+            or inputs[3] is not None
+            or not self.is_cuda_graph
+            or self.num_contexts
+            or not replay.can_publish(manager)
+        ):
+            return False
+        tracked = self._csa2_buffers.get(_BANK_TABLE_LIVE)
+        if tracked is None:
+            tracked = self._csa2_buffers[_BANK_TABLE_LIVE] = PageTableBounds()
+        with manager.page_table_read():
+            try:
+                tracked.forget_all(targets)
+                table = self._device_descriptors("page_table_refresh", descriptors)
+                if (
+                    tail is None
+                    or not tail.done
+                    or tail.table is not table
+                    or tail.columns != page_count
+                ):
+                    kernel.copy_tables_(table, 1, page_count)
+                    if tail is not None and (tail.table is not table or tail.columns != page_count):
+                        tail = None
+                replay.after_publication(manager, tail)
+            except Exception:
+                tracked.forget_all(targets)
+                self._csa2_buffers.pop(_BANK_WRITER, None)
+                self._csa2_steady_refresh = None
+                raise
+        return True
 
     def _device_descriptors(self, kind: str, rows) -> torch.Tensor:
         """Device int64 table of the host descriptor ``rows``, uploaded only when they change."""
@@ -2668,12 +2987,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             copies.append((result, source))
         return result
 
-    def prepare_csa2(self, *, swa_publication=None) -> None:
+    def prepare_csa2(self, *, swa_publication=None, join_tail=None) -> None:
         """Resolve scheduler request IDs through the real manager's converters.
 
         Query and source metadata have independent packed lengths. All physical
         tables include the manager's sliding scratch mappings; no modulo ring
-        addressing is synthesized here.
+        addressing is synthesized here. ``join_tail``: the JoinTail of a steady step
+        that a request joined, handed to its block-offset conversion.
         """
         from . import kernel
         from .cache_manager import CSA2CacheManager, CSA2CacheRole
@@ -2846,7 +3166,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     # A failed refresh must not leave the old bank eligible for reuse.
                     self._csa2_buffers.pop(_BANK_WRITER, None)
                     replay_starts_np = np.asarray(replay_starts, dtype=np.int64)
-                    if remapped:
+                    if remapped and manager.lean_joins and len(starts_np) == 1:
+                        self._upload_joined_starts(
+                            int(starts_np[0]), int(replay_starts_np[0]), join_tail
+                        )
+                    elif remapped:
                         uploads = _CoalescedUploads(self)
                         starts32 = starts_np.astype(np.int32)
                         self._csa2_query_base = uploads.copy("query_base", starts32)
@@ -2864,6 +3188,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         allocated_until,
                         page_count,
                         page_versions,
+                        join_tail=join_tail,
                     )
                 self.csa2_request_start_positions = tuple(starts)
                 self.reset_routing()
@@ -3263,6 +3588,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # Padding rows repeat one request: any of its previous rows serves.
             if len(set(snapshot[2])) > 1:
                 return None
+            if len(snapshot[0]) == 1 and self.kv_cache_manager.lean_joins:
+                # The only row's request (or its cache lifetime) changed: it joined.
+                rows = np.full(1, -1, dtype=np.int64)
+                return rows, self._steady_pages_moved(snapshot, rows)
             previous_rows = dict(zip(zip(previous[0], previous[1]), range(len(previous[0]))))
             rows = np.fromiter(
                 (previous_rows.get(key, -1) for key in zip(snapshot[0], snapshot[1])),
@@ -3294,6 +3623,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         allocated capacity crossed a page boundary since its previous ``rows``, or its
         page-storage version moved, so its page tables may have changed. A request that
         joined the batch (row -1) always has."""
+        if (
+            not isinstance(rows, slice)
+            and rows.size == 1
+            and rows[0] < 0
+            and self.kv_cache_manager.lean_joins
+        ):
+            return np.ones(1, dtype=bool)
         # Keep this NumPy fallback in sync with decodePageChanges in csa2HostPrep.cpp.
         previous = self._csa2_steady_snapshot
         block = self.kv_cache_manager.tokens_per_block
@@ -3321,6 +3657,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         allocated_until,
         page_count,
         page_versions,
+        *,
+        join_tail=None,
     ) -> None:
         """Re-read the page tables of a steady step that crossed a page.
 
@@ -3342,11 +3680,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             manager.compute_batch_page_tables(
                 request_ids, self.num_contexts, page_versions=page_versions.tolist()
             )
-        rows = np.flatnonzero(lengths)
+        fast = manager.lean_joins
+        if fast and len(lengths) == 1 and lengths[0]:
+            # The only row changed: the selection would copy every array as is.
+            rows = np.zeros(1, dtype=np.intp)
+        else:
+            rows = np.flatnonzero(lengths)
+            if rows.size:
+                starts, lengths, floors, allocated_until = (
+                    values[rows] for values in (starts, lengths, floors, allocated_until)
+                )
         if rows.size:
-            starts, lengths, floors, allocated_until = (
-                values[rows] for values in (starts, lengths, floors, allocated_until)
-            )
             if not manager.batch_step_pages_mapped(
                 self._csa2_swa_specs,
                 manager.layout.kv_source_layer_ids,
@@ -3425,6 +3769,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         _, targets, sources, descriptors, max_rows, copies_published, swa_targets, copied = plan
         # The manager's per-row bounds cover the owner tables and the SWA tables
         # converted for the same batch, including a published SWA destination.
+        if targets and fast and not swa_targets and descriptors is not None and max_rows == 1:
+            live = manager.batch_live_columns()
+            if self._replay_refresh(manager, targets, descriptors, page_count, join_tail):
+                plan[7] = None if copies_published else live
+                return
         if targets:
             lives = [manager.batch_table_live()] * len(targets)
             live = manager.batch_live_columns()
@@ -3589,6 +3938,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 torch.cuda.current_stream().wait_event(fork[0])
             self._csa2_swa_fork = None
 
+    def fork_live_endpoint_refresh(self, stream: torch.cuda.Stream) -> None:
+        """Run a captured step's next live-endpoint refresh (query positions, owner slots) on ``stream``, after the
+        current stream's work so far; every reader of its outputs joins ``take_live_endpoint_fork()`` first."""
+        self._csa2_live_fork_stream = stream
+        self._csa2_live_fork = None
+
+    def take_live_endpoint_fork(self) -> torch.cuda.Event | None:
+        """The done event of the forked live-endpoint refresh, once (None when it ran on the current stream)."""
+        done = self._csa2_live_fork
+        self._csa2_live_fork_stream = self._csa2_live_fork = None
+        return done
+
     def on_update_kv_lens(self) -> None:
         """Refresh query/cache addresses after device-side acceptance correction.
 
@@ -3606,6 +3967,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Recompute positions and owner slots; SWA slots follow in the next forward."""
         from . import kernel
 
+        side, self._csa2_live_fork_stream = self._csa2_live_fork_stream, None
         self._csa2_swa_resolved = False
         if self._csa2_pending_owner_tables is not None:
             # Deferred owner slots resolve from the live ends too.
@@ -3618,13 +3980,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             and kernel.dsl_available()
             and self._csa2_owner_descriptors is not None
         ):
-            kernel.refresh_owner_slots(
-                self.kv_lens_cuda,
-                self._csa2_query_lengths,
-                self._csa2_query_base,
-                *self._csa2_owner_descriptors,
-                positions=(self.csa2_positions, self.csa2_token_requests, self._csa2_query_offsets),
-            )
+            fork = side is not None and torch.cuda.is_current_stream_capturing()
+            if fork:
+                side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side) if fork else nullcontext():
+                kernel.refresh_owner_slots(
+                    self.kv_lens_cuda,
+                    self._csa2_query_lengths,
+                    self._csa2_query_base,
+                    *self._csa2_owner_descriptors,
+                    positions=(
+                        self.csa2_positions,
+                        self.csa2_token_requests,
+                        self._csa2_query_offsets,
+                    ),
+                )
+            if fork:
+                self._csa2_live_fork = torch.cuda.Event()
+                self._csa2_live_fork.record(side)
             return
         _, _, positions = self._refresh_query_positions(
             self.kv_lens_cuda,
@@ -4530,8 +4903,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """
         if min(request_capacity, query_capacity, max_positions, topk, num_sms, num_owners) < 0:
             raise ValueError("CSA2 workspace capacities must be nonnegative")
-        from tensorrt_llm._utils import is_blackwell_datacenter
-
         pages_per_request = max(1, (max_positions + 63) // 64)
         # Per query: int32 block table (and with attention TP on SM100/SM103 its masked-page copy
         # for DeepGEMM) and one validity byte per page, context and visible lengths, the split-row

@@ -56,6 +56,7 @@ from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, SupervisedWorkerConfig,
                     WorkerCommIpcAddrs, _check_collective_rpc_guard)
+from .worker_gc import FreezePostprocHeap, worker_gc_disabled
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
@@ -632,13 +633,40 @@ def _classify_and_log_startup_error(error: Exception) -> StartupErrorInfo:
 
 def _maybe_disable_worker_gc() -> None:
     """Disable Python GC (and dynamo post-compile GC) when configured via env."""
-    if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
+    if worker_gc_disabled():
         gc.disable()
         # With automatic GC off, dynamo's post-compile gc.collect(1) walks every
         # object allocated since the previous compile (seconds per recompile).
         if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
+
+
+def _postproc_frozen_heap_gc(worker: BaseWorker) -> bool:
+    """Whether the model asks for the postprocess workers' frozen-heap collector (RuntimeHooks)."""
+    if not worker_gc_disabled():
+        return False
+    model = getattr(getattr(worker.engine, "model_engine", None), "model", None)
+    if model is None:
+        return False
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+    return runtime_hooks_of(model).postproc_frozen_heap_gc
+
+
+def _freeze_postproc_heaps(queues: Sequence[FusedIpcQueue]) -> None:
+    """Tell each postprocess worker to freeze its heap; the response thread takes the sockets over."""
+    sent = 0
+    for queue in queues:
+        zmq_queue = queue.queue
+        try:
+            zmq_queue.put_nowait([FreezePostprocHeap()])
+            sent += 1
+        except zmq.Again:
+            logger.warning(
+                "A postprocess worker is not connected; it keeps automatic GC")
+        zmq_queue.transfer_thread_ownership()
+    logger.info(f"Postprocess workers: {sent} of {len(queues)} freeze their "
+                "heap and collect from a thread")
 
 
 def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
@@ -1362,6 +1390,9 @@ def worker_main(
                 worker._streaming_clients = streaming_clients()
 
         _maybe_disable_worker_gc()
+        if (is_leader and result_queues is not None and shm_relay is None
+                and _postproc_frozen_heap_gc(worker)):
+            _freeze_postproc_heaps(result_queues)
 
         relay_entered_main_try = True
     finally:

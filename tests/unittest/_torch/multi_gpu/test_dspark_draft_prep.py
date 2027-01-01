@@ -106,17 +106,21 @@ def _check(rank: int, tp_size: int, strategy: str) -> None:
 
     captured = torch.randn(40, CAPTURES * HIDDEN, generator=gen, device="cuda").bfloat16()
     rows = torch.arange(12, device="cuda").view(2, 6)
+    # one request: its back-fill rows take two tiles on SM107
+    one = torch.arange(6, device="cuda").view(1, 6)
     same_kernel = shared.mnnvl_allreduce is not None
 
-    def inline(all_rows=False):
-        main_x = model.project_captured_rows(captured, rows)
-        width = 6 if all_rows else 5
-        kv = mxfp8_lowm_linear(main_x[:, :width].reshape(2 * width, -1), *model._backfill_wkv_fp8)
+    def inline(all_rows=False, req_rows=rows):
+        main_x = model.project_captured_rows(captured, req_rows)
+        gens, width = req_rows.shape[0], 6 if all_rows else 5
+        kv = mxfp8_lowm_linear(
+            main_x[:, :width].reshape(gens * width, -1), *model._backfill_wkv_fp8
+        )
         assert isinstance(kv, torch.Tensor)
-        return main_x, kv.view(2, width, -1)
+        return main_x, kv.view(gens, width, -1)
 
-    def matches_inline(forked, all_rows=False):
-        want = inline(all_rows)
+    def matches_inline(forked, all_rows=False, req_rows=rows):
+        want = inline(all_rows, req_rows)
         if same_kernel:
             return all(torch.equal(a, b) for a, b in zip(forked, want))
         return all(error(a, b) < 1e-2 for a, b in zip(forked, want))
@@ -129,6 +133,7 @@ def _check(rank: int, tp_size: int, strategy: str) -> None:
             matches_inline(model.project_backfill_rows(captured, rows, all_rows=all_rows), all_rows)
             for all_rows in (False, True)
         ]
+        results.append(matches_inline(model.project_backfill_rows(captured, one), req_rows=one))
     side = torch.cuda.Stream()
     other = torch.randn(6, HIDDEN, generator=gen, device="cuda").bfloat16()
     params = AllReduceParams(

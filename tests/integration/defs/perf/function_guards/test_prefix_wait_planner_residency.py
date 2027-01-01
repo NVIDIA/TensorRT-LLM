@@ -46,6 +46,7 @@ def _request(request_id, prefix):
         context_remaining_length=len(tokens),
         is_first_context_chunk=True,
         is_dummy_request=False,
+        py_conversation_params=None,
         lora_task_id=None,
         cache_salt=None,
         multimodal_hashes=None,
@@ -72,8 +73,11 @@ class _CacheManager:
         self.snapshot_ok = True
         self.requested = []
 
-    def probe_context_reuse(self, req):
-        return self.reusable.get(req.py_request_id)
+    def probe_context_reuse(self, req, max_depth=None):
+        reusable = self.reusable.get(req.py_request_id)
+        if reusable is None or max_depth is None:
+            return reusable
+        return min(reusable, max_depth)
 
     def context_reuse_claim_limit(self, req):
         return self.limits.get(req.py_request_id)

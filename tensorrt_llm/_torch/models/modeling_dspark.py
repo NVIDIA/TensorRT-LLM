@@ -96,8 +96,9 @@ from tensorrt_llm.functional import PositionEmbeddingType, RopeEmbeddingUtils
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_block_scales import block_scale_values
 
-from ..._utils import get_sm_version, is_blackwell_datacenter
+from ..._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from ...models.modeling_utils import QuantConfig
 from ..attention.attention import Attention
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -115,8 +116,11 @@ from ..modules.mhc.mhc_lowm import (
     MoeCombinePlane,
     MoeSharedAdd,
     MoeUnfinalized,
+    defer_ob_projection,
     mhc_allreduce_post_collapse_norm,
+    mhc_post_update,
     mhc_split_enabled,
+    ob_boundary_enabled,
 )
 from ..modules.multi_stream_utils import private_stream
 from ..modules.mxfp8_draft_head import quantize_mxfp8_rows
@@ -126,9 +130,16 @@ from ..speculative.dspark_ring_metadata import dspark_ring_metadata
 from ..speculative.interface import SpeculativeDecodingMode
 from ..speculative.spec_tail_kernels import DraftBlockPlacement
 from ..speculative.vocab_parallel import markov_chain_logits
-from ..utils import AuxStreamType, mxfp8_scale_infer_shape, swizzle_sf, unswizzle_sf
+from ..utils import (
+    AuxStreamType,
+    decode_stream_priority,
+    mxfp8_scale_infer_shape,
+    swizzle_sf,
+    unswizzle_sf,
+)
 from .modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
+    DeepseekV4MoE,
     DeepseekV4WeightLoader,
     _get_deepseek_v4_routed_moe_scale_name,
     _maybe_view_deepseek_v4_routed_moe_tensor,
@@ -155,6 +166,7 @@ from .modeling_utils import (
 )
 
 if TYPE_CHECKING:
+    from ..speculative.dspark_markov_logits import MarkovTable
     from ..speculative.group_sharded_draft_head import GroupShardedDraftHead
     from .dspark_stage0_table import Stage0Table, Stage0Weights
 
@@ -591,6 +603,7 @@ def dspark_attention_forward(
     use_fused_output_projection: Optional[bool] = None,
     use_fused_qkv_input_projection: bool = False,
     use_fused_q_input_projection: bool = False,
+    projection_gemm=None,
 ) -> torch.Tensor:
     """Captured-context DSpark draft attention (generation path, ``start_pos > 0``).
 
@@ -683,9 +696,9 @@ def dspark_attention_forward(
     main_kv = _rope_last_dims(main_kv, rd, main_freqs)
 
     # Query: low-rank + per-head RMS + RoPE.
-    q = _q_projection(q_latent, q_norm_w, eps, wq_b, use_fused_q_input_projection).unflatten(
-        -1, (n_heads, head_dim)
-    )
+    q = _q_projection(
+        q_latent, q_norm_w, eps, wq_b, use_fused_q_input_projection, projection_gemm=projection_gemm
+    ).unflatten(-1, (n_heads, head_dim))
     # Per-head RMS in the query dtype (matches the reference inline normalization,
     # which is NOT the fp32 RMSNorm path).
     if q_b_norm_enabled:
@@ -718,6 +731,7 @@ def dspark_attention_forward(
         o_a_scale=o_a_scale,
         o_a_dequant=o_a_dequant,
         use_fused_output_projection=use_fused_output_projection,
+        projection_gemm=projection_gemm,
     )
 
 
@@ -797,6 +811,7 @@ def dspark_attention_forward_batched(
     block_tables: Optional[torch.Tensor] = None,
     capacities: Optional[torch.Tensor] = None,
     mxfp8: "DSparkMXFP8Projections | None" = None,
+    projection_gemm=None,
 ) -> torch.Tensor:
     """Batched, CUDA-graph-safe captured-context DSpark draft attention.
 
@@ -917,6 +932,7 @@ def dspark_attention_forward_batched(
             wq_b,
             use_fused_q_input_projection,
             batched_freqs_cis=blk_freqs,
+            projection_gemm=projection_gemm,
         ).unflatten(-1, (n_heads, head_dim))  # [G, block, h, head_dim]
     # Without the per-head norm only the RoPE tails change: rotate them in place (the same
     # kernel arithmetic) instead of copying all of q.
@@ -1120,17 +1136,31 @@ def dspark_attention_forward_batched(
         o_a_scale=o_a_scale,
         o_a_dequant=o_a_dequant,
         use_fused_output_projection=use_fused_output_projection,
+        projection_gemm=projection_gemm,
     )
 
 
 # Row cap of the small-M kernels the TP path uses (one row per draft position).
 _TP_ATTN_ROW_LIMIT = 64
+# K chunks of each warp's O-A weights that the early-release draft converts before the O-A's dependency wait.
+_EARLY_OA_CHUNKS = 4
+
+
+def _draft_early_release(rows: int) -> bool:
+    """Whether SM103's five-row TP draft attention (one request's block) releases its O-A launch at its dependency
+    wait; the O-A converts its first weight chunks meanwhile and waits before it reads the attention output."""
+    return rows == 5 and get_sm_version() == 103 and get_env_enable_pdl()
+
+
 # The stage-0 token table trades KV-cache capacity for lower batch-one draft latency.
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
 
 
-def _stage0_table_enabled() -> bool:
-    value = os.environ.get(_STAGE0_TABLE_ENV, "0").strip().lower()
+def _stage0_table_enabled(serves_batch_one_only: bool) -> bool:
+    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load; unset: SM107 or a batch-one-only draft."""
+    value = os.environ.get(_STAGE0_TABLE_ENV, "").strip().lower()
+    if not value:
+        return get_sm_version() == 107 or serves_batch_one_only
     if value in ("1", "true", "on"):
         return True
     if value in ("0", "false", "off"):
@@ -1141,7 +1171,7 @@ def _stage0_table_enabled() -> bool:
 def _ue8m0_row_scales(scale: torch.Tensor, rows: int, block: int) -> Optional[torch.Tensor]:
     """Square ``block``x``block`` UE8M0 checkpoint scales as exact per-row 1x32 exponents, or None
     when an FP32 scale is not a positive normal power of two."""
-    if scale.dtype == torch.float8_e8m0fnu:
+    if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
         exponents = scale.view(torch.uint8)
     else:
         bits = scale.float().view(torch.int32)
@@ -1236,14 +1266,112 @@ class DSparkTPAttentionStep(NamedTuple):
     block_rope_freqs: torch.Tensor  # [G * block, rope_dim // 2, 2] fp32 view of the above
 
 
+# SM107 attention-DP draft rows up to which the MoE pair is added inside the post update; targets may raise it at load.
+_PAIR_POST_MAX_ROWS = 448
+
+
 def _moe_finalizes_in_boundary(mlp: nn.Module) -> bool:
     experts = getattr(mlp, "experts", None)
     backend = getattr(experts, "backend", experts)
     return (
-        is_blackwell_datacenter()
+        is_sm_100f()
         and getattr(mlp, "shared_experts", None) is not None
         and backend is not None
         and backend.supports_unfinalized_output()
+    )
+
+
+class _DraftLamport(NamedTuple):
+    """The attention-TP draft MoE's Lamport FC2 buffer (``draft_cute_mx.draft_lamport_buffer``, shared by the stages)
+    and the target of the plain launch that ends its shared expert's stream (``_draft_lamport_setup``)."""
+
+    rows: torch.Tensor
+    fence: torch.Tensor
+
+
+def _draft_lamport_setup(stages) -> Optional[_DraftLamport]:
+    """At load on SM107 attention TP: the draft MoE's Lamport FC2 state where every stage's MoE-finalize boundary
+    polls the rows (that rsar form is compiled now), else None."""
+    from ..kernels.blackwell.mhc import rsar
+    from ..moe.fused_moe.trtllm_gen.draft_cute_mx import draft_lamport_buffer
+    from ..moe.fused_moe.trtllm_gen.trtllm_w4a8_mxfp4_mxfp8 import TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl
+
+    if get_sm_version() != 107:
+        return None
+    groups = []
+    for stage in stages:
+        allreduce = stage._mhc_fused_allreduce()
+        leaf = getattr(getattr(stage.mlp, "experts", None), "backend", None)
+        if not (
+            allreduce is not None
+            and allreduce.mnnvl
+            and isinstance(leaf, TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl)
+            and leaf.input_requirement.routing_scales_dtype == torch.bfloat16
+            and rsar.rsar_fits(allreduce.nranks, leaf.hidden_size, leaf.routing_method.top_k)
+        ):
+            return None
+        groups.append((allreduce.nranks, leaf))
+    for nranks, leaf in groups:
+        rsar.prime(nranks, leaf.routing_method.top_k, True, get_env_enable_pdl(), fc2_lamport=True)
+    leaf = groups[0][1]
+    dev = leaf.w2_weight.device
+    return _DraftLamport(
+        draft_lamport_buffer(leaf, dev), torch.zeros(1, dtype=torch.int32, device=dev)
+    )
+
+
+def _draft_moe_cute_partial(
+    mlp: nn.Module, x: torch.Tensor, lamport: Optional[_DraftLamport] = None
+) -> Optional[MoeUnfinalized]:
+    """The attention-TP draft stage's MoE of ``x`` as the ``MoeUnfinalized`` its next all-reduce finalizes, routed on
+    SM107's fused router and CuTe MXFP8 x MXFP4 pair; None where the plan declines (the caller runs ``mlp``)."""
+    from ..modules.multi_stream_utils import maybe_execute_in_parallel
+    from ..moe.fused_moe.configurable_moe import ConfigurableMoE
+    from ..moe.fused_moe.trtllm_gen.draft_cute_mx import draft_cute_plan, draft_cute_run
+    from ..utils import EventType
+
+    experts = mlp.experts
+    if (
+        not isinstance(experts, ConfigurableMoE)
+        or mlp.use_dp
+        or mlp._per_layer_dynamic_eplb_enabled
+        or experts.comm is not None
+        or experts.enable_dwdp
+        or experts.apply_router_weight_on_input
+        or experts.unfinalized_combine_fn is not None
+        # the perfect router (ENABLE_PERFECT_ROUTER, read at the module's init) replaces the routing this path skips
+        or experts._enable_perfect_router
+        or experts._enable_perfect_router_expert_ids
+        or torch.compiler.is_compiling()
+        or x.dim() != 2
+        or x.shape[0] == 0
+    ):
+        return None
+    plan = draft_cute_plan(experts.backend, x, mlp.gate)
+    if plan is None:
+        return None
+
+    def shared():
+        out = mlp.shared_output(x)
+        if lamport is not None:
+            # The boundary polls this fill, so the shared row is complete when it starts.
+            lamport.fence.zero_()
+        return out
+
+    (fc2, scales, perm), shared_out = maybe_execute_in_parallel(
+        lambda: draft_cute_run(plan, x, None if lamport is None else lamport.rows),
+        shared,
+        mlp.event_dict[EventType.Main],
+        mlp.event_dict[EventType.MoeShared],
+        mlp.aux_stream,
+    )
+    rows, hidden = x.shape
+    return MoeUnfinalized(
+        shared=shared_out.reshape(rows, hidden),
+        fc2=fc2,
+        scales=scales.view(rows, -1),
+        perm=perm.view(rows, -1),
+        lamport=lamport is not None,
     )
 
 
@@ -1278,8 +1406,8 @@ def _dspark_tp_query_input(
     q_a: torch.Tensor, q_norm_w: torch.Tensor, eps: float, block_freqs: torch.Tensor
 ) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, float]]]:
     """``wq_b``'s input rows and ``rms_norm`` argument for the query latent ``q_a [G*block, rank]``
-    (``block_freqs [G, block, R / 2]``): SM100/SM103 normalize inside the Q-B GEMM, others first."""
-    if is_blackwell_datacenter():
+    (``block_freqs [G, block, R / 2]``): the SM100 family normalizes inside the Q-B GEMM, others first."""
+    if is_sm_100f(get_sm_version()):
         return q_a, (q_norm_w, eps)
     g, block = block_freqs.shape[:2]
     normalized = _rmsnorm_rope_batched(q_a.view(g, block, -1), q_norm_w, eps, 0, block_freqs)
@@ -1310,6 +1438,21 @@ def _dspark_tp_query(
     )
 
 
+def _tp_draft_block(
+    kv: torch.Tensor, kv_norm_w: torch.Tensor, freqs: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """``cute_dsl_dspark_rmsnorm_rope_draft_block(kv, kv_norm_w, freqs, eps)``; on SM107 the NVRTC kernel where it takes
+    the shapes (``rmsnorm_rope_fused_sm107``; draft-only: the sum of squares in another order)."""
+    from ..attention.kernels.blackwell.dspark.rmsnorm_rope_fused_sm107 import (
+        dspark_draft_block_sm107,
+    )
+
+    out = dspark_draft_block_sm107(kv, kv_norm_w, freqs, eps)
+    if out is not None:
+        return out
+    return cute_dsl_dspark_rmsnorm_rope_draft_block(kv, kv_norm_w, freqs, eps)
+
+
 def dspark_attention_forward_tp(
     x: Optional[torch.Tensor],
     main_x: Optional[torch.Tensor],
@@ -1334,14 +1477,18 @@ def dspark_attention_forward_tp(
     capacities: Optional[torch.Tensor] = None,
     main_kv_written: bool = False,
     stage0: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ob_allreduce=None,
 ) -> torch.Tensor:
     """Captured-context draft attention on this rank's head shard; returns the TP partial sum.
+
+    ``ob_allreduce``: the boundary that all-reduces this partial; where it takes this ``wo_b``
+    (``defer_ob_projection``), the result is the deferred projection (an ``ObUnprojected``) instead.
 
     Same math as :func:`dspark_attention_forward_batched` for the V4.1 draft (no per-head query
     norm), on the draft stage's CSA2 attention module ``attn``, whose tensor-parallel native FP8
     weights the checkpoint loader already prepared: ``[wq_a; wkv]`` (``qkv``: fused weight,
     linear UE8M0 scales, query rank) in one small-M GEMM (replicated), ``wq_b`` with the query
-    norm on its input (SM100/SM103) and the query RoPE in its epilogue (this rank's heads), the
+    norm on its input (the SM100 family) and the query RoPE in its epilogue (this rank's heads), the
     fused window attention over this rank's heads, the grouped ``wo_a`` and the row-parallel
     ``wo_b``. The caller reduces the returned ``[G, block, hidden]`` partial across the TP group.
     ``block_tables`` and ``capacities`` describe managed pages. For a rolling window,
@@ -1349,7 +1496,12 @@ def dspark_attention_forward_tp(
     ``stage0`` supplies precomputed ``(q, draft_block)`` in place of projecting ``x``.
     When ``main_kv_written`` is true, the caller has already synchronized the history write.
     """
-    from ..modules.low_m_gemm import fp8_grouped_lowm, mxfp8_linear_scale, mxfp8_lowm_linear
+    from ..modules.low_m_gemm import (
+        fp8_grouped_lowm,
+        lowm_tiles,
+        mxfp8_linear_scale,
+        mxfp8_lowm_linear,
+    )
 
     g, block, _ = step.inverse_rope_freqs.shape[:3]
     rows = g * block
@@ -1396,7 +1548,7 @@ def dspark_attention_forward_tp(
         q_a, kv = _dspark_tp_qkv(x.reshape(rows, x.shape[-1]), qkv)
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            draft_block = cute_dsl_dspark_rmsnorm_rope_draft_block(
+            draft_block = _tp_draft_block(
                 kv.view(g, block, -1), kv_norm_w, step.block_rope_freqs, eps
             )
         side_inputs += (kv, step.block_rope_freqs)
@@ -1424,6 +1576,7 @@ def dspark_attention_forward_tp(
         block_tables, positions, valid_lengths, capacities = ring_attention_metadata
     else:
         positions, valid_lengths = start_pos, valid_len
+    early = _draft_early_release(rows)
     o = fused_dsv4_dspark_attention(
         q.view(g, block, attn.num_heads_tp, head_dim),
         draft_block,
@@ -1436,15 +1589,47 @@ def dspark_attention_forward_tp(
         step.inverse_rope_freqs,
         softmax_scale,
         pdl=True,
+        early_release=early,
     )
     groups, o_rank, group_k = attn.o_a_proj.shape
-    o_lora = fp8_grouped_lowm(
-        o.view(rows, groups * group_k),
-        attn.o_a_proj.view(groups * o_rank, group_k),
-        wo_a_scale,
-        o_rank,
+    o_flat = o.view(rows, groups * group_k)
+    # the engine's tile count for the small-M launches, as the query projections take it (the same bits)
+    o_tiles = lowm_tiles(groups * o_rank, rows, o_rank)
+    if groups == 1 and wo_a_scale.dtype == torch.uint8:
+        # one group is a plain projection: the batch-1 decode O-A kernel (`sm107_ll`) on SM107 at 5 or 6 rows
+        o_lora = mxfp8_lowm_linear(
+            o_flat,
+            attn.o_a_proj.view(o_rank, group_k),
+            wo_a_scale,
+            n_tiles=o_tiles,
+            sm107_ll=True,
+        )
+    else:
+        o_lora = fp8_grouped_lowm(
+            o_flat,
+            attn.o_a_proj.view(groups * o_rank, group_k),
+            wo_a_scale,
+            o_rank,
+            n_tiles=o_tiles,
+            prefix_chunks=(
+                _EARLY_OA_CHUNKS
+                if early and groups == 1 and (o_rank, group_k, o_tiles) == (1024, 4096, 2)
+                else 0
+            ),
+        )
+    if ob_allreduce is not None and ob_boundary_enabled(rows):
+        # the boundary's launch runs this wo_b with the low-M GEMM's bits, then reduces and finishes
+        deferred = defer_ob_projection(
+            o_lora, attn.o_b_proj.weight, mxfp8_linear_scale(attn.o_b_proj)
+        )
+        if deferred is not None:
+            return deferred
+    out = mxfp8_lowm_linear(
+        o_lora,
+        attn.o_b_proj.weight,
+        mxfp8_linear_scale(attn.o_b_proj),
+        n_tiles=lowm_tiles(attn.o_b_proj.weight.shape[0], rows),
     )
-    out = mxfp8_lowm_linear(o_lora, attn.o_b_proj.weight, mxfp8_linear_scale(attn.o_b_proj))
     return out.view(g, block, -1)
 
 
@@ -1576,9 +1761,11 @@ def is_full_vocab_head(head: LMHead, markov: VanillaMarkov) -> bool:
 
 
 class CompactTPArgmax:
-    """Cache BF16 Markov projection weights without changing fallback parameters."""
+    """Cache BF16 Markov projection weights without changing fallback parameters
+    (``mxfp8_head_copy=False``: the BF16 head as stored, no MXFP8 copy)."""
 
-    def __init__(self) -> None:
+    def __init__(self, mxfp8_head_copy: bool = True) -> None:
+        self._mxfp8_head_copy = mxfp8_head_copy
         self._warmed_shapes: set[tuple] = set()
         self._weight_key: tuple | None = None
         self._w1: torch.Tensor | None = None
@@ -1586,6 +1773,8 @@ class CompactTPArgmax:
         # Dedicated Lamport workspace of the fused Markov chain (``dspark_markov_chain``), set
         # by the draft model at load time for vocabulary-sharded heads; None keeps the loop.
         self.markov_workspace = None
+        # The TEP16 layout's 16-rank workspace over both replicas, set at load time; None keeps the replica's.
+        self.markov_replicas = None
         # Draft-only MXFP8 copy of this rank's head shard, the source of the base logits on
         # SM100/SM103: (head-weight key, E4M3 values, UE8M0 scales in the swizzled
         # layout of the tensor-core GEMM).
@@ -1599,6 +1788,10 @@ class CompactTPArgmax:
         # Instance-owned key workspace for fused K=1 add-base argmax (isolated from other streams).
         self._argmax_keys: torch.Tensor | None = None
         self._retired_argmax_keys: list[torch.Tensor] = []
+        # A target's one-launch Markov position (``set_markov_position_op``); None keeps the loop's two launches.
+        self.w2_argmax = None
+        # A target's persistent Markov block (``set_markov_chain_op``); None keeps the loop.
+        self.markov_chain = None
 
     def _ensure_argmax_keys(self, rows: int, device: torch.device) -> torch.Tensor:
         keys = self._argmax_keys
@@ -1626,6 +1819,18 @@ class CompactTPArgmax:
         if head.weight.is_cuda and self.supports_head(head):
             with torch.cuda.device(head.weight.device):
                 self._prepare_weights(head, markov)
+                ranks = _vocab_split(head)[1]
+                if ranks > 1 and head.bias is None:
+                    # The fused draft head + Markov chain's copy of the shard, before KV-cache sizing.
+                    from ..speculative.dspark_markov_chain import (
+                        prepare_markov_head,
+                        prepare_markov_head_replicas,
+                    )
+
+                    if self.markov_replicas is not None:
+                        prepare_markov_head_replicas(head.weight, self.markov_replicas)
+                    else:
+                        prepare_markov_head(head.weight, ranks)
 
     def prewarm_fused_k1(self, head: LMHead, max_rows: int) -> int:
         """Pre-compile reachable fused K=1 add-base argmax buckets up to ``max_rows`` rows."""
@@ -1698,7 +1903,8 @@ class CompactTPArgmax:
         from ..custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
 
         if (
-            IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+            self._mxfp8_head_copy
+            and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
             and get_sm_version() in (100, 103)
             and head.weight.shape[1] % 32 == 0
             and head.bias is None
@@ -1810,8 +2016,11 @@ class CompactTPArgmax:
                     "Compact DSpark TP argmax requires eager warmup for each graph shape"
                 )
             self._prepare_weights(head, markov)
-            if group is not None and self._head_fp8 is not None:
-                _, values, scales = self._head_fp8
+            # Without the MXFP8 copy the group head reads the BF16 head as stored.
+            if group is not None and (self._head_fp8 is not None or not self._mxfp8_head_copy):
+                values, scales = (
+                    (head.weight, None) if self._head_fp8 is None else self._head_fp8[1:]
+                )
                 tokens = group.propose(
                     normalized, bonus_tokens.long().contiguous(), values, scales, self._w1, self._w2
                 )
@@ -1904,7 +2113,58 @@ class CompactTPArgmax:
                             if not capturing:
                                 self._warmed_shapes.add(warmup_key)
                             return tokens.unsqueeze(1)
+            workspace = self.markov_workspace
+            if (
+                self._head_fp8 is None
+                and head.bias is None
+                and ranks > 1
+                and head.num_embeddings == ranks * head.out_features
+                and head.output_dtype in (None, torch.bfloat16)
+                and workspace is not None
+                and workspace.nranks == ranks
+                and workspace.rank == rank
+            ):
+                from ..speculative.dspark_markov_chain import (
+                    markov_head_fused,
+                    markov_head_replicas,
+                )
+
+                # The BF16 head GEMM and the whole chain in one launch; None alike on every rank where not served.
+                fused = markov_head_replicas(
+                    normalized,
+                    head.weight,
+                    self._w2,
+                    self._w1,
+                    bonus_tokens,
+                    rank * head.out_features,
+                    head.num_embeddings,
+                    self.markov_replicas,
+                    next_tokens=next_tokens,
+                )
+                if fused is None:
+                    fused = markov_head_fused(
+                        normalized,
+                        head.weight,
+                        self._w2,
+                        self._w1,
+                        bonus_tokens,
+                        rank * head.out_features,
+                        head.num_embeddings,
+                        workspace,
+                        next_tokens=next_tokens,
+                    )
+                if fused is not None:
+                    if next_tokens:
+                        tokens, self.next_new_tokens = fused
+                    else:
+                        tokens = fused
+                    if not capturing:
+                        self._warmed_shapes.add(warmup_key)
+                    return tokens
             base = self._fp8_head_logits(head, normalized)
+            if base is None and head.bias is None and _plain_bf16_head(head, normalized):
+                # The plain BF16 head GEMM on its pinned cuBLASLt algo where one applies (the same logits bits).
+                base = _draft_gemm_pinned(normalized, head.weight)
             if base is None:
                 # Keep the shared target head's gather_output behavior unchanged.
                 base = head.apply_linear(normalized, head.bias)
@@ -1956,17 +2216,39 @@ class CompactTPArgmax:
                     if not capturing:
                         self._warmed_shapes.add(warmup_key)
                     return tokens
+            # The target's persistent Markov block (``markov_chain``): all positions in one launch, unsharded heads.
+            chain = (
+                self.markov_chain if ranks == 1 and offset == 0 and local_vocab == vocab else None
+            )
+            if chain is not None:
+                base3 = base.view(batch, block_size, local_vocab) if base.is_contiguous() else None
+                bonus64 = bonus_tokens.long()
+                if base3 is not None and chain.takes(base3, self._w2, self._w1, bonus64):
+                    tokens = chain(base3, self._w2, self._w1, bonus64)
+                    if not capturing:
+                        self._warmed_shapes.add(warmup_key)
+                    return tokens
             parts = -(-local_vocab // tp_argmax.WORDS_PER_PART)
             previous = bonus_tokens.long()
             latent = torch.empty(
                 (batch, markov.markov_rank), device=base.device, dtype=torch.bfloat16
             )
             tp_argmax.masked_embedding(previous, self._w1, latent)
+            # The target's one-launch position (``w2_argmax``), unsharded heads only: its part count follows the local
+            # batch, so sharded ranks with different batches would gather unequal packets.
+            w2_argmax = self.w2_argmax if ranks == 1 else None
+            if w2_argmax is not None and not w2_argmax.takes(latent, self._w2, base[:, 0]):
+                w2_argmax = None
+            if w2_argmax is not None:
+                parts = w2_argmax.parts(batch, base.device)
             sampled = []
             for step in range(block_size):
-                bias = F.linear(latent, self._w2)
                 packet = torch.empty((batch, parts, 2), device=base.device, dtype=torch.float32)
-                tp_argmax.local_candidates(base[:, step], bias, offset, vocab, packet)
+                if w2_argmax is not None:
+                    w2_argmax(latent, self._w2, base[:, step], offset, vocab, packet)
+                else:
+                    bias = F.linear(latent, self._w2)
+                    tp_argmax.local_candidates(base[:, step], bias, offset, vocab, packet)
                 # Rank-major output avoids a post-collective column concatenation.
                 gathered = packet if ranks == 1 else allgather(packet, head.mapping, dim=0)
                 previous = torch.empty((batch,), device=base.device, dtype=torch.int64)
@@ -2460,6 +2742,26 @@ def _private_allreduce(template: nn.Module, rows: int, hidden: int) -> Optional[
 # target's position_ids.
 
 
+def _new_side_stream(avoid: tuple) -> Optional[torch.cuda.Stream]:
+    """A CUDA stream no other code uses: a new non-blocking stream (cuda-python), else a pooled torch stream distinct
+    from ``avoid`` and the current stream; None when neither is possible. Called at load, never in a capture."""
+    from cuda.bindings import runtime as _rt
+
+    dev = torch.cuda.current_device()
+    err, h = _rt.cudaStreamCreateWithFlags(_rt.cudaStreamNonBlocking)
+    if int(err) == 0:
+        return torch.cuda.ExternalStream(int(h), device=dev)
+    handles = {int(x.cuda_stream) for x in avoid if x is not None} | {
+        int(torch.cuda.current_stream().cuda_stream)
+    }
+    for _ in range(64):
+        c = torch.cuda.Stream(device=dev)
+        if int(c.cuda_stream) not in handles:
+            return c
+    logger.warning("DSpark draft: no draft-only CUDA stream; the draft keeps the shared one")
+    return None
+
+
 class DSv4DSparkDraftModel(nn.Module):
     """The ``n_mtp_layers``-stage DSpark draft stacked on a DeepSeek-V4 target.
 
@@ -2478,6 +2780,14 @@ class DSv4DSparkDraftModel(nn.Module):
     _tp_attention_ready = False
     # Set from the target's generation capture plan when the draft is built.
     captures_batch_one_graph = False
+    # Set when the draft is built: a batch-one graph and an executor batch of one request.
+    serves_batch_one_only = False
+    # Set by _prepare_ffn_coeff_stream: the stream of the one-request TP stages' FFN coefficients.
+    _draft_ffn_coeff_stream: Optional[torch.cuda.Stream] = None
+    # The batch-one Markov bias table (prepare_markov_table).
+    _markov_table: "MarkovTable | None" = None
+    # Whether the deployment builds that table: the same on every rank, also where it does not fit.
+    _markov_table_requested = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
     _backfill_wkv_fp8: Optional[tuple] = None
     _main_proj_shard: Optional[tuple] = None
@@ -2496,6 +2806,7 @@ class DSv4DSparkDraftModel(nn.Module):
         num_stages: Optional[int] = None,
         block_size: Optional[int] = None,
         draft_moe_selection: Optional[MoESelection] = None,
+        mxfp8_head_copy: bool = True,
     ):
         super().__init__()
         config = model_config.pretrained_config
@@ -2580,7 +2891,17 @@ class DSv4DSparkDraftModel(nn.Module):
         # Shared with target; wired by the spec wrapper after construction.
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
-        self._compact_tp_argmax = CompactTPArgmax()
+        self._compact_tp_argmax = CompactTPArgmax(mxfp8_head_copy=mxfp8_head_copy)
+        # The attention-TP draft's own side streams for its mHC coefficients and its MoE's shared expert
+        # (`_prepare_draft_streams`, at load); None: the streams the target layers share.
+        self._draft_coeff_stream: Optional[torch.cuda.Stream] = None
+        self._draft_aux_stream: Optional[torch.cuda.Stream] = None
+        # The draft MoE's Lamport FC2 state (`_draft_lamport_setup`, at load); None: its FC2 rows are its own.
+        self._draft_lamport: Optional[_DraftLamport] = None
+        # A target's small-M BF16 projection op for wq_b and the grouped wo_a (``set_projection_gemm_op``); None: stock.
+        self._projection_gemm = None
+        # Rows up to which the FFN tail adds the MoE pair inside its post update (``set_pair_post_max_rows``).
+        self._pair_post_max_rows = _PAIR_POST_MAX_ROWS
 
         # Scalar attention params for the captured-context draft attention. These
         # are the dense (compress_ratio == 0) DSparkAttention constants — see the
@@ -2644,6 +2965,12 @@ class DSv4DSparkDraftModel(nn.Module):
             self._compact_tp_argmax.markov_workspace = allocate_markov_workspace(
                 self.model_config.mapping
             )
+            # The TEP16 layout's 16-rank workspace over both replicas (collective; None elsewhere).
+            from ..speculative.dspark_markov_chain import allocate_markov_replicas
+
+            self._compact_tp_argmax.markov_replicas = allocate_markov_replicas(
+                self.model_config.mapping
+            )
         if (
             self.uses_lagged_pre
             and self._compact_tp_argmax.group is None
@@ -2663,13 +2990,47 @@ class DSv4DSparkDraftModel(nn.Module):
                 # The deferred MoE boundaries use the stage's all-reduce workspace: resolve it
                 # now rather than during graph capture.
                 stage._mhc_fused_allreduce()
+            if self._draft_lamport is None:
+                self._draft_lamport = _draft_lamport_setup(self.mtp_layers)
         self._prepare_tp_attention()
+        self._prepare_draft_streams()
+        self._prepare_ffn_coeff_stream()
         if weights is None:
             return
         if self._use_bf16_linear:
             self._bind_bf16_attn_projections(weights)
         else:
             self._bind_attn_projections()
+
+    def prepare_markov_table(self) -> None:
+        """Build the Markov bias table of a batch-one deployment after load, so that KV-cache
+        sizing sees it; a second call rebuilds it in place."""
+        # The table spends KV-cache capacity, which only a batch-one deployment can spare.
+        if (
+            self._stage0_disabled_for_refit
+            or not self.uses_lagged_pre
+            or not self.serves_batch_one_only
+            or self.model_config.mapping.enable_attention_dp
+        ):
+            return
+        head = self.mtp_layers[-1].markov_head
+        if type(head) is not VanillaMarkov:
+            return
+        from ..speculative.dspark_markov_logits import prepare_markov_table
+
+        self._markov_table_requested = True
+        self._markov_table = prepare_markov_table(
+            head.markov_w1.weight, head.markov_w2.weight, self._markov_table
+        )
+        if self._markov_table is None:
+            logger.warning("[DSpark] Markov table unavailable; computing the biases live.")
+        else:
+            bias = self._markov_table.bias
+            logger.info(
+                f"[DSpark] Markov table ready: {tuple(bias.shape)} {bias.dtype}, "
+                f"{bias.nbytes / 2**30:.2f} GiB, sample rows checked"
+                + (", merged SM103 chain" if self._markov_table.merged else "")
+            )
 
     def prepare_greedy_proposals(self) -> None:
         """Build the greedy proposal path's weights from the shared target head, the MXFP8 head copy
@@ -2689,6 +3050,71 @@ class DSv4DSparkDraftModel(nn.Module):
             return self._compact_tp_argmax.prewarm_fused_k1(self.lm_head, max_rows)
         return 0
 
+    def _prepare_draft_streams(self) -> None:
+        """Give a V4.1 draft its own side streams for mHC coefficients and the shared expert under attention TP on
+        SM107, so its captures don't queue behind the target's last layer on the shared streams."""
+        if (
+            not self.uses_lagged_pre
+            or self.model_config.mapping.enable_attention_dp
+            or self._draft_coeff_stream is not None
+            or get_sm_version() != 107
+        ):
+            return
+        for stage in self.mtp_layers:
+            if stage._mhc_coeff_stream is None or not isinstance(stage.mlp, DeepseekV4MoE):
+                return
+        stage = self.mtp_layers[0]
+        self._draft_coeff_stream = _new_side_stream((stage._mhc_coeff_stream, stage.mlp.aux_stream))
+        self._draft_aux_stream = _new_side_stream(
+            (stage.mlp.aux_stream, stage._mhc_coeff_stream, self._draft_coeff_stream)
+        )
+        if self._draft_aux_stream is not None:
+            for stage in self.mtp_layers:
+                stage.mlp.aux_stream = self._draft_aux_stream
+        logger.info(
+            "DSpark draft: mHC coefficients on "
+            + (
+                "a draft-only stream"
+                if self._draft_coeff_stream is not None
+                else "the shared stream"
+            )
+            + ", MoE shared expert on "
+            + ("a draft-only stream" if self._draft_aux_stream is not None else "the shared stream")
+        )
+
+    def _coeff_stream(self, stage) -> Optional[torch.cuda.Stream]:
+        """The stream of ``stage``'s mHC coefficients: the draft's own (`_prepare_draft_streams`), else the shared."""
+        if stage._mhc_coeff_stream is None or self._draft_coeff_stream is None:
+            return stage._mhc_coeff_stream
+        return self._draft_coeff_stream
+
+    def _prepare_ffn_coeff_stream(self) -> None:
+        """On SM103, a draft that serves one request at a time computes its attention-TP stages' FFN coefficients on
+        a private stream at the decode graphs' priority, apart from the coefficient stream it shares with the target."""
+        self._draft_ffn_coeff_stream = None
+        if not (
+            self.serves_batch_one_only
+            and self._tp_attention_ready
+            and get_sm_version() == 103
+            and all(stage._mhc_coeff_stream is not None for stage in self.mtp_layers)
+        ):
+            return
+        priority = decode_stream_priority(self.model_config.max_num_tokens)
+        self._draft_ffn_coeff_stream = private_stream(
+            torch.cuda.current_device(), "dspark_ffn_coeff", priority=priority
+        )
+        logger.info(
+            f"[DSpark] one-request draft FFN coefficients on a private stream, priority {priority}"
+        )
+
+    def _ffn_coeff_stream(
+        self, stage: DSv4DSparkBlock, rows: int, deferred_tp: bool
+    ) -> Optional[torch.cuda.Stream]:
+        """The stream of ``stage``'s FFN coefficients for a step of ``rows`` rows."""
+        if self._draft_ffn_coeff_stream is not None and rows == self.block_size and deferred_tp:
+            return self._draft_ffn_coeff_stream
+        return self._coeff_stream(stage)
+
     def _prepare_tp_attention(self) -> None:
         """Ready every stage's attention module for :func:`dspark_attention_forward_tp`.
 
@@ -2702,6 +3128,7 @@ class DSv4DSparkDraftModel(nn.Module):
         """
         from ..modules.low_m_gemm import lowm_fp8_supported, mxfp8_linear_scale
 
+        refit = self._tp_attention_ready
         self._tp_attention_ready = False
         if not self.uses_lagged_pre or not IS_CUTLASS_DSL_AVAILABLE or not lowm_fp8_supported():
             return
@@ -2731,28 +3158,40 @@ class DSv4DSparkDraftModel(nn.Module):
                 )
             ):
                 return
-            fused_scale = torch.cat((mxfp8_linear_scale(attn.wq_a), mxfp8_linear_scale(attn.wkv)))
+            # Captured TP steps read these linear scales, not the swizzled parameters.
+            fused_scale = torch.cat(
+                (mxfp8_linear_scale(attn.wq_a), mxfp8_linear_scale(attn.wkv)),
+                out=stage._dspark_tp_qkv[1] if refit else None,
+            )
             mxfp8_linear_scale(attn.wq_b)
             mxfp8_linear_scale(attn.o_b_proj)
             stage._dspark_tp_qkv = (fused_weight, fused_scale, attn.wq_a.weight.shape[0])
             groups, o_rank, group_k = attn.o_a_proj.shape
             # 128x128-block FP32 scales, or each group's swizzled 32-column UE8M0 scales.
-            stage._dspark_tp_wo_a_scale = (
-                attn.o_a_proj_scale.view(groups * o_rank // 128, group_k // 128)
-                if attn._o_a_fp8_block128
-                else unswizzle_sf(attn.o_a_proj_scale, o_rank, group_k, 32)
-            )
+            if attn._o_a_fp8_block128:
+                stage._dspark_tp_wo_a_scale = attn.o_a_proj_scale.view(
+                    groups * o_rank // 128, group_k // 128
+                )
+            else:
+                rows = unswizzle_sf(attn.o_a_proj_scale, o_rank, group_k, 32)
+                if refit:
+                    stage._dspark_tp_wo_a_scale.copy_(rows)
+                else:
+                    stage._dspark_tp_wo_a_scale = rows
             has_fused_allreduce &= stage._mhc_fused_allreduce() is not None
         device = self.mtp_layers[0].input_layernorm.weight.device
-        self._tp_row_positions = torch.arange(_TP_ATTN_ROW_LIMIT, dtype=torch.int32, device=device)
+        if not refit:
+            self._tp_row_positions = torch.arange(
+                _TP_ATTN_ROW_LIMIT, dtype=torch.int32, device=device
+            )
         self._tp_attention_ready = True
         if (
             self._stage0_table is None
             and self._stage0_ready is None
             and not self._stage0_disabled_for_refit
             and has_fused_allreduce
-            and _stage0_table_enabled()
-            and get_sm_version() in (100, 103)
+            and _stage0_table_enabled(self.serves_batch_one_only)
+            and is_sm_100f(get_sm_version())
             and self.captures_batch_one_graph
             and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)
             and all(stage._mhc_coeff_stream is not None for stage in self.mtp_layers)
@@ -2772,13 +3211,15 @@ class DSv4DSparkDraftModel(nn.Module):
             )
 
     def disable_stage0_table_for_refit(self, retire_graphs: Callable[[], None] | None) -> None:
-        """Disable the token table before refit can overwrite its source weights.
+        """Disable the token and Markov tables before refit can overwrite their source weights.
 
         Graphs that captured the gather must be retired. Check for a table that
         was allocated even if validation then rejected it on this TP rank.
         """
         if self._stage0_disabled_for_refit or (
-            self._stage0_table is None and self._stage0_ready is None
+            self._stage0_table is None
+            and self._stage0_ready is None
+            and not self._markov_table_requested
         ):
             return
         torch.cuda.synchronize()
@@ -2786,6 +3227,7 @@ class DSv4DSparkDraftModel(nn.Module):
             retire_graphs()
         self._stage0_disabled_for_refit = True
         self._stage0_table, self._stage0_ready = None, False
+        self._markov_table = None
 
     def _tp_attention_step(
         self,
@@ -2842,7 +3284,7 @@ class DSv4DSparkDraftModel(nn.Module):
             table is None
             or gens != 1
             or not self._tp_attention_ready
-            or get_sm_version() not in (100, 103)
+            or not is_sm_100f(get_sm_version())
             or not self._fuses_moe_boundary(rows)
             or self.embed_tokens is None
             or self.embed_tokens.tp_size != 1
@@ -2886,7 +3328,7 @@ class DSv4DSparkDraftModel(nn.Module):
         them: ``(pre, post, comb, done event)``."""
         fork, done = stage._mhc_attn_events
         fork.record()
-        with torch.cuda.stream(stage._mhc_coeff_stream):
+        with torch.cuda.stream(self._coeff_stream(stage)):
             fork.wait()
             pre, post, comb = stage.hc_attn.lagged_coefficients(
                 residual.reshape(-1, residual.shape[-2], residual.shape[-1])
@@ -2901,7 +3343,7 @@ class DSv4DSparkDraftModel(nn.Module):
         """Dequantize a block-scaled FP8 checkpoint weight to BF16."""
         weight = weight_fp8.float()
         output_features, input_features = weight.shape
-        scale = scale.float()
+        scale = block_scale_values(scale)
         scale = scale.repeat_interleave(block, 0)[:output_features]
         scale = scale.repeat_interleave(block, 1)[:, :input_features]
         return (weight * scale).to(torch.bfloat16)
@@ -2916,8 +3358,6 @@ class DSv4DSparkDraftModel(nn.Module):
         """
         from ..modules.low_m_gemm import lowm_fp8_supported
 
-        self._backfill_wkv_fp8 = None
-        self._main_proj_shard = None
         block = self.checkpoint_fp8_block_size
         if (
             not self.uses_lagged_pre
@@ -2927,9 +3367,19 @@ class DSv4DSparkDraftModel(nn.Module):
             or src["mtp.0.attn.wkv.weight"].dtype != torch.float8_e4m3fn
             or src["mtp.0.attn.wkv.weight"].shape[1] % block
         ):
+            if self._backfill_wkv_fp8 is not None or self._main_proj_shard is not None:
+                raise ValueError("DSpark refit changed the FP8 projection layout")
             return
         dev = self._backfill_wkv_weight.device
+        previous = self._main_proj_shard
+        self._main_proj_shard = None
         self._cache_main_proj_shard(src, block, dev)
+        if previous is not None:
+            if self._main_proj_shard is None or self._main_proj_shard[2:] != previous[2:]:
+                raise ValueError("DSpark refit changed the main projection shard")
+            previous[0].copy_(self._main_proj_shard[0])
+            previous[1].copy_(self._main_proj_shard[1])
+            self._main_proj_shard = previous
 
         def native(key: str) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
             weight = src[f"{key}.weight"].to(dev)
@@ -2938,10 +3388,13 @@ class DSv4DSparkDraftModel(nn.Module):
 
         wkv = [native(f"mtp.{s}.attn.wkv") for s in range(len(self.mtp_layers))]
         if all(sc is not None for _, sc in wkv):
+            cached = self._backfill_wkv_fp8
             self._backfill_wkv_fp8 = (
-                torch.cat([w for w, _ in wkv]),
-                torch.cat([sc for _, sc in wkv]),
+                torch.cat([w for w, _ in wkv], out=cached[0] if cached else None),
+                torch.cat([sc for _, sc in wkv], out=cached[1] if cached else None),
             )
+        elif self._backfill_wkv_fp8 is not None:
+            raise ValueError("DSpark refit requires exact UE8M0 KV scales")
         if self._main_proj_shard is not None and self.prep_fork_allreduce is None:
             # Collective over the TP group; every rank loads in step.
             self.prep_fork_allreduce = _private_allreduce(
@@ -3094,27 +3547,31 @@ class DSv4DSparkDraftModel(nn.Module):
         all-reduce, and the back-fill ``wkv`` of each request's first ``W - 1`` rows (its
         intermediate rows; :meth:`write_context_windows_batched` takes it as ``kv``), or of all
         ``W`` rows with ``all_rows``."""
-        from ..modules.low_m_gemm import mxfp8_lowm_linear
+        from ..modules.low_m_gemm import lowm_tiles, mxfp8_lowm_linear
 
-        main_x = self.project_captured_rows(captured, rows, all_reduce=self.prep_fork_allreduce)
         gens, width = rows.shape
         width -= 0 if all_rows else 1
+        main_x = self.project_captured_rows(captured, rows, all_reduce=self.prep_fork_allreduce)
         weight, scale = self._backfill_wkv_fp8
         interim = main_x[:, :width].reshape(gens * width, -1)
-        kv = mxfp8_lowm_linear(interim, weight, scale).view(gens, width, -1)
+        # SM107: the draft projections' tile count (swapped operands, half the CTAs next to the target's last layer)
+        tiles = lowm_tiles(weight.shape[0], interim.shape[0]) if get_sm_version() == 107 else 1
+        kv = mxfp8_lowm_linear(interim, weight, scale, n_tiles=tiles).view(gens, width, -1)
         return main_x, kv
 
     def _pack_backfill_wkv_weights(self) -> None:
         """Share one loaded projection, and stack the K/V norms, across the backfill stages."""
         weights = [stage._dspark_attn["wkv"] for stage in self.mtp_layers]
-        packed = torch.cat(weights, dim=0)
-        # Stage attention and backfill share storage.
-        for stage, weight in zip(self.mtp_layers, packed.split(weights[0].shape[0], dim=0)):
-            stage._dspark_attn["wkv"] = weight
-        self._backfill_wkv_weight = packed
+        self._backfill_wkv_weight = torch.cat(weights, dim=0, out=self._backfill_wkv_weight)
         self._backfill_kv_norm_weight = torch.stack(
-            [stage._dspark_attn["kv_norm_w"] for stage in self.mtp_layers]
+            [stage._dspark_attn["kv_norm_w"] for stage in self.mtp_layers],
+            out=self._backfill_kv_norm_weight,
         )
+        # Stage attention and backfill share storage.
+        views = self._backfill_wkv_weight.split(weights[0].shape[0], dim=0)
+        for stage, weight, norm in zip(self.mtp_layers, views, self._backfill_kv_norm_weight):
+            stage._dspark_attn["wkv"] = weight
+            stage._dspark_attn["kv_norm_w"] = norm
 
     def _dspark_freqs_table(self, device: torch.device) -> torch.Tensor:
         """Return the plain-RoPE table cached for ``(device, cap)``.
@@ -3413,14 +3870,7 @@ class DSv4DSparkDraftModel(nn.Module):
             return
         rd = int(self._attn_params["rope_head_dim"])
         eps = float(self._attn_params["eps"])
-        if (
-            IS_CUTLASS_DSL_AVAILABLE
-            and _get_dspark_arch_str() is not None
-            and self._attn_params["head_dim"] == 512
-            and rd == 64
-            and pools[0].shape[-2] in (128, 256)
-            and self._backfill_kv_norm_weight is not None
-        ):
+        if self._backfills_paged_kv(pools):
             if kv is None:
                 if main_x is None:
                     main_x = self.project_captured(main_hidden)
@@ -3451,6 +3901,18 @@ class DSv4DSparkDraftModel(nn.Module):
             )
             values = _rope_last_dims_batched(_rmsnorm(projected, a["kv_norm_w"], eps), rd, freqs)
             write_dspark_context(values, positions, mask, pool[:, 0, 0], block_tables, capacities)
+
+    def _backfills_paged_kv(self, pools: tuple[torch.Tensor, ...]) -> bool:
+        """Whether :meth:`write_context_pages` writes through the paged back-fill kernel, which takes
+        every stage's ``wkv`` from :meth:`_project_backfill_kv`."""
+        return (
+            IS_CUTLASS_DSL_AVAILABLE
+            and _get_dspark_arch_str() is not None
+            and self._attn_params["head_dim"] == 512
+            and int(self._attn_params["rope_head_dim"]) == 64
+            and pools[0].shape[-2] in (128, 256)
+            and self._backfill_kv_norm_weight is not None
+        )
 
     def project_captured(self, main_hidden: torch.Tensor) -> torch.Tensor:
         """``main_norm(main_proj(main_hidden))``: the stage-0 projection of captured rows."""
@@ -3722,7 +4184,7 @@ class DSv4DSparkDraftModel(nn.Module):
                     pre_mix,
                     stage.input_layernorm.weight,
                     stage.input_layernorm.variance_epsilon,
-                    coeff_stream=stage._mhc_coeff_stream,
+                    coeff_stream=self._coeff_stream(stage),
                     events=stage._mhc_attn_events,
                     allreduce=entry_allreduce,
                 )
@@ -3794,6 +4256,8 @@ class DSv4DSparkDraftModel(nn.Module):
                 capacities=page_capacities,
                 main_kv_written=main_kv_written,
                 stage0=None if stage0 is None else stage0[:2],
+                # the split boundary's workspace, which then takes this stage's wo_b into its launch
+                ob_allreduce=stage._mhc_fused_allreduce() if split else None,
             )
             if split:
                 attn_allreduce = stage._mhc_fused_allreduce()
@@ -3819,6 +4283,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 capacities=page_capacities,
                 rope_metadata=rope_metadata,
                 mxfp8=getattr(stage, "_dspark_attn_mxfp8", None),
+                projection_gemm=self._projection_gemm,
                 **stage._dspark_attn,
                 **self._attn_params,
             )
@@ -3831,6 +4296,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 kv_cache,
                 freqs_cis=freqs_cis,
                 persist=persist,
+                projection_gemm=self._projection_gemm,
                 **stage._dspark_attn,
                 **self._attn_params,
             )
@@ -3846,7 +4312,9 @@ class DSv4DSparkDraftModel(nn.Module):
                     attn_pre,
                     stage.post_attention_layernorm.weight,
                     stage.post_attention_layernorm.variance_epsilon,
-                    coeff_stream=stage._mhc_coeff_stream,
+                    coeff_stream=self._ffn_coeff_stream(
+                        stage, T * block, defer_out and tp_step is not None
+                    ),
                     events=stage._mhc_ffn_events,
                     allreduce=attn_allreduce,
                 )
@@ -3912,18 +4380,37 @@ class DSv4DSparkDraftModel(nn.Module):
         # A non-split entry or final head needs the backend's fused top-k reduction.
         local_fold = local and split and next_split
         unfinalized = defer_out and not local and _moe_finalizes_in_boundary(stage.mlp)
-        moe_out = stage.mlp(
-            layer_input.reshape(num_tokens, hidden),
-            input_ids=moe_input_ids,
-            all_rank_num_tokens=moe_all_rank_num_tokens,
-            final_all_reduce_params=AllReduceParams(
-                enable_allreduce=moe_enable_allreduce and not defer_out
-            ),
-            do_finalize=not unfinalized,
-            **({"defer_moe_fold": True} if local_fold else {}),
+        # SM107, at most 8 rows: the routed part on the fused router launch + the CuTe pair (None: the module runs)
+        cute_moe = (
+            _draft_moe_cute_partial(
+                stage.mlp, layer_input.reshape(num_tokens, hidden), self._draft_lamport
+            )
+            if unfinalized and moe_enable_allreduce
+            else None
         )
+        # Attention DP on SM107: the post update below adds the MoE's (shared, routed) pair (`MoeSharedAdd`).
+        pair_post = (
+            not defer_out
+            and not moe_enable_allreduce
+            and get_sm_version() == 107
+            and 0 < num_tokens <= self._pair_post_max_rows
+        )
+        moe_fold = True if local_fold else ("shared_add" if pair_post else False)
+        if cute_moe is None:
+            moe_out = stage.mlp(
+                layer_input.reshape(num_tokens, hidden),
+                input_ids=moe_input_ids,
+                all_rank_num_tokens=moe_all_rank_num_tokens,
+                final_all_reduce_params=AllReduceParams(
+                    enable_allreduce=moe_enable_allreduce and not defer_out
+                ),
+                do_finalize=not unfinalized,
+                **({"defer_moe_fold": moe_fold} if moe_fold else {}),
+            )
         if defer_out:
-            if unfinalized:
+            if cute_moe is not None:
+                moe_out = cute_moe
+            elif unfinalized:
                 # The boundary sums the expert rows and the shared output in FP32 and rounds once.
                 shared, fc2, scales, perm = moe_out
                 moe_out = MoeUnfinalized(
@@ -3946,9 +4433,18 @@ class DSv4DSparkDraftModel(nn.Module):
                     stage._mhc_fused_allreduce() if moe_enable_allreduce else None,
                 ),
             )
-        moe_out = moe_out.reshape(T, block, hidden)
         if ffn_coeff_event is not None:
             torch.cuda.current_stream().wait_event(ffn_coeff_event)
+        if isinstance(moe_out, MoeSharedAdd):
+            hc = stage.hc_ffn.mult
+            h = mhc_post_update(
+                moe_out,
+                residual.reshape(num_tokens, hc, hidden),
+                post_mix.reshape(num_tokens, hc),
+                comb_mix.reshape(num_tokens, hc, hc),
+            ).view(T, block, hc, hidden)
+            return (h, ffn_pre) if pre_mix is not None else h
+        moe_out = moe_out.reshape(T, block, hidden)
         h = stage.hc_ffn.post_mapping(
             x=moe_out, residual=residual, post_layer_mix=post_mix, comb_res_mix=comb_mix
         )
@@ -4456,6 +4952,26 @@ class DSv4DSparkDraftModel(nn.Module):
                 return compact, None
         confidence_hidden = h if return_confidence and last.confidence_head is not None else None
         base_logits = self.lm_head(normalized)
+        if (
+            self.uses_lagged_pre
+            and return_logits
+            and not return_confidence
+            and temperature <= 0.0
+            and type(last.markov_head) is VanillaMarkov
+            and not torch.is_grad_enabled()
+        ):
+            from ..speculative.dspark_markov_logits import try_markov_logits
+
+            fused = try_markov_logits(
+                base_logits,
+                bonus_token_ids,
+                last.markov_head.markov_w1.weight,
+                last.markov_head.markov_w2.weight,
+                table=self._markov_table,
+            )
+            if fused is not None:
+                tokens, corrected = fused
+                return tokens, None, corrected
         proposal_hidden = normalized if self.confidence_uses_normalized_hidden else h
         return dspark_propose(
             base_logits,
@@ -4491,9 +5007,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 return self._block_dequant(weight, scale, block=self.checkpoint_fp8_block_size)
 
             stage._dspark_context_wkv_slice = None
-            stage._dspark_attn = _DSparkAttentionWeights(
+            attn = _DSparkAttentionWeights(
                 wq_a=dequant("wq_a"),
-                q_norm_w=weights[f"{prefix}q_norm.weight"].to(device=device, dtype=torch.bfloat16),
+                q_norm_w=weights[f"{prefix}q_norm.weight"].to(
+                    device=device, dtype=torch.bfloat16, copy=True
+                ),
                 wq_b=dequant("wq_b"),
                 wkv=dequant("wkv"),
                 kv_norm_w=weights[f"{prefix}kv_norm.weight"].to(
@@ -4501,7 +5019,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 ),
                 wo_a=dequant("wo_a"),
                 wo_b=dequant("wo_b"),
-                attn_sink=weights[f"{prefix}attn_sink"].to(device=device, dtype=torch.float32),
+                attn_sink=weights[f"{prefix}attn_sink"].to(
+                    device=device, dtype=torch.float32, copy=True
+                ),
                 qkv_proj=None,
                 o_a_proj=None,
                 o_a_scale=None,
@@ -4510,6 +5030,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 use_fused_qkv_input_projection=False,
                 use_fused_q_input_projection=False,
             )
+            if self._backfill_wkv_weight is not None:
+                # The stacked KV tensors below own the remaining two views.
+                for key in ("wq_a", "q_norm_w", "wq_b", "wo_a", "wo_b", "attn_sink"):
+                    attn[key] = stage._dspark_attn[key].copy_(attn[key])
+            stage._dspark_attn = attn
         self._context_wkv_fp8 = None
         self._pack_backfill_wkv_weights()
         self._cache_fp8_prep_weights(weights)
@@ -4724,8 +5249,31 @@ class DSv4DSparkForCausalLM(nn.Module):
     def prepare_greedy_proposals(self):
         return self.dspark_model.prepare_greedy_proposals()
 
+    def prepare_markov_table(self) -> None:
+        return self.dspark_model.prepare_markov_table()
+
     def prewarm_greedy_proposals(self, max_rows: int) -> int:
         return self.dspark_model.prewarm_greedy_proposals(max_rows)
+
+    def set_markov_position_op(self, op) -> None:
+        """Hand the greedy proposal loop a target's one-launch Markov position (``CompactTPArgmax.w2_argmax``), or
+        None for the loop's two launches. Load time, before the first draft step."""
+        self.dspark_model._compact_tp_argmax.w2_argmax = op
+
+    def set_markov_chain_op(self, op) -> None:
+        """Hand the greedy proposal loop a target's persistent Markov block (``CompactTPArgmax.markov_chain``: every
+        position in one launch, the loop's ids), or None for the loop. Load time, before the first draft step."""
+        self.dspark_model._compact_tp_argmax.markov_chain = op
+
+    def set_projection_gemm_op(self, op) -> None:
+        """Hand the draft's attention projections (wq_b, the grouped wo_a) a target's small-M BF16 GEMM op, or None
+        for the stock calls. Load time, before the first draft step."""
+        self.dspark_model._projection_gemm = op
+
+    def set_pair_post_max_rows(self, rows: int) -> None:
+        """Rows up to which an SM107 attention-DP draft stage adds its MoE pair inside the FFN boundary's post update
+        (the same bits). Load time, before the first draft step."""
+        self.dspark_model._pair_post_max_rows = int(rows)
 
     def forks_backfill(self, captured, num_gens, width):
         return self.dspark_model.forks_backfill(captured, num_gens, width)
@@ -6676,6 +7224,9 @@ def _build_dspark_draft(model_config, draft_config, lm_head, model):
             not draft_kwargs.get("is_context_worker", False)
             and 1 in model_config.cuda_graph_batch_sizes
         )
+        draft.dspark_model.serves_batch_one_only = (
+            draft.dspark_model.captures_batch_one_graph and model_config.max_batch_size == 1
+        )
         return draft
 
     # Dispatch on the attention shape, not on model_type: the block decode is
@@ -6747,14 +7298,114 @@ __all__ = [
 ]
 
 
+#: cuBLASLt configs (``CublasLtBf16GemmRunner`` ids) for the DSpark draft's BF16 GEMMs on SM107 by weight ``(n, k)``:
+#: ``(min_rows, max_rows, ids)``, all split-K 1 so the outputs are F.linear's bits; other rows keep F.linear.
+_DRAFT_GEMM_PINS = {
+    # The shared target LM head (vocab 129280, hidden 5120); 128x320 needs a third row tile past 640 rows.
+    (129280, 5120): (
+        # 128x320, cluster 1x2
+        (561, 640, (66, 176, 35, 1, 0, 0, 0, 5, 0)),
+        # 192x192, cluster 1x2
+        (705, 768, (66, 209, 35, 1, 0, 0, 0, 5, 0)),
+    ),
+    # wo_b (hidden 5120 from the 8 x 1024 O-LoRA rows): 160x128, cluster 1x2
+    (5120, 8192): ((705, 768, (66, 30, 35, 1, 0, 0, 0, 5, 0)),),
+}
+
+
+@lru_cache(maxsize=1)
+def _draft_gemm_runner():
+    """The cuBLASLt runner of ``_DRAFT_GEMM_PINS`` on SM107 where the build carries it, else None (decided once)."""
+    if get_sm_version() != 107:
+        return None
+    try:
+        return torch.classes.trtllm.CublasLtBf16GemmRunner()
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _draft_gemm_pinned(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` (``x [..., k]`` BF16) on the pinned cuBLASLt algo of its row band, or None (no pin applies)."""
+    if weight.dim() != 2 or x.dim() < 2 or x.shape[-1] != weight.shape[1]:
+        return None
+    n, k = weight.shape
+    bands = _DRAFT_GEMM_PINS.get((n, k))
+    if bands is None:
+        return None
+    rows = x.numel() // k
+    ids = next((ids for lo, hi, ids in bands if lo <= rows <= hi), None)
+    if ids is None:
+        return None
+    runner = _draft_gemm_runner()
+    if runner is None:
+        return None
+    flat = x.reshape(rows, k)
+    if not (
+        flat.is_cuda
+        and weight.is_cuda
+        and flat.dtype == weight.dtype == torch.bfloat16
+        and flat.stride(-1) == weight.stride(-1) == 1
+        and flat.stride(0) == k
+        and weight.stride(0) == k
+        # cuBLASLt's algo lists assume 256-byte aligned operands.
+        and flat.data_ptr() % 256 == 0
+        and weight.data_ptr() % 256 == 0
+    ):
+        return None
+    out = flat.new_empty((rows, n))
+    runner.run_gemm(flat, weight, out, [0, *ids])
+    return out.view(*x.shape[:-1], n)
+
+
+def _plain_bf16_head(head: LMHead, rows: torch.Tensor) -> bool:
+    """Whether ``head.apply_linear(rows)`` is the plain BF16 ``F.linear`` (one cuBLAS GEMM, FP32 accumulation, BF16
+    logits), the GEMM ``_draft_gemm_pinned`` reproduces. Depends only on the head's configuration and the row count."""
+    from ..._utils import is_sm_100f
+    from ..modules.linear import UnquantizedLinearMethod
+    from ..modules.low_m_gemm import _should_apply_low_m_gemm
+
+    return (
+        type(head.quant_method) is UnquantizedLinearMethod
+        and not head._writes_output_dtype()
+        and head._locality_domain_weight_shards is None
+        and head.lora is None
+        and not (head.use_cute_dsl_bf16_gemm and is_sm_100f())
+        and not head.use_custom_cublas_mm
+        and not _should_apply_low_m_gemm(rows, head)
+    )
+
+
+def _projection_gemm(
+    x: torch.Tensor, weight: torch.Tensor, op, out: Optional[torch.Tensor] = None, groups: int = 1
+) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` per group (``[..., groups * K]`` rows) on a target's small-M BF16 projection op where it
+    takes the operands (the stock call's bits), into ``out`` (new when None), else None."""
+    if op is None or x.dtype != torch.bfloat16 or weight.dim() != 2:
+        return None
+    rows = x.reshape(-1, x.shape[-1])
+    if out is None:
+        out = x.new_empty((*x.shape[:-1], weight.shape[0] // groups * groups))
+    flat = out.view(rows.shape[0], -1)
+    if not op.takes(rows, weight, flat, groups):
+        return None
+    op(rows, weight, flat, groups)
+    return out
+
+
 def _linear_projection(
     x: torch.Tensor,
     weight_or_projection: torch.Tensor | Callable[[torch.Tensor], torch.Tensor],
+    projection_gemm=None,
 ) -> torch.Tensor:
-    """Apply either a reference tensor weight or a loaded ``Linear`` module."""
+    """Apply either a reference tensor weight (on a target's small-M projection op or its pinned cuBLASLt algo where
+    one applies, the same bits) or a loaded ``Linear`` module."""
     if callable(weight_or_projection):
         return weight_or_projection(x)
-    return F.linear(x, weight_or_projection)
+    small = _projection_gemm(x, weight_or_projection, projection_gemm)
+    if small is not None:
+        return small
+    pinned = _draft_gemm_pinned(x, weight_or_projection)
+    return pinned if pinned is not None else F.linear(x, weight_or_projection)
 
 
 def _can_use_fused_fp8_input_projection(
@@ -6849,8 +7500,10 @@ def _q_projection(
     wq_b: torch.Tensor | Callable[[torch.Tensor], torch.Tensor],
     use_fused_fp8_input: bool,
     batched_freqs_cis: Optional[torch.Tensor] = None,
+    projection_gemm=None,
 ) -> torch.Tensor:
-    """Apply q-latent RMSNorm and q_b, optionally sharing one FP8 producer."""
+    """Apply q-latent RMSNorm and q_b, optionally sharing one FP8 producer (``projection_gemm``: see
+    ``_linear_projection``)."""
     if use_fused_fp8_input:
         q_input = cute_dsl_dspark_rmsnorm_fp8_quant(q_latent, q_norm_w, eps)
         q = wq_b(q_input)
@@ -6860,9 +7513,10 @@ def _q_projection(
         return _linear_projection(
             _rmsnorm_rope_batched(q_latent, q_norm_w, eps, 0, batched_freqs_cis),
             wq_b,
+            projection_gemm,
         )
     q = _rmsnorm(q_latent, q_norm_w, eps)
-    return _linear_projection(q, wq_b)
+    return _linear_projection(q, wq_b, projection_gemm)
 
 
 def _output_projection(
@@ -6876,8 +7530,9 @@ def _output_projection(
     o_a_scale: Optional[torch.Tensor],
     o_a_dequant: Optional[torch.Tensor],
     use_fused_output_projection: Optional[bool] = None,
+    projection_gemm=None,
 ) -> torch.Tensor:
-    """Apply the grouped o_a projection followed by o_b."""
+    """Apply the grouped o_a projection followed by o_b (``projection_gemm``: see ``_linear_projection``)."""
     batch, block = o.shape[:2]
     if o_a_proj is None:
         if wo_a is None:
@@ -6886,11 +7541,17 @@ def _output_projection(
         # input of wo_b.
         wo_a_v = wo_a.view(n_groups, o_lora_rank, -1)
         o_lora = o.new_empty(batch, block, n_groups * o_lora_rank)
-        torch.bmm(
-            o.reshape(batch * block, n_groups, -1).transpose(0, 1),
-            wo_a_v.transpose(1, 2),
-            out=o_lora.view(batch * block, n_groups, o_lora_rank).transpose(0, 1),
-        )
+        if (
+            _projection_gemm(
+                o.reshape(batch * block, -1), wo_a, projection_gemm, o_lora, groups=n_groups
+            )
+            is None
+        ):
+            torch.bmm(
+                o.reshape(batch * block, n_groups, -1).transpose(0, 1),
+                wo_a_v.transpose(1, 2),
+                out=o_lora.view(batch * block, n_groups, o_lora_rank).transpose(0, 1),
+            )
         return _linear_projection(o_lora, wo_b)
 
     if o_a_proj.dtype != torch.float8_e4m3fn:

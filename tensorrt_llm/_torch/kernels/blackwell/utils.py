@@ -58,6 +58,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline import NamedBarrier
 
+# Read once at import, so a later TRTLLM_ENABLE_PDL change does not reach these launches.
 TRTLLM_ENABLE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
 # Leave room for SM107 direct attention and small-row mHC CTAs to share an SM.
 SM107_DECODE_SMEM_CARVEOUT = 58

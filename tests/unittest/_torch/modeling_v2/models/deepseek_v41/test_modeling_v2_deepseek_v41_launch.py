@@ -43,8 +43,9 @@ def test_an_installed_wheel_keeps_the_checkout_off_the_path(monkeypatch, tmp_pat
         ("ops/moe/_moe_a2a_vs_stock.py", "ops/moe/test_modeling_v2_moe_a2a_vs_stock.py"),
         (
             "_megamoe_target_layer_matrix.py",
-            "flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py",
+            "test_modeling_v2_deepseek_v41_megamoe_target_layer.py",
         ),
+        ("_megamoe_genphase_bitexact_matrix.py", None),
         ("_megamoe_placement_invariance.py", None),
     ],
 )
@@ -71,6 +72,7 @@ def test_deadlines_end_before_the_ci_timeouts(launcher, entry):
         ("ops/moe/_moe_a2a_op_matrix.py", "0,1", {}),
         ("ops/moe/_moe_a2a_vs_stock.py", "0,1", {}),
         ("_megamoe_target_layer_matrix.py", "0,1,2,3", {"TARGET": "dep"}),
+        ("_megamoe_genphase_bitexact_matrix.py", "0,1,2,3", {}),
         ("_megamoe_placement_invariance.py", "0,1,2,3", {"TARGET": "dep"}),
     ],
 )

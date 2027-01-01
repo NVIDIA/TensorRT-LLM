@@ -20,6 +20,7 @@ from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
@@ -627,6 +628,79 @@ class RequestBroadcaster:
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
         self._gen_skip_min_bytes = gen_skip_min_bytes
+        # The pipelined request-count probe (pipeline_count_probe): the probe the previous call
+        # started, and on rank 0 the requests whose count it carries.
+        self._pipelined = False
+        self._pending_probe = None
+        self._announced: list["RequestQueueItem"] = []
+
+    def pipeline_count_probe(self) -> bool:
+        """Arm the pipelined request-count probe at load; whether it is armed. A busy ``broadcast``
+        completes the previous call's probe, an idle one (``prefer_cpu``) leaves none started."""
+        reasons = []
+        if self.dist.has_pp:
+            reasons.append("pipeline parallelism")
+        if self.sync_clock:
+            reasons.append("a synchronized clock")
+        if not self.dist.supports_nonblocking_int64_broadcast:
+            reasons.append("no nonblocking int64 broadcast")
+        if self.dist.supports_single_round_broadcast:
+            reasons.append("the single-round broadcast")
+        if self.dist.world_size == 1 or reasons:
+            if reasons and self.dist.rank == 0:
+                logger.info(f"Pipelined request-count probe not armed: {', '.join(reasons)}")
+            return False
+        self._pipelined = True
+        if self.dist.rank == 0:
+            logger.info(
+                "Pipelined request-count probe armed: requests reaching a busy pass are admitted "
+                "one pass later"
+            )
+        return True
+
+    @property
+    def holds_requests(self) -> bool:
+        """On rank 0: the requests announced by the started probe are not delivered yet (the next
+        ``broadcast`` delivers them, so the fetch before it must not wait for more)."""
+        return bool(self._announced)
+
+    def drain(self) -> list["RequestQueueItem"]:
+        """Complete the started probe without delivering what it announced, on every rank at the
+        same pass (the probe is a collective); return those requests (rank 0, empty elsewhere)."""
+        if self._pending_probe is not None:
+            with self.hang_detector.pause():
+                self._pending_probe.wait()
+        self._pending_probe = None
+        announced, self._announced = self._announced, []
+        return announced
+
+    def _deliver_announced(self) -> list["RequestQueueItem"]:
+        """Complete the started probe and deliver the requests it announced.
+        Every rank runs the same collectives in the same order."""
+        count = 0
+        if self._pending_probe is not None:
+            with self.hang_detector.pause():
+                count = int(self._pending_probe.wait()[0])
+            self._pending_probe = None
+        delivered = []
+        if count:
+            if self.dist.rank == 0:
+                self._broadcast_requests(self._announced)
+                delivered = self._announced
+            else:
+                with self.hang_detector.pause():
+                    delivered = self._broadcast_requests([])
+        self._announced = []
+        return delivered
+
+    def _broadcast_pipelined(
+        self, new_requests: list["RequestQueueItem"]
+    ) -> list["RequestQueueItem"]:
+        """Deliver the requests the previous call announced; announce ``new_requests`` (rank 0)."""
+        delivered = self._deliver_announced()
+        self._announced = list(new_requests) if self.dist.rank == 0 else []
+        self._pending_probe = self.dist.ibroadcast_int64([len(self._announced)], root=0)
+        return delivered
 
     def broadcast(
         self,
@@ -646,7 +720,9 @@ class RequestBroadcaster:
                 in the probe while rank 0 blocks on the request queue (up to
                 20 min): a GPU-staged probe holds a spinning NCCL kernel on
                 the device for the whole park and puts the wait under the
-                NCCL watchdog. Must be rank-consistent, like known_nonempty.
+                NCCL watchdog. With the pipelined probe, such a call first
+                delivers what the started probe announced and then parks in
+                the blocking probe. Must be rank-consistent, like known_nonempty.
             known_nonempty: All ranks already agree out-of-band (e.g. via the
                 pending-count hint piggybacked on the ADP rank-state allgather)
                 that rank 0 holds at least one request, so the request-count
@@ -656,6 +732,12 @@ class RequestBroadcaster:
         """
         if self._gen_skip_min_bytes is not None and self.dist.rank == 0 and new_requests:
             new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
+        delivered = []
+        if self._pipelined:
+            if not prefer_cpu:
+                return self._broadcast_pipelined(new_requests)
+            # On an idle pass rank 0 can block in its fetch: wait for it in the paused probe below.
+            delivered = self._deliver_announced()
         if not known_nonempty:
             if self._single_round(prefer_cpu):
                 return self._broadcast_single_round(new_requests)
@@ -666,14 +748,14 @@ class RequestBroadcaster:
                 request_count = self._broadcast_request_count(request_count, prefer_cpu=prefer_cpu)
 
             if request_count == 0:
-                return []
+                return delivered
 
         if self.dist.rank == 0:
             self._broadcast_requests(new_requests)
         else:
             with self.hang_detector.pause():
                 new_requests = self._broadcast_requests(new_requests)
-        return new_requests
+        return delivered + new_requests
 
     def _single_round(self, prefer_cpu: bool) -> bool:
         """Whether the count probe + payload pair collapses into one collective.

@@ -11,11 +11,17 @@ per-layer index arithmetic (about twenty small launches per layer).
 
 from __future__ import annotations
 
+import functools
 from typing import Tuple
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+
+@functools.cache
+def _sm107(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 7)
 
 
 def csa2_swa_table_descriptors(tables: torch.Tensor) -> torch.Tensor:
@@ -43,18 +49,34 @@ class Csa2SwaSlots(OpWrapper):
     the compression ratio of every layer (L >= S; layers past S own no SWA pool and get only `visible`).
     `reads[s, i, c]` is the pool row of position `pos[i] - window + 1 + c` (-1 before position 0 or on an unmapped
     page), `writes[s, i]` that of `pos[i]` itself, `visible[l, i]` is `(pos[i] + 1) // ratio` (0 at ratio 0).
+    On SM107 a step of at most `row_cta_rows` rows (the caller's load-time boundary, 0: none) walks one row's page
+    tables per CTA instead of a tile of rows one after another: the same slots.
     """
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107, Arch.SM_120})
     CELLS = (
         Cell(
             why="tep8 decode: one request, six rows (1 + 5 drafts), history inside the first page",
-            spec=dict(layers=6, swa_layers=6, nreq=1, rows=6, start=(100,), window=128),
+            spec=dict(
+                layers=6, swa_layers=6, nreq=1, rows=6, start=(100,), window=128, row_cta_rows=16
+            ),
         ),
         Cell(
             why="tep8 decode: four requests of six rows with histories across page edges, 43 layers",
             spec=dict(
                 layers=43, swa_layers=43, nreq=4, rows=6, start=(5, 127, 300, 5000), window=128
+            ),
+        ),
+        Cell(
+            why="tep8 decode: 16 rows, the most its SM107 steps resolve one row per CTA, 43 layers",
+            spec=dict(
+                layers=43,
+                swa_layers=43,
+                nreq=2,
+                rows=8,
+                start=(126, 4000),
+                window=128,
+                row_cta_rows=16,
             ),
         ),
         Cell(
@@ -78,16 +100,24 @@ class Csa2SwaSlots(OpWrapper):
         floors: torch.Tensor,
         window: int,
         block: int,
+        row_cta_rows: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import refresh_swa_slots
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
+            SWA_REFRESH_TILE,
+            refresh_swa_slots,
+        )
 
         n, swa_layers, layers = pos.shape[0], desc.shape[0], ratios.shape[0]
         dev = pos.device
         reads = torch.empty(swa_layers, n, window, dtype=torch.int64, device=dev)
         writes = torch.empty(swa_layers, n, dtype=torch.int64, device=dev)
         visible = torch.empty(layers, n, dtype=torch.int64, device=dev)
+        index = dev.index if dev.index is not None else torch.cuda.current_device()
+        tile = 1 if n <= row_cta_rows and _sm107(index) else SWA_REFRESH_TILE
         with torch.cuda.device(dev):
-            refresh_swa_slots(pos, rid, floors, floors, desc, ratios, reads, writes, visible, block)
+            refresh_swa_slots(
+                pos, rid, floors, floors, desc, ratios, reads, writes, visible, block, tile
+            )
         return reads, writes, visible
 
     def reference(
@@ -100,6 +130,7 @@ class Csa2SwaSlots(OpWrapper):
         floors: torch.Tensor,
         window: int,
         block: int,
+        row_cta_rows: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Plain torch, one layer at a time: window positions, page lookup, validity masks."""
         dev = pos.device
@@ -127,6 +158,7 @@ class Csa2SwaSlots(OpWrapper):
         floors: torch.Tensor,
         window: int,
         block: int,
+        row_cta_rows: int = 0,
     ) -> None:
         assert pos.dtype == torch.int32 and pos.is_contiguous(), "pos is contiguous int32 [n]"
         assert rid.dtype == torch.int64 and rid.is_contiguous() and rid.shape == pos.shape, (
@@ -145,7 +177,7 @@ class Csa2SwaSlots(OpWrapper):
             "ratios is int32 [L], L >= S"
         )
         assert floors.dtype == torch.int64 and floors.is_contiguous(), "floors is int64 [requests]"
-        assert 0 < window <= 1024 and block > 0
+        assert 0 < window <= 1024 and block > 0 and row_cta_rows >= 0
         assert bool((rid >= 0).all()) and bool((rid < floors.numel()).all()), (
             "every row needs a request in [0, requests): the kernel treats others as unmapped"
         )
