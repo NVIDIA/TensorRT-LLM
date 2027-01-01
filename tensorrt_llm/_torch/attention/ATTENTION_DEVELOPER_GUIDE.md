@@ -1264,6 +1264,41 @@ and the probe fixes the mask, layout and head ratio, so its answer does not by
 itself describe the configuration a given model will run. The context preparation check
 above is the authoritative check.
 
+#### 3.2.7 Qwen3 final-layer prefill
+
+Set `TRTLLM_QWEN3_LAST_ROWS=1` before model creation to enable this
+experimental path. The default is off. It targets single-GPU BF16
+`Qwen3ForCausalLM` inference with the `TRTLLM` attention backend on Hopper
+and Blackwell data center GPUs. Requests for all context logits need every
+row. Decode-only steps use the normal model path.
+
+Each prompt token must write its final-layer key and value. The sampler
+only needs the last row of a finishing prompt and each decode row.
+The scheduler packs unfinished chunks first, then finishing prompts,
+then one token per decode request.
+
+- If a prompt finishes, run context attention and its output projection
+  on the full batch. Select the required rows of the output and residual
+  before the final MLP.
+- If all chunks are unfinished, `LastQueryAttention` can append their KV
+  without computing context attention. With no decode requests, the
+  final layer stops after the append.
+- For mixed steps with only unfinished chunks and decode requests,
+  Hopper uses the selected generation kernel to append the decode KV.
+  Blackwell appends all KV and passes prepared queries to `trtllm-gen`.
+  Each token has exactly one KV writer.
+
+The native append requires a dense BF16 HND pool from `KVCacheManagerV2`,
+128 elements per head and full attention windows. The host checks the
+request IDs, chunk lengths and cached positions. If these checks fail,
+the model runs normal attention and retains one row per request.
+For mixed steps, explicit FMHA library choices also disable the native append.
+
+Breakable prefill graphs capture the layers before the final layer.
+The final layer uses the current step's unpadded rows and scheduler
+metadata outside the graph. Zero placeholders preserve the sampler's
+request indices for unfinished chunks. The sampler discards these logits.
+
 ## 4. Evaluating New Attention
 
 ### 4.1 First-pass fit
