@@ -807,11 +807,11 @@ def resolve_hf_chat_template(
     return None
 
 
-# Model types whose chats mistral-common renders: the checkpoints the
-# Mistral-native format (checkpoint_format "mistral" or "mistral_large_3")
-# loads, and Mistral Large 4, whose config names its own model type. Their
-# tokenizer is a MistralTokenizer, and the renderer returns token ids.
-NATIVE_MISTRAL_MODEL_TYPES = frozenset(("mistral_common", "mistral_large_4"))
+# Model types that mistral-common renders: Mistral-native checkpoints
+# (checkpoint_format "mistral" or "mistral_large_3"), Mistral Large 4, and
+# Mistral 5 Flash. Each uses MistralTokenizer and returns token ids.
+NATIVE_MISTRAL_MODEL_TYPES = frozenset(
+    ("mistral_common", "mistral_large_4", "mistral_5_flash"))
 
 
 def renders_from_loaded_media(model_type: Optional[str]) -> bool:
