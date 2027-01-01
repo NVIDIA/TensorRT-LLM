@@ -444,6 +444,7 @@ def _assert_sentinels_clean(where: str) -> None:
     torch.cuda.synchronize()
     MPI_COMM.Barrier()
     dirty = int((WS.buffer.view(torch.int16) != -32768).sum().item())
+    MPI_COMM.Barrier()
     assert dirty == 0, f"{where}: {dirty} non-sentinel words remain in Lamport workspace"
 
 
