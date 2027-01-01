@@ -97,7 +97,7 @@ def _build_kernel() -> tuple[Any, Any, Any]:
         SF_K: tl.constexpr,
         BLOCK_SF_K: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         rows = pid * BM + tl.arange(0, BM)
         rmask = rows < M
         kk = tl.arange(0, BLOCK_SF_K)
@@ -158,7 +158,7 @@ def _build_kernel() -> tuple[Any, Any, Any]:
         SF_K: tl.constexpr,
         BLOCK_SF_K: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        pid = tl.program_id(0).to(tl.int64)
         rows = pid * BM + tl.arange(0, BM)
         rmask = rows < M
         kk = tl.arange(0, BLOCK_SF_K)
