@@ -22,9 +22,6 @@ __all__ = [
 ]
 
 _NVFP4_SF_VEC = 16
-_CUTE_FC1_GROUP_SIZE = 64
-_SWIZZLE_ROWS = 128
-_SWIZZLE_COLS = 4
 _E2M1_LUT = (
     0.0,
     0.5,
@@ -55,24 +52,6 @@ def _dequant_nvfp4(codes: torch.Tensor, scales_fp8: torch.Tensor) -> torch.Tenso
     s = scales_fp8.view(torch.float8_e4m3fn).to(torch.float32)
     s = s.reshape(*codes.shape[:-1], -1).repeat_interleave(_NVFP4_SF_VEC, dim=-1)
     return vals * s
-
-
-def _uninterleave_w3_w1(t: torch.Tensor, group_size: int = _CUTE_FC1_GROUP_SIZE) -> torch.Tensor:
-    """Inverse of ``_interleave_w3_w1``: recover stacked ``[up ; gate]`` rows from 64-row chunks."""
-    rows, cols = t.shape
-    assert rows % (group_size * 2) == 0, (rows, group_size)
-    groups = rows // (group_size * 2)
-    return t.reshape(groups, 2, group_size, cols).transpose(0, 1).contiguous().reshape(rows, cols)
-
-
-def _unswizzle_sf(s: torch.Tensor) -> torch.Tensor:
-    """Inverse of 128x4 MMA scale-factor swizzle (``weight_table._swizzle``)."""
-    m, c = s.shape
-    assert m % _SWIZZLE_ROWS == 0 and c % _SWIZZLE_COLS == 0, (m, c)
-    tiles = s.view(torch.uint8).reshape(
-        m // _SWIZZLE_ROWS, c // _SWIZZLE_COLS, 32, 4, _SWIZZLE_COLS
-    )
-    return tiles.permute(0, 3, 2, 1, 4).reshape(m, c).view(s.dtype)
 
 
 class Sm103UltraMoe(OpWrapper):
@@ -181,12 +160,14 @@ class Sm103UltraMoe(OpWrapper):
         out: Optional[torch.Tensor] = None,
         call_tokens: int = 65536,
     ) -> torch.Tensor:
-        """Plain-PyTorch fp32 NVFP4 SwiGLU MoE reference mirroring ``__call__``'s CuTe layouts.
+        """Plain-PyTorch fp32 NVFP4 SwiGLU MoE reference over raw ``[w3 ; w1]`` operands.
 
-        Un-swizzles ``fc1_s``/``fc2_s``, un-interleaves ``fc1_w``/``fc1_s`` from CuTe's 64-row
-        ``[up, gate]`` chunks, dequantizes activations and each expert's weights in fp32, applies
-        SwiGLU and NVFP4 FC1->FC2 epilogue requantization under ``fc2_input_scale``, then
-        accumulates routing-weighted local-expert outputs.
+        Takes raw un-interleaved stacked ``[w3 ; w1]`` (``[up ; gate]``) packed NVFP4 ``fc1_w`` /
+        ``fc1_s`` and un-swizzled ``fc2_w`` / ``fc2_s`` (the checkpoint layout before CuTe
+        64-row interleaving and 128x4 scale swizzling), dequantizes one expert at a time in fp32,
+        applies SwiGLU and NVFP4 FC1->FC2 epilogue requantization via ``quantize_nvfp4`` under
+        ``fc2_input_scale`` (without dividing out ``fc2_input_scale`` because ``fc2_alpha`` already
+        carries ``isc2 * ws2_2``), and accumulates routing-weighted local-expert outputs.
         """
         del out, call_tokens
         total = codes.shape[0]
@@ -201,13 +182,8 @@ class Sm103UltraMoe(OpWrapper):
             tok_idx, slot_idx = torch.where(ids == e_global)
             if tok_idx.numel() == 0:
                 continue
-            w1_e = _dequant_nvfp4(
-                _uninterleave_w3_w1(fc1_w[e_local]),
-                _uninterleave_w3_w1(_unswizzle_sf(fc1_s[e_local]).view(torch.uint8)).view(
-                    torch.float8_e4m3fn
-                ),
-            )
-            w2_e = _dequant_nvfp4(fc2_w[e_local], _unswizzle_sf(fc2_s[e_local]))
+            w1_e = _dequant_nvfp4(fc1_w[e_local], fc1_s[e_local])
+            w2_e = _dequant_nvfp4(fc2_w[e_local], fc2_s[e_local])
             x_e = x[tok_idx]
             h1 = (x_e @ w1_e.t()) * fc1_alpha[e_local].float()
             half = h1.shape[1] // 2

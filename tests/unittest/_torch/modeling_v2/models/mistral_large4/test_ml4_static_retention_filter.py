@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import statistics
-import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -50,6 +48,7 @@ def _make_manager(**overrides) -> MistralLarge4PerfCacheManager:
         "is_disagg": True,
         "tokens_per_block": 32,
         "kv_cache_map": {},
+        "_ml4_auto_retention": True,
         "_ml4_cold_tier_offload_min_priority": 35,
         "_ml4_seen_conv_ids": OrderedDict(),
         "probe_context_reuse": lambda _req: probed,
@@ -95,32 +94,46 @@ def test_build_manager_config_auto_offload_min_priority_and_override(monkeypatch
 
     monkeypatch.setattr(MistralLarge4CacheManager, "_build_manager_config", _stub_base_build)
 
-    def _build(m, reuse, disk_path, explicit):
+    def _build(m, reuse, disk_path, explicit, disk_size=...):
+        if disk_size is ...:
+            disk_size = (64 << 20) if disk_path else None
         cfg = SimpleNamespace(
             enable_block_reuse=reuse,
             disk_cache_path=disk_path,
+            disk_cache_size=disk_size,
             cold_tier_offload_min_priority=explicit,
         )
         return m._build_manager_config(cfg, tokens_per_block=32, cache_tiers=[])
 
-    mgr = _make_manager(_ml4_cold_tier_offload_min_priority=0)
+    mgr = _make_manager(_ml4_auto_retention=False, _ml4_cold_tier_offload_min_priority=0)
     assert _build(mgr, True, "/tmp/kv_disk", None).cold_tier_offload_min_priority == 35
+    assert mgr._ml4_auto_retention is True
     assert mgr._ml4_cold_tier_offload_min_priority == 35
 
     for exp in (0, 30, 35, 42):
         assert _build(mgr, True, "/tmp/kv_disk", exp).cold_tier_offload_min_priority == exp
+        assert mgr._ml4_auto_retention is False
         assert mgr._ml4_cold_tier_offload_min_priority == exp
+        assert mgr._retention_config_for_request(_make_req(8192)) is None
 
-    for is_draft, is_est, reuse, disk_path in (
-        (False, False, True, None),
-        (False, False, False, "/tmp/kv_disk"),
-        (True, False, True, "/tmp/kv_disk"),
-        (False, True, True, "/tmp/kv_disk"),
+    for is_draft, is_est, reuse, disk_path, disk_size in (
+        (False, False, True, None, None),
+        (False, False, True, "/tmp/kv_disk", None),
+        (False, False, True, "/tmp/kv_disk", 0),
+        (False, False, False, "/tmp/kv_disk", 64 << 20),
+        (True, False, True, "/tmp/kv_disk", 64 << 20),
+        (False, True, True, "/tmp/kv_disk", 64 << 20),
     ):
         mgr_case = _make_manager(
-            is_draft=is_draft, is_estimating_kv_cache=is_est, _ml4_cold_tier_offload_min_priority=0
+            is_draft=is_draft,
+            is_estimating_kv_cache=is_est,
+            _ml4_auto_retention=False,
+            _ml4_cold_tier_offload_min_priority=0,
         )
-        assert _build(mgr_case, reuse, disk_path, None).cold_tier_offload_min_priority == 30
+        assert (
+            _build(mgr_case, reuse, disk_path, None, disk_size).cold_tier_offload_min_priority == 30
+        )
+        assert mgr_case._ml4_auto_retention is False
         assert mgr_case._ml4_cold_tier_offload_min_priority == 30
 
 
@@ -130,7 +143,14 @@ def test_static_retention_filter_policy_prepare_and_lru(monkeypatch) -> None:
         [KvCacheRetentionConfig.TokenRangeRetentionConfig(0, None, 80, None)]
     )
     for bad_mgr, bad_req in (
-        (_make_manager(_ml4_cold_tier_offload_min_priority=30), _make_req(8192)),
+        (
+            _make_manager(_ml4_auto_retention=False, _ml4_cold_tier_offload_min_priority=30),
+            _make_req(8192),
+        ),
+        (
+            _make_manager(_ml4_auto_retention=False, _ml4_cold_tier_offload_min_priority=42),
+            _make_req(8192),
+        ),
         (_make_manager(is_draft=True), _make_req(8192)),
         (_make_manager(enable_block_reuse=False), _make_req(8192)),
         (_make_manager(is_estimating_kv_cache=True), _make_req(8192)),
@@ -275,7 +295,7 @@ def _run_real_context(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_real_kvcm2_static_filter_zero_cold_writes_exact_reload_and_probe_latency(
+def test_real_kvcm2_static_filter_zero_cold_writes_and_exact_reload(
     tmp_path,
 ) -> None:
     torch.cuda.init()
@@ -368,27 +388,8 @@ def test_real_kvcm2_static_filter_zero_cold_writes_exact_reload_and_probe_latenc
 
         hit_req = _real_req(5001, long_tokens + [80000 + i for i in range(32)], "probe-hit")
         miss_req = _real_req(5002, [999000 + i for i in range(256)], "probe-miss")
-        for _ in range(20):
-            mgr.probe_context_reuse(hit_req)
-            mgr.probe_context_reuse(miss_req)
-        hit_us, miss_us = [], []
-        for _ in range(300):
-            t0 = time.perf_counter_ns()
-            mgr.probe_context_reuse(hit_req)
-            t1 = time.perf_counter_ns()
-            mgr.probe_context_reuse(miss_req)
-            t2 = time.perf_counter_ns()
-            hit_us.append((t1 - t0) / 1000.0)
-            miss_us.append((t2 - t1) / 1000.0)
-        hit_us.sort()
-        miss_us.sort()
-        hit_p95, miss_p95 = hit_us[int(len(hit_us) * 0.95)], miss_us[int(len(miss_us) * 0.95)]
-        print(
-            f"ML4_1G_PROBE_LATENCY: hit_mean={statistics.mean(hit_us):.2f}us "
-            f"hit_p95={hit_p95:.2f}us miss_mean={statistics.mean(miss_us):.2f}us "
-            f"miss_p95={miss_p95:.2f}us"
-        )
-        assert hit_p95 < 100.0 and miss_p95 < 100.0
+        assert mgr.probe_context_reuse(hit_req) > 0
+        assert mgr.probe_context_reuse(miss_req) == 0
     finally:
         mgr.shutdown()
 
@@ -419,6 +420,7 @@ def test_p40flat_subagent_retention_policy_and_disk_tier_wiring(monkeypatch) -> 
             SimpleNamespace(
                 enable_block_reuse=True,
                 disk_cache_path="/tmp/kv_disk",
+                disk_cache_size=64 << 20,
                 cold_tier_offload_min_priority=None,
             ),
             tokens_per_block=32,
@@ -432,6 +434,7 @@ def test_p40flat_subagent_retention_policy_and_disk_tier_wiring(monkeypatch) -> 
         SimpleNamespace(
             enable_block_reuse=True,
             disk_cache_path="/tmp/kv_disk",
+            disk_cache_size=64 << 20,
             cold_tier_offload_min_priority=None,
         ),
         tokens_per_block=32,

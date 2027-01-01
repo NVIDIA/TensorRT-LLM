@@ -70,6 +70,7 @@ def _host_step(contexts) -> dict:
 
 def _target(held: int):
     target = M.PrefillTarget.__new__(M.PrefillTarget)
+    target._ws_profiled = True
     target.core = SimpleNamespace(
         heads=_HEADS,
         kv_lora=_NOPE,
@@ -80,6 +81,7 @@ def _target(held: int):
         idx_topk=_TOPK,
         _stride_factor=len(_OWNERS) * _TPB,
         _pool_row=[_OWNERS.index(_SOURCES[i]) for i in range(_LAYERS)],
+        _use_pdl=True,
     )
     return target
 
@@ -165,11 +167,18 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
 
     # >room//2 workspace KV disables layer-35 shared caching to keep peak HBM bounded.
     step_big = _host_step([(600000, 2000)])
-    ctx_big = _target(room)._ctx_workspace(step_big, 2000, torch.device("cpu"))
-    assert ctx_big.ws_rows_needed == 602000 and not ctx_big.can_keep_shared
+    t_ws = _target(room)
+    ctx_big = t_ws._ctx_workspace(step_big, 2000, torch.device("cpu"))
+    assert (
+        ctx_big.ws_rows_needed == 602000
+        and ctx_big.ws_cap == 602000
+        and not ctx_big.can_keep_shared
+    )
+    # KV cache estimation reserves the full ctx_workspace_rows even after _ws_profiled is True.
+    ctx_est = t_ws._ctx_workspace(step_big, 2000, torch.device("cpu"), estimating=True)
+    assert ctx_est.ws_rows_needed == 602000 and ctx_est.ws_cap == room
 
-    # Prefill indexer tiling uses 1<<28 up to 453K keys and caps at 1<<27 past that
-    # so 512K/1M remain in GVR prefill Tiers 1/0 (<=296 / <=148 rows) with lower peak HBM.
+    # Prefill indexer tiling respects the 256 MiB ceiling (1 << 26).
     sched_calls = []
     monkeypatch.setattr(
         M,
@@ -181,7 +190,7 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
         _max_ctx_len=1048576,
         prefill_logits_budget=M._prefill_logits_budget(16384, 1048576),
     )
-    assert t_ix.core.prefill_logits_budget == 1 << 28
+    assert t_ix.core.prefill_logits_budget == 1 << 26
     tc = 1000
     ix_step = dict(
         indexer_prefill_chunks=None,
@@ -192,9 +201,21 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
         host_cu_ctx_kv=[0, 330000],
     )
     plan = t_ix._ix_plan(ix_step, tc, 32)
-    assert [(lo, hi) for lo, hi, *_ in plan[0].tiles] == [(0, 813), (813, 1000)]
-    assert sched_calls == [(813, 330000, 32), (187, 330000, 32)]
-    for n_k_big, expected_tile in ((524288, 256), (1048576, 128)):
+    assert [(lo, hi) for lo, hi, *_ in plan[0].tiles] == [
+        (0, 203),
+        (203, 406),
+        (406, 609),
+        (609, 812),
+        (812, 1000),
+    ]
+    assert sched_calls == [
+        (203, 330000, 32),
+        (203, 330000, 32),
+        (203, 330000, 32),
+        (203, 330000, 32),
+        (188, 330000, 32),
+    ]
+    for n_k_big, expected_tile in ((524288, 128), (1048576, 64)):
         sched_calls.clear()
         big_tc = expected_tile + 17
         big_step = dict(
@@ -249,8 +270,10 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert use_one_shot((16384,) * 4, comm_dep4_tiled)
     assert use_one_shot((16384, 36, 36, 36), comm_dep4_tiled)
     assert use_one_shot((2049, 2048, 1024, 1), comm_dep4_tiled)
-    assert M._EXPERT_CALL_TOKENS == {4: 131072, 8: 65536, 16: 131072}
-    assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536, 16: 131072}
+    assert M._EXPERT_CALL_TOKENS == {4: 131072, 8: 32768, 16: 32768}
+    assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 32768, 8: 32768, 16: 32768}
+    assert M._ULTRA_EXPERT_CALL_TOKENS == {4: 131072, 8: 65536, 16: 131072}
+    assert M._ULTRA_EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536, 16: 131072}
     assert M._ONE_SHOT_ROWS == {4: 1024, 8: 256, 16: 256}
     assert M._LAMPORT_TILE_ROWS == {4: 1024, 8: 1024, 16: 512}
     assert M._A2A_WORLDS == (4, 8, 16)
@@ -341,6 +364,7 @@ def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
             hidden=h, max_rows=r, rank=rk, world=w, buffer=torch.empty(0)
         ),
     )
+    monkeypatch.setattr(ws_mod, "build_moe_alltoall", lambda *a: "a2a")
     fake_mapping = SimpleNamespace(tp_group=list(range(8)), tp_rank=2)
     handle = ws_mod.build_moe_comm_handle(
         fake_mapping,
@@ -354,6 +378,8 @@ def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
         lamport_max_rows=1024,
     )
     assert handle.local_experts == 16
+    assert handle.lamport.max_rows == 256
+    assert handle.a2a == "a2a"
     seen: list[tuple[int, bool]] = []
     monkeypatch.setattr(
         unified_mod,
@@ -370,7 +396,7 @@ def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
 @pytest.mark.cpu_only
 def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypatch) -> None:
     """PrefillTarget._moe runs zero-record_stream (single-stream or event-synced overlap),
-    routes tiled Lamport steps to sparse combine, lazily allocates A2A, _indexer precedes q_buf,
+    routes tiled Lamport steps to sparse combine, allocates A2A at load, _indexer precedes q_buf,
     and moe_combine large-step fallback accumulates shared in place onto routed."""
     from contextlib import nullcontext
 
@@ -754,6 +780,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
 
     dec_target._routed_experts_fn = fake_dec_routed
     monkeypatch.setattr(M, "_own_codes", fake_dec_codes)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     a2a_events.clear()
     dec_out, dec_res = dec_target._moe(
         o, L_moe, residual, (16384, 16384, 16384, 16384, 16384, 36, 36, 36)
@@ -783,7 +810,6 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     # DecodeTarget._moe eager use_sparse=True avoids record_stream on ragged steps.
     dec_events.clear()
     dec_target.core = a2a_target.core
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         M,
         "lamport_moe_combine_sparse",
@@ -796,7 +822,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert dec_events == ["dec_codes", "dec_dense", "dec_sparse(le=16,fp8=False)"]
     assert torch.equal(dec_out3, shared_out + residual)
 
-    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover (W=4, 8, 16).
+    # Eager load-time MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing (W=4, 8, 16).
     a2a_builds: list[tuple] = []
     lamport_builds: list[tuple] = []
     monkeypatch.setattr(
@@ -807,13 +833,13 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     monkeypatch.setattr(
         ws_mod,
         "build_moe_alltoall",
-        lambda *a: (a2a_builds.append(a), "lazy_a2a")[1],
+        lambda *a: (a2a_builds.append(a), "eager_a2a")[1],
     )
     fake_mapping4 = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
     h4 = ws_mod.build_moe_comm_handle(
         fake_mapping4, 6144, 128, 4, 16384, 1024, M._A2A_WORLDS, None, lamport_max_rows=1024
     )
-    assert h4.tiled_lamport is True and h4.a2a is None and a2a_builds == []
+    assert h4.tiled_lamport is True and h4.a2a == "eager_a2a" and len(a2a_builds) == 1
     assert lamport_builds[-1] == (6144, 1024, 0, 4)
     assert ws_mod.use_one_shot((1024,) * 4, h4) is True
     assert ws_mod.use_one_shot((1536,) * 4, h4) is False
@@ -825,14 +851,13 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert ws_mod.use_one_shot((16384, 16384, 16384, 36), h4) is False
     assert ws_mod.use_one_shot((16384,) * 4, h4) is False
     assert ws_mod.use_one_shot((3072,) * 4, h4) is False
-    assert ws_mod.get_a2a(h4) == "lazy_a2a" and len(a2a_builds) == 1
-    assert ws_mod.get_a2a(h4) == "lazy_a2a" and len(a2a_builds) == 1
+    assert ws_mod.get_a2a(h4) == "eager_a2a" and len(a2a_builds) == 1
 
     fake_mapping8 = SimpleNamespace(tp_group=list(range(8)), tp_rank=0)
     h8 = ws_mod.build_moe_comm_handle(
         fake_mapping8, 6144, 128, 4, 16384, 256, M._A2A_WORLDS, None, lamport_max_rows=1024
     )
-    assert h8.tiled_lamport is True and h8.a2a is None and len(a2a_builds) == 1
+    assert h8.tiled_lamport is True and h8.a2a == "eager_a2a" and len(a2a_builds) == 2
     assert lamport_builds[-1] == (6144, 1024, 0, 8)
     assert ws_mod.use_one_shot((256,) * 8, h8) is True
     assert ws_mod.use_one_shot((384,) * 8, h8) is False
@@ -847,22 +872,23 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert ws_mod.use_one_shot((16384, 16384, 16384, 16384, 16384, 36, 36, 36), h8) is False
     assert ws_mod.use_one_shot((16384,) * 8, h8) is False
     assert ws_mod.use_one_shot((2048,) * 8, h8) is False
-    assert ws_mod.get_a2a(h8) == "lazy_a2a" and len(a2a_builds) == 2
+    assert ws_mod.get_a2a(h8) == "eager_a2a" and len(a2a_builds) == 2
 
-    # Disagg DEP8 GEN (max_num_tokens=256 <= 256) keeps _a2a_spec=None (0 HBM) and 256-row ring.
+    # Disagg DEP8 GEN (max_num_tokens=256 <= 256) keeps a2a=None (0 HBM) and 256-row ring.
     h8_gen = ws_mod.build_moe_comm_handle(
         fake_mapping8, 6144, 128, 4, 256, 256, M._A2A_WORLDS, None, lamport_max_rows=256
     )
-    assert h8_gen.tiled_lamport is True and h8_gen._a2a_spec is None
+    assert h8_gen.tiled_lamport is True and h8_gen.a2a is None
     assert lamport_builds[-1] == (6144, 256, 0, 8)
     assert ws_mod.get_a2a(h8_gen) is None and len(a2a_builds) == 2
 
+    # max_num_tokens=8192 cannot reach tiled Lamport (>8192), so ring stays at one_shot_max_rows=128.
     fake_mapping16 = SimpleNamespace(tp_group=list(range(16)), tp_rank=0)
     h16 = ws_mod.build_moe_comm_handle(
         fake_mapping16, 6144, 128, 4, 8192, 128, (4, 8, 16), None, lamport_max_rows=512
     )
-    assert h16.tiled_lamport is True and h16._a2a_spec is not None
-    assert lamport_builds[-1] == (6144, 512, 0, 16)
+    assert h16.tiled_lamport is True and h16.a2a == "eager_a2a" and len(a2a_builds) == 3
+    assert lamport_builds[-1] == (6144, 128, 0, 16)
     assert ws_mod.use_one_shot((128,) * 16, h16) is True
     assert ws_mod.use_one_shot((256,) * 16, h16) is False
     assert ws_mod.use_one_shot((8192,) + (36,) * 15, h16) is False
@@ -918,7 +944,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         owner=False,
         kv_source=0,
     )
-    ctx_ns = SimpleNamespace(can_keep_shared=False, ws_rows_needed=0)
+    ctx_ns = SimpleNamespace(can_keep_shared=False, ws_rows_needed=0, ws_cap=0)
     attn_out = attn_target._attention(
         {},
         L_attn,

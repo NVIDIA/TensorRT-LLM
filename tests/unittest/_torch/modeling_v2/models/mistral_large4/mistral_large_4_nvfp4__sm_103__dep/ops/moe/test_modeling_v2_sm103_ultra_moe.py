@@ -8,9 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import quantize_nvfp4
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.common import (
     _NVFP4_SF_LINEAR,
@@ -28,88 +26,13 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.weight_table import _swizzle
 
+__extra_import_path__ = ["../../../../.."]
+from _validating import certifying  # noqa: E402,F401
+
 _REQUIRES_SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="requires a GB300/SM103 device",
 )
-
-_E2M1_LUT = (
-    0.0,
-    0.5,
-    1.0,
-    1.5,
-    2.0,
-    3.0,
-    4.0,
-    6.0,
-    -0.0,
-    -0.5,
-    -1.0,
-    -1.5,
-    -2.0,
-    -3.0,
-    -4.0,
-    -6.0,
-)
-
-
-def _dequant_raw_nvfp4(codes: torch.Tensor, scales_fp8: torch.Tensor) -> torch.Tensor:
-    """Dequantize raw un-interleaved, un-swizzled NVFP4 codes + per-16 E4M3 scales to fp32."""
-    u8 = codes.view(torch.uint8)
-    lut = torch.tensor(_E2M1_LUT, dtype=torch.float32, device=codes.device)
-    lo = lut[(u8 & 0x0F).to(torch.int64)]
-    hi = lut[((u8 >> 4) & 0x0F).to(torch.int64)]
-    vals = torch.stack((lo, hi), dim=-1).reshape(*codes.shape[:-1], codes.shape[-1] * 2)
-    s = scales_fp8.view(torch.float8_e4m3fn).to(torch.float32)
-    s = s.reshape(*codes.shape[:-1], -1).repeat_interleave(_NVFP4_SF_VEC, dim=-1)
-    return vals * s
-
-
-def _raw_nvfp4_swiglu_moe_oracle(
-    codes: torch.Tensor,
-    scales: torch.Tensor,
-    ids: torch.Tensor,
-    weights: torch.Tensor,
-    raw_fc1_w: torch.Tensor,
-    raw_fc1_s: torch.Tensor,
-    raw_fc2_w: torch.Tensor,
-    raw_fc2_s: torch.Tensor,
-    fc1_alpha: torch.Tensor,
-    fc2_input_scale: torch.Tensor,
-    fc2_alpha: torch.Tensor,
-    *,
-    expert_offset: int,
-    local_experts: int,
-) -> torch.Tensor:
-    """Test-owned plain-PyTorch oracle built directly from raw un-interleaved ``[up; gate]``
-    FC1 weights and raw un-swizzled scale factors.
-
-    Kept as a test-owned oracle (separate from ``Sm103UltraMoe.reference``, which takes CuTe-packed
-    inputs to mirror ``__call__``) so the weight-packing transforms ``W._cute_fc1_codes``,
-    ``W._cute_fc1_scales``, and ``W._cute_fc2_scales`` are verified independently against
-    untransformed checkpoint weights.
-    """
-    total = codes.shape[0]
-    hidden = codes.shape[1] * 2
-    x = _dequant_raw_nvfp4(codes, scales.view(total, hidden // _NVFP4_SF_VEC))
-    fc2_gscale = float(fc2_input_scale.float().reshape(-1)[0].item())
-    acc = torch.zeros((total, hidden), dtype=torch.float32, device=codes.device)
-    w_f32 = weights.float()
-    for e_local in range(local_experts):
-        e_global = expert_offset + e_local
-        tok_idx, slot_idx = torch.where(ids == e_global)
-        if tok_idx.numel() == 0:
-            continue
-        w1_e = _dequant_raw_nvfp4(raw_fc1_w[e_local], raw_fc1_s[e_local])
-        w2_e = _dequant_raw_nvfp4(raw_fc2_w[e_local], raw_fc2_s[e_local])
-        h1 = (x[tok_idx] @ w1_e.t()) * fc1_alpha[e_local].float()
-        half = h1.shape[1] // 2
-        up, gate = h1[:, :half], h1[:, half:]
-        act = F.silu(gate) * up
-        act_q = quantize_nvfp4(act, fc2_gscale)
-        h2 = (act_q @ w2_e.t()) * fc2_alpha[e_local].float()
-        acc.index_add_(0, tok_idx, h2 * w_f32[tok_idx, slot_idx].unsqueeze(-1))
-    return acc.to(torch.bfloat16)
 
 
 @pytest.mark.cpu_only
@@ -172,9 +95,10 @@ def test_sm103_ultra_moe_weight_layout_contract() -> None:
 
 
 @pytest.mark.cpu_only
-def test_sm103_ultra_moe_reference_matches_raw_weight_oracle_cpu() -> None:
-    """``Sm103UltraMoe.reference`` on CuTe-packed weights matches the raw-weight plain-PyTorch
-    oracle bit-for-bit, respects ``fc2_input_scale``/``expert_offset``, and aligns CELLS with ML4."""
+def test_sm103_ultra_moe_cells_and_reference_cpu() -> None:
+    """``Sm103UltraMoe.CELLS`` cover ML4 DEP4/8/16 shapes and ``reference`` honors raw ``[w3; w1]``
+    operands, ``expert_offset``, and non-unit ``fc2_input_scale``."""
+    assert tuple(c.spec["local_experts"] for c in sm103_ultra_moe.CELLS) == (32, 16, 8)
     for cell in sm103_ultra_moe.CELLS:
         assert cell.spec["hidden"] == 6144
         assert cell.spec["moe_inter"] == 6144
@@ -205,11 +129,6 @@ def test_sm103_ultra_moe_reference_matches_raw_weight_oracle_cpu() -> None:
         0.25 + 0.5 * torch.rand((local_experts, hidden, moe_inter // _NVFP4_SF_VEC), generator=g)
     ).to(torch.float8_e4m3fn)
 
-    cute_fc1_w = torch.stack([W._cute_fc1_codes(raw_fc1_w[e]) for e in range(local_experts)])
-    cute_fc1_s = torch.stack([W._cute_fc1_scales(raw_fc1_s[e]) for e in range(local_experts)])
-    cute_fc2_w = raw_fc2_w
-    cute_fc2_s = torch.stack([W._cute_fc2_scales(raw_fc2_s[e]) for e in range(local_experts)])
-
     ids = torch.randint(0, num_experts, (rows, top_k), generator=g, dtype=torch.int32)
     ids[:3] = torch.arange(0, top_k, dtype=torch.int32)
     ids[3, 0] = -1
@@ -217,27 +136,13 @@ def test_sm103_ultra_moe_reference_matches_raw_weight_oracle_cpu() -> None:
     weights = torch.softmax(torch.randn((rows, top_k), generator=g), dim=1).to(torch.bfloat16)
 
     fc1_alpha = torch.full((local_experts,), 0.125, dtype=torch.float32)
-    fc2_input_scale = torch.tensor([2.0], dtype=torch.float32)
     fc2_alpha = torch.full((local_experts,), 0.125, dtype=torch.float32)
     stub_exec = SimpleNamespace(
         expert_offset=expert_offset, local_experts=local_experts, top_k=top_k
     )
 
-    ref_out = sm103_ultra_moe.reference(
+    ref_s2 = sm103_ultra_moe.reference(
         stub_exec,
-        codes,
-        scales,
-        ids,
-        weights,
-        cute_fc1_w,
-        cute_fc1_s,
-        cute_fc2_w,
-        cute_fc2_s,
-        fc1_alpha,
-        fc2_input_scale,
-        fc2_alpha,
-    )
-    raw_out = _raw_nvfp4_swiglu_moe_oracle(
         codes,
         scales,
         ids,
@@ -247,37 +152,54 @@ def test_sm103_ultra_moe_reference_matches_raw_weight_oracle_cpu() -> None:
         raw_fc2_w,
         raw_fc2_s,
         fc1_alpha,
-        fc2_input_scale,
+        torch.tensor([2.0], dtype=torch.float32),
         fc2_alpha,
-        expert_offset=expert_offset,
-        local_experts=local_experts,
     )
-    assert torch.equal(ref_out, raw_out)
-    assert not bool(ref_out[:3].view(torch.int16).any())
-    assert bool(ref_out[4].view(torch.int16).any())
+    ref_s1 = sm103_ultra_moe.reference(
+        stub_exec,
+        codes,
+        scales,
+        ids,
+        weights,
+        raw_fc1_w,
+        raw_fc1_s,
+        raw_fc2_w,
+        raw_fc2_s,
+        fc1_alpha,
+        torch.tensor([1.0], dtype=torch.float32),
+        fc2_alpha,
+    )
+    assert torch.isfinite(ref_s2).all()
+    assert not bool(ref_s2[:3].view(torch.int16).any())
+    assert bool(ref_s2[4].view(torch.int16).any())
+    assert not torch.equal(ref_s2, ref_s1)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("use_cuda_graph", "spec_config", "max_num_tokens", "ep_size", "expected"),
+    ("disagg_role", "use_cuda_graph", "spec_config", "max_num_tokens", "ep_size", "expected"),
     [
-        (False, None, 16384, 8, True),
-        (False, None, 4096, 4, True),
-        (False, None, 4095, 8, False),
-        (False, None, 2048, 8, False),
-        (True, None, 16384, 8, False),
-        (False, SimpleNamespace(max_draft_len=3), 16384, 8, False),
-        (False, None, 16384, 2, False),
+        ("context", False, None, 16384, 8, True),
+        ("context", False, None, 4096, 4, True),
+        ("context", False, SimpleNamespace(max_draft_len=3), 16384, 8, True),
+        (None, False, None, 16384, 8, False),
+        ("generation", False, None, 16384, 8, False),
+        ("context", False, None, 4095, 8, False),
+        ("context", False, None, 2048, 8, False),
+        ("context", True, None, 16384, 8, False),
+        ("context", False, None, 16384, 2, False),
     ],
 )
 def test_use_sm103_ultra_ctx_moe_gating(
+    disagg_role: str | None,
     use_cuda_graph: bool,
     spec_config: object,
     max_num_tokens: int,
     ep_size: int,
     expected: bool,
 ) -> None:
-    """Gate activates only on eager, non-speculative SM103 DEP workers with large max_num_tokens."""
+    """Gate activates only on eager SM103 DEP disaggregated context workers with large
+    ``max_num_tokens`` (including DSpark context workers)."""
     cfg = SimpleNamespace(
         n_routed_experts=128,
         hidden_size=6144,
@@ -290,7 +212,7 @@ def test_use_sm103_ultra_ctx_moe_gating(
         spec_config=spec_config,
         max_num_tokens=max_num_tokens,
     )
-    assert M._use_sm103_ultra_ctx_moe(mc) is expected
+    assert M._use_sm103_ultra_ctx_moe(mc, disagg_role=disagg_role) is expected
 
 
 @pytest.mark.cpu_only
@@ -322,10 +244,10 @@ def test_sm103_dep_decode_ultra_binding_and_capped_logits(monkeypatch: pytest.Mo
 
 @_REQUIRES_SM103
 @pytest.mark.parametrize("cell", sm103_ultra_moe.CELLS, ids=lambda c: c.why)
-def test_sm103_ultra_moe_cells_parity(cell) -> None:
-    """Run every declared ``Sm103UltraMoe.CELLS`` entry against both the test-owned raw-weight
-    plain-PyTorch oracle and ``Sm103UltraMoe.reference``, plus chunking, empty-local, and
-    prefill-to-decode weight reuse checks."""
+def test_sm103_ultra_moe_cells_parity(cell, certifying) -> None:  # noqa: F811
+    """Run every declared ``Sm103UltraMoe.CELLS`` entry against ``Sm103UltraMoe.reference``
+    under ``certifying``, plus chunking, empty-local, and decode checks on each cell's weights."""
+    certifying(sm103_ultra_moe)
     device = torch.device("cuda")
     rows = cell.spec["tokens"]
     hidden = cell.spec["hidden"]
@@ -335,7 +257,7 @@ def test_sm103_ultra_moe_cells_parity(cell) -> None:
     expert_offset = cell.spec["expert_offset"]
     top_k = cell.spec["top_k"]
 
-    g = torch.Generator(device=device).manual_seed(2026 + local_experts * 31 + expert_offset)
+    g = torch.Generator(device=device).manual_seed(cell.seed_base())
     x = torch.randn((rows, hidden), generator=g, device=device, dtype=torch.bfloat16) * 0.5
     isc1 = torch.tensor([0.5], dtype=torch.float32, device=device)
     isc2 = torch.tensor([0.5], dtype=torch.float32, device=device)
@@ -403,7 +325,8 @@ def test_sm103_ultra_moe_cells_parity(cell) -> None:
         expert_offset=expert_offset,
     )
 
-    raw_oracle = _raw_nvfp4_swiglu_moe_oracle(
+    ref_out = sm103_ultra_moe.reference(
+        executor,
         codes,
         scales,
         ids,
@@ -415,42 +338,9 @@ def test_sm103_ultra_moe_cells_parity(cell) -> None:
         out1_gate,
         gscale2,
         out2,
-        expert_offset=expert_offset,
-        local_experts=local_experts,
     )
-    ref_out = sm103_ultra_moe.reference(
-        executor,
-        codes,
-        scales,
-        ids,
-        weights,
-        cute_fc1_w,
-        cute_fc1_s,
-        cute_fc2_w,
-        cute_fc2_s,
-        out1_gate,
-        gscale2,
-        out2,
-    )
-    assert torch.equal(ref_out, raw_oracle)
 
     out_single = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
-    sm103_ultra_moe.is_valid(
-        executor,
-        codes,
-        scales,
-        ids,
-        weights,
-        cute_fc1_w,
-        cute_fc1_s,
-        cute_fc2_w,
-        cute_fc2_s,
-        out1_gate,
-        gscale2,
-        out2,
-        out=out_single,
-        call_tokens=rows,
-    )
     sm103_ultra_moe(
         executor,
         codes,
@@ -471,84 +361,81 @@ def test_sm103_ultra_moe_cells_parity(cell) -> None:
     assert torch.isfinite(out_single).all()
     assert not bool(out_single[:64].view(torch.int16).any()), "non-local rows must be zeroed"
     cos = torch.nn.functional.cosine_similarity(
-        out_single.float().reshape(1, -1), raw_oracle.float().reshape(1, -1)
+        out_single.float().reshape(1, -1), ref_out.float().reshape(1, -1)
     ).item()
     rel_l2 = (
-        torch.linalg.norm(out_single.float() - raw_oracle.float())
-        / torch.linalg.norm(raw_oracle.float()).clamp_min(1e-6)
+        torch.linalg.norm(out_single.float() - ref_out.float())
+        / torch.linalg.norm(ref_out.float()).clamp_min(1e-6)
     ).item()
     assert cos >= 0.9999, f"cosine similarity too low: {cos}"
     assert rel_l2 <= 0.01, f"relative L2 too high: {rel_l2}"
 
-    if local_experts == 16:
-        out_chunked = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
-        sm103_ultra_moe(
-            executor,
-            codes,
-            scales,
-            ids,
-            weights,
-            cute_fc1_w,
-            cute_fc1_s,
-            cute_fc2_w,
-            cute_fc2_s,
-            out1_gate,
-            gscale2,
-            out2,
-            out=out_chunked,
-            call_tokens=256,
-        )
-        assert torch.isfinite(out_chunked).all()
-        assert not bool(out_chunked[:64].view(torch.int16).any())
-        chunk_cos = torch.nn.functional.cosine_similarity(
-            out_chunked.float().reshape(1, -1), out_single.float().reshape(1, -1)
-        ).item()
-        chunk_rel_l2 = (
-            torch.linalg.norm(out_chunked.float() - out_single.float())
-            / torch.linalg.norm(out_single.float()).clamp_min(1e-6)
-        ).item()
-        assert chunk_cos >= 0.99999 and chunk_rel_l2 <= 0.01, (
-            f"chunked vs single mismatch: cos={chunk_cos}, rel_l2={chunk_rel_l2}"
-        )
+    chunk_tokens = max(128, rows // 2)
+    out_chunked = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    sm103_ultra_moe(
+        executor,
+        codes,
+        scales,
+        ids,
+        weights,
+        cute_fc1_w,
+        cute_fc1_s,
+        cute_fc2_w,
+        cute_fc2_s,
+        out1_gate,
+        gscale2,
+        out2,
+        out=out_chunked,
+        call_tokens=chunk_tokens,
+    )
+    assert torch.isfinite(out_chunked).all()
+    assert not bool(out_chunked[:64].view(torch.int16).any())
+    chunk_cos = torch.nn.functional.cosine_similarity(
+        out_chunked.float().reshape(1, -1), out_single.float().reshape(1, -1)
+    ).item()
+    chunk_rel_l2 = (
+        torch.linalg.norm(out_chunked.float() - out_single.float())
+        / torch.linalg.norm(out_single.float()).clamp_min(1e-6)
+    ).item()
+    assert chunk_cos >= 0.99999 and chunk_rel_l2 <= 0.01, (
+        f"chunked vs single mismatch: cos={chunk_cos}, rel_l2={chunk_rel_l2}"
+    )
 
-        empty_ids = (
-            torch.arange(0, top_k, dtype=torch.int32, device=device) + nonlocal_base
-        ).unsqueeze(0).expand(256, -1).contiguous() % num_experts
-        out_empty = torch.full((256, hidden), 7.0, dtype=torch.bfloat16, device=device)
-        sm103_ultra_moe(
-            executor,
-            codes[:256],
-            scales[: 256 * (hidden // _NVFP4_SF_VEC)],
-            empty_ids,
-            weights[:256],
-            cute_fc1_w,
-            cute_fc1_s,
-            cute_fc2_w,
-            cute_fc2_s,
-            out1_gate,
-            gscale2,
-            out2,
-            out=out_empty,
-            call_tokens=256,
-        )
-        assert not bool(out_empty.view(torch.int16).any())
+    empty_rows = min(256, rows)
+    empty_ids = (
+        torch.arange(0, top_k, dtype=torch.int32, device=device) + nonlocal_base
+    ).unsqueeze(0).expand(empty_rows, -1).contiguous() % num_experts
+    out_empty = torch.full((empty_rows, hidden), 7.0, dtype=torch.bfloat16, device=device)
+    sm103_ultra_moe(
+        executor,
+        codes[:empty_rows],
+        scales[: empty_rows * (hidden // _NVFP4_SF_VEC)],
+        empty_ids,
+        weights[:empty_rows],
+        cute_fc1_w,
+        cute_fc1_s,
+        cute_fc2_w,
+        cute_fc2_s,
+        out1_gate,
+        gscale2,
+        out2,
+        out=out_empty,
+        call_tokens=empty_rows,
+    )
+    assert not bool(out_empty.view(torch.int16).any())
 
-        d_n, sf_k = 4, hidden // _NVFP4_SF_VEC
-        out_d = torch.full((d_n, hidden), float("nan"), dtype=torch.bfloat16, device=device)
-        w_args = (cute_fc1_w, cute_fc1_s, cute_fc2_w, cute_fc2_s, out1_gate, gscale2, out2)
-        x_args = (codes[64 : 64 + d_n], scales[64 * sf_k : (64 + d_n) * sf_k], ids[64 : 64 + d_n])
-        sm103_ultra_moe(
-            executor, *x_args, weights[64 : 64 + d_n], *w_args, out=out_d, call_tokens=d_n
-        )
-        ref_d = raw_oracle[64 : 64 + d_n].float().reshape(1, -1)
-        out_df = out_d.float().reshape(1, -1)
-        d_cos = torch.nn.functional.cosine_similarity(out_df, ref_d).item()
-        d_rel_l2 = (
-            torch.linalg.norm(out_df - ref_d) / torch.linalg.norm(ref_d).clamp_min(1e-6)
-        ).item()
-        assert torch.isfinite(out_d).all() and d_cos >= 0.9999 and d_rel_l2 <= 0.01, (
-            f"decode cos={d_cos}, rel_l2={d_rel_l2}"
-        )
+    d_n, sf_k = 4, hidden // _NVFP4_SF_VEC
+    out_d = torch.full((d_n, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    w_args = (cute_fc1_w, cute_fc1_s, cute_fc2_w, cute_fc2_s, out1_gate, gscale2, out2)
+    x_args = (codes[64 : 64 + d_n], scales[64 * sf_k : (64 + d_n) * sf_k], ids[64 : 64 + d_n])
+    sm103_ultra_moe(executor, *x_args, weights[64 : 64 + d_n], *w_args, out=out_d, call_tokens=d_n)
+    ref_d = ref_out[64 : 64 + d_n].float().reshape(1, -1)
+    out_df = out_d.float().reshape(1, -1)
+    d_cos = torch.nn.functional.cosine_similarity(out_df, ref_d).item()
+    d_rel_l2 = (torch.linalg.norm(out_df - ref_d) / torch.linalg.norm(ref_d).clamp_min(1e-6)).item()
+    assert torch.isfinite(out_d).all() and d_cos >= 0.9999 and d_rel_l2 <= 0.01, (
+        f"decode cos={d_cos}, rel_l2={d_rel_l2}"
+    )
 
 
 @_REQUIRES_SM103

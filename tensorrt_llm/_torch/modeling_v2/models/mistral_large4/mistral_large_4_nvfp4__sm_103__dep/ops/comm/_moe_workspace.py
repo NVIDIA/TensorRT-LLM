@@ -14,7 +14,7 @@ Not an entry: holds ``MoeCommWorkspace`` (built at load by ``build_moe_comm_work
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -457,8 +457,8 @@ class MoeCommHandle:
     """Load-time MoE communication bundle for ``moe_dispatch`` and ``moe_combine``.
 
     Holds the Lamport workspace (single-round up to ``one_shot_max_rows``, or multi-round tiled
-    across all step sizes when ``tiled_lamport=True``) alongside the optional large-step fallback:
-    MNNVL one-sided AlltoAll (allocated lazily via ``get_a2a`` only if invoked) or NCCL
+    when ``tiled_lamport=True`` and the widest rank exceeds 8192) alongside the optional
+    large-step fallback: MNNVL one-sided AlltoAll (allocated at load) or NCCL
     ``allgather_list`` / per-tensor ``allgather`` + ``reducescatter`` (``dp_group``, ``dp_pg``).
     """
 
@@ -471,22 +471,16 @@ class MoeCommHandle:
     tiled_lamport: bool = False
     local_experts: int = 0
     use_pdl: bool = True
-    _a2a_spec: Optional[tuple[Mapping, int, int, int]] = None
-    _a2a_cache: list[Optional[MoeAlltoAllWorkspace]] = field(default_factory=lambda: [None])
 
 
 def get_a2a(comm: MoeCommHandle) -> Optional[MoeAlltoAllWorkspace]:
-    """Return the MNNVL AlltoAll workspace, lazily allocating it on first use if configured."""
-    if comm.a2a is not None:
-        return comm.a2a
-    if comm._a2a_cache[0] is not None:
-        return comm._a2a_cache[0]
-    if comm._a2a_spec is None:
-        return None
-    mapping, num_experts, top_k, max_num_tokens = comm._a2a_spec
-    ws = build_moe_alltoall(mapping, num_experts, top_k, max_num_tokens, comm.hidden)
-    comm._a2a_cache[0] = ws
-    return ws
+    """Return the load-time MNNVL AlltoAll workspace, or None if not configured."""
+    return comm.a2a
+
+
+def _lamport_past_one_shot(world: int, rows: int) -> bool:
+    """Return True when a step with widest rank ``rows`` can route to tiled Lamport."""
+    return world != 4 and rows > 8192
 
 
 def build_moe_comm_handle(
@@ -505,18 +499,22 @@ def build_moe_comm_handle(
     """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
     pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     dp_group = list(mapping.tp_group)
-    ring_rows = (
-        one_shot_max_rows if lamport_max_rows is None else max(one_shot_max_rows, lamport_max_rows)
-    )
-    lamport = build_moe_comm_workspace(hidden, ring_rows, mapping.tp_rank, len(dp_group))
+    world = len(dp_group)
     a2a_worlds = (a2a_world,) if isinstance(a2a_world, int) else tuple(a2a_world)
-    tiled_lamport = len(dp_group) in a2a_worlds
-    a2a_spec = (
-        (mapping, num_experts, top_k, max_num_tokens)
-        if max_num_tokens > one_shot_max_rows and len(dp_group) in a2a_worlds
+    tiled_lamport = world in a2a_worlds
+    ring_rows = (
+        max(one_shot_max_rows, lamport_max_rows)
+        if lamport_max_rows is not None
+        and tiled_lamport
+        and _lamport_past_one_shot(world, max_num_tokens)
+        else one_shot_max_rows
+    )
+    lamport = build_moe_comm_workspace(hidden, ring_rows, mapping.tp_rank, world)
+    a2a = (
+        build_moe_alltoall(mapping, num_experts, top_k, max_num_tokens, hidden)
+        if max_num_tokens > one_shot_max_rows and tiled_lamport
         else None
     )
-    world = len(dp_group)
     local_experts = num_experts // world if (world > 0 and num_experts % world == 0) else 0
     if (
         local_experts > 0
@@ -537,7 +535,7 @@ def build_moe_comm_handle(
         )
     return MoeCommHandle(
         lamport=lamport,
-        a2a=None,
+        a2a=a2a,
         dp_group=dp_group,
         dp_pg=dp_pg,
         hidden=hidden,
@@ -545,12 +543,11 @@ def build_moe_comm_handle(
         tiled_lamport=tiled_lamport,
         local_experts=local_experts,
         use_pdl=pdl,
-        _a2a_spec=a2a_spec,
     )
 
 
 def _has_a2a(comm: MoeCommHandle) -> bool:
-    return comm.a2a is not None or comm._a2a_cache[0] is not None or comm._a2a_spec is not None
+    return comm.a2a is not None
 
 
 def use_one_shot(counts: Sequence[int], comm: MoeCommHandle) -> bool:
@@ -560,13 +557,13 @@ def use_one_shot(counts: Sequence[int], comm: MoeCommHandle) -> bool:
         if widest <= comm.one_shot_max_rows or not _has_a2a(comm):
             return True
         world = len(comm.dp_group)
-        if world == 4:
+        if not _lamport_past_one_shot(world, widest):
             return False
         if world == 8:
             # At W=8, MNNVL A2A wins across widest <= 8192 and fill > 33%, while tiled sparse
             # Lamport wins on extreme ragged large steps (1P7D/2P6D at widest > 8192).
-            return widest > 8192 and 3 * sum(counts) <= world * widest
-        return widest > 8192 and 20 * sum(counts) <= 3 * world * widest
+            return 3 * sum(counts) <= world * widest
+        return 20 * sum(counts) <= 3 * world * widest
     if widest > comm.one_shot_max_rows:
         return False
     return not _has_a2a(comm) or sum(counts) <= _A2A_ONE_SHOT_TOTAL_ROWS

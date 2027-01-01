@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU control-flow tests and SM103 GPU equivalence/capture/microbenchmark tests for
+"""CPU control-flow tests and SM103 GPU equivalence/capture tests for
 ``DecodeTarget`` zero-quant fused prologue/epilogue."""
 
 from __future__ import annotations
 
-import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -318,20 +317,47 @@ def test_decode_target_moe_emit_fp8_row_threshold(monkeypatch, rows: int) -> Non
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("use_a2a", [False, True])
+@pytest.mark.parametrize("capturing", [False, True])
 def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
-    monkeypatch, use_a2a: bool
+    monkeypatch, use_a2a: bool, capturing: bool
 ) -> None:
     """Non-Lamport / A2A / NCCL fallback paths in ``DecodeTarget._moe`` cleanly thread
-    ``emit_fp8`` (gated on ``M >= _DECODE_FUSED_QUANT_MIN_ROWS``) and pre-quantized operands."""
+    ``emit_fp8`` (gated on ``M >= _DECODE_FUSED_QUANT_MIN_ROWS``), pre-quantized operands,
+    and overlap shared MLP on the side stream when capturing."""
+    from contextlib import contextmanager
+
     calls: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other) -> None:
+            calls.append(f"{self.name}.wait({other.name})")
+
+    main_stream = _FakeStream("main")
+    side_stream = _FakeStream("side")
+
+    @contextmanager
+    def _fake_stream_ctx(stream):
+        calls.append(f"enter({stream.name})")
+        yield
+        calls.append(f"exit({stream.name})")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **kw: main_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+
     a2a_sentinel = object() if use_a2a else None
     target = M.DecodeTarget.__new__(M.DecodeTarget)
+    target._allow_sparse_moe = False
     target.core = SimpleNamespace(
         eps=_EPS,
         topk=4,
         local_experts=16,
         expert_call_tokens=16,
         _use_pdl=True,
+        _side_stream=side_stream,
         moe_comm=MoeCommHandle(
             lamport=object(),
             a2a=a2a_sentinel,
@@ -390,10 +416,35 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
         assert pack == []
         assert res_out is residual
         if use_a2a:
-            assert calls == ["a2a_combine", "dense_prequant", f"epilogue(emit_fp8={emit_flag})"]
+            expected_calls = (
+                [
+                    "side.wait(main)",
+                    "enter(side)",
+                    "dense_prequant",
+                    "exit(side)",
+                    "a2a_combine",
+                    "main.wait(side)",
+                    f"epilogue(emit_fp8={emit_flag})",
+                ]
+                if capturing
+                else ["a2a_combine", "dense_prequant", f"epilogue(emit_fp8={emit_flag})"]
+            )
+            assert calls == expected_calls
             assert x_fp8 == (("ec", "es") if emit_flag else None)
         else:
-            assert calls == ["dense_prequant", f"moe_combine(emit_fp8={emit_flag})"]
+            expected_calls = (
+                [
+                    "side.wait(main)",
+                    "enter(side)",
+                    "dense_prequant",
+                    "exit(side)",
+                    "main.wait(side)",
+                    f"moe_combine(emit_fp8={emit_flag})",
+                ]
+                if capturing
+                else ["dense_prequant", f"moe_combine(emit_fp8={emit_flag})"]
+            )
+            assert calls == expected_calls
             assert x_fp8 == (("mc", "ms") if emit_flag else None)
         assert torch.equal(x, routed_out + shared_out + residual)
 
@@ -415,9 +466,34 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
     lo_x, lo_x_fp8, lo_res_out = target._moe(lo_pack, L_moe, lo_res, (lo_rows,) * 8, emit_fp8=True)
     assert lo_pack == [] and lo_x_fp8 is None and lo_res_out is lo_res
     if use_a2a:
-        assert calls == ["a2a_combine", "dense_prequant", "epilogue(emit_fp8=False)"]
+        expected_lo = (
+            [
+                "side.wait(main)",
+                "enter(side)",
+                "dense_prequant",
+                "exit(side)",
+                "a2a_combine",
+                "main.wait(side)",
+                "epilogue(emit_fp8=False)",
+            ]
+            if capturing
+            else ["a2a_combine", "dense_prequant", "epilogue(emit_fp8=False)"]
+        )
+        assert calls == expected_lo
     else:
-        assert calls == ["dense_prequant", "moe_combine(emit_fp8=False)"]
+        expected_lo = (
+            [
+                "side.wait(main)",
+                "enter(side)",
+                "dense_prequant",
+                "exit(side)",
+                "main.wait(side)",
+                "moe_combine(emit_fp8=False)",
+            ]
+            if capturing
+            else ["dense_prequant", "moe_combine(emit_fp8=False)"]
+        )
+        assert calls == expected_lo
     assert torch.equal(lo_x, lo_rt + lo_sh + lo_res)
 
 
@@ -1052,86 +1128,3 @@ def test_sm103_decode_fused_quant_cuda_graph_capture_replay(rows: int) -> None:
         assert torch.equal(g_next_x.view(torch.int16), e_next_x.view(torch.int16))
         assert torch.equal(g_next_c.view(torch.uint8), e_next_c.view(torch.uint8))
         assert torch.equal(g_next_s, e_next_s)
-
-
-@_SM103
-@pytest.mark.post_merge
-def test_sm103_decode_fused_quant_latency_microbenchmark(record_property) -> None:
-    """Measure CUDA-graph replay latency (us/call) for fused vs unfused MoE prologue
-    (add+RMSNorm+FP8+NVFP4) and post-MoE epilogue (add2+RMSNorm+FP8) at
-    ``M in {4, 8, 16, 48, 64, 96, 128}`` to validate ``_DECODE_FUSED_QUANT_MIN_ROWS``."""
-    warmup_iters = 20
-    bench_iters = 200
-    summary_lines = [
-        "[SM103 Decode Fused Quant Microbenchmark (us/layer)]",
-        (
-            f"{'M':>4} | {'pro_unfused':>11} {'pro_fused':>10} {'pro_delta':>10} {'pro_spd':>8} | "
-            f"{'epi_unfused':>11} {'epi_fused':>10} {'epi_delta':>10} {'epi_spd':>8} | "
-            f"{'net_71L_ms':>10}"
-        ),
-    ]
-    print(f"\n{summary_lines[0]}")
-    print(summary_lines[1])
-
-    def _time_graph(fn) -> float:
-        for _ in range(5):
-            fn()
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            fn()
-        for _ in range(warmup_iters):
-            g.replay()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        torch.cuda.synchronize()
-        start.record()
-        for _ in range(bench_iters):
-            g.replay()
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) * 1000.0 / bench_iters
-
-    for rows in _DECODE_ROWS:
-        wo, res, w, gs = _gpu_inputs(rows, _HIDDEN, seed=4000 + rows)
-        shared = (torch.randn(rows, _HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
-        routed = (torch.randn(rows, _HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
-        res_u = res.clone()
-        res_f = res.clone()
-        res_eu = res.clone()
-        res_ef = res.clone()
-
-        def _prologue_unfused():
-            o, _ = flashinfer_fused_add_rmsnorm(wo.clone(), res_u, w, _EPS)
-            fp4_quantize(o, gs, 16, False, False)
-            fp8_quantize_1x128_packed_ue8m0(o)
-
-        def _prologue_fused():
-            fused_add_rmsnorm_fp8_fp4_quantize(wo, res_f, w, gs, _EPS)
-
-        def _epilogue_unfused():
-            out = moe_combine_epilogue(routed, shared, res_eu, w, _EPS, emit_fp8=False)
-            fp8_quantize_1x128_packed_ue8m0(out)
-
-        def _epilogue_fused():
-            moe_combine_epilogue(routed, shared, res_ef, w, _EPS, emit_fp8=True)
-
-        pro_u = _time_graph(_prologue_unfused)
-        pro_f = _time_graph(_prologue_fused)
-        epi_u = _time_graph(_epilogue_unfused)
-        epi_f = _time_graph(_epilogue_fused)
-        pro_spd = pro_u / max(pro_f, 1e-3)
-        epi_spd = epi_u / max(epi_f, 1e-3)
-        net_ms = ((pro_u - pro_f) + (epi_u - epi_f)) * 71.0 / 1000.0
-        row_line = (
-            f"{rows:>4} | {pro_u:>9.2f}us {pro_f:>8.2f}us {pro_f - pro_u:>+8.2f}us {pro_spd:>7.2f}x | "
-            f"{epi_u:>9.2f}us {epi_f:>8.2f}us {epi_f - epi_u:>+8.2f}us {epi_spd:>7.2f}x | "
-            f"{net_ms:>+8.3f}ms"
-        )
-        print(row_line)
-        summary_lines.append(row_line)
-        assert pro_f > 0.0 and epi_f > 0.0
-
-    summary_str = "\n".join(summary_lines)
-    record_property("decode_fused_quant_microbench", summary_str)
-    warnings.warn(summary_str, UserWarning)

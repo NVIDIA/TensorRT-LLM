@@ -14,9 +14,13 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.sparse_layout import (
     MAX_INPUT_TOKENS,
     VERIFY_TOKENS,
+    expected_dspark_manager_max_seq_len,
     plan_sparse_layout,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
+    sparse_cache_config as real_sparse_cache_config,
+)
 from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -145,23 +149,27 @@ def test_one_workspace_per_serial_model(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_only_selected_owner_keys_acquire_sparse_storage(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Isolate the model's declaration from native multi-token sizing.
-    def declare_cache(**kwargs: int | float) -> SparseCacheConfig:
+    expected_max_seq_len = expected_dspark_manager_max_seq_len(disable_overlap_scheduler=False)
+
+    # Exercise the real sparse_cache_config signature while stubbing the CUDA-only device limit.
+    def declare_cache(**kwargs) -> SparseCacheConfig:
         assert kwargs == dict(
-            num_selected_units=8192,
+            num_selected_units=2048,
             unit_tokens=1,
             tokens_per_block=32,
+            max_seq_len=expected_max_seq_len,
             gpu_cache_factor=1.5,
+            max_in_flight_tokens=10,
             selection_id=-69,
-            max_input_tokens=10,
+            queries_per_request=4,
+            max_resolvable_entries=cache_manager.sparse_resolve_max_cache_entries,
         )
-        return SparseCacheConfig(
-            num_selected_blocks=8192, max_cached_units=12320, unit_tokens=1, selection_id=-69
-        )
+        return real_sparse_cache_config(**{**kwargs, "max_resolvable_entries": None})
 
     monkeypatch.setattr(cache_manager, "sparse_cache_config", declare_cache)
     manager = object.__new__(_HandoffManager)
     manager.pp_layers = [35, 68, 69, 70, 71]
+    manager.max_seq_len = expected_max_seq_len
     manager.sparse_layout = plan_sparse_layout(_SOURCES, _INDEXERS, depth=3)
     manager._selection_owners = manager.sparse_layout.selection_owners()
     manager._sparse_kv_offload = SimpleNamespace(gpu_cache_factor=1.5)
@@ -181,9 +189,15 @@ def test_only_selected_owner_keys_acquire_sparse_storage(monkeypatch: pytest.Mon
         tokens_per_block=32, cache_tiers=[GpuCacheTierConfig(quota=1 << 28)], layers=layers
     )
     split = manager._build_cache_config(dense)
+    assert split.sparse_max_in_flight_tokens == MAX_INPUT_TOKENS
+    assert split.sparse_queries_per_request == VERIFY_TOKENS
     assert all(not buf.is_sparse for layer in dense.layers for buf in layer.buffers)
     sparse_ids = [i for i, layer in enumerate(split.layers) if layer.sparse_cache is not None]
     assert sparse_ids == [1, 2, 3]
+    for i in sparse_ids:
+        assert split.layers[i].sparse_cache.num_selected_blocks == 2048
+        assert split.layers[i].sparse_cache.max_cached_units == 12320
+        assert split.layers[i].sparse_cache.wide_probe is True
     assert [{buf.role: buf.is_sparse for buf in layer.buffers} for layer in split.layers] == [
         {Role.KEY: False, Role.INDEX_KEY: False},
         {Role.KEY: True, Role.INDEX_KEY: False},
@@ -202,18 +216,17 @@ def test_multidepth_build_cache_config_selection_ids_and_followers(
     from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId, LayerGroupId
 
     verify_followers = getattr(sparse_offload, "_verify_followers", None)
+    expected_max_seq_len = expected_dspark_manager_max_seq_len(disable_overlap_scheduler=False)
 
-    def declare_cache(**kwargs: int | float | None) -> SparseCacheConfig:
-        assert kwargs["num_selected_units"] == 8192
+    def declare_cache(**kwargs) -> SparseCacheConfig:
+        assert kwargs["num_selected_units"] == 2048
         assert kwargs["unit_tokens"] == 1
         assert kwargs["tokens_per_block"] == 32
-        assert kwargs["max_input_tokens"] == 10
-        return SparseCacheConfig(
-            num_selected_blocks=8192,
-            max_cached_units=12320,
-            unit_tokens=1,
-            selection_id=kwargs["selection_id"],
-        )
+        assert kwargs["max_seq_len"] == expected_max_seq_len
+        assert kwargs["max_in_flight_tokens"] == 10
+        assert kwargs["queries_per_request"] == 4
+        assert kwargs["max_resolvable_entries"] is cache_manager.sparse_resolve_max_cache_entries
+        return real_sparse_cache_config(**{**kwargs, "max_resolvable_entries": None})
 
     monkeypatch.setattr(cache_manager, "sparse_cache_config", declare_cache)
     for depth in (3, 12, 24, 33, 39, 45):
@@ -224,6 +237,7 @@ def test_multidepth_build_cache_config_selection_ids_and_followers(
 
         manager = object.__new__(_DepthManager)
         manager.pp_layers = list(range(72))
+        manager.max_seq_len = expected_max_seq_len
         manager.sparse_layout = layout
         manager._selection_owners = layout.selection_owners()
         manager._sparse_kv_offload = SimpleNamespace(gpu_cache_factor=1.5)

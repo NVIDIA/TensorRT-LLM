@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU unit tests and SM103 GPU parity checks for DEP16 mbs=64 and high-B TopK:
 
-1. DEP16 mbs=64 (rows=256) one-shot Lamport selection & zero lazy ``get_a2a()`` allocation.
+1. DEP16 mbs=64 (rows=256) one-shot Lamport selection & zero load-time MNNVL A2A allocation.
 2. DEP16 d=33 & DEP8 d=39 (mbs=64, host_history=180 GiB/rank, host_cache=20 GiB/rank) sparse
    layout, arena/host capacity sizing, and ``gen_prompt_tail_tokens`` fail-fast validation.
 3. Lossless FP32 high-B (B=32..64, rows=128..256) TopK cluster ladder (C=4 added to
@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import inspect
-import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -141,17 +140,16 @@ def _native_dspark() -> DSparkDecodingConfig:
 
 
 @pytest.mark.cpu_only
-def test_dep16_mbs64_one_shot_lamport_and_zero_lazy_a2a(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DEP16 mbs=64 (max_num_tokens=256) stays on one-shot Lamport with zero lazy get_a2a()."""
+def test_dep16_mbs64_one_shot_lamport_and_zero_a2a(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DEP16 mbs=64 (max_num_tokens=256) stays on one-shot Lamport with zero A2A allocation."""
     assert M._ONE_SHOT_ROWS == {4: 1024, 8: 256, 16: 256}
     assert M._LAMPORT_TILE_ROWS[16] >= M._ONE_SHOT_ROWS[16] == 256
 
     mapping = _dep_mapping(16)
     max_num_tokens = 256  # mbs=64, DSpark next_n=4
     one_shot_rows = min(M._ONE_SHOT_ROWS[len(mapping.tp_group)], max_num_tokens)
-    lamport_rows = min(M._LAMPORT_TILE_ROWS[len(mapping.tp_group)], max_num_tokens)
+    lamport_rows = M._LAMPORT_TILE_ROWS[len(mapping.tp_group)]
     assert one_shot_rows == 256
-    assert lamport_rows == 256
 
     built_ws: list[tuple[int, int, int, int]] = []
 
@@ -188,7 +186,7 @@ def test_dep16_mbs64_one_shot_lamport_and_zero_lazy_a2a(monkeypatch: pytest.Monk
     assert built_ws == [(6144, 256, 0, 16)]
     assert comm.one_shot_max_rows == 256
     assert comm.local_experts == 8
-    assert comm._a2a_spec is None
+    assert comm.a2a is None
     assert not ws_mod._has_a2a(comm)
     assert ws_mod.get_a2a(comm) is None
 
@@ -208,8 +206,12 @@ def test_dep16_mbs64_one_shot_lamport_and_zero_lazy_a2a(monkeypatch: pytest.Monk
         assert pbase % 128 == 0 and pbase >= ring_rows * 16
         assert pbase + ring_rows * payload_v4 * 16 <= ring_rows * 6144 * 2
 
-    # Verify a larger prefill max_num_tokens=16384 still allocates _a2a_spec for >256 rows while
-    # keeping <=256 rows on one-shot Lamport.
+    # Verify a larger prefill max_num_tokens=16384 allocates MNNVL A2A eagerly at load for >256
+    # rows and sizes the tiled Lamport ring to 512 rows while keeping <=256 rows on one-shot.
+    a2a_built: list[tuple] = []
+    monkeypatch.setattr(
+        ws_mod, "build_moe_alltoall", lambda *args: (a2a_built.append(args), "eager_a2a")[1]
+    )
     comm_prefill = ws_mod.build_moe_comm_handle(
         mapping,
         hidden=6144,
@@ -221,7 +223,10 @@ def test_dep16_mbs64_one_shot_lamport_and_zero_lazy_a2a(monkeypatch: pytest.Monk
         dp_pg=None,
         lamport_max_rows=M._LAMPORT_TILE_ROWS[16],
     )
-    assert comm_prefill._a2a_spec is not None
+    assert len(a2a_built) == 1
+    assert comm_prefill.a2a == "eager_a2a"
+    assert ws_mod.get_a2a(comm_prefill) == "eager_a2a"
+    assert built_ws[-1] == (6144, 512, 0, 16)
     assert ws_mod.use_one_shot((256,) * 16, comm_prefill)
     assert not ws_mod.use_one_shot((260,) * 16, comm_prefill)
 
@@ -332,7 +337,7 @@ def test_dep16_d33_and_dep8_d39_mbs64_capacity_and_prompt_tail_guard(
         stub_mgr.tokens_per_block = SPARSE_PAGE_TOKENS
         stub_mgr.sparse_layout = layout
         stub_mgr._host_history_capacity_blocks = host_blocks
-        stub_mgr._max_util_for_resume = 0.99
+        stub_mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.99)
         stub_mgr._registered_hbm_planners = ()
         stub_mgr._maybe_register_hbm_admission_capacity()
         assert planner.rank_hbm_tokens == eff_tokens_per_rank
@@ -541,31 +546,11 @@ def _assert_lossless_topk_exact(
             assert torch.equal(got_scores, ref_scores), f"row {r}: FP32 top-k score set mismatch"
 
 
-def _time_cold_l2(fn, l2_flush_buf: torch.Tensor, *, warmup: int = 8, iters: int = 30) -> float:
-    """Measure median GPU kernel latency (us) with explicit cold-L2 (>192 MB) flush before each run."""
-    for _ in range(warmup):
-        l2_flush_buf.add_(1)
-        fn()
-    torch.cuda.synchronize()
-    samples_us: list[float] = []
-    for _ in range(iters):
-        l2_flush_buf.add_(1)
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        fn()
-        end.record()
-        torch.cuda.synchronize()
-        samples_us.append(start.elapsed_time(end) * 1000.0)
-    samples_us.sort()
-    return samples_us[len(samples_us) // 2]
-
-
 @_SM103
 @pytest.mark.post_merge
-def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> None:
-    """SM103 GPU lossless FP32 parity + cold-L2 latency microbench at B in {32, 40, 48, 56, 64}
-    (rows=128..256) with ragged 750K-894K stragglers comparing
+def test_sm103_highb_topk_parity() -> None:
+    """SM103 GPU lossless FP32 parity and zero-allocation CUDA-graph capture at
+    B in {32, 40, 48, 56, 64} (rows=128..256) with ragged 750K-894K stragglers comparing
     ``selfsampling_topk_run_varlen`` vs ``ClusterRadix(C=4)`` vs ``ClusterRadix(C=8)``."""
     dev = torch.cuda.current_device()
     sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
@@ -606,13 +591,8 @@ def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> 
         gvr_workspace=ws,
         highb_backend="cluster_radix_c8",
     )
-    # Direct C=4 and C=8 handles so B=32 (rows=128) is also benchmarked apples-to-apples against
-    # both gvr_ragged and direct selfsampling_topk_run_varlen.
     compiled_c4 = build_cluster(dev, next_n=4, cluster=4, use_pdl=True)
     compiled_c8 = build_cluster(dev, next_n=4, cluster=8, use_pdl=True)
-
-    # >192 MB L2 flush tensor (256 MiB int32) to guarantee cold-L2 measurements on GB300 SM103.
-    l2_flush = torch.zeros(64 * 1024 * 1024, dtype=torch.int32, device="cuda")
 
     max_rows = 64 * 4
     gen = torch.Generator(device="cuda").manual_seed(20261224)
@@ -623,17 +603,6 @@ def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> 
     out_c4 = torch.empty((max_rows, TOP_K), dtype=torch.int32, device="cuda")
     out_c8 = torch.empty((max_rows, TOP_K), dtype=torch.int32, device="cuda")
     out_ragged = torch.empty((max_rows, TOP_K), dtype=torch.int32, device="cuda")
-
-    summary_lines = [
-        f"[SM103 High-B TopK Cold-L2 Microbench (width={width}, ragged 750K-894K stragglers, median us/call)]",
-        (
-            f"{'B':>3} {'rows':>4} {'mean_kv':>8} {'max_kv':>7} | "
-            f"{'varlen_us':>10} {'c4_us':>10} {'c8_us':>10} {'extra_us':>10} | "
-            f"{'best':>10} {'44L_delta_ms':>12}"
-        ),
-    ]
-    print(f"\n{summary_lines[0]}")
-    print(summary_lines[1])
 
     for batch in (32, 40, 48, 56, 64):
         rows = batch * 4
@@ -649,7 +618,6 @@ def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> 
 
         # Exact lossless FP32 parity against independent torch.topk reference on all paths.
         if batch == 32:
-            # At B=32 (rows=128), selector runs gvr_ragged; also run direct varlen for apples-to-apples.
             dsa_indexer_topk_decode(logits, kv_lens, orag, 4, aux_i, aux_l, selector=sel_varlen)
             _assert_lossless_topk_exact(logits, kv_lens, orag)
             dsa_topk_mod.selfsampling_topk_run_varlen(
@@ -675,78 +643,6 @@ def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> 
         _assert_lossless_topk_exact(logits, kv_lens, o8)
         assert int(ws[:512].count_nonzero().item()) == 0, f"dirty GVR control header at B={batch}"
 
-        # Cold-L2 timings.
-        if batch == 32:
-            t_varlen = _time_cold_l2(
-                lambda: dsa_topk_mod.selfsampling_topk_run_varlen(
-                    logits,
-                    kv_lens,
-                    ov,
-                    next_n=4,
-                    compress_ratio=1,
-                    max_seq_len=width,
-                    workspace=ws,
-                    wide_cta_rows=True,
-                    pdl=True,
-                ),
-                l2_flush,
-            )
-            t_c4 = _time_cold_l2(
-                lambda: cluster_radix_topk_decode(
-                    logits, kv_lens, o4, aux_i, aux_l, compiled=compiled_c4
-                ),
-                l2_flush,
-            )
-            t_c8 = _time_cold_l2(
-                lambda: cluster_radix_topk_decode(
-                    logits, kv_lens, o8, aux_i, aux_l, compiled=compiled_c8
-                ),
-                l2_flush,
-            )
-            t_ragged = _time_cold_l2(
-                lambda: dsa_indexer_topk_decode(
-                    logits, kv_lens, orag, 4, aux_i, aux_l, selector=sel_varlen
-                ),
-                l2_flush,
-            )
-            extra_str = f"{t_ragged:>8.1f}r"
-        else:
-            t_varlen = _time_cold_l2(
-                lambda: dsa_indexer_topk_decode(
-                    logits, kv_lens, ov, 4, aux_i, aux_l, selector=sel_varlen
-                ),
-                l2_flush,
-            )
-            t_c4 = _time_cold_l2(
-                lambda: dsa_indexer_topk_decode(
-                    logits, kv_lens, o4, 4, aux_i, aux_l, selector=sel_c4
-                ),
-                l2_flush,
-            )
-            t_c8 = _time_cold_l2(
-                lambda: dsa_indexer_topk_decode(
-                    logits, kv_lens, o8, 4, aux_i, aux_l, selector=sel_c8
-                ),
-                l2_flush,
-            )
-            extra_str = f"{'--':>10}"
-
-        candidates = [("varlen", t_varlen), ("cluster_c4", t_c4), ("cluster_c8", t_c8)]
-        best_name, best_us = min(candidates, key=lambda item: item[1])
-        # Net 44-layer step delta of best cluster variant vs gvr_varlen (negative = faster).
-        best_cluster_us = min(t_c4, t_c8)
-        delta_44l_ms = (best_cluster_us - t_varlen) * 44.0 / 1000.0
-        mean_kv = sum(kv_list) // len(kv_list)
-        max_kv = max(kv_list)
-        row_str = (
-            f"{batch:>3} {rows:>4} {mean_kv:>8} {max_kv:>7} | "
-            f"{t_varlen:>8.1f}us {t_c4:>8.1f}us {t_c8:>8.1f}us {extra_str} | "
-            f"{best_name:>10} {delta_44l_ms:>+10.3f}ms"
-        )
-        summary_lines.append(row_str)
-        print(row_str)
-        assert t_varlen > 0.0 and t_c4 > 0.0 and t_c8 > 0.0
-
     # Verify CUDA-graph capture with zero capture allocations for ClusterRadix C=4 at B=64 (rows=256).
     rows_cg = 64 * 4
     kv_cg = torch.tensor(_long_context_ragged_kv_lens(64, width), dtype=torch.int32, device="cuda")
@@ -768,7 +664,3 @@ def test_sm103_highb_topk_parity_and_cold_l2_microbenchmark(record_property) -> 
     out_cg.fill_(-7)
     g.replay()
     _assert_lossless_topk_exact(logits_full[:rows_cg], kv_cg, out_cg)
-
-    summary_str = "\n".join(summary_lines)
-    record_property("highb_topk_microbench", summary_str)
-    warnings.warn(summary_str, UserWarning)

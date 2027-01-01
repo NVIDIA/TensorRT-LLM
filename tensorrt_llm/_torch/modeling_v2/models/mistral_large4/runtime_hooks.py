@@ -11,7 +11,7 @@ and DEP ModelCores without cross-ModelCore imports or model-specific boolean fie
   ``TRTLLM_EXECUTOR_THREAD_PIN_CORES`` and ``TLLM_NUMA_AWARE_WORKER_AFFINITY``);
 - GPU-local NUMA pinned staging buffers via ``RuntimeHooks.numa_local_pinned_buffers=True``
   for the stock copy pack, steady MTP staging, and standard V2 KV block tables;
-- 200 us Python thread switch interval and optional post-warmup GC freeze/disable
+- 200 us Python thread switch interval and optional post-warmup GC freeze
   lifecycle (:class:`Ml4ExecutorEvents`);
 - :class:`MistralLarge4PerfCacheManager` (subclass of :class:`MistralLarge4CacheManager`)
   preserving the owner-only ``fp8_ds_mla`` latent pool, static non-TTL retention filter,
@@ -146,6 +146,18 @@ _ML4_CHANGED_SPAN_SITES: frozenset[CopySite] = frozenset(
 )
 
 
+def _make_copy_plan(*, use_cuda_graph: bool, include_spec_rng: bool) -> CopyPlan:
+    if not use_cuda_graph:
+        return CopyPlan()
+    merge = _ML4_BASE_MERGED_SITES | _SPEC_RNG_SITES if include_spec_rng else _ML4_BASE_MERGED_SITES
+    return CopyPlan(
+        merge=merge,
+        changed_span=_ML4_CHANGED_SPAN_SITES,
+        parallel_scatter=True,
+        final_flush=InGraph(early_copy=True),
+    )
+
+
 def build_ml4_copy_plan(
     *,
     use_cuda_graph: bool = True,
@@ -159,21 +171,12 @@ def build_ml4_copy_plan(
     from ``merge`` when expanded verify rows exceed ``_MAX_MERGED_RNG_ROWS``
     so the 16 KiB in-graph replay window stays bounded.
     """
-    if not use_cuda_graph:
-        return CopyPlan()
-    merge = _ML4_BASE_MERGED_SITES
-    if (
+    include_spec_rng = (
         max_batch_size is not None
         and max_batch_size > 0
         and max_batch_size * (1 + max(int(max_draft_len or 0), 0)) <= _MAX_MERGED_RNG_ROWS
-    ):
-        merge = merge | _SPEC_RNG_SITES
-    return CopyPlan(
-        merge=merge,
-        changed_span=_ML4_CHANGED_SPAN_SITES,
-        parallel_scatter=True,
-        final_flush=InGraph(early_copy=True),
     )
+    return _make_copy_plan(use_cuda_graph=use_cuda_graph, include_spec_rng=include_spec_rng)
 
 
 def build_sm107_copy_plan(*, use_cuda_graph: bool = True) -> CopyPlan:
@@ -182,21 +185,14 @@ def build_sm107_copy_plan(*, use_cuda_graph: bool = True) -> CopyPlan:
     Returns an empty plan when CUDA graphs are disabled because ``device_copy``
     only opens its pack on replayed CUDA graphs.
     """
-    if not use_cuda_graph:
-        return CopyPlan()
-    return CopyPlan(
-        merge=_ML4_BASE_MERGED_SITES | _SPEC_RNG_SITES,
-        changed_span=_ML4_CHANGED_SPAN_SITES,
-        parallel_scatter=True,
-        final_flush=InGraph(early_copy=True),
-    )
+    return _make_copy_plan(use_cuda_graph=use_cuda_graph, include_spec_rng=True)
 
 
 class Ml4ExecutorEvents:
     """Executor lifecycle events for Mistral Large 4 serving (``ExecutorEvents``).
 
     Lowers the Python GIL switch interval during the overlap serving loop, optionally
-    freezes/disables cyclic GC after warmup, and restores interpreter state cleanly on
+    freezes cyclic GC after warmup, and restores interpreter state cleanly on
     shutdown. Thread affinity is owned by the shared executor policy
     (``RuntimeHooks.executor_thread_pin_cores``).
     """
@@ -206,31 +202,19 @@ class Ml4ExecutorEvents:
         *,
         gil_switch_us: float = GIL_SWITCH_US,
         freeze_gc: bool = False,
-        disable_gc: bool = False,
     ) -> None:
         self.gil_switch_us = float(gil_switch_us)
         self.freeze_gc = bool(freeze_gc)
-        self._disable_gc = bool(disable_gc)
         self._prev_switch_interval: Optional[float] = None
         self._gc_frozen: bool = False
-        self._gc_prev_enabled: Optional[bool] = None
 
     def after_warmup(self) -> None:
-        if not self.freeze_gc and not self._disable_gc:
+        if not self.freeze_gc or self._gc_frozen:
             return
-        if self._gc_frozen or self._gc_prev_enabled is not None:
-            return
-        if self.freeze_gc:
-            gc.collect()
-            gc.freeze()
-            self._gc_frozen = True
-        if self._disable_gc:
-            self._gc_prev_enabled = gc.isenabled()
-            if self._gc_prev_enabled:
-                gc.disable()
-        logger.info(
-            f"{_LOG}: after_warmup gc frozen={self._gc_frozen} disabled={not gc.isenabled()}"
-        )
+        gc.collect()
+        gc.freeze()
+        self._gc_frozen = True
+        logger.info(f"{_LOG}: after_warmup gc frozen={self._gc_frozen}")
 
     def before_overlap_loop(self) -> None:
         self._prev_switch_interval = sys.getswitchinterval()
@@ -244,10 +228,6 @@ class Ml4ExecutorEvents:
         if self._gc_frozen:
             gc.unfreeze()
             self._gc_frozen = False
-        if self._gc_prev_enabled is not None:
-            if self._gc_prev_enabled:
-                gc.enable()
-            self._gc_prev_enabled = None
         if self._prev_switch_interval is not None:
             sys.setswitchinterval(self._prev_switch_interval)
             self._prev_switch_interval = None
@@ -273,6 +253,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
     RETENTION_SEEN_CONV_CAP: int = 65536
 
     def __init__(self, *args, **kwargs) -> None:
+        self._ml4_auto_retention: bool = False
         self._ml4_cold_tier_offload_min_priority: int = 0
         self._ml4_disk_offload_min_priority: int = 0
         self._ml4_seen_conv_ids: OrderedDict[object, None] = OrderedDict()
@@ -292,7 +273,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
 
     def _is_static_retention_filter_active(self) -> bool:
         return (
-            getattr(self, "_ml4_cold_tier_offload_min_priority", 0) > self.RETENTION_DROP_PRIORITY
+            bool(getattr(self, "_ml4_auto_retention", False))
             and getattr(self, "enable_block_reuse", False)
             and not getattr(self, "is_draft", False)
             and not getattr(self, "is_estimating_kv_cache", False)
@@ -310,8 +291,10 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
             and not getattr(self, "is_draft", False)
             and not getattr(self, "is_estimating_kv_cache", False)
             and bool(getattr(kv_cache_config, "disk_cache_path", None))
+            and (getattr(kv_cache_config, "disk_cache_size", None) or 0) > 0
             and getattr(kv_cache_config, "cold_tier_offload_min_priority", None) is None
         )
+        self._ml4_auto_retention = bool(auto_retention)
         disk_offload_min_prio = 0
         tiers_for_build = cache_tiers
         if cache_tiers:
@@ -370,8 +353,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
             return base
 
         token_range_cls = KvCacheRetentionConfig.TokenRangeRetentionConfig
-        min_offload_prio = int(getattr(self, "_ml4_cold_tier_offload_min_priority", 0))
-        keep_prio = min(100, max(self.RETENTION_KEEP_PRIORITY, min_offload_prio))
+        keep_prio = self.RETENTION_KEEP_PRIORITY
         drop_prio = self.RETENTION_DROP_PRIORITY
         prompt_len = int(getattr(req, "prompt_len", 0) or 0)
         conv_id = self._conversation_id_for_request(req)
@@ -397,7 +379,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
 
         disk_min_prio = int(getattr(self, "_ml4_disk_offload_min_priority", 0))
         host_only_prio = self.RETENTION_HOST_ONLY_PRIORITY
-        if disk_min_prio > host_only_prio and host_only_prio >= min_offload_prio:
+        if disk_min_prio > host_only_prio:
             sched = getattr(req, "py_scheduling_params", None)
             affinity_id = (
                 getattr(sched, "subagent_affinity_id", None) if sched is not None else None
@@ -484,10 +466,12 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         rank_hbm_tokens = max_num_blocks * tokens_per_block
         if rank_hbm_tokens <= 0:
             return
-        default_max_util = Ml4HbmAwareAdmissionPlanner.DEFAULT_MAX_UTIL_FOR_RESUME
-        max_util = max(
-            float(getattr(self, "_max_util_for_resume", default_max_util)),
-            default_max_util,
+        py_cfg = getattr(self, "kv_cache_manager_py_config", None)
+        raw_max_util = getattr(py_cfg, "max_util_for_resume", None) if py_cfg is not None else None
+        max_util = float(
+            Ml4HbmAwareAdmissionPlanner.DEFAULT_MAX_UTIL_FOR_RESUME
+            if raw_max_util is None
+            else raw_max_util
         )
         self._registered_hbm_planners = _register_dep_hbm_capacity(rank_hbm_tokens, max_util)
         if self._registered_hbm_planners:
@@ -672,7 +656,7 @@ class Ml4HbmAwareAdmissionPlanner:
 
     DEFAULT_WINDOW = KV_BALANCE_WINDOW
     DEFAULT_COUNT_SLACK = 1
-    DEFAULT_MAX_UTIL_FOR_RESUME = 0.985
+    DEFAULT_MAX_UTIL_FOR_RESUME = 0.95
     DEFAULT_OSL_HEADROOM_PER_REQUEST = 768
     MAX_PLAN_CAP_UTIL = 0.994
     MAX_RESERVED_RANKS = 1
@@ -976,10 +960,7 @@ def _build_runtime_hooks(
             perf_metrics_timing_side_stream=True,
         )
     graph_worker = bool(use_cuda_graph)
-    events = Ml4ExecutorEvents(
-        freeze_gc=True,
-        disable_gc=not enable_attention_dp,
-    )
+    events = Ml4ExecutorEvents(freeze_gc=True)
     admission_planner: Optional[Ml4HbmAwareAdmissionPlanner] = None
     if enable_attention_dp and graph_worker:
         admission_planner = Ml4HbmAwareAdmissionPlanner()
@@ -1067,7 +1048,7 @@ def build_dep_runtime_hooks(
             ``allow_sparse_handoff=True`` (defaults ON for CUDA-graph GEN when an active
             sparse handoff depth is set, with ``TRTLLM_ML4_GEN_SPARSE_PREFETCH_FOLLOWERS=0``
             opt-out, and always kept ``False`` on dense/eager CTX).
-        perf_hooks: Enable SM103 perf hooks (``MistralLarge4PerfCacheManager``, GC freeze/disable,
+        perf_hooks: Enable SM103 perf hooks (``MistralLarge4PerfCacheManager``, GC freeze,
             HBM-aware admission planner, and context chunk cost policy). Defaults to
             ``allow_sparse_handoff`` so callers without opt-in keep the base
             :class:`MistralLarge4CacheManager` profile.

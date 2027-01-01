@@ -280,6 +280,53 @@ def test_prefill_ctx_workspace_reclamation_and_indexer_before_q_buf(monkeypatch)
     assert events.index("indexer") < events.index("wq") < events.index("ssmax")
     assert len(q_buf_ptrs) == 3 and attn_out_ptrs == q_buf_ptrs
 
+    # Once profiled, normal steps size ws_cap to n_kv while KV-cache estimation reserves room.
+    assert target._ws_profiled is True
+    ctx_normal = target._ctx_workspace(med_step, 300, dev, estimating=False)
+    assert ctx_normal.ws_cap == 500
+    ctx_est = target._ctx_workspace(med_step, 300, dev, estimating=True)
+    assert ctx_est.ws_cap == 1024
+
+    alloc_rows: list[int] = []
+
+    def _capture_attn_ctx(step, L, fq, lat_out, req_idx, topk_buf, ctx):
+        alloc_rows.append(ctx.ws_buf.untyped_storage().nbytes() // (48 * 2))
+
+    monkeypatch.setattr(target, "_attn_ctx", _capture_attn_ctx)
+    L0 = SimpleNamespace(
+        index=0,
+        kv_source=0,
+        owner=False,
+        rope=False,
+        nope=16,
+        indexer=None,
+        wq="wq",
+        wq_s=None,
+        ssmax_s=None,
+        ssmax_b=None,
+        k_b=None,
+        v_b_t=None,
+        wo="wo",
+        wo_s=None,
+    )
+    for ctx_case in (ctx_normal, ctx_est):
+        target._attention(
+            {},
+            L0,
+            x,
+            pos,
+            req_idx,
+            topk_buf,
+            nope_lat,
+            ctx_case,
+            300,
+            False,
+            True,
+            pad_heads=True,
+            fuse_vup_wo=False,
+        )
+    assert alloc_rows == [500, 1024]
+
 
 def test_prefill_fused_lamport_quant_and_inplace_add_routing(monkeypatch) -> None:
     """PrefillTarget uses allreduce_add_rmsnorm_nvfp4, allreduce_add2_rmsnorm (<=3072), and in-place add (>3072)."""

@@ -299,6 +299,12 @@ def _check_sparse_handoff(
         if llm_args is not None and getattr(llm_args, "kv_connector_config", None) is not None:
             reasons.append("ML4 sparse GEN offload does not support kv_connector_config")
         if llm_args is not None:
+            kv_cfg = getattr(llm_args, "kv_cache_config", None)
+            if kv_cfg is not None and getattr(kv_cfg, "enable_block_reuse", False):
+                reasons.append(
+                    "ML4 sparse GEN offload does not support enable_block_reuse or joint draft "
+                    "reuse; set kv_cache_config.enable_block_reuse=False"
+                )
             prompt_tail = getattr(llm_args, "gen_prompt_tail_tokens", None)
             if prompt_tail is not None and prompt_tail > 0:
                 reasons.append(

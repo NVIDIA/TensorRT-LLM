@@ -384,7 +384,7 @@ def test_sparse_handoff_check_deployment_gates_before_allocation(
             cache_manager,
             "_ml4_sparse_runtime_prerequisites_missing",
             lambda *, require_gen_apis: (
-                ["SparseCacheConfig.max_input_tokens (simulated)"]
+                ["KVCacheManagerConfig.sparse_max_in_flight_tokens (simulated)"]
                 if require_gen_apis
                 else ["PeerRegistrar.get_pool_pairs (simulated)"]
             ),
@@ -519,6 +519,13 @@ def test_sparse_handoff_check_deployment_gates_before_allocation(
             _llm_args(offload=True, kv_connector_config=connector_cfg),
             (10, 3),
         )
+    with pytest.raises(NoTarget, match="enable_block_reuse"):
+        deployment.check_deployment(
+            "mistral_large_4_nvfp4__sm_103__dep",
+            _model_cfg(mapping, spec_config=spec, offload=True),
+            _llm_args(offload=True, enable_block_reuse=True),
+            (10, 3),
+        )
     # Fail-fast validation rejects gen_prompt_tail_tokens > 0 with GEN sparse offload (both real
     # TorchLlmArgs with gen_prompt_tail_tokens=256 and bypassed stubs with positive values), while
     # allowing gen_prompt_tail_tokens=None on sparse GEN and gen_prompt_tail_tokens=256 on dense GEN.
@@ -630,7 +637,12 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
     ctx_sparse = DeepSeekSparseAttentionConfig(
         index_n_heads=32, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=False
     )
-    kv_cfg = KvCacheConfig(use_kv_cache_manager_v2=True, dtype="fp8_ds_mla", tokens_per_block=32)
+    kv_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8_ds_mla",
+        tokens_per_block=32,
+        enable_block_reuse=False,
+    )
     mapping = _dep_mapping(8)
     spec = _native_dspark_config()
 
@@ -697,7 +709,7 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
     with monkeypatch.context() as missing_mp:
         missing_mp.setattr(PeerRegistrar, "get_pool_pairs", None, raising=False)
         missing_mp.setattr(
-            cache_manager, "SparseCacheConfig", type("_StubSparseCacheConfig", (), {})
+            cache_manager, "KVCacheManagerConfig", type("_StubKVCacheManagerConfig", (), {})
         )
         missing_mp.setattr(cache_manager, "sparse_cache_config", lambda **kwargs: None)
         missing_mp.setattr(
@@ -716,8 +728,14 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
 
         gen_missing = cache_manager._ml4_sparse_runtime_prerequisites_missing(require_gen_apis=True)
         assert any("PeerRegistrar.get_pool_pairs" in item for item in gen_missing)
-        assert any("SparseCacheConfig.max_input_tokens" in item for item in gen_missing)
-        assert any("sparse_cache_config(..., max_input_tokens=...)" in item for item in gen_missing)
+        assert any(
+            "KVCacheManagerConfig.sparse_max_in_flight_tokens" in item for item in gen_missing
+        )
+        assert any(
+            "sparse_cache_config(..., max_seq_len=..., max_in_flight_tokens=..., queries_per_request=...)"
+            in item
+            for item in gen_missing
+        )
         assert any("wait_for_sparse_registration" in item for item in gen_missing)
         assert any("_wait_for_kv_dram_registration_readiness" in item for item in gen_missing)
         assert any("_supports_dspark_sparse_offload" in item for item in gen_missing)
@@ -883,7 +901,9 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
             disable_overlap_scheduler=False,
         )
     # KV connector or joint draft reuse on GEN sparse offload must fail before allocation.
-    with pytest.raises(NotImplementedError, match="KV connectors or joint draft reuse"):
+    with pytest.raises(
+        NotImplementedError, match="KV connectors, block reuse, or joint draft reuse"
+    ):
         MistralLarge4SparseHandoffPerfCacheManager(
             kv_cfg,
             CacheTypeCpp.SELFKONLY,
@@ -902,7 +922,9 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
             kv_connector_manager=object(),
             disable_overlap_scheduler=False,
         )
-    with pytest.raises(NotImplementedError, match="KV connectors or joint draft reuse"):
+    with pytest.raises(
+        NotImplementedError, match="KV connectors, block reuse, or joint draft reuse"
+    ):
         MistralLarge4SparseHandoffPerfCacheManager(
             kv_cfg,
             CacheTypeCpp.SELFKONLY,
@@ -919,6 +941,31 @@ def test_manager_init_length_role_and_partition_contract(monkeypatch: pytest.Mon
             pretrained_config=pretrained,
             is_disagg=True,
             joint_kv_cache_reuse=True,
+            disable_overlap_scheduler=False,
+        )
+    with pytest.raises(
+        NotImplementedError, match="KV connectors, block reuse, or joint draft reuse"
+    ):
+        MistralLarge4SparseHandoffPerfCacheManager(
+            KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                dtype="fp8_ds_mla",
+                tokens_per_block=32,
+                enable_block_reuse=True,
+            ),
+            CacheTypeCpp.SELFKONLY,
+            num_layers=72,
+            num_kv_heads=1,
+            head_dim=576,
+            tokens_per_block=32,
+            max_seq_len=1048584,
+            max_batch_size=32,
+            mapping=mapping,
+            dtype=DataType.FP8,
+            spec_config=spec,
+            sparse_attention_config=gen_sparse,
+            pretrained_config=pretrained,
+            is_disagg=True,
             disable_overlap_scheduler=False,
         )
     # Non-3 max_total_draft_tokens, beam>1, and Helix CP must fail before allocation.
@@ -1076,7 +1123,12 @@ def test_post_super_init_validation_shuts_down_and_allreduces_ctx_clamp(
     gen_sparse = DeepSeekSparseAttentionConfig(
         index_n_heads=32, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=True
     )
-    kv_cfg = KvCacheConfig(use_kv_cache_manager_v2=True, dtype="fp8_ds_mla", tokens_per_block=32)
+    kv_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8_ds_mla",
+        tokens_per_block=32,
+        enable_block_reuse=False,
+    )
     spec = _native_dspark_config()
     owners = {i for i, src in enumerate(_SOURCES) if src == i}
 
@@ -1216,7 +1268,7 @@ def test_sparse_gen_hbm_admission_bounded_by_host_history_capacity() -> None:
     tight_mgr.tokens_per_block = 32
     tight_mgr.sparse_layout = layout
     tight_mgr._host_history_capacity_blocks = 80_000
-    tight_mgr._max_util_for_resume = 0.985
+    tight_mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.985)
     tight_mgr._registered_hbm_planners = ()
     tight_mgr._maybe_register_hbm_admission_capacity()
     assert planner.rank_hbm_tokens == 80_000 * 32
@@ -1229,7 +1281,7 @@ def test_sparse_gen_hbm_admission_bounded_by_host_history_capacity() -> None:
     wide_mgr.tokens_per_block = 32
     wide_mgr.sparse_layout = layout
     wide_mgr._host_history_capacity_blocks = 150_000
-    wide_mgr._max_util_for_resume = 0.985
+    wide_mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.985)
     wide_mgr._registered_hbm_planners = ()
     wide_mgr._maybe_register_hbm_admission_capacity()
     assert planner.rank_hbm_tokens == 90_000 * 32
@@ -1242,7 +1294,7 @@ def test_sparse_gen_hbm_admission_bounded_by_host_history_capacity() -> None:
     dense_mgr.tokens_per_block = 32
     dense_mgr.sparse_layout = None
     dense_mgr._host_history_capacity_blocks = 50_000
-    dense_mgr._max_util_for_resume = 0.985
+    dense_mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.985)
     dense_mgr._registered_hbm_planners = ()
     dense_mgr._maybe_register_hbm_admission_capacity()
     assert planner.rank_hbm_tokens == 110_000 * 32
@@ -1394,7 +1446,12 @@ def test_multidepth_sparse_handoff_selection_deployment_and_layouts(
     ctx_sparse = DeepSeekSparseAttentionConfig(
         index_n_heads=32, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=False
     )
-    kv_cfg = KvCacheConfig(use_kv_cache_manager_v2=True, dtype="fp8_ds_mla", tokens_per_block=32)
+    kv_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8_ds_mla",
+        tokens_per_block=32,
+        enable_block_reuse=False,
+    )
 
     monkeypatch.delenv(SPARSE_PREFETCH_FOLLOWERS_ENV, raising=False)
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
@@ -1765,7 +1822,12 @@ def test_sparse_follower_prefetch_env_manager_and_deployment_guards(
     ctx_sparse = DeepSeekSparseAttentionConfig(
         index_n_heads=32, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=False
     )
-    kv_cfg = KvCacheConfig(use_kv_cache_manager_v2=True, dtype="fp8_ds_mla", tokens_per_block=32)
+    kv_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        dtype="fp8_ds_mla",
+        tokens_per_block=32,
+        enable_block_reuse=False,
+    )
 
     # 1. Default dense mode (HANDOFF_DEPTH unset): unset / empty / whitespace / '0' all return False.
     monkeypatch.delenv(SPARSE_HANDOFF_DEPTH_ENV, raising=False)
@@ -2543,7 +2605,7 @@ def test_sparse_offload_rank_plan_cap_reflects_expanded_d24_d33_d39_d45_capacity
     dense_stub.enable_block_reuse = False
     dense_stub.sparse_layout = None
     dense_stub.tokens_per_block = 32
-    dense_stub._max_util_for_resume = 0.985
+    dense_stub.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.985)
     dense_stub._registered_hbm_planners = ()
     dense_stub._maybe_register_hbm_admission_capacity()
     dense_cap = planner.rank_plan_cap
@@ -2573,7 +2635,7 @@ def test_sparse_offload_rank_plan_cap_reflects_expanded_d24_d33_d39_d45_capacity
         mgr.sparse_layout = layout
         mgr.tokens_per_block = 32
         mgr._host_history_capacity_blocks = wide_host_blocks
-        mgr._max_util_for_resume = 0.985
+        mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.985)
         mgr._registered_hbm_planners = ()
         mgr._maybe_register_hbm_admission_capacity()
         assert planner.rank_hbm_tokens == primary_blocks * 32
@@ -2587,17 +2649,13 @@ def test_sparse_offload_rank_plan_cap_reflects_expanded_d24_d33_d39_d45_capacity
         assert planner.rank_hbm_tokens == tight_host_blocks * 32
         assert planner.rank_plan_cap == int(tight_host_blocks * 32 * 0.985)
 
-        # Default KvCacheConfig.max_util_for_resume=0.95 must NOT tighten planner below
-        # DEFAULT_MAX_UTIL_FOR_RESUME (0.985).
+        # User kv_cache_manager_py_config.max_util_for_resume (default 0.95) is honored directly
+        # without an upward floor.
         mgr._host_history_capacity_blocks = wide_host_blocks
-        mgr._max_util_for_resume = 0.95
+        mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.95)
         mgr._maybe_register_hbm_admission_capacity()
-        assert planner.max_util_for_resume == pytest.approx(
-            Ml4HbmAwareAdmissionPlanner.DEFAULT_MAX_UTIL_FOR_RESUME
-        )
-        assert planner.rank_plan_cap == int(
-            primary_blocks * 32 * Ml4HbmAwareAdmissionPlanner.DEFAULT_MAX_UTIL_FOR_RESUME
-        )
+        assert planner.max_util_for_resume == pytest.approx(0.95)
+        assert planner.rank_plan_cap == int(primary_blocks * 32 * 0.95)
 
     for registered in dense_stub._registered_hbm_planners:
         registered.reset_rank_capacity()

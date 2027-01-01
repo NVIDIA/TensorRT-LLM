@@ -388,7 +388,7 @@ def test_runtime_hooks_and_perf_cache_manager_registration_gating() -> None:
         mgr.enable_block_reuse = enable_block_reuse
         mgr.max_num_blocks = blocks
         mgr.tokens_per_block = 32
-        mgr._max_util_for_resume = max_util
+        mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=max_util)
         mgr._registered_hbm_planners = ()
         mgr._maybe_register_hbm_admission_capacity()
         return mgr

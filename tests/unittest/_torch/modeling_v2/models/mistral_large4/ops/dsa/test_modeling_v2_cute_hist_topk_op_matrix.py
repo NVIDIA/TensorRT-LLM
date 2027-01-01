@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Collected entry point for ML4 SM103 TP8 ISS `cute_hist_topk` distributed collective matrix."""
+"""Collected entry point for ML4 SM103 TP4/TP8 ISS `cute_hist_topk` distributed collective matrix."""
 
 from __future__ import annotations
 
@@ -71,6 +71,16 @@ def _terminate_job(job: subprocess.Popen) -> None:
         except ProcessLookupError:
             pass
         job.wait()
+
+
+@pytest.mark.no_xdist
+def test_cute_hist_topk_tp4_op_matrix() -> None:
+    """Run distributed TP4 ISS ``CuteHistTopk`` checks over 4 SM103 GPUs."""
+    n_sm103 = _sm103_devices()
+    if n_sm103 < _PER_NODE_MIN:
+        pytest.skip(f"requires {_PER_NODE_MIN} SM103 GPUs; found {n_sm103}")
+    check_multicast(_PER_NODE_MIN)
+    _rank_job.run("cute_hist_topk", world_size=_PER_NODE_MIN, directory=_HERE)
 
 
 @pytest.mark.no_xdist

@@ -170,6 +170,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     build_hist_topk_workspace,
     cute_hist_shard_meta,
     cute_hist_topk,
+    hist_topk_logits_width,
     hist_topk_supported,
     iss_l_thresh,
     max_shard_for_world,
@@ -612,6 +613,8 @@ class MistralLarge4TepModelingV2(DecoderModel):
         Named for the shell hook that drives it. Everything compiles here or on the first
         (eager) step: a first compile inside a CUDA-graph capture breaks the graph.
         """
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         # Collective: every rank builds it with the same arguments. The peer buffers hold
@@ -655,6 +658,7 @@ class MistralLarge4TepModelingV2(DecoderModel):
             self.rope_rows,
             self.w["final_norm"].dtype,
             self.w["final_norm"].device,
+            identity_rows=1,
         )
         self._mla_decode = build_ds_mla_decode(dev, num_heads=self.heads, use_pdl=self._use_pdl)
         self._ix_k = {
@@ -691,6 +695,7 @@ class MistralLarge4TepModelingV2(DecoderModel):
                 self.rope_rows,
                 self.w["final_norm"].dtype,
                 self.w["final_norm"].device,
+                identity_rows=1,
             )
         # Layer i reads owner row `_pool_row[i]` (its source's); a block holds every owner's
         # page, so a global row is `block * owners * tpb + row * tpb + offset`.
@@ -734,7 +739,7 @@ class MistralLarge4TepModelingV2(DecoderModel):
             and SHARD_ALIGN % md.tokens_per_block == 0
             and shard_capacity(self._max_ctx_len, self.tp_size) <= max_shard
         ):
-            cap = min(self._max_ctx_len, max_shard)
+            cap = hist_topk_logits_width(self._max_ctx_len, self.tp_size)
             if cap > 0:
                 dev_t = torch.device("cuda", dev)
                 max_b = min(ISS_MAX_BATCH_SIZE, md.max_num_requests or ISS_MAX_BATCH_SIZE)
@@ -799,7 +804,7 @@ class MistralLarge4TepModelingV2(DecoderModel):
             skip_gen=skip_gen,
         ):
             return None
-        cap = min(self._max_ctx_len, max_shard_for_world(self.tp_size))
+        cap = hist_topk_logits_width(self._max_ctx_len, self.tp_size)
         l_thresh = iss_l_thresh(self.tp_size, num_seqs)
         kv_lens_cuda = step["kv_lens_cuda"][:num_seqs]
         buffers = self._ensure_hist_buffers(num_seqs, cap, tokens_per_block, kv_lens_cuda.device)
@@ -1413,21 +1418,19 @@ class PrefillTarget:
             mla_decode=core._mla_decode,
         )
 
-    def _shared_mlp(self, o, L):
+    def _shared_mlp(self, o, L, *, out: torch.Tensor | None = None):
         """Dense layer-0 or shared-expert FP8 SwiGLU MLP slice."""
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
         codes, scale = silu_and_mul_fp8_quantize_1x128_packed_ue8m0(gu)
         del gu
-        out = fp8_prequantized_swap_ab_gemm(
-            codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
+        res = fp8_prequantized_swap_ab_gemm(
+            codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True, out=out
         )
         del codes, scale
-        return out
+        return res
 
     def _shared_mlp_into(self, o, L, out: torch.Tensor) -> None:
-        tmp = self._shared_mlp(o, L)
-        out.copy_(tmp)
-        del tmp
+        self._shared_mlp(o, L, out=out)
 
     def _mlp(self, o, L, xq, xs, *, shared_buf: torch.Tensor | None = None):
         """Run this rank's routed NVFP4 expert window on the main stream and the TP-sharded shared
@@ -1506,7 +1509,14 @@ class PrefillTarget:
         pos = torch.reshape(position_ids, [-1])
         req_idx = step["req_idx_per_token"][:rows]
         topk_buf = self._topk_buf(step, rows, tc, skip_ctx, skip_gen)
-        ctx = self._ctx_workspace(step, tc, dev) if tc else None
+        estimating = bool(
+            getattr(
+                getattr(attn_metadata, "kv_cache_manager", None),
+                "is_estimating_kv_cache",
+                False,
+            )
+        )
+        ctx = self._ctx_workspace(step, tc, dev, estimating=estimating) if tc else None
         pad_heads = ctx is not None and (ctx.use_ws or core._mla_decode is None)
         fuse_vup_wo = (
             rows >= _PREFILL_VUP_FP8_MIN_ROWS
@@ -1580,7 +1590,7 @@ class PrefillTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
+    def _ctx_workspace(self, step, tc: int, dev, *, estimating: bool = False) -> SimpleNamespace:
         """The context rows' path for the step, chosen once on host ints by its context KV and
         query-row count.
 
@@ -1628,6 +1638,7 @@ class PrefillTarget:
             f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} of room {room} rows: "
             f"workspace path, the shared source {'kept' if keep else 'gathered again'}"
         )
+        ws_cap = room if (estimating or not getattr(self, "_ws_profiled", False)) else n_kv
         return SimpleNamespace(
             kv_req=kv_req,
             kv_pos=kv_pos,
@@ -1637,6 +1648,7 @@ class PrefillTarget:
             ws={},
             use_ws=True,
             n_kv=n_kv,
+            ws_cap=ws_cap,
             can_keep_shared=keep,
         )
 
@@ -1708,10 +1720,9 @@ class PrefillTarget:
                         )
                         ctx.ws_buf = ctx.kept
                     else:
-                        ws_cap = core.ctx_workspace_rows if not self._ws_profiled else ctx.n_kv
                         self._ws_profiled = True
                         ws_rows = torch.empty(
-                            [ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device
+                            [ctx.ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device
                         )
                         ctx.ws_buf = ws_rows[: ctx.n_kv]
                 else:
@@ -2757,7 +2768,8 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tep(
                     f"got tp_mode={lm_head.tp_mode!r}, gather_output={lm_head.gather_output}, "
                     f"padding_size={lm_head.padding_size}, dtype={lm_head.weight.dtype}"
                 )
-            if mapping.tp_size <= 8:
+            lm_head_out_dtype = getattr(lm_head, "output_dtype", None) or lm_head.weight.dtype
+            if mapping.tp_size <= 8 and lm_head_out_dtype == torch.bfloat16:
                 self._logits_gather = build_logits_gather(
                     _LOGITS_GATHER_ROWS,
                     self.lm_head.weight.shape[0],

@@ -37,3 +37,6 @@ l0_gb300_multi_nodes_node4_gpu16:
   # NVLink domain): the plain alltoall and online EPLB with the MTP layer over the alltoall.
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[dep16] TIMEOUT (90)
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_online_eplb[dep16-mtp3] TIMEOUT (90)
+  # ModelingV2 Mistral Large 4 sm_103 on 4x4 GB300: native DSpark quick coverage on dep16
+  # (GSM8K + acceptance length, MMMU and multimodal panel with block reuse). tp16 runs in QA.
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Dep::test_accuracy[dep16-quick] TIMEOUT (90)

@@ -156,6 +156,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_s
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     MistralLarge4CacheManager,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.sparse_layout import (
+    resolved_disagg_role,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
     allreduce_add2_rmsnorm,
     allreduce_add_rmsnorm_nvfp4,
@@ -177,6 +180,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     build_hist_topk_workspace,
     cute_hist_shard_meta,
     cute_hist_topk,
+    hist_topk_logits_width,
     hist_topk_supported,
     iss_l_thresh,
     max_shard_for_world,
@@ -824,6 +828,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
         Named for the shell hook that drives it. Everything compiles here or on the first
         (eager) step: a first compile inside a CUDA-graph capture breaks the graph.
         """
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         # Collective: every rank builds it with the same arguments. The peer buffers hold
@@ -867,6 +873,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
             self.rope_rows,
             self.w["final_norm"].dtype,
             self.w["final_norm"].device,
+            identity_rows=1,
         )
         self._mla_decode = build_ds_mla_decode(dev, num_heads=self.heads, use_pdl=self._use_pdl)
         self._ix_k = {
@@ -903,6 +910,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 self.rope_rows,
                 self.w["final_norm"].dtype,
                 self.w["final_norm"].device,
+                identity_rows=1,
             )
         # Layer i reads owner row `_pool_row[i]` (its source's); a block holds every owner's
         # page, so a global row is `block * owners * tpb + row * tpb + offset`.
@@ -959,7 +967,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
             and SHARD_ALIGN % md.tokens_per_block == 0
             and shard_capacity(self._max_ctx_len, self.tp_size) <= max_shard
         ):
-            cap = min(self._max_ctx_len, max_shard)
+            cap = hist_topk_logits_width(self._max_ctx_len, self.tp_size)
             if cap > 0:
                 dev_t = torch.device("cuda", dev)
                 max_b = min(ISS_MAX_BATCH_SIZE, md.max_num_requests or ISS_MAX_BATCH_SIZE)
@@ -1024,7 +1032,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
             skip_gen=skip_gen,
         ):
             return None
-        cap = min(self._max_ctx_len, max_shard_for_world(self.tp_size))
+        cap = hist_topk_logits_width(self._max_ctx_len, self.tp_size)
         l_thresh = iss_l_thresh(self.tp_size, num_seqs)
         kv_lens_cuda = step["kv_lens_cuda"][:num_seqs]
         buffers = self._ensure_hist_buffers(num_seqs, cap, tokens_per_block, kv_lens_cuda.device)
@@ -1058,7 +1066,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
     def _select_target(self, attn_metadata) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget":
         """Which target runs this step: one host-side integer read. A mixed batch goes to
         prefill, so prefill is the general case and decode the specialization that may assume
-        it has no context rows. Low-row decode steps (1..8 tokens) run on `LowMDecodeTarget`."""
+        it has no context rows. Decode steps whose row count has a built persistent MoE engine
+        run on `LowMDecodeTarget`; others (including context-role workers) run on `DecodeTarget`."""
         if attn_metadata.num_contexts != 0:
             return self._prefill
         if attn_metadata.num_tokens in self._decode._moe_layers:
@@ -1943,9 +1952,12 @@ class DecodeTarget:
         self._keys_ready = torch.cuda.Event()
         self._wo_ar_push = _wo_ar_push_for_core(core)
         _precompile_target_gemv(core, self._layers)
-        self._moe_states, self._moe_layers = _build_moe_engines(
-            core, self._layers, self._norm0.device
-        )
+        if resolved_disagg_role() == "context":
+            self._moe_states, self._moe_layers = {}, {}
+        else:
+            self._moe_states, self._moe_layers = _build_moe_engines(
+                core, self._layers, self._norm0.device
+            )
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -3146,7 +3158,8 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
                     f"got tp_mode={lm_head.tp_mode!r}, gather_output={lm_head.gather_output}, "
                     f"padding_size={lm_head.padding_size}, dtype={lm_head.weight.dtype}"
                 )
-            if mapping.tp_size <= 8:
+            lm_head_out_dtype = getattr(lm_head, "output_dtype", None) or lm_head.weight.dtype
+            if mapping.tp_size <= 8 and lm_head_out_dtype == torch.bfloat16:
                 self._logits_gather = build_logits_gather(
                     _LOGITS_GATHER_ROWS,
                     self.lm_head.weight.shape[0],

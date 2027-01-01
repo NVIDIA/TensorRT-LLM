@@ -542,12 +542,17 @@ def _make_stub_draft_v2_manager(
     return manager
 
 
-@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "enable_joint_reuse,mirror_uses_draft_view,expect_called",
     [
-        pytest.param(False, False, True, id="unpaired_external_drafter"),
+        pytest.param(
+            False,
+            False,
+            True,
+            id="unpaired_external_drafter",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
+        ),
         pytest.param(False, True, False, id="unpaired_draft_view_drafter"),
         pytest.param(True, True, True, id="paired_joint_reuse"),
     ],
@@ -615,14 +620,34 @@ def test_update_v2_context_resources_skips_mock_draft_without_view_attr():
     draft_mgr.update_context_resources.assert_not_called()
 
 
-@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "position,capacity,history_length,expected_history",
     [
-        pytest.param(5632, 21922, 5632, None, id="monotonic_equal_skips"),
-        pytest.param(4096, 21922, 5632, None, id="monotonic_behind_skips"),
-        pytest.param(25000, 21922, 5632, 21922, id="exceeds_capacity_clamps"),
+        pytest.param(
+            5632,
+            21922,
+            5632,
+            None,
+            id="monotonic_equal_skips",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
+        ),
+        pytest.param(
+            4096,
+            21922,
+            5632,
+            None,
+            id="monotonic_behind_skips",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
+        ),
+        pytest.param(
+            25000,
+            21922,
+            5632,
+            21922,
+            id="exceeds_capacity_clamps",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
+        ),
         pytest.param(21920, 21922, 5632, 21920, id="in_range_advances"),
     ],
 )
@@ -658,7 +683,6 @@ def test_unpaired_draft_update_context_resources_guards_history_bounds(
         )
 
 
-@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "history_length,resize_results,expected_calls,should_raise",
@@ -669,6 +693,7 @@ def test_unpaired_draft_update_context_resources_guards_history_bounds(
             [call(38210, 21920), call(None, 21920), call(38210, 21920)],
             False,
             id="req1908_shrink_then_grow_recovers",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
         ),
         pytest.param(
             5632,
@@ -690,6 +715,7 @@ def test_unpaired_draft_update_context_resources_guards_history_bounds(
             [call(38210, 21920), call(None, 21920), call(38210, 21920)],
             True,
             id="retry_still_fails_raises_diagnostic",
+            marks=_REQUIRES_SWA_DRAFT_KV_BUDGET,
         ),
     ],
 )

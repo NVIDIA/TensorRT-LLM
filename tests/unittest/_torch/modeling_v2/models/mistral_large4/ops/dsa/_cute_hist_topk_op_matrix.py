@@ -31,7 +31,8 @@ _MPI_WORKER_FLAG = "--mpi-rank-worker"
 DEADLINE_S = 1200
 MPI_DEADLINE_S = 1200
 WORLD_SIZE = 8
-MPI_WORLD_SIZES = (8,)
+WORLD_SIZES = (4, 8)
+MPI_WORLD_SIZES = (4, 8)
 
 op: Any = None
 canonical_rows: Any = None
@@ -60,7 +61,8 @@ def _build_sharded_logits(
 ) -> tuple[list[torch.Tensor], torch.Tensor]:
     """Build deterministic full logits on every rank and slice each rank's exact ISS shard."""
     max_len = max(kv_lens)
-    width = shard_capacity(max_len, WORLD)
+    max_bypass = max((v for v in kv_lens if v <= l_thresh), default=0)
+    width = max(shard_capacity(max_len, WORLD), max_bypass)
     rows = len(kv_lens) * next_n
     shards = [
         torch.full((rows, width), float("nan"), dtype=torch.float32, device="cuda")
@@ -85,7 +87,12 @@ def _build_sharded_logits(
 
 
 def _mine():
-    return [c for c in op.CELLS if c.spec["group_size"] == WORLD]
+    exact = [c for c in op.CELLS if c.spec["group_size"] == WORLD]
+    if exact:
+        return exact
+    if WORLD == 4:
+        return [c for c in op.CELLS if c.spec["group_size"] > 1]
+    return []
 
 
 def check_distributed_iss_cells() -> None:
@@ -154,7 +161,7 @@ def _run_one_rank(mpi: bool) -> int:
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa import cute_hist_topk as mod
 
     RANK, WORLD = rank, world
-    expected_worlds = MPI_WORLD_SIZES if mpi else (WORLD_SIZE,)
+    expected_worlds = MPI_WORLD_SIZES if mpi else WORLD_SIZES
     assert WORLD in expected_worlds, f"expected world in {expected_worlds}, got {WORLD}"
     op = mod.cute_hist_topk
     canonical_rows = mod.canonical_rows
@@ -190,9 +197,9 @@ def _run_one_rank(mpi: bool) -> int:
 
 def _spawn_ranks() -> None:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    assert visible, "set CUDA_VISIBLE_DEVICES to 8 SM103 devices"
+    assert visible, "set CUDA_VISIBLE_DEVICES to 4 or 8 SM103 devices"
     world_size = len([d for d in visible.split(",") if d.strip()])
-    assert world_size == WORLD_SIZE, f"need {WORLD_SIZE} devices, got {world_size}"
+    assert world_size in WORLD_SIZES, f"need world size in {WORLD_SIZES}, got {world_size}"
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

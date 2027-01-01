@@ -53,7 +53,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheManagerConfig,
     LayerId,
     PageIndexMode,
-    SparseCacheConfig,
+    sparse_resolve_max_cache_entries,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as NativeKVCacheManagerV2
 
@@ -114,11 +114,12 @@ def _indexer_bytes(sparse_params: DSAParams) -> int:
     )
 
 
-def _sparse_cache_config_accepts_max_input_tokens() -> bool:
+def _sparse_cache_config_accepts_multi_query() -> bool:
     try:
-        return "max_input_tokens" in inspect.signature(sparse_cache_config).parameters
+        params = inspect.signature(sparse_cache_config).parameters
     except (TypeError, ValueError):
         return False
+    return {"max_seq_len", "max_in_flight_tokens", "queries_per_request"} <= set(params)
 
 
 def _kvcm2_check_accepts_allow_dspark() -> bool:
@@ -149,10 +150,18 @@ def _ml4_sparse_runtime_prerequisites_missing(*, require_gen_apis: bool) -> list
         missing.append("PeerRegistrar.get_pool_pairs")
     if not require_gen_apis:
         return missing
-    if not hasattr(SparseCacheConfig, "max_input_tokens"):
-        missing.append("SparseCacheConfig.max_input_tokens")
-    if not _sparse_cache_config_accepts_max_input_tokens():
-        missing.append("sparse_cache_config(..., max_input_tokens=...)")
+    if not (
+        hasattr(KVCacheManagerConfig, "sparse_max_in_flight_tokens")
+        and hasattr(KVCacheManagerConfig, "sparse_queries_per_request")
+    ):
+        missing.append(
+            "KVCacheManagerConfig.sparse_max_in_flight_tokens / sparse_queries_per_request"
+        )
+    if not _sparse_cache_config_accepts_multi_query():
+        missing.append(
+            "sparse_cache_config(..., max_seq_len=..., max_in_flight_tokens=..., "
+            "queries_per_request=...)"
+        )
     if not callable(getattr(NativeKVCacheManagerV2, "wait_for_sparse_registration", None)):
         missing.append("KVCacheManager.wait_for_sparse_registration")
     if not _transfer_registers_sparse_readiness():
@@ -346,11 +355,14 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
                     raise NotImplementedError(
                         "ML4 sparse offload is decode-only and must not run context estimation"
                     )
-                if kwargs.get("kv_connector_manager") is not None or kwargs.get(
-                    "joint_kv_cache_reuse", False
+                if (
+                    kwargs.get("kv_connector_manager") is not None
+                    or kwargs.get("joint_kv_cache_reuse", False)
+                    or getattr(kv_cache_config, "enable_block_reuse", False)
                 ):
                     raise NotImplementedError(
-                        "ML4 sparse GEN offload does not support KV connectors or joint draft reuse"
+                        "ML4 sparse GEN offload does not support KV connectors, block reuse, or "
+                        "joint draft reuse"
                     )
                 expected_expanded = expected_dspark_manager_max_seq_len(
                     disable_overlap_scheduler=disable_overlap
@@ -483,6 +495,14 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             or self.use_fp4
         ):
             raise ValueError("ML4 sparse decode requires FP8 index keys and top-2048 selection")
+        max_in_flight_tokens = max(
+            int(getattr(config, "sparse_max_in_flight_tokens", 1)),
+            self._ml4_max_input_tokens,
+        )
+        queries_per_request = max(
+            int(getattr(config, "sparse_queries_per_request", 1)),
+            self._ml4_verify_tokens,
+        )
         layers = []
         for layer in config.layers:
             if not isinstance(layer, AttentionLayerConfig):
@@ -496,12 +516,15 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             owner = self._selection_owners[model_layer]
             sparse_layer = copy(layer)
             sparse_layer.sparse_cache = sparse_cache_config(
-                num_selected_units=self._sparse_offload_topk * self._ml4_verify_tokens,
+                num_selected_units=self._sparse_offload_topk,
                 unit_tokens=1,
                 tokens_per_block=config.tokens_per_block,
+                max_seq_len=self.max_seq_len,
                 gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
+                max_in_flight_tokens=max_in_flight_tokens,
                 selection_id=None if owner is None else -(owner + 1),
-                max_input_tokens=self._ml4_max_input_tokens,
+                queries_per_request=queries_per_request,
+                max_resolvable_entries=sparse_resolve_max_cache_entries,
             )
             buffers = sparse_layer.buffers
             keys = [buffer for buffer in buffers if buffer.role == Role.KEY]
@@ -510,7 +533,12 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             keys[0].is_sparse = True
             sparse_layer.buffers = buffers
             layers.append(sparse_layer)
-        return replace(config, layers=layers)
+        return replace(
+            config,
+            layers=layers,
+            sparse_max_in_flight_tokens=max_in_flight_tokens,
+            sparse_queries_per_request=queries_per_request,
+        )
 
     def get_sparse_offload_scratch_bytes(self, config: KVCacheManagerConfig) -> int:
         """Charge one model workspace in addition to the DSA metadata copies."""

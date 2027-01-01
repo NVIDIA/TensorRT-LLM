@@ -12,7 +12,7 @@ at dep4, 16/rank at dep8, 8/rank at dep16). FP8 linears run via DeepGEMM
 
 Context path:
 - DeepGEMM FP8 MQA prefill scorer (`fp8_mqa_logits`) with per-step split-KV schedule
-  (`mqa_logits_schedule`), 1 GiB logits budget (512 MiB past 453K keys), and GVR prefill top-k
+  (`mqa_logits_schedule`), 256 MiB logits budget, and GVR prefill top-k
   (`cute_dsl_gvr_topk_prefill`);
 - `flashinfer_fused_add_rmsnorm` for attention/dense residual + RMSNorm and fused
   residual + RMSNorm inside `moe_combine`;
@@ -122,6 +122,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_s
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     MistralLarge4CacheManager,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.sparse_layout import (
+    resolved_disagg_role,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.draft_ops import (
     triton_draft_attention,
     triton_embed_draft_block,
@@ -204,24 +207,44 @@ from .ops.norm.fused_add_rmsnorm_quantize import (
 )
 from .sparse_decode import SparseDecode, SparseDecodeStep
 
-# capacity: fixed: 1 GiB fp32 prefill logits tile up to 453K keys (GVR Tier 2),
-# capped at 512 MiB past that so 512K/1M stay in GVR Tiers 1/0 (<=296 / <=148 rows).
-_PREFILL_LOGITS_CEILING = 1 << 28
-_PREFILL_LOGITS_LARGE_NK_BUDGET = 1 << 27
-_PREFILL_LOGITS_LARGE_NK = _PREFILL_LOGITS_LARGE_NK_BUDGET // 296
+# fp8_mqa_logits allocates a `[q_rows, kv_rows]` fp32 score matrix per call; the context
+# queries are tiled to keep it under the engine's budget (`_prefill_logits_budget`). Context
+# steps are not captured.
+# capacity: fixed: the budget's ceiling (256 MiB): 64 rows at 1048576 keys. The engine's first
+# context step leaves one tile's block cached, device memory held once up beside the KV pool: a
+# 1 GiB tile (1 << 28) left a dep4 rank under the 2%-of-device free-memory margin at 0.9 of free
+# memory to KV at max_seq_len 1048576.
+_PREFILL_LOGITS_CEILING = 1 << 26
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
-# Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
-_EXPERT_CALL_TOKENS = {4: 131072, 8: 65536, 16: 131072}
-_EXPERT_CALL_TOKENS_CHUNKED = {4: 65536, 8: 65536, 16: 131072}
+# capacity: fixed: by attention-DP world size, the most gathered tokens one router / routing /
+# NVFP4-quantize / expert call takes, the token column those entries are certified to at that
+# world's expert window. At 4 ranks (32 local experts) the gathered set is up to
+# 4 x max_num_tokens = 131072 rows, one call per MoE layer. At 8 or 16 ranks (16 or 8 local
+# experts) larger gathered sets run in calls of 32768: the call bounds the runner's workspace,
+# whose FC2 rows at 32768 tokens and top-4 stay below 2^31 bytes. A larger gathered set runs in
+# chunks of this many rows, whose boundaries depend on the gathered row count alone, the same on
+# every rank. A world size not listed here is refused.
+_EXPERT_CALL_TOKENS = {4: 131072, 8: 32768, 16: 32768}
+# capacity: fixed: by attention-DP world size, the calls of an engine under chunked prefill,
+# whose steps attend a cached prefix up to max_seq_len and hold the large context workspace:
+# 32768 at all worlds, a token column the expert path's entries are certified to at each world's
+# expert window. A call's workspace grows with its rows: at 4 ranks one call over all 131072
+# gathered rows leaves the engine about 5.6 GiB less free memory once up, more than max_seq_len
+# 1048576's margin spares; so the 131072 rows run in four calls. The chunks give one call's bits
+# (test_modeling_v2_routed_experts.py).
+_EXPERT_CALL_TOKENS_CHUNKED = {4: 32768, 8: 32768, 16: 32768}
+# Max gathered tokens per SM103a 2-CTA Ultra MoE call on eager disaggregated context workers.
+_ULTRA_EXPERT_CALL_TOKENS = {4: 131072, 8: 65536, 16: 131072}
+_ULTRA_EXPERT_CALL_TOKENS_CHUNKED = {4: 65536, 8: 65536, 16: 131072}
 # Max per-rank rows routed to single-round Lamport before switching to MNNVL A2A.
-# W=16 covers full DEP16 mbs=64 DSpark decode (256 rows <= _LAMPORT_TILE_ROWS[16]=512), avoiding
-# lazy get_a2a() collective allocation during graph capture and preserving fused sparse combine.
+# W=16 covers full DEP16 mbs=64 DSpark decode (256 rows <= _LAMPORT_TILE_ROWS[16]=512), keeping
+# MNNVL A2A unallocated on decode-only workers and preserving fused sparse combine.
 _ONE_SHOT_ROWS = {4: 1024, 8: 256, 16: 256}
 # Lamport symmetric ring tile rows per rank (decoupled from broadcast crossover for W>=8 tiled steps).
 _LAMPORT_TILE_ROWS = {4: 1024, 8: 1024, 16: 512}
-# World sizes using tiled Lamport with lazy MNNVL alltoall fallback.
+# World sizes using tiled Lamport with load-time MNNVL alltoall fallback.
 _A2A_WORLDS = (4, 8, 16)
 # Upper decode token counts using fused ssmax_q_absorb_rope on H=64 decode steps (RoPE vs NoPE).
 _SSMAX_ABSORB_MAX_ROWS = 128
@@ -320,12 +343,12 @@ def _routed_experts_permuted(
     return permuted, idx, g_weights
 
 
-def _use_sm103_ultra_ctx_moe(model_config: ModelConfig) -> bool:
-    """True on eager SM103 DEP context/prefill workers where 2-CTA SM103a Ultra NVFP4 MoE
+def _use_sm103_ultra_ctx_moe(model_config: ModelConfig, *, disagg_role: str | None = None) -> bool:
+    """True on eager SM103 DEP disaggregated context workers where 2-CTA SM103a Ultra NVFP4 MoE
     replaces trtllmGen Sm100f cubins with zero decode/CUDA-graph impact."""
     if (
-        bool(getattr(model_config, "use_cuda_graph", False))
-        or getattr(model_config, "spec_config", None) is not None
+        disagg_role != "context"
+        or bool(getattr(model_config, "use_cuda_graph", False))
         or int(getattr(model_config, "max_num_tokens", 0) or 0) < _SM103_ULTRA_MOE_MIN_MAX_TOKENS
     ):
         return False
@@ -647,7 +670,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.local_experts = self.num_experts // mapping.moe_ep_size
         self.expert_offset = self.local_experts * mapping.moe_ep_rank
         self.rope_rows = model_config.max_seq_len or cfg.max_position_embeddings
-        self._use_sm103_ultra_moe = _use_sm103_ultra_ctx_moe(model_config)
+        self._use_sm103_ultra_moe = _use_sm103_ultra_ctx_moe(
+            model_config, disagg_role=resolved_disagg_role()
+        )
         self._sm103_moe: Sm103UltraMoeExecutor | None = None
 
         self.w = _weights.MODEL_WEIGHTS.declare(_weights.MODEL_WEIGHTS.dims(self))
@@ -679,32 +704,31 @@ class MistralLarge4DepModelingV2(DecoderModel):
 
     def post_load_weights(self) -> None:
         """Build kernels, side stream, MoE communication handle, and Targets once at load."""
+        if self._prefill is not None:
+            return
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
-        if self._side_stream is None:
-            self._side_stream = torch.cuda.Stream(device=dev)
-        if self.moe_comm is None:
-            mapping = self.model_config.mapping
-            self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
-            one_shot_rows = _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024)
-            lamport_rows = _LAMPORT_TILE_ROWS.get(len(mapping.tp_group), one_shot_rows)
-            max_num_tokens = int(self.model_config.max_num_tokens or 0)
-            if max_num_tokens > 0:
-                one_shot_rows = min(one_shot_rows, max_num_tokens)
-                lamport_rows = min(lamport_rows, max_num_tokens)
-            self.moe_comm = build_moe_comm_handle(
-                mapping,
-                self.hidden,
-                self.num_experts,
-                self.topk,
-                self.model_config.max_num_tokens,
-                one_shot_rows,
-                _A2A_WORLDS,
-                self.dp_pg,
-                lamport_max_rows=lamport_rows,
-                use_pdl=self._use_pdl,
-            )
-        if self._use_sm103_ultra_moe and self._sm103_moe is None:
+        self._side_stream = torch.cuda.Stream(device=dev)
+        mapping = self.model_config.mapping
+        self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
+        one_shot_rows = _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024)
+        lamport_rows = _LAMPORT_TILE_ROWS.get(len(mapping.tp_group), one_shot_rows)
+        max_num_tokens = int(self.model_config.max_num_tokens or 0)
+        if max_num_tokens > 0:
+            one_shot_rows = min(one_shot_rows, max_num_tokens)
+        self.moe_comm = build_moe_comm_handle(
+            mapping,
+            self.hidden,
+            self.num_experts,
+            self.topk,
+            self.model_config.max_num_tokens,
+            one_shot_rows,
+            _A2A_WORLDS,
+            self.dp_pg,
+            lamport_max_rows=lamport_rows,
+            use_pdl=self._use_pdl,
+        )
+        if self._use_sm103_ultra_moe:
             t0 = time.monotonic()
             self._sm103_moe = Sm103UltraMoeExecutor(
                 num_experts=self.num_experts,
@@ -805,11 +829,18 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.prefill_logits_budget = _prefill_logits_budget(md.max_num_tokens, md.max_seq_len)
         sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
         self.ctx_workspace_rows = _ctx_workspace_rows(md)
-        calls = (
-            _EXPERT_CALL_TOKENS_CHUNKED
-            if md.runtime_features.chunked_prefill
-            else _EXPERT_CALL_TOKENS
-        )
+        if self._sm103_moe is not None:
+            calls = (
+                _ULTRA_EXPERT_CALL_TOKENS_CHUNKED
+                if md.runtime_features.chunked_prefill
+                else _ULTRA_EXPERT_CALL_TOKENS
+            )
+        else:
+            calls = (
+                _EXPERT_CALL_TOKENS_CHUNKED
+                if md.runtime_features.chunked_prefill
+                else _EXPERT_CALL_TOKENS
+            )
         self.expert_call_tokens = calls[len(self.dp_group)]
         self.expert_tune_tokens = min(
             self.expert_call_tokens, len(self.dp_group) * md.max_num_tokens
@@ -1270,12 +1301,7 @@ class PrefillTarget:
                 tiles = []
                 if n_k > 0:
                     shift = k_token_start - chunk.k_token_start
-                    tile_budget = (
-                        min(core.prefill_logits_budget, _PREFILL_LOGITS_LARGE_NK_BUDGET)
-                        if n_k > _PREFILL_LOGITS_LARGE_NK
-                        else core.prefill_logits_budget
-                    )
-                    tile = max(1, tile_budget // n_k)
+                    tile = max(1, core.prefill_logits_budget // n_k)
                     for lo in range(token_start, token_end, tile):
                         hi = min(lo + tile, token_end)
                         ks = chunk.cu_seqlen_ks[lo - chunk.token_start : hi - chunk.token_start]
@@ -1581,7 +1607,7 @@ class PrefillTarget:
             buf[tc:].copy_(step["topk_indices_buffer"][tc:rows])
         return buf
 
-    def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
+    def _ctx_workspace(self, step, tc: int, dev, *, estimating: bool = False) -> SimpleNamespace:
         room = self.core.ctx_workspace_rows
         n = step["num_contexts"]
         kv, new = step["host_cu_ctx_kv"], step["host_cu_ctx_new"]
@@ -1635,10 +1661,14 @@ class PrefillTarget:
         ws_kvs = [g.n_kv for g in groups if g.n_kv is not None]
         ws_rows_needed = max(ws_kvs, default=0)
         can_keep_shared = 0 < sum(ws_kvs) <= room // 2
+        ws_cap = (
+            room if (estimating or not getattr(self, "_ws_profiled", False)) else ws_rows_needed
+        )
         return SimpleNamespace(
             groups=groups,
             sched={rows: get_mla_metadata()[0] for rows in sizes},
             ws_rows_needed=ws_rows_needed,
+            ws_cap=ws_cap,
             can_keep_shared=can_keep_shared,
         )
 
@@ -1694,9 +1724,10 @@ class PrefillTarget:
         if tc:
             keep_shared = ctx.can_keep_shared and core.shared_source[L.kv_source]
             if ctx.ws_rows_needed > 0 and not keep_shared:
-                ws_cap = core.ctx_workspace_rows if not self._ws_profiled else ctx.ws_rows_needed
                 self._ws_profiled = True
-                ws_rows = torch.empty([ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device)
+                ws_rows = torch.empty(
+                    [ctx.ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device
+                )
             else:
                 ws_rows = None
             self._attn_ctx(
@@ -1751,7 +1782,14 @@ class PrefillTarget:
             nope_lat=torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev),
             sched=get_mla_metadata()[0],
         )
-        ctx = self._ctx_workspace(step, tc, dev) if tc else None
+        estimating = bool(
+            getattr(
+                getattr(attn_metadata, "kv_cache_manager", None),
+                "is_estimating_kv_cache",
+                False,
+            )
+        )
+        ctx = self._ctx_workspace(step, tc, dev, estimating=estimating) if tc else None
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps, use_pdl=core._use_pdl)
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -2106,10 +2144,29 @@ class DecodeTarget:
             and core.topk <= 4
         )
         emit = bool(emit_fp8) and residual.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            side = core._side_stream
+            main = torch.cuda.current_stream()
+            side.wait_stream(main)
+            if prequant:
+                with torch.cuda.stream(side):
+                    shared = self._dense_prequant(o_fp8, o_fp8_s, L)
+            else:
+                with torch.cuda.stream(side):
+                    codes, scales = _own_codes(m, o)
+                    self._codes_ready.record()
+                    shared = self._dense(o, L)
+        else:
+            # Eager decode stays serial on the main stream to avoid record_stream overhead.
+            shared = None
         if not use_sparse:
             ids, weights = _own_routing(core, m, o)
             if not prequant:
-                codes, scales = _own_codes(m, o)
+                if capturing:
+                    self._codes_ready.wait()
+                else:
+                    codes, scales = _own_codes(m, o)
             gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
             del codes, scales, weights
             routed_all = self._routed_experts_fn(
@@ -2120,7 +2177,12 @@ class DecodeTarget:
             if a2a is not None:
                 routed = a2a_moe_combine(routed_all, a2a)
                 del routed_all
-                shared = self._dense_prequant(o_fp8, o_fp8_s, L) if prequant else self._dense(o, L)
+                if capturing:
+                    main.wait_stream(side)
+                else:
+                    shared = (
+                        self._dense_prequant(o_fp8, o_fp8_s, L) if prequant else self._dense(o, L)
+                    )
                 if prequant:
                     del o_fp8, o_fp8_s
                 res = moe_combine_epilogue(
@@ -2137,7 +2199,10 @@ class DecodeTarget:
                     x, x_fp8_c, x_fp8_s = res
                     return x, (x_fp8_c, x_fp8_s), residual
                 return (res, None, residual) if prequant else (res, residual)
-            shared = self._dense_prequant(o_fp8, o_fp8_s, L) if prequant else self._dense(o, L)
+            if capturing:
+                main.wait_stream(side)
+            else:
+                shared = self._dense_prequant(o_fp8, o_fp8_s, L) if prequant else self._dense(o, L)
             if prequant:
                 del o_fp8, o_fp8_s
             res = moe_combine(
@@ -2156,7 +2221,6 @@ class DecodeTarget:
                 x, x_fp8_c, x_fp8_s = res
                 return x, (x_fp8_c, x_fp8_s), residual
             return (res, None, residual) if prequant else (res, residual)
-        capturing = torch.cuda.is_current_stream_capturing()
         if not capturing:
             ids, weights = _own_routing(core, m, o)
             if not prequant:
@@ -2169,31 +2233,16 @@ class DecodeTarget:
             permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
             del gathered
         else:
-            side = core._side_stream
-            main = torch.cuda.current_stream()
-            side.wait_stream(main)
-            if prequant:
-                with torch.cuda.stream(side):
-                    shared = self._dense_prequant(o_fp8, o_fp8_s, L)
-                ids, weights = _own_routing(core, m, o)
-                gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
-                del codes, scales, weights
-                permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
-                del gathered
-                main.wait_stream(side)
-                del o_fp8, o_fp8_s
-            else:
-                with torch.cuda.stream(side):
-                    codes, scales = _own_codes(m, o)
-                    self._codes_ready.record()
-                    shared = self._dense(o, L)
-                ids, weights = _own_routing(core, m, o)
+            ids, weights = _own_routing(core, m, o)
+            if not prequant:
                 self._codes_ready.wait()
-                gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
-                del codes, scales, weights
-                permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
-                del gathered
-                main.wait_stream(side)
+            gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
+            del codes, scales, weights
+            permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
+            del gathered
+            main.wait_stream(side)
+            if prequant:
+                del o_fp8, o_fp8_s
         res = lamport_moe_combine_sparse(
             permuted,
             idx,

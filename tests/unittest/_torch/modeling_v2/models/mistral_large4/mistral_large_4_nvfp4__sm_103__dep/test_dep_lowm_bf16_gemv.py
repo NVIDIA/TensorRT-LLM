@@ -1,36 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU wiring/guard tests and SM103 GPU post-merge microbenchmark for
-``sm_103__dep`` low-M BF16 fused GEMVs (M <= 16), zero-clone ``_dspark_block``,
-and FlashMLA ``s_q=4`` vs ``s_q=1`` crossover microbench.
+"""CPU wiring and guard tests for ``sm_103__dep`` low-M BF16 fused GEMVs (M <= 16)
+and zero-clone ``_dspark_block``.
 
 Shared WKV/IX numerical parity and CUDA-graph replay tests live at family level in
 ``ops/gemm/test_modeling_v2_ml4_fused_decode_ops.py``."""
 
 from __future__ import annotations
 
-import warnings
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
     modeling as M,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
-    build as build_ix_k_cache,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
-    cute_dsl_indexer_k_cache_update,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
-    ds_mla_rope_append,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (  # noqa: E501
-    flash_mla_sparse_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm import (  # noqa: E501
     ml4_bf16_fused_gemv as bf16_gemv,
@@ -38,19 +22,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm import (  # 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.ml4_bf16_fused_gemv import (  # noqa: E501
     BF16_FUSED_MAX_TOKENS,
     BF16_FUSED_WIDE_MAX_TOKENS,
-    ml4_ix_wk_wp_cache_update,
-    ml4_wkv_a_rmsnorm_rope_append,
-    precompile_ix_wk_wp,
-    precompile_wkv_a_append,
 )
-from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.flash_mla import get_mla_metadata
 
-_SM103 = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() != 103,
-    reason="requires GB300/SM103",
-)
-_HIDDEN = 6144
 _EPS = 1e-6
 
 
@@ -568,268 +541,3 @@ def test_dep_decode_attention_end_to_end_lowm_dispatch(
     else:
         assert "unfused_wkv_append" in events
         assert f"fused_wkv({rows})" not in events
-
-
-def _make_gpu_rope_table(rows: int, g: torch.Generator) -> torch.Tensor:
-    ang = torch.randn((rows, 32), generator=g, device="cuda", dtype=torch.float32)
-    return torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1).contiguous()
-
-
-def _time_cuda_graph(fn, *, warmup: int = 30, iters: int = 200) -> float:
-    for _ in range(5):
-        fn()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
-    for _ in range(warmup):
-        graph.replay()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    torch.cuda.synchronize()
-    start.record()
-    for _ in range(iters):
-        graph.replay()
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1000.0 / iters
-
-
-@_SM103
-@pytest.mark.post_merge
-def test_sm103_lowm_bf16_fused_gemv_latency_microbenchmark(record_property) -> None:
-    """Measure SM103 CUDA-graph replay latency (us/call) for fused vs unfused
-    ``wkv_a + RMSNorm + ds_mla_rope_append`` and ``ix_wk_wp + cute_dsl_indexer_k_cache_update``
-    at ``M in {4, 8, 12, 16}``."""
-    g = torch.Generator(device="cuda").manual_seed(7300)
-    k = _HIDDEN
-    tpb, owners, blocks, pool_row, stride_b = 32, 4, 32, 2, 132
-    w_wkv_rope = (torch.randn((576, k), generator=g, device="cuda") * 0.05).to(torch.bfloat16).t()
-    kv_norm = (1.0 + 0.1 * torch.randn((512,), generator=g, device="cuda")).to(torch.bfloat16)
-    w_ix = (torch.randn((160, k), generator=g, device="cuda") * 0.05).to(torch.bfloat16).t()
-    k_norm_w = (1.0 + 0.1 * torch.randn((128,), generator=g, device="cuda")).to(torch.float32)
-    k_norm_b = (0.05 * torch.randn((128,), generator=g, device="cuda")).to(torch.float32)
-    rope_table = _make_gpu_rope_table(2048, g)
-    rope_3d = rope_table.view(-1, 2, 32)
-    dev_idx = torch.cuda.current_device()
-    compiled_ix = build_ix_k_cache(dev_idx, is_neox=False, cache_contiguous=True)
-
-    for max_tokens in (BF16_FUSED_MAX_TOKENS, BF16_FUSED_WIDE_MAX_TOKENS):
-        precompile_wkv_a_append(
-            k, torch.device("cuda", dev_idx), tpb=tpb, pos_dtype=torch.int32, max_tokens=max_tokens
-        )
-        precompile_ix_wk_wp(
-            k,
-            torch.device("cuda", dev_idx),
-            pos_dtype=torch.int32,
-            include_wp=True,
-            max_tokens=max_tokens,
-        )
-
-    summary_lines = [
-        "[SM103 Low-M BF16 Fused GEMV Microbenchmark (us/call, CUDA-graph replay)]",
-        (
-            f"{'M':>4} | {'wkv_unfused':>11} {'wkv_fused':>10} {'wkv_delta':>10} | "
-            f"{'ix_unfused':>11} {'ix_fused':>10} {'ix_delta':>10} | {'net_step_ms':>11}"
-        ),
-    ]
-    print(f"\n{summary_lines[0]}")
-    print(summary_lines[1])
-
-    for m in (4, 8, 12, 16):
-        x = (torch.randn((m, k), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
-        pos = torch.arange(m, device="cuda", dtype=torch.int32) * 37 + 5
-        req_idx = torch.arange(m, device="cuda", dtype=torch.int32)
-        block_table = (
-            torch.arange(blocks, device="cuda", dtype=torch.int32)
-            .unsqueeze(0)
-            .expand(m, -1)
-            .contiguous()
-        )
-        latent_pool = torch.zeros((blocks, owners, tpb, 656), dtype=torch.uint8, device="cuda")
-        k_pool = torch.zeros((blocks, tpb, 1, stride_b), dtype=torch.uint8, device="cuda")
-        slot_tok = torch.arange(m, device="cuda", dtype=torch.int64) * 3 + 1
-        slot_fp8 = slot_tok * stride_b
-        slot_scale = slot_fp8 + 128
-        out_kw_w = torch.empty((m, 32), dtype=torch.bfloat16, device="cuda")
-
-        def _wkv_unfused():
-            kv = cublas_mm(x, w_wkv_rope)
-            c_kv = kv[:, :512]
-            flashinfer_rmsnorm(c_kv, kv_norm, _EPS, out=c_kv)
-            ds_mla_rope_append(
-                kv, None, pos, rope_table, req_idx, block_table, latent_pool, pool_row, True
-            )
-
-        def _wkv_fused():
-            ml4_wkv_a_rmsnorm_rope_append(
-                x,
-                w_wkv_rope,
-                kv_norm,
-                _EPS,
-                pos,
-                rope_table,
-                req_idx,
-                block_table,
-                latent_pool,
-                pool_row,
-                True,
-            )
-
-        def _ix_unfused():
-            kw = cublas_mm(x, w_ix)
-            cute_dsl_indexer_k_cache_update(
-                kw[:, :128],
-                k_norm_w,
-                k_norm_b,
-                pos,
-                rope_3d,
-                k_pool,
-                slot_fp8,
-                slot_scale,
-                m,
-                is_neox=False,
-                compiled=compiled_ix,
-                validate=False,
-            )
-
-        def _ix_fused():
-            ml4_ix_wk_wp_cache_update(
-                x,
-                w_ix,
-                k_norm_w,
-                k_norm_b,
-                pos,
-                rope_table,
-                k_pool,
-                slot_fp8,
-                slot_scale,
-                out_kw_w=out_kw_w,
-                include_wp=True,
-            )
-
-        wkv_u = _time_cuda_graph(_wkv_unfused)
-        wkv_f = _time_cuda_graph(_wkv_fused)
-        ix_u = _time_cuda_graph(_ix_unfused)
-        ix_f = _time_cuda_graph(_ix_fused)
-        # 63 KV-owner layers + 44 full-indexer layers per decode step.
-        net_step_ms = ((wkv_u - wkv_f) * 63.0 + (ix_u - ix_f) * 44.0) / 1000.0
-        row_str = (
-            f"{m:>4} | {wkv_u:>9.2f}us {wkv_f:>8.2f}us {wkv_f - wkv_u:>+8.2f}us | "
-            f"{ix_u:>9.2f}us {ix_f:>8.2f}us {ix_f - ix_u:>+8.2f}us | {net_step_ms:>+9.3f}ms"
-        )
-        summary_lines.append(row_str)
-        print(row_str)
-        assert wkv_f > 0.0 and ix_f > 0.0
-
-    summary_str = "\n".join(summary_lines)
-    record_property("dep_lowm_bf16_gemv_microbench", summary_str)
-    warnings.warn(summary_str, UserWarning)
-
-
-@_SM103
-@pytest.mark.post_merge
-def test_sm103_flash_mla_sq4_vs_sq1_crossover_microbenchmark(record_property) -> None:
-    """Read-only SM103 microbenchmark comparing ``flash_mla_sparse_decode`` ``s_q=4`` vs ``s_q=1``
-    at ``B in {12, 16, 18, 20}`` (``M = 4*B``, ``H=64``, ``topk=2048``) to supply ground-truth
-    crossover data for ``_FLASH_MLA_SQ_MIN_SEQS`` without changing production dispatch."""
-    g = torch.Generator(device="cuda").manual_seed(8400)
-    heads, topk, page_size, next_n = 64, 2048, 32, 4
-    softmax_scale = 128**-0.5
-    # Allocate enough 32-token pages to cover 20 sequences x 2048 shared + ~15% per-draft perturbed
-    # slots (20 * ~2970 < 65,536 slots across 2048 pages).
-    num_pages = 2048
-    total_slots = num_pages * page_size
-    kv_cache = torch.zeros((num_pages, page_size, 1, 656), dtype=torch.uint8, device="cuda")
-    # Use strictly finite FP8 E4M3FN bytes (avoiding NaN byte 0x7f/0xff from uniform uint8 draws).
-    kv_cache[..., :512].copy_(
-        (torch.randn((num_pages, page_size, 1, 512), generator=g, device="cuda") * 0.25)
-        .to(torch.float8_e4m3fn)
-        .view(torch.uint8)
-    )
-    kv_cache[..., 512:528].view(torch.float32).fill_(1.0 / 64.0)
-    kv_cache[..., 528:656].view(torch.bfloat16).normal_(0.0, 0.05, generator=g)
-
-    summary_lines = [
-        "[SM103 FlashMLA Sparse Decode s_q=4 vs s_q=1 Microbenchmark (us/call, ~85% overlap)]",
-        (
-            f"{'B':>4} {'M':>4} | {'sq1_us':>10} {'sq4_us':>10} {'delta_us':>10} | "
-            f"{'speedup':>8} {'72L_ms':>10}"
-        ),
-    ]
-    print(f"\n{summary_lines[0]}")
-    print(summary_lines[1])
-
-    perturbed_cols = int(topk * 0.15)  # 307 of 2048 slots (~15%) unique per draft query
-    for b in (12, 16, 18, 20):
-        rows = b * next_n
-        q = (torch.randn((rows, heads, 576), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
-        # Model realistic DSpark verification overlap: each sequence's 4 queries share ~85% of
-        # their top-2048 slots while the trailing ~15% are perturbed per draft position within
-        # the sequence's own KV page range.
-        base_slots = torch.arange(topk, device="cuda", dtype=torch.int32).unsqueeze(0).expand(b, -1)
-        seq_offsets = (
-            torch.arange(b, device="cuda", dtype=torch.int32) * (topk + perturbed_cols * next_n)
-        ).unsqueeze(1)
-        seq_slots = (base_slots + seq_offsets) % total_slots
-        indices_3d = seq_slots.unsqueeze(1).expand(b, next_n, topk).clone()
-        for q_idx in range(1, next_n):
-            alt = (
-                seq_offsets
-                + topk
-                + (q_idx - 1) * perturbed_cols
-                + torch.arange(perturbed_cols, device="cuda", dtype=torch.int32).unsqueeze(0)
-            ) % total_slots
-            indices_3d[:, q_idx, topk - perturbed_cols :] = alt
-        indices = indices_3d.reshape(rows, topk).contiguous()
-        topk_len_sq1 = torch.full((rows,), topk, dtype=torch.int32, device="cuda")
-        topk_len_sq4 = torch.full((b,), topk, dtype=torch.int32, device="cuda")
-        sched_sq1 = get_mla_metadata()[0]
-        sched_sq4 = get_mla_metadata()[0]
-
-        # Sanity parity check between s_q=1 and s_q=4 before timing.
-        out_sq1 = flash_mla_sparse_decode(
-            q, kv_cache, indices, sched_sq1, softmax_scale, None, topk_length=topk_len_sq1, s_q=1
-        )
-        out_sq4 = flash_mla_sparse_decode(
-            q, kv_cache, indices, sched_sq4, softmax_scale, None, topk_length=topk_len_sq4, s_q=4
-        )
-        torch.testing.assert_close(out_sq4, out_sq1, atol=2e-2, rtol=2e-2)
-
-        t_sq1 = _time_cuda_graph(
-            lambda: flash_mla_sparse_decode(
-                q,
-                kv_cache,
-                indices,
-                sched_sq1,
-                softmax_scale,
-                None,
-                topk_length=topk_len_sq1,
-                s_q=1,
-            )
-        )
-        t_sq4 = _time_cuda_graph(
-            lambda: flash_mla_sparse_decode(
-                q,
-                kv_cache,
-                indices,
-                sched_sq4,
-                softmax_scale,
-                None,
-                topk_length=topk_len_sq4,
-                s_q=4,
-            )
-        )
-        delta_us = t_sq4 - t_sq1
-        step_delta_ms = delta_us * 72.0 / 1000.0
-        row_str = (
-            f"{b:>4} {rows:>4} | {t_sq1:>8.2f}us {t_sq4:>8.2f}us {delta_us:>+8.2f}us | "
-            f"{t_sq1 / t_sq4:>7.2f}x {step_delta_ms:>+8.3f}ms"
-        )
-        summary_lines.append(row_str)
-        print(row_str)
-        assert t_sq1 > 0.0 and t_sq4 > 0.0
-
-    summary_str = "\n".join(summary_lines)
-    record_property("flash_mla_sq4_vs_sq1_microbench", summary_str)
-    warnings.warn(summary_str, UserWarning)
