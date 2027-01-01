@@ -333,3 +333,78 @@ def test_init_disk_reserve_controller_gating_and_seeds(
     assert ctrl.onboard_share == pytest.approx(0.40)
     assert ctrl.max_pending_write_bytes == 16 * GIB
     assert manager._disk_evict_floor_bytes == int(native_host_quota * ctrl.evict_floor_fraction)
+
+
+@pytest.mark.parametrize("use_supplied_stats", [True, False], ids=["supplied", "queried"])
+def test_sample_disk_calib_host_headroom_fallback(
+    monkeypatch: pytest.MonkeyPatch, use_supplied_stats: bool
+) -> None:
+    """Fallback computes min host free fraction and total free bytes across unequal host groups."""
+    cache_tier = kv_cache_manager_v2_module.CacheTier
+    cache_level = kv_cache_manager_v2_module.CacheLevel
+    host_groups = (
+        SimpleNamespace(total=100, free=60, slot_sizes=(4096, 2048)),
+        SimpleNamespace(total=40, free=10, slot_sizes=(1024,)),
+    )
+    disk_group = (SimpleNamespace(total=10, free=1, slot_sizes=(8192,)),)
+    expected_free_bytes = 60 * (4096 + 2048) + 10 * 1024
+
+    manager = _make_manager(with_controller=True)
+    monkeypatch.setattr(
+        manager.impl,
+        "cache_tier_list",
+        (cache_tier.GPU_MEM, cache_tier.HOST_MEM, cache_tier.DISK),
+    )
+    if use_supplied_stats:
+        monkeypatch.setattr(manager.impl, "host_headroom_snapshot", None)
+    else:
+        monkeypatch.setattr(
+            manager.impl,
+            "host_headroom_snapshot",
+            Mock(
+                return_value=SimpleNamespace(
+                    total_bytes=0,
+                    immediate_free_bytes=999,
+                    min_group_free_fraction=0.99,
+                )
+            ),
+        )
+    query_stats = Mock(return_value=host_groups)
+    monkeypatch.setattr(manager, "_get_storage_statistics", query_stats)
+
+    supplied = (host_groups, disk_group) if use_supplied_stats else None
+    min_free_frac, free_bytes = manager._sample_disk_calib_host_headroom(supplied)
+    assert min_free_frac == pytest.approx(0.25)
+    assert free_bytes == expected_free_bytes
+    assert manager._disk_calib_last_host_immediate_free_bytes == expected_free_bytes
+    if use_supplied_stats:
+        query_stats.assert_not_called()
+    else:
+        query_stats.assert_called_once_with(cache_level(1))
+
+
+def test_sample_disk_calib_host_headroom_fallback_empty_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback returns zero headroom when host groups are empty or have zero capacity."""
+    cache_tier = kv_cache_manager_v2_module.CacheTier
+    cache_level = kv_cache_manager_v2_module.CacheLevel
+    disk_group = (SimpleNamespace(total=8, free=4, slot_sizes=(1024,)),)
+
+    manager = _make_manager(with_controller=True)
+    monkeypatch.setattr(
+        manager.impl,
+        "cache_tier_list",
+        (cache_tier.GPU_MEM, cache_tier.HOST_MEM, cache_tier.DISK),
+    )
+    monkeypatch.setattr(manager.impl, "host_headroom_snapshot", None)
+    query_stats = Mock(return_value=(SimpleNamespace(total=0, free=0, slot_sizes=(4096,)),))
+    monkeypatch.setattr(manager, "_get_storage_statistics", query_stats)
+
+    assert manager._sample_disk_calib_host_headroom(((), disk_group)) == (0.0, 0)
+    assert manager._disk_calib_last_host_immediate_free_bytes == 0
+    query_stats.assert_not_called()
+
+    assert manager._sample_disk_calib_host_headroom() == (0.0, 0)
+    assert manager._disk_calib_last_host_immediate_free_bytes == 0
+    query_stats.assert_called_once_with(cache_level(1))
