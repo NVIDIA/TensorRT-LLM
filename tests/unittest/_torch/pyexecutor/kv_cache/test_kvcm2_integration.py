@@ -4652,8 +4652,16 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
             if previous_batch is not None:
                 # _process_previous_batch: the deferred batch still holds the
                 # finished dummy, whose ID now maps to this iteration's mirror.
+                cap_before = draft_cache.capacity
+                hist_before = draft_cache.history_length
+                inflight_before = list(draft._inflight_draft_lens.get(dummy.py_request_id, ()))
                 executor.resource_manager.update_resources(
                     previous_batch, skip_kv_cache_manager=True
+                )
+                assert draft_cache.capacity == cap_before
+                assert draft_cache.history_length == hist_before
+                assert (
+                    list(draft._inflight_draft_lens.get(dummy.py_request_id, ())) == inflight_before
                 )
             # _terminate_attention_dp_dummy_requests.
             dummy.state = LlmRequestState.GENERATION_COMPLETE
@@ -10963,3 +10971,18 @@ def test_gpu_only_unpaired_draft_completion_waiter_recovers_and_never_strands_sm
         out = scheduler.schedule_request([oversized, small_exec2], set())
         assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [406]
         assert 404 not in target.kv_cache_map and 404 not in draft.kv_cache_map
+        resources.free_resources(small_exec2)
+
+        # Part 3: A prompt whose initial mirror fits idle_after_dummy pages exactly
+        # but whose first decode spills to idle_after_dummy + 1 pages must not be
+        # admitted and must not strand a following executable request.
+        first_decode_overflow = _make_disagg_gen_init_request(
+            407, idle_after_dummy * tokens_per_block - overhead, max_new_tokens=2
+        )
+        small_exec3 = _make_disagg_gen_init_request(408, 2 * tokens_per_block - overhead)
+        cleanup.callback(
+            lambda: [resources.free_resources(r) for r in (first_decode_overflow, small_exec3)]
+        )
+        out = scheduler.schedule_request([first_decode_overflow, small_exec3], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [408]
+        assert 407 not in target.kv_cache_map and 407 not in draft.kv_cache_map

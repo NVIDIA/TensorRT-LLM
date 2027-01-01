@@ -2547,6 +2547,23 @@ class TestUnpairedDraftAdmission:
         draft_mgr.suspend_request.assert_called_once_with(req)
         assert sched._short_manager is draft_mgr
 
+    def test_an_unpaired_target_context_continuation_shortage_suspends_both_pools(self):
+        """Target resize refusal on a non-first context chunk suspends an unpaired draft pool."""
+        mgr = make_kv_cache_manager(resize_context_fn=lambda req, n: False)
+        draft_mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_ctx_request(0, context_remaining_length=100)
+        req.context_current_position = 64
+        req.is_first_context_chunk = False
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == []
+        mgr.suspend_request.assert_called_once_with(req)
+        draft_mgr.suspend_request.assert_called_once_with(req)
+        draft_mgr.try_allocate_draft_context.assert_not_called()
+        assert sched._short_manager is mgr
+
     def test_disagg_gen_init_admits_and_sizes_draft_mirror(self):
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()

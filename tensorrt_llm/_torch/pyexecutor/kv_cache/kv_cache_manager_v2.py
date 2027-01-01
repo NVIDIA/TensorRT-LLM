@@ -10605,17 +10605,22 @@ class KVCacheManagerV2(BaseResourceManager):
         init_end = (
             init_target if init_target is not None else self._generation_init_end(req, prompt_len)
         )
-        init_num_blocks = ceil_div(init_end, self.tokens_per_block)
+        min_end = (
+            init_end + BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req)
+            if grows
+            else init_end
+        )
+        min_num_blocks = ceil_div(min_end, self.tokens_per_block)
         init_history = 0 if self._mirror_uses_draft_view else prompt_len
-        init_resident = [
-            init_num_blocks
+        min_resident = [
+            min_num_blocks
             if lc.window_size is None
             else max(
                 0,
-                init_num_blocks
+                min_num_blocks
                 - max(
                     0,
-                    min(init_num_blocks, self._stale_block_range(lg_id, init_history)[1])
+                    min(min_num_blocks, self._stale_block_range(lg_id, init_history)[1])
                     - self._stale_block_range(lg_id, init_history)[0],
                 ),
             )
@@ -10657,20 +10662,23 @@ class KVCacheManagerV2(BaseResourceManager):
         for pool_id, groups in pool_groups:
             avail_slots = int(stats[pool_id].available)
             usable_slots = int(stats[pool_id].total) - sum(fixed_held[lg_id] for lg_id in groups)
-            init_slots = sum(init_resident[lg_id] for lg_id in groups)
-            if usable_slots < len(groups) or init_slots > usable_slots:
+            min_slots = sum(min_resident[lg_id] for lg_id in groups)
+            if usable_slots < len(groups) or min_slots > usable_slots:
                 if self._completion_waiter == req.py_request_id:
                     self._completion_waiter = None
                 return None
             # Cap a single request's bound to this pool's idle capacity (after
-            # guard and retained padding dummies) so a long output horizon can
-            # still run alone when no other request is admitted.
-            rem = usable_slots
+            # guard and retained padding dummies) while never dropping below its
+            # first-decode requirement, so a long output horizon can still run
+            # alone when no other request is admitted.
+            rem = usable_slots - min_slots
             remaining_groups = len(groups)
-            for lg_id in sorted(groups, key=lambda idx: raw_limits[idx]):
-                limit = min(raw_limits[lg_id], rem // remaining_groups)
-                limits[lg_id] = limit
-                rem -= limit
+            for lg_id in sorted(groups, key=lambda idx: raw_limits[idx] - min_resident[idx]):
+                extra = max(
+                    0, min(raw_limits[lg_id] - min_resident[lg_id], rem // remaining_groups)
+                )
+                limits[lg_id] = min_resident[lg_id] + extra
+                rem -= extra
                 remaining_groups -= 1
             needed_slots = sum(max(0, limits[lg_id] - candidate_held[lg_id]) for lg_id in groups)
             unallocated_slots = sum(unallocated[lg_id] for lg_id in groups)
