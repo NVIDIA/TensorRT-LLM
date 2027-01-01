@@ -32,14 +32,19 @@ class SharedTokenShardedInput(NamedTuple):
     activation: torch.Tensor | Fp8BlockScaledActivation | None
     outputs: tuple[torch.Tensor, ...]
 
-    def for_consumer(self, consumer: nn.Module, tp: "TokenShardedTP", lora_params=None):
+    def for_consumer(
+        self, consumer: nn.Module, tp: "TokenShardedTP", lora_params: object = None
+    ) -> torch.Tensor | Fp8BlockScaledActivation:
         if self.owner is not tp or self.plan is not tp.plan:
             raise ValueError("shared input belongs to a different token stream or token plan")
         if lora_params and not isinstance(self.activation, torch.Tensor):
             raise ValueError("active LoRA requires share_input(..., prequantize=False)")
         for index, member in enumerate(self.consumers):
             if member is consumer:
-                return self.outputs[index] if self.outputs else self.activation
+                value = self.outputs[index] if self.outputs else self.activation
+                if value is None:
+                    raise ValueError("shared input has no activation or projection output")
+                return value
         raise ValueError("adapter is not a consumer of this shared input")
 
 

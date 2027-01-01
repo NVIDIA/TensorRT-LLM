@@ -15,7 +15,11 @@ from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 
 import torch
 import torch.distributed as dist
@@ -277,7 +281,7 @@ def main() -> None:
             dist.destroy_process_group()
 
 
-def patch_runners(pipeline) -> ExitStack:
+def patch_runners(pipeline: "BasePipeline") -> ExitStack:
     """Disable replay as well as capture while measuring the eager arm."""
     stack = ExitStack()
     for runner in pipeline._cuda_graph_runners.values():

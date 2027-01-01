@@ -500,7 +500,11 @@ class GatedMLP(nn.Module):
                               all_reduce_params=final_all_reduce_params,
                               layer_idx=self.layer_idx)
 
-    def _down_from_gate_up(self, h1, final_all_reduce_params=None):
+    def _down_from_gate_up(
+        self,
+        h1: torch.Tensor,
+        final_all_reduce_params: Optional[AllReduceParams] = None
+    ) -> torch.Tensor:
         """Apply the activation and down projection to an existing gate/up GEMM result."""
         fused_output_shape = None
         if self._can_fuse_swiglu_fp8_quant(

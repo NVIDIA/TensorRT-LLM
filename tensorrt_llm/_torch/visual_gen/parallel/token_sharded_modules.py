@@ -33,7 +33,7 @@ converted model are not supported.
 
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -48,7 +48,7 @@ from ...utils import Fp4QuantizedTensor
 from ..attention.attention import Attention, QKVMode
 from ..modules.rms_norm import RMSNormTPAware
 from .token_sharded_shared_input import SharedTokenShardedInput
-from .token_sharded_tp import fp8_block_scale_prequant_ok
+from .token_sharded_tp import Activation, Fp8BlockScaledActivation, fp8_block_scale_prequant_ok
 
 if TYPE_CHECKING:
     from .token_sharded_tp import TokenShardedTP
@@ -122,7 +122,9 @@ class TokenShardedColumn(TokenShardedAdapter):
             )
         tp.note_consumer(module)
 
-    def forward(self, input, *args, **kwargs):
+    def forward(
+        self, input: Activation | SharedTokenShardedInput, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
         tp = self._token_sharded_tp
         # Linear.forward(input, *, lora_params=None) applies its adapters to the dense input
         # when lora_params is truthy; the argument is keyword-only.
@@ -131,9 +133,15 @@ class TokenShardedColumn(TokenShardedAdapter):
             if args:
                 raise TypeError("shared column inputs require keyword-only options")
             value = input.for_consumer(self, tp, lora_params)
-            out = value if input.outputs else super().forward(value, *args, **kwargs)
+            out = (
+                cast(torch.Tensor, value)
+                if input.outputs
+                else super().forward(value, *args, **kwargs)
+            )
         elif tp.uses_ce_gather(self, input, lora_params):
-            out = tp.ce_gather_gemm(self, input)
+            out = tp.ce_gather_gemm(
+                cast(Linear, self), cast(torch.Tensor | Fp8BlockScaledActivation, input)
+            )
         else:
             gathered = tp.gather_input(self, input, prequantize=not lora_params)
             out = super().forward(gathered, *args, **kwargs)
@@ -159,47 +167,31 @@ class TokenShardedRow(TokenShardedAdapter):
         _stop_all_reduce(module, name)
         tp.note_row_consumer(module)
 
-    def forward(self, input, *args, **kwargs):
+    def forward(self, input: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         tp = self._token_sharded_tp
         # Decided on the padded input, the tensor the module's own GEMM takes (its row count
         # and strides are what the stock prologue sees; a free reshape in an unpadded plan).
         # An active LoRA (Linear.forward's lora_params) needs the module's own forward.
         padded = tp.pad_row_input(input)
         if tp.uses_ce_reduce_scatter(self, padded, kwargs.get("lora_params")):
-            return tp.local_view(tp.ce_gemm_reduce_scatter(self, padded, input_is_padded=True))
+            return tp.local_view(
+                tp.ce_gemm_reduce_scatter(cast(Linear, self), padded, input_is_padded=True)
+            )
         partial = super().forward(padded, *args, **kwargs)
         return tp.local_view(tp.reduce_scatter(partial))
 
 
 class TokenShardedMLP(TokenShardedAdapter):
-    """MLP whose ``down_proj`` writes the token stream: all-gather, the MLP, reduce-scatter.
+    """Run an MLP on gathered tokens and return this rank's output rows.
 
-    Converted whole rather than per projection because its fused GELU paths call the
-    up-projection's quant method directly. The MLP runs on the ``B * S`` real rows only (pad
-    rows are non-zero after a norm and would perturb a dynamic amax); its output partial is
-    padded per sample before the reduce-scatter. The input is quantized before the all-gather
-    by the up-projection's rule, as for :class:`TokenShardedColumn`.
-
-    The two copy-engine modes are independent here as everywhere. In the TP's copy-engine
-    gather mode an ``MLP`` whose ``up_proj`` takes an FP8 block-scale input runs the fused
-    gather + GEMM for ``up_proj``; in the TP's copy-engine reduce-scatter mode an ``MLP``
-    whose ``up_proj`` and ``down_proj`` are both FP8 block-scale runs ``up_proj`` on the
-    NCCL-gathered input itself. On either path the adapter then runs ``MLP._act_from_up``
-    (the activation step ``MLP.forward`` runs between its two projections -- for an FP8
-    block-scale ``up_proj`` ``MLP.forward`` is exactly ``down_proj(_act_from_up(up_proj(x)))``,
-    its fused-GELU paths needing an NVFP4 or unquantized ``up_proj``) and owns the
-    ``down_proj`` call: the fused GEMM + reduce-scatter (``TokenShardedTP.ce_gemm_reduce_scatter``)
-    when the TP takes it, else ``down_proj`` and the NCCL reduce-scatter. Every other case
-    (the NCCL modes, an active LoRA, other quantizations, a ``GatedMLP`` with its fused
-    gate-up paths) is ``MLP.forward`` / ``GatedMLP.forward`` on the gathered input and the NCCL
-    reduce-scatter, byte for byte the NCCL-mode code.
-
-    An explicit shared input bypasses the adapter's gather. A plain MLP retains the same
-    down-projection dispatch on the shared up-projection result or gathered activation;
-    a GatedMLP runs its activation/down-projection tail and the NCCL reduce-scatter.
-    With deferred down-projection bias, NCCL reduce-scatters bias-free partial outputs so
-    the caller can add the bias once.
-    """
+    Eligible FP8 up projections can fuse their gather with GEMM.
+    The activation uses the module's existing path.
+    Eligible down projections can fuse GEMM with reduce-scatter.
+    Other projections retain the module's GEMMs and NCCL collectives.
+    Active LoRA retains dense inputs and the module's forward.
+    Shared inputs supply gathered activations or precomputed up-projection results.
+    GatedMLP shared results use its activation and down-projection tail.
+    Deferred down bias remains outside the reduction. The caller applies that bias once."""
 
     @classmethod
     def prepare(cls, module: nn.Module, tp: "TokenShardedTP", name: str) -> None:
@@ -213,7 +205,9 @@ class TokenShardedMLP(TokenShardedAdapter):
         if isinstance(module, MLP):
             tp.note_row_consumer(module.down_proj)
 
-    def forward(self, x, *args, **kwargs):
+    def forward(
+        self, x: Activation | SharedTokenShardedInput, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
         tp = self._token_sharded_tp
         consumer = getattr(self, "up_proj", None) or getattr(self, "gate_up_proj", None)
         # An active LoRA takes the dense input, so the FP8 pre-quantize (and the fused
@@ -226,7 +220,7 @@ class TokenShardedMLP(TokenShardedAdapter):
         if isinstance(x, SharedTokenShardedInput):
             value = x.for_consumer(self, tp, lora_active)
             if isinstance(self, MLP) and x.outputs:
-                x_act = self._act_from_up(value)
+                x_act = self._act_from_up(cast(torch.Tensor, value))
             elif isinstance(self, MLP) and self._owns_down_proj_for_ce_reduce_scatter(lora_active):
                 x_act = self._act_from_up(self.up_proj(value))
             else:
@@ -234,12 +228,14 @@ class TokenShardedMLP(TokenShardedAdapter):
                     final_params = (
                         args[1] if len(args) >= 2 else kwargs.get("final_all_reduce_params")
                     )
-                    partial = cast(GatedMLP, self)._down_from_gate_up(value, final_params)
+                    partial = cast(GatedMLP, self)._down_from_gate_up(
+                        cast(torch.Tensor, value), final_params
+                    )
                 else:
                     partial = super().forward(value, *args, **kwargs)
                 return tp.local_view(tp.reduce_scatter(partial))
         elif isinstance(self, MLP) and tp.uses_ce_gather(consumer, x, lora_active):
-            x_act = self._ce_up_and_activation(x)
+            x_act = self._ce_up_and_activation(cast(torch.Tensor | Fp8BlockScaledActivation, x))
         elif isinstance(self, MLP) and self._owns_down_proj_for_ce_reduce_scatter(lora_active):
             x_act = self._act_from_up(self.up_proj(tp.gather_input(consumer, x)))
         else:
@@ -266,7 +262,7 @@ class TokenShardedMLP(TokenShardedAdapter):
             return bool(kwargs.get("lora_params", args[2] if len(args) > 2 else None))
         return kwargs.get("lora_params", args[0] if args else None) is not None
 
-    def _owns_down_proj_for_ce_reduce_scatter(self, lora_params) -> bool:
+    def _owns_down_proj_for_ce_reduce_scatter(self, lora_params: object) -> bool:
         """Whether, on the NCCL-gather path, the adapter runs ``up_proj`` and the activation
         itself so that ``down_proj`` can take the fused copy-engine GEMM + reduce-scatter.
 
@@ -285,7 +281,9 @@ class TokenShardedMLP(TokenShardedAdapter):
             and fp8_block_scale_prequant_ok(cast(MLP, self).down_proj)
         )
 
-    def _ce_up_and_activation(self, x):
+    def _ce_up_and_activation(
+        self, x: torch.Tensor | Fp8BlockScaledActivation
+    ) -> torch.Tensor | Fp4QuantizedTensor:
         """``down_proj``'s input with the up-projection as the fused copy-engine gather + GEMM.
 
         The fused GEMM's output goes through ``MLP._act_from_up`` (the activation, or the
@@ -301,7 +299,9 @@ class TokenShardedMLP(TokenShardedAdapter):
 _KIND_ADAPTERS = {COLUMN: TokenShardedColumn, ROW: TokenShardedRow, MLP_KIND: TokenShardedMLP}
 
 
-def _check_linear(module: nn.Module | None, name: str, mode: TensorParallelMode, tp) -> None:
+def _check_linear(
+    module: nn.Module | None, name: str, mode: TensorParallelMode, tp: "TokenShardedTP"
+) -> None:
     kind = "column" if mode == TensorParallelMode.COLUMN else "row"
     if not isinstance(module, Linear) or module.tp_mode != mode:
         raise ValueError(f"token-sharded TP: {name} must be a {kind}-parallel Linear.")

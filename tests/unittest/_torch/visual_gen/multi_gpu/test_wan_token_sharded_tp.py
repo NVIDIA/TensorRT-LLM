@@ -923,7 +923,7 @@ def _logic_fp8_block_scales_block(
     The emulated all-reduce block reduces as the model under test does (NCCL reduce-scatter,
     or the copy-engine reduce-scatter's fixed-order fp32 chain for the row Linears it takes), so
     the two stay bitwise; in the copy-engine reduce-scatter mode the block is also compared with
-    the NCCL-reduced emulation within design 5.2's bound (bitwise at tp = 2). ``compiled``: the
+    the NCCL-reduced emulation within the fixed-order reduction bound (bitwise at tp = 2). ``compiled``: the
     block compiled with torch.compile must be bitwise the compiled block of the other gather
     mode (the fused copy-engine ops are opaque to Inductor, as the NCCL collectives are) with as
     many graphs and no new graph break. ``cuda_graph``: a CUDA graph of the eager boundary
@@ -1202,7 +1202,7 @@ class TestWanTokenShardedTPFP8BlockScalesBlock:
         """D=5120 FP8 block-scale WanBlock, with the FP8 + scales all-gathered by NCCL into
         DeepGEMM or moved by copy engines into the fused per-source GEMM, and the row partials
         reduce-scattered by NCCL or pushed by copy engines into the fixed-order fp32 reduce:
-        bitwise vs the emulated all-reduce block reducing the same way, within design 5.2's bound
+        bitwise vs the emulated all-reduce block reducing the same way, within the fixed-order reduction bound
         of the NCCL-reduced one, close to the plain one, and within 1.5x of its error vs an
         fp32-exact all-reduce. Three of the four mode pairs per world size (the Wan production
         pair and each mode alone against the all-NCCL block); the NCCL-gather + copy-engine

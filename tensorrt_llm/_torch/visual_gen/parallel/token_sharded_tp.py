@@ -12,60 +12,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Token-sharded tensor parallelism for VisualGen DiT blocks (``tp_layout='token_sharded'``).
+"""Token-sharded tensor parallelism for VisualGen DiT blocks.
 
-Megatron-style sequence parallelism inside the TP group: between projections each TP rank holds
-only its rows of the residual stream (:class:`TokenShardPlan`). Each row-parallel all-reduce
-becomes a reduce-scatter to those rows, and the next column-parallel projection all-gathers them
-first (as NVFP4 when that projection has a static NVFP4 input scale, as FP8 plus its 1x128 block
-scales when it is an FP8 block-scale Linear on the DeepGEMM path). Only row-local ops
-(residual adds, norms, modulation, quantization) run on the shard; attention, QK-norm and RoPE
-see all tokens, with heads sharded as in plain TP. This is not Ulysses / ring / attn2d, which
-shard the sequence through attention, and cannot be combined with them yet.
+Each TP rank owns residual token rows between projections.
+Row projections reduce-scatter their outputs; column projections gather their inputs.
+Attention still sees all tokens with partitioned heads. Intervening operations must remain row-local.
+Static NVFP4 projections gather packed inputs. Eligible FP8 block-scale projections gather FP8 rows and scales.
 
-Numerics: the NCCL reduce-scatter may sum the K-partials in another order and with another
-algorithm than the all-reduce. On NVSwitch systems NCCL's default runs the all-reduce as NVLS
-(fp32 accumulation, one rounding) but the reduce-scatter as a ring whose hops are bf16 adds
-(one rounding per hop), which is measurably less precise; ``NCCL_ALGO="ReduceScatter:NVLS"``
-restores bitwise parity at a latency cost. Assuming identical bf16 partials, the copy-engine
-reduce-scatter mode below sums them in fp32 in fixed source-rank order and rounds once (the
-NVLS class): bitwise with NCCL at ``tp = 2`` (one add), strictly tighter than the ring at ``tp >= 3``.
+Set ``_supports_token_sharded_tp = True`` and call ``_apply_tp_layout()`` after creating the model's TP modules.
+Route residual streams and per-token tables through the sharder. Keep RoPE whole.
 
-A model opts in with ``_supports_token_sharded_tp = True`` and ``self._apply_tp_layout()`` at
-the end of ``__init__``, which replaces its ``self.sharder`` with a
-:class:`TokenShardedSequenceSharder` and converts the TP modules of its ``self.blocks``
-(``token_sharded_modules``).
-Its forward routes the residual stream through ``sharder.shard`` / ``gather``, per-token tables
-through ``shard(..., expected_seq_len=S)`` and per-sample tables through ``shard_per_sample``,
-while ``shard_rope`` leaves RoPE whole. Code between projections must be row-local.
+Both collective backends default to NCCL. Automatic modes use NCCL when the backend or projection is ineligible.
+Explicit modes probe during pipeline loading. Automatic transport probes run at the first eligible forward.
+Payload allocation failures propagate. They do not trigger NCCL fallback.
+Warm intended shapes before graph capture. Larger shapes use NCCL when a captured allocation cannot grow.
 
-Gather modes (``parallel_config.tp_gather_mode``, default ``"nccl"``): ``"nccl"``
-all-gathers a column projection's input with NCCL and runs the GEMM on the gathered rows;
-``"copy_engine"`` moves an FP8 block-scale input with copy engines through the TP group's
-symmetric-memory pool and runs the consumer's GEMM per source as each rank's rows arrive
-(``token_sharded_ce_gather``, the fused op ``trtllm::token_sharded_fp8_ce_gather_gemm``). The
-copy-engine backend is probed once, rank-agreed, at the first :meth:`TokenShardedTP.begin`.
-Where unavailable, ``"auto"`` uses NCCL and ``"copy_engine"`` raises. The CE result is bitwise the
-NCCL path's (same quantized bytes, same DeepGEMM kernel per row block, bias added once).
-
-Reduce-scatter modes (``parallel_config.tp_reduce_scatter_mode``, default ``"nccl"``): ``"nccl"``
-runs a row projection's GEMM on all tokens and reduce-scatters the
-bf16 partial with NCCL; ``"copy_engine"`` fuses the two for an FP8 block-scale row Linear: the
-GEMM runs per destination rank, each destination's block is pushed with copy engines into its
-region of the TP group's symmetric-memory pool while the next block is multiplied, and the
-destination reduces the ``tp`` landed partials in fp32 in source-rank order
-(``token_sharded_ce_reduce_scatter``, the fused op
-``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter``). Reduce-scatter uses a separate pool.
-In ``"auto"``, the first eligible shape probes the backend, and small shards use NCCL.
-Explicit ``"copy_engine"`` requires the backend at startup and permits small shards.
-Both modes use NCCL for shapes that exceed a captured pool's capacity. The bias stays
-rank 0's, added to source 0's partial in bf16 before the fp32 chain. This accumulation
-comparison assumes identical bf16 partials. The CE row path pins
-:func:`quantize_fp8_block`, while stock DeepGEMM may use a different quantizer that produces
-different bytes. The fused path is taken only where the row Linear's own GEMM is DeepGEMM: the
-low-M shapes main routes to its FP8 block-scale low-M GEMM
-(``1 <= M <= fp8_low_m_gemm.max_m`` bf16 rows, decode-sized) stay on the module's GEMM and the
-NCCL reduce-scatter (:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
+The gather runs one column GEMM per source shard.
+Explicit shared-input scopes reuse that transfer across compatible projections.
+Reduce-scatter uses separate storage.
+It computes BF16 partials per destination and accumulates them in FP32 in fixed source order.
+Bias rounds with source zero's partial before FP32 accumulation. Comparisons require identical BF16 partials.
+At TP2, this accumulation agrees bitwise with one NCCL add. Larger groups can use another NCCL order or a BF16 ring.
+The row path uses ``quantize_fp8_block``.
+Stock Linear can select another quantizer, which prevents unconditional whole-model parity claims.
+Low-M calls served by the module's specialized FP8 kernel retain that kernel and NCCL reduction.
 """
 
 import math
@@ -117,6 +87,7 @@ __all__ = [
     "TokenShardedTP",
     "drop_padding",
     "fp8_block_scale_prequant_ok",
+    "fp8_ce_device_error",
     "fp8_scale_cols",
     "fp8_scales_mn_major",
     "quantize_fp8_block",
@@ -132,7 +103,8 @@ _CE_ROW_ALIGN = 64
 MIN_CE_REDUCE_SCATTER_ROWS = 8192
 """Minimum rows per destination GEMM for copy-engine reduce-scatter in auto mode."""
 
-GatherMode = Literal["nccl", "auto", "copy_engine"]
+_CollectiveMode = Literal["nccl", "auto", "copy_engine"]
+GatherMode = _CollectiveMode
 """The column-projection input gathers a :class:`TokenShardedTP` can run."""
 
 GATHER_MODES: tuple[GatherMode, ...] = get_args(GatherMode)
@@ -142,7 +114,7 @@ DEFAULT_GATHER_MODE: GatherMode = "nccl"
 """The gather mode a :class:`TokenShardedTP` built without an explicit ``gather_mode`` uses
 (read at construction, so a process may flip it before the model is built)."""
 
-ReduceScatterMode = Literal["nccl", "auto", "copy_engine"]
+ReduceScatterMode = _CollectiveMode
 """The row-projection output reduce-scatters a :class:`TokenShardedTP` can run."""
 
 REDUCE_SCATTER_MODES: tuple[ReduceScatterMode, ...] = get_args(ReduceScatterMode)
@@ -692,17 +664,10 @@ class TokenShardedTP:
     # --- plan -----------------------------------------------------------------------
 
     def begin(self, batch_size: int, seq_len: int) -> TokenShardPlan:
-        """Select and cache this rank's plan for ``(batch_size, seq_len)``.
+        """Select and agree the shard plan, then prepare eligible collective states.
 
-        Call eagerly, and for a new shape before any CUDA-graph capture: the first use of a
-        shape checks with an ``all_gather_object`` that all TP ranks run that shape (a mismatch
-        would hang or corrupt the collectives). Later uses skip the check, so a rank that reuses
-        a cached shape while a peer starts a new one is not detected. In the copy-engine gather
-        mode this also probes the mode once (rank-agreed), sizes the group's symmetric pool for
-        the plan (grow-only; a new size under capture raises) and starts the forward's slot
-        sequence; the copy-engine reduce-scatter mode does the same for its own state, after
-        the gather's.
-        """
+        Explicit backends are checked during pipeline loading. Automatic backends probe at the first eligible forward.
+        Captured-capacity overflow selects NCCL without moving existing buffers."""
         plan = self._plan_for_shape(batch_size, seq_len)
         self._plan = plan
         if self.gather_mode != "nccl":
@@ -1080,8 +1045,7 @@ class TokenShardedTP:
 
     @property
     def effective_gather_mode(self) -> GatherMode:
-        """``"copy_engine"`` once the probe at the first :meth:`begin` accepted it, else
-        ``"nccl"`` (the configured mode is :attr:`gather_mode`)."""
+        """Return the backend selected by the current gather state."""
         state = self._ce_state
         if self.gather_mode != "nccl" and state is not None and state.effective:
             return "copy_engine"
@@ -1244,9 +1208,7 @@ class TokenShardedTP:
             )
 
     def _ce_begin(self, plan: TokenShardPlan) -> None:
-        # Eager, every rank, same order: the state probes the backend once, starts the
-        # forward's slot sequence and sizes the pool for the plan (grow-only; raises if it
-        # must allocate under capture or after a CUDA graph captured it).
+        # Prepare eagerly in rank order. Captured-capacity overflow selects NCCL.
         state = self._ensure_ce_state()
         state.prepare(plan)
         if state.effective:
@@ -1284,8 +1246,7 @@ class TokenShardedTP:
 
     @property
     def effective_reduce_scatter_mode(self) -> ReduceScatterMode:
-        """``"copy_engine"`` once the probe at the first :meth:`begin` accepted it, else
-        ``"nccl"`` (the configured mode is :attr:`reduce_scatter_mode`)."""
+        """Return the backend selected by the current reduce-scatter state."""
         state = self._rs_state
         if self.reduce_scatter_mode != "nccl" and state is not None and state.effective:
             return "copy_engine"
@@ -1294,26 +1255,14 @@ class TokenShardedTP:
     def uses_ce_reduce_scatter(
         self, consumer: nn.Module | None, act: object, lora_params: object = None
     ) -> bool:
-        """Whether a row projection's call runs the fused copy-engine GEMM + reduce-scatter.
+        """Check whether this row projection can fuse GEMM and CE reduce-scatter.
 
-        True iff the effective mode is ``"copy_engine"``, ``consumer`` is a biased FP8 block-scale
-        row Linear on the DeepGEMM path (:func:`fp8_block_scale_prequant_ok`, over its
-        ``K_local``), no LoRA is active (``lora_params`` falsy; an active LoRA needs the
-        module's own forward), ``act`` is a bf16 tensor (the fused op quantizes it with the
-        pinned 1x128 quantizer) and the module's own GEMM on its rows would be DeepGEMM: the
-        rows ``consumer.fp8_low_m_gemm`` serves (``1 <= M <= max_m`` contiguous bf16 rows,
-        decode-sized; ``Fp8BlockScaleLowMGemmRange.serves`` on the 2-D input the Linear's
-        prologue forms, as here) run its FP8 block-scale low-M GEMM, which is not bitwise with
-        the fused op's per-block DeepGEMM, so they keep the module's GEMM and
-        :meth:`reduce_scatter`. ``act`` is therefore the tensor the module's GEMM would take,
-        its row count and strides the ones the stock prologue sees: the MLP adapter passes its
-        ``down_proj`` input (the ``B * S`` real rows), the row adapter its padded input
-        (:meth:`pad_row_input`: ``B * S_pad`` rows, contiguous when the plan pads). Anything
-        else (NVFP4 and bf16 row consumers, pre-quantized inputs, bias-free projections, or
-        in auto mode fewer than :data:`MIN_CE_REDUCE_SCATTER_ROWS` rows per destination) takes the
-        module's GEMM and :meth:`reduce_scatter` as in the NCCL mode. Decided per call: the quant method is
-        final only after loading, the range once the weight is in the DeepGEMM layout.
-        """
+        The projection must use FP8 block scales, DeepGEMM, and a BF16 bias.
+        The input must contain BF16 rows, with no active LoRA.
+        The module's specialized low-M kernel retains ownership of rows in its supported range.
+        Automatic mode also retains NCCL below ``MIN_CE_REDUCE_SCATTER_ROWS``.
+        Pass the input that the module's GEMM would receive, including padding when required.
+        Eligibility uses loaded projection metadata and the effective backend state."""
         if self.effective_reduce_scatter_mode != "copy_engine" or lora_params:
             return False
         if self.reduce_scatter_mode == "auto" and self.plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
@@ -1431,7 +1380,7 @@ class TokenShardedSequenceSharder(SequenceSharder):
 
     token_sharded_tp = True
 
-    def __init__(self, tp: TokenShardedTP):
+    def __init__(self, tp: TokenShardedTP) -> None:
         super().__init__(size=1, rank=0, group=None)
         self._tp = tp
 

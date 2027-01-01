@@ -15,7 +15,7 @@
 """CPU tests for the copy-engine reduce-scatter of token-sharded TP (no GPU, no Triton): the
 bf16 region layout against a pure-Python reference and its ``[tp, m, N]`` partials view, the
 fixed-order reduce contract through the torch-chain reference (and the wrapper's CPU fallback),
-the row-consumer check, the adapters' route around main's FP8 block-scale low-M GEMM, the
+the row-consumer check, the adapters' route around the FP8 block-scale low-M GEMM, the
 fused op's fake under FakeTensorMode and torch.export, the
 transport's signal protocol and its recovery bookkeeping on a fake pool and fake streams
 (every rank in one process; a scheduler that fails where the pool would trap), and the
@@ -292,7 +292,7 @@ def _ce_rs_helper(monkeypatch):
 
 
 def test_low_m_gemm_rows_keep_the_module_gemm(monkeypatch):
-    """The stock Linear runs main's FP8 block-scale low-M GEMM, not DeepGEMM, on the rows its
+    """The stock Linear runs the FP8 block-scale low-M GEMM, not DeepGEMM, on the rows its
     ``fp8_low_m_gemm`` range serves (``1 <= M <= max_m`` contiguous bf16 rows of the 2-D input
     its prologue forms); the fused op's per-block GEMM is DeepGEMM, so those calls keep the
     module's GEMM and the NCCL reduce-scatter. The default range (max_m 0: an unserved shape or

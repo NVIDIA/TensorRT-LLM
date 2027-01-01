@@ -1454,7 +1454,7 @@ def _logic_cuda_graph_ce(rank, world_size, device):
 # fp32 in source-rank order and rounds once, so the result is bitwise the explicit fp32 chain
 # (``reference_fixed_order_reduce``), bitwise NCCL's reduce-scatter at world size 2 (one add)
 # and, at tp >= 3, within U(tp) ulps of the largest partial of NCCL's bf16 ring, which rounds
-# per hop (U(3) = 5, U(4) = 7, U(8) = 25). The bias of a row Linear enters as PR #9's partial
+# per hop (U(3) = 5, U(4) = 7, U(8) = 25). The bias of a row Linear enters as BF16 partial with bias on rank zero
 # carries it: added in bf16 to rank 0's partial before the sum.
 
 
@@ -1585,8 +1585,8 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
     """The fused op ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter`` on real FP8 block-scale
     row Linears (K_local 1280 / 3456, N 5120) over small-M and 32K/64K-token plans, including
     a one-row tail chunk: bitwise the explicit fp32 chain over the all-to-all'd bf16 partials
-    with the bias entering as rank 0's bf16 partial carries it (A), within design 5.2's bound of
-    NCCL's reduce-scatter of PR #9's partials and bitwise at tp = 2 (C), deterministic over 24
+    with the bias entering as rank 0's bf16 partial carries it (A), within the fixed-order reduction bound of
+    NCCL's reduce-scatter of BF16 partials with bias on rank zero and bitwise at tp = 2 (C), deterministic over 24
     boundaries with a rotating source's push to a rotating destination delayed on its side
     stream (B); after a rank-symmetric GEMM failure, collective recovery allows reuse; the pool grows
     across shapes and never shrinks; close() unregisters the state and the op refuses to run
@@ -1619,7 +1619,7 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
 
     def boundary(row, k_local, plan, seed, with_bias):
         """One boundary on this rank's ``[B, S, K_local]`` slice: the quantized padded input,
-        the raw GEMM partial, PR #9's partial (bias on rank 0 when ``with_bias``) and the fused
+        the raw GEMM partial, BF16 partial with bias on rank zero (bias on rank 0 when ``with_bias``) and the fused
         op's ``[m, N]`` output (the op takes the bias on every rank and adds it to source 0)."""
         b, s = plan.batch_size, plan.seq_len
         x = (torch.randn(b, s, k_local, generator=torch.Generator().manual_seed(seed)) * 2).to(
@@ -1658,7 +1658,9 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                     device,
                 )
                 parts_raw = _rs_partials(raw, plan, tp.group)
-                parts = parts_raw.clone()  # PR #9's partials: rank 0's carries the bias
+                parts = (
+                    parts_raw.clone()
+                )  # BF16 partials with bias on rank zero: rank 0's carries the bias
                 if with_bias:
                     parts[0] = parts_raw[0] + row.bias  # as Linear.forward adds it (bf16)
                 bias = row.bias if with_bias else None
@@ -1675,7 +1677,7 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                     f"{what}: the reference's bias is not rank 0's bf16(p0 + bias)",
                     device,
                 )
-                # (C) vs NCCL's reduce-scatter of PR #9's partials, itself repeated once (the
+                # (C) vs NCCL's reduce-scatter of BF16 partials with bias on rank zero, itself repeated once (the
                 # baseline's determinism is measured per node, not assumed).
                 nccl = tp.reduce_scatter(pr9)
                 _check(
@@ -1827,7 +1829,7 @@ def _logic_adapters_ce_reduce_scatter(rank, world_size, device):
     """FP8 block-scale row Linear and MLP converted with ``reduce_scatter_mode="copy_engine"``
     (and the copy-engine gather: both pools alive in one group) against the NCCL adapters: the
     outputs are bitwise the fixed-order fp32 chain over the NCCL adapters' own partials (rank 0's
-    with the bias) and within design 5.2's bound of the NCCL result (bitwise at tp = 2); the
+    with the bias) and within the fixed-order reduction bound of the NCCL result (bitwise at tp = 2); the
     helper's reduce_scatter is bypassed; on the rows the stock Linear runs main's FP8 block-scale
     low-M GEMM (``fp8_low_m_gemm.serves``: decode-sized, not DeepGEMM) the adapters keep the
     module's GEMM and the NCCL reduce-scatter instead, bitwise the NCCL adapters; the engagement
@@ -1906,7 +1908,7 @@ def _logic_adapters_ce_reduce_scatter(rank, world_size, device):
         return x.to(device, torch.bfloat16), (2 * x_row).to(device, torch.bfloat16)
 
     def low_m_served(linear, x):
-        """Whether the stock ``linear`` runs main's FP8 block-scale low-M GEMM on ``x``'s rows as
+        """Whether the stock ``linear`` runs the FP8 block-scale low-M GEMM on ``x``'s rows as
         its prologue flattens them (``Fp8BlockScaleLowMGemmRange.serves`` over the weight's range
         on this device; the rule of ``TokenShardedTP.uses_ce_reduce_scatter``)."""
         return linear.fp8_low_m_gemm.serves(x.reshape(-1, x.shape[-1]))
@@ -3046,7 +3048,7 @@ def test_fp8_ce_gather_nccl(world_size):
 @pytest.mark.parametrize("world_size", [2, 3, 4, 8])
 def test_fp8_ce_reduce_scatter_nccl(world_size):
     """The copy-engine reduce-scatter fused with the FP8 block-scale row GEMM (symmetric
-    memory): bitwise the fixed-order fp32 chain and within design 5.2's bound of NCCL's
+    memory): bitwise the fixed-order fp32 chain and within the fixed-order reduction bound of NCCL's
     reduce-scatter at the op and adapter levels (bitwise at world size 2), deterministic under a
     perturbed arrival order; fullgraph compile and CUDA-graph replay of a gather + reduce-scatter
     chain at world sizes 2 and 4."""

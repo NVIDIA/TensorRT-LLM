@@ -37,13 +37,11 @@ def token_sharded_fp8_ce_gather_gemms(
     padded_seq_len: int,
     biases: Optional[List[Optional[torch.Tensor]]] = None,
 ) -> List[torch.Tensor]:
-    """Gather FP8 rows and packed UE8M0 scales once for several column GEMMs.
+    """Gather FP8 rows once and run all compatible column projections.
 
-    Each source chunk feeds every weight before its pool slot is released.
-    Returns one bf16 [batch_size * seq_len, N_local] tensor per weight;
-    optional biases are applied while removing padding. The rank-symmetric call ordering and
-    hidden transport effects are those of token_sharded_fp8_ce_gather_gemm.
-    """
+    Each source chunk feeds every weight before the payload slot is released.
+    Optional biases share the output pass that removes token padding.
+    Each TP rank must call the same projection sequence."""
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import ce_gather_gemms_impl
 
     return ce_gather_gemms_impl(
@@ -97,26 +95,12 @@ def token_sharded_fp8_ce_gather_gemm(
     padded_seq_len: int,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Token-sharded TP: copy-engine all-gather of this rank's FP8 block-scale
-    rows fused with the consumer's DeepGEMM, one GEMM per source rank.
+    """Gather FP8 rows and run one column projection.
 
-    ``x_fp8`` ``[m, K]`` float8_e4m3fn and ``x_sf`` ``[m, P]`` int32 packed
-    UE8M0 scales are this rank's quantized rows (``m = batch_size *
-    padded_seq_len / tp_size``), ``w_fp8`` / ``w_sf`` the consumer Linear's
-    weight and packed weight scale. Returns ``[batch_size * seq_len, N]``
-    bf16: the GEMM output of every rank's real rows (pad rows dropped), the
-    same bytes ``trtllm::fp8_prequantized_swap_ab_gemm`` produces on the
-    NCCL-gathered input, with optional bias added while removing padding.
-
-    Hidden side effects (the op is registered without mutated args so a
-    compiled block stays one graph): it pushes the rows into every peer's
-    region of the TP group's symmetric-memory pool and runs signal kernels;
-    the slot protocol relies on every rank calling it in the same order.
-    The data dependency through the block orders consecutive boundaries and
-    the output is always consumed, so Inductor neither reorders nor drops
-    a call. ``group_name`` is the TP group's c10d name, identical for every
-    block, and the plan ints are the ones the graph already specializes on.
-    """
+    Inputs contain this rank's quantized rows, packed scales, and the consumer's weight.
+    The result contains all real token rows in BF16.
+    Optional bias and padding removal share one output pass.
+    Returned outputs carry dependencies between consecutive transport boundaries."""
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import ce_gather_gemm_impl
 
     return ce_gather_gemm_impl(
@@ -166,30 +150,11 @@ def token_sharded_fp8_ce_gemm_reduce_scatter(
     seq_len: int,
     padded_seq_len: int,
 ) -> torch.Tensor:
-    """Token-sharded TP: the row Linear's FP8 block-scale DeepGEMM per
-    destination block fused with a copy-engine reduce-scatter.
+    """Compute destination GEMMs, transfer BF16 partials, and reduce local rows.
 
-    ``x_fp8`` ``[B * S_pad, K_local]`` float8_e4m3fn and ``x_sf``
-    ``[B * S_pad, P]`` int32 packed UE8M0 scales are the quantized padded
-    row-path input of all tokens, ``w_fp8`` / ``w_sf`` the row Linear's weight
-    and packed weight scale, ``bias`` its ``[N]`` bf16 bias, passed on every
-    rank (None when the Linear has none). Returns this rank's reduced
-    rows ``[B * S_pad / tp_size, N]`` bf16 (pad rows kept, as the NCCL
-    reduce-scatter's output): the fp32 fixed-source-order sum of the same bf16
-    K-partials, rounded once, with the bias added in bf16 to source 0's partial
-    where the NCCL path's rank-0 Linear adds it.
-
-    Hidden side effects (the op is registered without mutated args so a
-    compiled block stays one graph): it pushes the remote blocks into every
-    peer's region of the TP group's reduce-scatter symmetric-memory pool and
-    runs signal kernels; the slot protocol relies on every rank calling it in
-    the same order. The data dependency through the block orders consecutive
-    boundaries and the output is always consumed, so Inductor neither reorders
-    nor drops a call. ``group_name`` is the TP group's c10d name, identical for
-    every block, and the plan ints are the ones the graph already specializes
-    on; ``bias`` is a graph input (a block without a bias traces a second graph
-    shared by every block of that pattern).
-    """
+    Bias rounds with source zero's partial before fixed-order FP32 accumulation.
+    The result retains padded rows until the next gather.
+    Each TP rank must call the same projection sequence."""
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
         ce_gemm_reduce_scatter_impl,
     )
