@@ -140,7 +140,7 @@ def test_workspace_completion_precedes_slot_reuse():
 
 @pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
 @pytest.mark.parametrize("collective", ["gather", "reduce_scatter"])
-def test_workspace_copy_source_stream_recording(
+def test_workspace_retained_sources_need_no_stream_records(
     monkeypatch: pytest.MonkeyPatch, capturing: bool, collective: str
 ) -> None:
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
@@ -170,7 +170,6 @@ def test_workspace_copy_source_stream_recording(
             fp8 = torch.zeros((1, 128), dtype=torch.float8_e4m3fn)
             scales = torch.zeros((1, 1), dtype=torch.int32)
             gather.issue(fp8, scales, 0)
-        expected = [torch.float8_e4m3fn, torch.int32]
     else:
         reduce_scatter = CeReduceScatter(ce, 2, 0, device)
         layout = Bf16RowsRegionLayout(1, 8)
@@ -178,9 +177,8 @@ def test_workspace_copy_source_stream_recording(
         with patch.object(ws, "_is_capturing", return_value=capturing), reduce_scatter.boundary(0):
             reduce_scatter.begin(0, layout)
             reduce_scatter.push(1, 0, torch.zeros((1, 8), dtype=torch.bfloat16))
-        expected = [torch.bfloat16]
 
-    assert recorded == ([] if capturing else expected)
+    assert recorded == []
     assert ce.events[-1] == "completion fence"
 
 
@@ -1662,3 +1660,41 @@ def test_graph_guard_counts_only_captured_ce_work(
     runner.clear()
     assert runner._graph_requires_replay_guard == {}
     tp.close()
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_interrupted_transport_boundary_joins_copy_streams(
+    monkeypatch: pytest.MonkeyPatch, capturing: bool
+) -> None:
+    from contextlib import nullcontext
+
+    events = []
+    copy_stream = SimpleNamespace(wait_event=lambda event: None)
+    compute_stream = SimpleNamespace(
+        record_event=lambda: object(),
+        wait_stream=lambda stream: events.append(("join", stream)),
+    )
+    transport = ws.CeTransport.__new__(ws.CeTransport)
+    transport.pool = SimpleNamespace(
+        reserved=True,
+        channels=2,
+        device=torch.device("cpu"),
+        signal=lambda peer, channel: events.append("signal"),
+    )
+    transport._streams = {1: copy_stream}
+    transport._enabled = True
+    transport._unfinished = transport._launch_pending = False
+    transport._expected = None
+    transport._sent, transport._received, transport._forked = set(), set(), set()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: compute_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    error = KeyboardInterrupt("interrupt after publishing a copy")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        with transport.boundary([]):
+            transport.push(0, lambda peer: events.append("copy"), destinations=(1,))
+            raise error
+    events.append("release source")
+    assert caught.value is error
+    assert events == ["copy", "signal", ("join", copy_stream), "release source"]
+    assert transport._unfinished and transport._expected is None

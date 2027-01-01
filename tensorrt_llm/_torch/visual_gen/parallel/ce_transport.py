@@ -211,8 +211,7 @@ class CeTransport:
             self._completed += 1
             self._unfinished = False
         except BaseException:
-            if torch.cuda.is_current_stream_capturing():
-                self._join_copies()
+            self._join_copies()
             raise
         finally:
             self._expected = None
@@ -239,11 +238,11 @@ class CeTransport:
     ) -> tuple[torch.cuda.Event, ...]:
         """Run copy_to(peer) and signal on each peer's stream after preceding compute.
 
-        Keep each source alive and unmodified until its copies complete. For a temporary source,
-        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on
-        the ordered compute stream only after normal boundary exit or successful collective eager
-        recovery. When requested, return one event per destination recorded immediately after its
-        signal.
+        Keep each source alive and unmodified until the boundary exits.
+        Every exit joins copy streams into the compute stream before sources can be released.
+        A source released inside the boundary needs src.record_stream(torch.cuda.current_stream()) inside copy_to.
+        Reuse symmetric storage only after normal completion or successful collective recovery.
+        When requested, return one event per destination after its signal.
         """
         if self._expected is None:
             raise RuntimeError("A CE push requires an active boundary.")
