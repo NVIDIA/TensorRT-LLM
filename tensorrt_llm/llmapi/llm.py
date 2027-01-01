@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1250,12 +1250,8 @@ class BaseLLM:
                                   sampling_params,
                                   is_gen_only=is_gen_only)
             if _postproc_params:
-                args = _postproc_params.postproc_args
-                args.num_prompt_tokens = len(prompt_token_ids)
-                # Only the part of a trailing generation opener that survived counts.
-                if args.num_truncated_prompt_tokens:
-                    args.num_prompt_tokens_offset = min(
-                        args.num_prompt_tokens_offset, args.num_prompt_tokens)
+                _postproc_params.postproc_args.num_prompt_tokens = len(
+                    prompt_token_ids)
         except BaseException:
             if (isinstance(inputs, PreprocessedInputs)
                     and inputs.prompt_embeds is not None):

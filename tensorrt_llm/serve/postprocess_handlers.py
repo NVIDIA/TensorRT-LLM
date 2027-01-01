@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -488,11 +488,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
     res: List[str] = []
     ranks_stable = _has_stable_output_ranks(rsp)
     finish_reason_sent = args.finish_reason_sent if ranks_stable else {}
-    # num_prompt_tokens stays None until a prompt length is recorded, and only
-    # the usage branches below consume it, so offset it only once it exists.
-    prompt_tokens = args.num_prompt_tokens
-    if prompt_tokens is not None:
-        prompt_tokens -= args.num_prompt_tokens_offset
+    prompt_tokens = args.usage_num_prompt_tokens()
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     stream_response_id, stream_created = _ensure_stream_metadata(
         args, rsp, "chatcmpl")
@@ -883,7 +879,8 @@ def chat_response_post_processor(
             full_message = args.last_message_content + choice.message.content
             choice.message.content = full_message
 
-    num_prompt_tokens = args.num_prompt_tokens - args.num_prompt_tokens_offset
+    num_prompt_tokens = args.usage_num_prompt_tokens()
+    assert num_prompt_tokens is not None
     num_generated_tokens = sum(len(output.token_ids) for output in rsp.outputs)
     usage = UsageInfo(
         prompt_tokens=num_prompt_tokens,
@@ -1340,16 +1337,6 @@ class ResponsesAPIPostprocArgs(PostprocArgs):
     reasoning_parser: Optional[str] = None
     tool_parser: Optional[str] = None
     streaming_processor: Optional[ResponsesStreamingProcessor] = None
-
-    def usage_num_prompt_tokens(self) -> Optional[int]:
-        """The prompt length usage reports, counted as on the chat route.
-
-        The recorded prompt length less ``num_prompt_tokens_offset``, or
-        ``None`` while no length is recorded.
-        """
-        if self.num_prompt_tokens is None:
-            return None
-        return self.num_prompt_tokens - self.num_prompt_tokens_offset
 
 
 @nvtx_range_debug("responses_api_post_processor")

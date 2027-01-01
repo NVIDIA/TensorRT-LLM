@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# Copyright (c) 2025-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -540,8 +540,9 @@ class BlockHashMixin:
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
         # (kimi_k3) and reasoning modes read off the prompt are lost. Ids whose serving
         # semantics cannot be preserved that way are not forwarded; the worker renders them.
-        if request.truncate_prompt_tokens is not None:
-            # Replaying only the suffix can change the worker's parser decisions.
+        limit = request.truncate_prompt_tokens
+        if limit is not None and len(rendered.token_ids) >= limit:
+            # At the limit, replaying a suffix could change the worker's parser decisions.
             return rendered.token_ids
         context = PreparedContext.model_validate(rendered.context)
         request_reason = None

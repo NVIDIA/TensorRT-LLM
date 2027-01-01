@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -98,7 +98,6 @@ def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
     # Completions can save the full prompt IDs before handing them to BaseLLM.
     ids = [10, 20, 30, 40]
     args = CompletionPostprocArgs(echo=True, prompt="a b c d", prompt_token_ids=ids.copy())
-    args.num_prompt_tokens_offset = 3
     llm = MagicMock(_encode_only=False)
     llm._executor.is_shutdown.return_value = False
     llm.args.return_perf_metrics = False
@@ -117,7 +116,6 @@ def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
     assert llm._executor.generate_async.call_args.args[0] == [30, 40]
     assert args.num_truncated_prompt_tokens == 2
     assert args.num_prompt_tokens == 2
-    assert args.num_prompt_tokens_offset == 2
 
 
 def test_truncate_token_ids_preserves_generation_handoff() -> None:

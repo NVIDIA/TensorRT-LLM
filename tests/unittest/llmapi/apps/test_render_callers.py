@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -190,16 +190,19 @@ class TestRouterWriteBack:
         fingerprint = _Router.worker_fingerprint(tokenizer)
         router._server_info = {name: {"render_fingerprint": fingerprint} for name in servers}
 
+    @pytest.mark.parametrize("limit", [None, 32768])
     def test_ids_are_forwarded_when_every_worker_reports_a_matching_fingerprint(
-        self, router, tokenizer
+        self, router, tokenizer, limit: int | None
     ) -> None:
         self._trust(router, tokenizer)
-        request = chat_request()
+        request = chat_request(truncate_prompt_tokens=limit)
+        expected = self._expected_ids(tokenizer, request)
 
-        ids = router._tokenize(request)[0]
+        key = router._routing_key_sync(request)
 
-        assert ids == self._expected_ids(tokenizer, request)
-        assert request.prompt_token_ids == ids
+        assert request.prompt_token_ids == expected
+        assert key["block_hashes_by_algo"]
+        assert key["conv_key"] is not None
 
     def test_binding_limit_keeps_text_for_the_worker(self, router, tokenizer) -> None:
         from tensorrt_llm.serve.openai_protocol import CompletionRequest

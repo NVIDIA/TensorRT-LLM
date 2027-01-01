@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -313,6 +313,8 @@ class SamplingParams:
         truncate_prompt_tokens (int, optional): Keep the last k prompt tokens for a
             positive integer k. Defaults to None. Python callers must supply final
             IDs for raw encoder inputs and prompts with positioned embedding rows.
+            In chat, truncating a template's trailing reasoning marker can
+            change whether output appears in reasoning or content.
             The HTTP completions endpoint rejects this option with ``prompt_embeds``.
         skip_special_tokens (bool): Whether to skip special tokens in the output. Defaults to True.
         spaces_between_special_tokens (bool): Whether to add spaces between special tokens in the output. Defaults to True.

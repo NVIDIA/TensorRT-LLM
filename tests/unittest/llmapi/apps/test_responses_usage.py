@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -724,18 +724,23 @@ def test_every_continuous_chat_usage_caps_the_cached_tokens(serve):
 
 
 @pytest.mark.parametrize(
-    ("cached_tokens", "reported_cached_tokens"),
-    [(_CACHED_TOKENS, _CACHED_TOKENS), (19, 17)],
-    ids=["cached_within_the_reported_prompt", "cached_beyond_the_reported_prompt"],
+    ("submitted", "cached_tokens", "reported", "reported_cached_tokens"),
+    [
+        pytest.param(
+            20, _CACHED_TOKENS, 17, _CACHED_TOKENS, id="cached_within_the_reported_prompt"
+        ),
+        pytest.param(20, 19, 17, 17, id="cached_beyond_the_reported_prompt"),
+        pytest.param(1, 1, 0, 0, id="truncated_opener"),
+    ],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_a_postprocessing_worker_counts_the_prompt_as_chat_completions_does(
-    stream, cached_tokens, reported_cached_tokens
-):
+    stream: bool, submitted: int, cached_tokens: int, reported: int, reported_cached_tokens: int
+) -> None:
     """On a postprocessing worker the executor records the prompt length; the offset applies there."""
     request = ResponsesRequest(model="m", input=_QUESTION, stream=stream)
     sampling_params = request.to_sampling_params()
-    counts = {"num_prompt_tokens": 20, "num_prompt_tokens_offset": 3}
+    counts = {"num_prompt_tokens": submitted, "num_prompt_tokens_offset": 3}
     responses_args = ResponsesAPIPostprocArgs(
         model="m",
         request=request,
@@ -771,8 +776,8 @@ def test_a_postprocessing_worker_counts_the_prompt_as_chat_completions_does(
         chat_usage = chat_response_post_processor(result(), chat_args).usage
         chat_usage = chat_usage.model_dump()
 
-    assert usage["input_tokens"] == chat_usage["prompt_tokens"] == 17
-    assert usage["total_tokens"] == chat_usage["total_tokens"] == 17 + len(_ANSWER_TOKENS)
+    assert usage["input_tokens"] == chat_usage["prompt_tokens"] == reported
+    assert usage["total_tokens"] == chat_usage["total_tokens"] == reported + len(_ANSWER_TOKENS)
     assert (
         usage["input_tokens_details"]["cached_tokens"]
         == chat_usage["prompt_tokens_details"]["cached_tokens"]

@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# Copyright (c) 2025-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -2728,10 +2728,6 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             int_sequences = self._text_to_int_sequences([text])
             skip_count = self._hash_skip_count * self.CHAR_PER_TOKEN
 
-        if self._uncertain_prefix(
-                request, int_sequences
-                if token_ids is not None or self._use_token_ids else None):
-            return []
         if skip_count > 0:
             int_sequences = [seq[skip_count:] for seq in int_sequences]
 
@@ -2834,7 +2830,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         token_ids = self._try_extract_token_ids(request)
         if token_ids is None and self._use_token_ids:
             token_ids = self._tokenize(request)
-        if self._uncertain_prefix(request, token_ids):
+        # Only "always" discounts matched tokens from the server's load.
+        if self._follow_every_match and self._uncertain_prefix(
+                request, token_ids):
             return []
         if token_ids is not None:
             tokens = array("i", token_ids[0][self._hash_skip_count:])
