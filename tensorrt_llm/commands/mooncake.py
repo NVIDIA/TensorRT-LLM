@@ -156,7 +156,8 @@ def _master_flags(
     type=str,
     default="rdma",
     show_default=True,
-    help="Transport every participant will use: 'rdma' or 'tcp'. "
+    help="Transport every participant will use: 'rdma', 'nvlink' (EGM over NVLink) "
+    "or 'tcp'. "
     "Recorded in the manifest so the servers need not restate it. "
     "TCP is for bring-up only; it invalidates performance conclusions.",
 )
