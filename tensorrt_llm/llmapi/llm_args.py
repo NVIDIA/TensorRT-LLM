@@ -10308,7 +10308,7 @@ class TorchLlmArgs(BaseLlmArgs):
     enable_tokenization_cache: bool = Field(
         default=False,
         description=
-        "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. For Mistral-native v15 Tekken checkpoints, this option enables a process-wide per-message chat cache that ignores cache_salt. The output is identical to tokenizing the whole prompt.",
+        "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. For Mistral-native v15 Tekken checkpoints, this option enables a per-message chat cache on each tokenizer instance that ignores cache_salt. The output is identical to tokenizing the whole prompt.",
         status="prototype")
 
     enable_tokenization_cache_split_encode: bool = Field(

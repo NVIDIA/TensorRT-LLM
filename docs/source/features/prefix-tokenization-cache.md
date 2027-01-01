@@ -157,12 +157,13 @@ v15 Tekken checkpoints. `trtllm-serve`, the disaggregated router, and
 
 - The tokenizer caches individual text and thinking messages by content digest
   and tool or model-setting digest.
-- All requests in one process share this cache.
+- Each `MistralTokenizer` instance owns its own cache, and all requests using
+  that instance share it.
 - The cache does not read `cache_salt`. Do not turn it on for multi-tenant
   deployments that use `cache_salt` to isolate prompts across tenants.
 - The cache holds at most 16,384 messages and 8,000,000 int32 token IDs per
-  process. At those limits, one process uses about 38 MiB (31 MiB for IDs and
-  7 MiB for keys), or 304 MiB across 8 frontends.
+  tokenizer instance. At those limits, one instance uses about 38 MiB (31 MiB
+  for IDs and 7 MiB for keys), or 304 MiB across 8 frontends.
 - Output token IDs match `mistral-common` on supported versions (`1.12.x` and
   `1.13.x`). Other tokenizers or versions render without the message cache.
 - `TLLM_PREFIX_TOKEN_CACHE_*` environment variables and
