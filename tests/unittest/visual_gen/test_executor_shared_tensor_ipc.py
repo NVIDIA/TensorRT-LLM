@@ -10,22 +10,24 @@ main process, mirroring the real worker/client split.
 
 import multiprocessing as mp
 import os
+import time
 import unittest
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 import zmq
+from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm._torch.visual_gen.executor import (
     DiffusionExecutor,
     DiffusionRequest,
     DiffusionResponse,
     _set_worker_resource_tracker_cloexec,
-    find_free_port,
     run_diffusion_worker,
 )
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
-from tensorrt_llm.executor.ipc import ZeroMqQueue
+from tensorrt_llm.executor.ipc import RequestSendCancelled, ZeroMqQueue
 from tensorrt_llm.visual_gen import VisualGenArgs, VisualGenParams
 
 
@@ -158,6 +160,7 @@ def _diffusion_worker_entry(rank, world_size, master_port, req_addr, resp_addr, 
         "SLURM_NTASKS",
     ):
         os.environ.pop(var, None)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 
     with (
         mock.patch("torch.cuda.is_available", return_value=False),
@@ -174,6 +177,7 @@ def _diffusion_worker_entry(rank, world_size, master_port, req_addr, resp_addr, 
             req_hmac_key=req_key,
             resp_hmac_key=resp_key,
             local_rank=rank,
+            use_client_store=True,
         )
 
 
@@ -187,57 +191,125 @@ class TestSpawnWorkerResponseHandleMode(unittest.TestCase):
     same-process REBUILD_LOCAL handle the client cannot rebuild.
     """
 
+    _IPC_TIMEOUT_S = 180.0
+    _SHUTDOWN_SEND_TIMEOUT_S = 60.0
+    _POLL_INTERVAL_S = 0.5
+
+    @staticmethod
+    def _format_worker_states(workers) -> str:
+        return ", ".join(
+            f"rank {rank}: pid={p.pid}, alive={p.is_alive()}, exitcode={p.exitcode}"
+            for rank, p in enumerate(workers)
+        )
+
+    def _assert_workers_alive(self, workers, context: str) -> None:
+        exited = [
+            f"rank {rank} (pid={p.pid}, exitcode={p.exitcode})"
+            for rank, p in enumerate(workers)
+            if p.exitcode is not None
+        ]
+        if exited:
+            self.fail(f"spawned worker(s) exited while {context}: {', '.join(exited)}")
+
+    def _put_while_workers_alive(self, queue, item, workers, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+
+        def should_stop() -> bool:
+            return any(p.exitcode is not None for p in workers) or time.monotonic() >= deadline
+
+        try:
+            queue.put_interruptible(item, should_stop=should_stop)
+        except RequestSendCancelled:
+            self._assert_workers_alive(workers, "waiting to send IPC message")
+            self.fail(
+                f"timed out after {timeout:.0f}s waiting to send IPC message "
+                f"({self._format_worker_states(workers)})"
+            )
+
+    def _poll_while_workers_alive(self, queue, workers, deadline: float, timeout: float) -> None:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._assert_workers_alive(workers, "waiting for response")
+                self.fail(
+                    f"no response from spawned workers within {timeout:.0f}s "
+                    f"({self._format_worker_states(workers)})"
+                )
+            if queue.poll(timeout=min(self._POLL_INTERVAL_S, remaining)):
+                return
+            self._assert_workers_alive(workers, "waiting for response")
+
     def test_spawn_worker_response_rebuilds_in_client(self):
         ctx = mp.get_context("spawn")
         world_size = 2
-        master_port = find_free_port()
-        req_port, resp_port = find_free_port(), find_free_port()
         req_key, resp_key = os.urandom(32), os.urandom(32)
 
-        # Client-side server sockets, mirroring DiffusionRemoteClient.
-        requests_ipc = ZeroMqQueue(
-            (f"tcp://0.0.0.0:{req_port}", req_key),
-            is_server=True,
-            socket_type=zmq.PUSH,
-            use_hmac_encryption=True,
-        )
-        responses_ipc = ZeroMqQueue(
-            (f"tcp://0.0.0.0:{resp_port}", resp_key),
-            is_server=True,
-            socket_type=zmq.PULL,
-            use_hmac_encryption=True,
-        )
-
-        workers = [
-            ctx.Process(
-                target=_diffusion_worker_entry,
-                args=(
-                    rank,
-                    world_size,
-                    master_port,
-                    f"tcp://127.0.0.1:{req_port}",
-                    f"tcp://127.0.0.1:{resp_port}",
-                    req_key,
-                    resp_key,
-                ),
-            )
-            for rank in range(world_size)
-        ]
+        rendezvous_store = None
+        requests_ipc = None
+        responses_ipc = None
+        workers = []
         try:
+            # Own the rendezvous store and bind OS-assigned loopback IPC ports
+            # before spawning workers, mirroring DiffusionRemoteClient.
+            rendezvous_store = dist.TCPStore(
+                "127.0.0.1",
+                0,
+                is_master=True,
+                wait_for_workers=False,
+                timeout=default_pg_timeout,
+            )
+            requests_ipc = ZeroMqQueue(
+                ("tcp://127.0.0.1:*", req_key),
+                is_server=True,
+                socket_type=zmq.PUSH,
+                use_hmac_encryption=True,
+            )
+            responses_ipc = ZeroMqQueue(
+                ("tcp://127.0.0.1:*", resp_key),
+                is_server=True,
+                socket_type=zmq.PULL,
+                use_hmac_encryption=True,
+            )
+
+            workers = [
+                ctx.Process(
+                    target=_diffusion_worker_entry,
+                    args=(
+                        rank,
+                        world_size,
+                        rendezvous_store.port,
+                        requests_ipc.address_endpoint,
+                        responses_ipc.address_endpoint,
+                        req_key,
+                        resp_key,
+                    ),
+                )
+                for rank in range(world_size)
+            ]
+
             for p in workers:
                 p.start()
 
-            requests_ipc.put(
+            self._put_while_workers_alive(
+                requests_ipc,
                 DiffusionRequest(
                     request_id=7,
                     prompt=["stub"],
                     params=VisualGenParams(height=8, width=8, num_frames=2),
-                )
+                ),
+                workers,
+                timeout=self._IPC_TIMEOUT_S,
             )
 
             resp = None
+            response_deadline = time.monotonic() + self._IPC_TIMEOUT_S
             while resp is None or resp.request_id != 7:
-                self.assertTrue(responses_ipc.poll(timeout=180), "no response from spawned workers")
+                self._poll_while_workers_alive(
+                    responses_ipc,
+                    workers,
+                    deadline=response_deadline,
+                    timeout=self._IPC_TIMEOUT_S,
+                )
                 resp = responses_ipc.get()
 
             self.assertIsNone(resp.error_msg, msg=str(resp.error_msg))
@@ -245,7 +317,10 @@ class TestSpawnWorkerResponseHandleMode(unittest.TestCase):
             resp.output.to_tensor()
             self.assertTrue(torch.equal(resp.output.video, _expected_video()))
 
-            requests_ipc.put(None)  # shutdown broadcast
+            # shutdown broadcast
+            self._put_while_workers_alive(
+                requests_ipc, None, workers, timeout=self._SHUTDOWN_SEND_TIMEOUT_S
+            )
             for p in workers:
                 p.join(timeout=60)
                 self.assertEqual(p.exitcode, 0)
@@ -254,11 +329,17 @@ class TestSpawnWorkerResponseHandleMode(unittest.TestCase):
                 if p.is_alive():
                     p.terminate()
             for p in workers:
-                p.join(timeout=30)
+                if p.pid is not None:
+                    p.join(timeout=30)
+                    if p.is_alive():
+                        p.kill()
+                        p.join(timeout=10)
             for q in (requests_ipc, responses_ipc):
-                if q.socket:
-                    q.socket.setsockopt(zmq.LINGER, 0)
-                q.close()
+                if q is not None:
+                    if q.socket:
+                        q.socket.setsockopt(zmq.LINGER, 0)
+                    q.close()
+            rendezvous_store = None
 
 
 if __name__ == "__main__":

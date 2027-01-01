@@ -97,6 +97,7 @@ if _CUTE_DSL_AVAILABLE:
     import cutlass.utils.blackwell_helpers as sm100_utils
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
+    from cutlass.experimental import primitives as prims
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
     from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
@@ -141,7 +142,7 @@ if _CUTE_DSL_AVAILABLE:
         cute.arch.fence_proxy("async.shared", space="cta")
         if is_store_warp:
             cute.arch.cp_async_bulk_wait_group(C_STAGES - 2, read=True)
-        epi_barrier.arrive_and_wait()
+        prims.barrier_cta_sync(epi_barrier.barrier_id, thread_count=epi_barrier.num_threads)
         if is_store_warp:
             target = push_store_target(hpr, kind, head, quarter)
             for i in cutlass.range_constexpr(num_stores):
@@ -857,7 +858,7 @@ if _CUTE_DSL_AVAILABLE:
 
                 if warp_idx == self.epilogue_warp_id[0]:
                     cute.arch.cp_async_bulk_wait_group(0, read=False)
-                epi_barrier.arrive_and_wait()
+                prims.barrier_cta_sync(epi_barrier.barrier_id, thread_count=epi_barrier.num_threads)
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 

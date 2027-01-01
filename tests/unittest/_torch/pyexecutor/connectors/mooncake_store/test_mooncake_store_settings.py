@@ -95,6 +95,9 @@ def test_an_inherited_config_supersedes_the_block_it_ignores(monkeypatch, tmp_pa
         staging_buffer_bytes="256MiB",
         async_load=True,
         async_load_workers=2,
+        host_tier_chain=True,
+        exclusive_pool=True,
+        exclusive_delete_delay_s=3,
     )
     monkeypatch.setenv(CONFIG_PATH_ENV, str(inherited))
     pool = mooncake_store_config(role="both", segment_size="16GiB")
@@ -110,6 +113,9 @@ def test_an_inherited_config_supersedes_the_block_it_ignores(monkeypatch, tmp_pa
     assert pool.staging_buffer_bytes == 256 * (1 << 20)
     assert pool.async_load is True
     assert pool.async_load_workers == 2
+    assert pool.host_tier_chain is True
+    assert pool.exclusive_pool is True
+    assert pool.exclusive_delete_delay_s == 3.0
 
     # How to reach the pool and where this run's files go are the server's own,
     # so an inherited config has nothing to say about them.
@@ -306,6 +312,46 @@ def test_chain_mode_keeps_the_host_tier_only_for_a_writing_role(role, host_cache
     settings.apply_effective_settings(args)
 
     assert args.kv_cache_config.host_cache_size == expected
+
+
+@pytest.mark.parametrize("chain", [True, False], ids=["chain", "no_chain"])
+def test_an_inherited_config_alone_decides_the_chain(monkeypatch, tmp_path, chain):
+    """A launcher that renders the client config itself sets no block, so the chain is read there."""
+    monkeypatch.setenv(
+        CONFIG_PATH_ENV,
+        str(
+            write_client_config(
+                tmp_path / "external.json", role="both", host_tier_chain=chain, exclusive_pool=chain
+            )
+        ),
+    )
+    args = llm_args(host_cache_size=4 * GIB)
+
+    settings.apply_effective_settings(args)
+
+    assert args.kv_cache_config.host_cache_size == (4 * GIB if chain else 0)
+
+
+@pytest.mark.parametrize("stated", [None, False], ids=["left_out", "stated_off"])
+def test_a_client_config_without_the_chain_keys_keeps_the_blocks_chain(
+    monkeypatch, tmp_path, stated
+):
+    """A launcher that predates the chain keys does not turn off the block's host tier.
+
+    A config that leaves them out takes the block's chain settings; a value it
+    states wins.
+    """
+    keys = {} if stated is None else {"host_tier_chain": stated}
+    monkeypatch.setenv(
+        CONFIG_PATH_ENV, str(write_client_config(tmp_path / "external.json", role="both", **keys))
+    )
+    args = llm_args(
+        pool=mooncake_store_config(role="both", host_tier_chain=True), host_cache_size=4 * GIB
+    )
+
+    settings.apply_effective_settings(args)
+
+    assert args.kv_cache_config.host_cache_size == (4 * GIB if stated is None else 0)
 
 
 def test_the_tiers_go_off_before_any_pool_has_been_provisioned():
