@@ -31,7 +31,11 @@ Row alignment is selected internally. It is not a public serving field.
 Copy-engine execution requires a supported backend and eligible FP8 block-scale projections.
 Validate eligibility after all transformer variants load, including inactive quantization variants.
 Explicit mode rejects an unavailable backend or a model without an eligible projection.
-Automatic mode logs the fallback and uses NCCL.
+Automatic mode uses NCCL when the backend or projection is ineligible.
+Pool allocation failures do not trigger NCCL fallback.
+An allocation failure during warmup prevents startup.
+With skipped warmup, or a larger uncaptured shape, allocation failure fails the current request.
+An allocation failure during CUDA graph capture requires worker restart.
 Automatic reduce-scatter also keeps small shards on NCCL; see `MIN_CE_REDUCE_SCATTER_ROWS` for the current crossover.
 Explicit mode permits smaller shards when their GEMM supports this path.
 

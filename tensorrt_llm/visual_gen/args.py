@@ -838,8 +838,10 @@ class ParallelConfig(StrictBaseModel):
         status="prototype",
         description=(
             "Token-sharded TP input gather backend for eligible FP8 block-scale projections. "
-            "'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, "
-            "and 'copy_engine' raises if the copy-engine backend is unavailable. "
+            "'nccl' uses NCCL. 'auto' uses NCCL when the backend or projection is ineligible. "
+            "'copy_engine' raises if the copy-engine backend is unavailable. "
+            "Pool allocation failures do not trigger NCCL fallback. "
+            "They fail warmup or the current request; during CUDA graph capture they require worker restart. "
             "Non-default values require tp_layout='token_sharded'."
         ),
     )
@@ -852,6 +854,8 @@ class ParallelConfig(StrictBaseModel):
             "or a shard has fewer than 8192 rows per TP rank. "
             "'copy_engine' requires copy-engine support at startup and permits smaller shards. "
             "Both copy-engine modes use NCCL for shapes that exceed a captured pool. "
+            "Pool allocation failures do not trigger NCCL fallback. "
+            "They fail warmup or the current request; during CUDA graph capture they require worker restart. "
             "Non-default values require tp_layout='token_sharded'."
         ),
     )
