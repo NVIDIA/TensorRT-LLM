@@ -679,6 +679,27 @@ void runTransferSynchronously(DiskTransfer& transfer) noexcept
     transfer.finish();
 }
 
+common::Logger::ThreadInitConfig const& diskThreadLoggerConfig()
+{
+    // Evaluate first on a caller thread, never on a CUDA callback or worker thread.
+    // Leak intentionally so callbacks and workers can read it during process exit.
+    static auto const* const config
+        = new common::Logger::ThreadInitConfig(common::Logger::captureCurrentThreadConfig());
+    return *config;
+}
+
+//! Builds this thread's Logger without CUDA. Call first in every disk stream callback and in DiskIoPool::run().
+void initDiskThreadLogger() noexcept
+{
+    try
+    {
+        common::Logger::ensureCurrentThreadInitializedWithoutCuda(diskThreadLoggerConfig());
+    }
+    catch (...)
+    {
+    }
+}
+
 class DiskIoPool
 {
 public:
@@ -910,6 +931,7 @@ private:
 
     void run()
     {
+        initDiskThreadLogger();
         AlignedBounceBuffer bounce;
         for (;;)
         {
@@ -1002,6 +1024,7 @@ CUresult effectiveCallbackStatus(DiskLaunch const& launch, CUresult status) noex
 
 CUDA_CB void hostFnSubmitDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
+    initDiskThreadLogger();
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
     {
@@ -1025,6 +1048,7 @@ void waitForTransfer(DiskTransfer const& transfer) noexcept
 // Fallback without stream memory operations: still parallel, but the callback waits for the transfer.
 CUDA_CB void hostFnRunDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
+    initDiskThreadLogger();
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     auto const transfer = launch->transfer;
     if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
@@ -1040,6 +1064,7 @@ CUDA_CB void hostFnRunDiskTransfer(CUstream /*stream*/, CUresult status, void* u
 // Runs after hostFnSubmitDiskTransfer on the same stream, so the transfer's pieces are already counted.
 CUDA_CB void hostFnWaitDiskTransfer(CUstream /*stream*/, CUresult /*status*/, void* userData) noexcept
 {
+    initDiskThreadLogger();
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     waitForTransfer(*launch->transfer);
 }
@@ -1047,6 +1072,7 @@ CUDA_CB void hostFnWaitDiskTransfer(CUstream /*stream*/, CUresult /*status*/, vo
 // Synchronous path (used when no disk I/O pool is running, disk_io_threads == 0).
 CUDA_CB void hostFnSyncDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
+    initDiskThreadLogger();
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
     {
@@ -1069,6 +1095,15 @@ CUresult enqueueDiskCallback(CUstream stream, CUstreamCallback fn, std::shared_p
     BeginFn&& begin, CancelFn&& cancel) noexcept
 {
     bool const injectError = std::exchange(tInjectCallbackError, false);
+    try
+    {
+        static_cast<void>(diskThreadLoggerConfig());
+    }
+    catch (...)
+    {
+        transfer->failBeforeRunning(ENOMEM);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer, injectError});
     if (!launch)
     {
@@ -1393,6 +1428,14 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
         return;
     }
     if (numThreads == 0)
+    {
+        return;
+    }
+    try
+    {
+        static_cast<void>(diskThreadLoggerConfig());
+    }
+    catch (...)
     {
         return;
     }

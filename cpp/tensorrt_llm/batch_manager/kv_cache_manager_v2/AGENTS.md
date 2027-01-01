@@ -503,6 +503,8 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   transfers activate via `cuStreamAddCallback` and synchronize the stream with
   `cuStreamWaitValue64` or a fallback stream callback. Unfenced transfers report
   completion through a `DiskIoTicket` without blocking the CUDA stream.
+  Migration streams must run outside CUDA graph capture. `cuStreamAddCallback`
+  delivers the stream status even after a device error.
   `setMaxBackgroundDiskWriteBytes()` configures the background write budget
   (default 1 GiB). `DiskSlotPool` probes opt-in `O_DIRECT` for 4 KiB-aligned
   slots and falls back to buffered I/O when unsupported; callers align staging
