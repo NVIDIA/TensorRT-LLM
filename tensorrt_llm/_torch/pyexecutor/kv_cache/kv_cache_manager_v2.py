@@ -13949,7 +13949,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # preemption through has_pending_preemption.
         self._pending_preemption.pop(request.py_request_id, None)
         if self._disk_tier_enabled:
-            self.cancel_context_onboard(request.py_request_id)
+            self.cancel_context_onboard(
+                request.py_request_id,
+                clear_protection=bool(getattr(request, "is_finished", False)),
+            )
         # A request released before its first forward recomputes its prefix on
         # replay, which records its forfeit again.
         if self._pending_alignment_forfeits:
@@ -16733,7 +16736,7 @@ class KVCacheManagerV2(BaseResourceManager):
         onboard = ready.pop(request_id, None)
         if onboard is not None:
             onboard.kv_cache.close()
-            if admitted:
+            if admitted and request_id != getattr(self, "_protected_ready_onboard_req_id", None):
                 self._ready_onboard_evictions = 0
                 failed = getattr(self, "_failed_protected_onboard_ids", None)
                 if isinstance(failed, set):
@@ -16786,18 +16789,19 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_kv_onboard_pending = True
         return True
 
-    def cancel_context_onboard(self, request_id: int) -> None:
+    def cancel_context_onboard(self, request_id: int, *, clear_protection: bool = True) -> None:
         """Cancel an in-flight or held ready context disk onboarding for ``request_id``."""
         onboard = self._context_onboards.pop(request_id, None)
         if onboard is not None:
             onboard.kv_cache.close()
             onboard.request.py_kv_onboard_pending = False
         self.release_ready_context_onboard(request_id)
-        if getattr(self, "_protected_ready_onboard_req_id", None) == request_id:
-            self._protected_ready_onboard_req_id = None
-        failed = getattr(self, "_failed_protected_onboard_ids", None)
-        if failed is not None:
-            failed.discard(request_id)
+        if clear_protection:
+            if getattr(self, "_protected_ready_onboard_req_id", None) == request_id:
+                self._protected_ready_onboard_req_id = None
+            failed = getattr(self, "_failed_protected_onboard_ids", None)
+            if failed is not None:
+                failed.discard(request_id)
         bypassed = getattr(self, "_onboard_bypass_request_ids", None)
         if bypassed is not None:
             bypassed.discard(request_id)

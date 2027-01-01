@@ -1303,6 +1303,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 inflight_request_ids,
                 transfer_held_requests=held_requests,
                 pending_multistep_request_id=pending_multistep_request_id,
+                protected_onboard_req_id=protected_req_id,
             )
         finally:
             if protected_req_id is not None and hasattr(
@@ -1471,6 +1472,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         transfer_held_requests=(),
         prefix_waits=None,
         pending_multistep_request_id: int | None = None,
+        protected_onboard_req_id: int | None = None,
     ):
         scheduled_ctx: RequestList = []
         scheduled_remote_mode = None
@@ -1882,6 +1884,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
+        if protected_onboard_req_id is not None:
+            demoted_ids.discard(protected_onboard_req_id)
+            self._ctx_unverified_short.discard(protected_onboard_req_id)
+            protected_starved = [
+                r for r in starved_ctx if r.py_request_id == protected_onboard_req_id
+            ]
+            if protected_starved:
+                starved_ctx = [
+                    r for r in starved_ctx if r.py_request_id != protected_onboard_req_id
+                ]
+                pending_ctx = protected_starved + pending_ctx
+            elif any(r.py_request_id == protected_onboard_req_id for r in pending_ctx):
+                pending_ctx = sorted(
+                    pending_ctx, key=lambda r: r.py_request_id != protected_onboard_req_id
+                )
         # After any reordering: pre-grown requests go first in each pass so no
         # other request takes the budget their replay needs (stable sort).
         if self._swa_scratch_reuse:
@@ -2186,6 +2203,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 inflight_request_ids,
                 defer_remote_tail_context=True,
                 prefix_waits=prefix_waits,
+                protected_onboard_req_id=protected_onboard_req_id,
             )
 
         if self._ctx_demote_uncached_tokens:

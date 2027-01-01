@@ -41,7 +41,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
     KVCacheV2Scheduler,
     ScheduleAction,
 )
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextSchedulingPolicy
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CACHE_LEVEL1,
     CacheTier,
@@ -95,6 +95,9 @@ class _FakeKvCache:
         self.poll_wait_args.append(wait)
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
 
+    def discard_pending_stats(self):
+        pass
+
     def close(self):
         assert not self.closed
         self.closed = True
@@ -145,6 +148,7 @@ def _manager(
     manager._early_freed_index_requests = set()
     manager._pending_preemption = {}
     manager._pending_alignment_forfeits = {}
+    manager._mixed_precision_low_prefix_len = {}
     manager._reserves_completion = False
     manager._reserves_disagg_completion = False
     manager._keep_growth_block = False
@@ -825,15 +829,21 @@ def _make_v2_scheduler_and_mgr(
     return sched, mgr
 
 
-def _make_v2_ctx_request(request_id: int, *, onboard_pending: bool = False) -> Mock:
+def _make_v2_ctx_request(
+    request_id: int,
+    *,
+    onboard_pending: bool = False,
+    prompt_len: int = 64,
+    uncached_prefill_tokens: int | None = None,
+) -> Mock:
     req = make_llm_request_mock()
     req.py_csa2_remote_tail_mode = None
     req.request_id = request_id
     req.py_request_id = request_id
     req.state = LlmRequestState.CONTEXT_INIT
     req.state_value = LlmRequestState.CONTEXT_INIT.value
-    req.context_remaining_length = 64
-    req.prompt_len = 64
+    req.context_remaining_length = prompt_len
+    req.prompt_len = prompt_len
     req.context_current_position = 0
     req.py_served_prefix_end = 0
     req.expect_snapshot_points = []
@@ -846,6 +856,8 @@ def _make_v2_ctx_request(request_id: int, *, onboard_pending: bool = False) -> M
     req.lora_task_id = None
     req.cache_salt = None
     req.is_dummy = False
+    req.is_finished = False
+    req.is_generation_only_request = False
     req.is_attention_dp_dummy = False
     req.is_disagg_generation_init_state = False
     req.is_context_init_state = True
@@ -856,6 +868,10 @@ def _make_v2_ctx_request(request_id: int, *, onboard_pending: bool = False) -> M
     req.py_encoder_output_ready_event = None
     req.py_skip_cross_kv_projection = False
     req.py_ctx_sched_since_iter = None
+    req.py_prompt_logprobs = None
+    req.py_multimodal_data = None
+    req.py_uncached_prefill_tokens = uncached_prefill_tokens
+    req.py_uncached_prefill_probed = False
     req.py_kv_onboard_pending = onboard_pending
     return req
 
@@ -1721,10 +1737,17 @@ def test_jit_guard_respects_dynamic_onboard_byte_budget(monkeypatch):
 
 
 def _make_evicting_onboard_harness(
-    *, host_capacity: int, prefetch_limit: int, max_batch_size: int = 8, delay_polls: int = 2
+    *,
+    host_capacity: int,
+    prefetch_limit: int,
+    max_batch_size: int = 8,
+    delay_polls: int = 2,
+    resize_fail_ids: set[int] | None = None,
+    scheduler_kwargs: dict | None = None,
 ):
     host_lru: list[int] = []
     fail_ids: set[int] = set()
+    fail_resize = set(resize_fail_ids or ())
 
     class _TrackedCache(_FakeKvCache):
         def __init__(self, key: int):
@@ -1749,6 +1772,7 @@ def _make_evicting_onboard_harness(
         _host_reserve_fraction=0.0,
         dkv=None,
         tokens_per_block=64,
+        max_beam_width=1,
         block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
         enable_partial_reuse=True,
         enable_joint_kv_cache_reuse=False,
@@ -1761,9 +1785,10 @@ def _make_evicting_onboard_harness(
         _completion_waiter=None,
         _completion_waiter_seq=None,
         _context_reuse_tokens=lambda req, _lim=None: [req.py_request_id],
+        probe_context_reuse=lambda _r: 0,
         context_replay_tokens=lambda _r: None,
         probe_first_new_block_key=lambda _r: None,
-        resize_context=lambda _r, _n: True,
+        resize_context=lambda req, _n: req.py_request_id not in fail_resize,
         try_allocate_generation=lambda _r: True,
     )
     manager.impl.has_disk_resident_prefix = Mock(
@@ -1779,7 +1804,7 @@ def _make_evicting_onboard_harness(
     def _prepare(req):
         if req.py_request_id in fail_ids:
             return False
-        manager.kv_cache_map[req.py_request_id] = SimpleNamespace(is_active=True)
+        manager.kv_cache_map[req.py_request_id] = _TrackedCache(req.py_request_id)
         manager.release_ready_context_onboard(req.py_request_id, admitted=True)
         return True
 
@@ -1790,6 +1815,7 @@ def _make_evicting_onboard_harness(
         max_num_tokens=1024,
         kv_cache_manager=manager,
         scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        **(scheduler_kwargs or {}),
     )
     return manager, sched, fail_ids
 
@@ -1848,6 +1874,33 @@ def test_eviction_protection_overlap_blocked_failed_limits_and_order():
             break
     assert 11 in admitted
 
+    # Admission failure after cache creation rolls back the cache, records the failed protected
+    # ID, and gives an unfailed peer launch priority.
+    manager, sched, _ = _make_evicting_onboard_harness(
+        host_capacity=2, prefetch_limit=1, delay_polls=1, resize_fail_ids={15}
+    )
+    req_fail = _make_v2_ctx_request(15)
+    req_peer = _make_v2_ctx_request(16, onboard_pending=True)
+    assert manager.start_context_onboard(req_fail) and manager.poll_context_onboards() == [req_fail]
+    manager._ready_onboard_evictions = 2
+    executor = _executor(manager, [req_fail, req_peer])
+    executor.scheduler = sched
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager._protected_ready_onboard_req_id == 15
+    assert sched.schedule_request(executor.active_requests, set()).context_requests == []
+    manager.prepare_context.assert_called_once_with(req_fail)
+    manager.index_mapper.remove_sequence.assert_called_once_with(15)
+    assert 15 not in manager.kv_cache_map
+    assert 15 in manager._failed_protected_onboard_ids
+    assert manager._protected_ready_onboard_req_id is None
+    assert manager.onboard_launch_priority(req_peer, sched) == 0
+    assert manager.onboard_launch_priority(req_fail, sched) == 1
+    manager._protected_ready_onboard_req_id = 15
+    req_fail.is_finished = True
+    manager.free_resources(req_fail)
+    assert manager._protected_ready_onboard_req_id is None
+    assert 15 not in manager._failed_protected_onboard_ids
+
     # Protection respects completion order and max_batch_size.
     manager, sched, _ = _make_evicting_onboard_harness(
         host_capacity=2, prefetch_limit=2, max_batch_size=1, delay_polls=1
@@ -1865,3 +1918,59 @@ def test_eviction_protection_overlap_blocked_failed_limits_and_order():
         for r in sched.schedule_request(executor.active_requests, set()).context_requests
     ] == [21]
     assert manager._protected_ready_onboard_req_id is None
+
+
+def test_eviction_protection_overrides_shortest_first_and_demotion():
+    """Verify admission protection keeps its slot under shortest-first and demotion policies."""
+    for scheduler_kwargs, ids, estimates in (
+        (
+            {"context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST},
+            (30, 31),
+            (None, None),
+        ),
+        (
+            {
+                "ctx_chunk_config": (None, 64),
+                "context_demote_uncached_tokens": 128,
+                "exact_context_demotion": True,
+            },
+            (40, 41),
+            (64, 256),
+        ),
+        (
+            {
+                "ctx_chunk_config": (None, 64),
+                "context_demote_uncached_tokens": 128,
+                "exact_context_demotion": True,
+            },
+            (50, 51),
+            (64, 64),
+        ),
+    ):
+        short_id, long_id = ids
+        short_est, long_est = estimates
+        manager, sched, _ = _make_evicting_onboard_harness(
+            host_capacity=2,
+            prefetch_limit=2,
+            max_batch_size=1,
+            delay_polls=1,
+            scheduler_kwargs=scheduler_kwargs,
+        )
+        req_short = _make_v2_ctx_request(short_id, prompt_len=64, uncached_prefill_tokens=short_est)
+        req_long = _make_v2_ctx_request(long_id, prompt_len=256, uncached_prefill_tokens=long_est)
+        assert manager.start_context_onboard(req_long) and manager.poll_context_onboards() == [
+            req_long
+        ]
+        assert manager.start_context_onboard(req_short) and manager.poll_context_onboards() == [
+            req_short
+        ]
+        manager._ready_onboard_evictions = 2
+        executor = _executor(manager, [req_short, req_long])
+        executor.scheduler = sched
+        PyExecutor._prefetch_for_context_requests(executor)
+        assert manager._protected_ready_onboard_req_id == long_id
+        assert [
+            r.py_request_id
+            for r in sched.schedule_request(executor.active_requests, set()).context_requests
+        ] == [long_id]
+        assert manager._protected_ready_onboard_req_id is None
