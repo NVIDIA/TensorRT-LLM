@@ -4292,9 +4292,8 @@ class KVCacheManagerV2(BaseResourceManager):
             host_reserve_fraction = (
                 0.0 if self.is_draft else float(kv_cache_config.disk_host_reserve_fraction)
             )
-            unfenced_disk_io = not self._lock_step_disk_io
-            # DiskCacheTierConfig.validate() rejects host_reserve_fraction > 0 when
-            # unfenced_disk_io is False; disable write_through on fenced ranks too.
+            # Write-through copies follow each rank's in-flight background writes, so lock-step
+            # peers would evict differently.
             if self._lock_step_disk_io and (write_through or host_reserve_fraction > 0.0):
                 disabled_options = []
                 if write_through:
@@ -4317,6 +4316,10 @@ class KVCacheManagerV2(BaseResourceManager):
                     "because the host tier has quota 0."
                 )
                 host_reserve_fraction = 0.0
+            # Unfenced transfers defer slot releases and detach failed pages on one rank only, so
+            # lock-step ranks and separate draft managers stay fenced. A draft's own mapping can
+            # hide the PP ranks it schedules with. Only a host reserve needs unfenced transfers here.
+            unfenced_disk_io = not self._lock_step_disk_io and host_reserve_fraction > 0.0
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),

@@ -2203,37 +2203,54 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "mapping,expected_lock_step",
+    ("mapping", "expected_lock_step", "reserve"),
     [
         pytest.param(
             Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
             False,
+            0.25,
             id="single-rank",
+        ),
+        pytest.param(
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            False,
+            0.0,
+            id="single-rank-no-reserve",
         ),
         pytest.param(
             Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=False),
             True,
+            0.25,
             id="tp-shared",
         ),
         pytest.param(
             Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=True),
             False,
+            0.25,
             id="tp-adp",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=True),
+            False,
+            0.0,
+            id="tp-adp-no-reserve",
         ),
         pytest.param(
             Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
             True,
+            0.25,
             id="pp",
         ),
         pytest.param(
             Mapping(world_size=2, rank=0, cp_size=2),
             True,
+            0.25,
             id="cp-ulysses",
         ),
     ],
 )
 def test_disk_tier_config_arguments_and_lockstep_overrides(
-    tmp_path, mapping: Mapping, expected_lock_step: bool
+    tmp_path, mapping: Mapping, expected_lock_step: bool, reserve: float
 ) -> None:
     distributed = Mock()
     distributed.local_world_size = 1
@@ -2246,7 +2263,7 @@ def test_disk_tier_config_arguments_and_lockstep_overrides(
         disk_io_threads=4,
         disk_write_through=True,
         disk_direct_io=True,
-        disk_host_reserve_fraction=0.25,
+        disk_host_reserve_fraction=reserve,
     )
     with (
         patch.object(
@@ -2272,9 +2289,9 @@ def test_disk_tier_config_arguments_and_lockstep_overrides(
     ]
     disk_tier = cache_tiers[2]
     assert disk_tier.direct_io is True
-    assert disk_tier.unfenced_disk_io is (not expected_lock_step)
+    assert disk_tier.unfenced_disk_io is (not expected_lock_step and reserve > 0.0)
     assert disk_tier.write_through is (not expected_lock_step)
-    assert disk_tier.host_reserve_fraction == (0.0 if expected_lock_step else 0.25)
+    assert disk_tier.host_reserve_fraction == (0.0 if expected_lock_step else reserve)
     lockstep_warnings = [
         str(call.args[0])
         for call in warning.call_args_list
@@ -2461,7 +2478,7 @@ def test_disk_host_reserve_without_host_tier_warns_and_disables(tmp_path) -> Non
     disk_tier = cache_tiers[1]
     assert disk_tier.direct_io is True
     assert disk_tier.host_reserve_fraction == 0.0
-    assert disk_tier.unfenced_disk_io is True
+    assert disk_tier.unfenced_disk_io is False
     assert any("host tier has quota 0" in str(call.args[0]) for call in warning.call_args_list)
 
 
