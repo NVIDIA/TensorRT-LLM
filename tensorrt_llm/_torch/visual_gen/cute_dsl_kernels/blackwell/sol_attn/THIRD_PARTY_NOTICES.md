@@ -1,12 +1,9 @@
 # Third-party notices
 
-This package is vendored from
-[`github.com/NVlabs/Sana`](https://github.com/NVlabs/Sana), branch
-[`sol-engine`](https://github.com/NVlabs/Sana/tree/sol-engine), at commit
-[`5fe5feb`](https://github.com/NVlabs/Sana/commit/5fe5feb) (2026-08-17).
-Checked against the branch tip
-([`83e54df`](https://github.com/NVlabs/Sana/commit/83e54df), 2026-08-20) on
-2026-08-27.
+This package includes the SM100 synchronization fixes from
+[the Sana source branch](https://github.com/yuxianq/Sana/commit/a3c2470a0c3e9b12a37ccfc325e3a5ad168d27c7).
+The source branch starts at [NVlabs/Sana `5fe5feb`](https://github.com/NVlabs/Sana/commit/5fe5feb).
+TensorRT-LLM uses its shared subset barrier and the installed FlashAttention package.
 
 ## Scope of the vendored subset
 
