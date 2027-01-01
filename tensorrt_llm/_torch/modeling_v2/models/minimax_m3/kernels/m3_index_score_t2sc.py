@@ -479,6 +479,7 @@ class IndexDecodeScoreKernel:
                 prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
                 for q in cutlass.range_constexpr(Q_TILES):
                     cute.copy(ldsm_atom, sQ_ldsm[None, (q, None)], rQ[None, None, q])
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(tma_empty_mbar)
 
                 tma_stage = 1 % self.num_stages
@@ -527,6 +528,7 @@ class IndexDecodeScoreKernel:
                                         rC[None, m, n],
                                     )
 
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.mbarrier_arrive(tma_empty_mbar + tma_stage)
 
                     k_start = block_id * BLOCK_K + warp_id * 32
@@ -893,6 +895,7 @@ class IndexDecodeScoreKernel:
                                             rC[None, m, n],
                                         )
 
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         cute.arch.mbarrier_arrive(tma_empty_mbar + s)
 
                         k_start = blk * BLOCK_K + warp_id * 32
