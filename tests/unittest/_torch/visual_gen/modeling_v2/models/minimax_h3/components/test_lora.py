@@ -89,8 +89,9 @@ def test_turbo_lora_matches_premerged_h3(tmp_path: Path) -> None:
         torch.testing.assert_close(getattr(output, stream), merged)
 
 
+@pytest.mark.parametrize("prefix", ("", "transformer.", "diffusion_model."))
 @torch.inference_mode()
-def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path) -> None:
+def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path, prefix: str) -> None:
     """Turbo names reach the trunk and refiner projections; to_q/to_k/to_v fold into qkv_proj."""
     model = MiniMaxH3Transformer3DModel(_make_model_config(num_layers=1, num_refiner_layers=1))
     for parameter in model.parameters():
@@ -116,8 +117,9 @@ def test_turbo_lora_names_reach_every_h3_projection(tmp_path: Path) -> None:
     def add(adapter_name: str, in_features: int, column: torch.Tensor) -> None:
         a = torch.zeros(1, in_features)
         a[0, 0] = 1
-        pairs[f"{adapter_name}.lora_A.weight"] = a
-        pairs[f"{adapter_name}.lora_B.weight"] = column[:, None]
+        prefixed = f"{prefix}{adapter_name}"
+        pairs[f"{prefixed}.lora_A.weight"] = a
+        pairs[f"{prefixed}.lora_B.weight"] = column[:, None]
 
     for value, (adapter_name, module_name) in enumerate(targets.items(), start=1):
         projection = model.get_submodule(module_name)
@@ -155,6 +157,29 @@ def test_turbo_lora_names_map_only_with_the_full_turbo_layout(missing: str) -> N
     """Without any one part of the Turbo layout, adapter names stay unmapped."""
     names = {name: name for name in _TURBO_LAYOUT if name != missing}
     assert map_runtime_lora_names(names) == {}
+
+
+def test_map_runtime_lora_names_resolves_prefixed_turbo_keys_to_canonical_targets() -> None:
+    """Bare, transformer.-prefixed, and diffusion_model.-prefixed Turbo keys map identically."""
+    aliases = {
+        "blocks.0.attn.out_proj": "transformer_blocks.0.attn.to_out.0",
+        "blocks.0.mlp.fc1": "transformer_blocks.0.ff.gate_up_proj",
+        "blocks.0.mlp.fc2": "transformer_blocks.0.ff.down_proj",
+        "blocks.0.adaln_proj.linear": "transformer_blocks.0.adaln_proj.linear",
+        "token_refiner.blocks.0.attn.out_proj": "token_refiner.refiner_blocks.0.attn.to_out.0",
+        "token_refiner.blocks.0.mlp.fc1": "token_refiner.refiner_blocks.0.ff.gate_up_proj",
+        "final_layer.adaln_proj.linear": "norm_out.linear",
+    }
+    bare_mapped = map_runtime_lora_names({alias: alias for alias in aliases})
+    assert bare_mapped == aliases
+
+    for prefix in ("transformer.", "diffusion_model."):
+        prefixed_input = {f"{prefix}{alias}": alias for alias in aliases}
+        prefixed_mapped = map_runtime_lora_names(prefixed_input)
+        assert prefixed_mapped == {f"{prefix}{alias}": target for alias, target in aliases.items()}
+        assert {
+            key.removeprefix(prefix): value for key, value in prefixed_mapped.items()
+        } == bare_mapped
 
 
 @torch.inference_mode()

@@ -35,8 +35,7 @@ def map_runtime_lora_names(names: dict[str, str]) -> dict[str, str]:
     ):
         return {}
     mapped = {}
-    for name in names:
-        target = name
+    for name, target in names.items():
         if target.startswith("blocks."):
             target = "transformer_blocks." + target[len("blocks.") :]
         target = target.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.")
