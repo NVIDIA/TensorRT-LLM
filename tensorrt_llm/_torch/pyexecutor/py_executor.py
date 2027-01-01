@@ -15109,6 +15109,18 @@ class PyExecutor:
             # peers' intent is generation; pad with a context dummy.
             self._adp_dummy_is_gen = False
 
+        # Let an active draft completion waiter try admission before recreating
+        # a transient ADP dummy on PP=1; _pad_empty_attention_dp_batch still
+        # pads after _schedule() if the batch remains empty.
+        v2_draft = PyExecutor._v2_draft_kv_cache_manager(self)
+        draft_waiter = (getattr(v2_draft, "_completion_waiter", None)
+                        if v2_draft is not None else None)
+        if (isinstance(draft_waiter, int) and getattr(
+                getattr(v2_draft, "mapping", None), "pp_size", 1) == 1 and any(
+                    req.py_request_id == draft_waiter and not req.is_finished
+                    for req in self.active_requests)):
+            return
+
         dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
         token_nums = None
         if not self._adp_dummy_is_gen and self.kv_cache_transceiver is not None:

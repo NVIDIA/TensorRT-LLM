@@ -10497,31 +10497,37 @@ class KVCacheManagerV2(BaseResourceManager):
             if completion_limit is None:
                 return False
         kv_cache = self._mirror_draft_kv_cache(req)
-        if kv_cache is None:
-            return False
-        if not self._resume_and_restore(req.py_request_id, kv_cache):
-            self.free_resources(req)
-            return False
-
-        pre_cap = kv_cache.capacity
-        capacity = max(pre_cap, target)
-        history = None
-        if not self._mirror_uses_draft_view:
-            history = max(
-                kv_cache.history_length,
-                prompt_len,
+        pre_cap = 0
+        resized = False
+        if kv_cache is not None and self._resume_and_restore(req.py_request_id, kv_cache):
+            pre_cap = kv_cache.capacity
+            capacity = max(pre_cap, target)
+            history = None
+            if not self._mirror_uses_draft_view:
+                history = max(
+                    kv_cache.history_length,
+                    prompt_len,
+                )
+            resized = (
+                _resize_draft_context(kv_cache, capacity, history)
+                if history is not None and self._draft_pool_fixes
+                else kv_cache.resize(capacity, history)
             )
-        resized = (
-            _resize_draft_context(kv_cache, capacity, history)
-            if history is not None and self._draft_pool_fixes
-            else kv_cache.resize(capacity, history)
-        )
         if not resized:
-            self.free_resources(req)
+            if kv_cache is not None:
+                self.free_resources(req)
+            if ATTENTION_DP_DUMMY_REQUEST_ID in self.kv_cache_map:
+                if self._completion_waiter is None:
+                    self._completion_waiter = req.py_request_id
+            elif self._completion_waiter == req.py_request_id:
+                self._completion_waiter = None
             return False
+        assert kv_cache is not None
         self._after_shrink(req.py_request_id, kv_cache)
         if completion_limit is not None:
             self._draft_disagg_completion_limits[req.py_request_id] = completion_limit
+        if self._completion_waiter == req.py_request_id:
+            self._completion_waiter = None
         req.py_draft_ctx_pre_resize_cap = pre_cap if target > pre_cap else None
         return True
 
@@ -10553,7 +10559,9 @@ class KVCacheManagerV2(BaseResourceManager):
         stats = self._get_storage_statistics(GPU_LEVEL)
         pool_groups = self._get_gpu_pool_groups()
         num_groups = len(self._life_cycle_by_layer_group())
-        fixed_ids = _RESERVED_REQUEST_IDS | self._completion_dummy_ids
+        fixed_ids = (_RESERVED_REQUEST_IDS | self._completion_dummy_ids) - {
+            ATTENTION_DP_DUMMY_REQUEST_ID
+        }
         fixed_held = [0] * num_groups
         for req_id in fixed_ids:
             kv_cache = self.kv_cache_map.get(req_id)

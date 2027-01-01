@@ -10221,6 +10221,7 @@ def _make_unpaired_draft_pools(
     enable_recompute_pause: bool = False,
     ctx_chunk_config: tuple | None = None,
     disable_overlap_scheduler: bool = False,
+    joint_reuse: bool = False,
 ) -> tuple[
     KVCacheManagerV2, KVCacheManagerV2, ResourceManager, KVCacheV2Scheduler, DFlashDecodingConfig
 ]:
@@ -10232,7 +10233,7 @@ def _make_unpaired_draft_pools(
     for is_draft, gpu_bytes in ((False, target_gpu_bytes), (True, draft_gpu_bytes)):
         mgr = KVCacheManagerV2(
             KvCacheConfig(
-                enable_block_reuse=False,
+                enable_block_reuse=joint_reuse,
                 max_gpu_total_bytes=gpu_bytes,
                 host_cache_size=host_cache_size,
                 max_util_for_resume=0.95,
@@ -10252,6 +10253,7 @@ def _make_unpaired_draft_pools(
             is_draft=is_draft,
             is_disagg=is_disagg,
             disable_overlap_scheduler=disable_overlap_scheduler,
+            joint_kv_cache_reuse=joint_reuse,
         )
         cleanup.callback(mgr.shutdown)
         managers.append(mgr)
@@ -10778,6 +10780,226 @@ def test_gpu_only_unpaired_draft_admits_request_beside_retained_padding_dummy() 
         assert 300 not in draft.kv_cache_map
         assert CUDA_GRAPH_DUMMY_REQUEST_ID not in draft.kv_cache_map
         assert draft.num_free_gpu_blocks() == draft_blocks_before
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "boundary_first_decode",
+        "long_horizon",
+        "gpu_only_resume_watermark",
+        "host_backed_resume_watermark",
+    ],
+)
+def test_gpu_only_paired_draft_adp_dummy_defers_and_admits_gen_init(case: str) -> None:
+    """Paired pre-schedule ADP padding defers GEN-init once, then yields so it admits and decodes."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    is_watermark = case in ("gpu_only_resume_watermark", "host_backed_resume_watermark")
+    host_cache_size = (4 << 20) if case == "host_backed_resume_watermark" else 0
+    max_draft_len = 4 if is_watermark else 8
+    with ExitStack() as cleanup:
+        target, draft, _, _, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=host_cache_size,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+            max_draft_len=max_draft_len,
+            is_disagg=True,
+            joint_reuse=True,
+        )
+        executor, _ = _adp_dummy_executor(
+            cleanup,
+            spec,
+            joint_reuse=True,
+            transactional=True,
+            managers={
+                ResourceManagerType.KV_CACHE_MANAGER: target,
+                ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+            },
+        )
+        resources = executor.resource_manager
+        scheduler = executor.scheduler
+        assert isinstance(scheduler, KVCacheV2Scheduler)
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        retained_dummy: LlmRequest | None = None
+        if case == "boundary_first_decode":
+            # Initial mirror fits beside the 1-page ADP dummy; first decode needs all draft_blocks.
+            prompt_len = (draft_blocks - 1) * tokens_per_block - overhead
+            max_new_tokens = 2
+        elif case == "long_horizon":
+            # Initial mirror and first decode fit beside the dummy; full reservation hits draft_blocks.
+            prompt_len = 1024
+            max_new_tokens = 1000
+        else:
+            # Park retained pages just below max_util_for_resume=0.95 so the 1-page ADP dummy
+            # pushes utilization past the resume watermark while completion reservation still fits.
+            gpu_stat = draft._get_storage_statistics(GPU_LEVEL)[0]
+            retained_blocks = int(0.95 * int(gpu_stat.total)) - int(gpu_stat.unavailable)
+            retained = target.add_dummy_requests(
+                [CUDA_GRAPH_DUMMY_REQUEST_ID],
+                token_nums=[retained_blocks * tokens_per_block - target._kv_alloc_extra_tokens],
+                is_gen=False,
+                draft_kv_cache_manager=draft,
+            )
+            assert retained is not None and len(retained) == 1
+            retained_dummy = retained[0]
+            cleanup.callback(lambda: resources.free_resources(retained_dummy))
+            assert draft.can_resume_fresh_cache()
+            draft_blocks = draft.num_free_gpu_blocks()
+            prompt_len = 32
+            max_new_tokens = 4
+        init_end = prompt_len + overhead
+        assert (init_end + tokens_per_block - 1) // tokens_per_block <= draft_blocks - 1
+
+        req1 = _make_disagg_gen_init_request(
+            305, prompt_len, max_new_tokens=max_new_tokens, draft_len=spec.max_draft_len
+        )
+        req2 = _make_disagg_gen_init_request(
+            306, 32 if is_watermark else 64, max_new_tokens=4, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(req1))
+        cleanup.callback(lambda: resources.free_resources(req2))
+        executor.active_requests = [req1, req2]
+        executor.expected_num_active_requests = 1
+
+        # Pass 1: paired pre-schedule padding allocates ATTENTION_DP_DUMMY_REQUEST_ID in both pools;
+        # req1 defers instead of raising CompletionCapacityError and installs _completion_waiter.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks - 1
+        if is_watermark:
+            assert not draft.can_resume_fresh_cache()
+        out1 = scheduler.schedule_request(executor.active_requests, set())
+        assert out1.fitting_disagg_gen_init_requests == []
+        assert scheduler.take_lost_kv_requests() == []
+        assert [r.py_request_id for r in out1.generation_requests] == [
+            ATTENTION_DP_DUMMY_REQUEST_ID
+        ]
+        assert draft._completion_waiter == 305
+        (adp_dummy,) = out1.generation_requests
+        executor._finalize_adp_dummy_allocation(True)
+        dummy_batch = ScheduledRequests()
+        dummy_batch.generation_requests = [adp_dummy]
+        resources.prepare_resources(dummy_batch)
+        # Retire the one-forward ADP dummy at forward update.
+        adp_dummy.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(adp_dummy)
+        executor.active_requests.remove(adp_dummy)
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks
+
+        # Pass 2: pre-schedule padding yields to the active draft waiter instead of recreating the
+        # dummy, so req1 admits immediately and clears its waiter.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        out2 = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in out2.fitting_disagg_gen_init_requests] == [305]
+        assert scheduler.take_lost_kv_requests() == []
+        if is_watermark:
+            # req1's pages now push utilization above max_util_for_resume without an ADP dummy,
+            # so req2 defers without installing a waiter.
+            assert draft._completion_waiter is None
+        empty_batch2 = ScheduledRequests()
+        executor._pad_empty_attention_dp_batch(empty_batch2)
+        if not is_watermark:
+            assert empty_batch2.batch_size == 0
+            assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        elif empty_batch2.batch_size:
+            (pad_dummy,) = empty_batch2.generation_requests
+            executor._finalize_adp_dummy_allocation(True)
+            pad_dummy.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(pad_dummy)
+            executor.active_requests.remove(pad_dummy)
+        disagg_batch = _context_batch(req1)
+        resources.prepare_resources(disagg_batch)
+        req1.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Pass 3: req1 schedules, grows on first decode, prepares, and updates KV resources.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        gen_out = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in gen_out.generation_requests] == [305]
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [req1]
+        resources.prepare_resources(gen_batch)
+        req1.add_new_token(42, 0)
+        req1.py_decoding_iter += 1
+        resources.update_resources(gen_batch)
+        assert req1.get_num_tokens(0) == prompt_len + 1
+        if case == "boundary_first_decode":
+            assert draft.kv_cache_map[305].num_blocks == draft_blocks
+
+        # Pass 4: once req1 finishes, later arrival req2 admits and empty-batch padding still works.
+        req1.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(req1)
+        executor.active_requests.remove(req1)
+        if not is_watermark:
+            executor._pad_attention_dp_dummy_request()
+        out4 = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in out4.fitting_disagg_gen_init_requests] == [306]
+        assert draft._completion_waiter is None
+        if is_watermark:
+            # Free req2 so utilization returns below 0.95, install a waiter naturally beside an
+            # ADP dummy, then replace the dummy with a non-ADP page above 0.95 and verify that
+            # retrying without an ADP dummy clears the stale waiter.
+            req2.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(req2)
+            executor.active_requests.remove(req2)
+            assert draft.can_resume_fresh_cache()
+            req3 = _make_disagg_gen_init_request(
+                307, 16, max_new_tokens=1, draft_len=spec.max_draft_len
+            )
+            cleanup.callback(lambda: resources.free_resources(req3))
+            executor.active_requests = [req3]
+            executor._pad_attention_dp_dummy_request()
+            assert ATTENTION_DP_DUMMY_REQUEST_ID in draft.kv_cache_map
+            out5 = scheduler.schedule_request(executor.active_requests, set())
+            assert out5.fitting_disagg_gen_init_requests == []
+            assert draft._completion_waiter == 307
+            (adp_dummy5,) = out5.generation_requests
+            executor._finalize_adp_dummy_allocation(True)
+            adp_dummy5.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(adp_dummy5)
+            executor.active_requests.remove(adp_dummy5)
+            assert draft.can_resume_fresh_cache()
+
+            blocker = target.add_dummy_requests(
+                [CUDA_GRAPH_DUMMY_REQUEST_ID - 1],
+                token_nums=[1],
+                is_gen=False,
+                draft_kv_cache_manager=draft,
+            )
+            assert blocker is not None and len(blocker) == 1
+            blocker_req = blocker[0]
+            cleanup.callback(lambda: resources.free_resources(blocker_req))
+            assert not draft.can_resume_fresh_cache()
+
+            # Next pass yields pre-schedule padding; req3 still fails resume without an ADP dummy
+            # and clears its stale waiter instead of leaving it installed.
+            executor._pad_attention_dp_dummy_request()
+            assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+            out6 = scheduler.schedule_request(executor.active_requests, set())
+            assert out6.fitting_disagg_gen_init_requests == []
+            assert draft._completion_waiter is None
+            return
+        empty_batch4 = ScheduledRequests()
+        executor._pad_empty_attention_dp_batch(empty_batch4)
+        assert [r.py_request_id for r in empty_batch4.generation_requests] == [
+            ATTENTION_DP_DUMMY_REQUEST_ID
+        ]
+        (post_dummy,) = empty_batch4.generation_requests
+        executor._finalize_adp_dummy_allocation(True)
+        resources.prepare_resources(empty_batch4)
+        post_dummy.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(post_dummy)
+        executor.active_requests.remove(post_dummy)
 
 
 def test_gpu_only_unpaired_draft_lazy_padding_refusal_preserves_admitted_progress() -> None:
