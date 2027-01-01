@@ -596,6 +596,7 @@ def _check_serving(
                 top_p=sampling_params.top_p,
                 stop=sampling_params.stop,
                 seed=sampling_params.seed,
+                extra_body={"skip_special_tokens": sampling_params.skip_special_tokens},
             )
             result = Result(
                 id=0,

@@ -321,6 +321,7 @@ class Ml5EpMoeFused:
         # Reusable per-device scratch tensors (shared sequentially across all 36+ MoE layers
         # on the same stream) to avoid per-layer CUDA-graph allocator growth on `_side_stream`.
         self._scratch: dict[str, Any] = {}
+        self._captured_scratch_keys: set[str] = set()
         self._retired_scratch: list[torch.Tensor] = []
 
     def _get_scratch(
@@ -330,6 +331,8 @@ class Ml5EpMoeFused:
         max_tiles: int,
         max_perm: int,
         inter_local: int,
+        *,
+        capturing: bool | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -345,11 +348,14 @@ class Ml5EpMoeFused:
         Grows lazily outside CUDA-graph capture; during capture, if an existing buffer is too
         small, allocates a fresh graph-local tensor without mutating ``self._scratch`` so
         previously captured graphs never lose references to their static backing storage.
+        Only buffers actually reused during capture are retained in ``_retired_scratch``
+        when later superseded outside capture.
         """
         e2p_need = total_rows * TOP_K_PAD
         h_need = max_perm * inter_local
         h_sf_need = max_perm * (inter_local // MX_BLOCK_SIZE)
-        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if capturing is None:
+            capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
         s = self._scratch
         if s.get("device") != device:
@@ -367,9 +373,10 @@ class Ml5EpMoeFused:
                         (max_perm, inter_local // MX_BLOCK_SIZE), dtype=torch.uint8, device=device
                     ),
                 )
-            for val in s.values():
-                if isinstance(val, torch.Tensor):
+            for key, val in s.items():
+                if key in self._captured_scratch_keys and isinstance(val, torch.Tensor):
                     self._retired_scratch.append(val)
+            self._captured_scratch_keys.clear()
             s.clear()
             s["device"] = device
 
@@ -378,10 +385,13 @@ class Ml5EpMoeFused:
             if buf is None or buf.numel() < need:
                 fresh = torch.empty((need,), dtype=dtype, device=device)
                 if not capturing:
-                    if isinstance(buf, torch.Tensor):
+                    if key in self._captured_scratch_keys and isinstance(buf, torch.Tensor):
                         self._retired_scratch.append(buf)
+                        self._captured_scratch_keys.discard(key)
                     s[key] = fresh
                 return fresh
+            if capturing:
+                self._captured_scratch_keys.add(key)
             return buf[:need]
 
         e2p = _ensure_1d("e2p", e2p_need, torch.int32)

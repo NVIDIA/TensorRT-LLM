@@ -540,6 +540,35 @@ def test_sm103_w4a8_clamped_relu2_moe_op_wrapper_cells_and_load_resolution(
         )
         assert got is not None
         torch.testing.assert_close(got.float(), ref.float(), atol=0.0, rtol=0.0)
+        out_buf = torch.empty_like(got)
+        got_out = sm103_moe_ops.sm103_w4a8_clamped_relu2_moe(
+            x,
+            packed,
+            ids,
+            scales,
+            clamp_value=7.0,
+            ep_rank=0,
+            ep_size=ep_size,
+            use_cutedsl_kernel=False,
+            fallback_backend="ref",
+            output=out_buf,
+        )
+        assert got_out is out_buf
+        torch.testing.assert_close(got_out.float(), ref.float(), atol=0.0, rtol=0.0)
+
+    # 1b. Deferred fallback RuntimeError surfaces when the generic fallback path is taken.
+    with pytest.raises(RuntimeError, match="fallback unavailable"):
+        sm103_moe_ops.sm103_w4a8_clamped_relu2_moe(
+            x,
+            packed,
+            ids,
+            scales,
+            clamp_value=7.0,
+            ep_rank=0,
+            ep_size=ep_size,
+            use_cutedsl_kernel=False,
+            fallback_backend=RuntimeError("fallback unavailable"),
+        )
 
     # 2. Default decoder resolves FlashInfer availability once at post_load_weights (not per step).
     w1_u8, w1_sf, w2_u8, w2_sf = _make_random_mxfp4_weights(4, 64, 64, seed=9)

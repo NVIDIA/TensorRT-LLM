@@ -686,17 +686,42 @@ def test_dep_b1_side_stream_disables_streamk_and_uses_private_stream(
 
 @pytest.mark.cpu_only
 def test_ep_moe_fused_eager_scratch_growth_retains_superseded_buffers() -> None:
-    """Eager scratch growth keeps superseded buffers alive for previously captured graphs."""
+    """Eager growth frees uncaptured scratch and retains only buffers reused during capture."""
+    import gc
     import weakref
 
     m = _make_fake_mapping(world=2, rank=0)
     fused = ep_ops.Ml5EpMoeFused(m, hidden=1536, num_experts=512, top_k_actual=10)
-    small = fused._get_scratch(torch.device("cpu"), 8, 4, 16, 64)
-    refs = [weakref.ref(t._base if t._base is not None else t) for t in small]
+    dev = torch.device("cpu")
+
+    # Uncaptured eager growth must not leak superseded buffers into _retired_scratch.
+    small = fused._get_scratch(dev, 8, 4, 16, 64)
+    small_refs = [weakref.ref(t._base if t._base is not None else t) for t in (small[0], small[6])]
     del small
-    large = fused._get_scratch(torch.device("cpu"), 64, 32, 128, 64)
-    assert large[0].numel() > 8 * ep_ops.TOP_K_PAD and fused._retired_scratch
-    assert all(r() is not None for r in refs)
+    medium = fused._get_scratch(dev, 16, 8, 32, 64)
+    gc.collect()
+    assert not fused._retired_scratch
+    assert all(r() is None for r in small_refs)
+
+    # Mark medium scratch as reused during CUDA-graph capture, then grow twice eagerly.
+    med_refs = [weakref.ref(t._base if t._base is not None else t) for t in (medium[0], medium[6])]
+    del medium
+    _ = fused._get_scratch(dev, 16, 8, 32, 64, capturing=True)
+    del _
+    large = fused._get_scratch(dev, 64, 32, 128, 64)
+    retired_after_capture = len(fused._retired_scratch)
+    assert large[0].numel() > 16 * ep_ops.TOP_K_PAD and retired_after_capture > 0
+    assert all(r() is not None for r in med_refs)
+
+    # Subsequent uncaptured eager growth frees large without growing _retired_scratch further.
+    large_refs = [weakref.ref(t._base if t._base is not None else t) for t in (large[0], large[6])]
+    del large
+    xlarge = fused._get_scratch(dev, 128, 64, 256, 64)
+    gc.collect()
+    assert xlarge[0].numel() > 64 * ep_ops.TOP_K_PAD
+    assert len(fused._retired_scratch) == retired_after_capture
+    assert all(r() is None for r in large_refs)
+    assert all(r() is not None for r in med_refs)
 
 
 @pytest.mark.cpu_only
