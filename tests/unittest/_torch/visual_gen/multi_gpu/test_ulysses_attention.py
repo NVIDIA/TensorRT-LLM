@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -807,10 +807,6 @@ def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
         attention_metadata_state=create_attention_metadata_state(),
     )
     context = _PreparedCEContext()
-    auto = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
-    )
-    assert auto._ce_exchange is None
     attention = UlyssesAttention(
         inner,
         dist.group.WORLD,
@@ -878,12 +874,8 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
         )
     assert any(fmha.supports_per_tensor_fp8 for fmha in inner._fmha_manager.fmha_libs)
     context = _PreparedCEContext()
-    auto = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
-    )
-    assert auto._ce_exchange is None
     attention = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="whole", ulysses_ce_context=context
+        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
     )
     torch.manual_seed(94 + rank)
     q, k, v = (
@@ -930,7 +922,7 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
 
     context = _PreparedCEContext()
     try:
-        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' for CE"):
+        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' or 'auto' for CE"):
             UlyssesAttention(
                 inner, dist.group.WORLD, ulysses_head_plan="per_head", ulysses_ce_context=context
             )
@@ -973,12 +965,8 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
     )
     context = _PreparedCEContext()
-    auto = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
-    )
-    assert auto._ce_exchange is None
     attention = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="whole", ulysses_ce_context=context
+        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
     )
     torch.manual_seed(93 + rank)
     q, k, v = (
@@ -989,6 +977,17 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         tensor[:, :, ::2].mul_(16 * (rank + 1))
     graph = None
     try:
+        # A single local head can still use a whole-group FP8 exchange.
+        single = UlyssesAttention(
+            CuDNNAttention(
+                num_heads=1, head_dim=128, quant_attention_config=inner.quant_attention_config
+            ),
+            dist.group.WORLD,
+            ulysses_head_plan="auto",
+            ulysses_ce_context=context,
+        )
+        assert single._ce_exchange is not None
+        assert single._ce_exchange is attention._ce_exchange
         reference = attention._forward_unfused(q, k, v)
         with (
             patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as fmha,
@@ -1023,7 +1022,7 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         context.close()
 
     for plan, kwargs, message in (
-        ("per_head", {}, "needs ulysses_head_plan 'whole' for CE"),
+        ("per_head", {}, "needs ulysses_head_plan 'whole' or 'auto' for CE"),
         ("whole", {"static_q_scale": torch.ones((), device="cuda")}, "static Q/K/V scales"),
     ):
         context = _PreparedCEContext()

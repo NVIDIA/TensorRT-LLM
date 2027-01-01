@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -488,6 +488,7 @@ class UlyssesAttention(AttentionBackend):
     - Head-chunked: on a supported single-node CUDA group, overlap the input and output
       exchanges of neighboring head groups with dense attention. The copy engines exchange
       BF16 Q/K/V. Eligible backends then run BF16 or per-tensor FP8 attention.
+      For cuDNN and TRTLLM per-tensor FP8, auto uses one CE group to preserve the scales.
       Both eager execution and warmed VisualGen-managed CUDA graphs are supported.
       Layers share one scratch slot. Eager calls transfer slot ownership on stream changes.
     - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
@@ -549,7 +550,7 @@ class UlyssesAttention(AttentionBackend):
                 if self._whole_group_fp8 and len(groups) != 1:
                     raise ValueError(
                         f"{type(inner_backend).__name__} per-tensor FP8 needs "
-                        "ulysses_head_plan 'whole' for CE"
+                        "ulysses_head_plan 'whole' or 'auto' for CE"
                     )
             if not self._head_group_backend_supported:
                 assert self._head_group_backend_reason is not None
@@ -558,19 +559,11 @@ class UlyssesAttention(AttentionBackend):
                     process_group,
                     self._head_group_backend_reason,
                 )
-            elif ulysses_head_plan == "auto" and self._whole_group_fp8:
-                log_ulysses_ce_fallback(
-                    ulysses_head_plan,
-                    process_group,
-                    "dynamic per-tensor FP8 needs explicit ulysses_head_plan 'whole' for CE",
-                )
-            elif ulysses_head_plan == "auto" and type(inner_backend) is TrtllmAttention:
-                log_ulysses_ce_fallback(
-                    ulysses_head_plan,
-                    process_group,
-                    "TRTLLM BF16 requires 'whole', 'per_head', or an explicit split for CE",
-                )
-            elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
+            elif (
+                ulysses_head_plan == "auto"
+                and not self._whole_group_fp8
+                and self.sharded_num_heads < 2 * self._min_group_heads
+            ):
                 log_ulysses_ce_fallback(
                     ulysses_head_plan, process_group, "fewer than two legal head groups"
                 )
@@ -755,23 +748,22 @@ class UlyssesAttention(AttentionBackend):
         if q.device != exchange.device:
             self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
-        groups = plan_head_groups(
-            self.sharded_num_heads,
-            q.shape[1] * self.world_size,
-            q.shape[0],
-            exchange.sm_count,
-            exchange.plan,
-            query_tile_rows=_CE_QUERY_TILE_ROWS,
-            min_group_heads=self._min_group_heads,
-        )
-        if self._whole_group_fp8 and len(groups) != 1:
-            # Both kernels derive Q/K/V scales from the full tensor. Splitting
-            # heads changes those scales.
-            self._ce_unavailable("per-tensor FP8 requires one whole head group")
-            return None
-        if exchange.plan == "auto" and len(groups) == 1:
-            self._ce_unavailable("the planner selected one head group")
-            return None
+        if self._whole_group_fp8:
+            # cuDNN and TRTLLM derive dynamic Q/K/V scales across all local heads.
+            groups = (self.sharded_num_heads,)
+        else:
+            groups = plan_head_groups(
+                self.sharded_num_heads,
+                q.shape[1] * self.world_size,
+                q.shape[0],
+                exchange.sm_count,
+                exchange.plan,
+                query_tile_rows=_CE_QUERY_TILE_ROWS,
+                min_group_heads=self._min_group_heads,
+            )
+            if exchange.plan == "auto" and len(groups) == 1:
+                self._ce_unavailable("the planner selected one head group")
+                return None
         if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
             self._ce_unavailable(reason)
             return None
