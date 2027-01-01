@@ -3340,11 +3340,11 @@ class TestGenSlotPreemption:
         sched.set_gen_paused_ids(paused_ids)
         resident = make_gen_request(0, lora_task_id=10)
         waiter = make_disagg_request(1, lora_task_id=20)
-        # Transfer admission precedes decode and bypasses the batch-slot budget.
-        # The resident adapter must be claimed even when decode is not reached.
+        # A blocked transfer cannot reuse the resident adapter or stop an
+        # eligible decode. Explicitly paused decodes stay out of the batch.
         out = sched.schedule_request([waiter, resident], set())
         assert out.fitting_disagg_gen_init_requests == []
-        assert out.generation_requests == []
+        assert ids(out.generation_requests) == ([] if paused_ids else [0])
         resumed = sched.schedule_request([resident], set())
         assert ids(resumed.generation_requests) == ([] if paused_ids else [0])
 
