@@ -2372,15 +2372,15 @@ class BaseLLM:
             self._is_remote_engine_frontend
             and self._hf_model_dir is not None) else self.args.model
         kwargs = {}
-        # A Mistral-Large-4 checkpoint keeps its config in params.json, which
-        # the Mistral-native format reads; every other checkpoint keeps the HF
-        # config lookup.
+        # Native Mistral families with their own PretrainedConfig keep their
+        # config in params.json rather than config.json; every other checkpoint
+        # keeps the HF config lookup.
         checkpoint_format = getattr(self.args, "checkpoint_format", None)
         if checkpoint_format in (CheckpointFormat.MISTRAL,
                                  CheckpointFormat.MISTRAL_LARGE_3):
             from .._torch.models.checkpoints.mistral.config_loader import \
-                is_mistral_large4_checkpoint
-            if is_mistral_large4_checkpoint(model_source):
+                is_mistral_native_config_checkpoint
+            if is_mistral_native_config_checkpoint(model_source):
                 kwargs["checkpoint_format"] = checkpoint_format
         return ModelLoader.load_hf_model_config(
             model_source,

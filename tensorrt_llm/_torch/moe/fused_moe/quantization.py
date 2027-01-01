@@ -57,6 +57,7 @@ from tensorrt_llm.quantization.utils.fp4_utils import (
 
 from .activation import (materialize_activation_params,
                          resolve_activation_support)
+from .b12x_refit import can_refit_in_place, refit_in_place
 from .interface import MoEWeightLoadingMode
 
 # The declarations aligns with moe_kernels.h
@@ -4275,6 +4276,11 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
     / ``module._b12x_weights`` so the backend's ``run_moe`` can dispatch
     to them on decode-shape inputs without holding any kernel-prep logic
     of its own.
+
+    If ``can_refit_in_place`` accepts the new tensors, a refit keeps the wrapper and
+    the weight tensors. It writes the new data into their memory and into the packed
+    copies of FlashInfer. Otherwise, it builds a new wrapper, and captured CUDA graphs
+    keep the old copies.
     """
 
     # b12x exposes two activation strings today: ``relu2`` (Nemotron-style
@@ -4299,13 +4305,6 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 "NVFP4CuteDslB12xFusedMoEMethod requires the `flashinfer` package "
                 "(B12xMoEWrapper, cute_dsl.utils.convert_sf_to_mma_layout). "
                 f"Original import error: {e}") from e
-
-        # Shared cross-layer pools live next to the backend so all matching MoE
-        # layers reuse one static workspace, one dynamic workspace, and one
-        # output buffer.
-        from .fused_moe_cute_dsl_b12x import (_SHARED_B12X_DYNAMIC_WORKSPACE,
-                                              _SHARED_B12X_STATIC_WORKSPACE,
-                                              _SHARED_MOE_OUTPUT_BUF)
 
         quant_config = getattr(module, "quant_config", None)
         is_w4a16_nvfp4 = (quant_config is not None
@@ -4384,7 +4383,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # ``view(torch.float4_e2m1fn_x2)`` requires byte-contiguous storage
         # (stride[-1] == 1 in bytes); a uint8 view of the int64 tensor
         # provides that without copying.
-        module._b12x_weights = dict(
+        weights = dict(
             w1_weight=module.w3_w1_weight.view(torch.uint8),
             w1_weight_sf=w1_sf_b12x,
             w1_alpha=w1_alpha_b12x,
@@ -4393,6 +4392,14 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             w2_alpha=w2_alpha_b12x,
             fc2_input_scale=fc2_input_scale_b12x,
         )
+
+        # A refit keeps the wrapper and writes into the memory that captured CUDA
+        # graphs address.
+        if (getattr(module, "b12x_wrapper", None) is not None
+                and can_refit_in_place(module._b12x_weights, weights)):
+            refit_in_place(module.b12x_wrapper, module._b12x_weights, weights)
+            return
+        module._b12x_weights = weights
 
         if module.activation_type not in self._ACTIVATION_MAP:
             supported = ", ".join(a.name for a in self._ACTIVATION_MAP)
@@ -4432,13 +4439,14 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         )
 
         # Pass existing shared CUDA-graph resources before wrapper construction
-        # so later layers and same-layer refits allocate no duplicate buffers.
+        # so later layers and same-layer replacements allocate no duplicate buffers.
+        pools = module._b12x_shared_buffers
         shared_kwargs: dict[str, object] = {}
         if use_cuda_graph:
             init_params = inspect.signature(B12xMoEWrapper).parameters
-            shared_static = _SHARED_B12X_STATIC_WORKSPACE.get(ws_key)
-            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.get(ws_key)
-            shared_output = _SHARED_MOE_OUTPUT_BUF.get(output_key)
+            shared_static = pools.static_workspaces.get(ws_key)
+            shared_dynamic = pools.dynamic_workspaces.get(ws_key)
+            shared_output = pools.outputs.get(output_key)
             if (shared_static is not None
                     and "shared_static_workspace" in init_params):
                 shared_kwargs["shared_static_workspace"] = shared_static
@@ -4461,20 +4469,20 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         )
 
         # Register the CUDA-graph workspaces and output buffer in the weak pools
-        # before replacing ``module.b12x_wrapper`` so same-layer refit preserves
+        # before replacing ``module.b12x_wrapper``, so a replacement preserves
         # the live pool entries and buffer addresses. Layers run sequentially on
         # one stream, so sharing one workspace set and one output buffer across
         # matching layers avoids duplicate per-layer GPU allocations.
         static_ws = getattr(wrapper, "_static_workspace", None)
         if static_ws is not None:
-            shared_static = _SHARED_B12X_STATIC_WORKSPACE.setdefault(
+            shared_static = pools.static_workspaces.setdefault(
                 ws_key, static_ws)
             if shared_static is not static_ws:
                 wrapper._static_workspace = shared_static
 
         dynamic_ws = getattr(wrapper, "_dynamic_workspace", None)
         if dynamic_ws is not None:
-            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.setdefault(
+            shared_dynamic = pools.dynamic_workspaces.setdefault(
                 ws_key, dynamic_ws)
             if shared_dynamic is not dynamic_ws:
                 wrapper._dynamic_workspace = shared_dynamic
@@ -4482,7 +4490,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         if wrapper._moe_output is not None:
             buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
-            shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
+            shared = pools.outputs.setdefault(key, buf)
             if shared is not buf:
                 wrapper._moe_output = shared
 
