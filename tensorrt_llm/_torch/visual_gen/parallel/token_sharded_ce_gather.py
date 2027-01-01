@@ -66,8 +66,8 @@ __all__ = [
     "validate_fp8_block_consumer",
 ]
 
-SLOTS = 2
-"""int: Payload slots alternated between completed boundaries."""
+SLOTS = 1
+"""int: One payload slot reused after the boundary completion fence."""
 
 _PACKED_SCALES_PER_INT32 = 4
 
@@ -593,7 +593,7 @@ class CeGatherState(CeState[CeAllGather]):
         self._counter = 0
 
     def next_slot(self) -> int:
-        """The slot of the next boundary (alternating; reset by :meth:`begin_forward`)."""
+        """The slot of the next boundary, reused after completion."""
         slot = self._counter % SLOTS
         self._counter += 1
         return slot

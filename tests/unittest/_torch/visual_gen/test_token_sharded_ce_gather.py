@@ -365,7 +365,7 @@ def _state_logic(rank, world_size, device):
     assert len(recorder.warnings) == 1 and state.reason in recorder.warnings[0]
     state.prepare(plan)  # probed once: no second warning, still a no-op
     assert len(recorder.warnings) == 1 and not recorder.infos
-    assert [state.next_slot() for _ in range(3)] == [0, 1, 0]
+    assert [state.next_slot() for _ in range(3)] == [0, 0, 0]
     state.begin_forward()
     assert state.next_slot() == 0
     # The op refuses (rank-symmetrically) when the state is registered but not effective.

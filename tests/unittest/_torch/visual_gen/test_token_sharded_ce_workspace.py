@@ -166,6 +166,7 @@ def test_workspace_retained_sources_need_no_stream_records(
     if collective == "gather":
         gather = CeAllGather(ce, 2, 0, device)
         gather.reserve(RegionLayout(1, 128))
+        assert gather.pool.slots == 1
         with patch.object(ws, "_is_capturing", return_value=capturing), gather.boundary(0):
             fp8 = torch.zeros((1, 128), dtype=torch.float8_e4m3fn)
             scales = torch.zeros((1, 1), dtype=torch.int32)
@@ -206,7 +207,7 @@ def test_gather_recovery_releases_abandoned_operands(recoverable: bool) -> None:
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeAllGather
 
     ce = _Transport()
-    workspace = CeAllGather(ce, 2, 0, torch.device("cpu"))
+    workspace = CeAllGather(ce, 2, 0, torch.device("cpu"), slots=2)
     operands = (torch.ones(4), torch.ones(4))
     workspace.open(1, [])
     workspace._local[1] = operands

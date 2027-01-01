@@ -1208,9 +1208,7 @@ def _logic_ce_transport(rank, world_size, device):
         slot_bytes.append(transport.slot_nbytes)
         for i in range(20):
             slot, layout_ok, equal, _ = boundary(m, rank * 1000 + m + i)
-            _check(
-                slot == i % 2, f"slot {slot} at boundary {i} (prepare resets the sequence)", device
-            )
+            _check(slot == i % tsc.SLOTS, f"slot {slot} at boundary {i}", device)
             _check(layout_ok, f"chunk views are not in DeepGEMM's layout at m={m}", device)
             _check(equal, f"CE gather != NCCL all_gather at m={m}, boundary {i}", device)
         # All ranks mark the interrupted boundary and recover before reusing the slots.
