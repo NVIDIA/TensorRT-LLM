@@ -468,11 +468,11 @@ def test_fp8_block_scale_gemm_sm89_dispatch_tiers(m, k, n):
         (4, 17, 128, 256),
         # Unaligned M across multiple groups
         (8, 137, 512, 384),
-        # Single-wave TileM=64 (64x128@S3 tier on 128-SM Ada)
-        (32, 64, 512, 512),
-        # High-wave batched shapes (64x128@S2 tier, including K=128 MLA shape)
+        # Single-wave TileM=64 with partial-M rows (64x128@S3 tier on 128/142-SM Ada)
+        (32, 57, 512, 512),
+        # High-wave batched shapes (64x128@S2 tier, including partial-M K=128 MLA shape)
         (16, 256, 512, 512),
-        (128, 64, 128, 512),
+        (128, 57, 128, 512),
     ],
 )
 def test_fp8_block_scale_bmm_sm89_dispatch_tiers(num_groups, m, k, n):

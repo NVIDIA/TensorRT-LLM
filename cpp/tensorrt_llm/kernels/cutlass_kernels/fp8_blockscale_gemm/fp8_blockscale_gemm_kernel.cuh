@@ -16,6 +16,7 @@
 
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cub/cub.cuh>
 #include <cute/arch/cluster_sm90.hpp>
@@ -884,6 +885,28 @@ enum class Sm89BlockwiseConfig
     kTile64x128Stages2, // 49,792 B SMEM -> 2 CTA/SM on SM89 (100 KiB opt-in SMEM)
 };
 
+inline int get_sm89_device_sm_count()
+{
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0)
+    {
+        return tensorrt_llm::common::getMultiProcessorCount();
+    }
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cached_sms[kMaxCachedDevices]{};
+    if (device < kMaxCachedDevices)
+    {
+        int sms = cached_sms[device].load(std::memory_order_relaxed);
+        if (sms <= 0)
+        {
+            sms = tensorrt_llm::common::getMultiProcessorCount();
+            cached_sms[device].store(sms, std::memory_order_relaxed);
+        }
+        return sms;
+    }
+    return tensorrt_llm::common::getMultiProcessorCount();
+}
+
 inline Sm89BlockwiseConfig select_sm89_blockwise_config(
     uint32_t shape_m, uint32_t shape_n, uint32_t num_problems, int num_device_sms)
 {
@@ -958,11 +981,11 @@ void launch_sm89_gemm_kernel(void* mat_a, void* mat_b, void* mat_d, float* scale
 }
 
 void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b, uint32_t shape_m,
-    uint32_t shape_n, uint32_t shape_k, cudaStream_t stream, int num_device_sms = kNumDeviceSMs)
+    uint32_t shape_n, uint32_t shape_k, cudaStream_t stream, int num_device_sms = -1)
 {
     if (num_device_sms < 0)
     {
-        num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+        num_device_sms = get_sm89_device_sm_count();
     }
 
     switch (select_sm89_blockwise_config(shape_m, shape_n, /*num_problems=*/1, num_device_sms))
@@ -1385,11 +1408,11 @@ void launch_sm89_bmm_kernel(__nv_fp8_e4m3* mat_a, int stride_a, __nv_fp8_e4m3* m
 void strided_batch_gemm_dispatch_sm89(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b,
     int stride_b, __nv_bfloat16* mat_d, int ld_d, int stride_d, float* scales_a, int stride_scales_a, float* scales_b,
     uint32_t num_problems, uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, cudaStream_t stream,
-    int num_device_sms = kNumDeviceSMs)
+    int num_device_sms = -1)
 {
     if (num_device_sms < 0)
     {
-        num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+        num_device_sms = get_sm89_device_sm_count();
     }
 
     switch (select_sm89_blockwise_config(shape_m, shape_n, num_problems, num_device_sms))
