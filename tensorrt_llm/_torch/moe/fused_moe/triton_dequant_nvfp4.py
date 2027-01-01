@@ -47,6 +47,44 @@ def build_active_expert_mask(
 
 
 @triton.jit
+def _decode_nvfp4_tile(
+    packed_ptr,
+    scale_ptr,
+    table_ptr,
+    pw_stride_n,
+    sc_stride_n,
+    n_offs,
+    n_mask,
+    pid_k,
+    K,
+    SF_VEC: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    byte_idx = pid_k * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)
+    packed = tl.load(
+        packed_ptr + n_offs[:, None] * pw_stride_n + byte_idx[None, :],
+        mask=n_mask[:, None] & (byte_idx[None, :] < K // 2),
+        other=0,
+    ).to(tl.int32)
+    even = tl.load(table_ptr + (packed & 0xF))
+    odd = tl.load(table_ptr + ((packed >> 4) & 0xF))
+    values = tl.interleave(even, odd)
+
+    # The tile starts on a scale boundary. Each scale covers SF_VEC output columns.
+    groups: tl.constexpr = BLOCK_K // SF_VEC
+    sf_idx = pid_k * groups + tl.arange(0, groups)
+    scale_byte = tl.load(
+        scale_ptr + n_offs[:, None] * sc_stride_n + sf_idx[None, :],
+        mask=n_mask[:, None] & (sf_idx[None, :] * SF_VEC < K),
+        other=0,
+    )
+    scales = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    scaled = tl.reshape(values, (BLOCK_N, groups, SF_VEC)) * scales[:, :, None]
+    return tl.reshape(scaled, (BLOCK_N, BLOCK_K))
+
+
+@triton.jit
 def _dequant_nvfp4_active_kernel(
     # Inputs
     packed_weight_ptr,
@@ -88,34 +126,21 @@ def _dequant_nvfp4_active_kernel(
     k_mask = k_offs < K
     full_mask = n_mask[:, None] & k_mask[None, :]  # [BLOCK_N, BLOCK_K]
 
-    # ---- Load packed FP4 bytes ----
-    # Each k position corresponds to byte k//2 with nibble shift (k%2)*4.
-    # Adjacent k positions share a byte: redundant loads, but cache friendly.
-    packed_idx = k_offs // 2  # [BLOCK_K]
-    nibble_shift = (k_offs % 2) * 4
-    w_offs = pid_e * pw_stride_e + n_offs[:, None] * pw_stride_n + packed_idx[None, :]
-    packed = tl.load(packed_weight_ptr + w_offs, mask=full_mask, other=0).to(tl.int32)
-    nibble = (packed >> nibble_shift[None, :]) & 0xF  # [BLOCK_N, BLOCK_K]
-
-    # ---- E2M1 codebook lookup via gather ----
-    # 16-element table lives in L1 / constant cache after first touch.
-    # nibble has shape [BLOCK_N, BLOCK_K]; the load fans out per lane and
-    # the hardware broadcasts duplicate indices.
-    val = tl.load(e2m1_table_ptr + nibble)  # [BLOCK_N, BLOCK_K] fp32
-
-    # ---- Per-block FP8 (e4m3) scale ----
-    # Each sf_vec_size consecutive k positions share one scale byte.
-    sf_idx = k_offs // SF_VEC  # [BLOCK_K]
-    s_offs = pid_e * sc_stride_e + n_offs[:, None] * sc_stride_n + sf_idx[None, :]
-    scale_byte = tl.load(scale_ptr + s_offs, mask=full_mask, other=0)
-    # Reinterpret uint8 bits as fp8 e4m3, then convert to fp32.
-    scale_fp = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-
-    # ---- Per-tensor scale (scalar per expert) ----
-    s2 = tl.load(weight_scale_2_ptr + pid_e)
-
-    # ---- Combine and store ----
-    out_val = val * scale_fp * s2
+    scaled = _decode_nvfp4_tile(
+        packed_weight_ptr + pid_e * pw_stride_e,
+        scale_ptr + pid_e * sc_stride_e,
+        e2m1_table_ptr,
+        pw_stride_n,
+        sc_stride_n,
+        n_offs,
+        n_mask,
+        pid_k,
+        K,
+        SF_VEC,
+        BLOCK_N,
+        BLOCK_K,
+    )
+    out_val = scaled * tl.load(weight_scale_2_ptr + pid_e)
     o_offs = pid_e * out_stride_e + n_offs[:, None] * out_stride_n + k_offs[None, :]
     tl.store(out_ptr + o_offs, out_val.to(out_ptr.dtype.element_ty), mask=full_mask)
 
@@ -232,26 +257,21 @@ def _dequant_nvfp4_linear_kernel(
     k_mask = k_offs < K
     full_mask = n_mask[:, None] & k_mask[None, :]
 
-    # ---- Load packed FP4 bytes ----
-    packed_idx = k_offs // 2
-    nibble_shift = (k_offs % 2) * 4
-    w_offs = n_offs[:, None] * pw_stride_n + packed_idx[None, :]
-    packed = tl.load(packed_weight_ptr + w_offs, mask=full_mask, other=0).to(tl.int32)
-    nibble = (packed >> nibble_shift[None, :]) & 0xF
-
-    # ---- E2M1 codebook gather ----
-    val = tl.load(e2m1_table_ptr + nibble)
-
-    # ---- Per-block FP8 (e4m3) scale ----
-    sf_idx = k_offs // SF_VEC
-    s_offs = n_offs[:, None] * sc_stride_n + sf_idx[None, :]
-    scale_byte = tl.load(scale_ptr + s_offs, mask=full_mask, other=0)
-    scale_fp = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-
-    # ---- Per-tensor scale (single scalar, broadcast to the tile) ----
-    s2 = tl.load(weight_scale_2_ptr)
-
-    out_val = val * scale_fp * s2
+    scaled = _decode_nvfp4_tile(
+        packed_weight_ptr,
+        scale_ptr,
+        e2m1_table_ptr,
+        pw_stride_n,
+        sc_stride_n,
+        n_offs,
+        n_mask,
+        pid_k,
+        K,
+        SF_VEC,
+        BLOCK_N,
+        BLOCK_K,
+    )
+    out_val = scaled * tl.load(weight_scale_2_ptr)
     o_offs = n_offs[:, None] * out_stride_n + k_offs[None, :]
     tl.store(out_ptr + o_offs, out_val.to(out_ptr.dtype.element_ty), mask=full_mask)
 

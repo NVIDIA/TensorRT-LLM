@@ -448,6 +448,35 @@ def _random_nvfp4_checkpoint(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton dequant kernel needs a GPU")
 @pytest.mark.parametrize("group_size", [16, 32])
+def test_nvfp4_dequant_partial_tiles(group_size: int) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import (
+        dequant_nvfp4_2d_triton,
+        dequant_nvfp4_active_triton,
+    )
+
+    # Cover every byte, a partial tile on both axes and padded scale rows.
+    packed = torch.arange(3 * 35 * 48, device="cuda").byte().view(3, 35, 48)
+    scales = torch.arange(3 * 40 * 8, device="cuda").view(3, 40, 8) % 7 + 1
+    scales = scales.to(torch.float8_e4m3fn)
+    gains = torch.tensor([0.5, 1.0, 2.0], device="cuda")
+    if group_size == 16:
+        active = torch.tensor([1, 0, 1], device="cuda", dtype=torch.uint8)
+        output = dequant_nvfp4_active_triton(packed, scales.view(torch.uint8), gains, active)
+        experts = (0, 2)
+    else:
+        output = dequant_nvfp4_2d_triton(
+            packed[0], scales[0].view(torch.uint8), gains[0], sf_vec_size=group_size
+        ).unsqueeze(0)
+        experts = (0,)
+    for expert in experts:
+        expected = _reference_dequant(
+            packed[expert], scales[expert, :35, : 96 // group_size], gains[expert], group_size
+        )
+        torch.testing.assert_close(output[expert], expected.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton dequant kernel needs a GPU")
+@pytest.mark.parametrize("group_size", [16, 32])
 def test_w4a16_nvfp4_linear_dequantizes_declared_block_width(group_size: int) -> None:
     torch.manual_seed(0)
     in_features, out_features = 256, 24
