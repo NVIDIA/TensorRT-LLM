@@ -21,6 +21,12 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modules.mamba import PAD_SLOT_ID
 from tensorrt_llm._torch.modules.mamba.causal_conv1d import causal_conv1d_fn
+from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
+    causal_conv1d_fn as causal_conv1d_fn_triton,
+)
+from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
+    causal_conv1d_update as causal_conv1d_update_triton,
+)
 
 
 def mamba_conv1d_ref(x, past_conv_state, conv_weight, conv_bias, apply_silu):
@@ -584,3 +590,53 @@ class TestCausalConv1dChannelLast:
             PAD_SLOT_ID,
         )
         torch.testing.assert_close(out, x_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("kernel", ["forward", "update", "update_tree"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_causal_conv1d_triton_bf16_product_rounding(kernel: str) -> None:
+    # Exact product 1.0078125 * 1.5 = 1.51171875 rounds to 1.515625 in BF16.
+    # The history tap adds -1.515625, exposing BF16 product rounding as 0.0.
+    device = "cuda"
+    dim = 8
+    x = torch.full((dim, 1), 1.0078125, device=device, dtype=torch.bfloat16)
+    weight = torch.tensor([1.0, 1.5], device=device, dtype=x.dtype).repeat(dim, 1)
+    state = torch.zeros(2, dim, 1, device=device, dtype=x.dtype)
+    state[1].fill_(-1.515625)
+    state_index = torch.tensor([1], device=device, dtype=torch.int32)
+
+    if kernel == "forward":
+        actual = causal_conv1d_fn_triton(
+            x,
+            weight,
+            None,
+            state,
+            torch.tensor([0, 1], device=device, dtype=torch.int32),
+            [1],
+            cache_indices=state_index,
+            has_initial_state=torch.tensor([True], device=device),
+            activation=None,
+        ).T
+    elif kernel == "update":
+        actual = causal_conv1d_update_triton(
+            x.T,
+            state,
+            weight,
+            conv_state_indices=state_index,
+        )
+    else:
+        x_tree = x.T.unsqueeze(-1).expand(1, dim, 2).contiguous()
+        retrieve_next_token = torch.tensor([[1, -1]], device=device, dtype=torch.int32)
+        retrieve_next_sibling = torch.tensor([[-1, -1]], device=device, dtype=torch.int32)
+        retrieve_parent_token = torch.zeros((1, 2), device=device, dtype=torch.int32)
+        actual = causal_conv1d_update_triton(
+            x_tree,
+            state,
+            weight,
+            conv_state_indices=state_index,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            retrieve_parent_token=retrieve_parent_token,
+        )[:, :, 0]
+
+    torch.testing.assert_close(actual, torch.full_like(actual, -(2**-8)), rtol=0, atol=0)
