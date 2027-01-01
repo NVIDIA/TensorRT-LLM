@@ -224,10 +224,26 @@ _LOCK_POLL_S = 0.2
 # Fits of an AUTO late share before it is skipped while room keeps dropping.
 _LATE_FIT_ATTEMPTS = 3
 _LOCK_LOG_S = 30.0
+# Seconds shutdown waits for the node lock to remove the lending permit files.
+_PERMIT_RELEASE_WAIT_S = 30.0
 
 
 class _Stopped(Exception):
     """The donor was closed while a registration waited; not a failure."""
+
+
+class _Deadline(threading.Event):
+    """A stop event for `node_lock` that is set once ``seconds`` have passed."""
+
+    def __init__(self, seconds: float):
+        super().__init__()
+        self._end = time.monotonic() + seconds
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        left = self._end - time.monotonic()
+        if left <= 0:
+            self.set()
+        return super().wait(left if timeout is None else min(timeout, max(left, 0.0)))
 
 
 class _NoRoom(RuntimeError):
@@ -2426,20 +2442,32 @@ class StoreHostDonor:
     def _release_permit(self) -> None:
         """Remove this server's permit files on the node at shutdown, best effort.
 
-        The revocation goes only once the permit is gone, so a peer still
-        running never sees a permit without its revocation.
+        Both files go under the node lock, which every AUTO permit check
+        holds, so a peer never sees the permit without its revocation. The
+        revocation goes only once the permit is gone.
         """
+        if not self._permit_issued:
+            return
         permit, revoked = self._lend_permit()
         if permit is None:
             return
         try:
-            os.unlink(permit)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return
-        with contextlib.suppress(OSError):
-            os.unlink(revoked)
+            # The stop event is already set at shutdown, so the wait gets its
+            # own deadline, well inside the worker shutdown budget.
+            with node_lock(self._node_lock_path, _Deadline(_PERMIT_RELEASE_WAIT_S)):
+                try:
+                    os.unlink(permit)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return
+                with contextlib.suppress(OSError):
+                    os.unlink(revoked)
+        except (OSError, RuntimeError, _Stopped) as error:
+            logger.warning(
+                f"{EGM_TAG}: leaving {permit} and {revoked} in place: "
+                f"{str(error) or 'the node lock stayed busy'}"
+            )
 
     def _stop_if_marked_locked(self, reg: _Registration) -> bool:
         """Stop lending if a rank of this server marked an uncharged segment on
@@ -2482,12 +2510,6 @@ class StoreHostDonor:
         except OSError:
             return True
         return True
-        try:
-            os.lstat(permit)
-        except OSError:
-            # Missing, or unreadable: fail closed.
-            return True
-        return False
 
     def _lend_egm_locked(
         self, phase: str, home: int, planned: int, auto: bool = False
