@@ -33,7 +33,7 @@ from tensorrt_llm.llmapi.llm_args import (
     MTPDecodingConfig,
     TorchLlmArgs,
 )
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -303,6 +303,11 @@ CASES = [
     _case("sm103-tep16", "tep8", spec=_EMBEDDED, mapping=_TEP16),
     _case("sm103-tep16-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16),
     _case("sm107-tep16", "tep8", target=_SM107_TEP16_TARGET, spec=_EMBEDDED, mapping=_TEP16, sm=_SM107),
+    # an instance on MPI ranks 4-19 of a shared communicator: the replica communicators would collide
+    _case("sm103-tep16-mpi-offset", "tep8", "shared MPI communicator", spec=_EMBEDDED,
+          mapping=dict(_TEP16, rank=4, mpi_rank_offset=4)),
+    _case("sm107-tep16-mpi-offset", "tep8", "shared MPI communicator", spec=_EMBEDDED,
+          mapping=dict(_TEP16, rank=4, mpi_rank_offset=4), sm=_SM107),
     _case("sm107-dep16-fused-shared", "dep8", "separate shared expert", spec=None,
           mapping=_DEP16, sm=_SM107, model=dict(moe_backend="MEGAMOE_CUTEDSL"),
           args=_megamoe(megamoe_fuse_shared_expert=True)),
@@ -568,7 +573,9 @@ def _model_config(case) -> ModelConfig:
     mapping, spec, _ = _LAYOUTS[case["layout"]]
     fields = dict(
         pretrained_config=case["pretrained"](),
-        mapping=Mapping(**{**mapping, **case["mapping"]}),
+        mapping=(MpiTopology if "mpi_rank_offset" in case["mapping"] else Mapping)(
+            **{**mapping, **case["mapping"]}
+        ),
         spec_config=spec if case["spec"] is _KEEP else case["spec"],
         sparse_attention_config=CSA2SparseAttentionConfig(),
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
@@ -590,7 +597,7 @@ def test_routing(case, monkeypatch, tmp_path):
     monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
-    if case["sm"] == _SM107 or case["mapping"] == _TEP16:
+    if case["sm"] == _SM107 or _TEP16.items() <= case["mapping"].items():
         monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: False)
         monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
     if case["sm"] == _SM107:

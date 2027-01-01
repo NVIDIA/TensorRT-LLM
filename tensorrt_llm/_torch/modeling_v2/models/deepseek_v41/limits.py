@@ -807,6 +807,19 @@ def _tep8_allreduce_refused(
     return refused
 
 
+def _tp16_replicas_refused(model_config: ModelConfig) -> List[str]:
+    """The TP16 layout's attention-replica mapping (`Mapping.split_tp_replicas`, as its ModelCores build it), which
+    some MPI topologies cannot give."""
+    mapping = model_config.mapping
+    if mapping.world_size != 16:
+        return []
+    try:
+        mapping.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+    except ValueError as exc:
+        return [f"TP16 attention replicas: {exc}"]
+    return []
+
+
 def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
     """What the tep8 target (generation role: 8 ranks of tensor-parallel attention, the TRTLLM fp4 runner over moe
     tp4 x ep2) does not run."""
@@ -833,6 +846,7 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
             f"moe_intermediate_size {inter} (tep8 splits the experts' intermediate dimension over tp {tp})"
         )
     refused += _tep8_allreduce_refused(model_config, llm_args)
+    refused += _tp16_replicas_refused(model_config)
     return refused
 
 
