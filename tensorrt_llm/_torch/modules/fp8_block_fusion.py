@@ -29,19 +29,16 @@ import torch
 from ...logger import logger
 from ...mapping import Mapping
 from ...quantization.mode import QuantAlgo
-from ..kernels.fused_ops.add_rmsnorm_fp8_quant import add_rmsnorm_fp8_quant_supported
 from ..utils import is_torch_compiling
 from .linear import FP8BlockScalesLinearMethod, Linear
 
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
-    from .gated_mlp import GatedMLP
     from .mamba.layernorm_gated import RMSNorm as RMSNormGated
-    from .rms_norm import RMSNorm
 
 
 GDN_MIN_TOKENS = 768
-_Fusion = Literal["residual RMSNorm", "attention output gate", "GDN gated norm"]
+_Fusion = Literal["attention output gate", "GDN gated norm"]
 
 
 def qwen_eager_fusion_disabled() -> bool:
@@ -98,13 +95,6 @@ def log_block_fp8_limits(
             width,
             key=f"block_fp8_{path}_width",
         )
-    if path == "residual RMSNorm" and width > 16384:
-        logger.info_once(
-            "Block-FP8 %s fusion supports at most 16384 channels. Got %d",
-            path,
-            width,
-            key=f"block_fp8_{path}_max_width",
-        )
 
 
 def _debug_fallback(module: Linear, path: str, reason: str, *args: int) -> None:
@@ -144,42 +134,6 @@ def can_fuse_fp8_block_input(
         _debug_fallback(module, path, "is unavailable during CUDA graph capture")
         return False
     return module.accepts_packed_block_fp8(input)
-
-
-def can_fuse_residual_norm(
-    norm: RMSNorm, mlp: GatedMLP, hidden_states: torch.Tensor, residual: torch.Tensor
-) -> bool:
-    """Check the in-place residual update and the dense Gate/Up input layout."""
-    if mlp.split_gate_up:
-        return False
-    projection = mlp.gate_up_proj
-    if not can_fuse_fp8_block_input(projection, hidden_states, path="residual RMSNorm"):
-        return False
-    if (
-        not norm.use_gemma
-        or norm.use_cuda_tile
-        or norm.fp8_per_token_out
-        or norm.fp8_scale is not None
-        or norm.return_hp_output
-        or (norm.is_nvfp4 and norm.nvfp4_scale is not None)
-        or norm.weight.dtype != torch.bfloat16
-        or norm.weight.shape != (mlp.hidden_size,)
-        or not norm.weight.is_contiguous()
-        or norm.weight.device != hidden_states.device
-        or mlp.swiglu_limit is not None
-        or not mlp._can_fuse_swiglu_fp8_quant()
-    ):
-        return False
-    return (
-        projection.lora is None
-        and projection.bias is None
-        and projection.weight.shape == (2 * mlp.intermediate_size, mlp.hidden_size)
-        and isinstance(residual, torch.Tensor)
-        and add_rmsnorm_fp8_quant_supported(hidden_states, residual)
-        and residual.device == hidden_states.device
-        and not torch._C._overlaps(hidden_states, residual)
-        and not qwen_eager_fusion_disabled()
-    )
 
 
 def can_fuse_output_gate(

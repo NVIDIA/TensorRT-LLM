@@ -167,11 +167,10 @@ Tiling can change Q/K rounding. Changing batch size across a dispatch boundary c
 
 `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` turns off the fused all-reduce and RMSNorm kernels and the FP8 copies that RMSNorm writes for static FP8 layers, which can help when bisecting a numerics issue.
 
-For dense Qwen3.5 and Qwen3.8 27B block-FP8 models on one GPU, the same switch disables four automatic activation quantization fusions.
-On SM 10.x, eligible projections fuse quantization with the attention output gate, residual RMSNorm or GDN gated RMSNorm.
+For dense Qwen3.5 and Qwen3.8 27B block-FP8 models on one GPU, the same switch disables three automatic activation quantization fusions.
+On SM 10.x, eligible projections fuse quantization with the attention output gate or GDN gated RMSNorm.
 TensorRT LLM skips the separate output-gate fusion when GQA decode FMHA applies the gate inside attention.
-Residual RMSNorm uses fused block-FP8 quantization only for prefill and mixed batches. Decode-only batches use the standard residual RMSNorm path.
-The fourth fusion combines Gate/Up GEMM, SwiGLU and quantization on SM103 with 148 SMs (B300) or 152 SMs (GB300).
+The third fusion combines Gate/Up GEMM, SwiGLU and quantization on SM103 with 148 SMs (B300) or 152 SMs (GB300).
 The switch leaves QKVZ quantization and GDN convolution unchanged.
 See [block-FP8 prefill on B300](b300-qwen-block-fp8.md#select-the-execution-path) for kernel, layout and row count requirements.
 To check accuracy, [run the GSM8K regression](b300-qwen-block-fp8.md#verify-execution).

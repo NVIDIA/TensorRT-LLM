@@ -28,7 +28,6 @@ from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modules.fp8_block_fusion import (
     can_fuse_gdn_norm,
     can_fuse_output_gate,
-    can_fuse_residual_norm,
     log_block_fp8_limits,
 )
 from tensorrt_llm._torch.modules.fp8_block_gate_up import (
@@ -136,9 +135,7 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     marker = object()
     padded_sfa = torch.zeros((HIDDEN_SIZE // 512, ld), device="cuda", dtype=torch.int32).T
     padded_sfa[:rows].copy_(sfa)
-    direct, direct_sf = GatedMLP.forward(
-        mlp, (qa, padded_sfa[:rows]), final_all_reduce_params=marker
-    )
+    direct, direct_sf = GatedMLP.forward(mlp, x, final_all_reduce_params=marker)
     assert mlp.down_proj.received == (marker, 0)
     assert torch.equal(direct.view(torch.uint8), actual.view(torch.uint8))
     assert torch.equal(direct_sf, actual_sf)
@@ -147,7 +144,10 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     offset_scale = offset_scale[1:].view(-1, ld).T[:rows]
     offset_scale.copy_(sfa)
     assert offset_scale.stride() == (1, ld) and offset_scale.data_ptr() % 16 == 4
-    assert component(projection, (qa, offset_scale)) is None
+    with pytest.raises(RuntimeError, match="TMA inputs must be 16-byte aligned"):
+        torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+            qa, offset_scale, projection.weight, projection.weight_scale
+        )
 
     # A slice with unit stride can be contiguous without satisfying TMA alignment.
     storage = torch.empty(qa.numel() + 1, device=qa.device, dtype=qa.dtype)
@@ -257,18 +257,14 @@ def test_block_fp8_config_logs_once_per_path_and_reason(
     monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
     for _ in range(2):
         log_block_fp8_limits("attention output gate", quant, tp2, 256)
-        log_block_fp8_limits("residual RMSNorm", quant, tp2, 5120)
         log_block_fp8_limits("GDN gated norm", quant, tp2, 8192, head_dim=128)
         log_block_fp8_limits("attention output gate", quant, Mapping(), 768)
-        log_block_fp8_limits("residual RMSNorm", quant, Mapping(), 32768)
         log_block_fp8_limits("GDN gated norm", quant, Mapping(), 4096, head_dim=64)
     assert all(level == logger.INFO for level, _ in gate_up_log)
-    gate, residual, gdn, width, limit, heads = [message for _, message in gate_up_log]
+    gate, gdn, width, heads = [message for _, message in gate_up_log]
     assert "attention output gate" in gate and "TP=2" in gate
-    assert "residual RMSNorm" in residual and "TP=2" in residual
     assert "GDN gated norm" in gdn and "TP=2" in gdn
     assert "divisible by 512. Got 768" in width
-    assert "16384 channels. Got 32768" in limit
     assert "128 channels per head. Got 64" in heads
 
 
@@ -293,13 +289,8 @@ def test_block_fp8_batch_logs_only_at_debug(
         ]
         norm = Mock(fp8_scale=None, weight=torch.empty(128, device="cuda", dtype=torch.bfloat16))
 
-    # Small batches and graph capture must return before inspecting the residual norm.
-    mlp = Mock(split_gate_up=False, gate_up_proj=projection)
-    residual_norm = Mock(spec_set=[])
-
     def check() -> None:
         for x, gate in inputs:
-            assert not can_fuse_residual_norm(residual_norm, mlp, x, x)
             assert not can_fuse_output_gate(projection, x, gate)
             assert not can_fuse_gdn_norm(norm, projection, x.view(-1, 128), gate)
 
@@ -315,11 +306,11 @@ def test_block_fp8_batch_logs_only_at_debug(
     monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
     check()
     check()
-    assert len(gate_up_log) == 6
+    assert len(gate_up_log) == 4
     assert all(level == logger.VERBOSE for level, _ in gate_up_log)
-    assert sum("CUDA graph capture" in message for _, message in gate_up_log) == 3
-    assert sum("1024 rows. Got 32" in message for _, message in gate_up_log) == 2
-    assert "GDN gated norm fusion requires at least 768 rows. Got 32" in gate_up_log[2][1]
+    assert sum("CUDA graph capture" in message for _, message in gate_up_log) == 2
+    assert sum("1024 rows. Got 32" in message for _, message in gate_up_log) == 1
+    assert "GDN gated norm fusion requires at least 768 rows. Got 32" in gate_up_log[1][1]
 
 
 @pytest.mark.cpu_only

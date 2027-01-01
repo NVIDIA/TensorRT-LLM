@@ -51,7 +51,6 @@ def _count_fusions(patch: pytest.MonkeyPatch) -> Counter[str]:
 
         patch.setattr(owner, name, counted)
 
-    track(fp8_block_quant, "gemma_residual_norm_fp8_block_quant", "residual")
     track(fp8_block_quant, "sigmoid_mul_fp8_block_quant", "output_gate")
     track(fp8_block_quant, "gdn_norm_fp8_block_quant", "gdn_norm")
     track(Fp8BlockGateUp, "forward", "gate_up")
@@ -146,7 +145,7 @@ def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
             )
             assert evaluator.evaluated_samples == GSM8K.NUM_SAMPLES
             assert 0 < score <= 100
-            expected = {"residual", "gdn_norm"} if eager else set()
+            expected = {"gdn_norm"} if eager else set()
             optional = {"gate_up"} if eager else set()
             # GQA decode FMHA applies the gate inside the attention backend.
             if eager and not gate_in_backend:

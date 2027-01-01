@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fuse BF16 prefill operations with the block-FP8 input conversion for DeepGEMM.
+"""Fuse BF16 output gating and GDN normalization with the block-FP8 input conversion for DeepGEMM.
 
 All paths round the intermediate to BF16 before they compute each 128-column scale.
 This preserves the quantization boundary of the separate operations.
@@ -26,7 +26,6 @@ import triton.language as tl
 from ...attention.kernels.fused_qk_norm_rope_gate import _fused_sigmoid_mul_kernel, _sigmoid_mul_pdl
 from ...modules.mamba.layernorm_gated import _row_sum_sq
 from ..fp8_block_layout import allocate_packed_fp8, quantize_packed_fp8
-from .add_rmsnorm_fp8_quant import _add_rmsnorm_fp8_quant_kernel, add_rmsnorm_fp8_quant_supported
 
 
 @triton.jit(do_not_specialize=["M", "LD"])
@@ -180,38 +179,3 @@ def _fake_gdn(
     x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return allocate_packed_fp8(z, z.shape[1] * z.shape[2])
-
-
-@torch.library.custom_op("trtllm::gemma_residual_norm_fp8_block_quant", mutates_args=("residual",))
-def gemma_residual_norm_fp8_block_quant(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Update the BF16 residual for ``x[M,K]`` and return packed FP8.
-
-    Normalization uses the FP32 residual sum and FP32 ``weight[K] + 1``.
-    Round the output to BF16 before block quantization. Leave the input unchanged.
-    """
-    assert x.is_cuda and x.device == residual.device == weight.device
-    assert x.dtype == residual.dtype == weight.dtype == torch.bfloat16
-    assert x.ndim == 2 and x.shape[1] % 512 == 0
-    assert add_rmsnorm_fp8_quant_supported(x, residual) and not torch._C._overlaps(x, residual)
-    assert weight.shape == (x.shape[1],) and weight.is_contiguous()
-    quant, scales = allocate_packed_fp8(x, x.shape[1])
-    m, k = x.shape
-    if m:
-        ld = triton.cdiv(m, 4) * 4
-        # Gemma adds one to the weight. Keep the four-warp block reduction.
-        _add_rmsnorm_fp8_quant_kernel[(ld,)](
-            x, residual, weight, scales, quant, eps, k, triton.next_power_of_2(k), 1.0, m
-        )
-    return quant, scales
-
-
-@gemma_residual_norm_fp8_block_quant.register_fake
-def _fake_norm(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return allocate_packed_fp8(x, x.shape[1])

@@ -31,9 +31,8 @@ replacement.
   SwiGLU and the DeepGEMM block-FP8 backend.
 - Gate/Up weights `[34816, 5120]` produce `[M, 17408]`. The input needs at least
   1024 rows and must exceed the projection's BF16 small-M range.
-- Contiguous BF16 `[M, 5120]` input, or the equivalent FP8 activation and
-  column-major packed `int32` scale tuple. A norm producer can pass its tuple
-  directly, avoiding another quantization.
+- A contiguous BF16 input of shape [M, 5120]. Gate/Up quantizes this input to
+  FP8 with packed UE8M0 scales before the fused kernel.
 - Unsupported layouts/backends, small batches, gradients, compilation, autotuner
   tuning passes and CUDA graph capture retain the original MLP path.
   Alternative BF16 SwiGLU dispatch with auxiliary small-M scales also retains

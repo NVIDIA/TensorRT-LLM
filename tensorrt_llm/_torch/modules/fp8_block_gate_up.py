@@ -111,15 +111,12 @@ class Fp8BlockGateUp(nn.Module):
         return True
 
     def forward(
-        self, projection: Linear, input: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+        self, projection: Linear, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Run the epilogue, or leave the original MLP path to consume the input."""
         if torch.compiler.is_compiling() or torch.is_grad_enabled():
             return None
-        if isinstance(input, tuple) and len(input) != 2:
-            return None
-        x = input[0] if isinstance(input, tuple) else input
-        if not isinstance(x, torch.Tensor) or x.ndim != 2:
+        if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16:
             return None
         if x.shape[0] < 1024:
             if logger.is_debug_enabled() and not qwen_eager_fusion_disabled():
@@ -165,21 +162,7 @@ class Fp8BlockGateUp(nn.Module):
         if AutoTuner.get().is_tuning_mode:
             # Let the autotuner compile the standard Gate/Up GEMM for smaller prefill batches.
             return None
-        if isinstance(input, tuple):
-            quant, scales = input
-            if (
-                quant.dtype != torch.float8_e4m3fn
-                or scales.dtype != torch.int32
-                or scales.shape != (quant.shape[0], HIDDEN_SIZE // 512)
-                or scales.stride() != (1, (quant.shape[0] + 3) // 4 * 4)
-                or scales.device != quant.device
-                or scales.data_ptr() % 16 != 0
-            ):
-                return None
-        else:
-            if input.dtype != torch.bfloat16:
-                return None
-            quant, scales = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(input, False)
+        quant, scales = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
         output = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
             quant, scales, projection.weight, projection.weight_scale
         )

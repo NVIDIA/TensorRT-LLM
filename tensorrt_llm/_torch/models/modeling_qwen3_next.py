@@ -57,7 +57,6 @@ from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
 from ..modules.fp8_block_fusion import (can_fuse_output_gate,
-                                        can_fuse_residual_norm,
                                         log_block_fp8_limits,
                                         qwen_eager_fusion_disabled,
                                         single_rank_projection)
@@ -1422,10 +1421,6 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
 
         self.mlp = _create_mlp(model_config, aux_stream, layer_idx,
                                shared_gate_stream)
-        if isinstance(self.mlp,
-                      _DenseMlpAdapter) and not isinstance(self, Qwen3NextMTP):
-            log_block_fp8_limits("residual RMSNorm", model_config.quant_config,
-                                 self.mapping, self.hidden_size)
 
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size,
                                        eps=config.rms_norm_eps,
@@ -1490,24 +1485,6 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
     def _attach_expert_prefetch(self, prefetch: ExpertL2Prefetch) -> None:
         raise NotImplementedError
 
-    def _can_fuse_post_attention_block_quant(
-            self, hidden_states: torch.Tensor, residual: torch.Tensor,
-            lora_params: Optional[dict], kept_rows: Optional[DraftKeptRows],
-            spec_metadata: Optional[SpecMetadata],
-            attn_metadata: AttentionMetadata) -> bool:
-        """Fuse residual RMSNorm with block FP8 quantization for batches with prefill."""
-        if (torch.compiler.is_compiling() or attn_metadata.num_contexts == 0
-                or bool(lora_params) or kept_rows is not None
-                or not isinstance(hidden_states, torch.Tensor)
-                or isinstance(self, Qwen3NextMTP)
-                or not single_rank_projection(self.mapping)
-                or not isinstance(self.mlp, _DenseMlpAdapter)
-                or (spec_metadata is not None
-                    and spec_metadata.is_layer_capture(self.layer_idx))):
-            return False
-        norm, mlp = self.post_attention_layernorm, self.mlp.mlp
-        return can_fuse_residual_norm(norm, mlp, hidden_states, residual)
-
     def forward(
         self,
         position_ids: torch.IntTensor,
@@ -1529,7 +1506,6 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 self.layer_idx):
             self.fusion_config.POST_MOE_FUSION = False
 
-        block_fp8 = None
         if self.fusion_config.PRE_MOE_FUSION:
             # all-reduce + residual + post_attention_layernorm in the output
             # projection (with the projection GEMM where it fuses).
@@ -1549,19 +1525,8 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 lora_params,
                 AllReduceParams(
                     enable_allreduce=not self.disable_attn_allreduce), **kwargs)
-            if self._can_fuse_post_attention_block_quant(
-                    hidden_states, residual, lora_params, kept_rows,
-                    spec_metadata, attn_metadata):
-                from ..kernels.fused_ops.fp8_block_quant import \
-                    gemma_residual_norm_fp8_block_quant
-                logger.info_once("Using residual norm/block-FP8 input fusion",
-                                 key="qwen_residual_block_fp8")
-                norm = self.post_attention_layernorm
-                block_fp8 = gemma_residual_norm_fp8_block_quant(
-                    hidden_states, residual, norm.weight, norm.variance_epsilon)
-            else:
-                hidden_states, residual = self.post_attention_layernorm(
-                    hidden_states, residual)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual)
 
         fp8 = None
         if isinstance(hidden_states, Fp8NormOutput):
@@ -1575,9 +1540,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             if kept_rows.all_rank_counts is not None:
                 attn_metadata.all_rank_num_tokens = kept_rows.all_rank_counts
         mlp_input = hidden_states
-        if block_fp8 is not None:
-            mlp_input = block_fp8
-        elif fp8 is not None:
+        if fp8 is not None:
             mlp_input = _Fp8HiddenStates(hidden_states, fp8)
 
         # The MoE-output all-reduce combines the shared expert, and finalizes

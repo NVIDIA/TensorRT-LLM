@@ -17,12 +17,11 @@ on GB300 hardware.
 | Operation | Runtime requirements for the fused path | Default and control |
 | --- | --- | --- |
 | Output gate and activation quantization | SM 10.x, at least 1024 rows, contiguous gate matching the attention heads, total width divisible by 512. TensorRT LLM skips this fusion when GQA decode FMHA applies the gate inside attention. | Automatic. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` to disable. |
-| Gemma residual RMSNorm and activation quantization | SM 10.x, at least one prefill request, at least 1024 total rows, dense MLP input width divisible by 512 and at most 16384 | Automatic. Same eager fusion switch. |
 | Gated DeltaNet (GDN) gated RMSNorm and activation quantization | SM 10.x, at least 768 rows, groups of four 128-channel heads, gate strides `(any, 128, 1)` | Automatic. Same eager fusion switch. Each token needs a contiguous gate block. |
 | Gate/Up GEMM, SwiGLU and activation quantization | SM103 with 148 SMs (B300) or 152 SMs (GB300), at least 1024 rows, weights `[34816, 5120]`, matching native kernel | Automatic. Same eager fusion switch. |
 | GDN fused convolution with 32-token tiles | SM103, at least 1024 BF16 tokens, 128-channel heads and convolution width 4 | Off. Set `TRTLLM_GDN_FUSED_CONV=1` for fused convolution. Other eligible inputs use 16-token tiles. |
 
-The four block-FP8 fusions require eager execution and compatible projections.
+The three block-FP8 fusions require eager execution and compatible projections.
 Use TP1, CP1 and PP1 with attention data parallelism off.
 TensorRT LLM uses the standard paths for small inputs, CUDA graph capture,
 compilation, LoRA and alternative GEMM backends. The activation layout uses E4M3 with
@@ -85,7 +84,7 @@ At the INFO log level, check the first-use messages for each fusion.
 `Gate/Up SwiGLU epilogue selected` confirms dispatch.
 Look for `Block-FP8 Gate/Up` and `standard MLP` in the same message to identify
 an unsupported configuration, weight shape, device or build.
-For residual RMSNorm, the attention output gate and GDN gated norm, INFO
+For the attention output gate and GDN gated norm, INFO
 messages identify unsupported parallel layouts and channel dimensions.
 Set `TLLM_LOG_LEVEL=DEBUG` before startup to see when small batches or CUDA
 graph capture prevent fusion. Each process logs each reason once per fusion.
@@ -105,7 +104,7 @@ of the final generated request. Record successful requests, output tokens,
 throughput and actual dispatches. Compare scores on identical fixed captions
 against the same BF16 reference.
 
-To disable all four automatic fusions, set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1`.
+To disable all three automatic fusions, set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1`.
 Workers check this setting on each eligible call. The switch leaves QKVZ
 quantization and GDN convolution unchanged. To restore the default BF16 QKVZ
 projection, remove the quantization override. To disable fused GDN convolution,
