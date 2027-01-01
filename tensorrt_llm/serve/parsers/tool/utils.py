@@ -203,6 +203,9 @@ def infer_type_from_json_schema(
                 enum_types.add("array")
             elif isinstance(value, dict):
                 enum_types.add("object")
+        # Use the non-null type for a nullable enum, as for a type array.
+        if len(enum_types) > 1:
+            enum_types.discard("null")
         if len(enum_types) == 1:
             return enum_types.pop()
         return "string"
