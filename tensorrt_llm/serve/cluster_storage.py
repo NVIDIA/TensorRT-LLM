@@ -302,7 +302,7 @@ class ClusterStorage(abc.ABC):
         ...
 
     # get the value of the key, return None if the key does not exist or is expired
-    async def get(self, key: str) -> str:
+    async def get(self, key: str) -> Optional[str]:
         ...
 
     # delete the key, return True if the key is deleted, False otherwise
@@ -623,7 +623,7 @@ class HttpClusterStorageServer(ClusterStorage):
                                            WatchEventType.SET)
             return True
 
-    async def get(self, key: str) -> str:
+    async def get(self, key: str) -> Optional[str]:
         async with self._lock:
             if key in self._storage:
                 item = self._storage[key]
@@ -852,7 +852,7 @@ class HttpClusterStorageClient(ClusterStorage):
                                ttl=str(ttl),
                                ignore_result=True)
 
-    async def get(self, key: str) -> str:
+    async def get(self, key: str) -> Optional[str]:
         return await self._get("get", key=key)
 
     async def get_prefix(self,
@@ -1121,6 +1121,7 @@ def handle_etcd_error(return_on_error: bool | None):
 
     def decorator(f):
 
+        @wraps(f)
         async def wrap(*args, **kwargs):
             storage = args[0]
             try:
@@ -1406,7 +1407,7 @@ class Etcd3ClusterStorage(ClusterStorage):
         return result
 
     @handle_etcd_error(return_on_error=None)
-    async def get(self, key: str) -> str:
+    async def get(self, key: str) -> Optional[str]:
         data, meta = self.client.get(key)
         return self._decode_record(key, data) if data else None
 
