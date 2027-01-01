@@ -2111,6 +2111,8 @@ async def test_load_balancing_router_readd_keeps_retained_server_requests():
     assert retained != removed
 
     await _remove_and_readd(router, removed)
+    assert id(on_removed) not in router._req_routing_table
+    assert id(on_retained) in router._req_routing_table
     assert router._server_state[retained]._num_active_requests == 1
     await router.finish_request(on_retained)
     assert router._server_state[retained]._num_active_requests == 0
