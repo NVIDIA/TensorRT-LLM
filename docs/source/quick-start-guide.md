@@ -19,6 +19,15 @@ To start the server, you can run a command like the following example inside a D
 trtllm-serve "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 ```
 
+If the model is not already in the Hugging Face cache, it will be downloaded
+before generation. This example uses TinyLlama, a small model; pre-downloading
+is more useful for large models, whose downloads take longer. To perform the
+download in a CPU-only job, run:
+
+```bash
+hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --revision main
+```
+
 You may also deploy pre-quantized models to improve performance.
 Ensure your GPU supports FP8 quantization before running the following:
 
