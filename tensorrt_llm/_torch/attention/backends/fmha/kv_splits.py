@@ -68,6 +68,8 @@ _MAX_CTAS_PER_SM = 14
 # Scratch rows of a CTA. A row holds head dim BF16 values and two FP32 softmax statistics.
 _SCRATCH_ROWS_PER_CTA = 256
 # KV bytes that the last CTA of a launch reads in the time that one more CTA per SM costs.
+# Fitted on SM103 (B300) sweeps of forced splits and checked on SM100 (B200): the launch time of the
+# rule is within 3% of the best split on average.
 _CTA_OVERHEAD_BYTES = 450_000
 # Query rows (heads per KV head x query tokens) of a pair that one CTA can process.
 _MAX_QUERY_ROWS = 128
