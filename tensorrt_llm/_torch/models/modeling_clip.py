@@ -1,9 +1,11 @@
-from typing import Dict, Optional, Tuple, Union
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from transformers.activations import ACT2FN
-from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.clip.configuration_clip import CLIPVisionConfig
 from transformers.models.clip.modeling_clip import CLIPVisionEmbeddings
 
@@ -109,30 +111,27 @@ class CLIPEncoder(nn.Module):
         self,
         inputs_embeds,
         attn_metadata: AttentionMetadata,
-    ) -> Union[Tuple, BaseModelOutput]:
+        hidden_state_index: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, ...]:
+        num_layers = len(self.layers)
+        if hidden_state_index is not None:
+            # State zero is the embedding. Each block produces one more state.
+            num_layers = range(num_layers + 1)[hidden_state_index]
 
+        # Attention operates on flattened tokens; expose [batch, seq_len, hidden].
+        output_shape = (attn_metadata.seq_lens.shape[0],
+                        attn_metadata.seq_lens[0], -1)
         encoder_states = ()
         hidden_states = inputs_embeds
-
-        for encoder_layer in self.layers:
-            # hidden_states is (batch_size * seq_len, embed_dim) because TRT-LLM Attention is applied to flattened tokens
-            # we want the output shape align with HF output shape (batch_size, seq_len, embed_dim)
-            encoder_states = encoder_states + (hidden_states.view(
-                attn_metadata.seq_lens.shape[0], attn_metadata.seq_lens[0],
-                -1), )
-
-            layer_outputs = encoder_layer(
+        for layer_idx in range(num_layers):
+            if hidden_state_index is None:
+                encoder_states += (hidden_states.view(output_shape), )
+            layer_outputs = self.layers[layer_idx](
                 hidden_states,
                 attn_metadata=attn_metadata,
             )
             hidden_states = layer_outputs[0]
-
-        # hidden_states is (batch_size * seq_len, embed_dim) because TRT-LLM Attention is applied to flattened tokens
-        # we want the output shape align with HF output shape (batch_size, seq_len, embed_dim)
-        encoder_states = encoder_states + (hidden_states.view(
-            attn_metadata.seq_lens.shape[0], attn_metadata.seq_lens[0], -1), )
-
-        return encoder_states
+        return encoder_states + (hidden_states.view(output_shape), )
 
 
 class CLIPVisionTransformer(nn.Module):
@@ -157,7 +156,8 @@ class CLIPVisionTransformer(nn.Module):
         pixel_values,
         attn_metadata: AttentionMetadata,
         interpolate_pos_encoding: Optional[bool] = False,
-    ) -> Tuple[torch.Tensor]:
+        hidden_state_index: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, ...]:
 
         hidden_states = self.embeddings(
             pixel_values, interpolate_pos_encoding=interpolate_pos_encoding)
@@ -168,12 +168,11 @@ class CLIPVisionTransformer(nn.Module):
         hidden_states = hidden_states.reshape(
             hidden_states.shape[0] * hidden_states.shape[1],
             hidden_states.shape[2])
-        encoder_outputs: Tuple[torch.Tensor] = self.encoder(
+        return self.encoder(
             inputs_embeds=hidden_states,
             attn_metadata=attn_metadata,
+            hidden_state_index=hidden_state_index,
         )
-
-        return encoder_outputs
 
 
 @register_auto_model("CLIPVisionModel")
@@ -224,12 +223,14 @@ class CLIPVisionModel(nn.Module, MultimodalEncoderMixin):
     def forward(self,
                 pixel_values,
                 attn_metadata: AttentionMetadata,
-                interpolate_pos_encoding: Optional[bool] = False):
-
+                interpolate_pos_encoding: Optional[bool] = False,
+                hidden_state_index: Optional[int] = None):
+        """Return all CLIP hidden states, or a singleton tuple for the requested index."""
         return self.vision_model(
             pixel_values=pixel_values,
             attn_metadata=attn_metadata,
-            interpolate_pos_encoding=interpolate_pos_encoding)
+            interpolate_pos_encoding=interpolate_pos_encoding,
+            hidden_state_index=hidden_state_index)
 
     def load_weights(self, weights: Dict):
         # Pattern mapping for CLIP based on Siglip's example and CLIP HF names
