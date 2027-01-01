@@ -4292,7 +4292,9 @@ class KVCacheManagerV2(BaseResourceManager):
             host_reserve_fraction = (
                 0.0 if self.is_draft else float(kv_cache_config.disk_host_reserve_fraction)
             )
-            # DiskCacheTierConfig.validate() rejects lock_step_disk_io with write_through or host_reserve_fraction > 0.
+            unfenced_disk_io = not self._lock_step_disk_io
+            # DiskCacheTierConfig.validate() rejects host_reserve_fraction > 0 when
+            # unfenced_disk_io is False; disable write_through on fenced ranks too.
             if self._lock_step_disk_io and (write_through or host_reserve_fraction > 0.0):
                 disabled_options = []
                 if write_through:
@@ -4325,7 +4327,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
                     direct_io=direct_io,
                     host_reserve_fraction=host_reserve_fraction,
-                    lock_step_disk_io=self._lock_step_disk_io,
+                    unfenced_disk_io=unfenced_disk_io,
                 )
             )
             logger.info(
@@ -4335,7 +4337,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"write_through={write_through}, "
                 f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
                 f"direct_io={direct_io}, host_reserve_fraction={host_reserve_fraction}, "
-                f"lock_step_disk_io={self._lock_step_disk_io})"
+                f"unfenced_disk_io={unfenced_disk_io})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:

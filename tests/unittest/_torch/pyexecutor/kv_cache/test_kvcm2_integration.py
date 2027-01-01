@@ -2272,7 +2272,7 @@ def test_disk_tier_config_arguments_and_lockstep_overrides(
     ]
     disk_tier = cache_tiers[2]
     assert disk_tier.direct_io is True
-    assert disk_tier.lock_step_disk_io is expected_lock_step
+    assert disk_tier.unfenced_disk_io is (not expected_lock_step)
     assert disk_tier.write_through is (not expected_lock_step)
     assert disk_tier.host_reserve_fraction == (0.0 if expected_lock_step else 0.25)
     lockstep_warnings = [
@@ -2347,7 +2347,7 @@ def test_lockstep_disk_overrides_name_only_disabled_options_and_helix_predicate(
         )
 
     disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
-    assert disk_tier.lock_step_disk_io is True
+    assert disk_tier.unfenced_disk_io is False
     assert disk_tier.write_through is False
     assert disk_tier.host_reserve_fraction == 0.0
     lockstep_warnings = [
@@ -2381,7 +2381,7 @@ def test_disk_host_reserve_disabled_for_draft_manager(tmp_path) -> None:
     disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
     assert disk_tier.direct_io is True
     assert disk_tier.host_reserve_fraction == 0.0
-    assert disk_tier.lock_step_disk_io is True
+    assert disk_tier.unfenced_disk_io is False
     assert not any(
         "disk_host_reserve_fraction" in str(call.args[0]) for call in warning.call_args_list
     )
@@ -2422,7 +2422,7 @@ def test_draft_manager_with_pp1_adp_mapping_fences_disk_io_and_disables_write_th
         )
 
     disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
-    assert disk_tier.lock_step_disk_io is True
+    assert disk_tier.unfenced_disk_io is False
     assert disk_tier.write_through is False
     assert disk_tier.host_reserve_fraction == 0.0
     lockstep_warnings = [
@@ -2461,7 +2461,7 @@ def test_disk_host_reserve_without_host_tier_warns_and_disables(tmp_path) -> Non
     disk_tier = cache_tiers[1]
     assert disk_tier.direct_io is True
     assert disk_tier.host_reserve_fraction == 0.0
-    assert disk_tier.lock_step_disk_io is False
+    assert disk_tier.unfenced_disk_io is True
     assert any("host tier has quota 0" in str(call.args[0]) for call in warning.call_args_list)
 
 

@@ -3902,7 +3902,7 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     assert tier.protected_copy_fraction == 1.0
     assert tier.direct_io is False
     assert tier.host_reserve_fraction == 0.0
-    assert tier.lock_step_disk_io is False
+    assert tier.unfenced_disk_io is False
     tier.validate()
 
     tier = DiskCacheTierConfig(2048,
@@ -3917,6 +3917,17 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                         str(tmp_path),
                         num_io_threads=4,
                         write_through=True).validate()
+    DiskCacheTierConfig(2048,
+                        str(tmp_path),
+                        num_io_threads=4,
+                        host_reserve_fraction=0.1,
+                        unfenced_disk_io=True).validate()
+    with pytest.raises(ValueError,
+                       match="hostReserveFraction > 0 requires unfencedDiskIo"):
+        DiskCacheTierConfig(2048,
+                            str(tmp_path),
+                            num_io_threads=4,
+                            host_reserve_fraction=0.1).validate()
     with pytest.raises(ValueError, match="writeThrough requires numIoThreads"):
         DiskCacheTierConfig(2048, str(tmp_path), write_through=True).validate()
     with pytest.raises(ValueError,
