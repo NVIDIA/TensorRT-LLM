@@ -70,6 +70,7 @@ class _FakeKvCache:
         self.prefetch_targets = []
         self.poll_wait_args = []
         self.closed = False
+        self.close_calls = 0
         self.suspended = False
         self.is_active = is_active
         self.resume_result = True
@@ -101,6 +102,7 @@ class _FakeKvCache:
     def close(self):
         assert not self.closed
         self.closed = True
+        self.close_calls += 1
 
 
 _DISK_IO_FIELDS = (
@@ -139,7 +141,16 @@ def _manager(
     manager.enable_block_reuse = block_reuse
     manager._disk_tier_enabled = disk_tier_enabled
     manager._can_evict = can_evict
-    manager._lock_step_disk_io = not can_gate
+    manager.mapping = SimpleNamespace(
+        enable_attention_dp=False,
+        tp_size=1 if can_gate else 2,
+        pp_size=1,
+        cp_size=1,
+        has_pp=lambda: False,
+        has_cp=lambda: False,
+        has_tp=lambda: not can_gate,
+        tp_group_shares_requests=not can_gate,
+    )
     manager.disk_prefetch_num_reqs = prefetch_limit
     manager._only_remote_below_gpu = False
     manager._sharing = None
@@ -385,6 +396,30 @@ def test_try_allocate_generation_rejects_failed_resumed_disk_read():
     assert scheduler._try_allocate_generation(_request(6)) is False
     assert isinstance(scheduler._lost_kv_error, DiskIoError)
     assert "disk read failed for request 6" in str(scheduler._lost_kv_error)
+
+
+def test_resume_request_handles_failed_and_ok_disk_reads():
+    """Verify resume_request checks resumed disk reads through _resume_and_restore."""
+    failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED], is_active=False)
+    ok_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK], is_active=False)
+    manager = _manager()
+    manager._stream = SimpleNamespace(cuda_stream=0)
+    manager._restore_page_index_bufs = Mock()
+    manager.kv_cache_map[15] = failed_cache
+    manager.kv_cache_map[16] = ok_cache
+
+    with pytest.raises(DiskIoError, match="disk read failed for request 15"):
+        manager.resume_request(_request(15))
+    assert failed_cache.poll_wait_args == [False, True]
+    assert failed_cache.suspended is True
+    assert failed_cache.is_active is False
+    manager._restore_page_index_bufs.assert_not_called()
+
+    assert manager.resume_request(_request(16)) is True
+    assert ok_cache.poll_wait_args == [False, True]
+    assert ok_cache.suspended is False
+    assert ok_cache.is_active is True
+    manager._restore_page_index_bufs.assert_called_once_with(16, ok_cache)
 
 
 def test_scheduler_draft_disk_io_error_reverts_target_and_records_lost_kv():
@@ -704,6 +739,7 @@ def test_prepare_and_schedule_batch_prefetches_before_adp_dummy_padding():
         _fetch_and_activate_new_requests=Mock(return_value=[request]),
         should_stop_processing=False,
         _handle_control_request=Mock(),
+        _prefetch_in_headroom=False,
         disagg=SimpleNamespace(
             start_deferred_gen_receives=Mock(),
             prepare_context_schedulable=Mock(),
@@ -950,12 +986,11 @@ def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockst
     req_pending = _request(2)
     req_pending.py_kv_onboard_pending = True
 
-    mgr = Mock()
-    mgr._disk_tier_enabled = True
-    mgr._lock_step_disk_io = False
-    mgr.cancel_all_context_onboards.return_value = [req_pending]
-    mgr.is_request_active.side_effect = lambda rid: rid == 1
-    mgr.resume_request.side_effect = DiskIoError("rebalance disk read failed")
+    mgr = _manager(can_gate=True)
+    mgr.cancel_all_context_onboards = Mock(return_value=[req_pending])
+    mgr.is_request_active = Mock(side_effect=lambda rid: rid == 1)
+    mgr.suspend_request = Mock()
+    mgr.resume_request = Mock(side_effect=DiskIoError("rebalance disk read failed"))
     mgr.impl = SimpleNamespace(adjust=Mock(side_effect=DiskIoError("held failed page")))
 
     executor = SimpleNamespace(
@@ -975,8 +1010,18 @@ def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockst
     mgr.impl.adjust.assert_called_once_with()
     mgr.resume_request.assert_called_once_with(req_paused)
 
-    # On lock-step ranks, adjust() DiskIoError propagates to stop the executor.
-    mgr._lock_step_disk_io = True
+    # On lock-step ranks (derived from mapping), adjust() DiskIoError propagates.
+    mgr.mapping = SimpleNamespace(
+        enable_attention_dp=False,
+        tp_size=2,
+        pp_size=1,
+        cp_size=1,
+        has_pp=lambda: False,
+        has_cp=lambda: False,
+        has_tp=lambda: True,
+        tp_group_shares_requests=True,
+    )
+    assert mgr.can_gate_context_onboards is False
     mgr.impl.adjust.reset_mock()
     with pytest.raises(DiskIoError, match="held failed page"):
         PyExecutor._rebalance_kv_pools_now(executor)
@@ -1109,6 +1154,35 @@ def test_path1a_jit_scheduler_guard_catches_immediate_eviction_before_resume():
     scheduler._detect_deadlock([req], set(), [req], set(), made_progress=False)
     assert scheduler._stalled_schedules == 0
 
+    # An exhausted context-only cost pass does not disable JIT deferral for a non-context-only req.
+    req2 = _context_request(
+        22,
+        lora_task_id=None,
+        cache_salt=None,
+        context_remaining_length=128,
+        context_current_position=0,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_context_only_request=False,
+        is_generation_in_progress_state=False,
+        is_generation_to_complete_state=False,
+    )
+    req2.request_id = 22
+    exhausted_cost_pass = SimpleNamespace(has_budget=lambda _unit: False)
+    budget_with_exhausted_cost = BudgetTracker(
+        max_num_requests=8, max_num_tokens=4096, ctx_cost_pass=exhausted_cost_pass
+    )
+    budget_with_exhausted_cost.ctx_cost_committed = 1
+    scheduler._ctx_cost_starved_share = False
+    action2, tokens2, chunking2 = scheduler._try_schedule_context(
+        req2, budget_with_exhausted_cost, lambda _r: False
+    )
+    assert action2 is ScheduleAction.SKIP
+    assert tokens2 == 0
+    assert chunking2 is False
+    assert req2.py_kv_onboard_pending is True
+    scheduler._try_schedule_context_chunked.assert_not_called()
+
     # Victim selection excludes onboarding requests even when they are newer than a stalled request.
     stalled_req = _context_request(
         20,
@@ -1163,7 +1237,9 @@ def test_jit_guard_defers_ready_onboard_evicted_back_to_disk():
 def test_path1b_ready_onboard_stays_pinned_refreshes_mru_and_closes_on_prepare_or_cancel():
     """Verify completed onboards stay held until prepare_context_cache consumes them."""
     onboard_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
-    manager = _manager(onboard_cache, prefetch_limit=1)
+    none_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    err_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    manager = _manager(onboard_cache, none_cache, err_cache, prefetch_limit=1)
     manager.impl.has_disk_resident_prefix.return_value = True
     req = _context_request(
         31,
@@ -1224,6 +1300,31 @@ def test_path1b_ready_onboard_stays_pinned_refreshes_mru_and_closes_on_prepare_o
     assert reused == 64
     assert observed_closed_during_create == [False]
     assert onboard_cache.closed
+    assert onboard_cache.close_calls == 1
+    assert manager.num_ready_context_onboards == 0
+
+    # Ready hold also closes once and clears on capacity refusal (None) and exceptions.
+    assert manager.try_start_context_onboard(req) == ContextOnboardStatus.STARTED
+    manager.poll_context_onboards()
+    assert manager.num_ready_context_onboards == 1
+    manager._create_kv_cache = lambda *_args, **_kwargs: None
+    assert manager.prepare_context_cache(req) is None
+    assert none_cache.closed
+    assert none_cache.close_calls == 1
+    assert manager.num_ready_context_onboards == 0
+
+    assert manager.try_start_context_onboard(req) == ContextOnboardStatus.STARTED
+    manager.poll_context_onboards()
+    assert manager.num_ready_context_onboards == 1
+
+    def _raising_create(*_args, **_kwargs):
+        raise RuntimeError("create boom")
+
+    manager._create_kv_cache = _raising_create
+    with pytest.raises(RuntimeError, match="create boom"):
+        manager.prepare_context_cache(req)
+    assert err_cache.closed
+    assert err_cache.close_calls == 1
     assert manager.num_ready_context_onboards == 0
 
 

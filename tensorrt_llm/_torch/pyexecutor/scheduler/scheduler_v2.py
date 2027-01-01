@@ -2099,15 +2099,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 eligible_left -= 1
 
         self._phase2_gpu_can_resume = None
-        ctx_passes: list[tuple[str, RequestList]] = []
+        ctx_stages: list[tuple[str, RequestList]] = []
         if protected_ctx:
-            ctx_passes.append(("protected", protected_ctx))
-        ctx_passes.append(("regular", regular_ctx))
-        ctx_passes.append(("starved", starved_candidates))
+            ctx_stages.append(("protected", protected_ctx))
+        ctx_stages.append(("regular", regular_ctx))
+        ctx_stages.append(("starved", starved_candidates))
 
-        for pass_kind, ctx_requests in ctx_passes:
-            starved_pass = pass_kind == "starved"
-            if pass_kind == "regular":
+        for ctx_stage, ctx_requests in ctx_stages:
+            starved_pass = ctx_stage == "starved"
+            if ctx_stage == "regular":
                 if ctx_stopped:
                     break
                 # Reserve each remaining share before filling the budget in shortest-first order.
@@ -3077,7 +3077,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             and req.py_request_id not in self.kv_cache_manager.kv_cache_map
             and getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
             and (
-                self._has_context_chunk_budget(budget)
+                self._has_context_chunk_budget(budget, req)
                 if self.chunking_enabled
                 else (
                     self.enable_prefix_aware_scheduling

@@ -11125,7 +11125,7 @@ class PyExecutor:
         except OutOfPagesError as e:
             logger.warning(f"KV pool adjust() failed: {e!r}")
         except DiskIoError as e:
-            if getattr(mgr, "_lock_step_disk_io", False) is True:
+            if getattr(mgr, "can_gate_context_onboards", True) is False:
                 raise
             logger.warning(
                 f"KV pool adjust() skipped due to held failed disk page: {e!r}")
