@@ -501,7 +501,6 @@ class _BucketLaunch:
             else None
         )
         self.compiled = None
-        self._kwargs: Dict[tuple, Dict[str, Any]] = {}
 
     def _fence(self, buffers: _Buffers, process_group) -> None:
         """Reset both barrier sides to phase 0 under a cross-rank fence, once per (local, shared) pairing."""
@@ -558,8 +557,15 @@ class _BucketLaunch:
         return kw
 
     def launch(
-        self, buffers: _Buffers, weights: Tuple[torch.Tensor, ...], rank: int, process_group
+        self,
+        buffers: _Buffers,
+        weights: Tuple[torch.Tensor, ...],
+        rank: int,
+        process_group,
+        kwargs_cache: Dict[tuple, Dict[str, Any]],
     ) -> None:
+        """Launch the kernel; ``kwargs_cache`` is the calling layer's, so the cute views it keeps of that layer's
+        weights and buffers die with the layer."""
         import cutlass.cute as cute
 
         if self.shared_bytes > buffers.shared_workspace.numel():
@@ -578,14 +584,15 @@ class _BucketLaunch:
         stream = int(torch.cuda.current_stream().cuda_stream)
         # The route staging is per inference mode while the symmetric activation is not.
         key = (
+            self,  # the arguments hold this launch's workspace pointers
             stream,
             int(weights[0].data_ptr()),
             int(buffers.activation.data_ptr()),
             int(buffers.topk_idx.data_ptr()),
         )
-        kw = self._kwargs.get(key)
+        kw = kwargs_cache.get(key)
         if kw is None:
-            kw = self._kwargs[key] = self._kwargs_for(stream, buffers, weights, rank)
+            kw = kwargs_cache[key] = self._kwargs_for(stream, buffers, weights, rank)
         if self.compiled is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
@@ -721,6 +728,8 @@ class TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl(TrtllmCutedslMegaMoeNvfp4Impl):
             )
         # Fixed tactics: never the tuning sweep's top-bucket launches.
         self.tactic_autotune = False
+        # Each launch's kernel arguments (``_BucketLaunch.launch``), kept here so they never outlive the layer.
+        self._launch_kwargs: Dict[tuple, Dict[str, Any]] = {}
 
     @staticmethod
     def _resolve_maxt_buckets(max_num_tokens: int) -> List[int]:
@@ -919,6 +928,7 @@ class TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl(TrtllmCutedslMegaMoeNvfp4Impl):
             ),
             int(self.ep_rank),
             self._ep_pg if self.ep_size > 1 else None,
+            self._launch_kwargs,
         )
         return bufs
 
