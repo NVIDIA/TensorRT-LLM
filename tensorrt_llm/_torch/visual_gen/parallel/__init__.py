@@ -26,3 +26,6 @@ fixed-order fp32 reduce and the body of the fused
 ``ulysses_peer_write`` is a Ulysses exchange whose ranks store into each other's receive
 buffers on such a pool; its kernels and plans are in the ``_ulysses_peer_write_*`` modules.
 """
+
+# Register collective operators before model graph tracing.
+from . import token_sharded_ops as _token_sharded_ops
