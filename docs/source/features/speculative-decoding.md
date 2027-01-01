@@ -149,8 +149,7 @@ Attention still writes the KV cache for every input row.
 The MLP processes the last prompt row of each context request and the last accepted row of each generation request.
 The layer returns one row per request to the LM head and the next draft step.
 
-Use BF16 hidden states and set context and pipeline parallelism to one.
-With tensor parallelism, all ranks select the same rows.
+Use BF16 hidden states. Set tensor, context and pipeline parallelism to one.
 Leave attention data parallelism, guided decoding and the suffix automaton off.
 You can leave decode CUDA graphs enabled. They do not capture the context draft step.
 
@@ -740,7 +739,7 @@ MTP-Eagle and single-layer EAGLE 3 one-model drafting, and to each layer of
 vanilla MTP. Vanilla MTP skips `pick_rows` under attention data parallelism.
 MTP-Eagle skips `pick_rows` with the step-0 epilogue unless the layer supports compact output in that path.
 
-For batches with context requests, [Qwen3Next-based MTP-Eagle](#mtp) can use
+For eligible batches with context requests, [Qwen3Next-based MTP-Eagle](#mtp) can use
 `pick_rows` with or without the step-0 epilogue.
 The draft loop uses the original row indices for position IDs, including in the step-0 epilogue.
 

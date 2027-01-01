@@ -14,7 +14,6 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -52,9 +51,6 @@ from tensorrt_llm.llmapi import MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-
-if TYPE_CHECKING:
-    from mpi4py.futures import MPIPoolExecutor
 
 
 def _new_causal_lm() -> Qwen3NextForCausalLM:
@@ -621,7 +617,7 @@ def test_attention_dp_post_moe_chain_takes_the_norm_fold(monkeypatch, fold) -> N
         next_layer_norm.assert_called_once()
 
 
-def _kept_rows_layer(rows, hidden, norm_fold=False, reduce_output: nn.Module | None = None):
+def _kept_rows_layer(rows, hidden, norm_fold=False):
     """A decoder layer stub whose MLP is row-wise (its kept rows equal the full pass's rows) and records its input.
     ``norm_fold``: the MLP defers its shared-expert finalize to the post-MoE norm fold (attention DP)."""
     seen = {}
@@ -633,8 +629,7 @@ def _kept_rows_layer(rows, hidden, norm_fold=False, reduce_output: nn.Module | N
             return _DeferredSharedExpertFinalize(
                 hidden_states * 2, hidden_states - 1, hidden_states * 0.5
             )
-        output = hidden_states * 2
-        return output if reduce_output is None else reduce_output(output)
+        return hidden_states * 2
 
     mlp = MagicMock(side_effect=mlp_forward)
     mlp.can_defer_finalize = False
@@ -780,12 +775,12 @@ def _context_draft(
     "tp,cp,pp,attention_dp,layers,disable,enabled",
     [
         (1, 1, 1, False, 1, None, True),
+        (1, 1, 1, False, 1, "0", True),
+        (1, 1, 1, False, 1, "1", False),
         (1, 1, 1, False, 1, "yes", False),
-        (2, 1, 1, False, 1, None, True),
-        (2, 1, 1, False, 1, "0", True),
-        (2, 1, 1, False, 1, "1", False),
-        (4, 1, 1, False, 1, None, True),
-        (8, 1, 1, False, 1, None, True),
+        (2, 1, 1, False, 1, None, False),
+        (4, 1, 1, False, 1, None, False),
+        (8, 1, 1, False, 1, None, False),
         (1, 2, 1, False, 1, None, False),
         (1, 1, 2, False, 1, None, False),
         (1, 1, 1, True, 1, None, False),
@@ -846,37 +841,10 @@ def test_draft_row_pick_switch(monkeypatch: pytest.MonkeyPatch) -> None:
 @torch.no_grad()
 def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the next draft inputs with and without row selection in a mixed batch."""
-    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
-    _check_mixed_draft_rows(Mapping())
-
-
-def _run_mixed_draft_rows_rank(tp: int) -> tuple[int, int]:
-    from tensorrt_llm import mpi_rank, mpi_world_size
-
-    assert mpi_world_size() == tp
-    rank = mpi_rank()
-    with torch.cuda.device(rank), torch.no_grad(), pytest.MonkeyPatch.context() as patch_env:
-        patch_env.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
-        _check_mixed_draft_rows(Mapping(world_size=tp, tp_size=tp, rank=rank))
-        return rank, torch.cuda.current_device()
-
-
-@pytest.mark.gpu2
-@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-def test_mtp_context_rows_preserve_next_draft_inputs_tp2(
-    mpi_pool_executor: "MPIPoolExecutor",
-) -> None:
-    """Check TP2 collectives before and after the row gather on both ranks."""
-    results = mpi_pool_executor.map(_run_mixed_draft_rows_rank, [2, 2], timeout=120)
-    assert sorted(results) == [(0, 0), (1, 1)]
-
-
-def _check_mixed_draft_rows(mapping: Mapping) -> None:
-    from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
     from tensorrt_llm._torch.speculative.fused_accept import step0_epilogue
 
-    tp = mapping.tp_size
-    draft, worker = _context_draft(mapping)
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+    draft, worker = _context_draft(Mapping())
     assert draft.mtp_layers[0].supports_pick_rows
     spec = SimpleNamespace(
         runtime_draft_len=3,
@@ -894,12 +862,7 @@ def _check_mixed_draft_rows(mapping: Mapping) -> None:
         all_rank_num_tokens=None,
     )
     model = _new_mtp()
-    reduce_output = (
-        AllReduce(mapping, strategy=AllReduceStrategy.NCCL, dtype=torch.bfloat16)
-        if tp == 2
-        else nn.Identity()
-    )
-    layer, seen = _kept_rows_layer(16, 4, reduce_output=reduce_output)
+    layer, seen = _kept_rows_layer(16, 4)
     model.layer_idx = 0
     model.model_config = draft.model_config
     model.mapping = model.model_config.mapping
@@ -910,9 +873,7 @@ def _check_mixed_draft_rows(mapping: Mapping) -> None:
     model.post_attention_layernorm = layer.post_attention_layernorm
     model.next_layer_layernorm = layer.next_layer_layernorm
     model.mlp = layer.mlp
-    model.fc = nn.Sequential(
-        nn.Linear(8 // tp, 4, bias=False, device="cuda", dtype=torch.bfloat16), reduce_output
-    )
+    model.fc = nn.Linear(8, 4, bias=False, device="cuda", dtype=torch.bfloat16)
     draft.mtp_layers[0] = model
     draft.embed_tokens = nn.Embedding(16, 4, device="cuda", dtype=torch.bfloat16)
     inputs = dict(

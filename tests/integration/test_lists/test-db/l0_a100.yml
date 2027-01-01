@@ -122,7 +122,7 @@ l0_a100:
     # test list either).
     - unittest/_torch/models/checkpoints
     - unittest/_torch/models/test_qwen3_next_moe_quant.py
-    - unittest/_torch/models/test_qwen3_next_eager_fusion.py -m "not gpu2"
+    - unittest/_torch/models/test_qwen3_next_eager_fusion.py
     - unittest/_torch/weight_sharing
     - unittest/others/test_cuda_architecture_check.py
     - unittest/others/test_tracing.py

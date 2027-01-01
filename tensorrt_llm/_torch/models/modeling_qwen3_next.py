@@ -1903,12 +1903,12 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
 
     @property
     def supports_pick_rows(self) -> bool:
-        """TP ranks select the same rows when attention data parallelism is off."""
+        """Allow MTP-Eagle context row selection only with TP=CP=PP=1."""
         mapping = self.model_config.mapping
         spec = self.model_config.spec_config
         return (spec is not None
                 and spec.spec_dec_mode.is_mtp_eagle_one_model()
-                and mapping.cp_size == mapping.pp_size == 1
+                and mapping.tp_size == mapping.cp_size == mapping.pp_size == 1
                 and not mapping.enable_attention_dp)
 
     @staticmethod
