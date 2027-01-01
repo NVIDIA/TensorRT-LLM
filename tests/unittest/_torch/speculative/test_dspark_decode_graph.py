@@ -499,6 +499,10 @@ def test_multistep_harvest_reclaims_only_unused_prefix_slots(rebalance):
         batch.scheduled_requests = Mock()
         executor.previous_batch = batch
         executor._commit_overlap_samples = MethodType(PyExecutor._commit_overlap_samples, executor)
+        executor._overlap_request_id_holds = {}
+        executor._release_overlap_request_id_holds = MethodType(
+            PyExecutor._release_overlap_request_id_holds, executor
+        )
         executor._send_kv_async = Mock()
         executor._flush_pending_transfer_responses = Mock()
         executor._process_previous_batch = Mock()
