@@ -53,9 +53,14 @@ def test_begin_weight_update_releases_capture_and_prepares_modules() -> None:
     model.layer.pre_reload_weights.assert_called_once_with()
 
 
-@pytest.mark.parametrize("table_ready", [None, False, True])
+# (stage-0 table readiness, whether the Markov table was requested)
+@pytest.mark.parametrize(
+    "table_ready, markov_requested", [(None, False), (False, False), (True, False), (None, True)]
+)
 @torch.no_grad()
-def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypatch) -> None:
+def test_begin_weight_update_retires_dspark_stage0_graphs(
+    table_ready, markov_requested, monkeypatch
+) -> None:
     from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkDraftModel
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
         CUDAGraphRunner,
@@ -76,6 +81,8 @@ def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypat
     draft._stage0_table = model.embedding.weight.detach().clone() if table_ready else None
     draft._stage0_ready = table_ready
     draft._stage0_disabled_for_refit = False
+    draft._markov_table_requested = markov_requested
+    draft._markov_table = model.embedding.weight.detach().clone() if markov_requested else None
     model.draft_model.dspark_model = draft
     model_engine = ModelEngine.__new__(ModelEngine)
     model_engine._cleanup_done = True
@@ -141,9 +148,11 @@ def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypat
 
     extension.begin_weight_update()
 
-    assert draft._stage0_table is None
-    assert draft._stage0_disabled_for_refit is (table_ready is not None)
-    if table_ready is None:
+    # Graphs that may read either table retire; with both tables off every capture stays.
+    retired = table_ready is not None or markov_requested
+    assert draft._stage0_table is None and draft._markov_table is None
+    assert draft._stage0_disabled_for_refit is retired
+    if not retired:
         synchronize.assert_not_called()
         assert runner.graphs == captures
         return

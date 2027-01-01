@@ -1152,20 +1152,32 @@ def _draft_early_release(rows: int) -> bool:
     return rows == 5 and get_sm_version() == 103 and get_env_enable_pdl()
 
 
-# The stage-0 token table trades KV-cache capacity for lower batch-one draft latency.
+# The stage-0 token table and the Markov bias table trade KV-cache capacity for lower batch-one draft latency.
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
+_MARKOV_TABLE_ENV = "TRTLLM_DSPARK_MARKOV_TABLE"
 
 
-def _stage0_table_enabled() -> bool:
-    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load (`_prepare_tp_attention`); unset: the device's default."""
-    value = os.environ.get(_STAGE0_TABLE_ENV, "").strip().lower()
+def _table_switch(name: str) -> Optional[bool]:
+    """A draft table's boolean variable, read at load; None when unset."""
+    value = os.environ.get(name, "").strip().lower()
     if not value:
-        return get_sm_version() == 107
+        return None
     if value in ("1", "true", "on"):
         return True
     if value in ("0", "false", "off"):
         return False
-    raise ValueError(f"{_STAGE0_TABLE_ENV} must be a boolean, got {value!r}")
+    raise ValueError(f"{name} must be a boolean, got {value!r}")
+
+
+def _stage0_table_enabled() -> bool:
+    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load (`_prepare_tp_attention`); unset: the device's default."""
+    enabled = _table_switch(_STAGE0_TABLE_ENV)
+    return get_sm_version() == 107 if enabled is None else enabled
+
+
+def _markov_table_enabled() -> bool:
+    """`TRTLLM_DSPARK_MARKOV_TABLE`, read at load (`prepare_markov_table`); unset: off on every device."""
+    return bool(_table_switch(_MARKOV_TABLE_ENV))
 
 
 def _ue8m0_row_scales(scale: torch.Tensor, rows: int, block: int) -> Optional[torch.Tensor]:
@@ -2786,7 +2798,7 @@ class DSv4DSparkDraftModel(nn.Module):
     _draft_ffn_coeff_stream: Optional[torch.cuda.Stream] = None
     # The batch-one Markov bias table (prepare_markov_table).
     _markov_table: "MarkovTable | None" = None
-    # Whether the deployment builds that table: the same on every rank, also where it does not fit.
+    # Whether TRTLLM_DSPARK_MARKOV_TABLE asked for that table: the same on every rank, also where it does not fit.
     _markov_table_requested = False
     # Native FP8 copies for the captured-row projections (set by _cache_fp8_prep_weights).
     _backfill_wkv_fp8: Optional[tuple] = None
@@ -3003,14 +3015,15 @@ class DSv4DSparkDraftModel(nn.Module):
             self._bind_attn_projections()
 
     def prepare_markov_table(self) -> None:
-        """Build the Markov bias table of a batch-one deployment after load, so that KV-cache
-        sizing sees it; a second call rebuilds it in place."""
+        """Build the Markov bias table of a batch-one deployment after load when `TRTLLM_DSPARK_MARKOV_TABLE` asks
+        for it, so that KV-cache sizing sees it; a second call rebuilds it in place."""
         # The table spends KV-cache capacity, which only a batch-one deployment can spare.
         if (
             self._stage0_disabled_for_refit
             or not self.uses_lagged_pre
             or not self.serves_batch_one_only
             or self.model_config.mapping.enable_attention_dp
+            or not _markov_table_enabled()
         ):
             return
         head = self.mtp_layers[-1].markov_head

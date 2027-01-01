@@ -909,8 +909,12 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         prepare = getattr(draft_model, "prepare_greedy_proposals", None)
         if prepare is not None and not self.spec_config.use_rejection_sampling:
             prepare()
-        # Only drafts that return their distributions read the Markov table.
-        if draft_model is not None and self.spec_config.use_rejection_sampling:
+        # Only drafts that return their distributions without confidence scoring read the Markov table.
+        if (
+            draft_model is not None
+            and self.spec_config.use_rejection_sampling
+            and not self.return_confidence
+        ):
             draft_model.prepare_markov_table()
 
     def drafts_context_requests(self) -> bool:
