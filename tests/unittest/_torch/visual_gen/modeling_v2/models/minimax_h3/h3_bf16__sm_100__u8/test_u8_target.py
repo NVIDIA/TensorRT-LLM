@@ -430,7 +430,10 @@ def test_u8_fmha_delegation_auto_calibrates_and_arms() -> None:
 
     def _fake_build_plan(**kw):
         return SimpleNamespace(
-            cta_allocation=kw["cta_allocation"], valid_seq_len=kw["valid_seq_len"]
+            cta_allocation=kw["cta_allocation"],
+            valid_seq_len=kw["valid_seq_len"],
+            delegated_heads=(),
+            predicted_gain_frac=0.01,
         )
 
     with (
