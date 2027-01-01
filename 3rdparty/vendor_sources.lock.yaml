@@ -33,9 +33,9 @@ vendors:
     - '*.proto'
     digest: sha256-tree-v1:c6093919c372399915634b7d96b94d569162f6c24b9d7ceccd0a17073440409a
   sana-sol-attn:
-    url: https://github.com/NVlabs/Sana.git
-    branch: sol-engine
-    commit: 5fe5febdf0f59fee1c0b44a5ce6665df0dabd247
+    url: https://github.com/yuxianq/Sana.git
+    branch: attention-pipeline-sync--sol-upstream
+    commit: a3c2470a0c3e9b12a37ccfc325e3a5ad168d27c7
     source: techniques/sparse_backends
     destination: tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell
     include:
@@ -47,5 +47,5 @@ vendors:
     - sol_attn/sm100/*
     - sol_attn/sm120/*
     patch: 3rdparty/vendor_patches/sana-sol-attn.patch
-    patch_digest: sha256:2b43d2a1d65211144a3bc2b538b15c14c466b85ada8e089333095fc4e5ce29e0
-    digest: sha256-tree-v1:fb410203b0206e0e98253963066a6aa3b2e29da064914425d5334a2d85968326
+    patch_digest: sha256:684cb1961f3a53455502e1895c559e0de2f7a8117ca0329c8f8940715d6e7394
+    digest: sha256-tree-v1:c84788865be9ae6fc5ae85eeb93432b523a880ff21053a0ee01dcaba2d503253
