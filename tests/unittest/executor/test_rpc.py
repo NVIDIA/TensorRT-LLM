@@ -288,10 +288,14 @@ def test_disabled_debug_does_not_format_queued_rpc_request_on_shutdown(
     queued = threading.Event()
     send = ZeroMqQueue.put_async
 
-    async def observe_send(queue: ZeroMqQueue,
-                           obj: object,
-                           routing_id: bytes | None = None) -> None:
-        await send(queue, obj, routing_id=routing_id)
+    async def observe_send(
+        queue: ZeroMqQueue,
+        obj: object,
+        routing_id: bytes | None = None,
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> None:
+        await send(queue, obj, routing_id=routing_id, before_send=before_send)
         if isinstance(obj, RPCRequest) and obj.method_name == "read_payload":
             queued.set()
 

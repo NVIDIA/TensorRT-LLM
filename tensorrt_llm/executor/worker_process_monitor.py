@@ -85,6 +85,50 @@ def capture_worker_process_identity(rank: int, pid: Optional[int] = None) -> Wor
     )
 
 
+def is_worker_process_monitorable(identity: WorkerProcessIdentity) -> bool:
+    """Return whether ``identity`` can be verified against local ``/proc``."""
+    local_pid_namespace = _read_pid_namespace(os.getpid())
+    return (
+        identity.hostname == socket.gethostname()
+        and identity.pid_namespace is not None
+        and local_pid_namespace is not None
+        and identity.pid_namespace == local_pid_namespace
+        and identity.start_time is not None
+    )
+
+
+def is_worker_process_deferrable(identity: WorkerProcessIdentity) -> bool:
+    """Return whether ``identity`` is eligible for local deferred SHM tracking.
+
+    Unlike ``is_worker_process_monitorable``, a transient failure to read local
+    ``/proc/self/ns/pid`` does not reject an otherwise same-host identity so
+    deferred cleanup records are retained and retried once procfs recovers.
+    """
+    if (
+        identity.hostname != socket.gethostname()
+        or identity.pid_namespace is None
+        or identity.start_time is None
+    ):
+        return False
+    local_pid_namespace = _read_pid_namespace(os.getpid())
+    if local_pid_namespace is not None and identity.pid_namespace != local_pid_namespace:
+        return False
+    return True
+
+
+def is_worker_process_dead(identity: WorkerProcessIdentity) -> bool:
+    """Return True only when ``identity`` is confirmed exited on this host."""
+    if not is_worker_process_monitorable(identity):
+        return False
+    try:
+        process_state = _read_process_state(identity.pid)
+    except (OSError, ValueError):
+        return False
+    return (
+        process_state is None or process_state[0] == "Z" or process_state[1] != identity.start_time
+    )
+
+
 class WorkerProcessMonitor:
     """Monitor locally spawned workers without relying on MPI futures.
 

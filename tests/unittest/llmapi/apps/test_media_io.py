@@ -265,7 +265,7 @@ class TestAudioDecodedSizeLimit:
             loader.load_file(path.as_uri()),
         ):
             assert rate == expected_rate
-            np.testing.assert_array_equal(data, expected, strict=True)
+            np.testing.assert_array_equal(data, expected.astype(np.float32), strict=True)
 
     def test_audio_over_limit_is_rejected(self, tmp_path):
         # Two channels, so LIMIT // 2 + 1 frames is just over the sample limit.
@@ -294,7 +294,7 @@ class TestAudioDecodedSizeLimit:
         data, rate = loader.load_base64("audio/flac", base64.b64encode(encoded).decode())
         assert data.shape == (self.LIMIT // 2, 2)
         assert rate == 16000
-        reserver.assert_called_once_with(self.LIMIT * 8, self.LIMIT * 8)
+        reserver.assert_called_once_with(data.nbytes, data.nbytes)
         reservation.commit.assert_called_once_with(data.nbytes)
         reservation.release.assert_called_once()
         assert audio_reads == [self.LIMIT // 2]
@@ -324,7 +324,7 @@ class TestAudioDecodedSizeLimit:
         data, rate = AudioMediaIO(decoded_memory_reserver=reserver).load_bytes(encoded)
 
         assert rate == expected_rate
-        np.testing.assert_array_equal(data, expected, strict=True)
+        np.testing.assert_array_equal(data, expected.astype(np.float32), strict=True)
         assert audio_reads == [self.LIMIT // 2 + 1]
         assert reserver.call_count == 2  # Bounded read and final concatenation.
         reservation.shrink.assert_called_once_with(data.nbytes)
@@ -332,7 +332,7 @@ class TestAudioDecodedSizeLimit:
 
         unreserved, unreserved_rate = AudioMediaIO().load_bytes(encoded)
         assert unreserved_rate == expected_rate
-        np.testing.assert_array_equal(unreserved, expected, strict=True)
+        np.testing.assert_array_equal(unreserved, data, strict=True)
 
     def test_unknown_length_audio_over_limit_with_reservation(self, audio_reads):
         encoded = _without_frame_count(_flac_bytes(frames=self.LIMIT, channels=2))

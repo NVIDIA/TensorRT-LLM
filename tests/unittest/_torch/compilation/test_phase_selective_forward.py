@@ -262,7 +262,12 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
     warmup._config = SimpleNamespace(
-        max_beam_width=1, max_batch_size=8, max_num_tokens=64, max_seq_len=128
+        max_beam_width=1,
+        max_batch_size=8,
+        max_num_tokens=64,
+        max_seq_len=128,
+        is_spec_decode=False,
+        spec_config=None,
     )
     warmup._warmup_timer = _WarmupTimer(rank=0)
     warmup._agreement = SimpleNamespace(agree_flag=lambda value: value, agree_shapes=lambda s: s)

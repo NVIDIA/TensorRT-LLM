@@ -1239,6 +1239,9 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
                      _frontend_id=0,
                      _wire_session_key=None,
                      request_queue=queue)
+        proxy._request_send_stopped.return_value = False
+        proxy._adapt_legacy_whisper_request.side_effect = (
+            GenerationExecutorProxy._adapt_legacy_whisper_request)
         if case == "strict":
             with pytest.raises(DisaggNotSupportedError,
                                match="context_cancellation_token"):
@@ -1899,7 +1902,7 @@ def _speculative_prompt_embeds_engine(
     ("pipeline_parallel", "pipeline parallelism"),
     ("drafter_without_rows", "MTP drafter that does not read"),
     ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
-    ("v1_target_and_draft", None),
+    pytest.param("v1_target_and_draft", None, marks=pytest.mark.post_merge),
     ("mtp_inside_the_model", "MTP drafter that does not read"),
 ])
 def test_speculative_prompt_embeds_allowlist(case: str,
@@ -1997,7 +2000,9 @@ def test_setup_engine_records_speculative_prompt_embeds_reason(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
-@pytest.mark.parametrize("v2", [True, False], ids=["v2", "v1"])
+@pytest.mark.parametrize(
+    "v2", [True, pytest.param(False, marks=pytest.mark.post_merge)],
+    ids=["v2", "v1"])
 @pytest.mark.parametrize("schedule_style",
                          [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
 def test_prompt_embeds_disaggregated_deployment_checks(
@@ -2059,7 +2064,9 @@ def test_prompt_embeds_generation_first_rejects_candidates(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "v2, connector, keys_rows",
-    [(True, None, True), (False, None, False), (True, object(), False)],
+    [(True, None, True),
+     pytest.param(False, None, False, marks=pytest.mark.post_merge),
+     (True, object(), False)],
     ids=["v2", "v1", "v2_connector"],
 )
 def test_prompt_embeds_cache_salt(v2: bool, connector: object | None,

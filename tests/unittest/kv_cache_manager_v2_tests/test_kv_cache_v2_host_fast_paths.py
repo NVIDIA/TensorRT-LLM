@@ -519,12 +519,19 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     mgr_fifo.update_resources(types.SimpleNamespace(generation_requests=[s1]))
     assert kv_ov.capacity == 112 and mgr_fifo._disagg_prealloc_credit[9] == 4
 
-    # Prealloc cap must never shrink base_target when base_target already exceeds max_cap.
+    # base_target holds no draft tokens, as the first decode step reserves its own, so a prompt
+    # near max_seq_len still takes the one token of credit left below max_cap.
     kv_near_max = _FakeKvCache(capacity=0, history_length=0)
     mgr.kv_cache_map[101] = kv_near_max
     req_near_max = _make_req(101, 511, 511, draft_len=3)
     assert mgr._prepare_disagg_gen_init_cache(req_near_max)
-    assert kv_near_max.capacity == 514 and 101 not in mgr._disagg_prealloc_credit
+    assert kv_near_max.capacity == 512 and mgr._disagg_prealloc_credit[101] == 1
+
+    # Prealloc cap must never shrink base_target when base_target already exceeds max_cap.
+    kv_over_cap = _FakeKvCache(capacity=0, history_length=0)
+    mgr.kv_cache_map[102] = kv_over_cap
+    assert mgr._prepare_disagg_gen_init_cache(_make_req(102, 514, 514))
+    assert kv_over_cap.capacity == 514 and 102 not in mgr._disagg_prealloc_credit
 
     # revert_unexecuted_context_chunk must drop prealloc credit and release extra capacity.
     kv_ctx = _FakeKvCache(capacity=0, history_length=0)
@@ -749,8 +756,8 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         assert mgr.try_allocate_generation(req_a)
     assert kv_a.num_blocks == 9 and pool["used"] == total_slots
 
-    # Even when base_target includes draft tokens that would push base_target + (max_new_tokens - 1)
-    # past limit * _ledger_tokens_per_block, preallocation is capped at the completion bound.
+    # A request that drafts preallocates no draft tokens, so base_target + (max_new_tokens - 1)
+    # stays within the completion bound.
     pool["used"] = 0
     mgr._disagg_completion_limits.clear()
     mgr.kv_cache_map.clear()
@@ -764,8 +771,8 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
         mgr._disagg_generation_limit(req_c, 32) == 2
     )  # ceil((32 + 31 + 1) / 32) == 2 -> 64 tokens
     assert mgr._prepare_disagg_gen_init_cache(req_c)
-    assert kv_c.capacity == 64 and kv_c.num_blocks == 2
-    assert mgr._disagg_prealloc_credit[3] == 29
+    assert kv_c.capacity == 62 and kv_c.num_blocks == 2
+    assert mgr._disagg_prealloc_credit[3] == 30
 
 
 @pytest.mark.cpu_only

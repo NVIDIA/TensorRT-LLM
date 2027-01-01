@@ -3,10 +3,13 @@
 
 """Native control ordering tests with CUDA and model work kept at the boundary."""
 
+import socket
 import threading
 import time
+from array import array
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import make_dataclass
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -562,6 +565,293 @@ def _native_control(protected_engine):
 @pytest.fixture
 def native_control(protected_engine):
     return _native_control(protected_engine)
+
+
+_TP1_PREPARE_ERRORS = {
+    "negative_history": "invalid history length",
+    "history_over_capacity": "invalid history length",
+    "zero_beams": "invalid beam width",
+    "too_many_beams": "invalid beam width",
+    "wrong_block_count": "invalid block count",
+    "negative_row": "row -1) has an out-of-range scheduler row",
+    "row_at_limit": "row 4) has an out-of-range scheduler row",
+    "duplicate_row": "owner 43 (row 0) shares a scheduler row",
+    "missing_live_page": "group 0, beam 0: missing live page at block 0",
+}
+
+
+@pytest.mark.parametrize(
+    "change,error",
+    [
+        *_TP1_PREPARE_ERRORS.items(),
+        ("unused_tail", None),
+        ("missing_backing", "backing"),
+        ("orphan_row", "owners do not match"),
+        ("unexpected_owner", "owners do not match"),
+        ("user_owner", "user KV owner: 42"),
+        ("swapped_rows", "resident storage"),
+        ("wrong_owner", "owner 42 (row 0) has cache ID 41"),
+        ("suspended", "owner 42 (row 0) is inactive"),
+        ("committed_prefix", "owner 42 (row 0) has committed tokens"),
+        ("batch_member", "Batch-owned page table"),
+        ("evictable_prefix", "evictable"),
+        ("stale_table", "page table"),
+        ("stale_host_row", "page table"),
+        ("expired_window_page", None),
+        ("scaled_guard", None),
+        ("wrong_guard", "guard"),
+        ("moved_page", "resident storage"),
+        ("leaked_page", "resident storage"),
+        ("validation_end", "Validation left stale owners"),
+        ("activation_prepare", "Activation lacks current protected runtime evidence"),
+        ("unchanged", None),
+    ],
+)
+def test_resident_tp1_restore_gates_admission(
+    native_control: NativeCheckpoint,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    error: str | None,
+) -> None:
+    """Exercise real rank restore and admission with native KV/CUDA reads at the boundary."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _GUARD_PAGE_REQUEST_ID
+
+    control = native_control
+    engine = control.engine
+    queue = engine.executor_request_queue
+    control._host = socket.gethostname()
+    control._device_uuid = "test-gpu"
+    engine.device_id = 0
+    engine.control_action = MagicMock()
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+    monkeypatch.setattr("torch.cuda.set_device", lambda device: None)
+    monkeypatch.setattr(
+        "torch.cuda.get_device_properties", lambda device: SimpleNamespace(uuid="test-gpu")
+    )
+    control._check_profile = MagicMock()
+    engine.active_requests, engine.waiting_queue, engine.previous_batch = [], [], None
+    engine._has_pending_connector_transfers = lambda: False
+    engine.model_engine = MagicMock()
+    engine.resource_manager = MagicMock()
+    engine.llm_args = SimpleNamespace(kv_cache_config=SimpleNamespace(max_gpu_total_bytes=128))
+    runner = MagicMock()
+    guard = change in ("scaled_guard", "wrong_guard")
+    owner = _GUARD_PAGE_REQUEST_ID if guard else 42
+    runner.retiring_padding_ids.return_value = set() if guard else {owner}
+    control._resident_decoder = lambda: SimpleNamespace(
+        cuda_graph_runner=runner, _buffers=make_dataclass("Buffers", [])()
+    )
+    manager = engine.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
+    manager.layer_offsets = {3: 0} if guard else {}
+    manager.guard_page_index.return_value = 6
+    manager.get_batch_cache_indices.return_value = [[6]]
+    manager.get_buffers.return_value = SimpleNamespace(
+        data_ptr=lambda: 123, shape=(8,), stride=lambda: (1,)
+    )
+    manager.tokens_per_block = 16
+    manager.max_beam_width = 1
+    manager.num_pools = 1
+    manager.impl = MagicMock()
+    manager.impl.get_num_bytes.return_value = 128
+    manager.impl.is_memory_ready.return_value = True
+    manager.impl.is_stats_excluded.return_value = True
+    pool = SimpleNamespace(total=8, free=7, evictable=0)
+    manager.get_storage_statistics.return_value = [pool]
+    manager.index_mapper = MagicMock()
+    manager.index_mapper.size.return_value = 1
+    rows = {owner: 0}
+    manager.index_mapper.get_index.side_effect = rows.__getitem__
+    manager.index_mapper.num_free_slots.return_value = 3
+    slot = -1 if change in ("missing_live_page", "expired_window_page") else 3
+    manager._stale_block_range.return_value = (0, int(change == "expired_window_page"))
+    owned, table, host_row = [slot], [slot, -1], array("i", [slot, -1])
+    manager.host_kv_cache_block_offsets = {(0, 0, 0): host_row}
+    cache = SimpleNamespace(
+        id=owner,
+        batch_row=None,
+        is_active=True,
+        num_committed_tokens=0,
+        capacity=1,
+        history_length=1,
+        num_blocks=1,
+        beam_width=1,
+        get_aggregated_page_indices=lambda group, beam: owned,
+        get_base_page_indices=lambda group, beam: table,
+    )
+    manager.kv_cache_map = {owner: cache}
+    if change in ("swapped_rows", "duplicate_row"):
+        rows[43] = 1
+        runner.retiring_padding_ids.return_value = set(rows)
+        manager.index_mapper.size.return_value = 2
+        manager.index_mapper.num_free_slots.return_value = 2
+        other = SimpleNamespace(**vars(cache))
+        other.id = 43
+        other.get_aggregated_page_indices = lambda group, beam: [4]
+        other.get_base_page_indices = lambda group, beam: [4, -1]
+        manager.kv_cache_map[other.id] = other
+        manager.host_kv_cache_block_offsets[0, 1, 0] = array("i", [4, -1])
+        pool.free -= 1
+    # Reject malformed source state before it can become the comparison baseline.
+    if change == "negative_history":
+        cache.history_length = -1
+    elif change == "history_over_capacity":
+        cache.history_length = cache.capacity + 1
+    elif change == "zero_beams":
+        cache.beam_width = 0
+    elif change == "too_many_beams":
+        cache.beam_width = manager.max_beam_width + 1
+    elif change == "wrong_block_count":
+        cache.num_blocks += 1
+    elif change == "negative_row":
+        rows[owner] = -1
+    elif change == "row_at_limit":
+        rows[owner] = 4
+    elif change == "duplicate_row":
+        rows[43] = rows[owner]
+    control.profile = CheckpointProfile(profile_digest="a" * 64, cohort_digest="b" * 64, ranks=[0])
+    queue.open_checkpoint_admission("source")
+    assert queue.can_enqueue_request()
+    control.session_id = None
+    control._parked = None
+    control._baseline = None
+    source = CheckpointContext(
+        protocol_version=1,
+        operation_id="prepare",
+        session_id="source",
+        session_kind="source",
+        template_id="template",
+        profile_digest=control.profile.profile_digest,
+        cohort_digest=control.profile.cohort_digest,
+        expected_state_version=0,
+        time_budget_seconds=60,
+    )
+    prepared = control._run_message(
+        {
+            "step": CheckpointStep.PREPARE.value,
+            "context": source.model_dump(),
+            "remaining_seconds": source.time_budget_seconds,
+        }
+    )
+    assert not queue.can_enqueue_request()
+    if change in _TP1_PREPARE_ERRORS:
+        assert error is not None and error in (prepared["error"] or "")
+        assert control._baseline is None
+        assert queue.admission_state is RequestAdmissionState.FAILED
+        return
+    assert prepared["error"] is None
+    assert control._phase is CheckpointStep.PREPARE
+    if change == "unused_tail":
+        table[1] = 5
+    elif change == "missing_backing":
+        manager.impl.is_memory_ready.return_value = False
+        manager.impl.is_stats_excluded.reset_mock()
+    elif change == "orphan_row":
+        manager.index_mapper.size.return_value += 1
+    elif change == "unexpected_owner":
+        manager.kv_cache_map[43] = SimpleNamespace(num_committed_tokens=0)
+    elif change == "user_owner":
+        manager.impl.is_stats_excluded.return_value = False
+    elif change == "swapped_rows":
+        # Keep both page tables valid. Only the retained owner-to-row mapping changes.
+        rows[owner], rows[43] = rows[43], rows[owner]
+        offsets = manager.host_kv_cache_block_offsets
+        offsets[0, 0, 0], offsets[0, 1, 0] = offsets[0, 1, 0], offsets[0, 0, 0]
+    elif change == "wrong_owner":
+        cache.id = 41
+    elif change == "suspended":
+        cache.is_active = False
+    elif change == "committed_prefix":
+        cache.num_committed_tokens = 1
+    elif change == "batch_member":
+        cache.batch_row = 0
+    elif change == "evictable_prefix":
+        pool.evictable = 1
+    elif change == "stale_table":
+        table[0] = 4
+    elif change == "stale_host_row":
+        host_row[0] = 4
+    elif change == "moved_page":
+        owned[0] = table[0] = host_row[0] = 4
+    elif change == "wrong_guard":
+        manager.guard_page_index.return_value = 7
+    elif change == "leaked_page":
+        pool.free -= 1
+    else:
+        assert change in (
+            "expired_window_page",
+            "scaled_guard",
+            "validation_end",
+            "activation_prepare",
+            "unchanged",
+        )
+    ctx = source.model_copy(
+        update={
+            "operation_id": "restore",
+            "session_id": "destination",
+            "session_kind": "restore",
+            "expected_state_version": 1,
+        }
+    )
+    message = {
+        "step": CheckpointStep.RESTORE.value,
+        "context": ctx.model_dump(),
+        "remaining_seconds": ctx.time_budget_seconds,
+        "source_session_id": source.session_id,
+    }
+    if change == "scaled_guard":
+        manager.get_batch_cache_indices.reset_mock()
+    reply = control._run_message(message)
+    assert not queue.can_enqueue_request()
+    if change == "missing_backing":
+        manager.impl.is_stats_excluded.assert_not_called()
+    if change == "scaled_guard":
+        manager.get_batch_cache_indices.assert_called_once_with(
+            [_GUARD_PAGE_REQUEST_ID], layer_idx=3
+        )
+    if change in ("validation_end", "activation_prepare", "unchanged"):
+        assert reply["error"] is None
+        assert control._phase is CheckpointStep.RESTORE
+        reply = _validate_resident_tp1(control, ctx, pool, change)
+        if change == "unchanged":
+            assert reply["error"] is None
+            assert queue.can_enqueue_request()
+            return
+    if error is None:
+        assert reply["error"] is None
+        assert control._phase is CheckpointStep.RESTORE
+    else:
+        assert error in reply["error"]
+        assert queue.admission_state is RequestAdmissionState.FAILED
+        with pytest.raises(RuntimeError):
+            queue.open_checkpoint_admission("destination")
+        assert not queue.can_enqueue_request()
+
+
+def _validate_resident_tp1(
+    control: NativeCheckpoint, ctx: CheckpointContext, pool: SimpleNamespace, change: str
+) -> dict:
+    """Change only pool occupancy at the selected boundary after a successful restore."""
+    queue = control.engine.executor_request_queue
+
+    def run(step: CheckpointStep, **kwargs: str) -> dict:
+        assert not queue.can_enqueue_request()
+        return control._run_message(
+            {
+                "step": step.value,
+                "context": dict(ctx.model_dump(), operation_id=step.value),
+                "remaining_seconds": ctx.time_budget_seconds,
+                **kwargs,
+            }
+        )
+
+    assert run(CheckpointStep.VALIDATION_START, validation_token="probe")["error"] is None
+    control._observe_replay("probe", 1, {}, {})
+    for step in (CheckpointStep.VALIDATION_END, CheckpointStep.ACTIVATION_PREPARE):
+        if change == step.value:
+            pool.free -= 1
+            return run(step)
+        assert run(step)["error"] is None
+    return run(CheckpointStep.ACTIVATION_COMMIT)
 
 
 def test_shutdown_retains_resources_while_command_is_active(native_control) -> None:

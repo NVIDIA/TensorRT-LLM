@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import signal
 from pathlib import Path
+from unittest.mock import Mock, call
 
+import _rank_job
 import pytest
 
 import tensorrt_llm
@@ -43,3 +46,24 @@ def test_rank_job_does_not_shadow_installed_package(tmp_path, monkeypatch, famil
     spec.loader.exec_module(rank_job)
     rank_job.run("package_selection", directory=launcher_dir if family_launcher else None)
     assert Path(result.read_text()).resolve() == installed_package
+
+
+def test_spawn_pg_kills_group_after_rank_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed rank can leave children that hold the launcher's output pipes open."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr("torch.distributed.TCPStore", Mock(return_value=Mock(port=12345)))
+    failed, running = Mock(pid=101), Mock(pid=102)
+    failed.poll.return_value = 13
+    running.poll.return_value = None
+    monkeypatch.setattr(_rank_job.subprocess, "Popen", Mock(side_effect=[failed, running]))
+    killpg = Mock()
+    monkeypatch.setattr(_rank_job.os, "killpg", killpg)
+
+    with pytest.raises(AssertionError, match="rank 0 exited 13"):
+        _rank_job.spawn_pg(__file__, deadline_s=10)
+
+    killpg.assert_has_calls(
+        [call(failed.pid, signal.SIGKILL), call(running.pid, signal.SIGKILL)], any_order=True
+    )
+    failed.wait.assert_called_once_with()
+    running.wait.assert_called_once_with()

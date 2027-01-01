@@ -1066,7 +1066,6 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         py_helix_prompt_tail: list[int]
         py_kv_cache_xfer_bytes: int
         py_kv_reuse_poisoned: bool
-        py_kv_transfer_verified: bool
         py_midchunk_pass_point: int | None
         py_midchunk_snapshot_alignment: int | None
         py_mm_run_metadata: _MmRunMetadata | None
@@ -1218,6 +1217,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set by the transceiver when a received prompt is verified as written.
+        self.py_kv_transfer_verified = False
         # Set when the request's logits held NaN or +inf; it is failing and
         # must not hand off or save its KV.
         self.py_nonfinite_logits = False

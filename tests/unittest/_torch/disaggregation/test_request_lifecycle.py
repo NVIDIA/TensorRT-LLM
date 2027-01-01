@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Response publication and allocation lifetime across independent transfer owners."""
 
+__extra_import_path__ = ["."]
+
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
 from typing import NamedTuple
@@ -21,6 +23,7 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
 )
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
+    ExecutorRequestQueue,
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -95,6 +98,19 @@ def _request() -> LlmRequest:
     return executor_request_to_llm_request(
         1, trtllm.Request(input_token_ids=[1, 2], max_tokens=8), [], False
     )
+
+
+def _reserve_route_id(executor: PyExecutor, request_id: int) -> None:
+    """Use the real admission reservation before testing route retirement."""
+    queue = ExecutorRequestQueue(executor.dist, 8, False, 0.0)
+    assert (
+        queue.enqueue_request(
+            trtllm.Request(input_token_ids=[1, 2], max_tokens=8, disagg_request_id=request_id)
+        )
+        == request_id
+    )
+    assert queue.request_queue.get_nowait().id == request_id
+    executor.executor_request_queue = queue
 
 
 @pytest.mark.parametrize("first_owner", ["connector", "transceiver"])
@@ -367,6 +383,8 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
     handlers = []
     for rank, ((executor, mocks), request) in enumerate(zip(ranks, requests)):
         executor.dist = dist(rank)
+        if rank == 0:
+            _reserve_route_id(executor, request.py_request_id)
         handler = DisaggPPTerminationHandler(executor.dist, executor._on_disagg_pp_termination)
         handlers.append(handler)
         executor._disagg_pp_termination_handler = handler
@@ -428,6 +446,7 @@ def test_failed_preemption_victim_terminates_after_connector_save(attention_dp: 
     executor._kv_connector_failed = False
     request = _request()
     request_id = request.py_request_id
+    _reserve_route_id(executor, request_id)
     executor.active_requests = [request]
     executor._fatal_error = None
     executor._wait_for_model_engine_input_copy = Mock()

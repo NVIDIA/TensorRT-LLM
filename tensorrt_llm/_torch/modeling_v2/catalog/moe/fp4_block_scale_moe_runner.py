@@ -32,7 +32,8 @@ ACT_TYPE_SWIGLU = 0
 #: tep4 cells 1..32768, the dep4 cells the gathered 32769..131072; and the
 #: tp4 and tp8 cells 1..32768 at theirs (H 6144 / I 1536 and 768 / all 128
 #: experts local / top-4); and the tep8 cells 1..32768 and the dep8 cells 1..32768 gathered
-#: tokens per call at 16-wide windows.
+#: tokens per call at 16-wide windows. MoE TP2 x EP2 covers 1..32768 tokens
+#: at a 3072-wide intermediate and 64 local experts.
 MAX_CERTIFIED_TOKENS = 8192
 
 #: The 16 e2m1 code points in code order: sign bit 3, exponent bits 2:1,
@@ -119,7 +120,8 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     Mistral Large 4's tp4 and tp8 deployments split the experts' width instead: one
     call per rank over all 128 experts, each cut to that rank's 1536-wide
     (tp4) or 768-wide (tp8) slice of its intermediate, and the ranks' outputs
-    sum to the layer.
+    sum to the layer. The default target also combines MoE TP2 and EP2. Each rank
+    processes a 3072-wide slice of 64 experts at offset 0 or 64.
 
     With `do_finalize=True` the result is a one-element list holding the
     combined `[T, H]` bf16 rows, or an empty tensor when `output` was given.
@@ -685,11 +687,10 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     offset, and the windows' partials were summed in one process, in fp32 and
     as a bf16 running sum in rank order. How the dep4 and dep8 combines sum
     them is `comm/reducescatter`'s; how the tep8 deployment's does,
-    `comm/cute_dsl_allreduce_add_rmsnorm`'s. At tp4 and tp8: more than 32768
-    tokens, graph batches past 16, a width slice other than 1536 and 768
-    (moe_tensor_parallel_size other than 4 and 8), and the four or eight width
-    slices in as many processes -- they were summed in one process, as the
-    windows were.
+    `comm/cute_dsl_allreduce_add_rmsnorm`'s. With expert tensor parallelism,
+    the tests cover widths of 1536 (TP4), 768 (TP8) and 3072 (MoE TP2 x EP2)
+    up to 32768 tokens. The tests sum the width slices in one process.
+    TP4 and TP8 graph batches stop at 16. The MoE TP2 x EP2 cells run eager.
     """
 
     def __call__(
