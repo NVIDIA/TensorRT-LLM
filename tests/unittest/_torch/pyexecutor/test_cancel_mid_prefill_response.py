@@ -163,14 +163,21 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
         assert "no result" in handle.call_args.args[0] and not executor._held_transfer_failures()
 
 
-@pytest.mark.parametrize(("in_flight", "saves"), [(True, False), (False, False), (False, True)])
-def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight, saves):
+@pytest.mark.parametrize(
+    ("in_flight", "moves", "saves"),
+    [(True, False, False), (True, True, False), (False, True, False), (False, True, True)],
+)
+def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight, moves, saves):
     """With a send in flight, the send is cancelled and the failure parked with the state and
-    pages untouched; with none, the request completes with an error response and its pages go
-    to the connector first: a save it takes holds them until it ends, else the request retires."""
+    pages untouched, unless a KV-moving connector is attached: a later retirement would skip its
+    save handoff, so the error propagates. With none, the request completes with an error
+    response and its pages go to the connector first: a save it takes holds them until it ends,
+    else the request retires."""
     executor, enqueued = _executor()
     executor.enable_attention_dp = True
-    executor.kv_connector_manager.request_finished.return_value = saves
+    connector = executor.kv_connector_manager
+    connector.capacity_only = not moves
+    connector.request_finished.return_value = saves
     request = _ctx_only_request(streaming=True)
     tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
     other = LlmRequest(request_id=12, is_streaming=True, **tokens)
@@ -189,13 +196,20 @@ def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight, save
     monkeypatch.setattr(executor, "_create_request_response", create)
     state = request.state
 
+    if in_flight and moves:
+        with pytest.raises(RuntimeError, match="no result"):
+            executor._handle_responses()
+        assert (cancelled, enqueued, request.state) == ([], [], state)
+        connector.request_finished.assert_not_called()
+        terminate.assert_not_called()
+        return
+
     executor._handle_responses()
 
     assert cancelled == ([request] if in_flight else [])
     assert [rid for rid, _ in enqueued] == ([] if in_flight else [11]) + [12]
     assert executor.active_requests == ([request, other] if in_flight else [other])
     executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
-    connector = executor.kv_connector_manager
     assert connector.request_finished.called is not in_flight
     if saves:
         # Dropped from the active set without a free; the pages are released only when

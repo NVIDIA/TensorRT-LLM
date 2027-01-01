@@ -17944,10 +17944,16 @@ class PyExecutor:
         cannot retire it alone without their batches diverging. A sequence
         group (n > 1) keeps the group-aware error path, and a device error
         (an AcceleratorError, or a message that classifies as fatal) is never
-        absorbed, since it poisons every later step.
+        absorbed, since it poisons every later step. Neither is a failure of an
+        unfinished request whose pages an unpinned transfer still uses while a
+        KV-moving connector is attached: retiring it later would skip the
+        connector's save handoff.
         """
         accelerator_error = getattr(torch, "AcceleratorError", None)
         dist = getattr(self, "dist", None)
+        if (not request.is_finished and self._kv_connector_moves_kv
+                and self._transfer_owns_request_blocks(request)):
+            return False
         return (bool(getattr(self, "enable_attention_dp", False))
                 and getattr(dist, "cp_size", 1) == 1
                 and getattr(dist, "pp_size", 1) == 1 and not request.is_child
