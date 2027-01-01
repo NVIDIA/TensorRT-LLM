@@ -329,6 +329,19 @@ def test_resolve_disk_host_reserve_modes_and_disable_reasons(
     # Explicit float -> forwarded as-is without auto-calibration params.
     assert resolve_disk_host_reserve(0.15, **base_args) == (0.15, None, None)
 
+    # Explicit float is disabled with a reason under lock-step, draft, or zero host quota.
+    for override in (
+        {"lock_step_disk_io": True},
+        {"is_draft": True},
+        {"host_quota_bytes": 0},
+    ):
+        disabled_frac, disabled_params, disable_reason = resolve_disk_host_reserve(
+            0.15, **{**base_args, **override}
+        )
+        assert disabled_frac == 0.0
+        assert disabled_params is None
+        assert disable_reason is not None
+
     # "auto" -> derives initial parameters and enables headroom gating.
     frac, params, reason = resolve_disk_host_reserve("auto", **base_args)
     assert reason is None
@@ -512,6 +525,21 @@ def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
     assert mgr_budget_full.snapshot_calls == 0
     assert mgr_budget_full.disk_estimate_calls == 0
 
+    # 4b. Remaining byte budget check after headroom passes: rejects overflow, admits at equality.
+    mgr_budget_overflow = _ManagerFixture(
+        calib, held_bytes=17 * _GIB, byte_budget=20 * _GIB, disk_onboard_bytes=4 * _GIB
+    )
+    assert mgr_budget_overflow.can_fit_context_onboard_bytes(req) is False
+    assert mgr_budget_overflow.snapshot_calls == 1
+    assert mgr_budget_overflow.disk_estimate_calls == 1
+
+    mgr_budget_exact = _ManagerFixture(
+        calib, held_bytes=16 * _GIB, byte_budget=20 * _GIB, disk_onboard_bytes=4 * _GIB
+    )
+    assert mgr_budget_exact.can_fit_context_onboard_bytes(req) is True
+    assert mgr_budget_exact.snapshot_calls == 1
+    assert mgr_budget_exact.disk_estimate_calls == 1
+
     # 5. Long prompt with small disk-resident prefix: uses disk-only host bytes, avoiding starvation.
     mgr_long_prompt = _ManagerFixture(
         calib,
@@ -543,6 +571,11 @@ def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
     )
     assert mgr_first.can_fit_context_onboard_bytes(req) is True
     assert mgr_first.snapshot_calls == 0
+
+    # An inflight onboard with empty ready queue blocks the first-onboard bypass.
+    mgr_first._context_onboards[0] = object()
+    assert mgr_first.can_fit_context_onboard_bytes(req) is False
+    assert mgr_first.snapshot_calls == 1
 
     # 8. Legacy paths (auto-calib off, write-through, lock-step, explicit budget, static env override).
     for fixture in (
