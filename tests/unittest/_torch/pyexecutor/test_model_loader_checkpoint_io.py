@@ -214,6 +214,51 @@ def test_hf_subclass_disk_loads_report_final_policy(
         assert "checkpoint_format='HF'" in fallback_reason
 
 
+@pytest.mark.parametrize("requested", ["auto", "prefetch", "read_ahead"])
+def test_explicit_mx_loader_disk_fallback_skips_local_collectives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str
+) -> None:
+    # An explicit MX loader leaves checkpoint_format unset. A rank that falls
+    # back to the disk must not start collectives of the local ranks, because
+    # its peers can receive the weights from MX and not join them.
+    monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(weight_loader_module, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(
+        weight_loader_module,
+        "local_mpi_comm",
+        MagicMock(side_effect=AssertionError("a disk fallback must not use MPI")),
+    )
+    save_file({"model.weight": torch.ones(2)}, str(tmp_path / "model.safetensors"))
+    mx_loader = MXCheckpointLoader(mx_server_url="http://mx.invalid")
+    checkpoint_loader = construct_checkpoint_loader(mx_loader, None, checkpoint_io_policy=requested)
+    call_load_weights = _record_weight_copies(monkeypatch, [])
+
+    # The load gives no MX source identity, so the MX loader reads the disk.
+    checkpoint_io_policy = _load_checkpoint_into_model(
+        checkpoint_loader,
+        str(tmp_path),
+        model=SimpleNamespace(load_weights=object()),
+        is_draft_model=False,
+        mapping=Mapping(),
+        weight_mapper=None,
+        extra_load_weights_kwargs=None,
+        metrics={},
+    )
+
+    assert checkpoint_loader is mx_loader
+    assert "model.weight" in call_load_weights.call_args.args[1]
+    assert checkpoint_io_policy is not None
+    fallback_reason = checkpoint_io_policy["fallback_reason"]
+    assert checkpoint_io_policy == {
+        "requested": requested,
+        "selected": "native",
+        "activated": False,
+        "effective": "native",
+        "fallback_reason": fallback_reason,
+    }
+    assert "checkpoint_format='MX' reads with native I/O" in fallback_reason
+
+
 @pytest.mark.parametrize("loader_kind", ["unfinalized", "custom", "mx", "preloaded"])
 def test_unobserved_checkpoint_policy_is_not_reported_as_native(loader_kind: str) -> None:
     if loader_kind == "custom":

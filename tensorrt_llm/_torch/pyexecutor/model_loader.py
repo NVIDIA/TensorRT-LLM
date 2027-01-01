@@ -675,17 +675,21 @@ def _checkpoint_io_incompatibility_reason(
 
 
 def _disk_readers_differ_reason(
+    checkpoint_loader: Optional[BaseCheckpointLoader],
     checkpoint_format: CheckpointFormat | str | None,
     load_format: LoadFormat,
 ) -> Optional[str]:
     """Return why some ranks of a load can skip the checkpoint files, if any.
 
     The ranks of a node run collectives in ``prefetch`` and ``read_ahead``. A
-    rank that does not read the checkpoint files does not join them.
+    rank that does not read the checkpoint files does not join them. An
+    explicit checkpoint loader sets the checkpoint format of the load.
     """
     if load_format == LoadFormat.GMS:
         return ("load_format='GMS' reads with native I/O: "
                 "GMS readers do not read the checkpoint files")
+    if checkpoint_loader is not None:
+        checkpoint_format = checkpoint_loader.checkpoint_format
     if checkpoint_format == CheckpointFormat.MX:
         return ("checkpoint_format='MX' reads with native I/O: "
                 "ranks that receive the weights from MX peers do not read "
@@ -725,7 +729,8 @@ def _resolve_checkpoint_io_policy(
         return requested_policy, None
 
     if requested_policy != CheckpointIOPolicy.MODEL_STREAMER:
-        reason = _disk_readers_differ_reason(checkpoint_format, load_format)
+        reason = _disk_readers_differ_reason(checkpoint_loader,
+                                             checkpoint_format, load_format)
         if reason is not None:
             _log_checkpoint_io_fallback(requested_policy,
                                         CheckpointIOPolicy.NATIVE, reason)

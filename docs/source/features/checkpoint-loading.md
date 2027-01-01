@@ -458,10 +458,10 @@ options to speed up weight loading via efficient streaming from storage.
   [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
   [Model Streamer](#model-streamer) for more details.
 
-GMS loads (`load_format='GMS'`) and MX checkpoints (`checkpoint_format='MX'`)
-use `native` for `auto`, `prefetch` and `read_ahead`. In these loads, some ranks
-do not read the checkpoint files, so they cannot join the collectives of
-`prefetch` and `read_ahead`.
+GMS loads (`load_format='GMS'`) and MX loads (`checkpoint_format='MX'` or an
+explicit `MXCheckpointLoader`) use `native` for `auto`, `prefetch` and
+`read_ahead`. In these loads, some ranks do not read the checkpoint files, so
+they cannot join the collectives of `prefetch` and `read_ahead`.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 `read_ahead`, the following must all be true:
