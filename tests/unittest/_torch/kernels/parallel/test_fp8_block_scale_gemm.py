@@ -426,6 +426,73 @@ def test_fp8_block_scale_bmm(m, k, n, num_groups):
 
 
 @pytest.mark.skipif(
+    getSMVersion() != 89,
+    reason="The test exercises SM89 dispatch tiers only. Current SM is %d." %
+    getSMVersion(),
+)
+@pytest.mark.parametrize(
+    "m, k, n",
+    [
+        # Small-M / single-K-tile (32x128@S3 tier)
+        (1, 128, 128),
+        # Unaligned M and partial N block (n % 128 != 0)
+        (137, 512, 2112),
+        # Single-wave TileM=64 (64x128@S3 tier on 128-SM Ada)
+        (256, 4096, 4096),
+        # Unaligned M with single K-tile (64x128@S2 tier on 128-SM Ada, K=128)
+        (500, 128, 4096),
+        # Multi-wave TileM=64 prefill (64x128@S2 tier)
+        (1024, 4096, 4096),
+    ],
+)
+def test_fp8_block_scale_gemm_sm89_dispatch_tiers(m, k, n):
+    a, b = _make_bf16_gemm_inputs(m, n, k, seed=0)
+    act_a_fp8, act_a_sf = torch.ops.trtllm.fp8_quantize_1x128(a)
+    act_b_fp8, act_b_sf = per_block_cast_to_fp8(b)
+
+    output_expected = a.float() @ b.float().t()
+    output = torch.ops.trtllm.fp8_block_scaling_gemm(act_a_fp8, act_b_fp8,
+                                                     act_a_sf, act_b_sf)
+    _assert_fp8_close(output, output_expected, max_diff=1e-3)
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 89,
+    reason="The test exercises SM89 BMM dispatch tiers only. Current SM is %d."
+    % getSMVersion(),
+)
+@pytest.mark.parametrize(
+    "num_groups, m, k, n",
+    [
+        # Small-M / single-K-tile (32x128@S3 tier)
+        (4, 17, 128, 256),
+        # Unaligned M across multiple groups
+        (8, 137, 512, 384),
+        # Single-wave TileM=64 (64x128@S3 tier on 128-SM Ada)
+        (32, 64, 512, 512),
+        # High-wave batched shapes (64x128@S2 tier, including K=128 MLA shape)
+        (16, 256, 512, 512),
+        (128, 64, 128, 512),
+    ],
+)
+def test_fp8_block_scale_bmm_sm89_dispatch_tiers(num_groups, m, k, n):
+    a, b, a_fp8, a_scales, b_fp8, b_scales = _make_fp8_bmm_inputs(num_groups,
+                                                                  m,
+                                                                  n,
+                                                                  k,
+                                                                  seed=0)
+
+    output_expected = torch.einsum("mgk,gnk->gmn", a.float(), b.float())
+    output = torch.empty((num_groups, m, n),
+                         device="cuda",
+                         dtype=torch.bfloat16)
+
+    torch.ops.trtllm.fp8_block_scaling_bmm_out(a_fp8, b_fp8, a_scales, b_scales,
+                                               output)
+    _assert_fp8_close(output, output_expected, max_diff=1e-3)
+
+
+@pytest.mark.skipif(
     not isSM120Family(),
     reason="The test is for SM120 only. Current SM is %d." % getSMVersion(),
 )
