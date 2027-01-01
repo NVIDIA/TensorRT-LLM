@@ -48,8 +48,8 @@ class PrefixWaitPlanner:
     units of the prompt, seeded with the request's reuse scope. Multimodal
     prompts are left out: their placeholder tokens do not identify the content.
     Decisions depend only on the requests and the cache manager's reuse tree,
-    and each rank schedules once per executor iteration, so ranks that schedule
-    the same requests take the same decisions and spend the same wait budget.
+    so ranks that run the same scheduling passes take the same decisions and
+    spend the same wait budget.
 
     Owned by :class:`KVCacheV2Scheduler`, which calls :meth:`plan` once per
     pass and :meth:`add_owner` for each context request it admits.

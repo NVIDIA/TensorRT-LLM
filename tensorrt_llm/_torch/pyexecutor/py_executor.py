@@ -8299,7 +8299,7 @@ class PyExecutor:
         if self._can_refetch_arrived_requests(
                 has_context_work=bool(new_requests)):
             new_requests.extend(
-                self._fetch_and_activate_new_requests(wait_for_batch=False))
+                self._fetch_and_activate_requests(wait_for_batch=False))
 
         self._handle_control_request()
 
@@ -8424,6 +8424,8 @@ class PyExecutor:
                 and not scheduled_batch.paused_requests
                 and not scheduled_batch.recompute_paused_requests
                 and not scheduled_batch.encoder_requests
+                and not any(req.py_mm_encoder_state is not None
+                            for req in self.active_requests)
                 and self._can_refetch_arrived_requests(has_context_work=True)):
             scheduled_batch = self._refetch_and_reschedule_context_batch(
                 scheduled_batch,
@@ -8562,8 +8564,7 @@ class PyExecutor:
         # Fetch first so arrivals that activate nothing (e.g. deferred encoder
         # items, n>1 head-of-line blocks, or invalid requests) keep the first
         # schedule without reverting KV growth.
-        extra_requests = self._fetch_and_activate_new_requests(
-            wait_for_batch=False)
+        extra_requests = self._fetch_and_activate_requests(wait_for_batch=False)
         if not extra_requests:
             return scheduled_batch
         self._revert_unexecuted_alloc(scheduled_batch)
@@ -8571,10 +8572,10 @@ class PyExecutor:
          self._num_reverted_ctx_tokens) = scheduling_counters
         if v2_scheduler is not None and pass_clocks is not None:
             v2_scheduler.restore_pass_clocks(pass_clocks)
-        # Gate conditions exclude disagg, encoder, drafter, CP/DP, and active
-        # generation rows, so control handling (deferred to the next step
-        # boundary before draft-token setup), disagg polls, and draft setup are
-        # skipped here.
+        # Gate conditions exclude disagg, encoder/VLM multimodal items, drafter,
+        # CP/DP, and active generation rows, so control handling (deferred to
+        # the next step boundary before draft-token setup), disagg polls, and
+        # draft setup are skipped here.
         if self.enable_iter_perf_stats:
             self._pending_num_new_active_requests += len(extra_requests)
             if iter_stats is not None:
@@ -13855,10 +13856,17 @@ class PyExecutor:
                                 charge_budget=False)
             return True
 
-    def _fetch_and_activate_new_requests(self,
-                                         *,
-                                         wait_for_batch: bool = True
-                                         ) -> list[LlmRequest]:
+    def _fetch_and_activate_new_requests(self) -> list[LlmRequest]:
+        """Fetch and activate new requests using the default batch-wait setting."""
+        # Keep the 0-arg signature intact for wrappers that patch this method
+        # (e.g. model-specific PP teardown hooks).
+        return PyExecutor._fetch_and_activate_requests(self,
+                                                       wait_for_batch=True)
+
+    def _fetch_and_activate_requests(self,
+                                     *,
+                                     wait_for_batch: bool = True
+                                     ) -> list[LlmRequest]:
         # Children of failed parents, by identity; they follow their parent.
         failed_children = set()
         new_requests_cur_rank = self._fetch_new_requests(

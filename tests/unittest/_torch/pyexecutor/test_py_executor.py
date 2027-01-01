@@ -9753,6 +9753,8 @@ def test_prepare_and_schedule_batch_refetch_skips_extra_batch_wait(
         return orig_validate(req, failed_children)
 
     ex._respond_if_invalid = enqueue_before_schedule
+    # Keep compatibility with 0-arg class wrappers patching _fetch_and_activate_new_requests.
+    ex._fetch_and_activate_new_requests = lambda: PyExecutor._fetch_and_activate_new_requests(ex)
 
     batch, iter_stats = ex._prepare_and_schedule_batch()
     ex._take_pending_new_active_requests(iter_stats)
@@ -9963,12 +9965,13 @@ def test_prepare_and_schedule_batch_refetch_restores_prefix_wait_passes() -> Non
 
 
 @pytest.mark.parametrize(
-    "special_field", ["paused_requests", "recompute_paused_requests", "encoder_requests"]
+    "special_field",
+    ["paused_requests", "recompute_paused_requests", "encoder_requests", "mm_encoder_state"],
 )
 def test_prepare_and_schedule_batch_skips_post_schedule_refetch_for_special_batches(
     special_field: str,
 ) -> None:
-    """Post-schedule refetch is skipped when the first schedule contains paused or encoder rows."""
+    """Post-schedule refetch is skipped for paused, encoder, or VLM multimodal-encoder batches."""
     ex = _make_refetch_executor(max_num_active_requests=4)
     req1_id = _enqueue_normal_request(ex)
     orig_schedule = ex._schedule
@@ -9979,7 +9982,10 @@ def test_prepare_and_schedule_batch_skips_post_schedule_refetch_for_special_batc
         batch, disagg_init, num_fitting = orig_schedule()
         if injected_id is None:
             injected_id = _enqueue_normal_request(ex)
-            getattr(batch, special_field).append(Mock())
+            if special_field == "mm_encoder_state":
+                ex.active_requests[0].py_mm_encoder_state = Mock()
+            else:
+                getattr(batch, special_field).append(Mock())
         return batch, disagg_init, num_fitting
 
     ex._schedule = schedule_with_special
