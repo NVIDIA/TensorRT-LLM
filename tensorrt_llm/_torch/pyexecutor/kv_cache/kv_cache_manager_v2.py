@@ -11466,8 +11466,10 @@ class KVCacheManagerV2(BaseResourceManager):
         step reserves its own input tokens, drafts included, like every step
         after it, and only that step's unused slots are given back. Returns True on
         success, False if preparation or resize failed (cache is suspended
-        on resize failure), or if the completion bound does not fit beside
-        the admitted requests (cache is freed, not suspended).
+        on resize failure, or freed and the request rewound where no tier
+        below GPU can take it; see `_release_failed_disagg_init`), or if the
+        completion bound does not fit beside the admitted requests (cache is
+        freed, not suspended).
 
         With sparse KV cache offload and no cache tier below the GPU, the
         request is admitted only if the host history pool holds every page its
@@ -11674,7 +11676,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Returns:
             True when the cache was released or a ledger holds the request
-            back; False when a tier below GPU can take the suspended pages.
+            back; False when a tier below GPU can take the suspended pages, or
+            for a draft manager.
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
