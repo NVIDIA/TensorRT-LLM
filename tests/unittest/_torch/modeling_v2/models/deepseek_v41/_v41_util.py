@@ -3,6 +3,9 @@
 """Shared inputs of the deepseek_v41 entry tests (not a test module)."""
 
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import torch
 
@@ -81,6 +84,29 @@ def overlap(got: torch.Tensor, ref: torch.Tensor) -> float:
     """Share of the reference's reachable picks that the op also picked (rows of -1 padded positions)."""
     inter = sum(len(set(g[g >= 0].tolist()) & set(r[r >= 0].tolist())) for g, r in zip(got, ref))
     return inter / max(1, sum(int((r >= 0).sum()) for r in ref))
+
+
+@contextmanager
+def check_packed_topk_scores(picks: torch.Tensor, visible: torch.Tensor) -> Iterator[None]:
+    """Check a single request against the dense packed logits, allowing ties at the cutoff."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
+
+    # The dense pass gathers each tile independently, in query order.
+    with patch.object(kernel, "mask_packed_logits_", wraps=kernel.mask_packed_logits_) as mask:
+        yield
+    first = 0
+    for call in mask.call_args_list:
+        logits, _, starts, lengths = call.args
+        last = first + len(logits)
+        assert (starts == 0).all() and torch.equal(lengths, visible[first:last])
+        # DeepGEMM leaves the suffix past the causal end uninitialized.
+        cols = torch.arange(logits.size(1), device=logits.device)
+        scores = logits.masked_fill(cols[None, :] >= lengths[:, None], -torch.inf)
+        actual = scores.gather(1, picks[first:last].long()).sort(descending=True).values
+        expected = scores.topk(picks.size(1), dim=1).values
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        first = last
+    assert first == len(picks)
 
 
 def check_consumer_picks(picks, q, w, rid, pool, table, ratio, topk, cand_positions, c_len, span):

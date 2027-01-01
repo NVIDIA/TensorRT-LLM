@@ -575,7 +575,6 @@ class TestAttentionConfigQuantValidation:
                     k_channels=16,
                     q_sample_rate=1 / 64,
                     k_sample_rate=1.0,
-                    min_sample_rows=64,
                     ignore=["*.attn"],
                 ),
                 id="all_explicit",
@@ -602,27 +601,16 @@ class TestAttentionConfigQuantValidation:
                     q_channels=16,
                     k_channels=16,
                     basis="separate",
-                    qk_smoothing=True,
                 ),
-                id="mxfp8_separate_smoothing",
+                id="mxfp8_separate",
             ),
             pytest.param(
                 dict(
                     qk_dtype="nvfp4",
                     q_channels=0,
                     k_channels=0,
-                    qk_smoothing=True,
                 ),
-                id="nvfp4_uncompensated_smoothing",
-            ),
-            pytest.param(
-                dict(
-                    qk_dtype="nvfp4",
-                    q_channels=0,
-                    k_channels=0,
-                    qk_smoothing=False,
-                ),
-                id="nvfp4_uncompensated_no_smoothing",
+                id="nvfp4_uncompensated",
             ),
         ],
     )
@@ -721,12 +709,8 @@ class TestAttentionConfigQuantValidation:
         assert (sage.qk_dtype, sage.v_dtype) == (None, "fp8")
         assert (sage.q_block_size, sage.k_block_size) == (None, None)
         assert (sage.smooth_k, sage.smooth_v) == (False, False)
-        assert (deco.qk_dtype, deco.v_dtype, deco.qk_smoothing) == ("nvfp4", "fp8", True)
-        assert (deco.q_channels, deco.k_channels, deco.min_sample_rows) == (
-            None,
-            None,
-            1024,
-        )
+        assert (deco.qk_dtype, deco.v_dtype, deco.basis) == ("nvfp4", "fp8", "shared")
+        assert (deco.q_channels, deco.k_channels) == (None, None)
         assert (deco.q_sample_rate, deco.k_sample_rate) == (1 / 64, 1 / 64)
         assert (vc.qk_dtype, vc.v_dtype, vc.repair_budget) == ("bf16", "fp8", 0.0)
 

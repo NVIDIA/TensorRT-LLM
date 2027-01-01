@@ -256,6 +256,17 @@ def test_optional_modelopt_scales_map_pp_layers_and_default_missing_layers(tmp_p
         native,
         {layer_id: {"key": 131072, "value": 131072} for layer_id in range(3)},
     )
+    assert (
+        len(
+            {
+                table.untyped_storage().data_ptr()
+                for table in (metadata.wide, metadata.integers, metadata.scales)
+            }
+        )
+        == 1
+    )
+    buffers = _codec_state(native).buffers
+    assert buffers.device_bytes == 0 and buffers.host_bytes > 0
     assert metadata.scales[:6].tolist() == [
         [2.0, 0.5, 1.0, 1.0],
         [4.0, 0.25, 1.0, 1.0],
@@ -470,6 +481,45 @@ def test_codec_state_metadata_stays_on_cpu_with_non_cpu_default_device() -> None
         assert tensor.dtype == dtype
         assert tensor.shape == shape
         assert tensor.is_contiguous()
+
+
+def test_nvfp4_lifecycles_share_storage_and_publish_only_on_success() -> None:
+    provider = _manager()
+    state = provider.build_codec_state(
+        _cache_config((0, "attention"), (1, "attention")),
+        runtime_dtype=DataType.BF16,
+        pp_layers=(0, 1),
+        num_kv_heads_per_layer=(1, 1),
+        head_dim_per_layer=(16, 16),
+    )
+    assert state.buffers is None and state.lifecycle_metadata == ()
+    assert not provider.configure(state, [])
+    assert state.buffers is None and state.lifecycle_metadata == ()
+    lifecycles = []
+    for layer in (0, 1):
+        hot = {
+            role: SimpleNamespace(
+                raw_base=(layer * 2 + offset) * 4096, raw_slot_bytes=2048, raw_bytes=2048
+            )
+            for offset, role in enumerate(("key", "value"), 1)
+        }
+        lifecycles.append(SimpleNamespace(layers={layer: hot}))
+    provider.configure(state, lifecycles)
+    buffers, metadata = state.buffers, state.lifecycle_metadata
+    tables = [table for m in metadata for table in (m.wide, m.integers, m.scales)]
+    assert len({table.untyped_storage().data_ptr() for table in tables}) == 1
+    assert len({table.data_ptr() for table in tables}) == 6
+    assert all(not table[2:].any() for table in tables)
+    assert [m.wide[:2, 0].tolist() for m in metadata] == [[4096, 8192], [12288, 16384]]
+
+    saved_tables = [table.clone() for table in tables]
+    lifecycles[0].layers[0]["key"].raw_base = 32768
+    lifecycles[1].layers[1]["key"].raw_base = 0
+    with pytest.raises(ValueError, match="invalid address"):
+        provider.configure(state, lifecycles)
+    assert state.buffers is buffers and state.lifecycle_metadata is metadata
+    for table, saved in zip(tables, saved_tables, strict=True):
+        assert torch.equal(table, saved)
 
 
 def test_provider_rejects_invalid_resolved_hot_buffers() -> None:
@@ -1322,6 +1372,7 @@ def _build_cold_creator(
 ) -> tuple[dict, util_mod.KvCacheCreator]:
     creator = object.__new__(util_mod.KvCacheCreator)
     creator._skip_est = skip_est
+    creator._is_disagg = False
     creator._cold_page_codec_provider = None
     creator._cold_page_codec_provider_built = False
     creator._max_seq_len = 1024

@@ -243,6 +243,7 @@ def test_reuse_shares_plain_prefix(llm: LLM, table: torch.Tensor) -> None:
     assert again.cached_tokens > first_embed
 
 
+@pytest.mark.post_merge
 def test_v1_reuse_scoped_to_embeddings(model_dir: str, table: torch.Tensor) -> None:
     # V1 keys blocks by ids alone; the embedding identity joins the salt.
     with LLM(

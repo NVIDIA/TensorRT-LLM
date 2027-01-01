@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.modules.linear import Linear
+from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
 from tensorrt_llm._utils import is_sm_100f, is_sm_120f
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.utils.fp8_utils import ceil_to_ue8m0
@@ -389,6 +390,17 @@ class QwenImageLayeredTransformer2DModel(QwenImageTransformer2DModel):
             )
             block_attention_mask = torch.cat([encoder_hidden_states_mask, image_mask], dim=1)
 
+        first_block_attn = self._first_block_attn()
+        token_tags: Optional[torch.Tensor] = None
+        if block_attention_mask is None or (
+            first_block_attn is not None and first_block_attn._supports_key_padding_mask
+        ):
+            token_tags = modality_tags(
+                (Modality.TEXT, encoder_hidden_states.shape[1]),
+                (Modality.VISUAL, hidden_states.shape[1]),
+                device=hidden_states.device,
+            )
+
         for block in self.transformer_blocks:
             encoder_hidden_states, hidden_states = block(
                 hidden_states=hidden_states,
@@ -397,6 +409,7 @@ class QwenImageLayeredTransformer2DModel(QwenImageTransformer2DModel):
                 image_rotary_emb=image_rotary_emb,
                 attention_mask=block_attention_mask,
                 timestep=timestep,
+                token_tags=token_tags,
             )
 
         hidden_states = self.norm_out(hidden_states, temb)
