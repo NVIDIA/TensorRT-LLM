@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -163,6 +163,7 @@ def test_session_upgrades_and_message_limit_on_uvicorn(tmp_path, monkeypatch):
         request_id=7,
         capabilities=SessionCapabilities(streams=(stream,), length=0),
         close_async=AsyncMock(),
+        _channel=MagicMock(failure=None),
     )
     session.results.return_value.__aenter__.return_value.__anext__.side_effect = StopAsyncIteration
 

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,8 +28,11 @@ import torch
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
 from starlette.testclient import TestClient
+from starlette.types import Receive, Send
 from starlette.websockets import WebSocket
 
+from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
+from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionResultMessage
 from tensorrt_llm.serve.api.visual_gen.serving_sessions import (
     WS_CLOSE_GOING_AWAY,
     WS_CLOSE_INTERNAL_ERROR,
@@ -38,6 +41,7 @@ from tensorrt_llm.serve.api.visual_gen.serving_sessions import (
     VisualGenSessionHandler,
     _capability_payload,
 )
+from tensorrt_llm.visual_gen.session import SessionInput, VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
     EngineBusy,
     SessionEnded,
@@ -168,6 +172,7 @@ class _FakeSession:
         self._queue: asyncio.Queue[_FakeResult | Exception] = asyncio.Queue()
         self._results = _FakeResultsIterator(self._queue)
         self.submitted: List[Dict[str, Any]] = []
+        self._channel = SimpleNamespace(failure=None)
         self.closed_count = 0
         self._advance_counter = 0
         for res in initial_results or []:
@@ -176,7 +181,7 @@ class _FakeSession:
     def push_result(self, result: _FakeResult) -> None:
         self._queue.put_nowait(result)
 
-    async def submit_async(self, *inputs) -> int:
+    async def submit_async(self, *inputs: SessionInput) -> int:
         payload = {item.spec.name: item.value for item in inputs}
         self.submitted.append(payload)
         if self._on_submit is not None:
@@ -434,6 +439,12 @@ def test_binary_submit_and_non_contiguous_result() -> None:
     with TestClient(app).websocket_connect("/v1/sessions") as ws:
         ws.send_json({"type": "open", "prompt": "hi"})
         assert ws.receive_json()["type"] == "opened"
+        # The frame matches the header but is too short for the declared tensor.
+        ws.send_json({"type": "submit", "inputs": [{"name": "action", "bytes": 12}]})
+        ws.send_bytes(payload[:12])
+        rejected = ws.receive_json()
+        assert rejected["type"] == "rejected" and rejected["reason"] == "invalid"
+        assert not session.submitted
         ws.send_json({"type": "submit", "inputs": [{"name": "action", "bytes": len(payload)}]})
         ws.send_bytes(payload)
         assert ws.receive_json() == {"type": "admitted", "advance_index": 0}
@@ -789,51 +800,119 @@ def test_open_memory_error_returns_capacity_1013_and_unexpected_error_returns_in
         assert frame["code"] == WS_CLOSE_INTERNAL_ERROR
 
 
-def test_disconnect_before_opened_cancels_pending_open_session_async():
-    open_started = asyncio.Event()
-    open_cancelled = False
-
-    class _SlowOpenGenerator:
-        async def open_session_async(self, _prompt: str, _params: Any) -> Any:
-            nonlocal open_cancelled
-            open_started.set()
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                open_cancelled = True
-                raise
-
-    handler = VisualGenSessionHandler(
-        generator=_SlowOpenGenerator(),  # type: ignore[arg-type]
-        parse_params=lambda req, _g: {"prompt": req.prompt},
+def _opening_socket(after_open: Receive, send: Send) -> WebSocket:
+    frames = iter(
+        [
+            {"type": "websocket.connect"},
+            {"type": "websocket.receive", "text": '{"type":"open","prompt":"hi"}'},
+        ]
     )
 
-    class _DisconnectingWebSocket:
-        def __init__(self) -> None:
-            self._step = 0
+    async def receive() -> dict:
+        if frame := next(frames, None):
+            return frame
+        return await after_open()
 
-        async def accept(self) -> None:
-            return None
+    return WebSocket({"type": "websocket"}, receive, send)
 
-        async def receive(self) -> Dict[str, Any]:
-            self._step += 1
-            if self._step == 1:
-                return {
-                    "type": "websocket.receive",
-                    "text": json.dumps({"type": "open", "prompt": "hi"}),
-                }
-            await open_started.wait()
+
+@pytest.mark.parametrize("failure", ["worker_exit", "timeout"])
+def test_unconfirmed_close_reports_error(failure: str) -> None:
+    channel = SessionChannel(1)
+    channel.open_succeeded(_video_caps(), [])
+    incoming = asyncio.Queue()
+    sent = []
+
+    def session_close(target: SessionChannel):
+        closing, first = target.request_close()
+        assert first
+        if failure == "worker_exit":
+            target.fail(RuntimeError("worker exited"))
+        return closing
+
+    client = SimpleNamespace(session_close=session_close, session_keep_alive=lambda _: None)
+    session = VisualGenSession(client, channel)
+    handler = VisualGenSessionHandler(
+        _FakeGenerator(lambda *_: session), parse_params=lambda *_: {}, close_timeout_s=0.05
+    )
+
+    async def send(frame: dict) -> None:
+        if frame["type"] == "websocket.close":
+            sent.append(frame["code"])
+        elif frame["type"] == "websocket.send":
+            msg = json.loads(frame["text"])
+            if msg["type"] != "opened":
+                sent.append(msg)
+            elif failure == "worker_exit":
+                incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"close"}'})
+            else:
+                channel.deliver(SessionResultMessage(1, 0, None, None, {}, {}, ResultType.TERMINAL))
+
+    async def run() -> None:
+        await handler.handle(_opening_socket(incoming.get, send))
+        error, code = sent
+        assert code == WS_CLOSE_INTERNAL_ERROR
+        assert error["type"] == "error" and error["code"] == "internal"
+        if failure == "worker_exit":
+            assert "worker stopped" in error["message"]
+        else:
+            assert "Timed out" in error["message"]
+            closing = channel.closing()
+            assert closing is not None and not closing.done()
+            channel.worker_closed()
+            assert closing.result(timeout=0) is None
+            assert len(sent) == 2
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+@pytest.mark.parametrize("event", ["disconnect", "close", "close_at_open"])
+def test_socket_event_before_opened_releases_engine(event: str) -> None:
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    session = _FakeSession(7, _video_caps())
+    cancelled = False
+    sent = []
+
+    async def opening(*_: object) -> _FakeSession:
+        nonlocal cancelled
+        started.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return session
+
+    async def receive() -> dict:
+        await started.wait()
+        if event == "disconnect":
             return {"type": "websocket.disconnect", "code": 1001}
+        if event == "close_at_open":
+            finish.set()
+        return {"type": "websocket.receive", "text": '{"type":"close"}'}
 
-        async def send_text(self, _text: str) -> None:
-            raise AssertionError("should not send opened after disconnect")
+    async def send(frame: dict) -> None:
+        if frame["type"] == "websocket.accept":
+            return
+        # Check before teardown can cancel a leaked opener.
+        if event == "close_at_open":
+            assert session.closed_count == 1
+        else:
+            assert cancelled
+        if frame["type"] == "websocket.send":
+            message = json.loads(frame["text"])
+            sent.append((message["type"], message.get("code")))
+        else:
+            sent.append(frame["code"])
 
-        async def close(self, code: int = 1000) -> None:
-            return None
+    handler = VisualGenSessionHandler(_FakeGenerator(opening), parse_params=lambda *_: {})
 
-    async def run():
-        await handler.handle(_DisconnectingWebSocket())  # type: ignore[arg-type]
-        assert open_cancelled is True
+    async def run() -> None:
+        await handler.handle(_opening_socket(receive, send))
+        assert cancelled == (event != "close_at_open")
+        assert session.closed_count == (1 if event == "close_at_open" else 0)
+        assert sent == ([] if event == "disconnect" else [("error", "invalid_request"), 1008])
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
 
@@ -1023,17 +1102,6 @@ def test_boolean_storage_validation_keeps_connection_open() -> None:
     assert session.submitted[0]["flags"].tolist() == [False, True]
 
 
-def test_close_before_opened_cancels_engine_open() -> None:
-    async def opening(*_):
-        await asyncio.Future()
-
-    with TestClient(_make_app(_FakeGenerator(opening))).websocket_connect("/v1/sessions") as ws:
-        ws.send_json({"type": "open", "prompt": "hi"})
-        ws.send_json({"type": "close"})
-        assert ws.receive_json()["type"] == "closed"
-        assert ws.receive()["code"] == 1000
-
-
 def test_unsupported_pipeline_refuses_open() -> None:
     def unsupported(*_):
         raise ValueError("unsupported session")
@@ -1071,55 +1139,50 @@ def test_session_open_request_field_parity_with_video_generation_request():
     assert generation_fields(SessionOpenRequest) == generation_fields(VideoGenerationRequest)
 
 
-def test_external_cancellation_during_open_cancels_open_task():
-    """Cancel the pending open task when the handler stops."""
-    open_started = asyncio.Event()
-    open_cancelled = False
+@pytest.mark.parametrize("during_cleanup", [False, True])
+def test_handler_cancellation_during_open(during_cleanup: bool) -> None:
+    session = _FakeSession(8, _video_caps())
+    watching = asyncio.Event()
+    cancel_now = asyncio.Event()
+    cancelled = False
 
-    class _CancellableGenerator:
-        async def open_session_async(self, _prompt: str, _params: Any) -> Any:
-            nonlocal open_cancelled
-            open_started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                open_cancelled = True
-                raise
+    async def opening(*_: object) -> _FakeSession:
+        nonlocal cancelled
+        await watching.wait()
+        if during_cleanup:
+            return session
+        cancel_now.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
 
-    handler = VisualGenSessionHandler(
-        generator=_CancellableGenerator(),  # type: ignore[arg-type]
-        parse_params=lambda req, _g: {"prompt": req.prompt},
-    )
+    async def receive() -> dict:
+        watching.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if during_cleanup:
+                # The engine has returned a handle. Keep the watcher in cleanup.
+                cancel_now.set()
+                await asyncio.Future()
+            raise
 
-    class _IdleWebSocket:
-        def __init__(self) -> None:
-            self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-            self._incoming.put_nowait(
-                {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
-            )
+    async def send(frame: dict) -> None:
+        assert frame["type"] == "websocket.accept"
 
-        async def accept(self) -> None:
-            return None
-
-        async def receive(self) -> Dict[str, Any]:
-            return await self._incoming.get()
-
-        async def send_text(self, _text: str) -> None:
-            return None
-
-        async def close(self, code: int = 1000) -> None:
-            return None
-
-    async def _run() -> None:
-        task = asyncio.create_task(handler.handle(_IdleWebSocket()))  # type: ignore[arg-type]
-        await asyncio.wait_for(open_started.wait(), timeout=2)
+    async def run() -> None:
+        handler = VisualGenSessionHandler(_FakeGenerator(opening), parse_params=lambda *_: {})
+        task = asyncio.create_task(handler.handle(_opening_socket(receive, send)))
+        await cancel_now.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert cancelled == (not during_cleanup)
+        assert session.closed_count == int(during_cleanup)
 
-        assert open_cancelled is True
-
-    asyncio.run(asyncio.wait_for(_run(), timeout=3))
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
 
 
 def test_done_racing_mid_binary_drain_exits_cleanly():

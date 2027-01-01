@@ -1,5 +1,5 @@
 <!--
-SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 -->
 
@@ -326,7 +326,7 @@ python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
   can use more memory in total. Use `--timeout` to change the client's default
   120-second I/O timeout.
 
-Wait for `opened` before submitting inputs. Send the complete `submit` message
+Wait for `opened` before sending `submit` or `close`. Send the complete `submit` message
 and its binary inputs. Wait for `admitted` or `rejected` before sending the
 next command. You can read results while you wait. The `queue_depth` setting
 counts admitted input sets. It does not allow multiple unanswered submits.
@@ -347,9 +347,22 @@ separately. Configure the gateway to close stalled connections.
 Send the complete `open` message within 30 seconds after the WebSocket
 handshake. Otherwise the server sends an `invalid_request` error and closes
 the connection with code 1008. This deadline applies only to the first
-message. During initialization, send `close` to cancel a pending open.
+message. To cancel initialization, disconnect the WebSocket. The engine can
+remain busy until the worker finishes cleanup. Retry later if you receive
+`unavailable`. An early `close` command causes `invalid_request` and code 1008.
+
+After `opened`, send `close` and wait for `closed` before you reuse the
+instance. A concurrent `done` can end the session first. The server waits
+up to 30 seconds for the worker to confirm that the session released the
+instance. If confirmation times out or the worker exits, the server sends
+an `internal` error and closes the connection with code 1011. The engine
+can continue cleanup after a timeout. Another client can take the instance
+after release.
+
 In the YAML file, `session_config.idle_timeout` sets the engine idle limit
-(default 10 seconds). When only the client can make progress, an idle
+(default 10 seconds). Set it to `null` to disable the idle limit.
+In multi-rank deployments, the collective timeout still applies.
+When only the client can make progress, an idle
 timeout can end the session during a slow transfer. The
 `session_config.delivery_slots` setting limits outstanding results (default 2).
 With `parallel_config.ulysses_head_plan`, the streaming engine sends generation

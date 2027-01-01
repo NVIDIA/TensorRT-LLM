@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -74,6 +74,7 @@ WS_CLOSE_TRY_AGAIN_LATER = 1013
 SESSION_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 _DEFAULT_OPEN_TIMEOUT_S = 30.0
 _DEFAULT_SEND_TIMEOUT_S = 30.0
+_DEFAULT_CLOSE_TIMEOUT_S = 30.0
 
 
 class _ProtocolError(Exception):
@@ -332,6 +333,7 @@ class VisualGenSessionHandler:
         max_variable_input_bytes: int = SESSION_MAX_MESSAGE_BYTES,
         send_timeout_s: float = _DEFAULT_SEND_TIMEOUT_S,
         open_timeout_s: float = _DEFAULT_OPEN_TIMEOUT_S,
+        close_timeout_s: float = _DEFAULT_CLOSE_TIMEOUT_S,
     ) -> None:
         """Set the engine and the limits for one WebSocket connection.
 
@@ -341,8 +343,10 @@ class VisualGenSessionHandler:
             max_variable_input_bytes: Total size limit for variable-length inputs per submit.
             send_timeout_s: Deadline for each socket write in seconds.
             open_timeout_s: Deadline for the first message in seconds.
+            close_timeout_s: Deadline for the worker to confirm closure in seconds.
         """
         self._open_timeout_s = open_timeout_s
+        self._close_timeout_s = close_timeout_s
         self._send_timeout_s = send_timeout_s
         self._generator = generator
         self._parse_params = parse_params or parse_visual_gen_params
@@ -365,7 +369,7 @@ class VisualGenSessionHandler:
         ws_close_sent = False
         terminal_owner: Optional[str] = None
         session: Optional["VisualGenSession"] = None
-        close_task: Optional[asyncio.Task[None]] = None
+        close_task: Optional[asyncio.Task[str | None]] = None
 
         def _claim_terminal(owner: str) -> bool:
             nonlocal terminal_owner
@@ -374,29 +378,37 @@ class VisualGenSessionHandler:
             terminal_owner = owner
             return True
 
-        def _start_engine_close() -> Optional[asyncio.Task[None]]:
+        def _start_engine_close() -> Optional[asyncio.Task[str | None]]:
             nonlocal close_task
             if session is None:
                 return None
             if close_task is None:
                 target = session
 
-                async def _do_close() -> None:
+                async def _do_close() -> str | None:
                     try:
-                        await target.close_async()
+                        # The SDK shields the worker operation if we stop waiting for it.
+                        await asyncio.wait_for(target.close_async(), self._close_timeout_s)
+                        # SDK cleanup absorbs worker failure. The wire reply requires confirmation.
+                        if target._channel.failure is not None:
+                            return "The worker stopped before it confirmed session closure."
+                        return None
+                    except asyncio.TimeoutError:
+                        logger.warning(f"Session {target.request_id}: close confirmation timed out")
+                        return "Timed out waiting for closure. The engine may still be busy."
                     except Exception:
                         logger.error(
                             f"Failed while closing VisualGen streaming session {target.request_id}:\n"
                             f"{traceback.format_exc()}"
                         )
+                        return "The engine failed to close the session."
 
                 close_task = asyncio.create_task(_do_close())
             return close_task
 
-        async def _await_engine_close() -> None:
+        async def _await_engine_close() -> str | None:
             task = _start_engine_close()
-            if task is not None:
-                await asyncio.shield(task)
+            return await asyncio.shield(task) if task is not None else None
 
         async def _close_socket(code: int) -> None:
             try:
@@ -444,6 +456,13 @@ class VisualGenSessionHandler:
             error = SessionErrorResponse(code=code, message=message)
             await _write_terminal(error.model_dump(), close_code)
 
+        async def _confirm_engine_close() -> bool:
+            error = await _await_engine_close()
+            if error is None:
+                return True
+            await _write_error_and_close("internal", error, WS_CLOSE_INTERNAL_ERROR)
+            return False
+
         # ---- Stage 1: wait for the initial ``open`` message
         try:
             try:
@@ -475,19 +494,21 @@ class VisualGenSessionHandler:
             return
 
         # ---- Stage 2: open the engine session (cancel open if client disconnects)
+        async def _open_session(open_params: VisualGenParams) -> None:
+            nonlocal session
+            # Take ownership before watcher cleanup can interrupt the handler.
+            session = await self._generator.open_session_async(open_prompt, open_params)
+
         async def _watch_pre_open_socket() -> None:
             frame = await websocket.receive()
             if frame.get("type") == "websocket.disconnect":
                 raise WebSocketDisconnect(code=frame.get("code", WS_CLOSE_NORMAL))
-            if frame.get("text") is not None:
-                message = _parse_json_object(frame["text"])
-                if message["type"] == "close":
-                    SessionCloseRequest.model_validate(message)
-                    return
-            raise _ProtocolError("unexpected message received before session opened")
+            # Cancelling an open can leave the worker busy. Only an established
+            # session can confirm release with a 'closed' reply.
+            raise _ProtocolError("wait for 'opened' before sending another command")
 
         try:
-            open_task = asyncio.create_task(self._generator.open_session_async(open_prompt, params))
+            open_task = asyncio.create_task(_open_session(params))
             pre_open_watch = asyncio.create_task(_watch_pre_open_socket())
             try:
                 done_set, _ = await asyncio.wait(
@@ -498,16 +519,11 @@ class VisualGenSessionHandler:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(open_task, pre_open_watch, return_exceptions=True)
-                if not open_task.cancelled() and open_task.exception() is None:
-                    session = open_task.result()
                 del params
 
             if pre_open_watch in done_set:
                 pre_open_watch.result()
-                await _await_engine_close()
-                await _write_terminal(SessionClosedResponse().model_dump(), WS_CLOSE_NORMAL)
-                return
-            session = open_task.result()
+            open_task.result()
             assert session is not None
             capabilities = session.capabilities
             device_streams = [
@@ -692,10 +708,10 @@ class VisualGenSessionHandler:
                                 stop_sending.set()
                                 await _wake_admitted()
                                 await result_send_idle.wait()
-                                await _await_engine_close()
-                                await _write_terminal(
-                                    SessionClosedResponse().model_dump(), WS_CLOSE_NORMAL
-                                )
+                                if await _confirm_engine_close():
+                                    await _write_terminal(
+                                        SessionClosedResponse().model_dump(), WS_CLOSE_NORMAL
+                                    )
                                 return
 
                             if msg_type != "submit":
@@ -888,7 +904,8 @@ class VisualGenSessionHandler:
                     stop_reading.set()
                     _cancel_active_read()
                     await submit_reply_idle.wait()
-                    await _await_engine_close()
+                    if not await _confirm_engine_close():
+                        return
                     if first_lost is not None:
                         lost = f"result sequence {first_lost} expired before delivery"
                         error = f"{error}. {lost}" if error else lost

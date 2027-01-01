@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -41,6 +41,30 @@ def _dtype(name: str) -> np.dtype:
     return dtype.newbyteorder("<")
 
 
+def _integer_array(value: object, source: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    # NumPy can promote a sequence of signed and unsigned integers to float64.
+    # Recover the original scalars before checking for an exact conversion.
+    if not isinstance(value, np.ndarray) and source.dtype.kind in "fc":
+        source = np.asarray(value, dtype=object)
+    if source.dtype.kind == "O":
+
+        def exact_integer(item: object) -> int:
+            real = item.real if isinstance(item, (complex, np.complexfloating)) else item
+            result = int(real)
+            if result != item:
+                raise ValueError("Expected an integer")
+            return result
+
+        array = np.fromiter(map(exact_integer, source.flat), dtype=dtype, count=source.size)
+        array = array.reshape(source.shape)
+    else:
+        array = source.real.astype(dtype, copy=False)
+    if not np.array_equal(array, source):
+        raise ValueError("Inexact integer conversion")
+    # True can have a noncanonical backing byte in a NumPy view.
+    return array.astype(np.uint8) if dtype.kind == "b" else array
+
+
 def _encode_step(inputs: dict, values: dict) -> tuple[str, list[bytes]]:
     required = {name for name, spec in inputs.items() if spec["policy"] == "queued"}
     if missing := required - values.keys():
@@ -59,11 +83,12 @@ def _encode_step(inputs: dict, values: dict) -> tuple[str, list[bytes]]:
             dtype = _dtype(spec["dtype"])
             try:
                 with np.errstate(invalid="raise", over="raise"):
-                    array = source.astype(dtype, copy=False)
-            except (FloatingPointError, OverflowError, TypeError) as exc:
+                    if dtype.kind in "biu":
+                        array = _integer_array(value, source, dtype)
+                    else:
+                        array = source.astype(dtype, copy=False)
+            except (FloatingPointError, OverflowError, TypeError, ValueError) as exc:
                 raise ValueError(f"Cannot represent {name} as {dtype}") from exc
-            if dtype.kind in "biu" and not np.array_equal(array, source):
-                raise ValueError(f"Cannot represent {name} exactly as {dtype}")
             value = array.tobytes(order="C")
         if isinstance(value, bytes):
             entries.append({"name": name, "bytes": len(value)})
@@ -231,9 +256,14 @@ async def run_session(
                 terminal = await exchange(json.dumps({"type": "close"}), [], "closed", "done")
         if terminal["type"] == "done" and terminal["sequence"] != sequence:
             raise ValueError(f"Expected terminal sequence {sequence}")
-        await asyncio.wait_for(ws.wait_closed(), timeout)
-        if ws.close_code != 1000:
-            raise RuntimeError(f"Unexpected WebSocket close code {ws.close_code}")
+        try:
+            await receive()
+        except ConnectionClosedOK as exc:
+            code = exc.rcvd.code if exc.rcvd is not None else None
+            if code != 1000:
+                raise RuntimeError(f"Unexpected WebSocket close code {code}") from exc
+        else:
+            raise RuntimeError("Unexpected message after terminal response")
         return {"opened_ms": opened_ms, "initial_ms": initial_ms, "step_ms": step_ms}
     finally:
         await ws.close()

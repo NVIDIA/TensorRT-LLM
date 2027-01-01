@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,6 +26,7 @@ from websockets.exceptions import ConnectionClosedError
 
 __extra_import_path__ = ["~/examples/visual_gen/serve"]
 
+import streaming_session
 from streaming_session import _encode_step, run_session
 
 pytestmark = pytest.mark.cpu_only
@@ -167,16 +168,30 @@ def test_server_error_survives_concurrent_send_failure(monkeypatch: pytest.Monke
     ws = AsyncMock()
     ws.send.side_effect = [None, ConnectionClosedError(None, None)]
     ws.recv.side_effect = [_opened(), '{"type":"error","code":"unavailable","message":"busy"}']
-    monkeypatch.setattr("streaming_session.connect", AsyncMock(return_value=ws))
+    monkeypatch.setattr(streaming_session, "connect", AsyncMock(return_value=ws))
     with pytest.raises(RuntimeError, match="unavailable.*busy"):
         asyncio.run(run_session("ws://localhost/v1/sessions", {"prompt": "test"}, [_STEP]))
 
 
-@pytest.mark.parametrize("dtype, value", [("int32", 0.5), ("bool", 2), ("uint8", 256)])
+@pytest.mark.parametrize("dtype, value", [("int32", 0.5), ("bool", 255), ("uint8", 256)])
 def test_refuse_lossy_tensor_input(dtype: str, value: float) -> None:
     spec = {"policy": "queued", "type": "tensor", "dtype": dtype, "shape": [1]}
     with pytest.raises(ValueError, match="action"):
         _encode_step({"action": spec}, {"action": [value]})
+
+
+def test_integer_and_boolean_tensor_payloads() -> None:
+    mask = np.array([0, 255], dtype=np.uint8).view(np.bool_)
+    values = {"i": [2**53 + 1, 0.0], "u": [1, 2**63 + 1], "b": mask}
+    inputs = {
+        key: {"policy": "queued", "type": "tensor", "dtype": dtype, "shape": [2]}
+        for key, dtype in (("i", "int64"), ("u", "uint64"), ("b", "bool"))
+    }
+    _, (signed, unsigned, flags) = _encode_step(inputs, values)
+    assert np.frombuffer(signed, dtype="<i8").tolist() == [2**53 + 1, 0]
+    assert np.frombuffer(unsigned, dtype="<u8").tolist() == [1, 2**63 + 1]
+    assert flags == b"\x00\x01"
+    assert mask.tobytes() == b"\x00\xff"
 
 
 def test_lockstep_client_checks_maximum_before_submitting():
@@ -196,6 +211,8 @@ def test_lockstep_client_checks_maximum_before_submitting():
     [
         ("worker_failure", "worker failed"),
         ("bad_terminal", "Expected terminal sequence"),
+        ("extra_message", "after terminal"),
+        ("going_away", "close code 1001"),
         ("early_terminal", "Expected result"),
         ("wrong_advance", "Expected result sequence"),
         ("bad_position", "Inconsistent metadata"),
@@ -217,10 +234,12 @@ def test_lockstep_client_never_delivers_failed_or_partial_results(case, error):
                 if case == "worker_failure":
                     await ws.send('{"type":"done","sequence":0,"error":"worker failed"}')
                     await ws.close(code=1000)
-                elif case in ("bad_terminal", "early_terminal"):
+                elif case in ("bad_terminal", "early_terminal", "extra_message", "going_away"):
                     sequence = 1 if case == "bad_terminal" else 0
                     await ws.send(json.dumps({"type": "done", "sequence": sequence, "error": None}))
-                    await ws.close()
+                    if case == "extra_message":
+                        await ws.send("unexpected")
+                    await ws.close(code=1001 if case == "going_away" else 1000)
                 elif case == "wrong_advance":
                     await ws.send(_result(0, 1, [_SCORE]))
                 elif case == "bad_position":

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -274,6 +274,21 @@ def _make_client():
     client._monitor_worker_liveness = False
     client._shutdown_started = False
     return client
+
+
+def test_worker_polls_in_bounded_intervals_until_command_arrives() -> None:
+    worker = _make_executor(None)
+    waits: list[int] = []
+
+    def poll(timeout_ms: int) -> None:
+        assert 0 < timeout_ms <= 2**31 - 1
+        waits.append(timeout_ms)
+        if len(waits) == 2:
+            worker.controls_ipc.put_nowait("close")
+
+    worker._command_poller = SimpleNamespace(poll=poll)
+    assert worker._wait_for_commands(1e308) == ["close"]
+    assert len(waits) == 2
 
 
 @pytest.mark.parametrize("waiting", ["idle", "session"])
