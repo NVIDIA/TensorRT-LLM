@@ -31,6 +31,7 @@ from tensorrt_llm.logger import logger
 
 from ..moe_comm_timeout_guard import get_moe_comm_timeout_budgets
 from ..nccl_ep_utils import (
+    get_nccl_ep_colocated_nvlink_unavailable_reason,
     is_nccl_ep_installed,
     nccl_ep_supports_group_timeout,
     nccl_ep_supports_version,
@@ -108,7 +109,8 @@ class CommunicationFactory:
         2. Auto-selection (tries in order):
            - NVLinkOneSided (highest priority for throughput)
            - NVLinkTwoSided (high priority for latency)
-           - NcclEP (requires Device API support and GIN between LSA teams)
+           - NcclEP (requires NVLink P2P between colocated EP peers, Device API support, and GIN between LSA teams;
+             when colocated EP peers lack NVLink P2P, AUTO returns AllGather + ReduceScatter directly)
            - DeepEP (if enabled via TRTLLM_CAN_USE_DEEP_EP)
            - DeepEPLowLatency (if enabled via TRTLLM_CAN_USE_DEEP_EP)
            - AllGather + ReduceScatter (fallback, always works)
@@ -147,12 +149,7 @@ class CommunicationFactory:
 
         # Extract parameters from model_config
         mapping = model_config.mapping
-        if mapping.has_cp_helix():
-            raise ValueError(
-                "MoE communication requires Helix context-parallel ranks to be "
-                "repurposed through Mapping.repurpose_helix_cp_to_tp() before "
-                "strategy selection"
-            )
+        Communication.validate_mapping(mapping)
         if hidden_size is None:
             hidden_size = model_config.pretrained_config.hidden_size
         act_dtype = model_config.torch_dtype
@@ -282,6 +279,13 @@ class CommunicationFactory:
             top_k,
         )
         if nccl_ep_unavailable_reason is None:
+            colocated_nvlink_reason = get_nccl_ep_colocated_nvlink_unavailable_reason(mapping)
+            if colocated_nvlink_reason is not None:
+                logger.info(
+                    "Selected communication strategy: AllGatherReduceScatter "
+                    f"({colocated_nvlink_reason})"
+                )
+                return AllGatherReduceScatter(mapping)
             try:
                 strategy = NcclEP(
                     mapping,

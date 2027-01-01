@@ -42,7 +42,7 @@ class EngramLlAllgatherPair(OpWrapper):
     `gather` is the engine's `LowLatencyAllGather` of the tensor-parallel group, created once at load time (collective)
     and kept by the target; it owns the peer buffers and the launch epoch."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="tep8 decode: both Engram layers' head shards (3 heads of 256) of six rows, model stream",

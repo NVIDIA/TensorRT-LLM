@@ -17,13 +17,13 @@
 Implements the Kimi/Moonshot API semantics layered on the OpenAI chat surface:
 message-level (dynamic) tool validation, the optional pinned sampling-parameter
 policy, default streaming usage, request-field to chat-template-kwarg
-derivation, and the K3 XTML placement of guided-decoding constraints.
+derivation.
 """
 
-import os
 import re
 from typing import Any, Dict, List, Optional
 
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
@@ -35,9 +35,6 @@ from tensorrt_llm.serve.serving_extensions import ServingExtension, register_ser
 # chars/dash only, at most 256 chars.
 _DYNAMIC_TOOL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,255}\Z")
 
-_RESPONSE_CHANNEL_OPEN = "<|open|>response<|sep|>"
-_RESPONSE_CHANNEL_CLOSE = "<|close|>response<|sep|>"
-
 
 def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
     """Enforce Kimi's pinned sampling-parameter policy when opted in.
@@ -48,7 +45,7 @@ def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
     of rejected. Off unless ``TRTLLM_KIMI_PARAM_POLICY=1``, so deployments keep
     accepting the requests they accept without the policy.
     """
-    if os.getenv("TRTLLM_KIMI_PARAM_POLICY", "0") != "1":
+    if not envs.TRTLLM_KIMI_PARAM_POLICY:
         return
     if request.top_p is None or request.top_p == 1.0:
         # None would fall back to 1.0 in to_sampling_params; an explicit 1.0
@@ -137,7 +134,7 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
             seen_names.add(name)
 
 
-@register_serving_extension(model_types=("kimi_k3",), reasoning_parsers=("kimi_k3",))
+@register_serving_extension(model_types=("kimi_k3",))
 class KimiK3ServingExtension(ServingExtension):
     """Kimi/Moonshot API semantics for kimi_k3 chat requests."""
 
@@ -284,31 +281,3 @@ class KimiK3ServingExtension(ServingExtension):
             )
         if derived or translated:
             request.chat_template_kwargs = chat_template_kwargs
-
-    def structured_output_format(
-        self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
-        """Place the constraint on the K3 XTML response channel.
-
-        The generation prompt already ends inside the channel the model
-        starts in. In thinking mode (the default) the response channel opens
-        mid-generation, so trigger the user constraint on it. In non-thinking
-        mode the prompt ends inside ``<|open|>response<|sep|>``, the trigger
-        would never be generated, and the raw grammar applies from the first
-        generated token instead.
-        """
-        thinking = (chat_template_kwargs or {}).get("thinking", True) is not False
-        if not thinking:
-            return None
-        return {
-            "type": "triggered_tags",
-            "triggers": [_RESPONSE_CHANNEL_OPEN],
-            "tags": [
-                {
-                    "begin": _RESPONSE_CHANNEL_OPEN,
-                    "content": content,
-                    "end": _RESPONSE_CHANNEL_CLOSE,
-                },
-            ],
-            "stop_after_first": True,
-        }

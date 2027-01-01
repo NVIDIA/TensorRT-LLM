@@ -1648,13 +1648,17 @@ class PrefillTarget:
         if (
             core._recovery is not None
         ):  # Encoder recovery: SWA reads from the recovery floor, history unpublished
-            hist_end, floor = (
-                maybe_pin_memory(torch.tensor(v, dtype=torch.int32)).to(
-                    step.positions.device, non_blocking=True
-                )
-                for v in core._recovery
+            swa_read_floor = int(core._recovery[1][0]) if len(segs) == 1 else 0
+            ends, floors = core._recovery
+            floor = maybe_pin_memory(torch.tensor(floors, dtype=torch.int32)).to(
+                step.positions.device, non_blocking=True
             )
-            ctx = dataclasses.replace(ctx, floor=floor[ctx.rid], hist_end=hist_end)
+            ctx = dataclasses.replace(
+                ctx,
+                swa_read_floor=swa_read_floor,
+                floor=floor[ctx.rid],
+                hist_end=ends if any(ends) else None,
+            )
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 

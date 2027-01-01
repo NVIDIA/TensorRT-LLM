@@ -226,7 +226,7 @@ def test_kda_mtp_replay_matches_reference(heads, state_dtype, width, strong_deca
         dt_bias,
         replay_indices,
     )
-    output = torch.empty_like(reference_output)
+    output = torch.full_like(reference_output, torch.nan)
     candidate_x = torch.full(
         (batch, token_capacity, channels), torch.nan, device="cuda", dtype=torch.bfloat16
     )
@@ -257,6 +257,7 @@ def test_kda_mtp_replay_matches_reference(heads, state_dtype, width, strong_deca
 
     live = ~is_dummy
     torch.testing.assert_close(output[live], reference_output[live], rtol=2e-2, atol=5e-3)
+    torch.testing.assert_close(output[is_dummy], torch.zeros_like(output[is_dummy]), rtol=0, atol=0)
     torch.testing.assert_close(candidate_x[live, :width], raw_x[live], rtol=0, atol=0)
     assert torch.isnan(candidate_x[:, width:]).all()
     torch.testing.assert_close(history_k, reference_k, rtol=1e-2, atol=1.5e-3)

@@ -1,28 +1,28 @@
 schema_version: 1
 vendors:
   flashinfer-kda-bt16:
-    url: https://github.com/flashinfer-ai/flashinfer.git
-    branch: main
-    commit: b8e81a7dae6c2aa5c9aa19c06e81e9a729271493
+    url: https://github.com/yuxianq/flashinfer.git
+    branch: attention-pipeline-sync--kda-gate
+    commit: dbaca51fa4298dc5e6f68ba7ccf20de5094add6d
     source: flashinfer/kda_kernels
     destination: tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda
     include:
     - kda_chunked_bt16.py
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
-    patch_digest: sha256:77729d1f7c3d29682d232e6128be8b1bfcb548cdcf54dd16995685d620a6eeea
-    digest: sha256-tree-v1:b5e8540bfd32251213a13d0aec255124a75606eb78cd1a9de5256a0062c9a9a9
+    patch_digest: sha256:86287f83b203680146bc1615715356e6a493ebf2de952d0f7f810cedc8d719d5
+    digest: sha256-tree-v1:85c17e38acbff951f56ceabc60c1e6203a0a0fb5c1334fc1bb987f1d9b5aac5e
   flashinfer-prims-ts:
     url: https://github.com/yuxianq/flashinfer.git
     branch: trtllm-prims-ts-dev-20261208
-    commit: 63b7cff139844abde25199a501a6cbfc69bf7819
+    commit: cd5744eaf01bf2c13c60c5e812605c99d26c09d9
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
-    patch_digest: sha256:b2968609a7298f7a7b74dc3997fcedf025c51b2f78139ff160d231ee5fd2da27
-    digest: sha256-tree-v1:b20de2d0c11d227e5304baef23163773efe9ee05a900f850c41be4ddcc14ace4
+    patch_digest: sha256:31a2c1c45896e67f2e8a1e4c1ea9b402896ce90ac9208121972cb7f938e8f16b
+    digest: sha256-tree-v1:40f612178687b975f39d3546ceb133369ad044446288cfd962477a05bea4ec6e
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
     tag: v0.2.0
@@ -33,9 +33,9 @@ vendors:
     - '*.proto'
     digest: sha256-tree-v1:c6093919c372399915634b7d96b94d569162f6c24b9d7ceccd0a17073440409a
   sana-sol-attn:
-    url: https://github.com/NVlabs/Sana.git
-    branch: sol-engine
-    commit: 5fe5febdf0f59fee1c0b44a5ce6665df0dabd247
+    url: https://github.com/yuxianq/Sana.git
+    branch: attention-pipeline-sync--sol-upstream
+    commit: a3c2470a0c3e9b12a37ccfc325e3a5ad168d27c7
     source: techniques/sparse_backends
     destination: tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell
     include:
@@ -45,6 +45,7 @@ vendors:
     - sol_attn/interface.py
     - sol_attn/preprocess.py
     - sol_attn/sm100/*
+    - sol_attn/sm120/*
     patch: 3rdparty/vendor_patches/sana-sol-attn.patch
-    patch_digest: sha256:0d66669021683773aff34533abaf8f200abd09e3af93d19eed0e2a2e04f2f980
-    digest: sha256-tree-v1:383f6085ca1bc2438e8d7d4796036af3a816dbfd396313704f7f4be2c06ac55b
+    patch_digest: sha256:684cb1961f3a53455502e1895c559e0de2f7a8117ca0329c8f8940715d6e7394
+    digest: sha256-tree-v1:c84788865be9ae6fc5ae85eeb93432b523a880ff21053a0ee01dcaba2d503253

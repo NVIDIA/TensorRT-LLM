@@ -14,7 +14,7 @@ from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecode
 from tensorrt_llm._torch.speculative import SpecMetadata, should_use_separate_draft_kv_cache
 from tensorrt_llm.mapping import Mapping
 
-from ._mtp import build_mtp_draft
+from ._mtp import Glm52MTPForCausalLM
 from ._mtp_worker import RubinMTPEagleWorker
 
 
@@ -61,7 +61,7 @@ class Glm52SpecDecOneEngineForCausalLM(
                     "The GLM high-throughput target requires the checkpoint's MTP layer"
                 )
             self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(self.spec_config)
-            self.draft_model = build_mtp_draft(model_config, None, self.lm_head, self.model)
+            self.draft_model = Glm52MTPForCausalLM(model_config, self.lm_head, self.model)
             self.epilogue.append(self.draft_model)
             self.spec_worker = RubinMTPEagleWorker(
                 self.spec_config,

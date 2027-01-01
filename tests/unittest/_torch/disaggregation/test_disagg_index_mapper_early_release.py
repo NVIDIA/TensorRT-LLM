@@ -50,6 +50,7 @@ def create_mock_request(
     request.is_context_finished = is_context_finished
     request.is_finished_due_to_length = False
     request.is_finished_due_to_cancellation = False
+    request.py_nonfinite_logits = False
     return request
 
 
@@ -111,6 +112,7 @@ class TestSendKvAsyncReleasesIndexSlot:
 
         kv_cache_manager.release_index_slot.assert_called_once_with(42)
 
+    @pytest.mark.post_merge
     def test_send_kv_async_skips_release_for_v1_manager(self):
         """Verify _send_kv_async does not crash when kv_cache_manager lacks
         release_index_slot (legacy V1 managers)."""

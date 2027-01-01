@@ -42,7 +42,8 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Sequence, Tuple
+from os import getppid
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 import aiohttp
 import msgpack
@@ -56,11 +57,18 @@ from tensorrt_llm.llmapi.disagg_utils import (
     worker_local_process_id,  # noqa: F401
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.cluster_storage import (
     ClusterStorage,
     WatchEventType,
     create_cluster_storage,
     validate_http_cluster_storage_scope,
+)
+from tensorrt_llm.serve.coordinator_auth import (
+    MAX_REQUEST_AGE_S,
+    VERIFIED_HEADER,
+    CoordinatorAuthError,
+    CoordinatorSession,
 )
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterManager, WorkerInfo
 from tensorrt_llm.serve.metadata_server import create_metadata_server
@@ -77,10 +85,15 @@ from tensorrt_llm.serve.output_length_predictor import (
 from tensorrt_llm.serve.render.fingerprint import fingerprint_summary
 from tensorrt_llm.serve.router import (
     ROUTING_CONTENT_REQUIRED,
+    ContextCancellationCapabilityError,
     CoordinatorDelegatingRouter,
+    KeyedRouter,
     KvCacheAwareRouter,
+    LoadBalancingRouter,
+    PooledLoadBalancingRouter,
     ReservationNotFoundError,
     Router,
+    ServerPreparationPending,
     build_disagg_routers,
 )
 
@@ -93,7 +106,6 @@ __all__ = [
 ]
 
 COORDINATOR_RESERVATION_TIMEOUT_ENV = "TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT"
-COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S = 180.0
 # A pooled generation seat is released by its /finish, which the fleet worker retries until
 # delivered; this expiry only reclaims the seat of a request whose frontend died without one,
 # so it must outlast the longest generation. The env timeout above, which expires non-pooled
@@ -113,16 +125,20 @@ _MONITOR_STALENESS_POLL_MULTIPLIER = 3
 
 def gen_only_benchmark_enabled() -> bool:
     """Generation-only benchmark mode, which configures no context servers."""
-    return os.getenv(GEN_ONLY_BENCHMARK_ENV) == "1"
+    return envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY
+
+
+class _Reservation(NamedTuple):
+    """Coordinator expiry and, for protected CTX, the admission actually granted."""
+
+    deadline: float
+    seq: int
+    router: KeyedRouter
+    context_admission: str | None = None
 
 
 def coordinator_reservation_timeout() -> float:
-    timeout = float(
-        os.environ.get(
-            COORDINATOR_RESERVATION_TIMEOUT_ENV,
-            COORDINATOR_RESERVATION_TIMEOUT_DEFAULT_S,
-        )
-    )
+    timeout = envs.TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT
     if not math.isfinite(timeout):
         raise ValueError(f"{COORDINATOR_RESERVATION_TIMEOUT_ENV} must be finite")
     return timeout
@@ -147,6 +163,31 @@ def pooled_reservation_timeout(reservation_timeout_s: float) -> float:
     coordinator holds the seat.
     """
     return max(reservation_timeout_s, POOLED_RESERVATION_TIMEOUT_S)
+
+
+def context_cancellation_enabled(config: DisaggServerConfig) -> bool:
+    """Select protected context-first coordination with the existing policy flags.
+
+    Args:
+        config: Effective frontend or coordinator configuration.
+
+    Returns:
+        Whether this process must enforce independent context cancellation.
+
+    Raises:
+        ValueError: Protected coordination lacks no-retry or internal authentication.
+    """
+    enabled = (
+        config.schedule_style != "generation_first"
+        and not gen_only_benchmark_enabled()
+        and envs.TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT
+    )
+    if enabled:
+        if not envs.TRTLLM_DISAGG_NO_RETRY:
+            raise ValueError("Context cancellation requires TRTLLM_DISAGG_NO_RETRY=1")
+        if not config.internal_request_auth_key:
+            raise ValueError("Context cancellation requires internal_request_auth_key")
+    return enabled
 
 
 class DisaggCoordinator(ABC):
@@ -214,8 +255,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
         health_check_interval_secs: int = 3,
         reservation_timeout_secs: Optional[float] = None,
         request_timeout_secs: Optional[float] = None,
+        allow_local_generation: bool = False,
     ):
+        self._allow_local_generation = allow_local_generation
         self._config = config
+        self._context_cancellation_enabled = context_cancellation_enabled(config)
         self._client_factory = client_factory
         self._metadata_config = metadata_config
         if config.disagg_cluster_config:
@@ -228,15 +272,22 @@ class DisaggCoordinatorService(DisaggCoordinator):
         # delegating surfaces).
         self._metadata_server = create_metadata_server(metadata_config)
         ctx_servers, gen_servers = get_ctx_gen_server_addrs(config.server_configs)
+        self._watch_context_registrations = bool(
+            self._context_cancellation_enabled
+            and config.disagg_cluster_config
+            and config.disagg_cluster_config.cluster_uri.startswith("etcd://")
+        )
         self._ctx_router, self._gen_router = build_disagg_routers(
             config.ctx_router_config,
             config.gen_router_config,
-            ctx_servers,
+            [] if self._watch_context_registrations else ctx_servers,
             gen_servers,
             metadata_config,
             self._metadata_server,
             server_preparation_func,
             disagg_node_id=config.node_id,
+            require_context_cancellation=self._context_cancellation_enabled,
+            context_auth_key=config.internal_request_auth_key,
         )
         # The coordinator owns the disagg cluster storage (auto-scaling backend):
         # it drives the DisaggClusterManager below and, when the storage is an
@@ -263,9 +314,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reservation_timeout_secs = reservation_timeout(
             reservation_timeout_secs, request_timeout_secs
         )
-        # Active reservations keyed by (role, req_id) -> (deadline, seq, router).
         # Expired lazily by one shared min-heap reaper task.
-        self._reservation_deadlines: dict[tuple[str, int], tuple[float, int, Router]] = {}
+        self._reservation_deadlines: dict[tuple[str, int], _Reservation] = {}
         self._reservation_tasks = self._reservation_deadlines
         self._reservation_heap: list[tuple[float, int, tuple[str, int]]] = []
         self._reservation_seq: int = 0
@@ -274,6 +324,10 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reaper_next_deadline: float = float("inf")
         self._reaper_release_tasks: set[asyncio.Task] = set()
         self._dispatched_expiry_seqs: set[int] = set()
+        self._context_worker_registrations: dict[str, str] = {}
+        self._context_admission_tasks: dict[str, asyncio.Task] = {}
+        self._retired_context_admissions: set[asyncio.Task] = set()
+        self._context_admission_closed = False
         self._reservation_locks = [
             asyncio.Lock() for _ in range(COORDINATOR_RESERVATION_LOCK_STRIPES)
         ]
@@ -304,6 +358,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
     def cluster_storage(self) -> Optional[ClusterStorage]:
         return self._cluster_storage
 
+    @property
+    def request_auth_key(self) -> Optional[str]:
+        """The ``internal_request_auth_key`` that signs requests to this coordinator, if any."""
+        return self._config.internal_request_auth_key
+
     def set_clients(self, ctx_client: OpenAIClient, gen_client: OpenAIClient) -> None:
         self._ctx_client = ctx_client
         self._gen_client = gen_client
@@ -329,7 +388,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
-        router = self._router_for_role(normalized_role)
+        router = self._keyed_router_for_role(normalized_role)
         reservation_key = (normalized_role, req_id)
         prediction = self._predict_in_select(normalized_role, routing_key, req_id)
         try:
@@ -351,7 +410,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     async def _select_reserved(
         self,
-        router: Router,
+        router: KeyedRouter,
         routing_key: Any,
         req_id: int,
         exclude_server: Optional[str],
@@ -359,15 +418,33 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         """Select through a non-pooled router under the reservation lock, and reserve the server."""
         async with self._reservation_lock(reservation_key):
-            if self._disarm_reservation(reservation_key, wake_if_empty=False):
+            if self._disarm_reservation(
+                reservation_key,
+                wake_if_empty=reservation_key[0] == "context"
+                and self._context_cancellation_enabled,
+            ):
                 await router.finish_request_by_id(req_id, False)
+            if (
+                reservation_key[0] == "context"
+                and self._context_cancellation_enabled
+                and not router.has_prepared_server
+            ):
+                raise ServerPreparationPending("No admitted CTX worker is available")
             server, info, request_id = await router.get_next_server_by_key(
                 routing_key, req_id=req_id, exclude_server=exclude_server
             )
             # A router that placed nothing asks for more routing input; the
             # worker repeats the select with it, so nothing is reserved.
             if server is not None:
-                self._arm_reservation(reservation_key, router)
+                admission = None
+                if reservation_key[0] == "context" and self._context_cancellation_enabled:
+                    # Use the metadata captured by the grant, not another lookup by URL.
+                    admission = info.get("server_info", {}).get("_ctx_admission")
+                    if not admission:
+                        await router.finish_request_by_id(req_id, False)
+                        raise ServerPreparationPending("Selected CTX has no verified admission")
+                    info["context_admission"] = admission
+                self._arm_reservation(reservation_key, router, context_admission=admission)
             else:
                 self._wake_reaper_if_idle()
         return server, info, request_id
@@ -435,7 +512,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     async def _select_pooled(
         self,
-        router: Router,
+        router: KeyedRouter,
         role: str,
         routing_key: Any,
         req_id: int,
@@ -466,7 +543,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
     def _compact_route_info(info: dict) -> dict:
         compact = {
             key: info[key]
-            for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED)
+            for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED, "context_admission")
             if key in info
         }
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
@@ -496,9 +573,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     def _compact_reservation_heap(self) -> None:
         self._reservation_heap = [
-            (dl, seq, key)
-            for key, (dl, seq, _router) in self._reservation_deadlines.items()
-            if seq not in self._dispatched_expiry_seqs
+            (entry.deadline, entry.seq, key)
+            for key, entry in self._reservation_deadlines.items()
+            if entry.seq not in self._dispatched_expiry_seqs
         ]
         heapq.heapify(self._reservation_heap)
 
@@ -506,12 +583,14 @@ class DisaggCoordinatorService(DisaggCoordinator):
         if not self._reservation_deadlines and self._reaper_wakeup is not None:
             self._reaper_wakeup.set()
 
-    def _arm_reservation(self, key: tuple[str, int], router: Router) -> None:
+    def _arm_reservation(
+        self, key: tuple[str, int], router: KeyedRouter, *, context_admission: str | None = None
+    ) -> None:
         """Record or refresh a reservation's deadline on the shared single reaper."""
         deadline = time.monotonic() + self._reservation_timeout_for(router)
         self._reservation_seq += 1
         seq = self._reservation_seq
-        self._reservation_deadlines[key] = (deadline, seq, router)
+        self._reservation_deadlines[key] = _Reservation(deadline, seq, router, context_admission)
         heapq.heappush(self._reservation_heap, (deadline, seq, key))
         if len(self._reservation_heap) > max(1024, 4 * len(self._reservation_deadlines)):
             self._compact_reservation_heap()
@@ -534,7 +613,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self,
         entry_key: tuple[str, int],
         entry_seq: int,
-        entry_router: Router,
+        entry_router: KeyedRouter,
     ) -> None:
         try:
             async with self._reservation_lock(entry_key):
@@ -595,7 +674,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
                         pass
                     continue
 
-                expired: list[tuple[tuple[str, int], int, Router]] = []
+                expired: list[tuple[tuple[str, int], int, KeyedRouter]] = []
                 due_popped = 0
                 while (
                     self._reservation_heap
@@ -626,7 +705,15 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 self._reaper_wakeup = None
                 self._reaper_next_deadline = float("inf")
 
-    async def finish(self, role: str, req_id, success: bool = True) -> None:
+    async def finish(
+        self,
+        role: str,
+        req_id: int,
+        success: bool = True,
+        turn_completed: Optional[bool] = None,
+        *,
+        context_admission: str | None = None,
+    ) -> None:
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
         reservation_key = (normalized_role, req_id)
@@ -634,8 +721,22 @@ class DisaggCoordinatorService(DisaggCoordinator):
             # Its frontend reports the reply (or the failure) by the key itself.
             self._prediction_keys.pop(req_id, None)
         async with self._reservation_lock(reservation_key):
+            reservation = self._reservation_deadlines.get(reservation_key)
+            if context_admission is not None and (
+                reservation is None or reservation.context_admission != context_admission
+            ):
+                return
             self._disarm_reservation(reservation_key)
-            await self._router_for_role(normalized_role).finish_request_by_id(req_id, success)
+            router = self._keyed_router_for_role(normalized_role)
+            if (
+                turn_completed is not None
+                and isinstance(router, PooledLoadBalancingRouter)
+                and router.sizes_turns
+            ):
+                await router.finish_request_by_id(req_id, success, turn_completed=turn_completed)
+            else:
+                # Only a router that sizes turns takes turn_completed.
+                await router.finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
 
     async def finish_batch(self, role: str, items: Sequence[tuple[int, bool]]) -> None:
@@ -655,7 +756,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             return
         _t0 = time.monotonic()
         normalized_role = self._normalize_role(role)
-        router = self._router_for_role(normalized_role)
+        router = self._keyed_router_for_role(normalized_role)
         if router.pooled:
             raise ValueError("batched finish is not supported for pooled routers")
         is_gen = normalized_role == "generation"
@@ -697,11 +798,16 @@ class DisaggCoordinatorService(DisaggCoordinator):
         normalized_role = self._normalize_role(role)
         reservation_key = (normalized_role, req_id)
         async with self._reservation_lock(reservation_key):
-            if reservation_key not in self._reservation_deadlines:
+            reservation = self._reservation_deadlines.get(reservation_key)
+            if reservation is None:
                 raise ReservationNotFoundError(
                     f"No active coordinator reservation for role={normalized_role}, req_id={req_id}"
                 )
-            self._arm_reservation(reservation_key, self._router_for_role(normalized_role))
+            self._arm_reservation(
+                reservation_key,
+                self._keyed_router_for_role(normalized_role),
+                context_admission=reservation.context_admission,
+            )
 
     def _reservation_lock(self, key: tuple[str, int]) -> asyncio.Lock:
         return self._reservation_locks[hash(key) % len(self._reservation_locks)]
@@ -721,8 +827,42 @@ class DisaggCoordinatorService(DisaggCoordinator):
             return self._ctx_router
         return self._gen_router
 
+    def _keyed_router_for_role(self, role: str) -> KeyedRouter:
+        router = self._router_for_role(role)
+        if not isinstance(router, KeyedRouter):
+            raise ValueError(f"The {role} router does not support keyed routing")
+        return router
+
+    async def _prepare_context_servers(self) -> None:
+        """Wait for transport readiness, but reject an incompatible CTX immediately."""
+
+        async def prepare() -> None:
+            """Retry unavailable workers without downgrading an incompatible one."""
+            while True:
+                try:
+                    if self._metadata_server is not None and self._metadata_config is not None:
+                        await self._ctx_router.refresh_protected_context_servers(startup=True)
+                        if not self._ctx_router.servers:
+                            raise ServerPreparationPending("No capable CTX workers discovered")
+                    await self._ctx_router.prepare_servers()
+                    return
+                except ServerPreparationPending:
+                    await asyncio.sleep(self._health_check_interval_secs)
+
+        try:
+            await asyncio.wait_for(prepare(), timeout=self._server_start_timeout_secs)
+        except asyncio.TimeoutError as error:
+            pending = self._ctx_router.unverified_context_servers
+            raise RuntimeError(
+                "Timed out verifying logical context cancellation for CTX servers: "
+                f"{sorted(pending) if pending else 'no CTX registration admitted'}"
+            ) from error
+
     async def start(self) -> None:
-        await self._ctx_router.prepare_servers()
+        if self._context_cancellation_enabled and not self._watch_context_registrations:
+            await self._prepare_context_servers()
+        else:
+            await self._ctx_router.prepare_servers()
         await self._gen_router.prepare_servers()
         if self._ctx_client is None or self._gen_client is None:
             self._ctx_client = self._client_factory(
@@ -738,7 +878,12 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 self._config.disagg_cluster_config, self._cluster_storage
             )
             await self._disagg_cluster_manager.start()
-            await self._disagg_cluster_manager.watch_workers(on_event=self._on_worker_event)
+            await self._disagg_cluster_manager.watch_workers(
+                on_event=self._on_worker_event,
+                on_context_registrations=(
+                    self._on_context_registrations if self._watch_context_registrations else None
+                ),
+            )
             logger.info("Disagg cluster manager started")
         else:
             if self._metadata_server and self._metadata_config:
@@ -764,6 +909,16 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     logger.info(f"Failed {failed} requests waiting for a seat at shutdown")
 
     async def stop(self) -> None:
+        self._context_admission_closed = True
+        if self._watch_context_registrations:
+            self._ctx_router.retire_context_registrations({})
+        admissions = [*self._context_admission_tasks.values(), *self._retired_context_admissions]
+        self._context_admission_tasks.clear()
+        self._context_worker_registrations.clear()
+        for admission in admissions:
+            admission.cancel()
+        if admissions:
+            await asyncio.gather(*admissions, return_exceptions=True)
         await self.fail_seat_waiters()
         self._reservation_deadlines.clear()
         self._reservation_heap.clear()
@@ -790,6 +945,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
             await self._gen_router.stop_server_monitoring()
 
     async def is_ready(self) -> bool:
+        if self._context_cancellation_enabled and not self._ctx_router.has_prepared_server:
+            return False
         if self._disagg_cluster_manager:
             return await self._disagg_cluster_manager.is_ready_with_router(
                 self._ctx_router.num_prepared_servers,
@@ -829,13 +986,34 @@ class DisaggCoordinatorService(DisaggCoordinator):
         return bool(self._ctx_router.servers)
 
     async def cluster_info(self) -> Dict[str, Any]:
+        cluster = (
+            await self._disagg_cluster_manager.cluster_info()
+            if self._disagg_cluster_manager
+            else {}
+        )
         info = {
             "is_ready": await self.is_ready(),
+            "context_cancellation_enabled": self._context_cancellation_enabled,
             "server_lists": {
                 "context": list(self._ctx_router.servers),
                 "generation": list(self._gen_router.servers),
             },
         }
+        # A single live server in a dynamic pool is not a static route. Only
+        # the owner knows whether discovery can change the pool.
+        gen = self._gen_router
+        if (
+            self._allow_local_generation
+            and self._metadata_config is None
+            and self._config.disagg_cluster_config is None
+            and isinstance(gen, LoadBalancingRouter)
+            and gen.unweighted_singleton is not None
+            and self._output_length_predictor is None
+        ):
+            # The address is already in server_lists. Never cache transfer parameters.
+            info["local_generation_owner_pid"] = os.getpid()
+        if self._context_cancellation_enabled:
+            info["context_admissions"] = self._ctx_router.context_admissions()
         routing_key_configs = {}
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
             if isinstance(router, KvCacheAwareRouter):
@@ -844,8 +1022,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     routing_key_configs[role] = config
         if routing_key_configs:
             info["routing_key_configs"] = routing_key_configs
-        # Frontends never fetch /server_info, so they cannot check that a worker renders like
-        # their own router; they use the fingerprints this coordinator already fetched.
+        # Delegated placement uses the coordinator's rendering fingerprints.
         info["render_fingerprints"] = {
             role: {
                 server: fingerprint_summary(server_info.get("render_fingerprint"))
@@ -853,23 +1030,34 @@ class DisaggCoordinatorService(DisaggCoordinator):
             }
             for role, router in (("context", self._ctx_router), ("generation", self._gen_router))
         }
-        if self._disagg_cluster_manager:
-            info.update(await self._disagg_cluster_manager.cluster_info())
+        info.update(cluster)
         return info
 
     async def _wait_for_all_servers_ready(self) -> None:
         gen_only = gen_only_benchmark_enabled()
 
         async def check_servers_ready():
-            elapsed_time = 0
             interval = self._health_check_interval_secs
-            while elapsed_time < self._server_start_timeout_secs:
-                if gen_only:
-                    unready_ctx_servers = []
-                else:
-                    _, unready_ctx_servers = await self._ctx_client.check_ready()
+            while True:
+                # A removal or same-address replacement publishes a new list.
+                # Its health cannot be inferred from a previous incarnation.
+                ctx_snapshot = self._ctx_router.servers
+                try:
+                    if gen_only:
+                        unready_ctx_servers = []
+                    else:
+                        _, unready_ctx_servers = await self._ctx_client.check_ready()
+                except ServerPreparationPending as error:
+                    logger.info(f"Waiting for context server preparation: {error}")
+                    await asyncio.sleep(interval)
+                    continue
                 _, unready_gen_servers = await self._gen_client.check_ready()
-                if len(unready_ctx_servers) == 0 and len(unready_gen_servers) == 0:
+                ctx_current = not self._context_cancellation_enabled or (
+                    bool(ctx_snapshot)
+                    and ctx_snapshot is self._ctx_router.servers
+                    and set(ctx_snapshot) <= self._ctx_router.prepared_servers
+                )
+                if ctx_current and not unready_ctx_servers and not unready_gen_servers:
                     logger.info(
                         "All servers are ready"
                         if not gen_only
@@ -877,16 +1065,101 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     )
                     return
                 logger.info(
-                    f"Waiting for servers, context: {unready_ctx_servers}, "
+                    f"Waiting for servers, context: {unready_ctx_servers}, current: {ctx_current}, "
                     f"generation: {unready_gen_servers}"
                 )
                 await asyncio.sleep(interval)
-                elapsed_time += interval
 
         try:
             await asyncio.wait_for(check_servers_ready(), timeout=self._server_start_timeout_secs)
         except asyncio.TimeoutError:
             raise TimeoutError("Timeout waiting for context and generation servers to be ready")
+
+    def _on_context_registrations(self, registrations: dict[str, str]) -> None:
+        """Retire stale grants on the watch callback's turn, then probe new registrations."""
+        if self._context_admission_closed:
+            return
+        previous = self._context_worker_registrations
+        if previous == registrations:
+            return
+        self._context_worker_registrations = registrations
+        self._ctx_router.retire_context_registrations(registrations)
+        for address, task in list(self._context_admission_tasks.items()):
+            if previous.get(address) != registrations.get(address):
+                del self._context_admission_tasks[address]
+                self._retired_context_admissions.add(task)
+                task.add_done_callback(self._retired_context_admissions.discard)
+                task.cancel()
+        for address, registration in registrations.items():
+            if previous.get(address) != registration:
+                self._context_admission_tasks[address] = asyncio.create_task(
+                    self._retry_context_admission(address, registration, immediately=True)
+                )
+
+    async def _cancel_context_admission(self, address: str) -> None:
+        """Drain the old incarnation's probe before replacing or removing it.
+
+        Args:
+            address: Worker address whose owned admission task must stop.
+        """
+        task = self._context_admission_tasks.pop(address, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _try_context_admission(self, address: str, registration: str) -> bool:
+        """Attempt protected placement without retrying an incompatible worker.
+
+        Args:
+            address: Worker address to validate.
+            registration: Exact worker incarnation being admitted.
+
+        Returns:
+            True on admission or permanent rejection; False on transient failure.
+        """
+        try:
+            if self._watch_context_registrations:
+                return await self._ctx_router.admit_context_registration(
+                    address,
+                    registration,
+                    lambda: self._context_admission_tasks.get(address) is asyncio.current_task(),
+                )
+            return await self._ctx_router.add_server(
+                address, registration_id=registration, raise_on_capability_error=True
+            )
+        except ServerPreparationPending:
+            return False
+        except RuntimeError as error:
+            # Preparation rejects an incompatible registration before publication.
+            # The watch stream must still process other workers in this batch.
+            logger.warning(f"CTX registration {registration} at {address} was rejected: {error}")
+            return True
+
+    async def _retry_context_admission(
+        self, address: str, registration: str, *, immediately: bool = False
+    ) -> None:
+        """Retry transient preparation while this registration remains current.
+
+        Args:
+            address: Worker address whose first admission attempt failed.
+            registration: Incarnation that owns this task and its cleanup.
+            immediately: Whether this task owns the initial probe as well as retries.
+        """
+        try:
+            while not self._context_admission_closed:
+                if not immediately:
+                    await asyncio.sleep(max(0.01, self._health_check_interval_secs))
+                immediately = False
+                if self._context_worker_registrations.get(address) != registration:
+                    return
+                if await self._try_context_admission(address, registration):
+                    return
+        except Exception as error:
+            # Background admission errors must be observed, not lost with a task.
+            logger.error(f"CTX admission failed for {registration} at {address}: {error}")
+        finally:
+            if self._context_admission_tasks.get(address) is asyncio.current_task():
+                self._context_admission_tasks.pop(address, None)
 
     async def _on_worker_event(self, worker_info: WorkerInfo, event_type: WatchEventType):
         router_map = {
@@ -896,9 +1169,51 @@ class DisaggCoordinatorService(DisaggCoordinator):
         worker_addr = f"{worker_info.host}:{worker_info.port}"
         try:
             router = router_map[worker_info.role]
+            protected_context = (
+                worker_info.role == ServerRole.CONTEXT and self._context_cancellation_enabled
+            )
+            # Protected etcd CTX consumes verified snapshots, never buffered
+            # ordinary events that may predate a lost stream.
+            if protected_context and (
+                self._context_admission_closed or self._watch_context_registrations
+            ):
+                return
             if event_type == WatchEventType.SET:
-                await router.add_server(worker_addr)
+                if protected_context:
+                    registration = worker_info.worker_id
+                    if (
+                        self._context_worker_registrations.get(worker_addr) == registration
+                        and worker_addr in self._context_admission_tasks
+                    ):
+                        return
+                    await self._cancel_context_admission(worker_addr)
+                    if self._context_admission_closed:
+                        return
+                    self._context_worker_registrations[worker_addr] = registration
+                    task = asyncio.create_task(
+                        self._try_context_admission(worker_addr, registration)
+                    )
+                    self._context_admission_tasks[worker_addr] = task
+                    try:
+                        finished = await task
+                    finally:
+                        if self._context_admission_tasks.get(worker_addr) is task:
+                            self._context_admission_tasks.pop(worker_addr, None)
+                    if not finished and not self._context_admission_closed:
+                        self._context_admission_tasks[worker_addr] = asyncio.create_task(
+                            self._retry_context_admission(worker_addr, registration)
+                        )
+                else:
+                    await router.add_server(worker_addr)
             elif event_type == WatchEventType.DELETE:
+                if protected_context:
+                    registration = self._context_worker_registrations.get(
+                        worker_addr, router.server_registration_id(worker_addr)
+                    )
+                    if registration not in (None, worker_info.worker_id):
+                        return
+                    self._context_worker_registrations.pop(worker_addr, None)
+                    await self._cancel_context_admission(worker_addr)
                 await router.remove_server(worker_addr)
             logger.info(f"Worker {event_type.name} event: {worker_info.worker_id}, {worker_addr}")
         except KeyError:
@@ -928,19 +1243,24 @@ def coordinator_base_url(remote_url: str) -> str:
     return remote_url.rstrip("/")
 
 
-def make_coordinator_session(remote_url: str) -> aiohttp.ClientSession:
+def make_coordinator_session(
+    remote_url: str, internal_request_auth_key: Optional[str] = None
+) -> CoordinatorSession:
     """Create an aiohttp session for the coordinator endpoint.
 
     A ``unix:/path`` URL uses a UnixConnector to avoid the TCP loopback stack
     when the fleet is co-located with the implicit coordinator. Callers create
-    the session lazily so it binds to the running event loop.
+    the session lazily so it binds to the running event loop. With
+    ``internal_request_auth_key``, the session signs every request (see
+    ``coordinator_auth``).
 
     limit=0 (unlimited pool): each fleet worker has ~concurrency/num_workers
     requests in flight (e.g. 320 at c1280/4), but aiohttp's default pool caps at
     100 -- so most /select,/finish calls were BLOCKING on a free pooled
     connection, which was the real ~hundreds-of-ms client.select latency (not the
     ~0.1ms handler, not the transport). Uncapping lets all concurrent calls hold
-    a connection. The coordinator is a trusted local socket, so no cap needed.
+    a connection. A pooled /select waits for its seat on its connection, and the
+    /finish that frees a seat must not queue behind such waits.
 
     keepalive_timeout below the coordinator's server-side keep-alive: aiohttp
     does not probe a pooled connection before reuse, so whenever the SERVER
@@ -950,14 +1270,18 @@ def make_coordinator_session(remote_url: str) -> aiohttp.ClientSession:
     """
     if remote_url.startswith(COORDINATOR_UDS_SCHEME):
         sock_path = remote_url[len(COORDINATOR_UDS_SCHEME) :]
-        return aiohttp.ClientSession(
+        session = aiohttp.ClientSession(
             connector=aiohttp.UnixConnector(
                 path=sock_path, limit=0, keepalive_timeout=COORDINATOR_KEEPALIVE_TIMEOUT_S
             )
         )
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=COORDINATOR_KEEPALIVE_TIMEOUT_S)
-    )
+    else:
+        session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(
+                limit=0, keepalive_timeout=COORDINATOR_KEEPALIVE_TIMEOUT_S
+            )
+        )
+    return CoordinatorSession(session, internal_request_auth_key)
 
 
 class CoordinatorClient(DisaggCoordinator):
@@ -976,7 +1300,8 @@ class CoordinatorClient(DisaggCoordinator):
         remote_url: Coordinator base URL (e.g. ``http://host:PORT``).
         config: The disagg config; the client builds its own delegating routers
             of the configured type (same config as the coordinator so the keys it
-            extracts line up).
+            extracts line up). With its ``internal_request_auth_key``, the client
+            signs every request to the coordinator.
     """
 
     def __init__(
@@ -990,11 +1315,16 @@ class CoordinatorClient(DisaggCoordinator):
         # remote_url may be a TCP URL or unix:/path. Resolve to a request base
         # URL now; the session (with the right connector) is created lazily so it
         # binds to the running event loop.
+        self._context_cancellation_enabled = context_cancellation_enabled(config)
         self._remote_url_raw = remote_url
         self._remote_url = coordinator_base_url(remote_url)
+        self._cluster_info_url = f"{self._remote_url}/cluster_info"
+        self._local_owner_pid: Optional[int] = None
+        self._owner_socket: Optional[os.stat_result] = None
         self._request_timeout_s = request_timeout_s
         self._startup_timeout_s = startup_timeout_s
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._request_auth_key = config.internal_request_auth_key
+        self._session: Optional[CoordinatorSession] = None
         self._sync_task: Optional[asyncio.Task] = None
         self._refresh_task: Optional[asyncio.Task[bool]] = None
         self._stopping = False
@@ -1021,17 +1351,42 @@ class CoordinatorClient(DisaggCoordinator):
             metadata_config,
             create_metadata_server(metadata_config),
             disagg_node_id=config.node_id,
+            require_context_cancellation=self._context_cancellation_enabled,
+            context_auth_key=config.internal_request_auth_key,
         )
         self._ctx_router = self._maybe_delegate(ctx_router, "context")
         self._gen_router = self._maybe_delegate(gen_router, "generation")
 
+    def enable_local_generation(self) -> None:
+        """Called only by the implicit Unix fleet launcher, before startup."""
+        if self._remote_url_raw.startswith("unix:"):
+            self._local_owner_pid = getppid()
+            self._cluster_info_url = f"{self._remote_url}/cluster_info?local_generation=1"
+
+    def _owner_alive(self) -> bool:
+        # Recheck after prefill. A worker may outlive a killed launcher, and
+        # a stale socket file alone does not prove the parent is still alive.
+        if not self._is_ready or self._stopping or self._local_owner_pid != getppid():
+            return False
+        try:
+            current = os.stat(self._remote_url_raw.removeprefix("unix:"))
+        except OSError:
+            return False
+        return self._owner_socket is not None and os.path.samestat(self._owner_socket, current)
+
     def _maybe_delegate(self, local_router: Router, role: str) -> Router:
         # Routers that expose get_next_server_by_key delegate placement to the
         # coordinator. Round-robin remains local. Pass the RAW url so the
-        # delegating router picks the UDS connector when applicable.
+        # delegating router picks the UDS connector when applicable. The routers
+        # send their requests over this client's session, which signs them with
+        # the config's internal_request_auth_key.
         if hasattr(local_router, "get_next_server_by_key"):
             return CoordinatorDelegatingRouter(
-                self._remote_url_raw, local_router, role, self._request_timeout_s
+                self._remote_url_raw,
+                local_router,
+                role,
+                self._request_timeout_s,
+                session_provider=lambda: self.session,
             )
         return local_router
 
@@ -1044,9 +1399,9 @@ class CoordinatorClient(DisaggCoordinator):
         return self._gen_router
 
     @property
-    def session(self) -> aiohttp.ClientSession:
+    def session(self) -> CoordinatorSession:
         if self._session is None:
-            self._session = make_coordinator_session(self._remote_url_raw)
+            self._session = make_coordinator_session(self._remote_url_raw, self._request_auth_key)
         return self._session
 
     async def start(self) -> None:
@@ -1054,7 +1409,13 @@ class CoordinatorClient(DisaggCoordinator):
         # Fail fast: probe /cluster_info with bounded retry so a delegating server
         # exits non-zero if its coordinator never comes up (vs 500-ing every req).
         info = await self._await_coordinator()
-        await self._apply_cluster_info(info)
+        try:
+            await self._apply_cluster_info(info)
+        except ServerPreparationPending:
+            # A reachable coordinator can precede its CTX backends. Keep this
+            # frontend unready; the shared refresh retries a transient probe.
+            if not self._context_cancellation_enabled:
+                raise
         self._sync_task = asyncio.create_task(
             self._sync_coordinator_state(self._state_sync_interval_s)
         )
@@ -1078,7 +1439,7 @@ class CoordinatorClient(DisaggCoordinator):
         except Exception as error:  # noqa: BLE001
             self._is_ready = False
             logger.warning(f"CoordinatorClient state sync failed: {error}")
-        return self._is_ready
+        return self._can_serve()
 
     async def _await_coordinator(self) -> Dict[str, Any]:
         """Poll the coordinator's /cluster_info until reachable, or raise.
@@ -1087,24 +1448,39 @@ class CoordinatorClient(DisaggCoordinator):
         means the coordinator process is up (not that all workers are ready --
         that's is_ready's job). Raises RuntimeError if it stays unreachable past
         startup_timeout_s so the delegating server fails fast instead of serving
-        against a missing coordinator.
+        against a missing coordinator. Raises CoordinatorAuthError at once when the
+        coordinator and this client do not share one ``internal_request_auth_key``,
+        since retrying cannot fix that.
         """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + self._startup_timeout_s
         attempt = 0
+        refused = False
         while True:
             try:
                 async with self.session.get(
-                    f"{self._remote_url}/cluster_info", timeout=self._request_timeout_s
+                    self._cluster_info_url, timeout=self._request_timeout_s
                 ) as resp:
+                    if resp.status == 401 and not refused:
+                        # aiohttp sends an idempotent request again, with the same
+                        # signature, when its connection drops; the coordinator refuses
+                        # that copy if it took the first. A new signature tells that
+                        # from a key the coordinator does not take.
+                        refused = True
+                        continue
+                    self._check_request_auth(resp)
                     if resp.status == 200:
                         logger.info(
                             f"CoordinatorClient: coordinator reachable at {self._remote_url}"
                         )
                         return msgpack.unpackb(await resp.read(), raw=False)
                     last_err = f"HTTP {resp.status}"
+            except CoordinatorAuthError:
+                raise
             except Exception as e:  # noqa: BLE001
                 last_err = str(e)
+            # Only two refusals in a row stop the probe.
+            refused = False
             attempt += 1
             if loop.time() >= deadline:
                 raise RuntimeError(
@@ -1117,6 +1493,25 @@ class CoordinatorClient(DisaggCoordinator):
                 f"{self._remote_url} (attempt {attempt}, {last_err})"
             )
             await asyncio.sleep(2.0)
+
+    def _check_request_auth(self, resp: aiohttp.ClientResponse) -> None:
+        """Raise CoordinatorAuthError if the coordinator does not take this client's key."""
+        if resp.status == 401:
+            raise CoordinatorAuthError(
+                f"The coordinator at {self._remote_url} refused a request of this fleet "
+                "worker: set the same internal_request_auth_key on the coordinator and on "
+                "each of its fleets, and keep the clocks of their nodes within "
+                f"{MAX_REQUEST_AGE_S} s of each other"
+            )
+        if (
+            resp.status == 200
+            and self.session.signs_requests
+            and VERIFIED_HEADER not in resp.headers
+        ):
+            raise CoordinatorAuthError(
+                f"The coordinator at {self._remote_url} does not check "
+                "internal_request_auth_key: set the same key on the coordinator"
+            )
 
     async def get_disagg_request_id(self) -> int:
         # Generate locally: the snowflake id is self-contained (not shared state),
@@ -1172,26 +1567,60 @@ class CoordinatorClient(DisaggCoordinator):
         """Use cached readiness or await shared refresh work within the caller budget."""
         if self._stopping:
             return False
-        if not self._is_ready:
+        if not self._can_serve():
             # Another fleet worker may have passed /health before this worker's
             # next background poll. Refresh its local routing state before rejecting.
             try:
                 # Limit this caller's wait without interrupting shared preparation.
-                return await asyncio.wait_for(
+                await asyncio.wait_for(
                     asyncio.shield(self._get_refresh_task()),
                     timeout=COORDINATOR_READINESS_TIMEOUT_S,
                 )
             except asyncio.TimeoutError:
-                return False
-        return self._is_ready
+                pass
+        return self._can_serve()
+
+    def _can_serve(self) -> bool:
+        return self._is_ready and (
+            not self._context_cancellation_enabled or self._ctx_router.has_prepared_server
+        )
 
     async def _apply_cluster_info(self, info: Dict[str, Any]) -> None:
-        """Publish readiness only after local routing state is fully prepared."""
+        """Serve only through a ready coordinator and locally verified routes."""
         self._is_ready = False
+        if (
+            info.get("context_cancellation_enabled", False)
+            is not self._context_cancellation_enabled
+        ):
+            raise RuntimeError(
+                "Context cancellation mode differs between frontend and coordinator; "
+                "align TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT and schedule_style"
+            )
         self._sync_delegating_router_configs(info)
+        if self._local_owner_pid is not None and isinstance(
+            self._gen_router, CoordinatorDelegatingRouter
+        ):
+            servers = info.get("server_lists", {}).get("generation", [])
+            server = None
+            if (
+                info.get("local_generation_owner_pid") == self._local_owner_pid
+                and len(servers) == 1
+            ):
+                if self._owner_socket is None:
+                    try:
+                        self._owner_socket = os.stat(self._remote_url_raw.removeprefix("unix:"))
+                    except OSError:
+                        # The listener disappeared while preparing the worker.
+                        pass
+                if self._owner_socket is not None:
+                    server = servers[0]
+            self._gen_router.set_local_generation(server, self._owner_alive)
         await self._sync_router_server_lists(info)
-        self._sync_render_fingerprints(info)
-        self._is_ready = info.get("is_ready", False)
+        if not self._context_cancellation_enabled:
+            self._sync_render_fingerprints(info)
+        self._is_ready = bool(info.get("is_ready")) and (
+            not self._context_cancellation_enabled or self._ctx_router.has_prepared_server
+        )
 
     def _sync_render_fingerprints(self, info: Dict[str, Any]) -> None:
         published = info.get("render_fingerprints")
@@ -1213,39 +1642,86 @@ class CoordinatorClient(DisaggCoordinator):
 
     async def _sync_router_server_lists(self, info: Dict[str, Any]) -> None:
         server_lists = info.get("server_lists")
+        if self._context_cancellation_enabled:
+            context_admissions = info.get("context_admissions")
+            if not isinstance(context_admissions, dict) or not isinstance(server_lists, dict):
+                raise ContextCancellationCapabilityError(
+                    "Protected coordinator did not publish CTX admissions"
+                )
+            desired_ctx = set(server_lists.get("context", []))
+            if (
+                set(context_admissions) != desired_ctx
+                or not all(
+                    isinstance(value, str) and value for value in context_admissions.values()
+                )
+                or (info.get("is_ready") and not desired_ctx)
+            ):
+                raise ServerPreparationPending("Waiting for the coordinator's admitted CTX pool")
+            # Revoke every stale route before GEN preparation or a joining CTX can yield.
+            ctx = self._ctx_router
+            local = ctx._local if isinstance(ctx, CoordinatorDelegatingRouter) else ctx
+            local.retire_context_registrations(context_admissions)
+            await self._sync_router_servers(self._gen_router, server_lists.get("generation", []))
+            self._sync_render_fingerprints(info)
+            # The request gate checks the independently published CTX pool as well.
+            self._is_ready = bool(info.get("is_ready"))
+            try:
+                # One slow join must not indefinitely delay the next coordinator snapshot.
+                await asyncio.wait_for(
+                    local.sync_context_grants(
+                        server_lists.get("context", []),
+                        context_admissions,
+                        self._request_timeout_s,
+                        mirror=isinstance(ctx, CoordinatorDelegatingRouter),
+                    ),
+                    timeout=self._request_timeout_s,
+                )
+            except asyncio.TimeoutError as error:
+                if not self._can_serve():
+                    self._is_ready = False
+                    raise ServerPreparationPending("Timed out verifying CTX grants") from error
+                logger.warning("CTX join timed out; retaining admitted peers")
+            except (ServerPreparationPending, ContextCancellationCapabilityError):
+                self._is_ready = False
+                raise
+            return
         if server_lists is None:
             return
-        router_servers = (
-            (self._ctx_router, server_lists.get("context", [])),
-            (self._gen_router, server_lists.get("generation", [])),
-        )
-        for router, servers in router_servers:
-            if isinstance(router, CoordinatorDelegatingRouter):
-                await router.sync_servers(servers)
-                continue
-            desired = set(servers)
-            for server in desired - set(router.servers):
-                if not await router.add_server(server):
-                    raise RuntimeError(
-                        f"Failed to prepare {server} before adding it to the "
-                        f"{router.server_role.name} router"
-                    )
-            await router.prepare_servers(list(desired))
-            unprepared = desired - router.prepared_servers
-            if unprepared:
+        await self._sync_router_servers(self._ctx_router, server_lists.get("context", []))
+        await self._sync_router_servers(self._gen_router, server_lists.get("generation", []))
+
+    @staticmethod
+    async def _sync_router_servers(router: Router, servers: list[str]) -> None:
+        if isinstance(router, CoordinatorDelegatingRouter):
+            await router.sync_servers(servers)
+            return
+        desired = set(servers)
+        for server in desired - set(router.servers):
+            if not await router.add_server(server):
                 raise RuntimeError(
-                    f"Servers are not prepared for {router.server_role.name}: {sorted(unprepared)}"
+                    f"Failed to prepare {server} before adding it to the {router.server_role.name} router"
                 )
-            for server in set(router.servers) - desired:
-                await router.remove_server(server)
+        await router.prepare_servers(list(desired))
+        unprepared = desired - router.prepared_servers
+        if unprepared:
+            raise RuntimeError(
+                f"Servers are not prepared for {router.server_role.name}: {sorted(unprepared)}"
+            )
+        for server in set(router.servers) - desired:
+            await router.remove_server(server)
 
     async def cluster_info(self) -> Dict[str, Any]:
         try:
             async with self.session.get(
-                f"{self._remote_url}/cluster_info", timeout=self._request_timeout_s
+                self._cluster_info_url, timeout=self._request_timeout_s
             ) as resp:
                 if resp.status == 200:
                     return msgpack.unpackb(await resp.read(), raw=False)
+                if resp.status == 401:
+                    logger.warning(
+                        f"CoordinatorClient cluster_info refused by {self._remote_url}: "
+                        "check internal_request_auth_key and the clocks of both nodes"
+                    )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"CoordinatorClient cluster_info failed: {e}")
         return {"is_ready": False}
@@ -1280,8 +1756,11 @@ class CoordinatorClient(DisaggCoordinator):
         self._sync_task = None
         self._refresh_task = None
         self._is_ready = False
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
-        await self._ctx_router.close()
-        await self._gen_router.close()
+        # The routers send their pending /finish calls over this client's session.
+        try:
+            await self._ctx_router.close()
+            await self._gen_router.close()
+        finally:
+            if self._session is not None:
+                await self._session.close()
+                self._session = None

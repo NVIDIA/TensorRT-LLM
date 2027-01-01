@@ -58,6 +58,8 @@ MPI.pickle.__init__(
     pickle.HIGHEST_PROTOCOL,
 )
 
+pytestmark = pytest.mark.no_xdist
+
 
 # Values inspired by a small LLaMA-like model.
 @dataclass(kw_only=True, frozen=True)
@@ -333,6 +335,7 @@ def _full_test_multi_gpu(
     )
     # Broadcast reference output from rank 0 to all ranks.
     ref_output_all = cp_allgather(ref_output, mapping=mapping, dim=0)
+    assert isinstance(ref_output_all, torch.Tensor)
     ref_output = ref_output_all.view(world_size, *ref_output.shape)[0]
 
     test_params = (

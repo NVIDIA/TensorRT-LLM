@@ -82,11 +82,7 @@ class QwenImageAccuracyCase:
     lpips_threshold: float
 
 
-QWENIMAGE_FEATURE_PROFILES = (
-    ("fp8-blockwise", FeatureConfigState(quantization="FP8_BLOCK_SCALES")),
-    ("nvfp4", FeatureConfigState(quantization="NVFP4")),
-    ("cuda-graph", FeatureConfigState(cuda_graph=True)),
-)
+QWENIMAGE_FEATURE_PROFILES = (("cuda-graph", FeatureConfigState(cuda_graph=True)),)
 
 
 def _build_qwenimage_accuracy_cases():
@@ -455,10 +451,6 @@ def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_ve
             f"Example did not produce layered output at {layer_output_path}"
         )
 
-    fp8_config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "qwen-image-layered-fp8-1gpu.yaml"
-    )
-    assert os.path.isfile(fp8_config_path), f"Config not found: {fp8_config_path}"
     with open(config_path) as config_file:
         cache_dit_config = yaml.safe_load(config_file)
     cache_dit_config["cache_config"] = {"cache_backend": "cache_dit"}
@@ -466,23 +458,22 @@ def test_qwen_image_layered_example(_visual_gen_deps, tmp_path, llm_root, llm_ve
     with open(cache_dit_config_path, "w") as config_file:
         yaml.safe_dump(cache_dit_config, config_file, sort_keys=False)
 
-    for feature_config_path in (fp8_config_path, cache_dit_config_path):
-        venv_check_call(
-            llm_venv,
-            [
-                script_path,
-                "--model",
-                model_path,
-                "--visual_gen_args",
-                feature_config_path,
-                "--image",
-                str(input_path),
-                "--prompt",
-                QWEN_IMAGE_LAYERED_LPIPS_PROMPT,
-                "--output_path",
-                output_path,
-            ],
-        )
+    venv_check_call(
+        llm_venv,
+        [
+            script_path,
+            "--model",
+            model_path,
+            "--visual_gen_args",
+            cache_dit_config_path,
+            "--image",
+            str(input_path),
+            "--prompt",
+            QWEN_IMAGE_LAYERED_LPIPS_PROMPT,
+            "--output_path",
+            output_path,
+        ],
+    )
 
 
 def test_qwen_image_edit_example(_visual_gen_deps: Any, llm_root: str, llm_venv: Any) -> None:

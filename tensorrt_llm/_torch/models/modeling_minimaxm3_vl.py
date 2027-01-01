@@ -15,13 +15,32 @@ from __future__ import annotations
 
 import math
 import numbers
+import typing
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
+
+if typing.TYPE_CHECKING:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
 # ---------------------------------------------------------------------------
 # MiniMax-M3 VL special tokens.
@@ -1726,7 +1745,48 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
-class MiniMaxM3VLInputProcessor:
+class _MiniMaxMediaTokenizer(MediaTokenizer):
+    _markers = ("]~b]", MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN)
+    _media_markers = _markers[1:]
+    # Only the message token can consume the first bracket of another marker.
+    # Both the tokenizer and the cache match that message token first.
+    _added_vocab_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        from transformers import PreTrainedTokenizerFast
+
+        cls = type(processor)
+        return (
+            cls.__name__ == "MiniMaxVLProcessor"
+            and cls.__module__.endswith(".processing_minimax")
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+    @staticmethod
+    def _supports_output(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        post = tokenizer.backend_tokenizer.post_processor
+        # Reject templates that duplicate the input without adding special tokens.
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return post is None or post.__getstate__() == identity.__getstate__()
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if kwargs or len(prompt) < self._min_chars:
+            return None
+        from transformers import BatchEncoding
+
+        return BatchEncoding(self._encode(prompt))
+
+
+if TYPE_CHECKING:
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor as _InputProcessorBase
+else:
+    _InputProcessorBase = object
+
+
+class MiniMaxM3VLInputProcessor(_InputProcessorBase):
     """LLM-API input processor for MiniMax-M3 VL multimodal requests.
 
     Designed to participate in TRT-LLM's multimodal input-processing
@@ -1745,6 +1805,7 @@ class MiniMaxM3VLInputProcessor:
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _MiniMaxMediaTokenizer
 
     # Opt into ``BaseMultimodalInputProcessor.call_with_token_ids`` for
     # ``prompt_token_ids`` + ``multi_modal_data`` requests (a pre-templated,
@@ -1772,6 +1833,7 @@ class MiniMaxM3VLInputProcessor:
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
 
@@ -1787,12 +1849,10 @@ class MiniMaxM3VLInputProcessor:
         # Loaded on the first image/video request; text requests need only
         # the tokenizer (see ``processor``).
         self._processor = None
-        # The HF processor tokenizes with add_special_tokens=True and the cache with False,
-        # so their ids match only if the tokenizer adds no special tokens.
+        # Text-only requests can add special tokens. The cache encodes without them.
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the MiniMax-M3 tokenizer adds "
-                "special tokens, so cached ids would differ from the HF processor's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -1878,6 +1938,8 @@ class MiniMaxM3VLInputProcessor:
                             "model directory whose processor loads with AutoProcessor (for "
                             "example, processor code registered through an auto_map entry)."
                         )
+                    owner = typing.cast("BaseMultimodalInputProcessor", self)
+                    owner._init_media_tokenization_cache(processor)
                     self._processor = processor
         return self._processor
 
@@ -1987,52 +2049,11 @@ class MiniMaxM3VLInputProcessor:
             dtype=torch.int32,
         )
 
-    @staticmethod
-    def _hw(media: Any) -> Tuple[int, int]:
-        if isinstance(media, torch.Tensor):
-            return int(media.shape[-2]), int(media.shape[-1])
-        if isinstance(media, np.ndarray):
-            return int(media.shape[0]), int(media.shape[1])
-        return int(media.height), int(media.width)
-
-    def get_num_tokens_per_image(self, *, image: Any, **kwargs: Any) -> int:
-        """Token count per image: ``(grid_h*grid_w)/merge^2 + 2`` (+VS/VE framing)."""
-        ip = self.processor.image_processor
-        h, w = self._hw(image)
-        merge = int(ip.merge_size)
-        return ip.get_number_of_image_patches(h, w) // (merge * merge) + 2
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: Any,
-        video_grid_thw: Optional[Any] = None,
-        **kwargs: Any,
-    ) -> int:
-        """Token count per video item, framing included.
-
-        The HF processor expands one ``]<]video[>[`` marker into one bracket
-        per temporal patch, ``VISION_START + VIDEO_TOKEN * (grid_h*grid_w /
-        merge^2) + VISION_END`` repeated ``grid_t`` times, so the count is
-        ``grid_t * (grid_h*grid_w / merge^2 + 2)``. A video with timing
-        also gets a timestamp before each bracket (see
-        :meth:`_video_timestamp_ids`); those are plain text tokens, outside
-        the multimodal mask, so they are not counted here.
-
-        ``video_grid_thw`` is the processor's grid for this video,
-        computed by the dummy-text pass of :func:`find_mm_token_lengths`
-        and passed as a ``[1, 3]`` row; a bare ``(t, h, w)`` triple is
-        accepted too.
-        """
-        if video_grid_thw is None:
-            raise RuntimeError(
-                "MiniMaxM3VL fast path: get_num_tokens_per_video requires "
-                "precomputed video_grid_thw from the dummy-text pass."
-            )
-        grid = torch.as_tensor(video_grid_thw).reshape(-1, 3)
-        merge = int(self.processor.video_processor.merge_size)
-        per_patch = (grid[:, 1] * grid[:, 2]) // (merge * merge) + 2
-        return int((grid[:, 0] * per_patch).sum().item())
+    def get_mm_framing_token_ids(self):
+        # An image is one bracket and a video one bracket per temporal patch,
+        # so both open with VISION_START and close with VISION_END.
+        bracket = [[self._vision_start_token_id]], [[self._vision_end_token_id]]
+        return {"image": bracket, "video": bracket}
 
     @staticmethod
     def _video_frames(video: Any) -> List[Any]:
@@ -2154,7 +2175,7 @@ class MiniMaxM3VLInputProcessor:
         slow path. We do the same here from ``num_mm_tokens_per_placeholder``
         (which already accounts for the +2 framing per bracket). An image is
         one bracket; a video is one bracket per temporal patch, as the
-        processor lays it out (see :meth:`get_num_tokens_per_video`), so the
+        processor lays it out, so the
         placeholder runs line up with the vision rows at merge time. A video
         with timing gets the processor's timestamp before each bracket (see
         :meth:`_video_timestamp_ids`); one without keeps adjacent brackets.
@@ -2235,19 +2256,16 @@ class MiniMaxM3VLInputProcessor:
         images = self._coerce_to_list(mm_data.get("image"))
         video_inputs = self._coerce_to_list(mm_data.get("video"))
         if not images and not video_inputs:
+            from tensorrt_llm.inputs.tokenization import tokenize_prompt
+
             ids = self._encode_with_tokenization_cache(text_prompt or "", sampling_params)
             if ids is not None:
                 return ids, None
-            truncate_prompt_tokens = getattr(sampling_params, "truncate_prompt_tokens", None)
-            kwargs = (
-                {}
-                if truncate_prompt_tokens is None
-                else dict(truncation=True, max_length=truncate_prompt_tokens)
-            )
-            token_ids = self._tokenizer.encode(
+            token_ids = tokenize_prompt(
+                self._tokenizer,
                 text_prompt or "",
                 add_special_tokens=getattr(sampling_params, "add_special_tokens", True),
-                **kwargs,
+                truncate_prompt_tokens=getattr(sampling_params, "truncate_prompt_tokens", None),
             )
             return list(token_ids), None
 
@@ -2383,6 +2401,34 @@ class MiniMaxM3VLInputProcessor:
                 "video_grid_thw": processed.get("video_grid_thw"),
             }
 
+        # Grids are emitted per source item even when several timestamped
+        # frame groups belong to the same video. One item publishes its length
+        # too, so that the item search checks the embedding slots of the prompt.
+        from tensorrt_llm.inputs.multimodal import (
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+            MultimodalItemMetadata,
+        )
+
+        items = []
+        for modality, marker in (
+            ("image", MINIMAX_M3_VL_IMAGE_TOKEN),
+            ("video", MINIMAX_M3_VL_VIDEO_TOKEN),
+        ):
+            data = multimodal_data.get(modality)
+            if data is None:
+                continue
+            grids = data[f"{modality}_grid_thw"]
+            merge = getattr(self.processor, f"{modality}_processor").merge_size
+            counts = compute_visual_token_counts(_flatten_grids(grids), merge)
+            start = 0
+            for i, count in enumerate(counts):
+                start = templated_text.index(marker, start)
+                items.append((start, (modality, i), count))
+                start += len(marker)
+        items.sort()
+        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            [ref for _, ref, _ in items], output_embedding_lengths=[n for _, _, n in items]
+        )
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,

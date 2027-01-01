@@ -23,13 +23,15 @@ server is the traffic it drives and the memory it lends. `master.provision_pool`
 merges the two into the file this reads back.
 """
 
+import dataclasses
 import json
+import math
 import os
 import re
 import socket
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Literal, Mapping, Optional, Tuple
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig, TorchLlmArgs
@@ -37,10 +39,13 @@ if TYPE_CHECKING:
 __all__ = [
     "CLIENT_CONFIG_NAME",
     "CONFIG_PATH_ENV",
+    "DEFAULT_EXCLUSIVE_DELETE_DELAY_S",
+    "DEFAULT_STAGING_BUFFER_BYTES",
     "MooncakeStoreConnectorConfig",
     "SEGMENTS_DIR_NAME",
     "StoreRole",
     "local_address",
+    "local_reuse_backoff",
     "parse_size",
     "pool_config",
     "provisioned_config_path",
@@ -64,6 +69,14 @@ DEFAULT_GLOBAL_SEGMENT_SIZE = 3355443200
 #: Per-process Mooncake transfer buffer, not pool capacity. Written into the
 #: rendered config so a vLLM reader of the same file sees the same value.
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824
+#: Pinned host memory per transfer direction under `stage_through_host`. Must
+#: equal `parse_size` of the `MooncakeStoreConfig.staging_buffer_bytes` default,
+#: so a client config without the key stages exactly what an unset field asks.
+DEFAULT_STAGING_BUFFER_BYTES = 1 << 30
+#: Seconds from a load to the removal of its pool copy under `exclusive_pool`:
+#: past the master's default 10 s read lease, which refuses an earlier removal.
+#: Must equal the `MooncakeStoreConfig.exclusive_delete_delay_s` default.
+DEFAULT_EXCLUSIVE_DELETE_DELAY_S = 12.0
 DEFAULT_NAMESPACE = "trtllm"
 #: Mooncake's peer-to-peer handshake, which keeps a separate metadata process
 #: out of the deployment. An empty connstring is not a form `store.setup`
@@ -239,6 +252,46 @@ def parse_size(value: Any, *, strict_units: bool = False) -> int:
     return int(float(magnitude) * scale)
 
 
+def _json_bool(raw: Dict[str, Any], name: str, default: bool, path: str) -> bool:
+    """A JSON boolean setting, refusing anything else.
+
+    `bool("false")` is True, so coercing a quoted value would silently turn on
+    what the file meant to turn off.
+    """
+    value = raw.get(name, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{name}={value!r} in {path} must be true or false")
+    return value
+
+
+def _json_int(
+    raw: Dict[str, Any], name: str, default: Optional[int], path: str, *, optional: bool = False
+) -> Optional[int]:
+    """A JSON integer setting, refusing anything else.
+
+    `int(true)` is 1 and `int(2.7)` is 2, so coercing would silently turn
+    `soft_pin_ttl_ms: true` into a 1 ms TTL. A missing or null optional
+    setting stays None.
+    """
+    value = raw.get(name, default)
+    if value is None and optional:
+        return None
+    # `bool` is a subclass of `int`, so test the exact type.
+    if type(value) is not int:
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON integer")
+    return value
+
+
+def _json_number(raw: Dict[str, Any], name: str, path: str) -> Optional[float]:
+    """An optional JSON number setting (integer or float, never a boolean)."""
+    value = raw.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name}={value!r} in {path} must be a JSON number")
+    return float(value)
+
+
 def pool_config(llm_args: "TorchLlmArgs") -> Optional["MooncakeStoreConfig"]:
     """The `mooncake_store` block of `llm_args`, if the deployment set one.
 
@@ -247,6 +300,25 @@ def pool_config(llm_args: "TorchLlmArgs") -> Optional["MooncakeStoreConfig"]:
     """
     connector = llm_args.kv_connector_config
     return connector.mooncake_store if connector is not None else None
+
+
+def local_reuse_backoff(llm_args: "TorchLlmArgs") -> Literal["off", "align"]:
+    """How a local prefix match is handled ahead of the pool under a one-model draft.
+
+    See `MooncakeStoreConfig.local_reuse_backoff`. It is an engine setting read
+    from `llm_args` on every rank, not part of the rendered client config, so a
+    deployment that inherits `MOONCAKE_CONFIG_PATH` without a `mooncake_store`
+    block gets the field's default.
+
+    Args:
+        llm_args: The engine arguments every rank parses.
+
+    Returns:
+        `"off"` to drop the draft's reuse-match backoff, or `"align"` to keep it
+        and align local matches down to a block boundary.
+    """
+    pool = pool_config(llm_args)
+    return pool.local_reuse_backoff if pool is not None else "off"
 
 
 def provisioned_config_path(run_dir: Optional[str]) -> Optional[str]:
@@ -290,6 +362,44 @@ class MooncakeStoreConnectorConfig:
     #: pools with Mooncake. Costs a copy each way, but works without GPUDirect
     #: RDMA, which registering device memory requires.
     stage_through_host: bool = False
+    #: Pinned host memory per transfer direction under `stage_through_host`.
+    #: It bounds how many pages one store call stages, not how large a page may
+    #: be. With `async_load` the load direction's share is split evenly across
+    #: the load workers.
+    staging_buffer_bytes: int = DEFAULT_STAGING_BUFFER_BYTES
+    #: Load a prefix the pool serves on background threads while the request
+    #: waits outside the batch, instead of inside the executor iteration.
+    #: Ignored unless the role reads the pool.
+    async_load: bool = False
+    #: Background load threads per rank when `async_load` is set, each with its
+    #: own CUDA stream and, under `stage_through_host`, an equal share of
+    #: `staging_buffer_bytes`.
+    async_load_workers: int = 1
+    #: Soft-pin every page this server writes for this many milliseconds, or
+    #: `None` to leave pages unpinned. Mooncake's first eviction pass refills a
+    #: shortfall in shard order rather than by age, which punches holes into
+    #: prefixes still in use; soft-pinned pages are evicted only by the second,
+    #: age-ordered pass. Must not exceed the master's `--max_kv_soft_pin_ttl`,
+    #: or the master refuses every put.
+    soft_pin_ttl_ms: Optional[int] = None
+    #: Put every page of a block, across layer groups and attention shards,
+    #: into one eviction group, so the master evicts a block whole.
+    group_blocks: bool = False
+    #: Seconds between each rank's prefix-hole and load statistics lines, or
+    #: `None` to count nothing.
+    stats_interval: Optional[float] = None
+    #: Put the pool behind the KV cache manager's host tier, which then writes
+    #: to the pool only what it drops; see `chain.py`. Ignored unless the role
+    #: writes.
+    host_tier_chain: bool = False
+    #: With `host_tier_chain`, remove the pool copy of a block a synchronous
+    #: load brought into GPU pages, so each block lives in one tier; see
+    #: `chain.py`. An asynchronous load keeps its pool copies.
+    exclusive_pool: bool = False
+    #: Seconds from such a load to the first try at removing the pool copy. A
+    #: removal the master's read lease still covers is refused and retried, so
+    #: this should outlast the lease.
+    exclusive_delete_delay_s: float = DEFAULT_EXCLUSIVE_DELETE_DELAY_S
 
     def __post_init__(self) -> None:
         """Reject settings that would fail later, inside a transfer."""
@@ -301,6 +411,27 @@ class MooncakeStoreConnectorConfig:
             raise ValueError("global_segment_size must be >= 0")
         if self.transfer_batch_size <= 0:
             raise ValueError("transfer_batch_size must be > 0")
+        if self.staging_buffer_bytes <= 0:
+            raise ValueError("staging_buffer_bytes must be > 0")
+        if self.async_load_workers < 1:
+            raise ValueError("async_load_workers must be >= 1")
+        if self.soft_pin_ttl_ms is not None and self.soft_pin_ttl_ms <= 0:
+            raise ValueError(
+                f"soft_pin_ttl_ms must be > 0, or absent to leave pages unpinned; "
+                f"got {self.soft_pin_ttl_ms}"
+            )
+        if self.stats_interval is not None and not 0 < self.stats_interval < math.inf:
+            raise ValueError(
+                f"stats_interval must be a finite number of seconds > 0, or absent "
+                f"to count nothing; got {self.stats_interval}"
+            )
+        if self.exclusive_pool and not self.host_tier_chain:
+            raise ValueError("exclusive_pool needs host_tier_chain: true")
+        if not 0 < self.exclusive_delete_delay_s < math.inf:
+            raise ValueError(
+                f"exclusive_delete_delay_s must be a finite number of seconds > 0; "
+                f"got {self.exclusive_delete_delay_s}"
+            )
 
     @property
     def capacity_only(self) -> bool:
@@ -308,8 +439,19 @@ class MooncakeStoreConnectorConfig:
         return not self.role.transfers
 
     @staticmethod
-    def from_file(path: str) -> "MooncakeStoreConnectorConfig":
-        """Read the topology from a vLLM-compatible Mooncake JSON config."""
+    def from_file(
+        path: str, pool: Optional["MooncakeStoreConfig"] = None
+    ) -> "MooncakeStoreConnectorConfig":
+        """Read the topology from a vLLM-compatible Mooncake JSON config.
+
+        Args:
+            path: The client config.
+            pool: The server's `mooncake_store` block, if it has one. A chain
+                setting the config leaves out takes the block's value, so a
+                config rendered by a launcher that predates the chain keys
+                does not turn off a host tier the block asked for. A value the
+                config states wins.
+        """
         with open(path) as handle:
             raw = json.load(handle)
         role = str(raw.get("role", StoreRole.BOTH.value)).strip().lower()
@@ -318,6 +460,14 @@ class MooncakeStoreConnectorConfig:
         except ValueError as exc:
             known = ", ".join(member.value for member in StoreRole)
             raise ValueError(f"role={role!r} in {path} is not one of: {known}") from exc
+        delete_delay_s = _json_number(raw, "exclusive_delete_delay_s", path)
+        if delete_delay_s is None and pool is not None:
+            delete_delay_s = getattr(pool, "exclusive_delete_delay_s", None)
+
+        def chain_flag(name: str) -> bool:
+            default = bool(getattr(pool, name, False)) if pool is not None else False
+            return _json_bool(raw, name, default, path)
+
         return MooncakeStoreConnectorConfig(
             master_server_address=raw.get("master_server_address", ""),
             metadata_server=raw.get("metadata_server") or DEFAULT_METADATA_SERVER,
@@ -335,7 +485,24 @@ class MooncakeStoreConnectorConfig:
             namespace=str(raw.get("namespace", DEFAULT_NAMESPACE)),
             model_key=raw.get("model_key") or None,
             transfer_batch_size=int(raw.get("transfer_batch_size", 64)),
-            stage_through_host=bool(raw.get("stage_through_host", False)),
+            stage_through_host=_json_bool(raw, "stage_through_host", False, path),
+            # A config provisioned for vLLM carries none of the staging,
+            # asynchronous-load and chain settings below, and gets synchronous
+            # loads through 1 GiB of staging. The chain settings it leaves out
+            # come from the server's mooncake_store block, if any.
+            staging_buffer_bytes=parse_size(
+                raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
+            ),
+            async_load=_json_bool(raw, "async_load", False, path),
+            async_load_workers=_json_int(raw, "async_load_workers", 1, path),
+            soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
+            group_blocks=_json_bool(raw, "group_blocks", False, path),
+            stats_interval=_json_number(raw, "stats_interval", path),
+            host_tier_chain=chain_flag("host_tier_chain"),
+            exclusive_pool=chain_flag("exclusive_pool"),
+            exclusive_delete_delay_s=(
+                DEFAULT_EXCLUSIVE_DELETE_DELAY_S if delete_delay_s is None else delete_delay_s
+            ),
         )
 
     @staticmethod
@@ -359,7 +526,67 @@ class MooncakeStoreConnectorConfig:
                 "started by the launcher rather than spawned by the server, "
                 "since it cannot inherit the path."
             )
-        return MooncakeStoreConnectorConfig.from_file(path)
+        return MooncakeStoreConnectorConfig.from_file(path, pool)
+
+    def with_store_transport(
+        self, rank: int, environ: Optional[Mapping[str, str]] = None
+    ) -> Tuple["MooncakeStoreConnectorConfig", int]:
+        """This config as the store's transport needs it, and the store bytes
+        this rank stands for.
+
+        On an NVLink pool (``protocol: nvlink``) the connector mounts no
+        segment of its own (the store host donor provides those bytes as EGM,
+        see `store_host_donor.adopt_store_segment`) and copies pages between
+        EGM and the KV pool directly, with no staging. Every changed key is
+        logged. Otherwise the config comes back unchanged, unless the store
+        host donor lends over NVLink: a store with mixed protocols places pages
+        where readers cannot reach them.
+        """
+        from tensorrt_llm.logger import logger
+
+        from ...store_host_donor import EGM_PROTOCOL, EGM_TAG, active_donor, latch_egm_environment
+
+        if self.protocol != EGM_PROTOCOL:
+            donor = active_donor()
+            if donor is not None and donor.egm:
+                raise ValueError(
+                    f"store_host_donor lends over {EGM_PROTOCOL} but the Mooncake config "
+                    f"names protocol {self.protocol!r}; set protocol {EGM_PROTOCOL!r} in both"
+                )
+            return self, self.global_segment_size
+        donor = active_donor()
+        if donor is not None and not donor.egm:
+            raise ValueError(
+                f"The Mooncake config names protocol {EGM_PROTOCOL!r} but store_host_donor "
+                f"lends over {donor.protocol!r}; set protocol {EGM_PROTOCOL!r} in both"
+            )
+        if self.tenant_id:
+            raise ValueError(
+                f"An {EGM_PROTOCOL} pool is served from store host donor clients, "
+                "which carry no tenant_id; drop tenant_id"
+            )
+        latched = latch_egm_environment(None if environ is None else dict(environ))
+        overrides = {
+            "device_name": "",
+            # Zero keeps Mooncake off its CPU memcpy path, which a GPU page
+            # cannot take.
+            "global_segment_size": 0,
+            "stage_through_host": False,
+        }
+        changed = {
+            key: [getattr(self, key), value]
+            for key, value in overrides.items()
+            if getattr(self, key) != value
+        }
+        record = {
+            "role": "connector",
+            "rank": rank,
+            "store_bytes": self.global_segment_size,
+            "changed": changed,
+            "env": latched,
+        }
+        logger.warning(f"{EGM_TAG}_ENGAGED {json.dumps(record, sort_keys=True)}")
+        return dataclasses.replace(self, **overrides), self.global_segment_size
 
     def resolve_model_key(self, model: Any) -> str:
         """The model identity to namespace keys by.

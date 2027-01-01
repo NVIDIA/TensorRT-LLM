@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention-4 (CuTe DSL) generation kernels on SM90 and SM100, shared by the FA4 FMHA libraries.
+"""FlashAttention-4 (CuTe DSL) helpers for vision context and generation.
 
-``flash_attn4_generation`` (decode and linear speculative verification) and the shared-prefix
-attention of ``shared_prefix_fa4`` / ``sampling_shared_prefix`` both use:
+``flash_attn4_context``, ``flash_attn4_generation`` and ``shared_prefix_fa4`` use
+``fa4_arch_supported`` to check GPU support. They use ``fa4_forward`` to load the forward
+kernel. The loader returns None if it cannot import ``flash_attn.cute``.
 
-* ``fa4_forward``: FA4's forward, or None when ``flash_attn.cute`` cannot be imported;
+Generation and shared-prefix attention also use the following paged KV helpers.
+
 * ``rope_write_kv_paged`` / ``write_kv_paged``: the step's RoPE and its K/V written into the paged
   pool at ``kv_len - q_len + j``, in one launch (``fused_rope_supported`` says which rotary
   embeddings it reproduces);
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
 FA4_TILE_MN = (64, 128)
@@ -54,28 +57,44 @@ FA4_NUM_THREADS = 256
 """FA4 SM90 tile for generation rows. With GQA packing a row holds ``q_len * heads_per_kv_head``
 query rows, usually far fewer than 128, so a 64-row tile pads less than the default 128-row one."""
 
-FA4_SUPPORTED_SMS = (90, 100)
-"""Compute capabilities (major * 10 + minor) the FA4 libraries run on: Hopper and Blackwell."""
+FA4_SUPPORTED_SMS = (90, 100, 103)
+"""Compute capabilities (major * 10 + minor) for FA4 generation and shared prefix."""
 
 
 @functools.lru_cache(maxsize=8)
-def _fa4_sm(device_index: Optional[int]) -> int:
+def _fa4_sm_for_index(device_index: int) -> int:
     major, minor = torch.cuda.get_device_capability(device_index)
     return major * 10 + minor
 
 
-def fa4_arch_supported(device=None) -> bool:
-    """Whether the GPU is one the FA4 libraries run on (``FA4_SUPPORTED_SMS``)."""
+def _fa4_sm(device_index: int | None) -> int:
+    # Resolve an implicit device before the cache lookup when one worker switches GPUs.
+    return _fa4_sm_for_index(torch.cuda.current_device() if device_index is None else device_index)
+
+
+def fa4_arch_supported(
+    device: torch.device | str | int | None = None,
+    *,
+    supported_sms: tuple[int, ...] = FA4_SUPPORTED_SMS,
+) -> bool:
+    """Check whether the GPU architecture supports the requested FA4 path.
+
+    Args:
+        device: CUDA device to check. An omitted device or index selects the current GPU.
+        supported_sms: Compute capabilities as ``major * 10 + minor``. The default
+            ``FA4_SUPPORTED_SMS`` covers generation and shared-prefix attention.
+            Vision context passes ``(103,)``.
+    """
     if not torch.cuda.is_available():
         return False
     index = torch.device(device).index if device is not None else None
-    return _fa4_sm(index) in FA4_SUPPORTED_SMS
+    return _fa4_sm(index) in supported_sms
 
 
 def fa4_generation_options(device=None) -> dict:
     """Tile and thread options of the FA4 calls over generation rows.
 
-    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 takes FA4's own defaults (128-row tile,
+    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 and SM103 use FA4's defaults (128-row tile,
     two Q stages, a warp-specialized kernel that sets its own thread count).
     """
     index = torch.device(device).index if device is not None else None
@@ -519,8 +538,9 @@ def allocate_split_workspace(
     """Partial-state buffers of a split call (``fa4_paged_generation_split``) of one shape:
     ``(q_rep, split_out, split_lse, last_out, last_lse)``.
 
-    The call writes them, so a caller owns its workspace (one per executor and shape, shared by
-    the layers of a forward) and never shares it with another executor running concurrently.
+    The call writes them, so each executor owns its workspace (or slices views
+    from a per-manager high-water backing, never shared across concurrent
+    executors).
     """
     n = rows * splits
     # Normal (not inference) tensors: the buffers outlive the call that creates them.
@@ -556,8 +576,9 @@ def fa4_paged_generation_split(
         q: [rows * q_len, heads, head_dim] (rotary embedding applied).
         out: [rows * q_len, heads, head_dim] output.
         tables: ``split_tables(page_table, kv_lens, q_len, splits, tokens_per_block)``.
-        workspace: the caller's ``allocate_split_workspace(rows, splits, q_len, heads,
-            head_dim, ...)``.
+        workspace: 5-tensor partial-state workspace matching
+            ``allocate_split_workspace(rows, splits, q_len, heads, head_dim, ...)``
+            (dedicated or sliced from a per-manager high-water backing).
         lse: optional [rows, heads, q_len] float32 output, the natural-log LSE (FA4's layout).
     """
     fwd = fa4_forward()
@@ -648,7 +669,7 @@ def page_layout(metadata: "TrtllmAttentionMetadata", layer_idx: int) -> tuple[in
     V2 entries are base page indices that the device-side copy multiplies by the
     pool's index scale, and ``get_buffers`` folds K and V into one page.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     pool_index = int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[layer_idx]])
     return pool_index, manager.get_layer_page_index_scale(layer_idx), int(manager.kv_factor)
 

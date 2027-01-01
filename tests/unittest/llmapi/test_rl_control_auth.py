@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import json
+from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 from test_common.serve.fakes import FakeAsyncLLM, FakeLlmArgs
 
 from tensorrt_llm.llmapi.async_llm import AsyncLLM
@@ -27,17 +29,24 @@ from tensorrt_llm.serve.rl_control_auth import RL_CONTROL_AUTH_HEADER, build_rl_
 pytestmark = pytest.mark.cpu_only
 
 
-def _make_server(enabled: bool) -> OpenAIServer:
+class _ControlMethods(NamedTuple):
+    collective_rpc: AsyncMock
+    release: AsyncMock
+    resume: AsyncMock
+
+
+def _make_server(enabled: bool) -> tuple[OpenAIServer, _ControlMethods]:
     server = object.__new__(OpenAIServer)
     server.app = FastAPI()
     server.generator = object.__new__(AsyncLLM)
-    server.generator.collective_rpc = AsyncMock()
-    server.generator.release = AsyncMock()
-    server.generator.resume = AsyncMock()
+    methods = _ControlMethods(collective_rpc=AsyncMock(), release=AsyncMock(), resume=AsyncMock())
+    server.generator.collective_rpc = methods.collective_rpc
+    server.generator.release = methods.release
+    server.generator.resume = methods.resume
     server._enable_rl_control_endpoints = enabled
     server._rl_control_api_key = "secret"
     server._register_rl_control_routes()
-    return server
+    return server, methods
 
 
 def _post_signed(client: TestClient, endpoint: str, payload: dict, key: str = "secret"):
@@ -73,8 +82,8 @@ def test_rl_control_routes_require_async_llm():
 
 
 def test_rl_control_routes_disabled_by_default():
-    server = _make_server(enabled=False)
-    paths = {route.path for route in server.app.routes}
+    server, _ = _make_server(enabled=False)
+    paths = {route.path for route in server.app.routes if isinstance(route, Route)}
 
     assert "/release_memory" not in paths
     assert "/resume_memory" not in paths
@@ -90,14 +99,14 @@ def test_rl_control_routes_disabled_by_default():
     ],
 )
 def test_rl_control_routes_require_auth(endpoint):
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
 
     with TestClient(server.app) as client:
         response = client.post(endpoint, json={"tags": ["kv_cache"]})
 
     assert response.status_code == 401
-    server.generator.collective_rpc.assert_not_awaited()
-    server.generator.release.assert_not_awaited()
+    methods.collective_rpc.assert_not_awaited()
+    methods.release.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -109,18 +118,18 @@ def test_rl_control_routes_require_auth(endpoint):
     ],
 )
 def test_rl_control_routes_reject_wrong_key(endpoint):
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
 
     with TestClient(server.app) as client:
         response = _post_signed(client, endpoint, {"tags": ["kv_cache"]}, key="wrong")
 
     assert response.status_code == 401
-    server.generator.collective_rpc.assert_not_awaited()
-    server.generator.release.assert_not_awaited()
+    methods.collective_rpc.assert_not_awaited()
+    methods.release.assert_not_awaited()
 
 
 def test_rl_control_routes_reject_non_ascii_signature():
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
 
     with TestClient(server.app) as client:
         response = client.post(
@@ -133,12 +142,12 @@ def test_rl_control_routes_reject_non_ascii_signature():
         )
 
     assert response.status_code == 401
-    server.generator.collective_rpc.assert_not_awaited()
-    server.generator.release.assert_not_awaited()
+    methods.collective_rpc.assert_not_awaited()
+    methods.release.assert_not_awaited()
 
 
 def test_rl_control_routes_reject_signature_for_different_body():
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
     signed_body = json.dumps({"tags": ["kv_cache"]}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     headers.update(build_rl_control_auth_headers("secret", signed_body))
@@ -151,8 +160,8 @@ def test_rl_control_routes_reject_signature_for_different_body():
         )
 
     assert response.status_code == 401
-    server.generator.collective_rpc.assert_not_awaited()
-    server.generator.release.assert_not_awaited()
+    methods.collective_rpc.assert_not_awaited()
+    methods.release.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -162,31 +171,31 @@ def test_rl_control_routes_reject_signature_for_different_body():
     ],
 )
 def test_rl_control_routes_accept_valid_signature(endpoint, payload, rpc_name, rpc_args):
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
 
     with TestClient(server.app) as client:
         response = _post_signed(client, endpoint, payload)
 
     assert response.status_code == 200
-    server.generator.collective_rpc.assert_awaited_once_with(rpc_name, args=rpc_args)
+    methods.collective_rpc.assert_awaited_once_with(rpc_name, args=rpc_args)
 
 
 @pytest.mark.parametrize("method", ["release", "resume"])
 def test_memory_control_uses_normalized_api_with_valid_signature(method: str):
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
     with TestClient(server.app) as client:
         response = _post_signed(client, f"/{method}_memory", {"tags": ["kv_cache"]})
     assert response.status_code == 200
-    getattr(server.generator, method).assert_awaited_once_with(["kv_cache"])
-    server.generator.collective_rpc.assert_not_awaited()
+    getattr(methods, method).assert_awaited_once_with(["kv_cache"])
+    methods.collective_rpc.assert_not_awaited()
 
 
 def test_release_memory_requires_tags():
-    server = _make_server(enabled=True)
+    server, methods = _make_server(enabled=True)
 
     with TestClient(server.app) as client:
         response = _post_signed(client, "/release_memory", {})
 
     assert response.status_code == 422
-    server.generator.collective_rpc.assert_not_awaited()
-    server.generator.release.assert_not_awaited()
+    methods.collective_rpc.assert_not_awaited()
+    methods.release.assert_not_awaited()

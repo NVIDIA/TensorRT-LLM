@@ -8,8 +8,9 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-
-from ._masked_embedding_gather import masked_embedding_gather as _gather
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.kernels._masked_embedding_gather import (
+    masked_embedding_gather as _gather,
+)
 
 
 class MaskedEmbeddingGather(OpWrapper):

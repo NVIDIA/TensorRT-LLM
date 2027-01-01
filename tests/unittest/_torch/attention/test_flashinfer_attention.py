@@ -131,6 +131,7 @@ class TestFlashInferAttention(unittest.TestCase):
             flashinfer_backend._get_attention_layer_indices(
                 FakeHybridManager()), [10, 30])
 
+    @pytest.mark.post_merge
     def test_attention_layer_indices_support_v1_manager(self) -> None:
 
         class FakeV1Manager:
@@ -148,6 +149,8 @@ class TestFlashInferAttention(unittest.TestCase):
             self.skipTest("CUDA is required for FlashInfer metadata")
 
         class FakeHybridManager:
+            get_buffers: mock.Mock
+            get_batch_cache_indices_flat: mock.Mock
             blocks_in_primary_pool = 4
             max_blocks_per_seq = 4
             tokens_per_block = 32

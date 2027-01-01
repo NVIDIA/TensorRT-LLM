@@ -13,6 +13,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -596,10 +597,11 @@ class SSMaxScalingFusedQ(OpWrapper):
         if tokens == 0:
             return out
         hb = min(_HEADS_PER_PROGRAM, triton.next_power_of_2(heads))
+        pdl = get_env_enable_pdl()
         _ssmax_fused_q_kernel[(tokens, triton.cdiv(heads, hb))](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0),
             out, out.stride(0), out.stride(1), tail, tail.stride(0), tail.stride(1), heads,
-            ROPE=bool(rope), HB=hb, USE_PDL=True, num_warps=4, launch_pdl=True,
+            ROPE=bool(rope), HB=hb, USE_PDL=pdl, num_warps=4, launch_pdl=pdl,
             enable_fp_fusion=False,
         )  # fmt: skip
         return out

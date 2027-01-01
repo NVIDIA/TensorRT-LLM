@@ -186,6 +186,24 @@ def test_flash_routes_with_or_without_the_multimodal_encoder(
     assert _qualified(modeling_v2_resolve(config, llm_args)) == target
 
 
+def test_text_only_target_sets_disable_mm_encoder_on_its_frozen_config(monkeypatch):
+    """The engine reads the encoder setting from the target's config, which is frozen by then."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_nvfp4__sm_100__default import (
+        modeling,
+    )
+
+    def build_nothing(self, model_config):
+        torch.nn.Module.__init__(self)
+        self.model_config = model_config
+
+    monkeypatch.setattr(modeling.Glm5NextForCausalLM, "__init__", build_nothing)
+    config = _model_config(_flash_config())
+    config._frozen = True
+    target = modeling.ModelingV2Glm53FlashNvfp4Sm100Default
+    target.__init__(object.__new__(target), config)
+    assert config.disable_mm_encoder
+
+
 @pytest.mark.parametrize(
     "text_overrides, quant_algo, spec_config, mapping_kwargs, missed",
     [
@@ -417,6 +435,15 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         (dict(lm_head_output_dtype="float32"), r"lm_head_output_dtype=float32 \(only auto\)"),
         (dict(allreduce_strategy="NCCL"), r"allreduce_strategy=NCCL \(only AUTO or ONESHOT\)"),
         (dict(kv_cache_config={"dtype": "fp8_ds_mla"}), r"KV cache fp8_ds_mla \(only FP8\)"),
+        (
+            dict(
+                kv_cache_config={
+                    "use_kv_cache_manager_v2": True,
+                    "mamba_state_config": {"kda_2fp4_replay": True},
+                }
+            ),
+            r"KDA 2FP4 replay \(only FP32 KDA states\)",
+        ),
     ],
     ids=[
         "breakable-prefill-graphs",
@@ -426,6 +453,7 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         "fp32-logits",
         "nccl-allreduce",
         "fp8-ds-mla-cache",
+        "kda-2fp4",
     ],
 )
 def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
@@ -605,32 +633,6 @@ def test_fp8_constructor_refuses_what_route_declines():
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
 
 
-@pytest.mark.parametrize(
-    "multimodal_data, refused",
-    [
-        (None, None),
-        ({}, None),
-        ({"image": {"pixel_values": torch.zeros(1)}}, "image"),
-        ({"video": {"pixel_values_videos": torch.zeros(1)}}, "video"),
-    ],
-    ids=["text", "empty-payload", "image", "video"],
-)
-def test_fp8_target_refuses_media_on_admission(multimodal_data, refused):
-    """The text-only target fails a media request on admission, as that request's own error."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling import (
-        ModelingV2Glm53FlashFp8Sm10xTp4,
-    )
-
-    request = SimpleNamespace(py_multimodal_data=multimodal_data)
-    if refused is None:
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
-        return
-    with pytest.raises(ValueError, match=f"carries {refused} input"):
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
-
-
 # The NVFP4 tp4 target: sm_100 and sm_103, with the engine it is written for.
 
 
@@ -709,6 +711,20 @@ def test_tp4_engine_routes_to_the_tp4_target(mode, sm, spec_config, layout, monk
         (None, _TP4, dict(max_batch_size=512), _SPLIT, "max_batch_size 512"),
         # a step's rows are split over the 4 ranks
         (None, _TP4, dict(max_num_tokens=8190), _SPLIT, "max_num_tokens 8190"),
+        # its KDA layers keep FP32 states; the default targets' stock KDA layers pack them
+        (
+            None,
+            _TP4,
+            dict(
+                kv_cache_config=KvCacheConfig(
+                    tokens_per_block=128,
+                    use_kv_cache_manager_v2=True,
+                    mamba_state_config={"kda_2fp4_replay": True},
+                )
+            ),
+            _SPLIT,
+            "KDA 2FP4 replay",
+        ),
     ],
     ids=[
         "attention-dp",
@@ -720,6 +736,7 @@ def test_tp4_engine_routes_to_the_tp4_target(mode, sm, spec_config, layout, monk
         "pool-rebalance",
         "batch-512",
         "max-num-tokens-8190",
+        "kda-2fp4",
     ],
 )
 def test_what_the_tp4_target_declines_goes_to_the_default_targets(

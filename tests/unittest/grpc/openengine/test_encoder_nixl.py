@@ -198,7 +198,8 @@ def test_unproven_rpc_failure_after_write_quarantines_receiver(pair, monkeypatch
 
 
 def test_real_grpc_marked_rejection_releases_receiver_and_allows_a_fresh_reference():
-    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    pool = ThreadPoolExecutor(max_workers=2)
+    server = grpc.server(pool)
     port = server.add_insecure_port("127.0.0.1:0")
     producer = _cache(f"127.0.0.1:{port}")
     consumer = _cache()
@@ -230,9 +231,11 @@ def test_real_grpc_marked_rejection_releases_receiver_and_allows_a_fresh_referen
         assert torch.equal(actual[0], torch.arange(8, dtype=torch.float32).reshape(2, 4))
         assert _writes(producer) == 2
     finally:
+        # A numeric grace period starts a separate gRPC cancellation thread.
+        server.stop(None)
+        pool.shutdown(wait=True)
         consumer.close()
         producer.close()
-        assert server.stop(0).wait(5)
 
 
 @pytest.mark.asyncio

@@ -32,12 +32,12 @@ from _torch.attention.multi_gpu.helix_test_utils import (
     compute_mismatch_ratio,
     copy_weights_for_cp,
     create_helix_gen_metadata,
+    mpi_pool_executor,
     run_helix_test,
     setup_kv_and_metadata,
     split_inputs_for_rank,
 )
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -62,6 +62,8 @@ MPI.pickle.__init__(
     cloudpickle.loads,
     pickle.HIGHEST_PROTOCOL,
 )
+
+pytestmark = pytest.mark.no_xdist
 
 
 # Values for deepseek_v3_lite.
@@ -325,6 +327,7 @@ def _make_latent_cache_gen(
     )
     # use cp_allgather here to broadcast from rank 0 to all other ranks
     ret_all = cp_allgather(ret, mapping=mapping, dim=0)
+    assert isinstance(ret_all, torch.Tensor)
     ret = ret_all.view(world_size, *ret.shape)[0]
     if rank == world_size - 1:
         return None
@@ -562,6 +565,7 @@ def _full_test_multi_gpu(
     )
     # Broadcast reference output from rank 0 to all ranks.
     ref_output_all = cp_allgather(ref_output, mapping=mapping, dim=0)
+    assert isinstance(ref_output_all, torch.Tensor)
     ref_output = ref_output_all.view(world_size, *ref_output.shape)[0]
 
     test_params = (
@@ -702,10 +706,10 @@ def test_helix_alltoall_after_v_up_gemm_in_cuda_graph(world_size: int):
     """
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs {world_size} GPUs to run this test")
-    with MPIPoolExecutor(max_workers=world_size) as executor:
+    with mpi_pool_executor(world_size) as executor:
         results = executor.map(
             helix_utils.run_single_rank,
             *zip(*[(_alltoall_after_v_up_gemm, world_size, 20)] * world_size),
         )
         num_bad = list(results)
-    assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"
+        assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"

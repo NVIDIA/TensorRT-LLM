@@ -32,6 +32,7 @@ from tensorrt_llm._torch.utils import (
     ActType_TrtllmGen,
     Fp4QuantizedTensor,
     MxFp8QuantizedTensor,
+    is_torch_compiling,
 )
 
 from ..activation import materialize_activation_params, resolve_activation_support
@@ -67,6 +68,9 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
     #: ``run_moe`` takes ``MoERunContext.prerouted`` (the native op's
     #: pre-routed entry point).
     supports_prerouted_routing: bool = False
+
+    #: Enabled only on the DSpark V4.1 MXFP4 draft leaf.
+    sm103_draft_moe: bool = False
 
     #: The decode MoE engine's call state where the model declares its decode kernels (``decode_tuning``),
     #: created with the weights (``cache_derived_state``).
@@ -250,6 +254,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         workspace: dict | None = None,
     ) -> torch.Tensor | tuple:
         del workspace  # TRTLLMGen kernels allocate their own intermediates.
+        if not ctx.do_finalize and (is_torch_compiling() or torch.compiler.is_compiling()):
+            self.validate_compiled_unfinalized_output()
         k = prepare_kernel_inputs(self, ctx)
         prerouted = ctx.prerouted
         if prerouted is not None and not self.supports_prerouted_routing:
@@ -326,6 +332,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             cute_fc2_rows=self.cute_fc2_rows,
             sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
             dynamic_experts=dynamic_experts,
+            sm103_draft_moe=self.sm103_draft_moe,
         )
 
         if not k.do_finalize:
@@ -351,6 +358,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
 
         # When output is provided, use it directly as the result
         final_hidden_states = k.moe_output if k.moe_output is not None else outputs
+        assert isinstance(final_hidden_states, torch.Tensor)
         # Slice output if it was padded (only needed when moe_output is not provided)
         if k.moe_output is None and final_hidden_states.shape[1] > self.hidden_size:
             final_hidden_states = final_hidden_states[:, : self.hidden_size].contiguous()
@@ -363,11 +371,14 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
     supports_gptoss_style = True
 
     def supports_unfinalized_output(self) -> bool:
-        """The NVFP4 runner honors ``do_finalize=False``.
+        """Only eager calls can consume the runtime layout of the NVFP4 FC2 rows."""
+        return not (is_torch_compiling() or torch.compiler.is_compiling())
 
-        MXFP4 leaves declare un-finalized support independently of NVFP4.
-        """
-        return True
+    def validate_compiled_unfinalized_output(self) -> None:
+        raise NotImplementedError(
+            "Unfinalized packed NVFP4 MoE is eager-only. The runtime tactic and routing "
+            "determine the FC2 layout. Use do_finalize=True or disable torch.compile."
+        )
 
     # Group size of the ``Bmm_E2m1_E2m1E2m1_..._siTuGlu_*`` cubins. Whether a
     # leaf may reach them is ``supports_situ``, declared on the leaf because it

@@ -32,6 +32,8 @@ namespace kernels::mhc::sm103
 //! Returns true only when compiled with sm_103a kernels and executing on an SM103 GPU.
 bool isSupported();
 
+void launchRouterSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, float* out, int rows, cudaStream_t stream);
+
 //! Hardware-Cluster DSMEM MMA + Sinkhorn mHC coefficient kernel (M in [1, 128]).
 //! Reads FP32 weight [24, 4*H] directly and splits each value into 3 exact BF16 parts in registers.
 void launchMhcCoefSm103(__nv_bfloat16 const* residual, float const* weight, float const* scale, float const* base,
@@ -81,11 +83,11 @@ struct MhcPostCollapseNormSm103Params
     bool foldIdxI32{true};
     int quantMode{0};   //!< 0: BF16 only, 1: BF16 + MXFP8, 2: MXFP8 only (skip BF16), 3: BF16 + linear NVFP4.
     bool resAfterWait{false};
-    int clusterSize{0}; //!< 0: auto (C=5/3/2 for Low-M H=5120, C=1 otherwise).
+    int clusterSize{0}; //!< 0 selects TMA for eligible M=32/128 folds or the default vector-load kernel.
     bool usePdl{true};
 };
 
-//! SM103 256-bit and Hardware-Cluster (C=5/3/2) PostCollapseNorm + lossless BF16 PostMoE Fold kernel.
+//! SM103 PostCollapseNorm with optional BF16 PostMoE fold and TMA residual staging.
 void launchMhcPostCollapseNormSm103(MhcPostCollapseNormSm103Params const& params, cudaStream_t stream);
 
 //! SM103 256-bit BF16 -> 128x4 swizzled NVFP4 row quantization (N % 128 == 0, reads device scaleFactorPtr).

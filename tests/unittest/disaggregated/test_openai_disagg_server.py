@@ -25,8 +25,10 @@ from starlette.datastructures import Headers
 from starlette.types import Message
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole, extract_disagg_cfg
-from tensorrt_llm.serve import anthropic_adapter, openai_disagg_server
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve import openai_disagg_server
+from tensorrt_llm.serve._base import app_builder
+from tensorrt_llm.serve.api.anthropic import adapter as anthropic_adapter
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -63,10 +65,10 @@ async def test_server_keep_alive_timeout_is_passed_to_uvicorn(
 
     uvicorn_config = object()
     config_factory = Mock(return_value=uvicorn_config)
-    uvicorn_server = SimpleNamespace(serve=AsyncMock())
+    uvicorn_server = SimpleNamespace(serve=AsyncMock(), started=True)
     server_factory = Mock(return_value=uvicorn_server)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", config_factory)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Server", server_factory)
+    monkeypatch.setattr(app_builder.uvicorn, "Config", config_factory)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", server_factory)
 
     await server(host="localhost", port=8000)
 
@@ -99,16 +101,31 @@ async def test_single_process_server_fails_seat_waiters_when_shutdown_begins(tmp
                 await asyncio.sleep(0.02)
 
         uvicorn_server.serve = serve
-        monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", Mock())
-        monkeypatch.setattr(
-            openai_disagg_server, "create_uvicorn_server", Mock(return_value=uvicorn_server)
-        )
+        monkeypatch.setattr(app_builder.uvicorn, "Config", Mock())
+        monkeypatch.setattr(app_builder, "create_uvicorn_server", Mock(return_value=uvicorn_server))
         await asyncio.wait_for(server(host="127.0.0.1", port=0), timeout=10)
         fail.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_http_cluster_storage_request_is_proxied_to_coordinator():
+async def test_fleet_worker_whose_startup_fails_raises(tmp_path, monkeypatch):
+    """A fleet worker raises when its startup fails, so its launcher sees the failure."""
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True))
+        # As when the coordinator refuses the fleet's internal_request_auth_key.
+        refused = AsyncMock(side_effect=RuntimeError("refused"))
+        monkeypatch.setattr(server._service, "setup", refused)
+        with pytest.raises(RuntimeError, match="fleet worker failed to start"):
+            await asyncio.wait_for(server(host="127.0.0.1", port=0), timeout=10)
+        refused.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path, monkeypatch):
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
     payload = b'{"key":"worker","value":"ready"}'
 
     async def receive():
@@ -120,24 +137,93 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator():
             "method": "POST",
             "path": "/set",
             "query_string": b"source=worker",
-            "headers": [(b"content-type", b"application/json")],
+            # Request.url is built from the Host header, which here makes its path /select.
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"host", b"localhost/select?"),
+            ],
         },
         receive,
     )
-    server = OpenAIDisaggServer.__new__(OpenAIDisaggServer)
-    server._coordinator = SimpleNamespace(
-        proxy_cluster_storage_request=AsyncMock(
-            return_value=(b'{"result":true}', 200, "application/json")
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True, http_cluster_storage=True))
+        relay = AsyncMock(return_value=(b'{"result":true}', 200, "application/json"))
+        monkeypatch.setattr(server._coordinator, "proxy_cluster_storage_request", relay)
+
+        response = await server._proxy_cluster_storage_request(request)
+
+        relay.assert_awaited_once_with(
+            "POST", "/set", [("source", "worker")], payload, "application/json"
         )
-    )
+        assert response.status_code == 200
+        assert response.body == b'{"result":true}'
+        assert response.headers.get("x-trtllm-public-cluster-storage") == "1"
 
-    response = await server._proxy_cluster_storage_request(request)
+        # A body larger than any record is refused, and reading stops past the limit.
+        chunk = b"v" * 65536
+        chunks = [chunk] * (server._disagg_cluster_storage.max_request_bytes() // len(chunk) + 2)
 
-    server._coordinator.proxy_cluster_storage_request.assert_awaited_once_with(
-        "POST", "/set", [("source", "worker")], payload, "application/json"
-    )
-    assert response.status_code == 200
-    assert response.body == b'{"result":true}'
+        async def receive_large():
+            body = chunks.pop()
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        large_request = Request(
+            {"type": "http", "method": "POST", "path": "/set", "query_string": b"", "headers": []},
+            receive_large,
+        )
+
+        response = await server._proxy_cluster_storage_request(large_request)
+
+        assert response.status_code == 413
+        relay.assert_awaited_once()
+        assert chunks
+
+        # The coordinator refusing the fleet's own signature is no answer to the
+        # worker's key: the worker gets a server error and keeps retrying.
+        relay.return_value = (b"", 401, "application/msgpack")
+        request = Request(
+            {"type": "http", "method": "GET", "path": "/get", "query_string": b"", "headers": []},
+            receive,
+        )
+        response = await server._proxy_cluster_storage_request(request)
+        assert response.status_code == 502
+
+        # A 422 from the coordinator (malformed/schema-invalid JSON) is relayed intact.
+        relay.return_value = (b'{"result":false}', 422, "application/json")
+        bad_request = Request(
+            {"type": "http", "method": "POST", "path": "/set", "query_string": b"", "headers": []},
+            receive,
+        )
+        response = await server._proxy_cluster_storage_request(bad_request)
+        assert response.status_code == 422
+        assert response.headers.get("x-trtllm-public-cluster-storage") == "1"
+
+
+@pytest.mark.asyncio
+async def test_fleet_public_cluster_info_hides_topology_only_with_auth_key(tmp_path):
+    """Fleet public /cluster_info drops topology fields only when auth key is set."""
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
+    full_info = {
+        "is_ready": True,
+        "server_lists": {"context": ["127.0.0.1:8001"], "generation": ["127.0.0.1:8002"]},
+    }
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True))
+        server._coordinator.is_ready = AsyncMock(return_value=True)
+        server._coordinator.cluster_info = AsyncMock(
+            return_value={**full_info, "local_generation_owner_pid": 123}
+        )
+
+        # Unauthenticated fleet keeps existing full response.
+        server._config.internal_request_auth_key = None
+        unauth_resp = await server.cluster_info()
+        assert json.loads(unauth_resp.body) == full_info
+
+        # Authenticated fleet returns readiness only.
+        server._config.internal_request_auth_key = "secret"
+        auth_resp = await server.cluster_info()
+        assert json.loads(auth_resp.body) == {"is_ready": True}
 
 
 @pytest.mark.parametrize("bounded_replay", [False, True])
@@ -436,8 +522,12 @@ async def test_first_chunk_wait_cancels_and_closes_upstream(cancel_task: bool) -
 
 
 @pytest.mark.asyncio
-async def test_client_disconnect_before_first_chunk_ends_request_quietly(streaming_server):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_client_disconnect_before_first_chunk_ends_request_quietly(
+    streaming_server, protected
+):
     """An early disconnect returns a plain response instead of raising into the ASGI server."""
+    streaming_server._service.context_cancellation_enabled = protected
     started = asyncio.Event()
     closed = asyncio.Event()
     disconnected = asyncio.Event()
@@ -520,12 +610,16 @@ async def _failing_generation_stream():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["completion", "chat"])
-async def test_stream_failing_before_first_chunk_returns_http_error(kind, streaming_server):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_stream_failing_before_first_chunk_returns_http_error(
+    kind, streaming_server, protected
+):
     """A generation server that fails its KV transfer yields no chunk; answer 500, not a cut 200."""
 
     async def entry_point(request, hooks):
         return _failing_generation_stream()
 
+    streaming_server._service.context_cancellation_enabled = protected
     request = _stream_request(kind)
     wrapper = streaming_server._wrap_entry_point(entry_point, type(request))
 
@@ -582,7 +676,9 @@ async def test_stream_closed_before_iteration_closes_upstream(kind, streaming_se
 
     response = await wrapper(request, _streaming_raw_request())
     assert isinstance(response, StreamingResponse)
-    await response.body_iterator.aclose()
+    body = response.body_iterator
+    assert isinstance(body, AsyncGenerator)
+    await body.aclose()
 
     assert closed == [True]
 
@@ -659,6 +755,7 @@ async def test_responses_stream_failing_before_first_frame_ends_with_error_event
         async for frame in response.body_iterator:
             frames.append(frame)
     assert len(frames) == 1
+    assert isinstance(frames[0], bytes)
     assert frames[0].startswith(b"event: error")
     assert json.loads(frames[0].decode().split("data: ", 1)[1])["sequence_number"] == 0
 
@@ -707,7 +804,8 @@ async def test_anthropic_stream_failing_before_first_chunk_ends_with_error_event
     """/v1/messages keeps its 200 and ends a stream that fails before its first chunk with an error."""
     server = streaming_server
     server._service = SimpleNamespace(
-        openai_chat_completion=AsyncMock(return_value=_failing_generation_stream())
+        context_cancellation_enabled=False,
+        openai_chat_completion=AsyncMock(return_value=_failing_generation_stream()),
     )
 
     response = await server.anthropic_messages(
@@ -716,13 +814,15 @@ async def test_anthropic_stream_failing_before_first_chunk_ends_with_error_event
 
     assert isinstance(response, StreamingResponse)
     frames = [frame async for frame in response.body_iterator]
+    assert isinstance(frames[-1], str)
     assert frames[-1].startswith("event: error")
     assert json.loads(frames[-1].split("data: ", 1)[1])["error"]["type"] == "api_error"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True])
 async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
-    monkeypatch, streaming_server
+    monkeypatch, streaming_server, protected
 ):
     """/v1/messages does not wait for the first chunk, so pings keep a slow stream alive."""
     monkeypatch.setattr(anthropic_adapter, "STREAM_PING_INTERVAL_S", 0.01)
@@ -735,13 +835,15 @@ async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
 
     server = streaming_server
     server._service = SimpleNamespace(
-        openai_chat_completion=AsyncMock(return_value=slow_generation_stream())
+        context_cancellation_enabled=protected,
+        openai_chat_completion=AsyncMock(return_value=slow_generation_stream()),
     )
 
     response = await asyncio.wait_for(
         server.anthropic_messages(_anthropic_stream_request(), _streaming_raw_request()),
         timeout=10,
     )
+    assert isinstance(response, openai_disagg_server.ClosingStreamingResponse) is protected
     body = response.body_iterator
     first = await asyncio.wait_for(body.__anext__(), timeout=10)
     release.set()

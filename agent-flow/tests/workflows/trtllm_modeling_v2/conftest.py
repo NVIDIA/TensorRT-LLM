@@ -58,14 +58,6 @@ def task_file(tmp_path, repo, checkpoint):
 
 
 @pytest.fixture(autouse=True)
-def _planned_runs_start_from_the_planners_graph(monkeypatch):
-    """A scripted planner here writes the whole graph; the survey is not started for it."""
-    from agent_flow.workflows.trtllm_modeling_v2.run.workflow import TrtllmModelingV2Workflow
-
-    monkeypatch.setattr(TrtllmModelingV2Workflow, "survey_first", False)
-
-
-@pytest.fixture(autouse=True)
 def _git_stays_under_the_base_temp(tmp_path_factory, monkeypatch):
     """Stop git's repository search at pytest's base temp directory.
 

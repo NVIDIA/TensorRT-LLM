@@ -77,13 +77,14 @@ def encode_kernel(
     k_sf: cute.Tensor,
     gmax: cute.Tensor,
     score_scale: cute.Tensor,
-    ntile: Int32,
+    ntile_q: Int32,
+    ntile_k: Int32,
     v8_scale: cute.Tensor,
     MIN_PROD: cutlass.Constexpr,
     RANK: cutlass.Constexpr,
 ):
-    """Encode the Q/K scales of the ntile tiles of RANK = (r_q, r_k) on the encode_threads threads of a CTA of its QK
-    build, ENC_G tiles per round.
+    """Encode the scales of the ntile_q tiles of Q' and the ntile_k tiles of K' of RANK = (r_q, r_k) on the
+    encode_threads threads of a CTA of its QK build, ENC_G tiles of each per round.
 
     * MIN_PROD is 128 times the smallest score scale the attention takes: the score scale (prod / 128) must be a power
       of two of at least MIN_PROD / 128, the floor of its P landing.
@@ -128,16 +129,17 @@ def encode_kernel(
     qfb = Int64(q_sf.iterator.toint())
     kfb = Int64(k_sf.iterator.toint())
     lim = Float32(E4M3_MAX)
-    for tb0 in cutlass.range(bidx * ENC_G, ntile, gdim * ENC_G):
+    for tb0 in cutlass.range(bidx * ENC_G, cutlass.max(ntile_q, ntile_k), gdim * ENC_G):
         wq = []
         wk = []
         for g in cutlass.range_constexpr(ENC_G):
-            tbc = cutlass.min(tb0 + g, ntile - 1)
+            tq = cutlass.min(tb0 + g, ntile_q - 1)
+            tk = cutlass.min(tb0 + g, ntile_k - 1)
             wq.append(
-                load_invariant(Uint32, qsb + Int64(tbc) * Int64(sfv_bytes) + Int64(et * 16), 4)
+                load_invariant(Uint32, qsb + Int64(tq) * Int64(sfv_bytes) + Int64(et * 16), 4)
             )
             wk.append(
-                load_invariant(Uint32, ksb + Int64(tbc) * Int64(sfv_bytes) + Int64(et * 16), 4)
+                load_invariant(Uint32, ksb + Int64(tk) * Int64(sfv_bytes) + Int64(et * 16), 4)
             )
         for g in cutlass.range_constexpr(ENC_G):
             q_words = wq[g]
@@ -153,7 +155,7 @@ def encode_kernel(
         cute.arch.sync_threads()
         for g in cutlass.range_constexpr(ENC_G):
             tb = tb0 + g
-            if tb < ntile:
+            if tb < cutlass.max(ntile_q, ntile_k):
                 sg = stb + g * (2 * staged)
                 for hh in cutlass.range_constexpr(2):
                     # row rm of the tile's 512-byte atoms; its atom selects the group scales (module docstring)
@@ -218,12 +220,14 @@ def encode_kernel(
                             fk[c] = u2f(bits_k << Uint32(16))
                     bq = e4m3x4(*(cute.arch.fmin(fq[c] * fac_q[c], lim) for c in range(4)))
                     bk = e4m3x4(*(cute.arch.fmin(fk[c] * fac_k[c], lim) for c in range(4)))
-                    cute.arch.store(
-                        gptr(Uint32, qfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bq
-                    )
-                    cute.arch.store(
-                        gptr(Uint32, kfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bk
-                    )
+                    if tb < ntile_q:
+                        cute.arch.store(
+                            gptr(Uint32, qfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bq
+                        )
+                    if tb < ntile_k:
+                        cute.arch.store(
+                            gptr(Uint32, kfb + Int64(tb) * Int64(512 * atoms) + Int64(rm * 4)), bk
+                        )
         cute.arch.sync_threads()
     if bidx == 0 and et == 0:
         cute.arch.store(

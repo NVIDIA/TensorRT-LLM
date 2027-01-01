@@ -74,3 +74,21 @@ def test_openai_floor_is_at_least_1_108_1() -> None:
 
     assert _minimum_version(openai) >= Version("1.108.1")
     assert Version("1.108.0") not in openai.specifier
+
+
+def test_gitpython_constraint_floor() -> None:
+    gitpython = _requirement("gitpython", "constraints.txt")
+
+    assert gitpython.marker is None
+    assert _minimum_version(gitpython) >= Version("3.2.1")
+    assert Version("3.1.55") not in gitpython.specifier
+    assert Version("3.2.0") not in gitpython.specifier
+
+
+def test_uvicorn_security_floor() -> None:
+    uvicorn = _requirement("uvicorn")
+
+    assert uvicorn.marker is None
+    assert _minimum_version(uvicorn) >= Version("0.41.0")
+    assert Version("0.3.2") not in uvicorn.specifier
+    assert Version("0.40.0") not in uvicorn.specifier

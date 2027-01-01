@@ -116,9 +116,9 @@ if IS_FLASHINFER_AVAILABLE:
           eps: float) -> None:
         return None
 
-    @torch.library.custom_op(
-        "trtllm::flashinfer_apply_rope_with_cos_sin_cache_inplace",
-        mutates_args=("query", "key"))
+    @fast_custom_op("trtllm::flashinfer_apply_rope_with_cos_sin_cache_inplace",
+                    mutates_args=("query", "key"),
+                    device_types=None)
     def flashinfer_apply_rope_with_cos_sin_cache_inplace(
         positions: torch.Tensor,
         query: torch.Tensor,
@@ -144,8 +144,8 @@ if IS_FLASHINFER_AVAILABLE:
         head_size: int,
         cos_sin_cache: torch.Tensor,
         is_neox: bool = True,
-    ):
-        return
+    ) -> None:
+        return None
 
     # mm_mxfp8 is newer than the entry points above, so probe it separately
     # rather than breaking this module's import on an older flashinfer build.

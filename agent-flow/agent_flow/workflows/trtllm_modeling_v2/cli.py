@@ -82,9 +82,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-parallel-tasks",
         type=int,
         default=DEFAULT_MAX_PARALLEL_TASKS,
-        help="How many agents work at once, task turns and the planner's "
-        "alike; task turns leave one of them for the planner. A task keeps "
-        "its place until its checks are in; checks take no agent. "
+        help="Maximum concurrent agent turns. Workers leave one slot for the planner "
+        "unless the limit is one. Checks take no agent slot. "
         f"Default {DEFAULT_MAX_PARALLEL_TASKS}.",
     )
     parser.add_argument(
@@ -113,14 +112,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "task failures for this many seconds. Failures blocking pending hard dependencies, "
         "operator messages, failed checks, or an idle graph wake the planner at once. "
         f"Default {DEFAULT_EVENT_WINDOW_S:g}.",
-    )
-    parser.add_argument(
-        "--no-primers",
-        dest="primers",
-        action="store_false",
-        help="Start every planner, kernel writer and assembler turn afresh instead of as a fork "
-        "of one briefing session per role, which read what all of them read first "
-        "(run/startup/primers.py; a turn that cannot fork reads the session's summary).",
     )
     parser.add_argument(
         "--clean",
@@ -202,15 +193,12 @@ def _claim_workspace(workspace: Path):
 
     Released when the process exits, which is what a crash should do.
     """
-    import fcntl
+    from .run.workspace import ownership
 
-    workspace.mkdir(parents=True, exist_ok=True)
-    path = workspace / ".orchestrator.lock"
-    handle = path.open("w")
+    path = workspace / ownership.LOCK
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
+        handle = ownership.claim(workspace)
+    except BlockingIOError:
         print(
             f"error: another trtllm-modeling-v2 process already holds {path}.\n"
             f"       Two orchestrators on one workspace share the checkpoint and the\n"
@@ -219,8 +207,12 @@ def _claim_workspace(workspace: Path):
             file=sys.stderr,
         )
         sys.exit(3)
-    handle.write(f"{os.getpid()}\n")
-    handle.flush()
+    if (workspace / ownership.NATIVE).exists():
+        handle.close()
+        print(
+            "error: native acceptance workspace; use a separate planner workspace", file=sys.stderr
+        )
+        sys.exit(3)
     _HELD_LOCKS.append(handle)
     return handle
 
@@ -325,6 +317,7 @@ SUBCOMMANDS = {
     # From a request to a spec, before launch: `intake derive ...` (spec/INTAKE.md).
     "intake": _lazy_main(".spec.intake"),
     "gate": _lazy_main(".checks.gate_cli"),
+    "accept": _lazy_main(".run.native_accept"),
     # Compute sessions: render entry scripts, hand-over.
     "session": _lazy_main(".infra.compute.sessions"),
     # Jobs in a session's spool: `spool submit|launch|wait|status|cancel ...`.
@@ -412,7 +405,7 @@ def main(argv: list[str] | None = None) -> None:
     from .agents.roles import AgentConfigError
     from .run.workflow import TrtllmModelingV2Workflow
 
-    with TrtllmModelingV2Workflow(
+    workflow = TrtllmModelingV2Workflow(
         workspace=args.workspace,
         max_parallel_tasks=args.max_parallel_tasks,
         revision_cap=args.revision_cap,
@@ -421,20 +414,19 @@ def main(argv: list[str] | None = None) -> None:
         dry_run=args.dry_run,
         agent_turn_timeout=args.agent_turn_timeout,
         event_window_s=args.event_window_s,
-        primers=args.primers,
-    ) as workflow:
-        try:
-            workflow.run(args.task)
-        except AgentConfigError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            sys.exit(2)
-        except KeyboardInterrupt:
-            # The turns and checks in flight are not waited for: the next start runs them again.
-            logging.shutdown()
-            sys.stdout.flush()
-            sys.stderr.flush()
-            heartbeat.mark_exit()
-            os._exit(130)
+    )
+    try:
+        workflow.run(args.task)
+    except AgentConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        # The turns and checks in flight are not waited for: the next start runs them again.
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        heartbeat.mark_exit()
+        os._exit(130)
 
 
 if __name__ == "__main__":

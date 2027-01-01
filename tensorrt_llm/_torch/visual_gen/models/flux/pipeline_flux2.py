@@ -121,6 +121,9 @@ class Flux2Pipeline(BasePipeline):
     # tokens and no reference image; other requests run their blocks without graphs.
     supports_blockwise_cuda_graphs = True
 
+    def _torch_compile_options(self) -> dict[str, str | int | bool] | None:
+        return {"deterministic": True}
+
     @property
     def supports_dynamic_batching(self) -> bool:
         if self.scheduler.config.get("stochastic_sampling", False):

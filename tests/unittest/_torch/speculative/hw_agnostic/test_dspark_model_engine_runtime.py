@@ -42,6 +42,8 @@ from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_l
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _runner(*, secondary=True):
     return SimpleNamespace(
@@ -740,6 +742,7 @@ def test_overlap_offsets_follow_the_packed_prefix(
     decoder._config = SimpleNamespace(
         use_mrope=False,
         max_num_tokens=32,
+        num_seq_slots=4,
         max_beam_width=1,
         is_spec_decode=True,
         disable_overlap_scheduler=False,
@@ -755,6 +758,7 @@ def test_overlap_offsets_follow_the_packed_prefix(
     decoder.model = SimpleNamespace(
         model_config=SimpleNamespace(pretrained_config=SimpleNamespace())
     )
+    decoder._mark_real_drafts = False
     decoder._dspark_trims_submitted_tokens = trims
     decoder._dspark_device_windows = False
     decoder._prepare_inputs_fast_path = lambda *_args, **_kwargs: None
@@ -810,7 +814,9 @@ def test_overlap_offsets_follow_the_packed_prefix(
         "gather_ids_cuda",
     ):
         setattr(decoder._buffers, name, torch.full((32,), -99, dtype=torch.int32))
-    decoder._gather_ids_buffer = decoder_module.DeviceCopyBuffer(decoder._buffers.gather_ids_cuda)
+    decoder._gather_ids_buffer = decoder_module.DeviceCopyBuffer(
+        decoder._buffers.gather_ids_cuda, site=decoder_module.CopySite.INPUT_GATHER_IDS
+    )
     windows = [prefix_window, *previous_windows]
     requests = [
         SimpleNamespace(
@@ -920,6 +926,7 @@ def test_graph_overlap_offset_zeroing_preserves_ragged_bucket_padding(trims: boo
         ),
         previous_batch_tokens_per_request=lengths if trims else None,
         previous_batch_token_start=0,
+        ctx_slot=None,
     )
     decoder._copy_token_ids_to_device(
         host,

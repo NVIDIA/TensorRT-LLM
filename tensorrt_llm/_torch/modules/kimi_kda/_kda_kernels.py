@@ -536,13 +536,35 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
-def kda_mtp_replay_num_spec(num_spec: int) -> Optional[int]:
+def is_kda_verify_shape_supported(
+    head_k_dim: int, head_dim: int, conv_kernel: Optional[int] = None
+) -> bool:
+    """Whether the optimized KDA verify kernels support this shape."""
+    return head_k_dim == 128 and head_dim == 128 and (conv_kernel is None or conv_kernel == 4)
+
+
+def kda_mtp_replay_num_spec(
+    num_spec: int,
+    *,
+    head_k_dim: Optional[int] = None,
+    head_dim: Optional[int] = None,
+    conv_kernel: Optional[int] = None,
+) -> Optional[int]:
     """Draft count to size the KDA replay caches for, or ``None``.
 
     ``None`` keeps the legacy intermediate verification buffers, so the
     module runs the sequential FLA verify: either the fused kernel cannot
-    run here, or ``num_spec`` exceeds what it supports.
+    run here, the head or convolution geometry is unsupported, or ``num_spec``
+    exceeds what it supports.
     """
+    if conv_kernel is not None and conv_kernel != 4:
+        return None
+    if (
+        head_k_dim is not None
+        and head_dim is not None
+        and not is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel=conv_kernel)
+    ):
+        return None
     if not is_kda_mtp_verify_available():
         return None
     max_num_spec = kda_mtp_max_num_spec()
@@ -653,7 +675,7 @@ class KDAKernelDispatch:
         num_sequences: int,
         num_tokens: int,
     ) -> bool:
-        """Return whether prefill can update this V-first pool directly."""
+        """Return whether prefill can update this V-first or packed 2FP4 pool directly."""
         if self.prefill_kernel_path != "optimized" or num_tokens == 0:
             return False
         if (
@@ -663,17 +685,31 @@ class KDAKernelDispatch:
             or not cu_seqlens.is_contiguous()
         ):
             return False
-        if state_pool.dtype not in (torch.bfloat16, torch.float32) or state_pool.ndim != 4:
+        if state_pool.dtype == torch.uint8:
+            from .kda_2fp4 import STATE_BYTES_PER_HEAD
+
+            if (
+                state_pool.ndim not in (3, 4)
+                or (state_pool.ndim == 4 and state_pool.shape[2] != 1)
+                or state_pool.shape[-1] != STATE_BYTES_PER_HEAD
+                or state_pool.stride(1) != STATE_BYTES_PER_HEAD
+                or state_pool.stride(-1) != 1
+                or state_pool.stride(0) < state_pool.shape[1] * STATE_BYTES_PER_HEAD
+                or state_pool.stride(0) % 16
+            ):
+                return False
+        elif state_pool.dtype not in (torch.bfloat16, torch.float32) or state_pool.ndim != 4:
             return False
-        _, H, V, K = state_pool.shape
-        if state_pool.stride()[1:] != (V * K, K, 1):
-            return False
-        if (
-            (V, K) != (128, 128)
-            or state_pool.stride(0) < H * V * K
-            or state_pool.stride(0) * state_pool.element_size() % 16
-        ):
-            return False
+        else:
+            _, H, V, K = state_pool.shape
+            if state_pool.stride()[1:] != (V * K, K, 1):
+                return False
+            if (
+                (V, K) != (128, 128)
+                or state_pool.stride(0) < H * V * K
+                or state_pool.stride(0) * state_pool.element_size() % 16
+            ):
+                return False
         if state_pool.data_ptr() % 16:
             return False
         if (
@@ -726,10 +762,11 @@ class KDAKernelDispatch:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Run prefill on raw Q/K/V and gate/beta logits.
 
-        FlashInfer updates indexed BF16/FP32 V-first state directly; FLA uses
-        dense FP32 initial/final states. Both normalize Q/K internally.
-        ``cu_seqlens_cpu``, the host copy of ``cu_seqlens``, keeps FLA from
-        reading the sequence lengths back from the GPU in every KDA layer.
+        FlashInfer updates indexed BF16/FP32 V-first state or packed 2FP4
+        checkpoints directly; FLA uses dense FP32 initial/final states. Both
+        normalize Q/K internally. ``cu_seqlens_cpu``, the host copy of
+        ``cu_seqlens``, keeps FLA from reading the sequence lengths back from
+        the GPU in every KDA layer.
 
         ``sm_reserve`` SMs are left out of the optimized kernels' persistent
         grids for a kernel that runs concurrently with prefill.

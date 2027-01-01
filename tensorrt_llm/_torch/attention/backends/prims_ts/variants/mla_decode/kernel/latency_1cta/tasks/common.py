@@ -1,3 +1,5 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -62,7 +64,20 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
         self.local_warp_idx = Int32(0)
         self.lane_idx = Int32(0)
         self.seq_len_kv = Int32(0)
-        self.local_kv_tiles = Int32(1)
+        # Match runtime_local_kv_tiles's constant return for short direct sparse
+        # schedules so resolve_domain does not mutate a Python meta slot inside
+        # a persistent while loop under CUTLASS FrontendNext.
+        self.local_kv_tiles = Int32(
+            self.cfg.local_kv_tiles(self.cfg.total_kv_tiles)
+            if (
+                self.cfg is not None
+                and self.cfg.seq_len_kv is not None
+                and self.cfg.sparse_direct
+                and self.cfg.seq_len_kv <= 256
+                and self.cfg.num_ctas_per_seq_kv == 1
+            )
+            else 1
+        )
         if self.caches_visible_kv_end:
             # An empty prefix masks every tile, which is always exact.
             self.kv_visible_end = Int32(0)

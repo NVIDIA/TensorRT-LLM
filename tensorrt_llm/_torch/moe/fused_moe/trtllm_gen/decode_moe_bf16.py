@@ -76,6 +76,7 @@ def run(
     impl: "TrtllmTrtllmGenBf16Impl", k: "KernelInputs", state: torch.Tensor
 ) -> list[torch.Tensor]:
     x = k.x
+    assert isinstance(x, torch.Tensor)
     m = x.shape[0]
     top_k = k.top_k
     hidden, inter = impl.w2_weight.shape[2], impl.w3_w1_weight.shape[2] // 2

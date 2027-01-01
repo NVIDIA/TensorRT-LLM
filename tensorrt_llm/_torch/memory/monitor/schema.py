@@ -109,6 +109,11 @@ class Category(StrEnum):
     #: Allocations made while creating the executor's remaining resources,
     #: which includes warmup and CUDA graph capture.
     EXECUTOR_RUNTIME = "executor.runtime"
+    #: Reusable GPU buffers cached in ``memory_buffer_utils.Buffers`` pools.
+    MEMORY_BUFFERS = "memory_buffers"
+    #: Attention-backend scratch workspaces (eager, CUDA-graph, locality-domain,
+    #: and FlashInfer workspace buffers).
+    ATTENTION_WORKSPACE = "attention.workspace"
     GUIDED_DECODER = "guided_decoder"
     #: Blocks in a CUDA graph's private pool, live or free. Free blocks there
     #: are held for replay and cannot serve other allocations.
@@ -135,8 +140,9 @@ class Category(StrEnum):
 class Source(StrEnum):
     """How a number was obtained -- i.e. how much to trust it."""
 
-    #: Attributed to code: a claimed module's parameters and buffers, or an
-    #: allocation tagged through allocator metadata.
+    #: Attributed to code: a claimed module's parameters and buffers, a claimed
+    #: runtime buffer pool / attention workspace, or an allocation tagged
+    #: through allocator metadata.
     TAG = "tag"
     #: Read from a component that keeps its own accounting.
     COMPONENT = "component"
@@ -236,6 +242,8 @@ GROUP_OF: dict[Category, Group | None] = {
     Category.SPECULATIVE: Group.WORKSPACE,
     Category.MODEL_RUNTIME: Group.WORKSPACE,
     Category.EXECUTOR_RUNTIME: Group.WORKSPACE,
+    Category.MEMORY_BUFFERS: Group.WORKSPACE,
+    Category.ATTENTION_WORKSPACE: Group.WORKSPACE,
     Category.GUIDED_DECODER: Group.WORKSPACE,
     Category.UNATTRIBUTED_LIVE: Group.TORCH_UNATTRIBUTED,
     Category.COMM_MNNVL: Group.COMMUNICATION,

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -144,7 +144,7 @@ void const* getCommSessionHandle();
     do                                                                                                                 \
     {                                                                                                                  \
         ncclResult_t r = cmd;                                                                                          \
-        if (TLLM_UNLIKELY(r != ncclSuccess))                                                                           \
+        if (r != ncclSuccess) [[unlikely]]                                                                             \
         {                                                                                                              \
             TLLM_THROW("Failed, NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(r));                  \
         }                                                                                                              \
@@ -153,6 +153,9 @@ void const* getCommSessionHandle();
 std::unordered_map<tensorrt_llm::DataType, ncclDataType_t>* getDtypeMap();
 
 std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group);
+//! Creation is collective over group. Zero shares the default communicator;
+//! each other CTA hint has its own cached communicator.
+std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas);
 
 #endif // ENABLE_MULTI_DEVICE
 
@@ -267,7 +270,7 @@ TRTLLM_NAMESPACE_END
     do                                                                                                                 \
     {                                                                                                                  \
         nvmlReturn_t r = cmd;                                                                                          \
-        if (TLLM_UNLIKELY(r != NVML_SUCCESS))                                                                          \
+        if (r != NVML_SUCCESS) [[unlikely]]                                                                            \
         {                                                                                                              \
             TLLM_THROW("Failed, NVML error %s:%d '%s'\n", __FILE__, __LINE__,                                          \
                 tensorrt_llm::common::NVMLWrapper::getInstance()->nvmlErrorString(r));                                 \

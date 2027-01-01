@@ -213,6 +213,15 @@ def _declares_eos(generation_config) -> bool:
     return generation_config is not None and generation_config.eos_token_id is not None
 
 
+class _ModelEos(NamedTuple):
+    """Defaults materialized by the last setup, including the list that received extra EOS."""
+
+    end_id: int | None
+    pad_id: int | None
+    stop_token_ids: list[int] | None
+    added: frozenset[int]
+
+
 @dataclass(slots=True, kw_only=True)
 class SamplingParams:
     """Sampling parameters for text generation.
@@ -238,7 +247,7 @@ class SamplingParams:
         embedding_bias (EmbeddingBias, torch.Tensor, List[float], optional): The embedding bias tensor in dense or sparse representation.
             Dense representations can be torch.Tensor (float32 dtype, shape (vocab_size,)) or list of length vocab_size.
             Sparse representation is a tuple of (vocabulary index, bias value) pairs. The behavior for repeated indices is undefined.
-            Defaults to None.
+            The PyTorch backend rejects a request whose bias values are not finite in float32 (beyond about 3.4e38 in magnitude). Defaults to None.
         logits_processor (tensorrt_llm.sampling_params.LogitsProcessor, List[tensorrt_llm.sampling_params.LogitsProcessor], optional): The logits postprocessor callback(s). Defaults to None.
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
         apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.
@@ -401,15 +410,12 @@ class SamplingParams:
     # request-provided. Serving adapters set this to preserve which fields were
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
-    # Token ids appended to stop_token_ids from model config/generation_config EOS
-    # defaults during _setup(), so transports with capability-gated stop sequences
-    # can distinguish model-default extra EOS tokens from user-supplied stop_token_ids.
-    _model_eos_stop_token_ids: frozenset[int] = field(
-        default_factory=frozenset, init=False, repr=False
-    )
+    _model_eos: _ModelEos | None = field(default=None, init=False, repr=False)
     # Whether return_perf_metrics was enabled only by LLM.args.return_perf_metrics
     # (rather than requested explicitly on this SamplingParams instance).
     _return_perf_metrics_from_llm_args: bool = field(default=False, init=False, repr=False)
+
+    _begin_suppress_token_ids: tuple[int, ...] = field(default=(), init=False, repr=False)
 
     def __post_init__(self):
         if self.pad_id is None:
@@ -423,7 +429,14 @@ class SamplingParams:
         # Pickle the field values in field order; subclasses may add fields.
         if type(self) is not SamplingParams:
             return object.__reduce_ex__(self, protocol)
-        return _restore_sampling_params, (_get_sampling_params_state(self),)
+        state = _get_sampling_params_state(self)
+        if self._begin_suppress_token_ids:
+            return (
+                _restore_sampling_params,
+                (state,),
+                (None, {"_begin_suppress_token_ids": self._begin_suppress_token_ids}),
+            )
+        return _restore_sampling_params, (state,)
 
     def _validate(self):
         """Verify the sampling parameters.
@@ -629,6 +642,32 @@ class SamplingParams:
             top_p_decay=self.top_p_decay,
         )
 
+    @property
+    def _uses_model_eos(self) -> bool:
+        return self.end_id is None or (
+            self._model_eos is not None and self.end_id == self._model_eos.end_id
+        )
+
+    @property
+    def _model_eos_stop_token_ids(self) -> frozenset[int]:
+        # Replacing the list makes even previously injected ids explicit user stops.
+        if self._model_eos is not None and self.stop_token_ids is self._model_eos.stop_token_ids:
+            return self._model_eos.added
+        return frozenset()
+
+    def _reset_model_eos(self) -> None:
+        """Remove only the defaults owned by a previous model before reusing this request."""
+        if self._model_eos is None:
+            return
+        if self.end_id == self._model_eos.end_id:
+            self.end_id = None
+        if self._model_eos.pad_id is not None and self.pad_id == self._model_eos.pad_id:
+            self.pad_id = self.end_id
+        added = self._model_eos_stop_token_ids
+        if added and self.stop_token_ids:
+            self.stop_token_ids = [tid for tid in self.stop_token_ids if tid not in added] or None
+        self._model_eos = None
+
     def _setup(
         self,
         tokenizer,
@@ -641,25 +680,25 @@ class SamplingParams:
         `config_eos_token_id` is the EOS token id or ids the checkpoint's config.json names. It
         applies only when neither the tokenizer nor `generation_config` declares an EOS.
         """
+        self._reset_model_eos()
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
-            self.pad_id = tokenizer.pad_token_id
+            added: frozenset[int] = frozenset()
+            if _declares_eos(generation_config):
+                eos = generation_config.eos_token_id
+                added = self._add_stop_token_ids([eos] if isinstance(eos, int) else eos)
+            elif self.end_id is None:
+                added = self._set_end_id_from_config(config_eos_token_id)
 
-            if self.end_id is None and not _declares_eos(generation_config):
-                self._set_end_id_from_config(config_eos_token_id)
-
+            default_pad: int | None = None
             if self.pad_id is None:
-                self.pad_id = self.end_id
+                default_pad = tokenizer.pad_token_id
+                if default_pad is None:
+                    default_pad = self.end_id
+                self.pad_id = default_pad
+            self._model_eos = _ModelEos(self.end_id, default_pad, self.stop_token_ids, added)
 
         self._setup_word_ids(tokenizer, add_special_tokens)
-
-        # Add eos_token_id in generation_config to stop_token_ids
-        # The eos_token_id in generation_config are really mean to stop the text generation.
-        if generation_config is not None and generation_config.eos_token_id is not None:
-            if isinstance(generation_config.eos_token_id, int):
-                generation_config.eos_token_id = [generation_config.eos_token_id]
-            # else is always List[int]
-            self._add_stop_token_ids(generation_config.eos_token_id)
 
         if self.end_id is None and not self.stop_token_ids and not self.ignore_eos:
             # Not fatal: max_tokens or a stop condition of the request still ends it.
@@ -673,7 +712,7 @@ class SamplingParams:
 
         return self
 
-    def _set_end_id_from_config(self, eos_token_id: Optional[Union[int, list[int]]]) -> None:
+    def _set_end_id_from_config(self, eos_token_id: int | list[int] | None) -> frozenset[int]:
         """Take end_id from the EOS token id or ids the checkpoint's config.json names.
 
         Checkpoints with multi-part chat formats may have no single terminator: their tokenizer
@@ -684,11 +723,12 @@ class SamplingParams:
         if isinstance(eos_token_id, list):
             if eos_token_id:
                 self.end_id = eos_token_id[0]
-                self._add_stop_token_ids(eos_token_id[1:])
+                return self._add_stop_token_ids(eos_token_id[1:])
         elif eos_token_id is not None:
             self.end_id = eos_token_id
+        return frozenset()
 
-    def _add_stop_token_ids(self, token_ids) -> None:
+    def _add_stop_token_ids(self, token_ids: Iterable[int]) -> frozenset[int]:
         """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
         stop_token_ids = list(self.stop_token_ids or [])
         added_model_eos: list[int] = []
@@ -696,11 +736,8 @@ class SamplingParams:
             if token_id != self.end_id and token_id not in stop_token_ids:
                 stop_token_ids.append(token_id)
                 added_model_eos.append(int(token_id))
-        if added_model_eos:
-            self._model_eos_stop_token_ids = self._model_eos_stop_token_ids | frozenset(
-                added_model_eos
-            )
         self.stop_token_ids = stop_token_ids or None
+        return frozenset(added_model_eos)
 
     def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:
         """Tokenize the ``stop`` and ``bad`` strings into the token sequences the engine matches.
@@ -859,7 +896,11 @@ class SamplingParams:
             return None
 
 
-_SAMPLING_PARAMS_FIELDS = tuple(f.name for f in fields(SamplingParams))
+# Keep the positional pickle layout readable by v1.3. New private fields can
+# ride in pickle's optional instance state, outside this tuple.
+_SAMPLING_PARAMS_FIELDS = tuple(
+    f.name for f in fields(SamplingParams) if f.name != "_begin_suppress_token_ids"
+)
 _get_sampling_params_state = operator.attrgetter(*_SAMPLING_PARAMS_FIELDS)
 # Only its generated ``__init__`` is used: one store per field, no ``__post_init__``.
 _set_sampling_params_state = make_dataclass(
@@ -870,6 +911,15 @@ _set_sampling_params_state = make_dataclass(
 def _restore_sampling_params(state: tuple) -> "SamplingParams":
     sampling_params = object.__new__(SamplingParams)
     _set_sampling_params_state(sampling_params, *state)
+    # Older positional pickles stored only the appended EOS ids in this slot.
+    added = sampling_params._model_eos
+    if isinstance(added, frozenset):
+        sampling_params._model_eos = (
+            _ModelEos(sampling_params.end_id, None, sampling_params.stop_token_ids, added)
+            if added
+            else None
+        )
+    sampling_params._begin_suppress_token_ids = ()
     return sampling_params
 
 

@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="imports the target (CUDA build)"
 )
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
-ALL = ["dep", "tep8_moe_tp4_ep2", "dep2"]
+ALL = ["dep", "tep8_moe_tp4_ep2", "dep2", "cep2"]
 SKIPPING = ["dep", "tep8_moe_tp4_ep2"]  # the targets whose on_step skips an unchanged step
 DEV = "cuda"
 
@@ -69,6 +69,52 @@ def _stepper(mod, core):
         mod.ModelingV2Core.on_step(core, NS(context_requests=[], generation_requests=reqs), kvm)
 
     return step
+
+
+def test_cep2_prompt_length_follows_the_current_step() -> None:
+    mod = _mod("cep2")
+    core = _core(mod)
+    core._swa_tables, core.rope, core.mapping = None, {}, NS()
+    rows = torch.arange(2, device=DEV)
+    long = _Req(11, [1, 2], context=True)
+    other = _Req(12, [3, 4], context=True)
+    long.orig_prompt_len = 262144
+
+    kvm = NS(is_estimating_kv_cache=False)
+
+    def check(context: list, generation: list, expected: int) -> None:
+        requests = NS(context_requests=context, generation_requests=generation)
+        mod.ModelingV2Core.on_step(core, requests, kvm)
+        assert core._cp_prompt_len == expected
+        for cp_rows in (rows, None):
+            step = mod._Step(
+                n=2,
+                nreq=len(context) + len(generation),
+                positions=rows,
+                tok_req=rows,
+                cs=rows,
+                ce=rows,
+                bounds=[],
+                uniform=True,
+                capturing=False,
+                cp_rows=cp_rows,
+            )
+            ctx = mod.ModelingV2Core._step_ctx(core, step, NS(kv_cache_manager=None), [], False)
+            assert ctx.cp_prompt_len == (expected if cp_rows is not None else 0)
+
+    check([long], [], 262144)
+    long.is_dummy = True
+    check([long], [], 0)
+    long.is_dummy = False
+    kvm.is_estimating_kv_cache = True
+    check([long], [], 0)
+    kvm.is_estimating_kv_cache = False
+    check([long], [], 262144)
+    check([other], [], 0)
+    check([long], [], 262144)
+    check([long, other], [], 0)
+    check([long], [], 262144)
+    check([], [long], 0)
 
 
 @pytest.mark.parametrize("target", ALL)

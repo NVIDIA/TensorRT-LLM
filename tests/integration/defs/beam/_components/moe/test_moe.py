@@ -761,13 +761,16 @@ def test_changed_routing_between_calls(record_property, ieee_fp32) -> None:
         {
             "test": "test_changed_routing_between_calls",
             "calls": [
+                # pyrefly: ignore [missing-attribute]
                 {"ids": r["ids"].tolist(), "experts": r["experts"], "result": r["vs_reference"]}
                 for r in runs
             ],
             "execution_state": _execution_state(ieee_fp32),
         },
     )
+    # pyrefly: ignore [missing-attribute]
     assert first["ids"].tolist() == [designed_ids(SET_A, t) for t in range(len(RANKS))]
+    # pyrefly: ignore [missing-attribute]
     assert second["ids"].tolist() == [designed_ids(SET_B, t) for t in range(len(RANKS))]
     assert first["experts"] == third["experts"] == sorted(SET_A)
     assert second["experts"] == sorted(SET_B)

@@ -314,6 +314,8 @@ def split_kv_decode(
     if has_gate:
         gate2 = gate.view(gate.shape[0], num_heads * HEAD_DIM) if gate.dim() == 3 else gate
         assert gate2.stride(1) == 1 and gate2.dtype == torch.bfloat16
+    else:
+        gate2 = out2
     b1_ptr = isinstance(bmm1_scale, torch.Tensor)
     b2_ptr = isinstance(bmm2_scale, torch.Tensor)
     if b1_ptr:
@@ -338,8 +340,8 @@ def split_kv_decode(
         f32(0.0 if b1_ptr else float(bmm1_scale) * 1.4426950408889634),
         gmem_ptr(bmm2_scale if b2_ptr else dummy_f, f32, a["bmm2"]),
         f32(0.0 if b2_ptr else float(bmm2_scale)),
-        gmem_ptr(gate2 if has_gate else out2, cutlass.BFloat16, a["gate"]),
-        cutlass.Int32(gate2.stride(0) if has_gate else out2.stride(0)),
+        gmem_ptr(gate2, cutlass.BFloat16, a["gate"]),
+        cutlass.Int32(gate2.stride(0)),
         gmem_ptr(out2, cutlass.BFloat16, a["out"]),
         cutlass.Int32(out2.stride(0)),
         gmem_ptr(workspace, f32, a["ws"]),

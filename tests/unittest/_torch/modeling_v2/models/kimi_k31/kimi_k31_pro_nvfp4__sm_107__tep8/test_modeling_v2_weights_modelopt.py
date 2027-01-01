@@ -503,8 +503,7 @@ def test_dep16_without_a_load_balancer_has_neither_placement_nor_replica_slots(m
 
 
 _DEP16 = "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_107__dep16"
-_CATALOG_EPLB = "tensorrt_llm._torch.modeling_v2.catalog.moe.eplb"
-_CATALOG_EPLB_PATH = "tensorrt_llm/_torch/modeling_v2/catalog/moe/eplb.py"
+_ADAPTIVE_EPLB = "tensorrt_llm/_torch/modeling_v2/eplb/adaptive_eplb.py"
 
 
 def _source_defs(relpath: str, names: list, namespace: dict) -> dict:
@@ -529,30 +528,17 @@ def _source_defs(relpath: str, names: list, namespace: dict) -> dict:
 
 
 def _adaptive_bridge(monkeypatch, config, ep_rank: int = 0):
-    """The dep16 bridge's ``local_slots`` and the catalog's adaptive EPLB entry, both read from their
-    source, over an engine balancer of ``config`` (set up for EP16): the path ``dims`` takes."""
+    """Run the dep16 slot calculation with the adaptive EPLB capacity check for EP16."""
     import sys
     import types
-    import typing
 
     config.setup(ep_rank=ep_rank, ep_size=16)
     balancer = SimpleNamespace(config=config, num_local_slots=config.num_local_slots)
-    catalog = types.ModuleType(_CATALOG_EPLB)
-    catalog.__dict__.update(
-        get_moe_load_balancer=lambda: balancer,
-        Any=object,
-        Optional=object,
-        NamedTuple=typing.NamedTuple,
-        torch=torch,
-    )
-    _source_defs(_CATALOG_EPLB_PATH, ["adaptive_eplb_balancer"], catalog.__dict__)
-    monkeypatch.setitem(sys.modules, _CATALOG_EPLB, catalog)
     name = f"{_FAMILY}.kimi_k31_pro_nvfp4__sm_107__dep16.adaptive_eplb"
     bridge = types.ModuleType(name)
-    bridge.__dict__.update(Any=object, Optional=object)
-    _source_defs(
-        f"{_DEP16}/adaptive_eplb.py", ["adaptive_balancer", "local_slots"], bridge.__dict__
-    )
+    bridge.__dict__.update(get_moe_load_balancer=lambda: balancer)
+    _source_defs(_ADAPTIVE_EPLB, ["adaptive_eplb_balancer"], bridge.__dict__)
+    _source_defs(f"{_DEP16}/adaptive_eplb.py", ["local_slots"], bridge.__dict__)
     monkeypatch.setitem(sys.modules, name, bridge)
 
 

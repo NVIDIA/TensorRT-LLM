@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import safetensors.torch
 import torch
@@ -22,10 +22,10 @@ from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.utils import make_weak_ref
 from tensorrt_llm._torch.visual_gen.cache.teacache import CacheContext, register_extractor
-from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_to_host_cache
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
+    ce_graph_runner_scope,
     resolved_extra_keys_scope,
 )
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -39,11 +39,12 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, 
 from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
 from tensorrt_llm.logger import logger
 
+from ..ltx_common import find_safetensors_files, prefetch_ltx_safetensors_files
 from .ltx2_core.audio_vae import AudioDecoderConfigurator, VocoderConfigurator, decode_audio
 from .ltx2_core.connector import Embeddings1DConnectorConfigurator, GemmaFeaturesExtractorProjLinear
 from .ltx2_core.guiders import MultiModalGuider, MultiModalGuiderParams
 from .ltx2_core.modality import Modality
-from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, get_pixel_coords
+from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, prepare_video_positions
 from .ltx2_core.perturbations import (
     BatchedPerturbationConfig,
     PerturbationConfig,
@@ -63,6 +64,11 @@ from .transformer_ltx2 import LTXModel, LTXModelType
 
 LTX2_FORCE_ONE_STAGE_ENV = "TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE"
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
+_LTX_CACHE_DIT_GRAPH_ERROR = (
+    "LTX-2 and LTX-2.3 do not support Cache-DiT with CUDA graphs. "
+    "Whole-forward graph replay skips the host's cache decision at each denoising step. "
+    "Disable cuda_graph_config.enable or remove cache_config."
+)
 
 
 def ltx2_force_one_stage_enabled() -> bool:
@@ -167,23 +173,6 @@ def _assert_resolution(height: int, width: int, *, is_two_stage: bool = False) -
         )
 
 
-_LTX2_PREFETCHED_SAFETENSORS: Set[str] = set()
-
-
-def _prefetch_ltx2_safetensors_files(file_names: List[str]) -> bool:
-    """Warm LTX-2 safetensors files in the host page cache.
-
-    For distributed runs, local ranks split the file list and synchronize before
-    weight loading so ranks do not duplicate the prefetch work on the same node.
-    """
-    return prefetch_files_to_host_cache(
-        file_names,
-        description="LTX-2 checkpoint",
-        prefetched_paths=_LTX2_PREFETCHED_SAFETENSORS,
-        ignore_errors=True,
-    )
-
-
 def _load_ltx2_transformer_weights(
     checkpoint_dir: str,
     prefix: str,
@@ -202,16 +191,11 @@ def _load_ltx2_transformer_weights(
             Used to filter out non-transformer components that share the
             same checkpoint prefix (e.g. ``audio_embeddings_connector.``).
     """
-    d = Path(checkpoint_dir)
-    if d.is_file() and d.suffix == ".safetensors":
-        sft_paths = [str(d)]
-    else:
-        sft_paths = sorted(str(f) for f in d.glob("*.safetensors"))
-
+    sft_paths = find_safetensors_files(checkpoint_dir)
     if not sft_paths:
         raise ValueError(f"No safetensors files found in {checkpoint_dir}")
 
-    _prefetch_ltx2_safetensors_files(sft_paths)
+    prefetch_ltx_safetensors_files(sft_paths)
 
     exclude_prefixes = tuple(exclude_prefixes) if exclude_prefixes else ()
 
@@ -505,7 +489,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
         # host-resolved extra keys (skip-softmax / Sol-Attn dense-prefix phase)
         # from this scope instead of syncing the CUDA timestep, which capture
         # would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             for _ in range(self.WARMUP_STEPS):
                 with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
                     fn(*static_args, **static_kwargs)
@@ -514,8 +501,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
                 torch.cuda.empty_cache()
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -526,6 +515,7 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
             self._shared_pool.handle = self.memory_pool
 
     def replay(self, key, args, kwargs):
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
         for i, arg in enumerate(args):
             static_args[i] = self._copy_value(static_args[i], arg)
@@ -539,15 +529,6 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
 # ---------------------------------------------------------------------------
 # Weight-loading helpers
 # ---------------------------------------------------------------------------
-
-
-def _find_safetensors_files(directory: str) -> List[str]:
-    """Return sorted list of .safetensors files in *directory*."""
-    d = Path(directory)
-    if d.is_file() and d.suffix == ".safetensors":
-        return [str(d)]
-    files = sorted(d.glob("*.safetensors"))
-    return [str(f) for f in files]
 
 
 def _read_safetensors_config(path: str) -> Optional[Dict[str, Any]]:
@@ -647,6 +628,8 @@ class LTX2Pipeline(BasePipeline):
     _supports_quantized_attention = False
 
     def __init__(self, model_config):
+        if model_config.cache_backend == "cache_dit" and model_config.cuda_graph.enable:
+            raise ValueError(_LTX_CACHE_DIT_GRAPH_ERROR)
         _sa_cfg = model_config.attention.sparse_attention_config
         if _sa_cfg is not None and getattr(_sa_cfg, "algorithm", None) == "vsa":
             raise ValueError(
@@ -931,8 +914,8 @@ class LTX2Pipeline(BasePipeline):
 
         # --- Resolve native config ----------------------------------------
         native_config = self.pipeline_config.extra_attrs.get("monolithic_safetensors_config")
-        sft_paths = _find_safetensors_files(checkpoint_dir)
-        _prefetch_ltx2_safetensors_files(sft_paths)
+        sft_paths = find_safetensors_files(checkpoint_dir)
+        prefetch_ltx_safetensors_files(sft_paths)
 
         if native_config is None and sft_paths:
             native_config = _read_safetensors_config(sft_paths[0])
@@ -1244,14 +1227,14 @@ class LTX2Pipeline(BasePipeline):
 
     def _load_and_preprocess_image(
         self,
-        image: Union[str, torch.Tensor],
+        image: Union[bytes, torch.Tensor],
         height: int,
         width: int,
     ) -> torch.Tensor:
         """Load and preprocess an image for VAE encoding.
 
         Args:
-            image: File path (str) or tensor. Tensor should be ``(3, H, W)``
+            image: Encoded image bytes or tensor. Tensor should be ``(3, H, W)``
                 or ``(B, 3, H, W)`` in ``[0, 1]`` range.
             height: Target height in pixels.
             width: Target width in pixels.
@@ -1263,7 +1246,7 @@ class LTX2Pipeline(BasePipeline):
             from PIL import Image
 
             pil_img = Image.open(BytesIO(image)).convert("RGB")
-            pil_img = pil_img.resize((width, height), Image.LANCZOS)
+            pil_img = pil_img.resize((width, height), Image.Resampling.LANCZOS)
             import numpy as np
 
             img_np = np.array(pil_img).astype(np.float32) / 255.0
@@ -1495,7 +1478,7 @@ class LTX2Pipeline(BasePipeline):
         guidance_rescale: float = 0.0,
         output_type: str = "pt",
         max_sequence_length: int = 1024,
-        image: Optional[Union[str, torch.Tensor]] = None,
+        image: Optional[Union[bytes, torch.Tensor]] = None,
         image_cond_strength: float = 1.0,
         stg_scale: float = 0.0,
         stg_blocks: Optional[List[int]] = None,
@@ -1512,7 +1495,7 @@ class LTX2Pipeline(BasePipeline):
         denoised normally (LTX-2 image-to-video conditioning).
 
         Args:
-            image: Optional conditioning image. Either a file path (str) or a
+            image: Optional conditioning image. Either encoded image bytes or a
                 tensor ``(3, H, W)`` / ``(1, 3, H, W)`` in ``[0, 1]``.
             image_cond_strength: Conditioning strength for the image
                 (``1.0`` = fully conditioned first frame).
@@ -1713,17 +1696,9 @@ class LTX2Pipeline(BasePipeline):
         audio_latents = self.audio_patchifier.patchify(audio_latents)
 
         # ---- 5. Position embeddings (RoPE) ------------------------------
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape,
-            device=self.device,
-        )
-        video_positions = get_pixel_coords(
-            video_positions.float(),
-            VIDEO_SCALE_FACTORS,
-            causal_fix=True,
-        )
-        video_positions[:, 0, ...] = video_positions[:, 0, ...] / frame_rate
-        video_positions = video_positions.to(self.dtype)
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
+        ).to(self.dtype)
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape,
             device=self.device,

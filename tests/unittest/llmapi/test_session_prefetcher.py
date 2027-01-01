@@ -56,7 +56,12 @@ def prefetcher(monkeypatch):
     # These pure-logic tests may themselves run under xdist; pin the worker
     # marker off so the prefetcher's xdist guard does not disable it here.
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    p = SessionPrefetcher()
+
+    class RecordingPrefetcher(SessionPrefetcher):
+        built: list[int]
+        warmed: list[str]
+
+    p = RecordingPrefetcher()
     # Record build/warm triggers instead of spawning MPI pools/reading weights.
     built, warmed = [], []
 
@@ -524,6 +529,27 @@ def test_model_param_discovery(monkeypatch):
     assert session_prefetcher._model_dir_of(_FakeItem(params={"dtype": "fp8"})) is None
 
 
+def test_model_ref_keeps_relative_params_unresolved(monkeypatch):
+    # The CI shard split groups tests by model_ref_of on every shard's own host, so a relative
+    # parameter must give the same value whether or not the host has a models root.
+    class _TestCls:
+        MODEL_PATH = "/models/from-class"
+
+    item = _FakeItem(params={"model_folder": "NVIDIA-Nemotron-Nano-9B-v2"})
+    monkeypatch.delenv("LLM_MODELS_ROOT", raising=False)
+    without_root = session_prefetcher.model_ref_of(item)
+    monkeypatch.setenv("LLM_MODELS_ROOT", "/models-root")
+    assert session_prefetcher.model_ref_of(item) == without_root == "NVIDIA-Nemotron-Nano-9B-v2"
+    assert session_prefetcher.model_ref_of(_FakeItem(params={"model_dir": "/abs/model"})) == (
+        "/abs/model"
+    )
+    assert session_prefetcher.model_ref_of(_FakeItem(params={"dtype": "fp8"})) is None
+    # Marker and MODEL_PATH come first, as in _model_dir_of.
+    marked = _FakeItem(model_dir="/models/from-marker", cls=_TestCls)
+    assert session_prefetcher.model_ref_of(marked) == "/models/from-marker"
+    assert session_prefetcher.model_ref_of(_FakeItem(cls=_TestCls)) == "/models/from-class"
+
+
 def test_marker_overrides_class_model_path():
     class _TestCls:
         MODEL_PATH = "/models/from-class"
@@ -643,8 +669,12 @@ def test_patch_targets_cover_all_library_construction_sites():
 
     root = Path(tensorrt_llm.__file__).parent
     # mpi_session.py defines the class (and the MGMN server path, which
-    # legitimately builds its own pool outside the bare-LLM() seams).
-    exempt = {"tensorrt_llm.executor.mpi_session"}
+    # legitimately builds its own pool outside the bare-LLM() seams);
+    # engine_controller.py manages its own wait_shutdown=False supervised pool.
+    exempt = {
+        "tensorrt_llm.executor.mpi_session",
+        "tensorrt_llm.llmapi.engine_client.engine_controller",
+    }
     offenders = []
     for py in root.rglob("*.py"):
         if re.search(r"(?<![\w.])MpiPoolSession\(", py.read_text(errors="ignore")):

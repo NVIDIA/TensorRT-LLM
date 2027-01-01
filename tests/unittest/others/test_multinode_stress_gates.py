@@ -9,16 +9,18 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 from test_common.error_utils import is_benign_line
 
 pytestmark = pytest.mark.cpu_only
@@ -54,6 +56,8 @@ def gates() -> SimpleNamespace:
             "print_first_fatal_log_context",
         },
         "stress_test/disaggregated/test_multinode.py": {
+            "_generation_counters",
+            "_check_kv_progress",
             "_check_aiperf_request_counts",
             "_check_accuracy",
             "_Workload",
@@ -94,10 +98,62 @@ def test_recovered_autotuner_oom_is_not_fatal(
     assert "at line 2" in caplog.records[0].message
 
 
+def test_generation_counters(gates: SimpleNamespace, tmp_path: Path) -> None:
+    metrics = tmp_path / "metrics"
+    metrics.write_text(
+        "# TYPE trtllm_request_success_total counter\n"
+        'trtllm_request_success_total{finish_reason="stop"} 2\n'
+        'trtllm_request_success_total{finish_reason="length"} 510\n'
+        "# TYPE trtllm_kv_cache_transfer_bytes_total counter\n"
+        'trtllm_kv_cache_transfer_bytes_total{model="mistral"} 4.096e+03\n'
+    )
+    assert gates._generation_counters(metrics.as_uri()) == (512, 4096)
+    metrics.write_text("trtllm_request_success_total 512\n")
+    assert gates._generation_counters(metrics.as_uri()) == (512, 0)
+    metrics.write_text("")
+    with pytest.raises(AssertionError, match="Missing trtllm_request_success_total"):
+        gates._generation_counters(metrics.as_uri())
+
+
+def test_kv_progress(gates: SimpleNamespace) -> None:
+    # Two warmups, an idle startup interval, then 50,000 successful requests.
+    samples = [(2, 100), (2, 100), (514, 200), (1026, 300), (49666, 400), (50002, 500)]
+    gates._check_kv_progress(samples, 50000, 50000)
+    for index in (2, 3, 5):
+        stalled = samples.copy()
+        stalled[index] = samples[index][0], samples[index - 1][1]
+        with pytest.raises(AssertionError, match="No KV bytes"):
+            gates._check_kv_progress(stalled, 50000, 50000)
+    with pytest.raises(AssertionError, match="decreased"):
+        gates._check_kv_progress([*samples, (50002, 0)], 50000, 50000)
+    with pytest.raises(AssertionError, match="covered"):
+        gates._check_kv_progress(samples[:-1], 50000, 50000)
+    with pytest.raises(AssertionError, match="Insufficient"):
+        gates._check_kv_progress([samples[0], samples[-1], samples[-1]], 50000, 50000)
+
+
+def test_kv_progress_with_cancellations(gates: SimpleNamespace) -> None:
+    for completed in (44900, 44901, 50000):
+        gates._check_kv_progress([(0, 0), (100, 200), (completed, 300)], 44900, 50000)
+    for completed in (44899, 50001):
+        with pytest.raises(AssertionError, match="covered"):
+            gates._check_kv_progress([(0, 0), (100, 200), (completed, 300)], 44900, 50000)
+    with pytest.raises(AssertionError, match="No KV bytes"):
+        gates._check_kv_progress([(0, 0), (100, 200), (44900, 200)], 44900, 50000)
+
+
+@pytest.fixture
+def minimax_workload(gates: SimpleNamespace):
+    return gates._StressConfig.from_yaml(_CONFIG_DIR / "minimax_m31_flash_1p1d_dep4.yaml").stress
+
+
 @pytest.mark.parametrize(
     ("cancelled", "successful", "errors", "failure"),
     [
-        (5000, 45000, 0, None),
+        (5100, 44900, 0, None),
+        (4500, 40500, 0, "45000 requests; expected exactly 50000"),
+        (5100, 44899, 0, "49999 requests; expected exactly 50000"),
+        (5100, 44901, 0, "50001 requests; expected exactly 50000"),
         (9999, 40000, 1, None),
         (49999, 1, 0, "1 successful requests"),
         (10000, 39999, 1, "39999 successful requests"),
@@ -106,6 +162,7 @@ def test_recovered_autotuner_oom_is_not_fatal(
 )
 def test_request_coverage(
     gates: SimpleNamespace,
+    minimax_workload,
     tmp_path: Path,
     cancelled: int,
     successful: int,
@@ -121,29 +178,82 @@ def test_request_coverage(
         ):
             stream.write((json.dumps({"metrics": {}, "error": error}) + "\n") * count)
     if failure is None:
-        gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+        assert gates._check_aiperf_request_counts(tmp_path, minimax_workload) == successful
     else:
         with pytest.raises(AssertionError, match=failure):
-            gates._check_aiperf_request_counts(tmp_path, 2500, 40000)
+            gates._check_aiperf_request_counts(tmp_path, minimax_workload)
 
 
-def test_metadata_cancellations_are_not_successes(gates: SimpleNamespace, tmp_path: Path) -> None:
+def test_metadata_cancellations_are_not_successes(
+    gates: SimpleNamespace, minimax_workload, tmp_path: Path
+) -> None:
+    workload = replace(
+        minimax_workload, request_count=1, min_cancelled_requests=0, min_successful_requests=1
+    )
     record = {"metrics": {}, "metadata": {"was_cancelled": True}}
     (tmp_path / "profile_export.jsonl").write_text(json.dumps(record) + "\n")
     with pytest.raises(AssertionError, match="0 successful requests"):
-        gates._check_aiperf_request_counts(tmp_path, 1, 1)
+        gates._check_aiperf_request_counts(tmp_path, workload)
+
+
+@pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
+def test_complete_export_required_without_minima(
+    gates: SimpleNamespace, path: Path, tmp_path: Path
+) -> None:
+    workload = replace(
+        gates._StressConfig.from_yaml(path).stress,
+        request_count=10,
+        min_cancelled_requests=None,
+        min_successful_requests=0,
+    )
+    export = tmp_path / "profile_export.jsonl"
+    export.write_text('{"metrics": {}}\n' * 9 + "{}\n")
+    with pytest.raises(AssertionError, match="9 requests; expected exactly 10"):
+        gates._check_aiperf_request_counts(tmp_path, workload)
+    export.write_text('{"metrics": {}}\n' * 10)
+    gates._check_aiperf_request_counts(tmp_path, workload)
 
 
 @pytest.mark.parametrize(
-    ("average", "plain_tokens", "minimum", "expected", "failure", "completion_error"),
+    (
+        "average",
+        "plain_tokens",
+        "minimum",
+        "expected",
+        "threshold",
+        "failure",
+        "completion_error",
+        "apply_chat_template",
+        "plain_finish_reason",
+    ),
     [
-        (None, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
-        (3.4, 6, 1.7, None, "Missing speculative counters without non-speculative", False),
-        (1, 6, 1.7, 1.75, None, False),
-        (1, 6, 1.8, None, "Acceptance length 1.750 < 1.8", False),
-        (0, 1, 3.0, 3.0, None, False),
-        (None, 6, None, None, None, False),
-        (None, 6, None, None, "completion failed", True),
+        (
+            None,
+            6,
+            1.7,
+            None,
+            90.05,
+            "Missing speculative counters without non-speculative",
+            False,
+            True,
+            "length",
+        ),
+        (
+            3.4,
+            6,
+            1.7,
+            None,
+            90.05,
+            "Missing speculative counters without non-speculative",
+            False,
+            True,
+            "length",
+        ),
+        (1, 6, 1.7, 1.75, 90.05, None, False, True, "length"),
+        (1, 6, 1.8, None, 90.05, "Acceptance length 1.750 < 1.8", False, True, "length"),
+        (0, 1, 3.0, 3.0, None, None, False, True, "length"),
+        (None, 6, None, None, 90.05, None, False, False, "stop"),
+        (None, 6, None, None, None, "completion failed", True, True, "length"),
     ],
     ids=[
         "unexplained-missing",
@@ -163,8 +273,11 @@ def test_accuracy_acceptance_gate(
     plain_tokens: int,
     minimum: float | None,
     expected: float | None,
+    threshold: float | None,
     failure: str | None,
     completion_error: bool,
+    apply_chat_template: bool,
+    plain_finish_reason: str,
 ) -> None:
     def create_completion(*, prompt: str, **kwargs: object) -> SimpleNamespace:
         if completion_error:
@@ -174,7 +287,7 @@ def test_accuracy_acceptance_gate(
             choices=[
                 SimpleNamespace(
                     text="answer",
-                    finish_reason="stop",
+                    finish_reason="stop" if speculative else plain_finish_reason,
                     speculative_decoding={"num_spec_steps": 2, "total_accepted_draft_tokens": 6}
                     if speculative and minimum is not None
                     else None,
@@ -190,7 +303,13 @@ def test_accuracy_acceptance_gate(
     openai = Mock()
     openai.return_value.__enter__ = Mock(return_value=client)
     openai.return_value.__exit__ = Mock(return_value=False)
-    tokenizer = SimpleNamespace(encode=lambda prompt, **kwargs: list(prompt))
+    submitting_thread = threading.get_ident()
+
+    def encode(prompt: str, **kwargs: object) -> list[str]:
+        assert threading.get_ident() == submitting_thread, "prompt encoded off the caller thread"
+        return list(prompt)
+
+    tokenizer = SimpleNamespace(encode=encode)
 
     def evaluate(llm: SimpleNamespace, sampling_params: SimpleNamespace, **kwargs: object) -> float:
         futures = [llm.generate_async(prompt, sampling_params) for prompt in ("spec", "plain")]
@@ -212,13 +331,20 @@ def test_accuracy_acceptance_gate(
     def sampling_params(**kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(top_p=1, seed=0, stop=None, add_special_tokens=True, **kwargs)
 
+    computed_threshold = 88.0
+    hypothesis = SimpleNamespace(threshold=None, report=Mock(), assert_passing=Mock())
+
+    def hypothesis_params(**kwargs: object) -> SimpleNamespace:
+        configured = kwargs["threshold"]
+        hypothesis.threshold = computed_threshold if configured is None else configured
+        return hypothesis
+
+    hypothesis_params_mock = Mock(side_effect=hypothesis_params)
     for name, attributes in {
         "openai": {"OpenAI": openai},
         "defs.accuracy.accuracy_core": {
             "GSM8K": Mock(return_value=task),
-            "HypothesisTestingParams": Mock(
-                return_value=SimpleNamespace(threshold=90.0, report=Mock(), assert_passing=Mock())
-            ),
+            "HypothesisTestingParams": hypothesis_params_mock,
         },
         "tensorrt_llm.llmapi": {"SamplingParams": sampling_params},
         "tensorrt_llm.llmapi.llm_args": {
@@ -251,8 +377,9 @@ def test_accuracy_acceptance_gate(
                 max_retries=0,
                 quant_algo=None,
                 ref_accuracy=95.0,
-                threshold=90.0,
+                threshold=threshold,
                 scores_filter=None,
+                apply_chat_template=apply_chat_template,
                 min_acceptance_length=minimum,
             ),
         ),
@@ -265,33 +392,75 @@ def test_accuracy_acceptance_gate(
         gates._check_accuracy(cluster, "http://unused")
         summary = json.loads((tmp_path / "accuracy.json").read_text())
         assert summary["score"] == 95.0
+        assert summary["task"] == "gsm8k"
+        assert summary["apply_chat_template"] is apply_chat_template
+        assert summary["length_limited_requests"] == int(plain_finish_reason == "length")
+        assert summary["ref_accuracy"] == 95.0
+        assert summary["threshold"] == (computed_threshold if threshold is None else threshold)
         if minimum is None:
             assert "acceptance_length" not in summary
         else:
             assert summary["acceptance_length"] == pytest.approx(expected)
             assert summary["acceptance_request_count"] == 2
             assert summary["non_speculative_request_count"] == 1
+    assert task.create_evaluator.call_args.args[1]["apply_chat_template"] is apply_chat_template
+    hypothesis_kwargs = hypothesis_params_mock.call_args.kwargs
+    assert (hypothesis_kwargs["ref_accuracy"], hypothesis_kwargs["threshold"]) == (95.0, threshold)
     openai.assert_called_once_with(api_key="unused", base_url="http://unused/v1", max_retries=0)
+    if failure is None:
+        hypothesis.assert_passing.assert_called_once_with(95.0)
+
+
+@pytest.fixture(scope="module")
+def serve_config_validator() -> Draft202012Validator:
+    path = (
+        Path(__file__).resolve().parents[3] / "tensorrt_llm/schemas/trtllm-serve-config.schema.json"
+    )
+    return Draft202012Validator(json.loads(path.read_text()))
 
 
 @pytest.mark.parametrize("path", sorted(_CONFIG_DIR.glob("*.yaml")), ids=lambda path: path.stem)
-def test_multinode_stress_yaml(gates: SimpleNamespace, path: Path) -> None:
+def test_multinode_stress_yaml(
+    gates: SimpleNamespace, path: Path, serve_config_validator: Draft202012Validator
+) -> None:
     config = gates._StressConfig.from_yaml(path)
     assert config.accuracy.max_retries == 0
+    assert config.generation_config["return_perf_metrics"] is True
+    for overrides in (config.context_config, config.generation_config):
+        worker = {**config.worker_config, **overrides}
+        serve_config_validator.validate(worker)
+        assert worker["kv_cache_config"]["enable_block_reuse"] is False
     source = ast.parse((path.parent.parent / "test_multinode.py").read_text())
     case = next(
         node
         for node in source.body
         if isinstance(node, ast.FunctionDef) and node.name == f"test_{path.stem}"
     )
+    module_marks = next(
+        node.value.elts
+        for node in source.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "pytestmark"
+        and isinstance(node.value, ast.List)
+    )
+    # Match pytest's get_closest_marker precedence for per-case overrides.
     timeout = next(
         ast.literal_eval(marker.args[0])
-        for marker in case.decorator_list
+        for marker in [*case.decorator_list, *module_marks]
         if isinstance(marker, ast.Call)
         and isinstance(marker.func, ast.Attribute)
         and marker.func.attr == "timeout"
     )
     assert config.timeouts["case"] <= timeout
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_invalid_chat_template_flag(gates: SimpleNamespace, value: object) -> None:
+    with pytest.raises(ValueError, match="Accuracy apply_chat_template must be boolean"):
+        gates._AccuracyConfig(
+            model_name="unused-model", ref_accuracy=95.0, apply_chat_template=value
+        )
 
 
 @pytest.mark.parametrize("minimum", [0.9, -1, float("nan"), float("inf"), True, "3"])

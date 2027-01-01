@@ -77,15 +77,6 @@ def resolve_domain_id(
     return EMBODIMENT_TO_DOMAIN_ID[key]
 
 
-def action_condition_indexes(mode: str, action_length: int) -> list[int]:
-    mode = normalize_action_mode(mode)
-    if mode == ACTION_MODE_FORWARD_DYNAMICS:
-        return list(range(action_length))
-    if mode in {ACTION_MODE_POLICY, ACTION_MODE_INVERSE_DYNAMICS}:
-        return []
-    raise AssertionError(f"Unexpected action mode: {mode!r}")
-
-
 def vision_condition_indexes(
     mode: str, video_length: int, temporal_compression_factor: int
 ) -> list[int]:
@@ -117,10 +108,14 @@ def build_action_condition_mask(
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    mask = torch.zeros(1, action_length, 1, device=device, dtype=dtype)
-    for idx in action_condition_indexes(mode, action_length):
-        mask[:, idx, :] = 1.0
-    return mask
+    """Which action rows are given: every row for forward dynamics, none for policy
+    and inverse dynamics. ``[1, action_length, 1]``."""
+    mode = normalize_action_mode(mode)
+    if mode == ACTION_MODE_FORWARD_DYNAMICS:
+        return torch.ones(1, action_length, 1, device=device, dtype=dtype)
+    if mode in {ACTION_MODE_POLICY, ACTION_MODE_INVERSE_DYNAMICS}:
+        return torch.zeros(1, action_length, 1, device=device, dtype=dtype)
+    raise AssertionError(f"Unexpected action mode: {mode!r}")
 
 
 def build_vision_condition_mask(

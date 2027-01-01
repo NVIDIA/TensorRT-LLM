@@ -1,4 +1,18 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 # Shared runtime-environment setup for SLURM test steps. Sourced by
 # slurm_run.sh (real test steps) AND by
@@ -8,6 +22,42 @@
 # environment the real disaggregated workers will use. Keep any change here
 # valid for both callers.
 
+slurm_preload_system_nvrtc() {
+    # Workaround for a wheel/PyTorch NVRTC packaging mismatch on bare Ubuntu sanity stages.
+    # SANITY_EXTRA_TORCH_ARGS installs a public PyTorch wheel whose libtorch_cuda.so
+    # DT_RPATH loads an older Python nvidia-cuda-nvrtc first.
+    # DT_RPATH overrides LD_LIBRARY_PATH, so SM100 FMHA JIT compiles newer bundled CUDA
+    # headers with the older NVRTC and fails.
+    # Preload the system CUDA toolkit libnvrtc ahead of libtorch_cuda.so.
+    # Remove this workaround after upgrading PyTorch to match the system CUDA toolkit
+    # or fixing the FMHA packaging mismatch.
+    if [[ "${SANITY_IS_DLFW:-false}" == "true" || -z "${SANITY_EXTRA_TORCH_ARGS:-}" ]]; then
+        return 0
+    fi
+
+    local nvrtc_lib="" candidate
+    for candidate in /usr/local/cuda/lib64/libnvrtc.so.[0-9]*; do
+        if [[ "$candidate" =~ /libnvrtc\.so\.[0-9]+$ && -f "$candidate" ]]; then
+            nvrtc_lib="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$nvrtc_lib" ]]; then
+        return 0
+    fi
+
+    local preload="${LD_PRELOAD:-}"
+    local normalized=":${preload// /:}"
+    normalized="${normalized}:"
+    if [[ "$normalized" != *":$nvrtc_lib:"* ]]; then
+        while [[ "$preload" == :* ]]; do preload="${preload#:}"; done
+        while [[ "$preload" == *: ]]; do preload="${preload%:}"; done
+        preload="${nvrtc_lib}${preload:+:$preload}"
+        export LD_PRELOAD="$preload"
+        echo "Preloaded system CUDA NVRTC ahead of PyTorch DT_RPATH: LD_PRELOAD=$LD_PRELOAD"
+    fi
+}
+
 slurm_setup_runtime_env() {
     # Prepend the installed tensorrt_llm wheel's libs to LD_LIBRARY_PATH.
     local containerPipLLMLibPath
@@ -15,8 +65,12 @@ slurm_setup_runtime_env() {
     containerPipLLMLibPath=$(echo "$containerPipLLMLibPath" | sed 's/[[:space:]]+/_/g')
     local containerLDLibPath="${LD_LIBRARY_PATH:-}"
     containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
-    if [[ "$containerLDLibPath" != *"$containerPipLLMLibPath"* ]]; then
+    if [[ ":$containerLDLibPath:" != *":$containerPipLLMLibPath:"* ]]; then
         containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
+    fi
+    if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
+        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
         containerLDLibPath="${containerLDLibPath%:}"
     fi
     export LD_LIBRARY_PATH=$containerLDLibPath
@@ -49,4 +103,6 @@ slurm_setup_runtime_env() {
     # See https://github.com/open-mpi/ompi/issues/6981. Setting this is a
     # no-op when PMIx isn't used.
     export PMIX_MCA_gds=hash
+
+    slurm_preload_system_nvrtc
 }
