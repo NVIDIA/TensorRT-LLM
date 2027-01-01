@@ -620,7 +620,10 @@ def test_a_revocation_stops_the_servers_measured_donors(tmp_path):
         assert not peer._uncharged_marked()
         first._mark_uncharged()
         assert peer._uncharged_marked() and not other._uncharged_marked()
-        first._release_permit()
+    # Shutdown removes the permit files under the node lock; the peer stays stopped.
+    first._release_permit()
+    assert not any(os.path.lexists(path) for path in first._lend_permit())
+    with peer._node_serialized():
         assert peer._uncharged_marked()
 
 
