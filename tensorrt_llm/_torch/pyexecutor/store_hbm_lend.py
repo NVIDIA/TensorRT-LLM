@@ -152,7 +152,10 @@ class FabricBuffer:
 
 
 def hbm_lend_binding_check(
-    store_type: Any = None, protocol: str = "rdma", bridge: bool = False
+    store_type: Any = None,
+    protocol: str = "rdma",
+    bridge: bool = False,
+    bridge_path: Optional[str] = None,
 ) -> None:
     """Raise unless the Mooncake binding can mount GPU memory the caller owns.
 
@@ -163,6 +166,10 @@ def hbm_lend_binding_check(
         bridge: The lend mounts and retires through ``hbm_lend_bridge_path``,
             so the binding's ``mount_segment`` need not take caller memory, nor
             its ``unmount_segment`` segment ids.
+        bridge_path: That bridge, when known: its build record must name the
+            store library ``store_type`` comes from, and the binding must
+            offer the client capsule the bridge reaches it through. The lend
+            checks both again when it loads the bridge.
 
     Raises:
         ValueError: The binding cannot lend, naming the setting that asked for it.
@@ -191,6 +198,17 @@ def hbm_lend_binding_check(
             "grace_period_seconds; the installed one does not. Set hbm_lend_bridge_path, "
             "set it to 0 or upgrade Mooncake."
         )
+    if bridge_path is not None:
+        try:
+            check_bridge_record(bridge_path, store_type)
+        except RuntimeError as error:
+            raise ValueError(f"store_host_donor.hbm_lend_bridge_path: {error}") from None
+        if not callable(getattr(store_type, "_get_pyclient_capsule", None)):
+            raise ValueError(
+                "store_host_donor.hbm_lend_bridge_path needs a Mooncake binding whose "
+                "MooncakeDistributedStore offers _get_pyclient_capsule; the installed one "
+                "does not"
+            )
     if installed and protocol == "nvlink":
         import mooncake
 
@@ -202,25 +220,34 @@ def hbm_lend_binding_check(
             )
 
 
-def _store_library(store: Any) -> str:
-    """The extension library that defines ``store``'s type."""
-    module = sys.modules.get(type(store).__module__)
+def _store_library(store_type: type) -> str:
+    """The extension library that defines ``store_type``."""
+    module = sys.modules.get(store_type.__module__)
     path = getattr(module, "__file__", None)
     if not path:
-        raise RuntimeError(f"{LOG_TAG}: cannot locate the Mooncake store library of {store!r}")
+        raise RuntimeError(f"{LOG_TAG}: cannot locate the Mooncake store library of {store_type!r}")
     return os.path.realpath(path)
 
 
-def load_bridge(path: str, store: Any) -> Any:
-    """Load the native bridge after checking it was built for ``store``'s library.
+def check_bridge_record(path: str, store_type: type) -> str:
+    """Check that the bridge at ``path`` was built for ``store_type``'s library.
 
     The bridge calls into the store client of the library it links, so it is
-    only safe in a process that loaded exactly that library.
+    only safe in a process that loaded exactly that library. Returns the
+    bridge's absolute path.
+
+    Raises:
+        RuntimeError: The build record is missing, or names another library.
     """
     # One file for the record and for dlopen, which would search its library
     # path for a bare name.
     path = os.path.abspath(path)
-    loaded = _store_library(store)
+    if not os.path.isfile(path):
+        raise RuntimeError(
+            f"{LOG_TAG}: the bridge {path} is missing; build it with "
+            "examples/disaggregated/mooncake_gpu_lend/build_bridge.sh"
+        )
+    loaded = _store_library(store_type)
     with open(loaded, "rb") as handle:
         digest = hashlib.sha256(handle.read()).hexdigest()
     record = path + STORE_RECORD_SUFFIX
@@ -241,6 +268,12 @@ def load_bridge(path: str, store: Any) -> Any:
             f"{LOG_TAG}: this process loaded the Mooncake store library {loaded} "
             f"(sha256 {digest}); the bridge {path} was built for {sorted(built_for)}"
         )
+    return path
+
+
+def load_bridge(path: str, store: Any) -> Any:
+    """Load the native bridge after checking it was built for ``store``'s library."""
+    path = check_bridge_record(path, type(store))
     lib = ctypes.PyDLL(path)
     u64 = ctypes.c_uint64
     lib.gpu_lend_mount.argtypes = [
