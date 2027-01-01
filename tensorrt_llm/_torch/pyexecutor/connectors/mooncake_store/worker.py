@@ -102,6 +102,7 @@ from ....host_completion import HostCompletionKind, host_completion_event, synch
 from ...store_host_donor import (
     EGM_PROTOCOL,
     adopt_store_segment,
+    check_store_pool,
     egm_lending_stopped,
     egm_segment_bytes,
     egm_wheel_check,
@@ -389,14 +390,30 @@ def _agreed_store_transport(
         resolved = prepare()
     except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
         error = exc
-    protocols = _exchange_startup_outcome(
-        world_size, None if resolved is None else resolved[0].protocol, error, "transport"
-    )
-    if len(set(protocols)) > 1:
+    # Each rank also states how it keeps its host tier: a rank that chains the
+    # pool behind it, or a capacity-only rank, joins collectives
+    # (`_sync_host_tier_quota`) its peers would otherwise never enter.
+    mine = None
+    if resolved is not None:
+        config = resolved[0]
+        mine = (
+            config.protocol,
+            (bool(config.host_tier_chain and config.role.saves), bool(config.capacity_only)),
+        )
+    agreed = _exchange_startup_outcome(world_size, mine, error, "transport")
+    protocols = {protocol for protocol, _ in agreed}
+    if len(protocols) > 1:
         raise ValueError(
             f"Mooncake store ranks disagree on the store protocol "
-            f"({', '.join(sorted(set(protocols)))}); "
+            f"({', '.join(sorted(protocols))}); "
             "give every rank the same Mooncake config"
+        )
+    tiers = {tier for _, tier in agreed}
+    if len(tiers) > 1:
+        raise ValueError(
+            "Mooncake store ranks disagree on host_tier_chain or the capacity role: "
+            "some keep a host tier the others do not; give every rank the same "
+            "Mooncake config"
         )
     return resolved
 
@@ -943,6 +960,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._soft_pin_ttl_ms, ["probe"] if self._group_blocks else None
             )
 
+            if egm:
+                # The same pool as the donor, whatever the segment size.
+                check_store_pool(self._config.master_server_address, self._config.metadata_server)
             if egm and store_bytes > 0:
                 store_bytes = adopt_store_segment(
                     store_bytes,
