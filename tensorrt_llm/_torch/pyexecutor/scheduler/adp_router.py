@@ -2194,12 +2194,21 @@ class ConversationAwareADPRouter(ADPRouter):
                 return pending
             return _item_num_input_tokens(req_item)
 
+        def added_placement_tokens(req_item: RequestQueueItem, matched_len: int) -> int:
+            added = placement_tokens(req_item)
+            if matched_len > 0 and not (
+                self._new_conv_placement == "least_prefill" and req_item.request is not None
+            ):
+                added = max(added - matched_len, 0)
+            return added
+
         token_load: list[int] = []
         if tracks_token_load:
             token_load = [0] * tp_size
             for state in all_rank_states:
                 token_load[state.rank] = state.num_active_tokens + sum(
-                    placement_tokens(item) for item in all_ranks_new_requests[state.rank]
+                    added_placement_tokens(item, self._match_len(state.rank, item.id))
+                    for item in all_ranks_new_requests[state.rank]
                 )
 
         # 2) Soft cap for spreading new conversations across ranks, clamped to
@@ -2268,12 +2277,7 @@ class ConversationAwareADPRouter(ADPRouter):
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             if tracks_token_load:
-                added_tokens = placement_tokens(req_item)
-                if matched_len > 0 and not (
-                    self._new_conv_placement == "least_prefill" and req_item.request is not None
-                ):
-                    added_tokens = max(added_tokens - matched_len, 0)
-                token_load[rank] += added_tokens
+                token_load[rank] += added_placement_tokens(req_item, matched_len)
 
         self._all_ranks_prefix_matches = []
 

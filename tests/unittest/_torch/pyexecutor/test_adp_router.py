@@ -4693,11 +4693,7 @@ class TestConversationAwareHybridPrefixRouting:
             fair_share_multiplier=2.0,
         )
         req1 = self._make_prompt_item(1, "elig-conv", list(range(1000)))
-        states = [
-            RankState(rank=0, num_active_requests=4, num_active_tokens=4000),
-            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
-            RankState(rank=2, num_active_requests=0, num_active_tokens=0),
-        ]
+        states = [RankState(0, 4, 4000), RankState(1), RankState(2)]
         router._route_avoid = {1: frozenset({1})}
         router.gather_prefix_matches([req1])
         routed, _ = router.route_requests(states, [req1], max_num_active_requests=4)
@@ -4714,14 +4710,39 @@ class TestConversationAwareHybridPrefixRouting:
             fair_share_multiplier=2.0,
         )
         req2 = self._make_prompt_item(2, "fallback-conv", list(range(1000)))
-        states_fb = [
-            RankState(rank=0, num_active_requests=4, num_active_tokens=0),
-            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
-            RankState(rank=2, num_active_requests=0, num_active_tokens=500),
-            RankState(rank=3, num_active_requests=0, num_active_tokens=100),
-        ]
+        states_fb = [RankState(0, 4), RankState(1), RankState(2, 0, 500), RankState(3, 0, 100)]
         router_fb._route_avoid = {2: frozenset({1})}
         router_fb.gather_prefix_matches([req2])
         routed_fb, _ = router_fb.route_requests(states_fb, [req2], max_num_active_requests=4)
         assert [r.id for r in routed_fb[3]] == [2]
         assert routed_fb[0] == [] and routed_fb[1] == [] and routed_fb[2] == []
+
+    def test_gather_prefix_matches_propagates_local_probe_result(self) -> None:
+        """A nonzero local probe flows intact through tp_allgather into placement."""
+        dist = _mock_dist(tp_rank=0, tp_size=2)
+        dist.tp_allgather = Mock(side_effect=lambda local: [list(local), [local[0], 0]])
+        kv_mgr = Mock(enable_block_reuse=True)
+        kv_mgr.probe_prefix_match_length = Mock(return_value=800)
+        router = ConversationAwareADPRouter(dist=dist, kv_cache_manager=kv_mgr)
+        router._round_robin_cursor = 1
+        req = self._make_prompt_item(1, "local-hit", range(1000))
+        router.gather_prefix_matches([req])
+        assert router._all_ranks_prefix_matches == [{1: 800}, {1: 0}]
+        routed, _ = router.route_requests([RankState(0), RankState(1)], [req], 4)
+        assert req in routed[0]
+
+    def test_explicit_first_turn_subtracts_gathered_match_before_prefix_scoring(self) -> None:
+        """Explicit first turns deduct gathered cache matches before subsequent prefix scoring."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 900, 2: 800}, 1: {1: 0, 2: 500}},
+            load_balance_weight=1.0,
+        )
+        req1 = self._make_prompt_item(1, "exp-1", range(1000))
+        req1.request.py_scheduling_params = SimpleNamespace(
+            attention_dp_rank=0, attention_dp_relax=False
+        )
+        req2 = self._make_prompt_item(2, "next-2", range(1000))
+        router.gather_prefix_matches([req1, req2])
+        routed, _ = router.route_requests([RankState(0), RankState(1)], [req1, req2], 8)
+        assert req1 in routed[0] and req2 in routed[0]
