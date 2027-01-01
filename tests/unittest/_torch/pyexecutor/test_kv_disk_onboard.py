@@ -980,6 +980,27 @@ def test_lockstep_scheduler_raises_disk_io_error_when_disk_failure_count_advance
         sched.schedule_request([], set())
 
 
+def test_v2_scheduler_disagg_gen_init_disk_io_error_recovers_on_next_pass():
+    """Verify disagg generation-init admission recovers from DiskIoError on the next pass."""
+    sched, mgr = _make_v2_scheduler_and_mgr(disk_tier_enabled=True)
+    lost = _make_v2_ctx_request(1)
+    lost.state = LlmRequestState.DISAGG_GENERATION_INIT
+    lost.state_value = LlmRequestState.DISAGG_GENERATION_INIT.value
+    lost.is_context_init_state = False
+    lost.is_disagg_generation_init_state = True
+    lost.is_generation_in_progress_state = False
+    mgr.kv_cache_map[1] = Mock()
+    mgr.prepare_disagg_gen_init.side_effect = [DiskIoError("disk read failed"), True]
+
+    out = sched.schedule_request([lost], set())
+    assert out.fitting_disagg_gen_init_requests == []
+    mgr.free_resources.assert_called_once_with(lost)
+    assert sched.take_lost_kv_requests() == []
+
+    out = sched.schedule_request([lost], set())
+    assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [1]
+
+
 def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockstep():
     """Verify rebalance cancels onboards, catches DiskIoError, and re-raises on lock-step."""
     req_paused = _request(1)
