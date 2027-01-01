@@ -40,6 +40,8 @@ from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.post_merge
+
 # Small geometry so each sequence spans several blocks and the two batches get
 # visibly different physical block indices.
 _NUM_LAYERS = 2

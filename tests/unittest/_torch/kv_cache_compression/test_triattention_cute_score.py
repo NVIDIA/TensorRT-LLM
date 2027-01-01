@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_dense_kv_layout
-from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import launch_split_scores as _launch_split_scores
@@ -74,7 +74,6 @@ def _build_case(
         mlr_coef=mlr_coef,
         freq_scale_sq=freq_scale_sq,
         omega=omega,
-        offsets=offsets_t,
         decode_width=capacity - prompt_len,
     )
     _write_block_offsets(tri, _encode_block_offsets(page_ids))
@@ -226,18 +225,19 @@ def test_unsupported_geometry_raises_at_buffer_construction():
             mlr_coef=calib.clone(),
             freq_scale_sq=torch.rand(num_freqs, device=device) + 0.5,
             omega=torch.rand(num_freqs, device=device) * 0.05,
-            offsets=torch.tensor([1.0, 2.0], dtype=torch.float32, device=device),
             decode_width=page_count * tokens_per_block - 1,
         )
 
 
 @requires_sm100
-def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
+def test_compact_workspace_matches_absolute_scores_and_bounded_phase() -> None:
     """Long mixed prompts use decode-sized scratch without changing scores."""
+    from dataclasses import replace
     from unittest import mock
 
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_cute_score_fused import (
         build_score_pipeline,
+        reserve_score_buffers,
     )
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
         compute_mean_phase,
@@ -245,7 +245,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     )
 
     tri, _, prompts, lengths, _, _, _, _ = _build_case(
-        max_requests=2,
+        max_requests=3,
         num_layers=2,
         page_count=64,
         tokens_per_block=128,
@@ -255,12 +255,13 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         prompt_len=7000,
         seed=19,
     )
-    prompts.copy_(torch.tensor([7003, 4097], device="cuda", dtype=torch.int32))
-    lengths.copy_(prompts + 193)
+    prompts.copy_(torch.tensor([7003, 4097, 5111], device="cuda", dtype=torch.int32))
+    decode_lengths = (193, 65, 129)
+    lengths.copy_(prompts + prompts.new_tensor(decode_lengths))
     tri.compaction.prefix_lengths.copy_(prompts)
     tri.compaction.source_lengths.copy_(lengths)
     tri.compaction.logical_lengths.copy_(
-        torch.tensor([8192, 1048575], device="cuda", dtype=torch.int32)
+        torch.tensor([8192, 1048575, 16384], device="cuda", dtype=torch.int32)
     )
     compute_mean_phase(
         tri.compaction.logical_lengths,
@@ -270,7 +271,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         tri._mean_cos,
         tri._mean_sin,
         tri._decode_lengths_device,
-        request_count=2,
+        request_count=3,
     )
     cosine = torch.zeros_like(tri._mean_cos)
     sine = torch.zeros_like(tri._mean_sin)
@@ -284,11 +285,29 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     torch.testing.assert_close(tri._mean_sin, sine * (1.0 / 17), rtol=0, atol=0)
 
     outputs = []
-    scratch_sizes = []
-    for compact, capacity in ((False, 8192), (True, 384)):
-        scratch, launch = build_score_pipeline(
-            build_dense_kv_layout(tri.kv_cache_manager),
-            block_offsets=tri.compaction.block_offsets,
+    scratch_elements = []
+    from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
+
+    layout = build_dense_kv_layout(tri.kv_cache_manager)
+    # Pool 1 has a different page map. Its first row follows three physical rows
+    # of pool 0 even when only two requests fit in the scoring workspace.
+    score_layout = replace(layout, layer_pool_ids=(0, 1))
+    offsets = tri.compaction.block_offsets
+    page_table = torch.cat((offsets, offsets.roll(-1, dims=1)))
+    for compact, token_capacity, count in ((False, 8192, 3), (True, 384, 3), (True, 384, 2)):
+        buffers = KVCCBuffers()
+        score_configs = reserve_score_buffers(
+            buffers,
+            score_layout,
+            count,
+            tri._num_q_heads,
+            tri._score_q_real.shape[2],
+            token_capacity,
+            False,
+        )
+        buffers.allocate(lengths.device)
+        inputs = dict(
+            score_configs=score_configs,
             source_lengths=lengths,
             prompt_lengths=prompts,
             mean_cos=tri._mean_cos,
@@ -297,29 +316,21 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             q_imag=tri._score_q_imag,
             mlr_coef=tri._score_mlr_coef,
             freq_scale_sq=tri._freq_scale_sq,
-            score_token_capacity=capacity,
+            score_token_capacity=token_capacity,
             compact_scores=compact,
-            resident_requests=1 if compact else None,
+            buffers=buffers,
         )
-        resident_scratch = scratch
-        if compact:
-            scratch = torch.empty(resident_scratch.numel() * 2, device="cuda")
-            launch(2, scratch)
-            for count in (0, 3):
-                with pytest.raises(ValueError, match="request count"):
-                    launch(count, scratch)
-            invalid_workspaces = (
-                resident_scratch,
-                scratch.to(torch.float16),
-                torch.empty(scratch.numel(), device="cpu"),
-                torch.empty(scratch.numel() * 2, device="cuda")[::2],
-            )
-            for workspace in invalid_workspaces:
-                with pytest.raises(ValueError, match="score workspace"):
-                    launch(2, workspace)
-            del invalid_workspaces, workspace
-        else:
-            launch(2, None)
+        scratch, launch = build_score_pipeline(score_layout, block_offsets=page_table, **inputs)
+        page_offsets = buffers["segment_page_offsets"]
+        assert page_offsets.dtype == torch.int64
+        pool_stride, row_stride = page_table.stride()[:2]
+        assert page_offsets.view(count, 2).tolist() == [
+            [row * row_stride, pool_stride + row * row_stride] for row in range(count)
+        ]
+        launch(count)
+        for invalid in (0, count + 1):
+            with pytest.raises(ValueError, match="request count"):
+                launch(invalid)
         reduce_per_head_scores(
             scratch,
             tri._decode_lengths_device,
@@ -328,56 +339,59 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri._row_inv_std,
             tri._selection_scores_rows,
             tri._selection_row_lengths,
-            request_count=2,
+            request_count=count,
             padded_head_columns=8,
-            score_token_capacity=capacity,
+            score_token_capacity=token_capacity,
             per_layer=False,
             normalize_scores=True,
             compact_scores=compact,
         )
-        outputs.append(tri._selection_scores_rows.clone())
-        scratch_sizes.append(scratch.numel())
+        outputs.append(tri._selection_scores_rows[:count].clone())
+        scratch_elements.append(scratch.numel())
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
-    assert scratch_sizes[1] * 20 < scratch_sizes[0]
-    # A batch can temporarily grow the score buffer without pinning its peak size.
-    with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
-        assert tri._batch_score_buffer(1) is None
-        baseline = torch.cuda.memory_allocated()
-        first = tri._batch_score_buffer(2)
-        assert first.data_ptr() != tri._score_scratch.data_ptr()
-        assert torch.cuda.memory_allocated() >= baseline + first.nbytes
-        with torch.cuda.stream(torch.cuda.Stream()):
-            assert tri._batch_score_buffer(2).data_ptr() != first.data_ptr()
-        del first
-        assert tri._batch_score_buffer(1) is None
-        assert torch.cuda.memory_allocated() == baseline
-        with pytest.raises(ValueError, match="batch capacity"):
-            tri._batch_score_buffer(tri._request_capacity + 1)
+    torch.testing.assert_close(outputs[0][:2], outputs[2], rtol=0, atol=0)
+    assert scratch_elements[1] * 20 < scratch_elements[0]
+    for invalid in (page_table[..., :0], page_table[:, :1], page_table[:1]):
+        with pytest.raises(ValueError, match="page table"):
+            build_score_pipeline(score_layout, block_offsets=invalid, **inputs)
 
-    # Exercise allocation failure through the scheduling entry point, including
-    # publication and resize, on the first eviction after initialization.
+    # The last plan reserves two requests. Reject short operands before compiling it.
+    for name in ("source_lengths", "prompt_lengths", "mean_cos", "mean_sin"):
+        short = {**inputs, name: inputs[name][:1]}
+        with pytest.raises(ValueError, match="per score row"):
+            build_score_pipeline(score_layout, block_offsets=page_table, **short)
+    with pytest.raises(ValueError, match="union output"):
+        build_score_pipeline(
+            score_layout, block_offsets=page_table, union_scores=outputs[-1][:1], **inputs
+        )
+
+    # Compare serial eviction with a full two-request round and a one-request tail.
     from types import SimpleNamespace
 
     from .conftest import make_request
 
-    layout = build_dense_kv_layout(tri.kv_cache_manager)
+    score_target_path = (
+        "tensorrt_llm._torch.kv_cache_compression.triattention.triattention."
+        "_SCORE_WORKSPACE_TARGET_BYTES"
+    )
     original_pools = [pool.clone() for pool in layout.layer_pools]
     original_offsets = tri.compaction.block_offsets.clone()
-    requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(2)]
+    requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(3)]
     batch = SimpleNamespace(generation_requests=requests)
     tri.kv_cache_manager._stream = torch.cuda.current_stream()
     tri._prepared_generation_batch = None
     tri.beta = 64
-    tri._calibration_q_real = tri._score_q_real
-    tri._calibration_q_imag = tri._score_q_imag
-    tri._calibration_mlr_coef = tri._score_mlr_coef
-    tri._omega = tri._phase_omega
+    expected_omega = tri._phase_omega
+    tri._omega = expected_omega[None].double()
+    tri._freq_scale_sq = tri._freq_scale_sq[None]
 
     tri.kv_cache_manager._page_table_materializer.uses_device_staging = True
 
     pages = original_offsets[:, :, 0].cpu() // 2
 
-    def gather(_, host, request_ids, num_blocks):
+    def gather(
+        _: torch.Tensor, host: torch.Tensor, request_ids: list[int], num_blocks: int
+    ) -> None:
         for row, request_id in enumerate(request_ids):
             host[:, row, 0].copy_(pages[:, request_id, :num_blocks])
 
@@ -388,69 +402,87 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri.eviction_mode = mode
             tri.budget = 32
             tri._selection_width_capacity = 256
-            for pool, original in zip(layout.layer_pools, original_pools):
-                pool.copy_(original)
-            tri._initialize_dense_kv(layout)
-            # Initialization launches the fallback kernels with no KV reads or
-            # moves: the entire nonzero pool must remain unchanged.
-            for pool, original in zip(layout.layer_pools, original_pools):
-                torch.testing.assert_close(pool, original, rtol=0, atol=0)
-            tri.kv_cache_manager.kv_cache_map = {
-                i: SimpleNamespace(
-                    is_active=True,
-                    capacity=int(lengths[i]),
-                    history_length=int(prompts[i]),
-                    resize=mock.Mock(return_value=True),
-                )
-                for i in range(2)
-            }
-            for request in requests:
-                request.py_num_compressed_tokens = 0
-            torch.cuda.synchronize()
-            allocated = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
-            allocate = mock.Mock(side_effect=torch.OutOfMemoryError)
-            with (
-                mock.patch.object(
-                    torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
-                ),
-                mock.patch.object(triattention.Buffers, "_allocate_raw", allocate),
-                mock.patch.object(triattention.Buffers, "_evict_unreserved", return_value=0),
-                mock.patch.object(
-                    tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
-                ) as execute,
-            ):
-                tri.on_generation_step_end(batch)
-            torch.cuda.synchronize()
-            allocate.assert_called_once()
-            assert execute.call_count == 2
-            assert [call.args[0][0].request for call in execute.call_args_list] == requests
-            assert all(
-                len(call.args[0]) == 1 and not call.kwargs for call in execute.call_args_list
-            )
-            assert torch.cuda.max_memory_allocated() == allocated
-            for i, request in enumerate(requests):
-                assert request.py_num_compressed_tokens == 193 - tri.budget
-                tri.kv_cache_manager.kv_cache_map[i].resize.assert_called_once_with(
-                    int(prompts[i]) + tri.budget, None
-                )
-            fallback_pools = [pool.clone() for pool in layout.layer_pools]
+            serial_pools: list[torch.Tensor] = []
+            for request_capacity, expected_rounds in ((1, [1, 1, 1]), (2, [2, 1])):
+                for pool, original in zip(layout.layer_pools, original_pools):
+                    pool.copy_(original)
+                tri.kvcc_buffers = KVCCBuffers()
+                # First force the one-row floor, then use exactly two rows.
+                target_bytes = 1 if request_capacity == 1 else 2 * tri._score_scratch.nbytes
+                with mock.patch(score_target_path, target_bytes):
+                    tri._initialize_dense_kv(layout, score_token_capacity=384)
+                assert tri.compaction.max_requests_per_round == request_capacity
+                assert tri.kvcc_buffers["tma_descriptors"].data_ptr() % 128 == 0
+                assert tri._score_scratch.data_ptr() % 16 == 0
+                assert tri._selection_scores_rows.data_ptr() % 32 == 0
+                base = tri._score_scratch.untyped_storage().data_ptr()
+                for view in (
+                    tri._mean_cos,
+                    tri._score_q_real,
+                    tri._provisional_rows,
+                    tri._kept_ordinal_rows,
+                    tri.compaction.block_offsets,
+                    tri.compaction.metadata_device,
+                    tri.compaction._params[0].pack_args[3],
+                ):
+                    assert view.untyped_storage().data_ptr() == base
+                for pool, original in zip(layout.layer_pools, original_pools):
+                    torch.testing.assert_close(pool, original, rtol=0, atol=0)
 
-            # Compare serial recovery with the pooled batch path.
-            for request in requests:
-                request.py_num_compressed_tokens = 0
-            for pool, original in zip(layout.layer_pools, original_pools):
-                pool.copy_(original)
-            with mock.patch.object(
-                tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
-            ) as stage_batch:
-                tri.on_generation_step_end(batch)
-            stage_batch.assert_called_once()
-            assert len(stage_batch.call_args.args[0]) == 2
-            for pool, expected in zip(layout.layer_pools, fallback_pools):
-                torch.testing.assert_close(pool, expected, rtol=0, atol=0)
+                # Check both first use and steady-state reuse of the two-row workspace.
+                runs = 1 if request_capacity == 1 else 2
+                for run in range(runs):
+                    if run:
+                        for pool, original in zip(layout.layer_pools, original_pools):
+                            pool.copy_(original)
+                    tri.kv_cache_manager.kv_cache_map = {
+                        i: SimpleNamespace(
+                            is_active=True,
+                            capacity=int(lengths[i]),
+                            history_length=int(prompts[i]),
+                            resize=mock.Mock(return_value=True),
+                        )
+                        for i in range(3)
+                    }
+                    for request in requests:
+                        request.py_num_compressed_tokens = 0
+                    torch.cuda.synchronize()
+                    allocated = torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    with (
+                        mock.patch.object(
+                            torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
+                        ),
+                        mock.patch.object(
+                            Buffers,
+                            "_allocate_raw",
+                            side_effect=AssertionError("unexpected allocation"),
+                        ),
+                        mock.patch.object(
+                            tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
+                        ) as prepare,
+                    ):
+                        tri.on_generation_step_end(batch)
+                    torch.cuda.synchronize()
+                    assert torch.cuda.max_memory_allocated() == allocated
+                    rounds = [call.args[0] for call in prepare.call_args_list]
+                    assert list(map(len, rounds)) == expected_rounds
+                    assert [
+                        item.request for batch_items in rounds for item in batch_items
+                    ] == requests
+                    assert [req.py_num_compressed_tokens for req in requests] == [
+                        length - tri.budget for length in decode_lengths
+                    ]
+                    for i, cache in tri.kv_cache_manager.kv_cache_map.items():
+                        cache.resize.assert_called_once_with(int(prompts[i]) + tri.budget, None)
+                    if request_capacity == 1:
+                        serial_pools = [pool.clone() for pool in layout.layer_pools]
+                    else:
+                        for pool, expected in zip(layout.layer_pools, serial_pools, strict=True):
+                            torch.testing.assert_close(pool, expected, rtol=0, atol=0)
 
-    assert tri._score_scratch.numel() == 8 * 2 * (tri._selection_width_capacity + 128)
+    torch.testing.assert_close(tri._phase_omega, expected_omega, rtol=0, atol=0)
+    assert tri._score_scratch.numel() == 2 * 8 * 2 * (tri._selection_width_capacity + 128)
     assert tri._score_token_capacity < int(prompts.min())
     ptr = tri._score_scratch.data_ptr()
     with mock.patch.object(torch, "empty", side_effect=AssertionError("admission allocated")):
