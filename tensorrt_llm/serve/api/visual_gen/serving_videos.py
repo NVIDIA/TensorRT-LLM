@@ -32,6 +32,7 @@ from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _resolve_batch_paths, _video_container, resolve_video_format
 from tensorrt_llm.media.tensor_payload import is_tensor_format
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.metrics import (
     build_visual_gen_server_timings,
@@ -77,6 +78,34 @@ _REFERENCE_FIELDS = ("image_reference", "video_reference", "audio_reference")
 # text, so the parser converts integer text and leaves anything else to fail
 # validation as it would in JSON.
 _MULTIPART_STRICT_INT_FIELDS = ("x264_crf",)
+
+# Job statuses that do not change again.
+_ENDED_VIDEO_STATUSES = ("completed", "failed")
+
+# The longest time, in milliseconds, that GET /v1/videos/{id} holds a request
+# with the ``wait_ms`` query parameter.
+_MAX_STATUS_WAIT_MS = 25_000
+
+
+def _status_wait_seconds(raw_request: Request) -> float:
+    """Return the hold that the ``wait_ms`` query parameter asks for, in seconds.
+
+    The hold is zero when the parameter is absent. A value above
+    ``_MAX_STATUS_WAIT_MS`` gets ``_MAX_STATUS_WAIT_MS``.
+
+    Raises:
+        ValueError: The value is not a non-negative integer.
+    """
+    value = raw_request.query_params.get("wait_ms")
+    if value is None:
+        return 0.0
+    try:
+        wait_ms = int(value)
+    except ValueError:
+        wait_ms = -1
+    if wait_ms < 0:
+        raise ValueError(f"wait_ms must be a non-negative integer, got {value!r}")
+    return min(wait_ms, _MAX_STATUS_WAIT_MS) / 1000.0
 
 
 def _resolve_tensor_only_format(fmt, extra_params, extra_param_specs):
@@ -407,6 +436,10 @@ def _release_references(params: VisualGenParams) -> None:
         setattr(params, field, None)
 
 
+def _log_video_request(video_id: str, params: VisualGenParams, prompt: object) -> None:
+    logger.info(f"Generating video: {video_id} with params: {params} and prompt: {prompt}")
+
+
 def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
     """Name the engine request that runs this job; the worker's per-request lines carry its id."""
     logger.info(
@@ -422,6 +455,9 @@ class VideoServing(VisualGenBaseServing):
     def __init__(self, **kwargs: Unpack[VisualGenServingArgs]) -> None:
         super().__init__(**kwargs)
         self.video_gen_tasks: dict[str, asyncio.Task] = {}
+        # One event for each async job that has not ended. The event is set
+        # when the job ends, which releases the held status requests.
+        self._video_job_ended: dict[str, asyncio.Event] = {}
 
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
@@ -675,30 +711,40 @@ class VideoServing(VisualGenBaseServing):
                 return path_error
 
             params = await self._parse_visual_gen_params(request)
-            # Synchronously validate the resolved params against the
-            # loaded pipeline's extra-param specs / declared defaults
-            # so unknown ``extra_params`` keys and similar engine-side
-            # rejections surface as HTTP 400 here instead of becoming
-            # a queued job whose background task later fails.
-            from tensorrt_llm.visual_gen.params import validate_visual_gen_params
-
-            validate_visual_gen_params(
-                params,
-                declared_defaults=self.generator.executor.default_generation_params,
-                extra_param_specs=self.generator.executor.extra_param_specs,
-                ref_slot_specs=self.generator.executor.ref_slot_specs,
+            # Without reference media, ``generate_async`` does little work
+            # before it queues the request, so it can run on the event loop.
+            inline = envs.TRTLLM_VIDEO_SUBMIT_INLINE and all(
+                getattr(params, field, None) is None for field in _REFERENCE_FIELDS
             )
+            if not inline:
+                # Synchronously validate the resolved params against the
+                # loaded pipeline's extra-param specs / declared defaults
+                # so unknown ``extra_params`` keys and similar engine-side
+                # rejections surface as HTTP 400 here instead of becoming
+                # a queued job whose background task later fails.
+                from tensorrt_llm.visual_gen.params import validate_visual_gen_params
+
+                validate_visual_gen_params(
+                    params,
+                    declared_defaults=self.generator.executor.default_generation_params,
+                    extra_param_specs=self.generator.executor.extra_param_specs,
+                    ref_slot_specs=self.generator.executor.ref_slot_specs,
+                )
             request_format = _resolve_tensor_only_format(
                 request.format, params.extra_params, self.generator.extra_param_specs
             )
             _check_request_x264(request, request_format, _preflight_encoder_format(request_format))
-            logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
-            )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
-            handle = await self._generate(request.prompt, params)
+            if inline:
+                # ``generate_async`` runs the same check of ``params`` before it
+                # queues the request. The log line comes after the submit.
+                handle = self.generator.generate_async(request.prompt, params)
+                _log_video_request(video_id, params, request.prompt)
+            else:
+                _log_video_request(video_id, params, request.prompt)
+                handle = await self._generate(request.prompt, params)
             _log_engine_request(video_id, handle)
             _release_references(params)
 
@@ -717,6 +763,7 @@ class VideoServing(VisualGenBaseServing):
                 request_started=request_received,
             )
             await VIDEO_STORE.upsert(video_id, video_job)
+            self._video_job_ended[video_id] = asyncio.Event()
 
             # Start background task to await generation and save the result.
             task = asyncio.create_task(
@@ -828,11 +875,6 @@ class VideoServing(VisualGenBaseServing):
             metrics = output.metrics
             generation = metrics.generation if metrics is not None else 0.0
             denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(
-                f"Video {video_id} async-generated and encoded: "
-                f"latency={latency:.3f}s generation={generation:.3f}s "
-                f"denoise={denoise:.3f}s"
-            )
             job = await VIDEO_STORE.get(video_id)
             if job:
                 job.status = "completed"
@@ -851,6 +893,13 @@ class VideoServing(VisualGenBaseServing):
                 )
                 job.timing_metrics = build_visual_gen_server_timings(metrics, total=total)
                 await VIDEO_STORE.upsert(video_id, job)
+            # Release the held status requests before the log line is written.
+            self._end_video_job(video_id)
+            logger.info(
+                f"Video {video_id} async-generated and encoded: "
+                f"latency={latency:.3f}s generation={generation:.3f}s "
+                f"denoise={denoise:.3f}s"
+            )
 
         except Exception as e:
             logger.error(traceback.format_exc())
@@ -892,11 +941,31 @@ class VideoServing(VisualGenBaseServing):
 
         GET /v1/videos/{video_id}
         Retrieves the metadata (job status and details) for a specific generated video.
+        With ``wait_ms=<milliseconds>``, the response waits until the job ends or
+        the time passes.
         """
         try:
             logger.info(f"Getting video metadata: {video_id}")
+            try:
+                wait_s = _status_wait_seconds(raw_request)
+            except ValueError as e:
+                return self.create_error_response(
+                    str(e),
+                    err_type="BadRequestError",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
             # Get metadata from storage
             job = await VIDEO_STORE.get(video_id)
+            ended = self._video_job_ended.get(video_id)
+            if (
+                wait_s > 0
+                and ended is not None
+                and job is not None
+                and job.status not in _ENDED_VIDEO_STATUSES
+            ):
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(ended.wait(), timeout=wait_s)
+                job = await VIDEO_STORE.get(video_id)
             if not job:
                 return self.create_error_response(
                     f"Video {video_id} not found",
@@ -1067,12 +1136,20 @@ class VideoServing(VisualGenBaseServing):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
+    def _end_video_job(self, video_id: str) -> None:
+        """Release the status requests that wait for ``video_id`` to end."""
+        ended = self._video_job_ended.pop(video_id, None)
+        if ended is not None:
+            ended.set()
+
     def _on_video_task_done(self, video_id: str, task: "asyncio.Task") -> None:
         """Drop a finished background task and surface its outcome.
 
         Pops ``video_id`` from ``video_gen_tasks`` to bound memory growth
         and logs any unexpected exception the task raised.
         """
+        # A failed or cancelled job ends here.
+        self._end_video_job(video_id)
         # Pop only if the slot still points at this task — delete_video may
         # have replaced or removed it already.
         if self.video_gen_tasks.get(video_id) is task:
