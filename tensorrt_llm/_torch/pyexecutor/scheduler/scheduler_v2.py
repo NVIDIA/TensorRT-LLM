@@ -3523,8 +3523,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
 
     def _prepare_failure_preempts(self, req: LlmRequest) -> bool:
-        """Whether a failed prepare_context of *req* preempts on a context worker."""
-        return self._ctx_only_preempt and getattr(req, "is_context_only_request", False) is True
+        """Whether a failed prepare_context of *req* preempts on a context worker.
+
+        Not under GUARANTEED_NO_EVICT: nothing is given up there, and a prepare can fail
+        before the completion ledger has admitted the request.
+        """
+        return (
+            self._ctx_only_preempt
+            and not self._guarantees_completion
+            and getattr(req, "is_context_only_request", False) is True
+        )
 
     def _try_schedule_context_chunked(
         self,

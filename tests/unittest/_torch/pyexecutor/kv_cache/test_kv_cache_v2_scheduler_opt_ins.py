@@ -25,7 +25,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
     _OOP_GATE_MAX_SKIP,
     _StoreLeaseTouch,
 )
-from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -150,6 +150,29 @@ def test_a_failed_prepare_preempts_on_the_first_attempt(monkeypatch, opted_in, c
     # A preempting failure stops the pass, so request 2 does not take the freed pages; a chunked
     # failure that does not preempt skips only the failed request.
     assert sorted(ids(out.context_requests)) == ([1, 2] if chunked and not opted_in else [])
+
+
+def test_a_failed_prepare_never_reports_a_ledger_shortfall_under_guaranteed_no_evict(monkeypatch):
+    """GUARANTEED_NO_EVICT gives nothing up, and a prepare can fail before the completion ledger
+    admitted the request, so the failure neither preempts nor reports a ledger shortfall."""
+    _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+    )
+    monkeypatch.setattr(sched, "_report_completion_shortfall", report := Mock())
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+
+    assert _victims(mgr) == [] and not report.called
 
 
 @pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
