@@ -24,6 +24,14 @@ thread here queues completed records for the put threads, which release their
 ring slots once the put returns. A page that finds the ring full is not put,
 which leaves a gap in its chain's pool copy.
 
+Lossless hand-off (`mooncake_store.host_drop_lossless`): when the ring is full,
+the manager's capacity eviction waits for the put threads to release slots
+rather than drop pages unput, since a lookup, which stops at the first missing
+block, recomputes the rest of the chain. The waits hold up the eviction, so they
+are bounded; pages are dropped unput only once that bound is spent, or by forced
+eviction's own host drops (forced eviction at the host tier, and the best-effort
+tail shrink).
+
 The pool is keyed by the connector's hash chain, the host tier by the manager's
 radix keys. The scheduler maps one to the other for every block a request
 computes (`map_blocks`), hashing the block's tokens the way the manager does; a
@@ -124,6 +132,9 @@ class HostChain:
     #: The pinned ring requested from the manager, and the threads putting from it.
     _RING_BYTES = 24 << 30
     _NUM_PUT_THREADS = 6
+    #: Lossless ring: within any interval of twice this, the evictions that wait for released slots wait at most
+    #: this long in total.
+    _LOSSLESS_MAX_WAIT_S = 10.0
     #: Radix keys remembered for blocks a request computed. The radix-key maps are ordinary heap, under 1 GiB each
     #: at this cap, so they come out of the node's reserve rather than any pinned budget.
     _MAX_KEYS = 4_000_000
@@ -144,6 +155,7 @@ class HostChain:
         layout: KvCacheLayout,
         *,
         exclusive: bool = False,
+        lossless: bool = False,
     ) -> None:
         """Set up and register the ring, and start the poll and put threads.
 
@@ -152,6 +164,8 @@ class HostChain:
             manager: The KV cache manager whose host tier the chain puts behind.
             layout: The KV cache layout the worker registered.
             exclusive: Remove a loaded block's pool copy; see the module docstring.
+            lossless: Have capacity eviction wait for released ring slots rather than drop
+                pages unput; see the module docstring (`mooncake_store.host_drop_lossless`).
         """
         self._worker = worker
         self._manager = manager
@@ -164,6 +178,7 @@ class HostChain:
         self._stop_sent = False
         self._ring = None
         self._batch_size = int(worker._config.transfer_batch_size)
+        self._lossless = lossless
 
         # Radix key -> connector block hash, oldest first; owned by the executor thread.
         self._keys: "OrderedDict[bytes, bytes]" = OrderedDict()
@@ -274,14 +289,21 @@ class HostChain:
     def _set_up_ring(self, manager: Any) -> str:
         """Set up the manager's ring and register it with the store; describes it."""
         # The manager copies with a kernel where the device offers one, and with a host callback otherwise.
-        addr, ring_slot, ring_n, kernel = manager.impl.host_drop_ring(self._RING_BYTES)
+        addr, ring_slot, ring_n, kernel = manager.impl.host_drop_ring(
+            self._RING_BYTES, lossless=self._lossless, lossless_max_wait_s=self._LOSSLESS_MAX_WAIT_S
+        )
         status = self._store.register_buffer(addr, ring_slot * ring_n)
         if status != 0:
             raise RuntimeError(
                 f"chain: register_buffer of the host-drop ring failed with status {status}"
             )
         self._ring = (int(addr), int(ring_slot), int(ring_n))
-        return f"ring {ring_n} x {ring_slot} B, copy={'kernel' if kernel else 'hostfn'}"
+        lossless = (
+            f", lossless (waits up to {self._LOSSLESS_MAX_WAIT_S:g} s per {2 * self._LOSSLESS_MAX_WAIT_S:g} s)"
+            if self._lossless
+            else ""
+        )
+        return f"ring {ring_n} x {ring_slot} B, copy={'kernel' if kernel else 'hostfn'}{lossless}"
 
     @classmethod
     def pinned_bytes(cls) -> int:
