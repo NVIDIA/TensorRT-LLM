@@ -14808,6 +14808,7 @@ class PyExecutor:
             scheduled_batch.failed_requests = []
             # Every participant advances once per scheduling pass, including
             # empty passes. Phase rebinding resets the counter on every rank.
+            # test_runtime_hooks.py decides this > 64 test, not a bare modulo.
             if self._scheduler_failure_vote_every > 64:
                 if (self._scheduler_failure_sync_tick %
                         self._scheduler_failure_vote_every):
