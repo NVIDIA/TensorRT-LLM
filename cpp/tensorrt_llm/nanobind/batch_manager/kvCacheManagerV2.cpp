@@ -890,8 +890,19 @@ static std::vector<std::pair<kv::MemAddress, size_t>> castSparseRegistrationRang
     {
         throw std::invalid_argument("wait_for_sparse_registration: ranges must be an iterable of (base, size) pairs");
     }
+    nb::object iter = nb::steal(PyObject_GetIter(rangesObj.ptr()));
+    if (!iter)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError))
+        {
+            PyErr_Clear();
+            throw std::invalid_argument(
+                "wait_for_sparse_registration: ranges must be an iterable of (base, size) pairs");
+        }
+        throw nb::python_error();
+    }
     std::vector<std::pair<kv::MemAddress, size_t>> ranges;
-    for (nb::handle item : nb::cast<nb::iterable>(rangesObj))
+    while (nb::object item = nb::steal(PyIter_Next(iter.ptr())))
     {
         PyObject* const itemPtr = item.ptr();
         if (PyBytes_Check(itemPtr) || PyByteArray_Check(itemPtr) || PyMemoryView_Check(itemPtr)
@@ -915,6 +926,10 @@ static std::vector<std::pair<kv::MemAddress, size_t>> castSparseRegistrationRang
             throw std::invalid_argument("wait_for_sparse_registration: base_address + size_bytes overflows address");
         }
         ranges.emplace_back(base, size);
+    }
+    if (PyErr_Occurred())
+    {
+        throw nb::python_error();
     }
     return ranges;
 }
