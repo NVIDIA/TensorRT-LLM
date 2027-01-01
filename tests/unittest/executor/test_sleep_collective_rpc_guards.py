@@ -184,12 +184,12 @@ class TestV1PrefixCacheInvalidation:
     @pytest.mark.parametrize(
         "use_v2,enable_reuse,tags,restore_mode,should_reset",
         [
-            (False, True, ["kv_cache"], "NONE", True),
-            (False, True, ["kv_cache"], "MEMSET", True),
-            (False, True, ["kv_cache"], "CPU", False),
-            (False, True, ["model"], "NONE", False),
+            pytest.param(False, True, ["kv_cache"], "NONE", True, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["kv_cache"], "MEMSET", True, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["kv_cache"], "CPU", False, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["model"], "NONE", False, marks=pytest.mark.post_merge),
             (True, True, ["kv_cache"], "NONE", False),
-            (False, False, ["kv_cache"], "NONE", False),
+            pytest.param(False, False, ["kv_cache"], "NONE", False, marks=pytest.mark.post_merge),
         ],
     )
     def test_invalidation_conditions(self, use_v2, enable_reuse, tags, restore_mode, should_reset):

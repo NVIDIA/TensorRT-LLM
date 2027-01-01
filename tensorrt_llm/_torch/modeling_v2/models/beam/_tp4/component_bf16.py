@@ -96,6 +96,25 @@ class LoadError(RuntimeError):
     """A load failed on at least one rank; the component is not usable on any rank."""
 
 
+def capturing() -> bool:
+    """Whether the current CUDA stream is capturing a graph; False where CUDA is unavailable."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def check_eager_diagnostics() -> None:
+    """Raise ``RuntimeError`` under CUDA graph capture: diagnostic validation reads the device back.
+
+    Diagnostic mode (``TRTLLM_MODELING_V2_VALIDATE``) compares device values on the host and
+    agrees on host digests across ranks, so it is an eager-execution mode; a captured graph
+    would bake one capture-time answer into every replay. Serve with CUDA graphs off to use it.
+    """
+    if capturing():
+        raise RuntimeError(
+            f"diagnostic validation ({MODELING_V2_VALIDATE_ENV}) reads device values back and runs "
+            "eagerly only; it cannot run under CUDA graph capture"
+        )
+
+
 def check_max_tokens(max_tokens: int) -> int:
     """Return ``max_tokens`` if it is a positive int (the most tokens one call accepts)."""
     if type(max_tokens) is not int or max_tokens < 1:
@@ -305,15 +324,17 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
 
         Collective: every rank calls it. Metadata is validated against the whole model
         (every expected tensor and scale, nothing unsupported, exact dtypes and shapes) and
-        the directory's config.json against the constructed configuration before any
-        storage changes. The component is unusable from the first write until every rank
-        reports a complete load; a failure on any rank raises ``LoadError`` on all ranks
-        and leaves the component unusable. Returns the load record (coverage, source
-        digests, bytes read).
+        the directory's config.json against the constructed configuration. Every rank
+        must also accept the expert scales before the first write. A rejection here
+        preserves any previous load. Once writes begin, a failure on any rank raises
+        ``LoadError`` on all ranks and leaves the component unusable. Returns the load
+        record (coverage, source digests, bytes read).
         """
         self._check_diagnostics_agree()
         error: Optional[BaseException] = None
         catalog = None
+        reader = None
+        scales: dict = {}
         try:
             with open(os.path.join(checkpoint_dir, "config.json")) as f:
                 stored = json.load(f)
@@ -326,9 +347,19 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
                 )
             catalog = SafetensorsCatalog(checkpoint_dir)
             metadata = self._validate_catalog(checkpoint_dir, catalog, stored)
+            # Stage the small expert scales on CPU. All ranks must agree before any
+            # rank overwrites a bank or starts streaming the large weight tensors.
+            reader = TileReader()
+            scales = self._read_expert_scales(catalog, reader)
         except Exception as exc:  # Keep rank-local failures inside the collective protocol.
             error = exc
-        if failure := load_failure_details(self.mapping, error is None, error):
+        failure = load_failure_details(self.mapping, error is None, error)
+        if failure or catalog is None or reader is None:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception as exc:
+                    failure = f"{failure}; reader cleanup failed: {exc}"
             raise LoadError(
                 f"rank {self.rank}: checkpoint rejected before loading: {failure}"
             ) from error
@@ -337,10 +368,8 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         self.load_record = None
         self._reset_loaded_state()
         coverage = OrderedDict()
-        reader = None
-        bytes_read = reads = 0
         try:
-            reader = TileReader()
+            extra = self._load_extra(scales)
             order = sorted(
                 self.specs.values(),
                 key=lambda s: (
@@ -351,17 +380,15 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             for spec in order:
                 digest = hashlib.sha256() if record_digests else None
                 coverage[spec.name] = self._load_tensor(catalog, reader, spec, digest)
-            extra = self._load_extra(catalog, reader)
         except Exception as exc:  # Every rank must reach the completion agreement.
             error = exc
         finally:
-            if reader is not None:
-                bytes_read, reads = reader.bytes_read, reader.reads
-                try:
-                    reader.close()
-                except Exception as exc:  # Cleanup failure must also reach the agreement.
-                    if error is None:
-                        error = exc
+            bytes_read, reads = reader.bytes_read, reader.reads
+            try:
+                reader.close()
+            except Exception as exc:  # Cleanup failure must also reach the agreement.
+                if error is None:
+                    error = exc
         complete = error is None and list(coverage) == [s.name for s in order]
         if failure := load_failure_details(self.mapping, complete, error):
             self._reset_loaded_state()
@@ -413,7 +440,10 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             "slot": spec.expert,
         }
 
-    def _load_extra(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
+    def _read_expert_scales(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
+        return {}
+
+    def _load_extra(self, scales: dict) -> dict:
         return {}
 
     # ------------------------------------------------------------------ helpers
@@ -440,6 +470,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         Diagnostic (``self.diagnostics``): host hashing of device copies and one all-gather,
         called on every rank alike or on none.
         """
+        check_eager_diagnostics()
         digests = []
         for t in tensors:
             h = hashlib.sha256(f"{t.dtype}{list(t.shape)}".encode())
@@ -456,10 +487,17 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
     # ------------------------------------------------------------------ computations
 
     @torch.no_grad()
-    def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+    def embed(self, token_ids: torch.Tensor, *, ids_admitted: bool = False) -> torch.Tensor:
         """Global token ids ``[T]`` int64 -> replicated embeddings ``[T, hidden]`` bf16."""
         self._check_usable()
-        _check_ids(token_ids, self.config["vocab_size"], self.device, self.max_tokens)
+        _check_ids(
+            token_ids,
+            self.config["vocab_size"],
+            self.device,
+            self.max_tokens,
+            values_on_host=not ids_admitted and not capturing(),
+        )
+
         lo, hi = self.vocab_interval
         inside = (token_ids >= lo) & (token_ids < hi)
         local = nn.functional.embedding(
@@ -666,14 +704,30 @@ def _check_hidden(
 
 
 def _check_ids(
-    ids: torch.Tensor, vocab: int, device: torch.device, max_tokens: int = MAX_TOKENS
+    ids: torch.Tensor,
+    vocab: int,
+    device: torch.device,
+    max_tokens: int = MAX_TOKENS,
+    *,
+    values_on_host: bool = True,
 ) -> None:
+    """Refuse token ids of the wrong kind, count or device, or with a value outside ``[0, vocab)``.
+
+    The kind, count and device are host metadata. The values are compared on the device and
+    either read back (``values_on_host``: ``ValueError``) or asserted asynchronously on the
+    device, which reads nothing back and fails the CUDA context on an out-of-range id.
+    """
     if not isinstance(ids, torch.Tensor) or ids.dtype != torch.int64 or ids.dim() != 1:
         raise ValueError("token ids must be a 1-D torch.int64 tensor")
     if ids.device != device or not 1 <= ids.shape[0] <= max_tokens:
         raise ValueError(f"token ids must hold 1..{max_tokens} ids on the component's device")
-    if bool(((ids < 0) | (ids >= vocab)).any()):
-        raise ValueError(f"token ids must be in [0, {vocab})")
+    if values_on_host:
+        if bool(((ids < 0) | (ids >= vocab)).any()):
+            raise ValueError(f"token ids must be in [0, {vocab})")
+    else:
+        torch._assert_async(
+            ((ids >= 0) & (ids < vocab)).all(), f"token ids must be in [0, {vocab})"
+        )
 
 
 __all__ = [

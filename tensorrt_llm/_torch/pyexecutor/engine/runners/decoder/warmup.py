@@ -76,6 +76,10 @@ class AutotunerWarmupMode(Enum):
     # A context batch, then a max_batch_size generation batch: aggregated
     # helix ranks both prefill and decode full batches.
     CONTEXT_AND_FULL_GENERATION = auto()
+    # A context batch, a single generation request, then a max_batch_size
+    # generation batch: the layers of a parallel drafter run on generation
+    # requests only, and the shapes of a single request keep their tuning.
+    CONTEXT_SINGLE_AND_FULL_GENERATION = auto()
     # Only a max_batch_size generation batch: helix ranks on a disaggregated
     # generation server never prefill.
     GENERATION_ONLY = auto()
@@ -312,6 +316,34 @@ def _eager_gemm_max_rows(config: DecoderRunnerConfig, mapping: Mapping) -> int |
     if mapping.enable_attention_dp:
         max_rows *= mapping.tp_size
     return max_rows
+
+
+def _autotuner_warmup_mode(
+    config: DecoderRunnerConfig, mapping: Mapping, generation_only: bool
+) -> AutotunerWarmupMode:
+    """The batches the autotuner warmup tunes on.
+
+    The autotuner tunes an op only on the shapes that the warmup batches give it. The runners that
+    drive the DeepGEMM JIT compile the layouts up to the largest of these shapes. The layers of a
+    parallel drafter (PARD, DFlash, DSpark) run on generation requests only, so a context batch
+    does not reach them. Their largest batch is the max generation batch. A layout that the
+    warmup does not compile is compiled in the forward of one rank, which stalls the other ranks
+    of the attention-DP group in the next collective. The max generation batch runs after the
+    single generation request, so the shapes that the single request tunes keep their tactics.
+    """
+    if generation_only:
+        return AutotunerWarmupMode.GENERATION_ONLY
+    spec_config = config.spec_config
+    drafts_generation_only = (
+        config.is_spec_decode
+        and spec_config is not None
+        and not spec_config.spec_dec_mode.drafts_context_requests()
+    )
+    if mapping.has_cp_helix():
+        return AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+    if drafts_generation_only:
+        return AutotunerWarmupMode.CONTEXT_SINGLE_AND_FULL_GENERATION
+    return AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
 
 
 def _generation_draft_lens(config: DecoderRunnerConfig) -> list[int]:
@@ -667,12 +699,7 @@ class DecoderWarmup:
                 ),
                 self._torch_compile_bypass(),
             ):
-                if generation_only:
-                    mode = AutotunerWarmupMode.GENERATION_ONLY
-                elif self.mapping.has_cp_helix():
-                    mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
-                else:
-                    mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
+                mode = _autotuner_warmup_mode(self._config, self.mapping, generation_only)
                 self._run_autotuner_warmup(resource_manager, mode=mode)
             log_mem_snapshot("warmup/after_autotuner")
             # Pre-JIT Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels
@@ -1629,10 +1656,12 @@ class DecoderWarmup:
                 and not is_context_only_kv_cache(kv_cache_manager)
             ):
                 # Add generation requests to warmup the autotuner cache.
-                if mode is AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION:
-                    warmup_configs.append((max_gen_batch_tokens, num_gen_requests))
-                else:
+                if mode is not AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION:
                     warmup_configs.append((tokens_per_gen_request, 1))
+                if mode is not AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION:
+                    warmup_configs.append((max_gen_batch_tokens, num_gen_requests))
+                # Run each generation shape once.
+                warmup_configs = list(dict.fromkeys(warmup_configs))
 
         parent_moe_warmup_complete = graph_runner is None
 

@@ -21,7 +21,7 @@ from .....catalog.attention import KeyPadding
 from .....catalog.attention.prims_dense_attention import prims_dense_attention, vc_token_permutation
 from .base import H3StepContext
 from .fmha_registry import H3FmhaRegistry
-from .runtime import H3AttentionRuntime
+from .runtime import BoundedPlanDict, H3AttentionRuntime
 from .skip_softmax_threshold import H3SkipSoftmax, resolve_skip_softmax_params
 from .trtllm_common import (
     H3TrtllmAttentionBase,
@@ -68,11 +68,16 @@ class PrimTSValueGrouping:
             self.centroids.copy_(centroids)
 
 
-class H3PrimsDensePlanCache:
-    """Shared PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+MAX_PRIMS_DENSE_PLANS = 16
 
-    def __init__(self) -> None:
-        self.plans: dict[tuple[object, ...], object] = {}
+
+class H3PrimsDensePlanCache:
+    """Shared bounded-LRU PrimTS dense plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self, *, max_plans: int = MAX_PRIMS_DENSE_PLANS) -> None:
+        if max_plans < 1:
+            raise ValueError(f"max_plans must be >= 1, got {max_plans}.")
+        self.plans: dict[tuple[object, ...], object] = BoundedPlanDict(max_plans)
 
     def cleanup(self) -> None:
         """Clear cached PrimTS dense plans."""

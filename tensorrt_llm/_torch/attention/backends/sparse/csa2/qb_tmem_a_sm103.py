@@ -19,6 +19,7 @@ from cutlass.cute.nvgpu.tcgen05 import CtaGroup, OperandSource
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm import _jit_share as jit_share
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 from tensorrt_llm._torch.modules.mxfp8_swapab import cached_max_active_clusters
 
@@ -480,7 +481,7 @@ class _QbTmemAKernel:
 
         # WARPS 0..3: EPILOGUE + ONCE-PER-M-BLOCK DIRECT RoPE
         else:
-            epi_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
+            epi_bar = SubsetNamedBarrier(barrier_id=2, num_threads=128)
             c_pipe = pipeline.PipelineTmaStore.create(
                 num_stages=_C_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128),

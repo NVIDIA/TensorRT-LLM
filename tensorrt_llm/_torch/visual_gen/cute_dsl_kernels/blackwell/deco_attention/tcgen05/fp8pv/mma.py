@@ -35,6 +35,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Int32, Int64
+from cutlass.experimental import primitives as prims
 
 from ...common.mem import sptr
 from ..ptx import idesc_bf16, opaque_i32, smem_desc_hi, tc_commit_means, tc_mma_f8f6f4, tc_mma_means
@@ -323,9 +324,7 @@ class MmaRole:
             # tile (its v_mean came with the last V); then O_j goes to the epilogue warpgroup
             a_off, b_off, e_off = self.vs_offs
             for j, o_handle in ((0, o0_handle), (1, o1_handle)):
-                cute.arch.barrier(
-                    barrier_id=self.vs_bar_id + j, number_of_threads=self.vs_bar_threads
-                )
+                prims.barrier_cta_sync(self.vs_bar_id + j, thread_count=self.vs_bar_threads)
                 tc_mma_means(
                     o0_addr if j == 0 else o1_addr,
                     smem_base,

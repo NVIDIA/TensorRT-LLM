@@ -166,6 +166,9 @@ candidate with the same synthetic top-k inputs. The winning tile can reuse
 a matching routing table at execution. A cache miss retains the native
 fallback on supported inputs. Finalized calls keep the standard tactic space.
 
+For `MEGAMOE_DEEPGEMM`, DSpark V4.1 marks draft layers before warmup.
+The backend defaults to zero-skip on GB300 EP8 with the patched DeepGEMM API.
+
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
 the dispatched routing weights (`apply_router_weight_on_input=False`) and, if
@@ -373,7 +376,10 @@ Decoder warmup releases the scratch before it captures inference graphs.
 
 **MegaMoE CuTeDSL combine.** `resolve_megamoe_combine_format` selects BF16 by default and `16e2m1xbf16` when `moe_config.use_low_precision_moe_combine` is true. SM107 uGPU layouts require BF16 and reject explicit quantized overrides.
 `MEGAMOE_COMBINE_FORMAT` overrides the target flag. Speculative MegaMoE drafts always use BF16 regardless of either setting. Keep the engine flag for other draft backends.
-Only BF16 combine supports shared expert fusion. Use one format for sizing and launching on every EP rank. Inference and profiling caches key on format to isolate buffers.
+The built-in SM100/SM103 backend supports shared expert fusion with BF16 and `16e2m1xbf16` combine.
+The shared FC2 always writes local BF16 values. Only routed FC2 tiles use the selected wire format.
+DeepSeek-V4.1 Modeling V2 on SM103 still requires BF16 combine for shared expert fusion.
+Use one format for sizing and launching on every EP rank. Inference and profiling caches key on format to isolate buffers.
 
 ### Forward must preserve row identity and storage lifetime
 
@@ -406,6 +412,10 @@ with `replace_parameter_and_save_metadata` and restore untouched projections
 in `pre_reload_weights()`. Refresh the destination in place (`copy_`) so
 captured graphs still point at the updated tensors. Check both addresses and
 values: an unchanged `data_ptr()` cannot detect stale scales.
+
+Some kernels read packed copies that another library owns. A `copy_` into the
+source tensors does not change these copies. Write the new data into the copies
+too. For example, [b12x refit](b12x_refit.py) updates the copies of FlashInfer.
 
 For EPLB migration from host copies, register each migrating weight, block
 scale, scalar and bias via `register_all_parameter_slot_and_to_fix_weight_fns`.

@@ -27,8 +27,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
-from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.speculative.dflash import DFlashCopySite, DFlashSpecMetadata, DFlashWorker
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the slot lengths live on the GPU"
@@ -50,7 +50,9 @@ def _worker(lengths):
         _ctx_len_host=list(lengths),
         _ctx_base_pages=torch.zeros(len(lengths), dtype=torch.long, device="cuda"),
         _ctx_base_host=[0] * len(lengths),
-        _batch_to_slot_buffer=DeviceCopyBuffer(torch.zeros(8, dtype=torch.long, device="cuda")),
+        _batch_to_slot_buffer=DeviceCopyBuffer(
+            torch.zeros(8, dtype=torch.long, device="cuda"), site=DFlashCopySite.BATCH_TO_SLOT
+        ),
     )
     w._write_ctx_len = partial(DFlashWorker._write_ctx_len, w)
     w._advance_ctx_len = partial(DFlashWorker._advance_ctx_len, w)
@@ -67,7 +69,9 @@ def _prepare(worker, request_ids, num_generations):
         is_warmup=False,
         _dflash_worker=worker,
     )
-    meta._batch_indices_buffer = DeviceCopyBuffer(meta.batch_indices_cuda)
+    meta._batch_indices_buffer = DeviceCopyBuffer(
+        meta.batch_indices_cuda, site=DFlashCopySite.BATCH_INDICES
+    )
     DFlashSpecMetadata.prepare(meta)
     torch.cuda.synchronize()
 

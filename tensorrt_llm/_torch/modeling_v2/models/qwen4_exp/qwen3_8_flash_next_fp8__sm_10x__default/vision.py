@@ -31,8 +31,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.triton_pos_embe
 from .._vision import (
     VISION_CALL_MAX_PATCHES,
     VisionInputs,
-    frame_attention_args,
     frame_calls,
+    frame_lengths,
     validate_request,
 )
 from . import weights as _weights
@@ -255,6 +255,8 @@ class VisionTower(nn.Module, VisionInputs):
     shaped, silently wrong tower. Calls of at most `VISION_CALL_MAX_PATCHES` rows are cut only
     between frames: every op is per frame or per row, and merger blocks stay whole."""
 
+    encoder_cuda_graph_modality = "vision"
+
     def __init__(self, vision_config, dtype: torch.dtype) -> None:
         """`vision_config` is the composite config's vision half, which `check_deployment`
         matched against this checkpoint's; `dtype` the activation dtype the tower runs at."""
@@ -351,12 +353,6 @@ class VisionTower(nn.Module, VisionInputs):
         dt, dev = pixel_values.dtype, pixel_values.device
         assert pixel_values.is_cuda, "pixel_values must reach the tower on the device"
 
-        num_patches = pixel_values.shape[0]
-        attention_args = frame_attention_args(grid, dev)
-        stream = torch.cuda.current_stream(dev)
-        if stream not in self._workspaces:
-            self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=dev)
-        workspace = self._workspaces[stream]
         cos, sin = _cached_rope_tables(
             tuple(grid),
             self.merge,
@@ -375,7 +371,26 @@ class VisionTower(nn.Module, VisionInputs):
             patch_embed_conv3d(pixel_values, V.patch_w, V.patch_b),
             pos[0] if len(pos) == 1 else torch.cat(pos, 0),
         )
-        attn_out = torch.empty([num_patches, self.hidden], dtype=dt, device=dev)
+        h = self._run_blocks(h, frame_lengths(grid), cos, sin)
+
+        # Patch merger: norm over `hidden`, then the 4-to-1 reshape (rows in spatial-merge order).
+        merged = torch.reshape(
+            layer_norm(h, V.m_n_w, V.m_n_b, VISION_NORM_EPS), [-1, self.merge_dim]
+        )
+        # The erf GELU (`nn.GELU()`); within one bf16 ulp of tanh, hence a separate entry.
+        return cublas_mm(gelu_erf(cublas_mm(merged, V.m_fc1, V.m_fc1_b)), V.m_fc2, V.m_fc2_b)
+
+    def _run_blocks_eager(
+        self,
+        h: torch.Tensor,
+        attention_args: dict[str, torch.Tensor | int],
+        workspace: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        V = self._w
+        num_patches = h.shape[0]
+        attn_out = torch.empty([num_patches, self.hidden], dtype=h.dtype, device=h.device)
 
         for B in V.blocks:
             qkv = cublas_mm(layer_norm(h, B.n1_w, B.n1_b, VISION_NORM_EPS), B.qkv, B.qkv_b)
@@ -397,9 +412,4 @@ class VisionTower(nn.Module, VisionInputs):
             # Non-gated MLP with the tanh GELU (not the merger's erf).
             h = torch.add(h, cublas_mm(gelu_tanh(mlp), B.fc2, B.fc2_b))
 
-        # Patch merger: norm over `hidden`, then the 4-to-1 reshape (rows in spatial-merge order).
-        merged = torch.reshape(
-            layer_norm(h, V.m_n_w, V.m_n_b, VISION_NORM_EPS), [-1, self.merge_dim]
-        )
-        # The erf GELU (`nn.GELU()`); within one bf16 ulp of tanh, hence a separate entry.
-        return cublas_mm(gelu_erf(cublas_mm(merged, V.m_fc1, V.m_fc1_b)), V.m_fc2, V.m_fc2_b)
+        return h

@@ -28,7 +28,7 @@ failed_prs: []
   copy ("the slower on-the-fly subtract path" per the PR). No percentage is
   stated in the PR.
 - **Root cause:** In `_apply_lora_deltas`
-  (`tensorrt_llm/_torch/visual_gen/models/ltx2/pipeline_ltx2_two_stages.py`)
+  (now in `tensorrt_llm/_torch/visual_gen/models/ltx_common.py`),
   only quantized (FP8/FP4) parameters were snapshotted into
   `saved_lora_state`; dense BF16/FP16/FP32 weights were never saved, so
   restore after stage 2 always went through
@@ -58,11 +58,10 @@ failed_prs: []
   it keeps the subtract fallback. FP8/FP4 handling is unchanged.
 - **Detection signal:** debug log line `BF16 weight snapshots
   enabled/disabled: free GPU memory ... GiB ... threshold` on stage-2 LoRA
-  merge; inspect the gate and threshold with `grep -n
-  "_should_save_bf16_weights\|_BF16_WEIGHTS_SNAPSHOT_FREE_MEMORY_THRESHOLD"
-  tensorrt_llm/_torch/visual_gen/models/ltx2/pipeline_ltx2_two_stages.py`.
+  merge; inspect the LTX-2 gate and threshold with
+  `rg -n '_should_save_bf16_weights|_BF16_WEIGHTS_SNAPSHOT_FREE_MEMORY_THRESHOLD' tensorrt_llm/_torch/visual_gen/models/ltx_common.py`.
 - **Prevention/guard:** PR #14639 added unit tests in
-  `tests/unittest/_torch/visual_gen/test_ltx2_pipeline.py`
+  `tests/unittest/_torch/visual_gen/test_ltx_pipeline.py`
   (`test_bf16_weight_snapshot_gate_uses_cuda_free_memory`,
   `test_bf16_weight_snapshot_saved_when_requested`,
   `test_fp32_state_not_saved_and_subtract_restores`); these guard gate and

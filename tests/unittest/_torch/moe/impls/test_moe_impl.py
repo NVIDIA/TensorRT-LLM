@@ -4491,6 +4491,7 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
     moe = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
     torch.nn.Module.__init__(moe)
+    moe._dispatch_options = None
     moe.max_num_tokens = 8
     moe.hidden_size = 4
     moe.intermediate_size = 6
@@ -4578,8 +4579,33 @@ def test_megamoe_deepgemm_primes_reachable_tiles_before_staging(
 
 
 @pytest.mark.cpu_only
-def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
-    """Layers that share a geometry reuse the tiles the first of them compiled."""
+def test_megamoe_zero_skip_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = mega_moe_deepgemm_module
+    dg = SimpleNamespace(MegaMoEDispatchOptions=collections.namedtuple("Options", ["zero_skip"]))
+    monkeypatch.setattr(backend, "_import_deep_gemm", lambda: dg)
+    monkeypatch.setattr(backend, "_register_timeout_proxy", lambda _: None)
+    monkeypatch.setattr(MegaMoEDeepGemm, "_resolve_ep_pg", lambda self: None)
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "true")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    assert backend._get_dispatch_options(dg) is None
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    layer = MegaMoEDeepGemm(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+        num_experts=8,
+        hidden_size=512,
+        intermediate_size=512,
+        model_config=ModelConfig(skip_create_weights_in_init=True),
+    )
+    assert layer._dispatch_options.zero_skip
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "invalid")
+    with pytest.raises(ValueError, match=backend._ZERO_SKIP_ENV):
+        backend._get_dispatch_options(dg)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("override", [None, "0"])
+def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch, override):
+    """Prime each geometry once per model policy, even when a rank disables zero-skip."""
     monkeypatch.setattr(mega_moe_deepgemm_module, "_MEGA_MOE_PRIMED_TILES", set())
     monkeypatch.setattr(
         AutoTuner,
@@ -4595,6 +4621,7 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     def make_layer(hidden_size):
         moe = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
         torch.nn.Module.__init__(moe)
+        moe._dispatch_options = None
         moe.max_num_tokens = 3
         moe.hidden_size = hidden_size
         moe.intermediate_size = 6
@@ -4622,7 +4649,10 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
         )
         return moe
 
+    backend = mega_moe_deepgemm_module
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, "1")
     first, same_geometry, other_geometry = make_layer(4), make_layer(4), make_layer(8)
+    first._dispatch_options = backend._get_dispatch_options(first._dg)
     for layer in (first, same_geometry, other_geometry):
         layer._prime_kernels()
 
@@ -4632,6 +4662,33 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     same_geometry._dg.fp8_fp4_mega_moe.assert_not_called()
     other_geometry._dg.fp8_fp4_mega_moe.assert_called_once()
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
+
+    assert "dispatch_options" not in first._dg.fp8_fp4_mega_moe.call_args.kwargs
+
+    # A same-geometry draft must warm up even on a rank that disables zero-skip.
+    draft = make_layer(4)
+    draft._dg.MegaMoEDispatchOptions = collections.namedtuple("Options", ["zero_skip"])
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
+
+    monkeypatch.delenv(backend._ZERO_SKIP_ENV)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA B300")
+    _enable_dspark_draft_moe(draft)
+    assert draft._dispatch_options is None
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA GB300")
+    assert backend._get_dispatch_options(draft._dg) is None
+    draft.ep_size = 4
+    _enable_dspark_draft_moe(draft)
+    assert draft._dispatch_options is None
+    draft.ep_size = 8
+    monkeypatch.setenv(backend._ZERO_SKIP_ENV, override or "")
+    _enable_dspark_draft_moe(SimpleNamespace(backend=draft))
+    draft._prime_kernels()
+    draft._dg.fp8_fp4_mega_moe.assert_called_once()
+    kwargs = draft._dg.fp8_fp4_mega_moe.call_args.kwargs
+    assert kwargs.get("dispatch_options") == ((True,) if override is None else None)
+    draft._prime_kernels()
+    draft._dg.fp8_fp4_mega_moe.assert_called_once()
 
 
 @pytest.mark.cpu_only
@@ -11479,7 +11536,7 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
         assert reducer.prefetch == (num_topk <= 16)
 
         @cute.jit
-        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st):
+        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st, shared=None):
             q_fp4 = cute.make_tensor(
                 cute.recast_ptr(q_u8.iterator, dtype=cutlass.Float4E2M1FN),
                 cute.make_layout(
@@ -11487,7 +11544,7 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
                     stride=(num_topk * hidden_size, hidden_size, 1),
                 ),
             )
-            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t)
+            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t, shared_term=shared)
 
         q_cute = from_dlpack(q_bytes, assumed_align=16)
         sf_cute = from_dlpack(sf, assumed_align=16)
@@ -11523,6 +11580,22 @@ def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
             f"Bitwise mismatch for num_topk={num_topk}: "
             f"max_diff={(out.float() - expected.float()).abs().max().item()}"
         )
+
+        if num_topk == 6 and not dynamic_out:
+            # FusedSE adds its local BF16 term to the FP32 sum before the only BF16 rounding.
+            shared = torch.randn(out.shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+            single = (acc + shared.float()).bfloat16()
+            assert not torch.equal(single, expected + shared)
+            args = (
+                q_cute,
+                sf_cute,
+                out_cute,
+                idx_cute,
+                stream,
+                from_dlpack(shared, assumed_align=16),
+            )
+            cute.compile(_launch_fp4_reduce, *args)(*args)
+            assert torch.equal(out.view(torch.int16), single.view(torch.int16))
 
 
 @pytest.mark.cpu_only

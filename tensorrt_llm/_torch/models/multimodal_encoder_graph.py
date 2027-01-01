@@ -62,7 +62,7 @@ _MetadataT = TypeVar("_MetadataT")
 # even when the workload exactly fills the bucket's real-token budget. This constant participates
 # in both buffer sizing (`_padded_key_for_bucket`) and per-replay length assignment
 # (`_padded_seq_lengths`, `_dummy_padded_seq_lengths`).
-_PADDING_TOKEN_RESERVE: int = 1
+PADDING_TOKEN_RESERVE: int = 1
 
 
 class EncoderGraphKey(NamedTuple):
@@ -165,7 +165,7 @@ class EncoderGraphIOAdapter(ABC):
         """Map a configured bucket to its fixed capture capacity."""
         if enable_padding:
             return EncoderGraphKey(
-                total_tokens=bucket.total_tokens + _PADDING_TOKEN_RESERVE,
+                total_tokens=bucket.total_tokens + PADDING_TOKEN_RESERVE,
                 num_contexts=bucket.num_contexts + 1,
             )
         return bucket
@@ -176,7 +176,7 @@ class EncoderGraphIOAdapter(ABC):
         """Describe the contexts passed to the metadata provider before replay."""
         if not enable_padding:
             return list(seq_lengths)
-        padding = bucket.total_tokens - sum(seq_lengths) + _PADDING_TOKEN_RESERVE
+        padding = bucket.total_tokens - sum(seq_lengths) + PADDING_TOKEN_RESERVE
         return [*seq_lengths, padding]
 
     def capture_seq_lengths(self, bucket: EncoderGraphKey, key: EncoderGraphKey) -> list[int]:

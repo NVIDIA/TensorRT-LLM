@@ -70,6 +70,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
     DraftTargetDecodingConfig,
+    DSparkDecodingConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     PARDDecodingConfig,
@@ -1011,7 +1012,7 @@ def test_dynamic_eplb_breakable_runner_rejects_a_fused_shared_expert(
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 
     block = _dynamic_eplb_moe_block()
-    backend = Mock(spec=MegaMoECuteDsl)
+    backend = Mock(spec=MegaMoECuteDsl, combine_format="bf16")
     backend.can_fuse_shared_expert.return_value = True
     block.experts = SimpleNamespace(
         backend=backend,
@@ -1744,6 +1745,61 @@ def test_lowm_row_bucket_prewarm_always_meets_its_peers(
     assert warning.call_count == int(fails)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config,helix,generation_only,expected",
+    [
+        (None, False, False, AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION),
+        (
+            MTPDecodingConfig(max_draft_len=3),
+            False,
+            False,
+            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+        ),
+        (
+            DraftTargetDecodingConfig(max_draft_len=3, speculative_model="dummy"),
+            False,
+            False,
+            AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
+        ),
+        (
+            PARDDecodingConfig(max_draft_len=3, speculative_model="dummy"),
+            False,
+            False,
+            AutotunerWarmupMode.CONTEXT_SINGLE_AND_FULL_GENERATION,
+        ),
+        (
+            DSparkDecodingConfig(max_draft_len=3),
+            False,
+            False,
+            AutotunerWarmupMode.CONTEXT_SINGLE_AND_FULL_GENERATION,
+        ),
+        (
+            DSparkDecodingConfig(max_draft_len=3),
+            False,
+            True,
+            AutotunerWarmupMode.GENERATION_ONLY,
+        ),
+        (None, True, False, AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION),
+    ],
+    ids=["decode", "mtp", "draft-target", "pard", "dspark", "dspark-gen-only", "agg-helix"],
+)
+def test_autotuner_warmup_tunes_parallel_drafters_on_a_max_generation_batch(
+    spec_config: DecodingBaseConfig | None,
+    helix: bool,
+    generation_only: bool,
+    expected: AutotunerWarmupMode,
+) -> None:
+    """A parallel drafter runs on generation requests only: a context batch does not reach its
+    layers, so the autotuner must also tune them on the max generation batch. Otherwise their
+    DeepGEMM layouts above the single-request shape compile in the forward of one rank."""
+    config = decoder_config(spec_config=spec_config, is_spec_decode=spec_config is not None)
+    mapping = Mapping()
+    with patch.object(mapping, "has_cp_helix", return_value=helix):
+        mode = decoder_warmup_module._autotuner_warmup_mode(config, mapping, generation_only)
+    assert mode is expected
+
+
 class TestWarmupCleanup(unittest.TestCase):
     def test_lowm_row_bucket_prewarm_runs_between_the_autotuner_and_capture(self) -> None:
         """The low-M MMA row-bucket prewarm runs exactly once, after the eager warmup forwards (the
@@ -1993,6 +2049,22 @@ class TestWarmupCleanup(unittest.TestCase):
         self.assertEqual(forward_warmup.call_count, 2)
         get_num_available_tokens.assert_called_once()
         # The duplicate-warmup skip stays keyed on the context batch.
+        self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 64)
+
+    @pytest.mark.cpu_only
+    def test_parallel_draft_autotuner_warmup_adds_max_generation_batch_last(self) -> None:
+        """A parallel drafter keeps the context batch and the single generation request, in that
+        order, and then tunes the max generation batch, which its draft layers alone reach."""
+        forward_warmup = Mock()
+        engine, resource_manager, _ = self._run_stubbed_autotuner_warmup(
+            forward_warmup, mode=AutotunerWarmupMode.CONTEXT_SINGLE_AND_FULL_GENERATION
+        )
+
+        self.assertEqual(
+            [c.args for c in engine._dummy_requests.create_warmup_request.call_args_list],
+            [(resource_manager, 64, 0), (resource_manager, 4, 1), (resource_manager, 100, 25)],
+        )
+        self.assertEqual(forward_warmup.call_count, 3)
         self.assertEqual(engine._completed_autotuner_warmup_num_tokens, 64)
 
     @pytest.mark.cpu_only

@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import contextlib
 from unittest.mock import patch
 
 import pytest
 import torch
+from cutlass.base_dsl.common import DSLRuntimeError
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
     cute_dsl_radix_topk_decode as topk_mod,
@@ -85,6 +87,92 @@ def test_cluster_size_policy_and_resolution() -> None:
     with patch.object(topk_mod, "build_cluster", side_effect=_fake_build):
         got = build_cluster_variants(0, clusters=(8, 16, 32))
     assert built == [8, 16, 32] and sorted(got) == [8, 16]
+
+
+@pytest.mark.cpu_only
+def test_build_cluster_handles_unsupported_cluster_compile_error() -> None:
+    """Non-portable cluster-shape compile errors map to RuntimeError."""
+    cluster_err = DSLRuntimeError(
+        "IR verification failed: cluster shape must contain at most 30 CTAs."
+    )
+
+    with (
+        patch.dict(topk_mod._CLUSTER_COMPILED, {}, clear=True),
+        patch.object(topk_mod.torch.cuda, "device", return_value=contextlib.nullcontext()),
+        patch.object(topk_mod.cute, "compile", side_effect=cluster_err),
+    ):
+        with pytest.raises(RuntimeError, match="not supported") as exc_info:
+            build_cluster(0, next_n=4, cluster=32)
+        assert exc_info.value.__cause__ is cluster_err
+
+        with pytest.raises(RuntimeError, match="no requested cluster size"):
+            build_cluster_variants(0, next_n=4, clusters=(32,))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cause_attr", ["cause", "__cause__"])
+def test_build_cluster_handles_explicit_cause_cluster_compile_error(cause_attr: str) -> None:
+    """Cluster CTA-limit diagnostics linked via cause or __cause__ map to RuntimeError."""
+    outer_err = DSLRuntimeError("IR verification failed: internal compiler wrapper.")
+    inner_err = RuntimeError("cluster shape must contain at most 30 CTAs.")
+    assert "cluster shape" not in str(outer_err).lower()
+    setattr(outer_err, cause_attr, inner_err)
+
+    with (
+        patch.dict(topk_mod._CLUSTER_COMPILED, {}, clear=True),
+        patch.object(topk_mod.torch.cuda, "device", return_value=contextlib.nullcontext()),
+        patch.object(topk_mod.cute, "compile", side_effect=outer_err),
+    ):
+        with pytest.raises(RuntimeError, match="not supported") as exc_info:
+            build_cluster(0, next_n=4, cluster=32)
+        assert exc_info.value.__cause__ is outer_err
+
+
+@pytest.mark.cpu_only
+def test_build_cluster_propagates_unrelated_and_portable_compile_errors() -> None:
+    """Unrelated non-portable compile errors and portable compile errors propagate untouched."""
+    cluster_err = DSLRuntimeError(
+        "IR verification failed: cluster shape must contain at most 30 CTAs."
+    )
+    other_err = DSLRuntimeError("IR verification failed: operand type mismatch.")
+    layout_err = DSLRuntimeError("IR verification failed: cluster shape does not match CTA layout.")
+
+    def _raise_other_in_cluster_except_context(*args, **kwargs):
+        try:
+            raise cluster_err
+        except DSLRuntimeError:
+            raise other_err
+
+    with (
+        patch.dict(topk_mod._CLUSTER_COMPILED, {}, clear=True),
+        patch.object(topk_mod.torch.cuda, "device", return_value=contextlib.nullcontext()),
+    ):
+        with patch.object(topk_mod.cute, "compile", side_effect=other_err):
+            with pytest.raises(DSLRuntimeError) as exc_info:
+                build_cluster(0, next_n=4, cluster=32)
+            assert exc_info.value is other_err
+
+        with patch.object(topk_mod.cute, "compile", side_effect=layout_err):
+            with pytest.raises(DSLRuntimeError) as exc_info:
+                build_cluster(0, next_n=4, cluster=32)
+            assert exc_info.value is layout_err
+
+        with patch.object(
+            topk_mod.cute, "compile", side_effect=_raise_other_in_cluster_except_context
+        ):
+            with pytest.raises(DSLRuntimeError) as exc_info:
+                build_cluster(0, next_n=4, cluster=32)
+            assert exc_info.value is other_err
+            assert exc_info.value.__context__ is cluster_err
+
+            with pytest.raises(DSLRuntimeError) as exc_info:
+                build_cluster_variants(0, next_n=4, clusters=(32,))
+            assert exc_info.value is other_err
+
+        with patch.object(topk_mod.cute, "compile", side_effect=cluster_err):
+            with pytest.raises(DSLRuntimeError) as exc_info:
+                build_cluster(0, next_n=4, cluster=8)
+            assert exc_info.value is cluster_err
 
 
 def _build_or_skip_cluster(device_id: int, *, next_n: int, cluster: int):

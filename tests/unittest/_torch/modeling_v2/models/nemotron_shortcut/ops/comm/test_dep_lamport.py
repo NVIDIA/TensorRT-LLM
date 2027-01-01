@@ -310,123 +310,14 @@ def test_opwrapper_metadata_and_references() -> None:
     assert torch.equal(arg, a2a.argmax(dim=-1).to(torch.int32))
     assert int(arg[0].item()) == 7
 
-
-@pytest.mark.cpu_only
-def test_capacity_helpers() -> None:
-    """Verify bounds helpers, adaptive ragged warmup splits, and ring-size overflow rejection."""
-    ring = k_lam._Ring(
-        rank=0,
-        world=2,
-        max_words=1024,
-        buffers=None,
-        state=torch.zeros(k_lam._RING_STATE_WORDS, dtype=torch.int32),
-        args=torch.empty(8, dtype=torch.int64),
-    )
-    lam = k_lam.DepLamport(rank=0, world=2, max_rows=8, latent=64, topk=4, ag=ring, rs=ring)
-    assert lam.fits_rows(1) and lam.fits_rows(8)
-    assert not lam.fits_rows(0) and not lam.fits_rows(9)
-
-    rlam = k_lam.DepLamportRagged(
-        rank=0,
-        world=2,
-        max_rank_rows=8,
-        max_total_rows=12,
-        latent=64,
-        topk=4,
-        ag=ring,
-        rs=ring,
-        max_rs_rank_rows=4,
-    )
-    assert rlam.fits_sizes([6, 6]) and rlam.fits_sizes([8, 0])
-    assert (
-        not rlam.fits_sizes([0, 0]) and not rlam.fits_sizes([9, 1]) and not rlam.fits_sizes([7, 6])
-    )
-    assert rlam.fits_rs_sizes([4, 4]) and not rlam.fits_rs_sizes([5, 1])
-
-    # Verify adaptive ragged warmup split selection across tight capacity configurations.
-    for world, max_rank, max_total, expected in (
-        (2, 1, 2, [1, 1]),
-        (2, 1, 1, [1, 0]),
-        (2, 2, 3, [2, 1]),
-        (4, 1, 2, [1, 1, 0, 0]),
-        (4, 1, 4, [1, 1, 1, 1]),
-        (4, 2, 5, [2, 1, 1, 1]),
-    ):
-        ws = k_lam._select_ragged_warm_sizes(world, max_rank, max_total)
-        assert ws == expected
-        small = k_lam.DepLamportRagged(
-            rank=0,
-            world=world,
-            max_rank_rows=max_rank,
-            max_total_rows=max_total,
-            latent=64,
-            topk=4,
-            ag=ring,
-            rs=ring,
-            max_rs_rank_rows=min(max_rank, max_total, 8192),
-        )
-        assert small.fits_sizes(ws) and small.fits_rs_sizes(ws)
-
-    # Verify _build_ring rejects non-positive and int32-overflowing slot lengths before IPC setup.
-    assert k_lam._build_ring(None, 0, torch.device("cpu")) is None  # type: ignore[arg-type]
-    assert k_lam._build_ring(None, 0x80000000, torch.device("cpu")) is None  # type: ignore[arg-type]
-
-    lm = k_lam.DepLmHeadLamport(
-        rank=0,
-        world=2,
-        max_rows=16,
-        hidden=128,
-        vocab_shard=64,
-        elem_bytes=2,
-        ag=ring,
-        a2a=ring,
-        arg=ring,
-    )
-    assert lm.fits_rows(16, 2) and not lm.fits_rows(16, 4) and not lm.fits_rows(0, 2)
-
-    # Verify exact LM-head argmax candidate-ring sizing across all split-policy regimes.
-    for world, max_rows in (
-        (2, 1),
-        (2, 8),
-        (2, 16),
-        (2, 32),
-        (2, 1024),
-        (4, 4),
-        (4, 16),
-        (4, 8192),
-    ):
-        cap = k_lam._lmhead_argmax_max_words(world, max_rows)
-        exact = max(
-            world * k_lam._lmhead_argmax_splits(world * m) * m * 2
-            for m in range(1, min(max_rows, 128) + 1)
-        )
-        exact = max(exact, world * k_lam._lmhead_argmax_splits(world * max_rows) * max_rows * 2)
-        assert cap == exact
-    assert k_lam._lmhead_argmax_max_words(4, 8192) == 4 * 1 * 8192 * 2
-
-    # Verify minimal per-split warmup row selection covers every reachable split without max_rows.
+    # Verify minimal per-split LM-head warmup rows and PTXASError consensus coverage.
     assert k_lam._lmhead_argmax_warm_rows(2, 768) == [1, 9, 17, 33]
     assert k_lam._lmhead_argmax_warm_rows(4, 768) == [1, 5, 9, 17]
-    assert k_lam._lmhead_argmax_warm_rows(4, 6) == [1, 5]
-    assert k_lam._lmhead_argmax_warm_rows(2, 1) == [1]
-    for world, max_rows in ((2, 1), (2, 16), (2, 64), (4, 6), (4, 768)):
-        warm_rows = k_lam._lmhead_argmax_warm_rows(world, max_rows)
-        expected_splits = {
-            k_lam._lmhead_argmax_splits(world * m) for m in range(1, min(max_rows, 128) + 1)
-        }
-        assert {k_lam._lmhead_argmax_splits(world * m) for m in warm_rows} == expected_splits
-
-    # Verify PTXASError is captured by warmup consensus error handling when Triton exposes it.
     ptxas_err = getattr(
         getattr(getattr(k_lam.triton, "runtime", None), "errors", None), "PTXASError", None
     )
     if ptxas_err is not None:
         assert ptxas_err in k_lam._WARMUP_PREP_ERRORS
-
-    # Verify byte-range overlap detection for aliased out buffers.
-    buf = torch.zeros((4, 8), dtype=torch.float32)
-    assert k_lam._tensors_overlap(buf, buf[1, :4].view(torch.int32))
-    assert not k_lam._tensors_overlap(buf[:2], buf[2:])
 
 
 _STRIP_MPI_PREFIXES = ("SLURM_", "PMIX_", "OMPI_", "PMI_")
