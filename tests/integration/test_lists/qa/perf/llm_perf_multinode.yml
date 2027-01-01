@@ -73,6 +73,13 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5-fp4_1k1k_con4096_ctx1_dep2_gen1_dep8_eplb256_mtp1_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5-fp4_1k1k_con512_ctx1_dep2_gen1_dep32_eplb0_mtp3_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-gen_only-gb300_glm-5-fp4_8k1k_con1024_ctx1_dep2_gen1_dep8_eplb256_mtp1_ccb-NIXL]
+  # GB300 GLM-5.3 FP8, four-node 1P1D TP8/EP8.
+  # min_latency
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-fp8_8k1k_con1_ctx1_tep8_gen1_tep8_ccb-NIXL] | 02:00:00
+  # intermediate
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-fp8_8k1k_con16_ctx1_tep8_gen1_tep8_ccb-NIXL] | 02:00:00
+  # max_throughput
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-fp8_8k1k_con128_ctx1_tep8_gen1_tep8_ccb-NIXL] | 02:00:00
   # GB300 GLM-5.3-Flash FP8 single-node (hardware.single_node: true, #23139):
   # one-node TEP2 context + DEP2 generation, MTP3 on both workers
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
