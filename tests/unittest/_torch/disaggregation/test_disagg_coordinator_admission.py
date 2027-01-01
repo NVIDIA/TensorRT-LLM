@@ -83,6 +83,7 @@ def test_a_full_window_defers_the_candidate_and_reverts_its_v2_kv() -> None:
     assert h.effects.reverted == [[candidate]]
 
 
+@pytest.mark.post_merge
 def test_v1_kv_manager_defers_without_reverting() -> None:
     """Scheduler V1 does not grow KV for gen-init requests while scheduling,
     so a deferred candidate has nothing to give back."""
@@ -125,7 +126,7 @@ def test_async_python_v2_pp1_bypasses_the_window() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        pytest.param(dict(is_kv_manager_v2=False), id="v1"),
+        pytest.param(dict(is_kv_manager_v2=False), id="v1", marks=pytest.mark.post_merge),
         pytest.param(dict(is_kv_manager_v2=True, pp_size=2), id="pp2"),
     ],
 )
@@ -222,7 +223,9 @@ def test_pp_follower_reverts_local_candidates_missing_from_the_canonical_schedul
 @pytest.mark.parametrize(
     "is_kv_manager_v2, candidates, admitted",
     [
-        pytest.param(False, [_candidate(2)], [], id="v1_has_nothing_to_revert"),
+        pytest.param(
+            False, [_candidate(2)], [], id="v1_has_nothing_to_revert", marks=pytest.mark.post_merge
+        ),
         pytest.param(True, [], [_candidate(1)], id="no_local_candidates"),
         pytest.param(True, [_candidate(1)], [_candidate(1)], id="everything_admitted"),
     ],
@@ -300,6 +303,7 @@ def test_cp_alignment_keeps_only_requests_every_cp_rank_admitted(peer_admitted_i
     assert dist.gathered == [[1, 2, 3]]
 
 
+@pytest.mark.post_merge
 def test_cp_alignment_on_v1_drops_without_reverting() -> None:
     """V1 allocates in receive_gen_init, after the alignment, so a dropped
     request holds nothing to revert."""

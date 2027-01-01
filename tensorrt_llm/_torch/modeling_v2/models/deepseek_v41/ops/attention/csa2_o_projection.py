@@ -26,6 +26,12 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.autotuner import (
+    AutoTuner,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from .csa2_mxfp8_linear import SMALL_M_ROWS, _dequant, _lowm_fits, _quantized_gemm
@@ -70,6 +76,66 @@ def requantize_block128(weight: torch.Tensor):
     )
     expanded = scale.repeat_interleave(_BLOCK, 0).repeat_interleave(_BLOCK, 1)
     return (w / expanded)[:r, :c].to(torch.float8_e4m3fn).contiguous(), scale.contiguous()
+
+
+class _LowMProjectionRunner(TunableRunner):
+    """Time the low-M pair together so the O-A schedule accounts for PDL overlap with O-B."""
+
+    primes_cached_tactics = True
+    tuning_config = TuningConfig(cold_l2_flush_bytes=256 << 20)
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        return [1, 2]
+
+    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1, **kwargs) -> torch.Tensor:
+        from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+
+        att, pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale = inputs
+        g, r, d = wo_a.shape
+        latent = fp8_grouped_lowm(
+            att,
+            wo_a.view(g * r, d),
+            wo_a_scale.view(g * r // _BLOCK, d // _BLOCK),
+            r,
+            inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+            n_tiles=2 if tactic == 2 else 1,
+        )
+        return mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+
+
+_LOW_M_PAIR = _LowMProjectionRunner()
+_PAIR_OP = "trtllm::dsv41_sm103_o_projection"
+
+
+def _tune_decode_pair(
+    pos: torch.Tensor,
+    cos_sin: torch.Tensor,
+    wo_a: torch.Tensor,
+    wo_a_scale: torch.Tensor,
+    wo_b: torch.Tensor,
+    wo_b_scale: torch.Tensor,
+) -> None:
+    """Profile the registered decode shape during the engine's separate eager tuning pass."""
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+    from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_tiles_tunable
+
+    from .csa2_mxfp8_linear import _tune_rows
+
+    if (
+        6 not in _tune_rows
+        or wo_b.shape != (5120, 1024)
+        or not sm103_o_a_tiles_tunable(6, wo_a)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    # Prefill can have fewer than six rows. Use valid RoPE indices for all synthetic rows.
+    att = wo_a.new_zeros((6, 4096), dtype=torch.bfloat16)
+    inputs = [att, pos.new_zeros((6,)), cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
+    # Profile exactly six rows without registering decode-only GEMMs for eager row-bucket prewarm.
+    with flashinfer_mxfp8_decode_graph_capture():
+        AutoTuner.get().choose_one(_PAIR_OP, [_LOW_M_PAIR], _LOW_M_PAIR.tuning_config, inputs)
 
 
 class Csa2OProjection(OpWrapper):
@@ -167,6 +233,12 @@ class Csa2OProjection(OpWrapper):
         )
 
         g, r, d = wo_a.shape
+        if (
+            wo_b_scale is not None
+            and not torch.compiler.is_compiling()
+            and AutoTuner.get().is_tuning_mode
+        ):
+            _tune_decode_pair(pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale)
         if att_mxfp8 is not None:
             m = att_mxfp8[0].shape[1]
             if att is None:  # nothing reads it: one cached NaN row broadcast, as the engine passes
@@ -194,14 +266,20 @@ class Csa2OProjection(OpWrapper):
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
         ):
-            from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+            from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_tiles_tunable
 
-            latent = fp8_grouped_lowm(
-                att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
-                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
-                inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
-            )  # fmt: skip
-            y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+            inputs = [att.contiguous(), pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
+            runner = _LOW_M_PAIR
+            tactic = -1
+            if wo_b.shape == (5120, 1024) and sm103_o_a_tiles_tunable(m, wo_a):
+                _, tactic = AutoTuner.get().choose_one(
+                    _PAIR_OP,
+                    [runner],
+                    runner.tuning_config,
+                    inputs,
+                    lookup_only=torch.cuda.is_current_stream_capturing(),
+                )
+            y = runner(inputs, tactic=tactic)
             return y if out is None else out.copy_(y)
         if m <= SMALL_M_ROWS:
             data, scales = inverse_rope_block128_small_m(

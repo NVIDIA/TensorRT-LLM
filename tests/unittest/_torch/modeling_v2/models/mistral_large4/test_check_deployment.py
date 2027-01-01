@@ -23,6 +23,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     build_tp_runtime_hooks,
     fused_spec_offsets_op,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -134,6 +136,7 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.kv_cache_manager_cls is MistralLarge4CacheManager
         assert hooks.attention_backend_cls is None
         assert hooks.executor_thread_pin_cores == 1
+        assert hooks.numa_local_pinned_buffers is True
         assert hooks.spec_offsets_op is fused_spec_offsets_op
         assert hooks.kv_lens_update_once is True
         assert hooks.loop_on_execution_stream is True
@@ -1332,3 +1335,49 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
         else:
             assert shell._logits_gather is None
             assert built_calls == []
+
+
+@pytest.mark.parametrize(
+    "core_key, inner_name, layout, world",
+    [
+        ("sm107_tp", "MistralLarge4TpModelingV2", "tp", 4),
+        ("sm107_tep", "MistralLarge4TepModelingV2", "tep", 4),
+        ("sm107_dep", "MistralLarge4DepModelingV2", "dep", 4),
+    ],
+)
+def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
+    monkeypatch, core_key: str, inner_name: str, layout: str, world: int
+) -> None:
+    """Each SM107 ModelCore shell wires an active copy plan on CUDA graphs, an empty plan in
+    eager mode, and passes `check_one_copy_path` against its runtime hooks."""
+    from dataclasses import replace as dc_replace
+
+    from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+
+    subdir, cls_name = _CORES[core_key]
+    mod = importlib.import_module(f"{_PKG}.{subdir}.modeling")
+    shell_cls = getattr(mod, cls_name)
+
+    monkeypatch.setattr(mod, inner_name, lambda _mc: SimpleNamespace())
+    monkeypatch.setattr(
+        mod.DecoderModelForCausalLM,
+        "__init__",
+        lambda self, model, **kwargs: torch.nn.Module.__init__(self),
+    )
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
+
+    m = _mapping(layout, world)
+    mc = dc_replace(_model_cfg(m), use_cuda_graph=True)
+    mc.pretrained_config.softmax_tanh_gating = 30.0
+    shell = shell_cls(mc)
+    plan = copy_plan_of(shell)
+    hooks = runtime_hooks_of(shell)
+    assert plan
+    check_one_copy_path(shell, plan, hooks)
+
+    eager_shell = shell_cls(dc_replace(mc, use_cuda_graph=False))
+    eager_plan = copy_plan_of(eager_shell)
+    assert eager_plan == CopyPlan()
+    check_one_copy_path(eager_shell, eager_plan, runtime_hooks_of(eager_shell))

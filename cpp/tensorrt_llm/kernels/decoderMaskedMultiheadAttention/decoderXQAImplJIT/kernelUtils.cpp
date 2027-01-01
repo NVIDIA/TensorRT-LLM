@@ -78,6 +78,12 @@ bool supportConfigCommon(XQAParams const& xqaParams, bool forConfigurePlugin)
         // TODO: chunked attention is not supported yet.
         return false;
     }
+    // XQA's LOW_PREC_OUTPUT kernel writes the KV cache element type (mha.h:73)
+    // and asserts CACHE_ELEM_ENUM != 0 (defines.h:184).
+    if (xqaParams.is_fp8_output && xqaParams.kv_cache_data_type != DATA_TYPE_E4M3)
+    {
+        return false;
+    }
     return true;
 }
 

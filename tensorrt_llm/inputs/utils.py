@@ -53,10 +53,10 @@ from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
-from .media_io import (MEDIA_IO_REGISTRY, VideoFrameSelector, VideoMediaIO,
-                       _decode_base64_with_limit, _load_and_convert_image,
-                       _normalize_file_uri, _safe_aiohttp_get,
-                       _safe_request_get)
+from .media_io import (_AUDIO_DTYPE, MEDIA_IO_REGISTRY, VideoFrameSelector,
+                       VideoMediaIO, _decode_base64_with_limit,
+                       _load_and_convert_image, _normalize_file_uri,
+                       _safe_aiohttp_get, _safe_request_get)
 from .media_io import convert_image_mode as convert_image_mode
 from .media_io import read_media_bytes
 
@@ -202,8 +202,10 @@ def load_audio(
         raise ValueError(f"Unsupported URL scheme: {scheme!r}")
     if scheme in ("", "file"):
         return soundfile.read(
-            _normalize_file_uri(audio) if scheme == "file" else audio)
-    return soundfile.read(BytesIO(read_media_bytes(audio)))
+            _normalize_file_uri(audio) if scheme == "file" else audio,
+            dtype=_AUDIO_DTYPE.name)
+    return soundfile.read(BytesIO(read_media_bytes(audio)),
+                          dtype=_AUDIO_DTYPE.name)
 
 
 async def async_load_audio(
@@ -213,12 +215,14 @@ async def async_load_audio(
     is_base64: bool = False,
 ) -> Tuple[np.ndarray, int]:
     if is_base64:
-        return await asyncio.to_thread(
-            lambda: soundfile.read(BytesIO(base64.b64decode(audio))))
+        return await asyncio.to_thread(lambda: soundfile.read(
+            BytesIO(base64.b64decode(audio)), dtype=_AUDIO_DTYPE.name))
     if urlparse(audio).scheme not in ("http", "https"):
         return await asyncio.to_thread(load_audio, audio, format, device)
     audio_data = await _safe_aiohttp_get(audio)
-    return await asyncio.to_thread(soundfile.read, BytesIO(audio_data))
+    return await asyncio.to_thread(soundfile.read,
+                                   BytesIO(audio_data),
+                                   dtype=_AUDIO_DTYPE.name)
 
 
 def encode_base64_content_from_url(content_url: str) -> str:
@@ -803,11 +807,11 @@ def resolve_hf_chat_template(
     return None
 
 
-# Model types whose chats mistral-common renders: the checkpoints the
-# Mistral-native format (checkpoint_format "mistral" or "mistral_large_3")
-# loads, and Mistral Large 4, whose config names its own model type. Their
-# tokenizer is a MistralTokenizer, and the renderer returns token ids.
-NATIVE_MISTRAL_MODEL_TYPES = frozenset(("mistral_common", "mistral_large_4"))
+# Model types that mistral-common renders: Mistral-native checkpoints
+# (checkpoint_format "mistral" or "mistral_large_3"), Mistral Large 4, and
+# Mistral 5 Flash. Each uses MistralTokenizer and returns token ids.
+NATIVE_MISTRAL_MODEL_TYPES = frozenset(
+    ("mistral_common", "mistral_large_4", "mistral_5_flash"))
 
 
 def renders_from_loaded_media(model_type: Optional[str]) -> bool:
@@ -2642,7 +2646,7 @@ def default_multimodal_input_loader(
             return load_image(item, device=device, **format_kwargs)
         source = read_media_bytes(item)
         if kind == "audio":
-            return soundfile.read(BytesIO(source))
+            return soundfile.read(BytesIO(source), dtype=_AUDIO_DTYPE.name)
         loader = MEDIA_IO_REGISTRY["image"].create(
             {
                 "device": device,

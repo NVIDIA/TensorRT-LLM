@@ -169,6 +169,8 @@ class _FmhaCacheKey(NamedTuple):
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
     use_spec_decoding: bool
+    # Only libraries that override Fmha.request_selection_key contribute.
+    request_keys: tuple
     has_block_sparse_inputs: bool
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
@@ -412,6 +414,8 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
+        self._request_key_libs_src: list[Fmha] | None = None
+        self._request_key_libs: tuple[Fmha, ...] = ()
         self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
@@ -421,18 +425,21 @@ class FmhaManager:
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
 
-    def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
-        # One line per library per layer is enough to tell which kernel
-        # serves a model; the logger dedups on the key.
-        logger.info_once(
-            f"FMHA layer {self._layer_idx}: {type(fmha).__name__} serves "
-            f"{cache_key.attention_mask_type.name} requests "
-            f"(context_batch<={cache_key.context_batch_size}, "
-            f"generation_batch<={cache_key.generation_batch_size}, "
-            f"generation_seq_len_q<={cache_key.generation_seq_len_q}, "
-            f"output_dtype={cache_key.output_dtype}).",
-            key=f"fmha_serves:{self._layer_idx}:{type(fmha).__name__}",
-        )
+    def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey | None) -> None:
+        message = f"FMHA layer {self._layer_idx}: {type(fmha).__name__} serves"
+        # Autotuning can select this library before the first cached request.
+        prefix = "fmha_serves_uncached" if cache_key is None else "fmha_serves"
+        if cache_key is None:
+            message += " uncached requests."
+        else:
+            message += (
+                f" {cache_key.attention_mask_type.name} requests "
+                f"(context_batch<={cache_key.context_batch_size}, "
+                f"generation_batch<={cache_key.generation_batch_size}, "
+                f"generation_seq_len_q<={cache_key.generation_seq_len_q}, "
+                f"output_dtype={cache_key.output_dtype})."
+            )
+        logger.info_once(message, key=f"{prefix}:{self._layer_idx}:{type(fmha).__name__}")
 
     def _make_cache_key(
         self,
@@ -516,6 +523,17 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
+        # Models can replace the library list during setup.
+        if self._request_key_libs_src is not self.fmha_libs:
+            self._request_key_libs_src = self.fmha_libs
+            self._request_key_libs = tuple(
+                lib
+                for lib in self.fmha_libs
+                if type(lib).request_selection_key is not Fmha.request_selection_key
+            )
+        request_keys: tuple = ()
+        for lib in self._request_key_libs:
+            request_keys += (lib.request_selection_key(q, k, v, metadata, forward_args),)
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -527,6 +545,7 @@ class FmhaManager:
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
+            request_keys=request_keys,
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),
@@ -561,7 +580,10 @@ class FmhaManager:
     ) -> Fmha | None:
         """Select an FMHA library for one forward request."""
         if not _is_fmha_cache_enabled():
-            return self._select_uncached(attn, q, k, v, metadata, forward_args)
+            fmha = self._select_uncached(attn, q, k, v, metadata, forward_args)
+            if fmha is not None:
+                self._announce(fmha, None)
+            return fmha
 
         cache_key = self._make_cache_key(q, metadata, forward_args, k=k, v=v)
         fmha = self._cache.get(cache_key)

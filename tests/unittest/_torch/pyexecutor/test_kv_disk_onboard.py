@@ -1788,6 +1788,7 @@ def _make_evicting_onboard_harness(
         probe_context_reuse=lambda _r: 0,
         context_replay_tokens=lambda _r: None,
         probe_first_new_block_key=lambda _r: None,
+        can_resume_fresh_cache=lambda: True,
         resize_context=lambda req, _n: req.py_request_id not in fail_resize,
         try_allocate_generation=lambda _r: True,
     )

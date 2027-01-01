@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tool-call parser for Mistral-Large-4 output.
+"""Tool-call parser for Mistral Large 4 and Mistral 5 Flash output.
 
-Mistral-Large-4 (mistral-common Tekken v15) writes a call as the control tokens
-``[TOOL_CALLS]`` and ``[ARGS]`` around the function name, followed by the JSON arguments.
-Parallel calls repeat the block, and nothing closes the last one but the end of sequence::
+Mistral Large 4 and Mistral 5 Flash (mistral-common Tekken v15) write a call as
+the control tokens ``[TOOL_CALLS]`` and ``[ARGS]`` around the function name,
+followed by the JSON arguments. Parallel calls repeat the block, and nothing
+closes the last one but the end of sequence::
 
     optional content[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]...</s>
 
@@ -111,9 +112,9 @@ class _Arguments:
         return stripped[:end]
 
 
-@register_tool_parser("mistral_large_4", model_types=("mistral_large_4",))
+@register_tool_parser("mistral_large_4", model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ToolParser(BaseToolParser):
-    """Parses ``[TOOL_CALLS]name[ARGS]{...}`` calls of Mistral-Large-4."""
+    """Parses ``[TOOL_CALLS]name[ARGS]{...}`` calls for Mistral Large 4 and Mistral 5 Flash."""
 
     needs_raw_special_tokens = True
     streaming_matches_whole_parse = True

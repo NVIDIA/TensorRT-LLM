@@ -57,6 +57,15 @@ Perhaps the most important property is ```dtype``` which specifies what data typ
 
 Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.
 
+#### Runtime OOM Borrowing (V2)
+
+With KV cache manager V2, if a runtime buffer or attention workspace allocation hits `torch.OutOfMemoryError` during serving, an eligible rank can shrink its GPU KV cache tier in place and raise its PyTorch per-process CUDA memory cap by the released bytes so the allocation retry can succeed:
+
+- **Lasting quota reduction**: The smaller GPU KV quota and raised PyTorch cap are kept for subsequent steps so grown buffers/workspaces are not starved on the next step. Each reduction logs a `WARNING` with the allocation site, the reclaimed bytes, and the new GPU quota against the pre-borrow baseline. Shrinking enforces a floor that keeps room for at least one `max_seq_len` request.
+- **Tail-only, non-relocating reclaim**: Borrowing frees only unused tail slots and reusable cached blocks at the end of each pool above the highest live request page, never blocks held by running requests. On a busy server whose pools have active pages near the tail, a borrow can free 0 bytes (logged as a rate-limited `WARNING`) and let the OOM propagate as usual.
+- **Priority and host offload**: Reusable blocks in the reclaimed tail are discarded regardless of retention priority (`KvCacheRetentionConfig`) and without offloading to the host tier (unlike normal capacity eviction, which evicts lowest priority first and migrates to host).
+- **Eligibility and kill switch**: Borrowing applies only to base `KVCacheManagerV2` (and subclasses that opt in via `supports_oom_gpu_borrow = True`) on independently scheduled ranks (single rank or attention-DP). It is disabled for disaggregated serving, external KV connectors, cross-process KV sharing, sparse KV offload, prototype KV pool rebalance (`enable_kv_pool_rebalance=True`), beam search (`max_beam_width > 1`), draft/estimation managers, sleeping managers, and lockstep TP/PP/CP groups without attention-DP. Set `TLLM_ENABLE_OOM_KV_BORROW=0` (or `off`, `false`, `no`) to disable runtime OOM borrowing and keep fail-fast behavior.
+
 ### Enable/Disable Cross Request Reuse
 
 Block reuse across requests is enabled by default, but can be disabled by setting ```enable_block_reuse``` to False.
@@ -394,7 +403,11 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by `load_image`, `async_load_image` or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the `image_url` input of the Triton `llmapi` backend also identify an image by its decoded pixels. A loaded audio item is identified by its decoded samples. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
+The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by `load_image`, `async_load_image` or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the `image_url` input of the Triton `llmapi` backend also identify an image by its decoded pixels. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
+
+With item hashing enabled, HTTP chat, Responses and OpenEngine requests identify encoded audio by its received bytes. The Python API does the same for audio it decodes from bytes, a URL or a file. The decoded sample type does not affect this identity. The same sound encoded as WAV and FLAC gives two different items.
+
+When you submit an extracted audio track separately, its hash uses the samples and sample rate. The combined video hash also includes the attached samples and sample rate. The public helpers `load_audio`, `async_load_audio` and Python prompt builders return editable samples. These use the caller-supplied sample rule below.
 
 For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
 
@@ -800,6 +813,8 @@ KV cache manager V1 can reuse an unreferenced leaf directly, even with `copy_on_
 ### Attention Window Size
 
 Property ```max_attention_window``` specifies the maximum attention window size for each layer in the model as a list of integer values. If the length of this list is less than number of layers, the list is repeated as many times as necessary. For instance, if the model has only full attention layers and maximum sequence length is 4096, you can specify this as ```max_attention_window = [4096]```. If the first layer is full attention, the second layer is limited attention with window size 256 and then this repeats for the remaining layers, you specify this as ```max_attention_window = [4096,256]```. This means first layer is full attention, second layer is limited attention, third layer is full attention, fourth layer is limited attention and so on.
+
+In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger `max_attention_window` does not widen the model's window. The executor rejects a value below `min(2047, max_seq_len)` in any layer at startup.
 
 ### Debugging Aids
 
