@@ -117,7 +117,7 @@ struct FusedQKVMaskedAttentionDispatchParams
     T const* ia3_key_weights;
     T const* ia3_value_weights;
     float const* qkv_scale_out;
-    bool fp8_context_fmha;
+    bool fp8_output;
     float const* attention_out_scale;
     bool mUnfuseQkvGemm;
     tc::QuantMode quant_option;
@@ -292,11 +292,11 @@ void fusedQKV_masked_attention_dispatch(Multihead_attention_params<T_MMHA, CROSS
     params.ia3_key_weights = reinterpret_cast<DataType const*>(input_params.ia3_key_weights);
     params.ia3_value_weights = reinterpret_cast<DataType const*>(input_params.ia3_value_weights);
 
-    if (input_params.quant_option.hasStaticActivationScaling() || input_params.fp8_context_fmha)
+    if (input_params.quant_option.hasStaticActivationScaling() || input_params.fp8_output)
     {
         // qkv_scale_out is nullptr currently (no scale).
         params.qkv_scale_quant_orig = input_params.qkv_scale_out;
-        TLLM_CHECK_WITH_INFO(!input_params.fp8_context_fmha || input_params.attention_out_scale != nullptr,
+        TLLM_CHECK_WITH_INFO(!input_params.fp8_output || input_params.attention_out_scale != nullptr,
             "attention output scale should be provided.");
         params.attention_out_scale_orig_quant = input_params.attention_out_scale;
     }
@@ -1326,6 +1326,10 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
         float const* bmm1Scale = preparedQuery ? p.getBmm1Scale() : bmm1_scale_ptr;
         tllmRunnerParams.outputScalePtr = preparedQuery ? p.getBmm2Scale() : bmm2_scale_ptr;
         tllmRunnerParams.scaleSoftmaxLog2Ptr = bmm1Scale ? bmm1Scale + kIdxScaleSoftmaxLog2Ptr : nullptr;
+    }
+    else if (op.is_fp8_out)
+    {
+        tllmRunnerParams.outputScalePtr = p.getOutQuantScale();
     }
     tllmRunnerParams.oSfScalePtr = p.getOutSfScale();
 
@@ -2539,7 +2543,7 @@ void MmhaFmha::runGenerationImpl(MHA const& op, FmhaParams const& p, cudaStream_
     dispatch_params.ia3_key_weights = ia3_key_weights;
     dispatch_params.ia3_value_weights = ia3_value_weights;
     dispatch_params.qkv_scale_out = qkv_scale_out;
-    dispatch_params.fp8_context_fmha = op.mFP8ContextFMHA;
+    dispatch_params.fp8_output = op.is_fp8_out;
     dispatch_params.attention_out_scale = op.getOutQuantScale(p);
     dispatch_params.quant_option = quant_option;
     dispatch_params.multi_block_mode = enable_multi_block;

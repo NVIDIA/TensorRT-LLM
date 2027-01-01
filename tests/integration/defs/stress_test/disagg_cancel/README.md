@@ -25,7 +25,7 @@ mode switch, but it is not the registered default yet.
 
 | Mode | CI status | Threads | Coverage |
 |------|-----------|---------|----------|
-| `log_only` | Registered in `qa/functional/llm_function_stress.txt` | log-only probe + log scanner | startup/data-path crash guard: UAF, broken promise, segfault-class logs |
+| `log_only` | Registered in `qa/functional/llm_function_core.txt` | log-only probe + log scanner | startup/data-path crash guard: UAF, broken promise, segfault-class logs |
 | `full_cancel_poison` | Opt-in only | load, canary, injector, log scanner, metrics | cancellation load, failure injection, poison canaries, KV-growth guard |
 
 Thread bodies:
@@ -40,8 +40,8 @@ Thread bodies:
 
 Component-level coverage: `test_log_scanner.py`, `test_metrics_thread.py`,
 `test_injector.py`, `test_canary.py`, `test_load_thread.py`. The
-parametrized Python/V2 DeepSeek run is registered in the QA stress test
-list as a real `log_only` guardrail.
+parametrized Python/V2 DeepSeek run is registered in the QA core list
+as a real `log_only` guardrail.
 
 ## File layout
 
@@ -106,13 +106,9 @@ features are ready:
 ### Scheduled QA stress run
 
 The Python/V2 DeepSeek marathon is registered in
-`tests/integration/test_lists/qa/functional/llm_function_stress.txt`, which makes
-it eligible for the QA/Jenkins job that consumes that stress list. This
-PR does not create or modify the scheduler for that job; the exact
-cadence and wall-clock start time are owned by QA CI configuration
-outside this directory. The in-repo QA README describes QA lists as
-regular daily/release and weekly/release/on-demand coverage, but does
-not define a file-specific cadence for `llm_function_stress.txt`.
+`tests/integration/test_lists/qa/functional/llm_function_core.txt`.
+The QA job that reads this core list can select the marathon.
+The external QA CI configuration controls the run schedule.
 
 The registered entry is:
 
@@ -120,14 +116,9 @@ The registered entry is:
 stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_disagg_cancellation_marathon[marathon_python_v2_deepseek.yaml] TIMEOUT (45)
 ```
 
-The integration test-list parser interprets `TIMEOUT (45)` in
-minutes. CI should run the list from `tests/integration/defs` with:
-
-```bash
-pytest --test-list=../test_lists/qa/functional/llm_function_stress.txt \
-  --output-dir=<ci-output-dir> \
-  -s -v
-```
+The integration test-list parser interprets `TIMEOUT (45)` in minutes.
+Use the [file-scoped guardrail command](#manual-regular-guardrail-run)
+to run only the marathon from the core list.
 
 The scheduled runner must use the normal TRT-LLM integration container
 or virtual environment with GPU access, `trtllm-serve` on `PATH`, and
@@ -202,7 +193,7 @@ cd /path/to/TensorRT-LLM/tests/integration/defs
 export LLM_MODELS_ROOT=/path/to/model/root
 
 pytest stress_test/disagg_cancel/test_disagg_cancel_stress.py \
-  --test-list=../test_lists/qa/functional/llm_function_stress.txt \
+  --test-list=../test_lists/qa/functional/llm_function_core.txt \
   --output-dir=/tmp/trtllm-disagg-cancel-stress \
   -s -v
 ```
@@ -211,24 +202,10 @@ To collect without running:
 
 ```bash
 pytest stress_test/disagg_cancel/test_disagg_cancel_stress.py \
-  --test-list=../test_lists/qa/functional/llm_function_stress.txt \
+  --test-list=../test_lists/qa/functional/llm_function_core.txt \
   --output-dir=/tmp/trtllm-disagg-cancel-stress \
   -s --co -q
 ```
-
-### Manual CI trigger
-
-On a GitHub pull request, ask the CI bot which stress stages are
-available, then trigger the QA stress stage that consumes
-`tests/integration/test_lists/qa/functional/llm_function_stress.txt`:
-
-```text
-/bot help
-/bot run --extra-stage "<QA stress stage that runs llm_function_stress.txt>"
-```
-
-The bot stage name is owned by CI/Jenkins configuration and is not
-declared in this directory.
 
 ### Manual full cancellation/poison run
 

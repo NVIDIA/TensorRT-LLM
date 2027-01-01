@@ -305,7 +305,6 @@
   "unittest/others --ignore=unittest/others/test_cache_transceiver_precheck_config.py": 271.469,
   "unittest/quantization/test_mode.py": 19.402,
   "unittest/quantization/test_nvfp4_plus_format.py": 19.35,
-  "unittest/scaffolding": 75.572,
   "unittest/scripts": 161.354,
   "unittest/serve --ignore=unittest/serve/api/visual_gen": 158.077,
   "unittest/serve/api/visual_gen/": 45.014,
@@ -740,7 +739,6 @@
   "unittest/others/test_cache_transceiver_precheck_config.py": 34.256,
   "unittest/quantization/test_mode.py": 14.935,
   "unittest/quantization/test_nvfp4_plus_format.py": 14.668,
-  "unittest/scaffolding": 74.116,
   "unittest/scripts": 125.713,
   "unittest/serve --ignore=unittest/serve/api/visual_gen": 97.331,
   "unittest/serve/api/visual_gen/": 34.648,
@@ -2298,7 +2296,6 @@
   "unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume": 45.566,
   "unittest/others/test_import_cuda_context.py": 34.835,
   "unittest/others/test_lora_manager.py": 30.325,
-  "unittest/scaffolding": 171.062,
   "unittest/usage/test_e2e_capture.py": 21.412
  },
  "DGX_H100-PyTorch-Post-Merge": {
@@ -2433,8 +2430,7 @@
   "unittest/bindings": 25.818,
   "unittest/kv_cache_manager_v2_tests": 189.911,
   "unittest/kv_cache_manager_v2_tests/test_kv_cache_manager_v2.py::TestSparseResolve::test_colliding_selections_preserve_slots_and_eviction": 0.011,
-  "unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization": 10.932,
-  "unittest/scaffolding/test_trtoai_worker.py": 96.583
+  "unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization": 10.932
  },
  "DGX_H100-PyTorch-Ray": {
   "accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]": 239.153,

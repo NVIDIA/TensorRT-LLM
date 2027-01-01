@@ -85,7 +85,7 @@ BACKEND_ENV = "TLLM_BEAM_SHARED_PREFIX_BACKEND"
 """FlashInfer prefill backend for the prefix call. Default ``fa2``, the kernel
 family the TRTLLM FlashInfer backend pins for paged prefill; ``fa3`` or
 ``auto`` select the Hopper kernels. ``fa4`` runs the prefix through the FlashAttention-4 kernels
-shared with the n-sample library (``shared_prefix_fa4``; SM90, bf16, head size 64 or 128)."""
+shared with the n-sample library (``shared_prefix_fa4``, bf16, head size 64 or 128)."""
 DEFAULT_BACKEND = "fa2"
 FA4_BACKEND = "fa4"
 FUSED_TAIL_ENV = "TLLM_BEAM_SHARED_PREFIX_FUSED_TAIL"
@@ -903,9 +903,13 @@ class BeamSharedPrefixFmha(PhasedFmha):
         if QuantMode(getattr(attn, "quant_mode", 0)).has_kv_cache_quant():
             return False
         if _fa4_requested() and not _fa4_supported(head_dim, torch.bfloat16, None):
+            from .flash_attn4_kernels import FA4_SUPPORTED_SMS
+
+            architectures = ", ".join(f"SM{sm}" for sm in FA4_SUPPORTED_SMS)
             logger.warning(
-                f"{LIB_NAME}: {BACKEND_ENV}={FA4_BACKEND} needs SM90, bf16 and head size 64 or 128 "
-                "with the FlashAttention-4 kernels; the library declines this layer."
+                f"{LIB_NAME}: {BACKEND_ENV}={FA4_BACKEND} requires flash_attn.cute, "
+                f"a GPU with one of [{architectures}], BF16 and head size 64 or 128. "
+                "The library declines this layer."
             )
             return False
         # The module must apply any position embedding itself (it hands the backend none); this

@@ -115,6 +115,28 @@ class Fmha(ABC):
         FMHA selection cache key of a layer that has the library (``FmhaManager``)."""
         return None
 
+    def request_selection_key(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+    ) -> Hashable:
+        """Return request properties that affect selection beyond the shared key.
+
+        The manager calls only overrides. Return immutable host values without
+        retaining tensors or synchronizing the device.
+
+        Args:
+            q: Query or packed QKV rows, shaped [tokens, width].
+            k: Key rows [tokens, width], if separate.
+            v: Value rows [tokens, width], if separate.
+            metadata: Batch and cache metadata for this step.
+            forward_args: Arguments for this attention call.
+        """
+        return None
+
     @classmethod
     def step_stats(cls, kv_cache_manager: object) -> dict[str, int]:
         """Cumulative per-step counters of the steps attended on ``kv_cache_manager``'s cache,

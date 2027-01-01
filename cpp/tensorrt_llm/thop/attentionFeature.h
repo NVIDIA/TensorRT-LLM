@@ -427,6 +427,10 @@ public:
 
     void apply(kernels::MHARunnerParams& rp) const
     {
+        if (mFp8Out && rp.scaleBmm2Ptr == nullptr)
+        {
+            rp.scaleBmm2Ptr = mQuantScale;
+        }
         rp.outputSfPtr = mOutputSf;
         rp.oSfScalePtr = mSfScale;
     }
