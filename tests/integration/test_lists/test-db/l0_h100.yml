@@ -52,6 +52,8 @@ l0_h100:
   - unittest/_torch/modules/test_w4a16_nvfp4_linear.py
   - unittest/_torch/modules/test_lm_head_output_dtype.py
   - unittest/_torch/kernels/fused_ops/test_fp8_static_quant.py
+  # SM90+ min-latency Llama4 MoE kernel; H100 is the cheapest GPU it runs on.
+  - unittest/_torch/kernels/fused_ops/test_llama4_min_latency_moe.py
   # GLM-5.3-Flash on Hopper: mHC tactics (the high split-K and decode-bucket graph tests force
   # SM100 MMA tactics), KDA verification, prefill metadata and the mixed batch on FLA (also
   # under a breakable CUDA graph), GLM-5 graph contracts.

@@ -105,8 +105,8 @@ __global__ void llama4_moe_fc13_swiglu_fp8_kernel(int num_tokens,
 
     // Perform top1 across threads using Warp reduction.
     // We pack logit and expert index into an int so that we can use integer max op for reduction.
-    int best_result
-        = ((int) (__bfloat16_as_short(best_logit) ^ (best_logit < __nv_bfloat16(0.f) ? 0x7fff : 0)) << 16) | best_exp;
+    short const best_bits = __bfloat16_as_short(best_logit);
+    int best_result = ((int) (best_bits ^ (best_bits < 0 ? 0x7fff : 0)) << 16) | best_exp;
 
 #pragma unroll
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
@@ -119,7 +119,9 @@ __global__ void llama4_moe_fc13_swiglu_fp8_kernel(int num_tokens,
 
     // Extract the expert index and score.
     int expert_idx = best_result & 0xffff;
-    float top_logit = __bfloat162float(__short_as_bfloat16(short((best_result >> 16) & 0xffff)));
+    // Undo the magnitude-bit flip applied before the integer max reduction.
+    short const top_key = short(best_result >> 16);
+    float top_logit = __bfloat162float(__short_as_bfloat16(short(top_key ^ (top_key < 0 ? 0x7fff : 0))));
 
     // Select the corresponding expert weight.
     int expert_weight_offset = expert_idx * 2 * INTER_SIZE * HIDDEN_SIZE / VEC_SIZE;
