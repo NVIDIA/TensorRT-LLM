@@ -28,6 +28,7 @@ import org.jenkinsci.plugins.workflow.cps.CpsThread
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
 import org.jsoup.Jsoup
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils as jUtils
+import trtllm.FailureClassifier
 
 def gitlabParamsFromBot = [:]
 if (env.gitlabTriggerPhrase)
@@ -841,6 +842,25 @@ def getMaintenanceStageList(pipeline, testFilter, globalVars, Map targetBranchIn
     echo "Maintenance pipeline: ${maintenancePipeline}. Effective entries: ${config}"
 }
 
+// All worker packages for this commit use the same scripts and test definitions.
+def uploadSlurmDispatcherArchive()
+{
+    def archive = "slurm-dispatcher.tar.gz"
+    try {
+        sh(label: "Archive Slurm dispatcher files", script: """
+            git -C '${LLM_ROOT}' archive --format=tar.gz --prefix=TensorRT-LLM/src/ "\$gitlabCommit" -- \\
+                jenkins/scripts jenkins/config jenkins/ci_versions.properties \\
+                tests/integration/test_lists tests/integration/defs/conftest.py \\
+                'tests/integration/defs/.test_durations*' tests/integration/defs/perf/_model_paths.py \\
+                tests/scripts/perf-sanity tests/test_common > '${archive}'
+        """)
+        trtllm_utils.uploadArtifacts(archive, trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/"), "aws")
+    } catch (Exception e) {
+        if (FailureClassifier.hasInterruption(e)) throw e
+        echo "WARNING: Could not publish ${archive}. Dispatchers can use the full package. ${e.message}"
+    }
+}
+
 def preparation(pipeline, testFilter, globalVars)
 {
     def image = BUILDPACK_SCM_IMAGE
@@ -889,6 +909,9 @@ def preparation(pipeline, testFilter, globalVars)
             } catch (Exception e) {
                 pipeline.echo "Upload Build Info failed: ${e.toString()}"
             }
+            if (runMode != "release_check") {
+                uploadSlurmDispatcherArchive()
+            }
         }
         stage("Get Target Branch Snapshot") {
             targetBranchInfo = getTargetBranchInfo(globalVars)
@@ -926,7 +949,6 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/.git/*",
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
-                    "*/examples/scaffolding/contrib/mcp/weather/weather.py",
                     // Grafana's log datasource identifier and the config key that names it.
                     "*/examples/serve/grafana/README.md",
                     "*/examples/serve/grafana/dashboard.py",
@@ -2152,16 +2174,13 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
         "PyTorch": [
             prefixes: [
                 "tensorrt_llm/_torch/",
-                "tensorrt_llm/scaffolding/",
                 "tests/unittest/_torch/",
-                "tests/unittest/scaffolding/",
                 "tests/unittest/llmapi/test_llm_pytorch",
                 "tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py",
                 "tests/integration/defs/accuracy/test_llm_api_pytorch.py",
                 "tests/integration/defs/disaggregated/",
                 "examples/disaggregated",
                 "examples/pytorch/",
-                "examples/scaffolding/",
                 "docs/",
             ],
         ],

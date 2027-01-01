@@ -1532,10 +1532,65 @@ class CUDAGraphRunner:
             sliced_static_tensors["position_ids"] = self.shared_static_tensors[
                 "position_ids"][:, :, :num_tokens_for_capture]
             if "mrope_delta_read_seq_slots" in initial_inputs:
+                num_slots = batch_size * self.max_beam_width
+                static_slots = self.shared_static_tensors[
+                    "mrope_delta_read_seq_slots"][:num_slots]
                 sliced_static_tensors[
-                    "mrope_delta_read_seq_slots"] = self.shared_static_tensors[
-                        "mrope_delta_read_seq_slots"][:batch_size *
-                                                      self.max_beam_width]
+                    "mrope_delta_read_seq_slots"] = static_slots
+                mrope_slots = initial_inputs["mrope_delta_read_seq_slots"]
+                if mrope_slots is not None:
+                    actual_slots = mrope_slots.shape[0]
+                    if actual_slots > num_slots:
+                        raise ValueError(
+                            f"capture() got {actual_slots} "
+                            f"mrope_delta_read_seq_slots for key {key}, "
+                            f"exceeding capture size {num_slots}.")
+                    if mrope_slots.data_ptr() != static_slots.data_ptr():
+                        static_slots[:actual_slots].copy_(mrope_slots,
+                                                          non_blocking=True)
+                    if actual_slots < num_slots:
+                        static_slots[actual_slots:].fill_(
+                            self.config.num_seq_slots)
+                    self._mrope_dummy_rows = None
+                else:
+                    self._fill_mrope_dummy_slots(
+                        self.
+                        shared_static_tensors["mrope_delta_read_seq_slots"],
+                        num_slots, self.config.num_seq_slots)
+
+        # Populate static token inputs from initial_inputs so capture warmup
+        # reads this batch instead of stale values from an earlier replay.
+        input_ids = initial_inputs.get("input_ids")
+        static_input_ids = sliced_static_tensors["input_ids"]
+        if input_ids is not None:
+            actual_tokens = input_ids.shape[0]
+            if actual_tokens > num_tokens_for_capture:
+                raise ValueError(
+                    f"capture() got {actual_tokens} input_ids for key {key}, "
+                    f"exceeding capture size {num_tokens_for_capture}.")
+            if input_ids.data_ptr() != static_input_ids.data_ptr():
+                static_input_ids[:actual_tokens].copy_(input_ids,
+                                                       non_blocking=True)
+            if actual_tokens < num_tokens_for_capture:
+                static_input_ids[actual_tokens:].fill_(1)
+
+        position_ids = initial_inputs.get("position_ids")
+        static_position_ids = sliced_static_tensors["position_ids"]
+        if position_ids is not None:
+            if (position_ids.ndim != static_position_ids.ndim
+                    or position_ids.shape[:-1] != static_position_ids.shape[:-1]
+                    or position_ids.shape[-1] > num_tokens_for_capture):
+                raise ValueError(
+                    f"capture() got position_ids of shape "
+                    f"{tuple(position_ids.shape)} for key {key}, expected "
+                    f"leading dims {tuple(static_position_ids.shape[:-1])} and "
+                    f"at most {num_tokens_for_capture} tokens.")
+            actual_pos = position_ids.shape[-1]
+            if position_ids.data_ptr() != static_position_ids.data_ptr():
+                static_position_ids[..., :actual_pos].copy_(position_ids,
+                                                            non_blocking=True)
+            if actual_pos < num_tokens_for_capture:
+                static_position_ids[..., actual_pos:].zero_()
 
         capture_inputs = initial_inputs.copy()
         capture_inputs.update(sliced_static_tensors)

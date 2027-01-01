@@ -4543,10 +4543,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             return False
 
         use_paged_context_fmha = (
-            metadata.runtime_features.chunked_prefill
-            or metadata.runtime_features.cache_reuse
-            or metadata.runtime_features.has_speculative_draft_tokens
-        ) if metadata.runtime_features else False
+            metadata.kv_cache_manager is not None
+            and metadata.runtime_features is not None
+            and (metadata.runtime_features.chunked_prefill
+                 or metadata.runtime_features.cache_reuse
+                 or metadata.runtime_features.has_speculative_draft_tokens))
 
         return self._is_nvfp4_output_kernel_available(
             tokens_per_block=metadata.tokens_per_block,

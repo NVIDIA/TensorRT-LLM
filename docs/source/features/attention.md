@@ -64,6 +64,45 @@ Batches with nearly equal lengths keep the default number.
 - The setting changes the order of floating-point additions. Thus, the generated text can differ from the text without the setting.
 - The setting is off by default.
 
+### BF16 FlashAttention-4 for vision context
+
+TensorRT LLM can use FlashAttention-4 (FA4) for eager, full vision attention on SM103 GPUs,
+including B300 and GB300. Validation covers B300. Use the FA4, QuACK and CUTLASS DSL
+versions in [requirements.txt](source:requirements.txt).
+
+The vision encoder must use the `TRTLLM` attention backend.
+For Qwen3-VL, `multimodal_config.encoder_attention_backend["vision"]` overrides
+`attn_backend` for images and videos. Qwen3-VL uses `attn_backend` when you omit this entry.
+See [encoder attention backends](multi-modality.md#encoder-attention-backends).
+
+Each encoder rank must have 16 query heads and 16 KV heads with head dimension 72.
+For example, tensor parallelism (TP) across two ranks splits a 16-head Qwen3-VL
+encoder into eight heads per rank. FA4 skips these layers.
+With the default encoder layout, `enable_attention_dp=True` keeps all 16 heads on each rank.
+To configure the encoder independently, set `multimodal_config.encoder_data_parallel_size`
+to the number of replicas. Each replica uses `tensor_parallel_size / encoder_data_parallel_size` ranks.
+Set both sizes to 2 for a complete encoder on each rank at TP2.
+See [multimodal encoder parallelism](parallel-strategy.md#multimodal-encoders) for restrictions.
+
+Set the following variable before you start the process.
+
+```bash
+export TLLM_FMHA_LIBS=+flash_attn4_context
+```
+
+The `+` gives FA4 priority and keeps the other configured libraries as fallbacks.
+FA4 accepts packed or separate BF16 Q, K and V and writes BF16 output.
+FA4 uses one dense call per layer for equal-length segments and one variable-length call per layer for mixed lengths.
+For mixed lengths, FA4 reuses the encoder's GPU offsets when available.
+Otherwise, it computes the offsets once per batch and shares them across layers.
+
+KV caching, generation, CUDA graphs, a local attention window and requests
+for softmax statistics use other libraries.
+
+To verify selection, set `TLLM_LOG_LEVEL=INFO` before startup.
+Check the log for `FMHA layer <index>: FlashAttn4ContextFmha serves`.
+The log level does not affect selection. A layer can also report a fallback.
+
 ## Implement a New Attention Backend
 
 You can implement a new attention backend to integrate other attention libraries.

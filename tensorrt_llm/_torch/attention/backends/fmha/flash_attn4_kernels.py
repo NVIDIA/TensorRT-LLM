@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention-4 (CuTe DSL) generation kernels on SM90 and SM100, shared by the FA4 FMHA libraries.
+"""FlashAttention-4 (CuTe DSL) helpers for vision context and generation.
 
-``flash_attn4_generation`` (decode and linear speculative verification) and the shared-prefix
-attention of ``shared_prefix_fa4`` / ``sampling_shared_prefix`` both use:
+``flash_attn4_context``, ``flash_attn4_generation`` and ``shared_prefix_fa4`` use
+``fa4_arch_supported`` to check GPU support. They use ``fa4_forward`` to load the forward
+kernel. The loader returns None if it cannot import ``flash_attn.cute``.
 
-* ``fa4_forward``: FA4's forward, or None when ``flash_attn.cute`` cannot be imported;
+Generation and shared-prefix attention also use the following paged KV helpers.
+
 * ``rope_write_kv_paged`` / ``write_kv_paged``: the step's RoPE and its K/V written into the paged
   pool at ``kv_len - q_len + j``, in one launch (``fused_rope_supported`` says which rotary
   embeddings it reproduces);
@@ -55,28 +57,44 @@ FA4_NUM_THREADS = 256
 """FA4 SM90 tile for generation rows. With GQA packing a row holds ``q_len * heads_per_kv_head``
 query rows, usually far fewer than 128, so a 64-row tile pads less than the default 128-row one."""
 
-FA4_SUPPORTED_SMS = (90, 100)
-"""Compute capabilities (major * 10 + minor) the FA4 libraries run on: Hopper and Blackwell."""
+FA4_SUPPORTED_SMS = (90, 100, 103)
+"""Compute capabilities (major * 10 + minor) for FA4 generation and shared prefix."""
 
 
 @functools.lru_cache(maxsize=8)
-def _fa4_sm(device_index: Optional[int]) -> int:
+def _fa4_sm_for_index(device_index: int) -> int:
     major, minor = torch.cuda.get_device_capability(device_index)
     return major * 10 + minor
 
 
-def fa4_arch_supported(device=None) -> bool:
-    """Whether the GPU is one the FA4 libraries run on (``FA4_SUPPORTED_SMS``)."""
+def _fa4_sm(device_index: int | None) -> int:
+    # Resolve an implicit device before the cache lookup when one worker switches GPUs.
+    return _fa4_sm_for_index(torch.cuda.current_device() if device_index is None else device_index)
+
+
+def fa4_arch_supported(
+    device: torch.device | str | int | None = None,
+    *,
+    supported_sms: tuple[int, ...] = FA4_SUPPORTED_SMS,
+) -> bool:
+    """Check whether the GPU architecture supports the requested FA4 path.
+
+    Args:
+        device: CUDA device to check. An omitted device or index selects the current GPU.
+        supported_sms: Compute capabilities as ``major * 10 + minor``. The default
+            ``FA4_SUPPORTED_SMS`` covers generation and shared-prefix attention.
+            Vision context passes ``(103,)``.
+    """
     if not torch.cuda.is_available():
         return False
     index = torch.device(device).index if device is not None else None
-    return _fa4_sm(index) in FA4_SUPPORTED_SMS
+    return _fa4_sm(index) in supported_sms
 
 
 def fa4_generation_options(device=None) -> dict:
     """Tile and thread options of the FA4 calls over generation rows.
 
-    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 takes FA4's own defaults (128-row tile,
+    SM90 uses the 64-row tile of ``FA4_TILE_MN``. SM100 and SM103 use FA4's defaults (128-row tile,
     two Q stages, a warp-specialized kernel that sets its own thread count).
     """
     index = torch.device(device).index if device is not None else None
