@@ -682,10 +682,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
 
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (mNeverResumed)
     {
         if (optionalReuseGroups && optionalReuseEndpoints)
@@ -1003,7 +1000,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
 
             CacheLevel const sourceLevel = lock->page()->cacheLevel;
             storageMgr.waitForPageIo(*lock->page());
-            mDeferredCopySourceFailed = mDeferredCopySourceFailed || lock->page()->ioFailed;
+            TLLM_CHECK_DEBUG(!lock->page()->ioFailed);
             storageMgr.copySlotData(lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
             if ((!mManager->lifeCycles().isSsm(lcIdx)) && (recordManagerStats || recordRequestStats))
             {
@@ -1123,10 +1120,7 @@ bool KvCache::prefetch(CacheLevel target, int64_t* blocksMigrated)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (blocksMigrated != nullptr)
     {
         *blocksMigrated = 0;
@@ -1192,22 +1186,18 @@ bool KvCache::prefetch(CacheLevel target, int64_t* blocksMigrated)
     return true;
 }
 
-DiskReadStatus KvCache::pollDiskReads(bool wait) const
+DiskIoStatus KvCache::pollDiskReads(bool wait) const
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
+    if (mStatus == Status::CLOSED || mRollbackError)
     {
-        return DiskReadStatus::kFailed;
+        return DiskIoStatus::kFailed;
     }
     auto& storageMgr = mManager->storage();
     if (!storageMgr.hasDiskLevel())
     {
-        return DiskReadStatus::kOk;
-    }
-    if (mDeferredCopySourceFailed)
-    {
-        return DiskReadStatus::kFailed;
+        return DiskIoStatus::kOk;
     }
     std::vector<SharedPtr<Page>> pages;
     for (auto const& activePage : _activePages())
@@ -1217,13 +1207,22 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
             pages.push_back(std::move(page));
         }
     }
-    bool pending = false;
+    // Check for any already-failed page before waiting so wait=true returns kFailed immediately.
     for (auto const& page : pages)
     {
         if (page->ioFailed)
         {
-            return DiskReadStatus::kFailed;
+            return DiskIoStatus::kFailed;
         }
+        if (page->diskIoTicket && page->diskIoTicket->query() == DiskIoStatus::kFailed)
+        {
+            storageMgr.waitForPageIo(*page);
+            return DiskIoStatus::kFailed;
+        }
+    }
+    bool pending = false;
+    for (auto const& page : pages)
+    {
         auto const& ticket = page->diskIoTicket;
         if (!ticket)
         {
@@ -1236,12 +1235,12 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
                 promoteBackgroundDiskWrites(*bgWrite);
             }
         }
-        DiskReadStatus const status = wait ? ticket->wait() : ticket->query();
-        if (status == DiskReadStatus::kPending)
+        DiskIoStatus const status = wait ? ticket->wait() : ticket->query();
+        if (status == DiskIoStatus::kPending)
         {
             pending = true;
         }
-        else if (status == DiskReadStatus::kOk)
+        else if (status == DiskIoStatus::kOk)
         {
             page->diskIoTicket.reset();
             page->diskBackgroundWrite.reset();
@@ -1249,17 +1248,17 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
         else
         {
             storageMgr.waitForPageIo(*page);
-            return DiskReadStatus::kFailed;
+            return DiskIoStatus::kFailed;
         }
     }
     if (pending)
     {
-        return DiskReadStatus::kPending;
+        return DiskIoStatus::kPending;
     }
     storageMgr.reapDiskIo();
     bool const anyFailed
         = std::any_of(pages.begin(), pages.end(), [](SharedPtr<Page> const& page) { return page->ioFailed; });
-    return anyFailed ? DiskReadStatus::kFailed : DiskReadStatus::kOk;
+    return anyFailed ? DiskIoStatus::kFailed : DiskIoStatus::kOk;
 }
 
 void KvCache::suspend()
@@ -1271,10 +1270,7 @@ void KvCache::suspend()
         throw LogicError("A KvCache in a Batch cannot be suspended; remove it from the Batch first");
     }
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     mOptionalCandidates.clear();
     TLLM_CHECK_DEBUG(_checkSanity());
@@ -1844,7 +1840,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
     auto& storageMgr = mManager->storage();
     // Never publish a page whose disk transfer failed into the radix tree.
     storageMgr.waitForPageIo(*srcPage);
-    if (srcPage->ioFailed || mDeferredCopySourceFailed)
+    if (srcPage->ioFailed)
     {
         return nullptr;
     }
@@ -1879,7 +1875,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         try
         {
             storageMgr.copySlotData(lcIdx, lvl, srcPage->cacheLevel, newSlot.slotId(), srcPage->slotId(), stream,
-                storageMgr.cacheTier(lvl) == CacheTier::DISK ? &copyTicket : nullptr);
+                storageMgr.unfencedDiskIo() && storageMgr.cacheTier(lvl) == CacheTier::DISK ? &copyTicket : nullptr);
         }
         catch (RemoteMemError const&)
         {
@@ -1891,7 +1887,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
             releaseNewSlot();
             throw;
         }
-        if (copyTicket && copyTicket->wait() != DiskReadStatus::kOk)
+        if (copyTicket && copyTicket->wait() != DiskIoStatus::kOk)
         {
             storageMgr.recordDiskFailure();
             releaseNewSlot();
@@ -2124,10 +2120,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (mStatus == Status::UNMATERIALIZED)
     {
         throw LogicError("Cannot resize while cache memory is released");
@@ -2346,7 +2339,6 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             TypedVec<LifeCycleId, SlotCount> allocCounts(numLc);
             for (LifeCycleId lc{0}; lc < numLc; ++lc)
                 allocCounts[lc] = std::max(SlotCount{0}, netAllocCounts[lc]);
-            std::exception_ptr rollbackDiskError;
             try
             {
                 MigrationRecorder const migrationRecorder
@@ -2364,18 +2356,14 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 _recoverExcessScratchSlots(excessScratchSlots);
                 try
                 {
-                    auto markRollbackFailed = FuncGuard([this]() { mRollbackFailed = true; });
                     _lockHeldBlocks(backupHolders);
-                    markRollbackFailed.cancel();
                 }
-                catch (DiskIoError const&)
+                catch (...)
                 {
-                    rollbackDiskError = std::current_exception();
+                    mRollbackError = std::current_exception();
+                    throw;
                 }
-                if (!rollbackDiskError)
-                {
-                    return false;
-                }
+                return false;
             }
             catch (...)
             {
@@ -2383,19 +2371,14 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 _recoverExcessScratchSlots(excessScratchSlots);
                 try
                 {
-                    auto markRollbackFailed = FuncGuard([this]() { mRollbackFailed = true; });
                     _lockHeldBlocks(backupHolders);
-                    markRollbackFailed.cancel();
                 }
-                catch (DiskIoError const&)
+                catch (...)
                 {
-                    // Preserve the original failure from newGpuSlots; mRollbackFailed marks the cache unusable.
+                    // Preserve the original failure from newGpuSlots; mRollbackError marks the cache unusable.
+                    mRollbackError = std::current_exception();
                 }
                 throw;
-            }
-            if (rollbackDiskError)
-            {
-                std::rethrow_exception(rollbackDiskError);
             }
         }
         else
@@ -2654,10 +2637,7 @@ void KvCache::setBeamWidth(BeamIndex beamWidth)
         throw LogicError("Cannot change beam_width while cache memory is released");
     }
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (mManager->enablePartialCommit())
         throw AssertionError("beam_width changes are not supported with partial commit");
 
@@ -2979,13 +2959,6 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
     TLLM_CHECK_DEBUG(ord == mNumCommittedBlocks);
 
-    if (mDeferredCopySourceFailed)
-    {
-        mCommitState = CommitState::USER_STOP;
-        _onStopCommitting();
-        return;
-    }
-
     auto& sb = mBlocks.at(BlockOrdinal{ord});
 
     // Build token block — always slice up to tokens_per_block; is_full tells us
@@ -3022,7 +2995,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             {
                 continue;
             }
-            if (page->diskIoTicket && page->diskIoTicket->query() == DiskReadStatus::kFailed)
+            if (page->diskIoTicket && page->diskIoTicket->query() == DiskIoStatus::kFailed)
             {
                 storageMgr.waitForPageIo(*page);
             }
@@ -3282,10 +3255,7 @@ void KvCache::commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     KVCM2_API_GUARD();
     TLLM_CHECK(isActive());
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (!ssmFromPending)
     {
         _commit(tokens, isEnd, /*ssmFromPending=*/false);
@@ -3423,8 +3393,7 @@ void KvCache::stopCommitting()
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
 
     int tokensLeft = static_cast<int>(mCommittedTokens.size()) - mNumCommittedBlocks * mTokensPerBlock;
-    if (tokensLeft > 0 && mManager->enablePartialCommit() && !mDeferredCopySourceFailed && !mRollbackFailed
-        && !mNeverResumed)
+    if (tokensLeft > 0 && mManager->enablePartialCommit() && !mRollbackError && !mNeverResumed)
     {
         TLLM_CHECK_DEBUG(BlockOrdinal{mNumCommittedBlocks} < mBlocks.size());
         auto scope = recordEventScope();
@@ -3448,10 +3417,7 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
-    if (mRollbackFailed)
-    {
-        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
-    }
+    _throwIfRollbackFailed();
     if (!isActive())
         throw LogicError("acquire_ssm_snapshot_slot() requires an active KV cache");
     if (mPendingSsmSnapshot.has_value())
@@ -4090,7 +4056,7 @@ bool KvCache::_checkSanity() const
 {
     if (mStatus == Status::CLOSED)
         return numBlocks() == BlockOrdinal{0};
-    if (mRollbackFailed)
+    if (mRollbackError)
         return true;
 
     TLLM_CHECK_DEBUG(numCommittedTokens() <= mHistoryLength && mHistoryLength <= mCapacity);

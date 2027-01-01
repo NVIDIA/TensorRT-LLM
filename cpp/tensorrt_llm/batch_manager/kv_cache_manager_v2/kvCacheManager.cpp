@@ -1140,7 +1140,7 @@ bool KvCacheManager::hasDiskResidentPrefix(ReuseScope reuseScope, TokenSpan inpu
     {
         return page != nullptr
             && (mStorage->cacheTier(page->cacheLevel) == CacheTier::DISK
-                || (page->diskIoTicket && page->diskIoTicket->query() == DiskReadStatus::kPending));
+                || (page->diskIoTicket && page->diskIoTicket->query() == DiskIoStatus::kPending));
     };
     LifeCycleId const numLc = mStorage->numLifeCycles();
     auto const& lcs = lifeCycles();

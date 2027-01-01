@@ -114,21 +114,21 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
-    //! Open the disk pool backing file with O_DIRECT when the slot size aligns to kDirectIoAlignment and the
-    //! filesystem supports it. Falls back to buffered I/O otherwise.
+    //! Open the disk pool backing file with O_DIRECT when the filesystem supports it. Also pads every default-codec
+    //! cold page up to a multiple of kDirectIoAlignment (4 KiB); falls back to buffered I/O if O_DIRECT is rejected.
     bool directIo = false;
 
     //! Fraction of host tier slots in [0, 1) that maintainHostReserve() keeps free by writing coldest host pages to
-    //! disk. Requires numIoThreads > 0; zero disables reserve writes.
+    //! disk. Requires numIoThreads > 0 and unfencedDiskIo; zero disables reserve writes.
     float hostReserveFraction = 0.0F;
 
-    //! Maximum queued disk-write bytes that maintainHostReserve() stays within. Excess shortfall defers to a later
-    //! call instead of dropping pages.
+    //! Process-wide queued disk-write byte cap (compared against pendingDiskWriteBytes()) that maintainHostReserve()
+    //! stays within. Excess shortfall defers to a later call instead of dropping pages.
     size_t maxPendingWriteBytes = size_t{8} << 30;
 
-    //! Keep disk transfers fenced and release freed slots immediately with their ready event. Enable for lock-step
-    //! ranks (TP without attention DP, PP, CP) to prevent eviction divergence.
-    bool lockStepDiskIo = false;
+    //! Use unfenced disk transfers, ticket-tracked deferred slot releases, and rank-local page detachment on disk
+    //! I/O failure. Keep false on lock-step ranks (TP without attention DP, PP, CP) to prevent eviction divergence.
+    bool unfencedDiskIo = false;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {

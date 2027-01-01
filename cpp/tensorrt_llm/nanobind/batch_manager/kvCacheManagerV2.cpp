@@ -1034,10 +1034,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("REMOTE", kv::CacheTier::REMOTE)
         .export_values();
 
-    nb::enum_<kv::DiskReadStatus>(m, "DiskReadStatus")
-        .value("PENDING", kv::DiskReadStatus::kPending)
-        .value("OK", kv::DiskReadStatus::kOk)
-        .value("FAILED", kv::DiskReadStatus::kFailed);
+    nb::enum_<kv::DiskIoStatus>(m, "DiskReadStatus")
+        .value("PENDING", kv::DiskIoStatus::kPending)
+        .value("OK", kv::DiskIoStatus::kOk)
+        .value("FAILED", kv::DiskIoStatus::kFailed);
 
     nb::class_<kv::DiskIoStats>(m, "DiskIoStats")
         .def(nb::init<>())
@@ -1855,7 +1855,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("write_through") = false, nb::arg("protected_copy_fraction") = 1.0F, nb::arg("direct_io") = false,
             nb::arg("host_reserve_fraction") = 0.0F,
             nb::arg("max_pending_write_bytes") = kv::DiskCacheTierConfig{}.maxPendingWriteBytes,
-            nb::arg("lock_step_disk_io") = false)
+            nb::arg("unfenced_disk_io") = false)
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
@@ -1865,7 +1865,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("direct_io", &kv::DiskCacheTierConfig::directIo)
         .def_rw("host_reserve_fraction", &kv::DiskCacheTierConfig::hostReserveFraction)
         .def_rw("max_pending_write_bytes", &kv::DiskCacheTierConfig::maxPendingWriteBytes)
-        .def_rw("lock_step_disk_io", &kv::DiskCacheTierConfig::lockStepDiskIo)
+        .def_rw("unfenced_disk_io", &kv::DiskCacheTierConfig::unfencedDiskIo)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 

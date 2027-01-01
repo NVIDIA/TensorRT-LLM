@@ -55,6 +55,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskIoError,
         DiskIoStats,
         DiskReadStatus,
         GpuCacheTierConfig,
@@ -122,6 +123,7 @@ else:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskIoError,
         DiskIoStats,
         DiskReadStatus,
         GpuCacheTierConfig,
@@ -12328,6 +12330,58 @@ class TestCachedTokensByTier(TestKVCacheManagerV2):
 
 
 @pytest.mark.cpu_only
+class TestDiskTierConfig(unittest.TestCase):
+    """Verify DiskCacheTierConfig defaults and validation without a GPU."""
+
+    def test_config_defaults_and_validation(self) -> None:
+        config = DiskCacheTierConfig(quota=1 << 20, path="/tmp")
+        self.assertEqual(config.num_io_threads, 0)
+        self.assertFalse(config.keep_copy_after_restore)
+        self.assertFalse(config.write_through)
+        self.assertAlmostEqual(config.protected_copy_fraction, 1.0)
+        self.assertFalse(config.direct_io)
+        self.assertAlmostEqual(config.host_reserve_fraction, 0.0)
+        self.assertEqual(config.max_pending_write_bytes, 8 << 30)
+        self.assertFalse(config.unfenced_disk_io)
+        config.validate()
+
+        config.host_reserve_fraction = 0.1
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.num_io_threads = 4
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.unfenced_disk_io = True
+        config.validate()
+        config.max_pending_write_bytes = 0
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.max_pending_write_bytes = 8 << 30
+        for bad in (-0.1, 1.0, 1.5, float("nan")):
+            config.host_reserve_fraction = bad
+            with self.assertRaises(ValueError):
+                config.validate()
+        config.host_reserve_fraction = 0.0
+        for bad in (-0.1, 1.5, float("nan")):
+            config.protected_copy_fraction = bad
+            with self.assertRaises(ValueError):
+                config.validate()
+        config.protected_copy_fraction = 1.0
+
+        mixed = KVCacheManagerConfig(
+            tokens_per_block=4,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=1 << 20),
+                DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=True),
+                DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=False),
+            ],
+            layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
+        )
+        with self.assertRaises(AssertionError):
+            mixed.validate()
+
+
+@pytest.mark.cpu_only
 class TestBlockKeyHashing(unittest.TestCase):
     """Verify blockchain keys are bit-identical to the per-token reference (no GPU needed)."""
 
@@ -12954,11 +13008,33 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
     DISK_LEVEL = CacheLevel(2)
     TOKENS_PER_BLOCK = 4
 
+    @contextmanager
+    def _paused_disk_io(self, timeout_s: float = 10.0) -> Iterator[None]:
+        timed_out = False
+
+        def unpause_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            _introspection.set_disk_io_paused_for_testing(False)
+
+        watchdog = threading.Timer(timeout_s, unpause_on_timeout)
+        watchdog.daemon = True
+        _introspection.set_disk_io_paused_for_testing(True)
+        watchdog.start()
+        try:
+            yield
+        finally:
+            watchdog.cancel()
+            _introspection.set_disk_io_paused_for_testing(False)
+            watchdog.join(timeout=1.0)
+        self.assertFalse(timed_out, "paused disk I/O watchdog timed out")
+
     def _prepare_disk(self, **disk_options: object) -> None:
         self.disk_tier_options = {
             "num_io_threads": 4,
             "keep_copy_after_restore": True,
             "direct_io": True,
+            "unfenced_disk_io": True,
             **disk_options,
         }
         self.prepare(
@@ -13008,56 +13084,24 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
             self._commit(stream, filler)
         self.fail("the prefix never reached the disk tier")
 
-    def test_config_defaults_and_validation(self) -> None:
-        config = DiskCacheTierConfig(quota=1 << 20, path="/tmp")
-        self.assertEqual(config.num_io_threads, 0)
-        self.assertFalse(config.keep_copy_after_restore)
-        self.assertFalse(config.write_through)
-        self.assertAlmostEqual(config.protected_copy_fraction, 1.0)
-        self.assertFalse(config.direct_io)
-        self.assertAlmostEqual(config.host_reserve_fraction, 0.0)
-        self.assertEqual(config.max_pending_write_bytes, 8 << 30)
-        self.assertFalse(config.lock_step_disk_io)
-        config.validate()
-
-        config.host_reserve_fraction = 0.1
-        with self.assertRaises(ValueError):
-            config.validate()
-        config.num_io_threads = 4
-        config.validate()
-        config.lock_step_disk_io = True
-        with self.assertRaises(ValueError):
-            config.validate()
-        config.lock_step_disk_io = False
-        for bad in (-0.1, 1.0, 1.5, float("nan")):
-            config.host_reserve_fraction = bad
-            with self.assertRaises(ValueError):
-                config.validate()
-        config.host_reserve_fraction = 0.0
-        for bad in (-0.1, 1.5, float("nan")):
-            config.protected_copy_fraction = bad
-            with self.assertRaises(ValueError):
-                config.validate()
-
     def test_async_prefetch_poll_disk_reads_and_has_disk_resident_prefix(self) -> None:
         self._prepare_disk()
         self.assertTrue(_introspection.async_disk_io_enabled())
         prompt = [self.next_token() for _ in range(64)]
+        prompt_reuse = [self.next_token() for _ in range(64)]
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
             self._push_prefix_to_disk(stream, prompt)
+            self._push_prefix_to_disk(stream, prompt_reuse)
             self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
             reader = self.manager.create_kv_cache(input_tokens=prompt)
             try:
                 num_reused = reader.num_committed_tokens
                 self.assertGreater(num_reused, 0)
-                _introspection.set_disk_io_paused_for_testing(True)
-                try:
+                with self._paused_disk_io():
                     self.assertTrue(reader.prefetch(self.HOST_LEVEL))
                     self.assertEqual(reader.poll_disk_reads(), DiskReadStatus.PENDING)
                     self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
-                finally:
-                    _introspection.set_disk_io_paused_for_testing(False)
                 self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.OK)
                 self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
                 counts, _ = _introspection.active_page_stats(reader)
@@ -13066,6 +13110,19 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 self.assertEqual(reader.num_committed_tokens, num_reused)
             finally:
                 reader.close()
+
+            self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt_reuse))
+            prefetch_cache, migrated = self.manager.start_prefetch_reuse(
+                input_tokens=prompt_reuse, target_level=self.HOST_LEVEL
+            )
+            self.assertIsNotNone(prefetch_cache)
+            assert prefetch_cache is not None
+            try:
+                self.assertGreater(migrated, 0)
+                self.assertEqual(prefetch_cache.poll_disk_reads(wait=True), DiskReadStatus.OK)
+                self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt_reuse))
+            finally:
+                prefetch_cache.close()
         s.take_finish_event().synchronize()
         stats = self.manager.get_and_reset_disk_io_stats()
         self.assertIsInstance(stats, DiskIoStats)
@@ -13101,6 +13158,7 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
 
     def test_failed_read_drops_blocks_from_reuse_and_records_errors(self) -> None:
         self._prepare_disk()
+        self.assertEqual(self.manager.disk_failure_count, 0)
         prompt = [self.next_token() for _ in range(64)]
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
@@ -13112,6 +13170,9 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                     self.assertGreater(reader.num_committed_tokens, 0)
                     self.assertTrue(reader.prefetch(self.HOST_LEVEL))
                     self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.FAILED)
+                    with self.assertRaises(DiskIoError):
+                        reader.resume(stream)
+                    self.assertEqual(self.manager.disk_failure_count, 1)
                 finally:
                     reader.close()
             finally:
@@ -13126,6 +13187,52 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
         stats = self.manager.get_and_reset_disk_io_stats()
         self.assertGreater(stats.failed_pages, 0)
         self.assertGreater(stats.read_errors, 0)
+
+    def test_has_disk_resident_prefix_vswa_and_ssm(self) -> None:
+        disk_path = next(
+            p for p in ("/workspace/", "/tmp/nvidia-mps/", "/tmp") if os.path.exists(p)
+        )
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=self.TOKENS_PER_BLOCK,
+                cache_tiers=[
+                    GpuCacheTierConfig(quota=8 << 20),
+                    HostCacheTierConfig(quota=8 << 20),
+                    DiskCacheTierConfig(
+                        quota=64 << 20,
+                        path=disk_path,
+                        num_io_threads=4,
+                        unfenced_disk_io=True,
+                    ),
+                ],
+                layers=[
+                    AttentionLayerConfig(
+                        layer_id=LayerId(0),
+                        buffers=[BufferConfig("key", 4096), BufferConfig("value", 4096)],
+                        sliding_window_size=4,
+                        num_sink_tokens=4,
+                    ),
+                    SsmLayerConfig(
+                        layer_id=LayerId(1),
+                        buffers=[BufferConfig("ssm_state", 4096)],
+                    ),
+                ],
+                commit_min_snapshot=True,
+            )
+        )
+        prompt = [self.next_token() for _ in range(16)]
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self._push_prefix_to_disk(stream, prompt)
+            self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+            reader = self.manager.create_kv_cache(input_tokens=prompt)
+            try:
+                self.assertTrue(reader.prefetch(self.HOST_LEVEL))
+                self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.OK)
+                self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+            finally:
+                reader.close()
+        s.take_finish_event().synchronize()
 
     def test_maintain_host_reserve_evicts_to_disk_and_keeps_reuse_intact(self) -> None:
         reserve_fraction = 0.25

@@ -1415,7 +1415,7 @@ std::unique_ptr<CacheLevelStorage> createCacheLevelStorage(CacheTierConfig const
             }
             else if constexpr (std::is_same_v<T, DiskCacheTierConfig>)
             {
-                return std::make_unique<DiskCacheLevelStorage>(slotDescList, slotCountList, cfg.path);
+                return std::make_unique<DiskCacheLevelStorage>(slotDescList, slotCountList, cfg.path, cfg.directIo);
             }
             else
             {

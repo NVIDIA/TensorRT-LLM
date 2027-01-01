@@ -74,7 +74,7 @@ Page::~Page()
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
                 resetSlot();
-                if (manager->lockStepDiskIo())
+                if (!manager->unfencedDiskIo())
                 {
                     diskIoTicket.reset();
                     diskBackgroundWrite.reset();
@@ -86,9 +86,9 @@ Page::~Page()
                     auto holdTicket = std::move(diskIoTicket);
                     auto bgWrite = diskBackgroundWrite.lock();
                     diskBackgroundWrite.reset();
-                    if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+                    if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskIoStatus::kPending)
                     {
-                        if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
+                        if (holdTicket && holdTicket->query() == DiskIoStatus::kPending
                             && holdTicket != pendingWriteOutTicket)
                         {
                             if (bgWrite)
@@ -762,14 +762,18 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     { kvCache._recordDroppedPages(pages, cacheLevel); };
     if (!pages.empty())
     {
-        storeMgr->waitForPageIo(pages);
-        for (auto const& page : pages)
+        auto const throwIfAnyDiskPageFailed = [](std::vector<SharedPtr<Page>> const& candidatePages)
         {
-            if (page->ioFailed)
+            size_t const numFailed = static_cast<size_t>(std::count_if(candidatePages.begin(), candidatePages.end(),
+                [](SharedPtr<Page> const& page) { return page->ioFailed; }));
+            if (numFailed > 0)
             {
-                throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+                throw DiskIoError("Disk transfer failed for " + std::to_string(numFailed)
+                    + " KV cache page(s); refusing to resume with corrupted KV data");
             }
-        }
+        };
+        storeMgr->waitForPageIo(pages);
+        throwIfAnyDiskPageFailed(pages);
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
@@ -786,13 +790,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
                 pages.begin(), pages.end(), [](SharedPtr<Page> const& p) { return p->diskIoTicket != nullptr; }))
         {
             storeMgr->waitForPageIo(pages);
-            for (auto const& page : pages)
-            {
-                if (page->ioFailed)
-                {
-                    throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
-                }
-            }
+            throwIfAnyDiskPageFailed(pages);
         }
     }
 

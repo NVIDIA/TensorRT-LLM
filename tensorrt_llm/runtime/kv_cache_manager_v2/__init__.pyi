@@ -95,7 +95,11 @@ class DiskReadStatus(enum.Enum):
     FAILED = 2
 
 class DiskIoStats:
-    """Disk tier I/O counters since the previous drain."""
+    """Disk tier I/O counters since the previous drain, plus live gauges and last-call reserve shortfall.
+
+    ``queue_depth`` and ``pending_write_bytes`` are live process-wide gauges.
+    ``reserve_deferred_pages`` is the deferred shortfall from the last ``maintain_host_reserve()`` call.
+    """
     def __init__(self) -> None: ...
     @property
     def read_bytes(self) -> int: ...
@@ -371,7 +375,7 @@ class DiskCacheTierConfig:
     direct_io: bool = False
     host_reserve_fraction: float = 0.0
     max_pending_write_bytes: int = 8 << 30
-    lock_step_disk_io: bool = False
+    unfenced_disk_io: bool = False
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...

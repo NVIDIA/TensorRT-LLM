@@ -230,7 +230,7 @@ public:
 
     // Release a slot back to its pool.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot);
-    // Release a slot after the unfenced disk transfer in `ticket` completes.
+    // Release a slot, deferring return until the disk transfer in `ticket` completes when unfencedDiskIo is enabled.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket,
         std::shared_ptr<BackgroundDiskWrites const> backgroundWrite = nullptr);
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
@@ -393,10 +393,10 @@ public:
         return mHasDiskLevel;
     }
 
-    //! Whether disk transfers stay fenced and freed slots return immediately for lock-step ranks.
-    [[nodiscard]] bool lockStepDiskIo() const noexcept
+    //! Whether unfenced disk transfers, ticket-tracked deferred releases, and failure detachment are enabled.
+    [[nodiscard]] bool unfencedDiskIo() const noexcept
     {
-        return mLockStepDiskIo;
+        return mUnfencedDiskIo;
     }
 
     //! Monotonic count of disk I/O failures observed by this manager (not reset by stats drains).
@@ -423,17 +423,17 @@ public:
     //! Write coldest host pages to disk to maintain hostReserveFraction free slots; return moved page count.
     size_t maintainHostReserve();
 
-    //! Return and reset disk I/O counters since the last drain. Pass includePoolStats=false on secondary managers
-    //! to avoid draining process-wide DiskIoPool counters.
+    //! Return and reset disk I/O counters since the last drain. queueDepth and pendingWriteBytes are live gauges, and
+    //! reserveDeferredPages reports the shortfall from the last maintainHostReserve() call. Pass includePoolStats=false
+    //! on secondary managers to avoid draining process-wide DiskIoPool counters.
     [[nodiscard]] DiskIoStats getAndResetDiskIoStats(bool includePoolStats = true);
 
     //! Wait until any pending disk transfer for the given page(s) finishes, settling failures immediately.
     void waitForPageIo(Page& page);
     void waitForPageIo(std::vector<SharedPtr<Page>> const& pages);
 
-    //! Wait for all in-flight disk transfers owned by this manager and settle deferred releases. Returns false if
-    //! waiting stops after a sticky CUDA context error.
-    bool flushDiskIo();
+    //! Wait for all in-flight disk transfers owned by this manager and settle deferred releases.
+    void flushDiskIo();
 
     //! Release the staging leases of remote transfers that have quiesced since their deadline; returns how many
     //! remain out of use.
@@ -1069,7 +1069,7 @@ private:
     void recordFailedDiskTicket(std::shared_ptr<DiskIoTicket> const& ticket);
 
     bool mHasDiskLevel{false};
-    bool mLockStepDiskIo{false};
+    bool mUnfencedDiskIo{false};
     std::atomic<uint64_t> mDiskFailureCount{0};
     std::atomic<uint64_t> mDiskIoWaitCount{0};
     std::vector<std::weak_ptr<DiskIoTicket const>> mCountedFailedTickets;
