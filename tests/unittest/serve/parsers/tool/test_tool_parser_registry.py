@@ -45,6 +45,7 @@ def test_parser_discovery() -> None:
                 )
                 assert cls in TOOL_PARSERS.table.values(), f"Add @register_tool_parser to {cls}"
     assert MODEL_TYPE_TO_TOOL_PARSER is TOOL_PARSERS.model_type_names
+    assert MODEL_TYPE_TO_TOOL_PARSER["mistral_5_flash"] == "mistral_large_4"
     assert set(MODEL_TYPE_TO_TOOL_PARSER.values()) <= set(TOOL_PARSERS.names())
     assert ToolParserFactory.parsers is TOOL_PARSERS.table
 

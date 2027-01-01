@@ -108,8 +108,8 @@ scripts/serve_check.py --warmup-from <workload.yaml> >> $CFG
 |---|---|
 | `attention_config` | **Ask, as for parallel.** The backend decides what the run measures and the default is `VANILLA` (SDPA), which nothing overrides per model, so leaving it unset measures SDPA. `scripts/serve_check.py --fields attention_config` prints the backends and the `quant_attention_config` recipe beneath them. |
 | `quant_config` | **Omit on a pre-quantized checkpoint.** Set it only to quantize at load from a BF16 base; omitting `dynamic` there defaults to `true`. |
-| `cuda_graph_config` | Off by default. Enable **for LTX-2 only**. Leave `torch_compile` on (already on). |
-| `cache_config` | Opt-in. `cache_dit` on LTX-2 silently forces the one-stage variant. |
+| `cuda_graph_config` | Off by default. Enable **for LTX-2 only** unless you use Cache-DiT. Leave `torch_compile` on (already on). |
+| `cache_config` | Opt-in. LTX-2 and LTX-2.3 reject `cache_dit` with CUDA graphs. Set `cuda_graph_config.enable: false` for Cache-DiT. On LTX-2, `cache_dit` forces the one-stage variant. |
 | `parallel_config.async_ulysses` | Off by default. **On for Wan and LTX-2.** Needs `ulysses_size > 1`, and rejects `ring_size > 1`. |
 
 **Per-model, required or startup fails.** None of these three failures names its own fix:
