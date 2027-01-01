@@ -16,6 +16,7 @@
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
+from cutlass.experimental import primitives as prims
 from cutlass.utils.distributed import atomicAdd
 
 from .block_scan import block_prefix_sum_kernel, fence_acq_rel_cta
@@ -210,7 +211,7 @@ class FilteredTopKKernelVarlen:
                 )
                 s_histogram[tidx] = val
                 # sync among self.radix threads
-                cute.arch.barrier(barrier_id=1, number_of_threads=self.radix)
+                prims.barrier_cta_sync(1, thread_count=self.radix)
 
                 if tidx > 0:
                     previous = s_histogram[tidx - 1]
@@ -301,7 +302,7 @@ class FilteredTopKKernelVarlen:
                 )
                 s_histogram[tidx] = val
                 # sync
-                cute.arch.barrier(barrier_id=1, number_of_threads=self.radix)
+                prims.barrier_cta_sync(1, thread_count=self.radix)
 
                 if tidx > 0:
                     previous = s_histogram[tidx - 1]
