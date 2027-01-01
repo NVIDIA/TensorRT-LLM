@@ -222,8 +222,11 @@ function configure_flashinfer_workspace {
         workspace_root="${cache_root%/}/flashinfer"
     fi
 
+    # A workspace that the kernel cache did not set is explicit, also when it is
+    # the directory of TRTLLM_KERNEL_CACHE_DIR.
     if [ -n "$FLASHINFER_WORKSPACE_BASE" ] && \
-        [ "$FLASHINFER_WORKSPACE_BASE" != "$workspace_root" ]; then
+        { [ "$FLASHINFER_WORKSPACE_BASE" != "$workspace_root" ] || \
+            [ "$root_variable" = "TRTLLM_KERNEL_CACHE_DIR" ]; }; then
         # The workspace of TRTLLM_CACHE_DIR follows TRTLLM_KERNEL_CACHE_DIR, as
         # does a workspace that the kernel cache of a parent process set. Without
         # TRTLLM_KERNEL_CACHE_DIR, the latter holds the rank workspaces.

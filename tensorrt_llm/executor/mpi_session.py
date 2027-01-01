@@ -247,14 +247,12 @@ def _mpi_pool_worker_options(
         _FLASHINFER_WORKSPACE_ENV)
     workspace_root = (kernel_cache_root or kernel_cache_workspace
                       or unified_root or _FLASHINFER_WORKSPACE_ROOT)
-    # The workspace is generated when it is that of either root, or the one
-    # that the kernel cache set.
-    generated_roots = {
-        root
-        for root in (kernel_cache_root, unified_root) if root
-    }
+    # The workspace is generated when the kernel cache set it, or when it is
+    # the workspace of TRTLLM_CACHE_DIR. A workspace that the kernel cache did
+    # not set is explicit, also when it is the directory of the kernel cache.
     workspace_managed |= kernel_cache_workspace is not None
-    workspace_managed |= env.get(_FLASHINFER_WORKSPACE_ENV) in generated_roots
+    workspace_managed |= (unified_root is not None and
+                          env.get(_FLASHINFER_WORKSPACE_ENV) == unified_root)
     # Every pool is isolated, a single-worker one included, so concurrent
     # instances on one node never share a FlashInfer workspace.
     isolate_workspace = (
