@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -583,6 +583,8 @@ class DraftRowPick:
     change: a model may re-class its draft layers after the worker is built."""
 
     def __init__(self, layers_name: str) -> None:
+        # Validate the switch before the first draft step.
+        draft_row_pick_enabled()
         self._layers_name = layers_name
         self._key: tuple[tuple[type, ...], str | None] | None = None
         self._picks_rows = False
@@ -594,9 +596,10 @@ class DraftRowPick:
         """``decline``: the reason this worker cannot pick (None: it can)."""
         layer_classes = tuple(type(layer) for layer in layers)
         if (layer_classes, decline) != self._key:
-            self._key = (layer_classes, decline)
-            self._picks_rows = (decline is None and len(layers) > 0 and all(
+            picks = (decline is None and len(layers) > 0 and all(
                 draft_layer_picks_rows(layer, mapping) for layer in layers))
+            self._key = (layer_classes, decline)
+            self._picks_rows = picks
             names = ", ".join(sorted({c.__name__
                                       for c in layer_classes})) or "none"
             logger.info(f"{self._layers_name} ({names}) pick_rows: " +

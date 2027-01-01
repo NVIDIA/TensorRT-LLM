@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -826,6 +826,7 @@ def test_draft_row_pick_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     layer.supports_pick_rows = True
     monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
     assert draft_row_pick_enabled()
+    resolver = DraftRowPick("test")
     for value in ("", "0", "False", "NO", "off"):
         monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, value)
         assert draft_layer_picks_rows(layer), value
@@ -835,6 +836,15 @@ def test_draft_row_pick_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "invalid")
     with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
         draft_row_pick_enabled()
+    with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
+        DraftRowPick("test")
+
+    # A failed lookup must not cache a decision for the same layer.
+    for _ in range(2):
+        with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
+            resolver.resolve([layer])
+    monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0")
+    assert resolver.resolve([layer])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
