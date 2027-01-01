@@ -1140,6 +1140,61 @@ class TestGuaranteedNoEvict:
         assert sched.take_lost_kv_requests() == []
 
     @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
+    def test_host_prefix_chunk_rejection_still_becomes_completion_waiter(self, ctx_chunk_config):
+        """Under GUARANTEED_NO_EVICT, a host-prefix request still reaches reserve_context_completion."""
+        mgr, sched = self.make(
+            ctx_chunk_config=ctx_chunk_config,
+            tokens_per_block=32,
+            has_cache_tier_below_gpu=True,
+        )
+        mgr._context_preflight_spec = None
+        seen_specs: list[object] = []
+        waiter_id: list[int | None] = [None]
+
+        pf_stub = _make_preflight_manager_stub(tokens_per_block=32, available=60, total=100)
+        cold_1600 = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 1600),  # 50 cold blocks; +14 new blocks > 60
+            num_committed_tokens=1600,
+            capacity=1600,
+        )
+
+        def prepare_gne(req: Mock, reuse_limit: int | None = None) -> bool:
+            seen_specs.append(mgr._context_preflight_spec)
+            if req.py_request_id == 1:
+                pf_stub._context_preflight_spec = mgr._context_preflight_spec
+                ok = pf_stub._can_fit_context_resume(req, cold_1600)
+                if ok:
+                    req.context_current_position = 1600
+                    req.context_remaining_length = 448
+                return ok
+            return True
+
+        def reserve_gne(req: Mock) -> bool:
+            if req.py_request_id == 1:
+                waiter_id[0] = req.py_request_id
+                return False
+            return True
+
+        mgr.prepare_context.side_effect = prepare_gne
+        mgr.reserve_context_completion.side_effect = reserve_gne
+        mgr.completion_admission_blocked.side_effect = (
+            lambda req: waiter_id[0] is not None and req.py_request_id != waiter_id[0]
+        )
+
+        older = make_ctx_request(1, 2048, prompt_len=2048)
+        older.is_disagg_generation_init_state = False
+        newer = make_ctx_request(2, 64, prompt_len=64)
+        newer.is_disagg_generation_init_state = False
+
+        out = sched.schedule_request([older, newer], set())
+
+        assert out.context_requests == []
+        assert seen_specs == [None]
+        assert waiter_id == [1]
+        mgr.reserve_context_completion.assert_called_once_with(older)
+
+    @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
     def test_a_request_that_can_never_fit_fails_alone(self, ctx_chunk_config):
         from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
             CompletionCapacityError,
@@ -9479,6 +9534,77 @@ class TestColdPrefixResumePreflight:
         assert mgr_over_util._can_fit_context_resume(req, cold_cache) is False
         assert mgr_over_util._last_preflight_failed_chunk_tokens is None
 
+        # Layout eligibility is cached once per manager (no repeated impl.init_config copies).
+        init_config_reads = 0
+        base_mgr = _make_preflight_manager_stub(tokens_per_block=32, available=15, total=100)
+        real_init_cfg = base_mgr.impl.init_config
+
+        class _CountingImpl:
+            cache_tier_list = [0, 1]
+            any_remote_level_failed = False
+            num_locality_domains = 1
+
+            @property
+            def init_config(self) -> SimpleNamespace:
+                nonlocal init_config_reads
+                init_config_reads += 1
+                return real_init_cfg
+
+        base_mgr.impl = _CountingImpl()
+        base_mgr._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=256, chunk_unit_size=64, draft_len=0
+        )
+        assert base_mgr._can_fit_context_resume(req, cold_cache) is False
+        assert base_mgr._can_fit_context_resume(req, cold_cache) is False
+        assert init_config_reads == 1
+
+        # Completion-reservation managers (GUARANTEED_NO_EVICT and disagg completion reservation)
+        # skip chunk-dependent preflight rejection so the request reaches reserve_context_completion,
+        # while still rejecting unconditional resume failures (resume_blocks > available).
+        for attr in ("_reserves_completion", "_reserves_disagg_completion"):
+            mgr_cr = _make_preflight_manager_stub(tokens_per_block=32, available=15, total=100)
+            setattr(mgr_cr, attr, True)
+            mgr_cr._context_preflight_spec = _ContextPreflightSpec(
+                budget_cap=256, chunk_unit_size=64, draft_len=0
+            )
+            assert mgr_cr._can_fit_context_resume(req, cold_cache) is True
+            mgr_cr_uncond = _make_preflight_manager_stub(
+                tokens_per_block=32, available=9, total=100
+            )
+            setattr(mgr_cr_uncond, attr, True)
+            mgr_cr_uncond._context_preflight_spec = _ContextPreflightSpec(
+                budget_cap=256, chunk_unit_size=64, draft_len=0
+            )
+            assert mgr_cr_uncond._can_fit_context_resume(req, cold_cache) is False
+            assert mgr_cr_uncond._last_preflight_failed_chunk_tokens is None
+
+        # Extra KV tokens and last-chunk draft_len both count toward target_cap block growth:
+        # tpb=32, 320 cold tokens (10 blocks), prompt_len=383 (63 remaining), available=12.
+        # - With num_extra_kv_tokens=2, draft_len=0: target_cap=385 -> 13 total blocks (3 new),
+        #   10 + 3 > 12 -> rejected with failed_chunk=63.
+        # - With num_extra_kv_tokens=0, draft_len=2: target_cap=385 -> 13 total blocks (3 new),
+        #   10 + 3 > 12 -> rejected with failed_chunk=63 (vs fits when both are 0).
+        extra_req = make_ctx_request(8, 383, prompt_len=383)
+        extra_req.is_disagg_generation_init_state = False
+        mgr_extra = _make_preflight_manager_stub(tokens_per_block=32, available=12, total=100)
+        mgr_extra.num_extra_kv_tokens = 2
+        mgr_extra._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=128, chunk_unit_size=64, draft_len=0
+        )
+        assert mgr_extra._can_fit_context_resume(extra_req, cold_cache) is False
+        assert mgr_extra._last_preflight_failed_chunk_tokens == 63
+
+        mgr_draft_tail = _make_preflight_manager_stub(tokens_per_block=32, available=12, total=100)
+        mgr_draft_tail._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=128, chunk_unit_size=64, draft_len=2
+        )
+        assert mgr_draft_tail._can_fit_context_resume(extra_req, cold_cache) is False
+        assert mgr_draft_tail._last_preflight_failed_chunk_tokens == 63
+        mgr_draft_tail._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=128, chunk_unit_size=64, draft_len=0
+        )
+        assert mgr_draft_tail._can_fit_context_resume(extra_req, cold_cache) is True
+
         # End-to-end wiring through real prepare_context_cache: fresh-cache rejection skips
         # _resume_context_cache and records failed chunk; fitting chunk resumes once; a
         # pre-existing suspended cache (already resumed once) bypasses preflight so it is not
@@ -9593,14 +9719,20 @@ class TestColdPrefixResumePreflight:
             "shared_draft_blocks",
             "independent_draft_layers",
             "custom_replay_subclass",
+            "plain_subclass",
         ],
     )
     def test_preflight_excludes_unsafe_manager_configurations(self, case: str) -> None:
         """Multi-group, DKV, sparse-offload, hybrid, and differing-block configs safely bypass."""
 
         class _ReplayOverrideMgr(KVCacheManagerV2):
+            supports_exact_resume_preflight = True
+
             def context_replay_tokens(self, req: LlmRequest) -> int | None:
                 return 16
+
+        class _PlainSubclassMgr(KVCacheManagerV2):
+            pass
 
         kwargs: dict = {"tokens_per_block": 32, "available": 15, "total": 100}
         if case == "multi_group_stats":
@@ -9639,6 +9771,8 @@ class TestColdPrefixResumePreflight:
             kwargs["regions"] = [SimpleNamespace(id=0)]
         elif case == "custom_replay_subclass":
             kwargs["cls"] = _ReplayOverrideMgr
+        elif case == "plain_subclass":
+            kwargs["cls"] = _PlainSubclassMgr
 
         mgr = _make_preflight_manager_stub(**kwargs)
         if case == "dkv":
@@ -9883,10 +10017,13 @@ class TestColdPrefixResumePreflight:
         sched4._preempt_for_resume = lambda req, _pfp: preempt_calls_resize.append(
             req.py_request_id
         )
+        out4_solo = sched4.schedule_request([make_ctx_request(1, 256)], set())
+        assert out4_solo.context_requests == []
+        assert sched4._ctx_prepare_failed is False
+        assert preempt_calls_resize == []
         out4 = sched4.schedule_request([make_ctx_request(1, 256), make_ctx_request(2, 128)], set())
         assert ids(out4.context_requests) == [2]
-        assert mgr4.prepare_context.call_count == 2
-        assert sched4._ctx_prepare_failed is False
+        assert mgr4.prepare_context.call_count == 3
         assert preempt_calls_resize == []
 
         # 3c. Non-chunked mode with enable_prefix_aware_scheduling=True:
@@ -10308,11 +10445,11 @@ class TestColdPrefixResumePreflight:
             target.probe_context_reuse.side_effect = lambda _req: 128
             draft.probe_context_reuse.side_effect = lambda _req: 128
 
-            def target_prep(_req, reuse_limit=None):
+            def target_prep(_req: Mock, reuse_limit: int | None = None) -> int:
                 seen_target_spec.append(target._context_preflight_spec)
                 return 128
 
-            def draft_prep(_req, reuse_limit=None):
+            def draft_prep(_req: Mock, reuse_limit: int | None = None) -> int:
                 seen_draft_spec.append(draft._context_preflight_spec)
                 return 128
 

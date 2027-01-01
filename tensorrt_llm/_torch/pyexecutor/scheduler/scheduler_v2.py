@@ -3168,8 +3168,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
 
     def _consume_preflight_failure(self) -> tuple[int, int]:
-        """Read and clear chunk-dependent preflight failure info from the short manager.
+        """Read and clear chunk-dependent preflight failure info from the failing manager.
 
+        Checks ``_short_manager`` first, then target and joint draft pools.
         Returns ``(failed_chunk_tokens, failed_position)``, or ``(0, 0)`` for
         unconditional prepare/resume failures.
         """
@@ -3931,9 +3932,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Non-chunked admission passes ``include_draft=False`` so the draft pool skips resize
         preflight while target resume feasibility is not yet known (draft still rejects
-        unconditional resume failures before H2D migration).
+        unconditional resume failures before H2D migration). Under ``GUARANTEED_NO_EVICT``
+        (``_guarantees_completion``), chunk-dependent preflight is skipped so an older
+        cold-prefix request still reaches ``_defer_for_completion_headroom`` and becomes
+        the completion waiter rather than being overtaken by newer requests.
         """
-        if preflight_spec is None or not req.is_first_context_chunk:
+        if preflight_spec is None or not req.is_first_context_chunk or self._guarantees_completion:
             return self._prepare_context_pair(req)
         self.kv_cache_manager._context_preflight_spec = preflight_spec
         draft_manager = self._joint_draft_manager
@@ -5345,8 +5349,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._oop_gate_track = self._oop_gate_enabled and self.chunking_enabled
         self._oop_gate_iter = 0
         # py_request_id -> (page counts after the failure, budget chunk of the failed attempt
-        # (0: prepare failure), replay tokens of it, context position of it, "alloc" | "prepare",
-        # pass of the attempt)
+        # (0: unconditional prepare failure), replay tokens of it, context position of it,
+        # "alloc" | "prepare", pass of the attempt)
         self._oop_gate_fail: dict = {}
         self._oop_gate_sig_cache = None
         self._oop_gate_fail_kind = None

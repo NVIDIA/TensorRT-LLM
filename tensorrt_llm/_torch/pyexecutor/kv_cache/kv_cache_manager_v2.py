@@ -3036,9 +3036,9 @@ def _is_strict_int(value: object) -> bool:
 class _ContextPreflightSpec:
     """Chunk-sizing parameters for first-chunk cold-prefix resume preflight.
 
-    On an eligible single-pool full-attention target manager, ``new_blocks`` matches
-    the subsequent ``resize_context`` block delta. On a paired draft manager with the
-    same ``tokens_per_block``, ``new_blocks`` is a conservative lower bound.
+    ``budget_cap=None`` means uncapped token budget; ``chunk_unit_size=0`` disables
+    chunk-unit rounding (non-chunked full context); ``pre_prepare_remaining=None``
+    uses post-reuse remaining prompt tokens (prefix-aware scheduling).
     """
 
     budget_cap: int | None
@@ -3357,6 +3357,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # subclasses) so subclasses with subclass-owned GPU storage stay excluded
     # from runtime OOM GPU-tier borrowing until explicitly opted in.
     supports_oom_gpu_borrow: bool = True
+    # Opt-in class capability checked via type(self).__dict__ (not inherited by
+    # subclasses) so subclasses with custom layout, replay, or resize semantics
+    # stay excluded from single-pool cold-prefix resume preflight until opted in.
+    supports_exact_resume_preflight: bool = True
     # Initial GPU quota recorded before the first runtime OOM borrow so warning
     # logs can report the reduced quota alongside the pre-borrow baseline.
     _oom_borrow_baseline_quota: Optional[int] = None
@@ -10231,13 +10235,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
     # Chunk-sizing spec set by the V2 scheduler around first-chunk preparation.
     _context_preflight_spec: _ContextPreflightSpec | None = None
-    # Chunk size and settled post-reuse position of the last chunk-dependent preflight
-    # rejection. None when the cold prefix alone exceeds available GPU slots.
+    # Pre-alignment chunk budget and settled post-reuse position of the last
+    # chunk-dependent preflight rejection. None when preflight passed, deferred,
+    # or rejected an unconditional resume failure (max_util_for_resume or resume_blocks).
     _last_preflight_failed_chunk_tokens: int | None = None
     _last_preflight_failed_position: int | None = None
 
-    def _supports_exact_resume_preflight_config(self) -> bool:
-        """Return True if manager config satisfies single-pool ``tokens_per_block`` math."""
+    @cached_property
+    def _supports_exact_resume_preflight_layout(self) -> bool:
+        """Return True if immutable manager layout satisfies single-pool ``tokens_per_block`` math."""
+        if not bool(type(self).__dict__.get("supports_exact_resume_preflight", False)):
+            return False
         impl = getattr(self, "impl", None)
         init_config = getattr(impl, "init_config", None)
         py_config = getattr(self, "kv_cache_manager_py_config", None)
@@ -10253,7 +10261,6 @@ class KVCacheManagerV2(BaseResourceManager):
         if (
             getattr(self, "dkv", None) is not None
             or getattr(self, "_sparse_kv_offload", None) is not None
-            or _is_strict_int(getattr(self, "_oom_borrow_baseline_quota", None))
             or getattr(self, "num_locality_domains", 1) > 1
             or getattr(self, "max_beam_width", 1) != 1
             or getattr(self, "_has_cp_helix", False)
@@ -10292,6 +10299,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 if tpb_override is not None and tpb_override != tokens_per_block:
                     return False
         return True
+
+    def _supports_exact_resume_preflight_config(self) -> bool:
+        """Return True if manager layout and runtime quota satisfy single-pool preflight math."""
+        return self._supports_exact_resume_preflight_layout and not _is_strict_int(
+            getattr(self, "_oom_borrow_baseline_quota", None)
+        )
 
     def _resume_preflight_bypassed(self, req: LlmRequest) -> bool:
         """Return True if preflight must defer to native ``KvCache::resume``."""
@@ -10393,7 +10406,7 @@ class KVCacheManagerV2(BaseResourceManager):
         resume_blocks = cold_blocks + int(reused % self.tokens_per_block != 0)
         if resume_blocks > st.available:
             return False
-        if spec is None:
+        if spec is None or self._reserves_completion or self._reserves_disagg_completion:
             return True
         hot_blocks = ceil_div(by_level[0], self.tokens_per_block) if by_level[0] > 0 else 0
         if st.available < resume_blocks + hot_blocks:
@@ -10434,7 +10447,11 @@ class KVCacheManagerV2(BaseResourceManager):
             gpu_free = getattr(st, "free", None)
             if not _is_strict_int(gpu_free) or gpu_free < 0:
                 return True
-            evict_needed = resume_blocks - gpu_free
+            evict_needed = (
+                resume_blocks
+                - gpu_free
+                + int(gpu_free == 0 and hot_blocks > 0 and reused % self.tokens_per_block != 0)
+            )
             if evict_needed > 0 and not self._lower_tiers_can_absorb_eviction(evict_needed):
                 return True
             self._last_preflight_failed_chunk_tokens = budget_chunk
