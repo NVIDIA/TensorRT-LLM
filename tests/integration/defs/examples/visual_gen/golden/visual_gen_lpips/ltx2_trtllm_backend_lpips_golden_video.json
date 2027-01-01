@@ -22,11 +22,11 @@
   "deterministic_algorithms": false,
   "lpips_net": "alex",
   "lpips_threshold": 0.15,
-  "diffusers_version": "0.40.0",
-  "torch_version": "2.14.0a0+b2c75dd062.nv26.09",
-  "tensorrt_llm_version": "1.4.0rc5.dev202611190007",
-  "tensorrt_llm_commit": "1f3b31be8764362a4aad232797356bcb13959ad6",
-  "sha256": "00d7358517835f710740ccfde35479b962312624b9041f166f3186bb20f1f02e",
+  "diffusers_version": "0.41.0",
+  "torch_version": "2.15.0a0+fd23299d96.nv26.11",
+  "tensorrt_llm_version": "1.4.0rc10",
+  "tensorrt_llm_commit": "e46c86199c8e77e824ef03a1fb9ccf167c5cf3f4",
+  "sha256": "98e94bca02887ec75dec0f560b0a407fad15d06831eff526e664028911dfd04d",
   "copyright": "Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
   "enable_fullgraph": false,
   "enable_autotune": true,
@@ -34,11 +34,11 @@
   "gpu": "NVIDIA B200",
   "generator": "_generate_ltx2_cuda_graph_trtllm_backend_video(output_path, enable_cuda_graph=False)",
   "reference_provenance": {
-    "test_commit": "9d3921216c2df20adf2f46462173340677c69dce + NVBug 7003734 CUTLASS-pin test change",
-    "generation": "pytest examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_cuda_graph_trtllm_backend on one B200 with the NVFP4 GEMM pinned to CUTLASS in the spawned workers; golden = the graph-off reference worker video (byte-identical to the graph-on video)",
-    "container_image": "nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc5.dev202611190007",
-    "container_digest": "sha256:a73ba95732d2cf11670843440e0baa02fd1f16f5d0454337e587cef2c9efe119",
-    "source_overlay": "tensorrt_llm/_torch/custom_ops/torch_custom_ops.py from 9d3921216c (git blob afa83122485857c383a3a488362c096cfef58dd2, includes #21220); all other package files from the image",
-    "driver_version": "615.71.10"
-  }
+    "test_commit": "e46c86199c8e77e824ef03a1fb9ccf167c5cf3f4",
+    "generation": "pytest examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_cuda_graph_trtllm_backend on one NVIDIA B200 with NVFP4 GEMMs pinned to CUTLASS in the spawned workers; golden = the graph-off reference worker video (byte-identical to the graph-on video)",
+    "container_image_tag": "pytorch-x86_64-ubuntu24.04-skip-tritondevel-202612210244-24289",
+    "driver_version": "580.178.04"
+  },
+  "nvidia_cutlass_dsl_version": "4.9.0",
+  "flashinfer_version": "0.7.3"
 }
