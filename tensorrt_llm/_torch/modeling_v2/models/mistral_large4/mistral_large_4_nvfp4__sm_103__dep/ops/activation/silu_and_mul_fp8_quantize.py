@@ -16,6 +16,7 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_wait
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (
     quantize_k128_ue8m0_exponents,
@@ -111,7 +112,7 @@ class SiluAndMulFp8Quantize(OpWrapper):
     """
 
     def __call__(
-        self, x: torch.Tensor, *, use_pdl: bool = True
+        self, x: torch.Tensor, *, use_pdl: bool | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         m, two_n = x.shape
         if (
@@ -126,7 +127,7 @@ class SiluAndMulFp8Quantize(OpWrapper):
             num_words = ((n + 127) // 128 + 3) // 4
             codes = torch.empty((m, n), dtype=torch.float8_e4m3fn, device=x.device)
             scale_buf = torch.empty((num_words, scale_ld), dtype=torch.int32, device=x.device)
-            pdl = bool(use_pdl)
+            pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
             _silu_mul_fp8_quant_kernel[(scale_ld, n // _TRITON_BLOCK_N)](
                 x,
                 codes,
@@ -143,14 +144,14 @@ class SiluAndMulFp8Quantize(OpWrapper):
         return torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(x, None, False)
 
     def reference(
-        self, x: torch.Tensor, *, use_pdl: bool = True
+        self, x: torch.Tensor, *, use_pdl: bool | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del use_pdl
         gate, up = x.float().chunk(2, dim=-1)
         act = (F.silu(gate) * up).to(torch.bfloat16)
         return fp8_quantize_1x128_packed_ue8m0.reference(act)
 
-    def is_valid(self, x: torch.Tensor, *, use_pdl: bool = True) -> None:
+    def is_valid(self, x: torch.Tensor, *, use_pdl: bool | None = None) -> None:
         del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous():
             raise ValueError(

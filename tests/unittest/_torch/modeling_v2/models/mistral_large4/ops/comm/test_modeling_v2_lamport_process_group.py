@@ -362,6 +362,24 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     ]
     assert tuple(ws_odd.flags.shape) == (3, 2, 3)
 
+    # TRTLLM_ENABLE_PDL=0 propagates False to every compile, including both two-shot builds.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    cap[0] = (10, 3)
+    recorded.clear()
+    _lamport.build_workspace(
+        hidden=8,
+        eps=1e-5,
+        max_rows=32768,
+        rank=0,
+        world=4,
+        add_second_input=True,
+        skip_publish=True,
+        twoshot_quant=True,
+    )
+    assert recorded["twoshot"]["use_pdl"] is False
+    assert recorded["twoshot_quant"]["use_pdl"] is False
+    assert all(kw["use_pdl"] is False for kw in recorded.values())
+
 
 def test_build_workspace_aborts_before_buffer_allocation_and_rendezvous(monkeypatch):
     import torch.distributed._symmetric_memory as symm_mem

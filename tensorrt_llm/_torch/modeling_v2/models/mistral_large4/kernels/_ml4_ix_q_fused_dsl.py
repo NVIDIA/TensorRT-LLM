@@ -1682,116 +1682,113 @@ def build_dsl():
                     qz_rounds = (qz_items + 127) // 128
                     for qz_r in cutlass.range_constexpr(qz_rounds):
                         qz_item = qz_tid + cutlass.Int32(qz_r * 128)
-                        if qz_item < cutlass.Int32(qz_items):
-                            qz_kb = qz_item & cutlass.Int32(3)
-                            qz_t = (qz_item >> cutlass.Int32(2)) % cutlass.Int32(max_m)
-                            qz_i = (qz_item >> cutlass.Int32(2)) // cutlass.Int32(max_m)
-                            qz_k_global = rank + qz_i * cutlass.Int32(split)
-                            if cutlass.const_expr(contig):
-                                qz_k_global = rank * cutlass.Int32(my_tiles) + qz_i
-                            qz_col_w = qz_k_global * cutlass.Int32(
-                                CTA_K // 2
-                            ) + qz_kb * cutlass.Int32(MMA_INST_K // 2)
-                            qz_t_ld = cutlass.select_(qz_t < num_tokens, qz_t, cutlass.Int32(0))
-                            qz_x_base = qz_t_ld * cutlass.Int32(K_IN // 2) + qz_col_w
-                            qz_vecs = [
-                                x_words.load(
-                                    idx=qz_x_base + cutlass.Int32(qz_v * 4),
-                                    vector_size=4,
-                                    alignment=16,
-                                )
-                                for qz_v in range(4)
-                            ]
-                            qz_vals = []
-                            qz_amax = cutlass.Float32(0.0)
-                            qz_mean = s_ln_mean.load(idx=qz_t_ld)
-                            qz_rstd = s_ln_rstd.load(idx=qz_t_ld)
-                            for qz_v in cutlass.range_constexpr(4):
-                                lnw_v = ln_w.load(
-                                    idx=qz_col_w + cutlass.Int32(qz_v * 4),
-                                    vector_size=4,
-                                    alignment=16,
-                                )
-                                lnb_v = ln_b.load(
-                                    idx=qz_col_w + cutlass.Int32(qz_v * 4),
-                                    vector_size=4,
-                                    alignment=16,
-                                )
-                                for qz_e4 in cutlass.range_constexpr(4):
-                                    qz_word = cutlass.Int32(qz_vecs[qz_v][qz_e4])
-                                    ww = cutlass.Int32(lnw_v[qz_e4])
-                                    bw = cutlass.Int32(lnb_v[qz_e4])
-                                    qz_lo = (qz_word << cutlass.Int32(16)).bitcast(cutlass.Float32)
-                                    qz_hi = (qz_word & cutlass.Int32(-65536)).bitcast(
-                                        cutlass.Float32
-                                    )
-                                    wl = (ww << cutlass.Int32(16)).bitcast(cutlass.Float32)
-                                    wh = (ww & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
-                                    bl = (bw << cutlass.Int32(16)).bitcast(cutlass.Float32)
-                                    bh = (bw & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
-                                    qz_lo = _bf16_round((qz_lo - qz_mean) * qz_rstd * wl + bl)
-                                    qz_hi = _bf16_round((qz_hi - qz_mean) * qz_rstd * wh + bh)
-                                    qz_vals.append(qz_lo)
-                                    qz_vals.append(qz_hi)
-                                    qz_amax = _absmax(_absmax(qz_amax, qz_lo), qz_hi)
+                        in_b = qz_item < cutlass.Int32(qz_items)
+                        qz_item_c = cutlass.select_(in_b, qz_item, cutlass.Int32(0))
+                        qz_kb = qz_item_c & cutlass.Int32(3)
+                        qz_t = (qz_item_c >> cutlass.Int32(2)) % cutlass.Int32(max_m)
+                        qz_i = (qz_item_c >> cutlass.Int32(2)) // cutlass.Int32(max_m)
+                        qz_k_global = rank + qz_i * cutlass.Int32(split)
+                        if cutlass.const_expr(contig):
+                            qz_k_global = rank * cutlass.Int32(my_tiles) + qz_i
+                        qz_col_w = qz_k_global * cutlass.Int32(CTA_K // 2) + qz_kb * cutlass.Int32(
+                            MMA_INST_K // 2
+                        )
+                        qz_t_ld = cutlass.select_(qz_t < num_tokens, qz_t, cutlass.Int32(0))
+                        qz_x_base = qz_t_ld * cutlass.Int32(K_IN // 2) + qz_col_w
+                        qz_vecs = [
+                            x_words.load(
+                                idx=qz_x_base + cutlass.Int32(qz_v * 4),
+                                vector_size=4,
+                                alignment=16,
+                            )
+                            for qz_v in range(4)
+                        ]
+                        qz_vals = []
+                        qz_amax = cutlass.Float32(0.0)
+                        qz_mean = s_ln_mean.load(idx=qz_t_ld)
+                        qz_rstd = s_ln_rstd.load(idx=qz_t_ld)
+                        for qz_v in cutlass.range_constexpr(4):
+                            lnw_v = ln_w.load(
+                                idx=qz_col_w + cutlass.Int32(qz_v * 4),
+                                vector_size=4,
+                                alignment=16,
+                            )
+                            lnb_v = ln_b.load(
+                                idx=qz_col_w + cutlass.Int32(qz_v * 4),
+                                vector_size=4,
+                                alignment=16,
+                            )
+                            for qz_e4 in cutlass.range_constexpr(4):
+                                qz_word = cutlass.Int32(qz_vecs[qz_v][qz_e4])
+                                ww = cutlass.Int32(lnw_v[qz_e4])
+                                bw = cutlass.Int32(lnb_v[qz_e4])
+                                qz_lo = (qz_word << cutlass.Int32(16)).bitcast(cutlass.Float32)
+                                qz_hi = (qz_word & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
+                                wl = (ww << cutlass.Int32(16)).bitcast(cutlass.Float32)
+                                wh = (ww & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
+                                bl = (bw << cutlass.Int32(16)).bitcast(cutlass.Float32)
+                                bh = (bw & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
+                                qz_lo = _bf16_round((qz_lo - qz_mean) * qz_rstd * wl + bl)
+                                qz_hi = _bf16_round((qz_hi - qz_mean) * qz_rstd * wh + bh)
+                                qz_vals.append(qz_lo)
+                                qz_vals.append(qz_hi)
+                                qz_amax = _absmax(_absmax(qz_amax, qz_lo), qz_hi)
 
-                            qz_amax = cute.arch.fmax(
-                                qz_amax, cute.arch.shuffle_sync_bfly(qz_amax, offset=1)
+                        qz_amax = cute.arch.fmax(
+                            qz_amax, cute.arch.shuffle_sync_bfly(qz_amax, offset=1)
+                        )
+                        qz_amax = cute.arch.fmax(
+                            qz_amax, cute.arch.shuffle_sync_bfly(qz_amax, offset=2)
+                        )
+                        qz_amax = cute.arch.fmax(qz_amax, cutlass.Float32(1.0e-10))
+                        qz_bits = (qz_amax * _rcp_approx_ftz(cutlass.Float32(448.0))).bitcast(
+                            cutlass.Int32
+                        )
+                        qz_e = (
+                            (qz_bits >> cutlass.Int32(23)) & cutlass.Int32(0xFF)
+                        ) + cutlass.select_(
+                            (qz_bits & cutlass.Int32(0x7FFFFF)) != cutlass.Int32(0),
+                            cutlass.Int32(1),
+                            cutlass.Int32(0),
+                        )
+                        qz_e = cutlass.select_(qz_e > cutlass.Int32(254), cutlass.Int32(254), qz_e)
+                        qz_scale = ((cutlass.Int32(254) - qz_e) << cutlass.Int32(23)).bitcast(
+                            cutlass.Float32
+                        )
+                        qz_q = [
+                            _e4m3x4(
+                                qz_vals[4 * qz_j] * qz_scale,
+                                qz_vals[4 * qz_j + 1] * qz_scale,
+                                qz_vals[4 * qz_j + 2] * qz_scale,
+                                qz_vals[4 * qz_j + 3] * qz_scale,
                             )
-                            qz_amax = cute.arch.fmax(
-                                qz_amax, cute.arch.shuffle_sync_bfly(qz_amax, offset=2)
+                            for qz_j in range(8)
+                        ]
+                        if in_b & (qz_t < num_tokens):
+                            qz_row_w = qz_i * cutlass.Int32(
+                                x_tile_bytes // 4
+                            ) + qz_t * cutlass.Int32(CTA_K // 4)
+                            qz_c0 = qz_kb * cutlass.Int32(2)
+                            qz_b_words.store(
+                                (qz_q[0], qz_q[1], qz_q[2], qz_q[3]),
+                                idx=qz_row_w
+                                + (qz_c0 ^ (qz_t & cutlass.Int32(7))) * cutlass.Int32(4),
+                                alignment=16,
                             )
-                            qz_amax = cute.arch.fmax(qz_amax, cutlass.Float32(1.0e-10))
-                            qz_bits = (qz_amax * _rcp_approx_ftz(cutlass.Float32(448.0))).bitcast(
-                                cutlass.Int32
+                            qz_b_words.store(
+                                (qz_q[4], qz_q[5], qz_q[6], qz_q[7]),
+                                idx=qz_row_w
+                                + ((qz_c0 + cutlass.Int32(1)) ^ (qz_t & cutlass.Int32(7)))
+                                * cutlass.Int32(4),
+                                alignment=16,
                             )
-                            qz_e = (
-                                (qz_bits >> cutlass.Int32(23)) & cutlass.Int32(0xFF)
-                            ) + cutlass.select_(
-                                (qz_bits & cutlass.Int32(0x7FFFFF)) != cutlass.Int32(0),
-                                cutlass.Int32(1),
-                                cutlass.Int32(0),
+                            smem_sfb.store(
+                                cutlass.Uint8(qz_e),
+                                idx=qz_i * cutlass.Int32(SF_ATOM_BYTES)
+                                + (qz_t % cutlass.Int32(32)) * cutlass.Int32(16)
+                                + (qz_t // cutlass.Int32(32)) * cutlass.Int32(4)
+                                + qz_kb,
                             )
-                            qz_e = cutlass.select_(
-                                qz_e > cutlass.Int32(254), cutlass.Int32(254), qz_e
-                            )
-                            qz_scale = ((cutlass.Int32(254) - qz_e) << cutlass.Int32(23)).bitcast(
-                                cutlass.Float32
-                            )
-                            qz_q = [
-                                _e4m3x4(
-                                    qz_vals[4 * qz_j] * qz_scale,
-                                    qz_vals[4 * qz_j + 1] * qz_scale,
-                                    qz_vals[4 * qz_j + 2] * qz_scale,
-                                    qz_vals[4 * qz_j + 3] * qz_scale,
-                                )
-                                for qz_j in range(8)
-                            ]
-                            if qz_t < num_tokens:
-                                qz_row_w = qz_i * cutlass.Int32(
-                                    x_tile_bytes // 4
-                                ) + qz_t * cutlass.Int32(CTA_K // 4)
-                                qz_c0 = qz_kb * cutlass.Int32(2)
-                                qz_b_words.store(
-                                    (qz_q[0], qz_q[1], qz_q[2], qz_q[3]),
-                                    idx=qz_row_w
-                                    + (qz_c0 ^ (qz_t & cutlass.Int32(7))) * cutlass.Int32(4),
-                                    alignment=16,
-                                )
-                                qz_b_words.store(
-                                    (qz_q[4], qz_q[5], qz_q[6], qz_q[7]),
-                                    idx=qz_row_w
-                                    + ((qz_c0 + cutlass.Int32(1)) ^ (qz_t & cutlass.Int32(7)))
-                                    * cutlass.Int32(4),
-                                    alignment=16,
-                                )
-                                smem_sfb.store(
-                                    cutlass.Uint8(qz_e),
-                                    idx=qz_i * cutlass.Int32(SF_ATOM_BYTES)
-                                    + (qz_t % cutlass.Int32(32)) * cutlass.Int32(16)
-                                    + (qz_t // cutlass.Int32(32)) * cutlass.Int32(4)
-                                    + qz_kb,
-                                )
                 prims.fence_proxy("async_shared", space=prims.SharedSpace.shared_cta)
                 prims.barrier_cta_sync(2, thread_count=128)
                 if qz_tid == cutlass.Int32(0):

@@ -584,6 +584,21 @@ def _fence_acq_rel_gpu(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _fence_proxy_alias(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.alias;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _globaltimer(*, loc=None, ip=None):
     return cutlass.Uint64(
         llvm.inline_asm(
@@ -1458,6 +1473,7 @@ class Ml4DsaHistTopkKernel:
                 _st_smem_u32(red_addr + (tid >> cutlass.Int32(5)) * cutlass.Int32(4), group)
             groups_per_cta = per_cta >> cutlass.Int32(5)
             _bar_sync_named(cutlass.Int32(2), per_cta)
+            _fence_proxy_alias()
             if tid < (groups_per_cta >> cutlass.Int32(2)):
                 g0, g1, g2, g3 = _ld_smem_v4_u32(red_addr + (tid << cutlass.Int32(4)))
                 _multimem_st_v4_u32(
@@ -1481,6 +1497,7 @@ class Ml4DsaHistTopkKernel:
                     s2,
                     s3,
                 )
+            _fence_proxy_alias()
 
     @cute.jit
     def _cut_offsets(
@@ -1858,6 +1875,7 @@ class Ml4DsaHistTopkKernel:
                     b_ptr + cutlass.Int64(i) * cutlass.Int64(16), emp, emp, emp, emp, policy
                 )
                 i = i + step
+        _fence_proxy_alias()
         _fence_release_sys()
 
     @cute.jit
@@ -3564,6 +3582,7 @@ class Ml4DsaHistTopkKernel:
                 ) * cutlass.Int64(4)
 
                 # Multicast selected tokens + boundary pairs (NVLink flight #2).
+                _fence_proxy_alias()
                 if use_streaming:
                     self._classify_and_emit_streaming(
                         smem_base,
@@ -3619,6 +3638,7 @@ class Ml4DsaHistTopkKernel:
                             True,
                             tid,
                         )
+                _fence_proxy_alias()
 
                 # Advance per-row arrival count off the critical path while flight #2 travels.
                 if tid == cutlass.Int32(0):

@@ -33,7 +33,7 @@ def layer_norm_fp8_quantize(
     norm_bias: torch.Tensor,
     eps: float,
     *,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(layer_norm(x, ...))`` in one Triton launch.
 
@@ -100,7 +100,7 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         codes, scale = layer_norm_fp8_quantize(x, norm_weight, norm_bias, eps, use_pdl=use_pdl)
         return fp8_prequantized_swap_ab_gemm(
@@ -116,7 +116,7 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         """fp64 LayerNorm rounded to bf16, exact 1x128 UE8M0 quantization, and fp32 GEMM."""
         del use_pdl
@@ -135,7 +135,7 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(-1) != 1:

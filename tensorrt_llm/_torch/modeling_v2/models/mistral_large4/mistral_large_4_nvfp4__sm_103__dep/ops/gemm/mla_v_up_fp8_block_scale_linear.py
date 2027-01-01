@@ -41,7 +41,7 @@ __all__ = [
 
 
 def v_up_fp8_quantize(
-    lat: torch.Tensor, v_b_t: torch.Tensor, *, use_pdl: bool = True
+    lat: torch.Tensor, v_b_t: torch.Tensor, *, use_pdl: bool | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(bmm(lat, v_b_t) as [rows, heads * V])`` in one launch.
 
@@ -98,7 +98,7 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         codes, scale = v_up_fp8_quantize(lat, v_b_t, use_pdl=use_pdl)
         return fp8_prequantized_swap_ab_gemm(
@@ -112,7 +112,7 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         """Per-head fp32 product rounded once to bf16, exact 1x128 UE8M0 quantize, fp32 GEMM."""
         del use_pdl
@@ -131,7 +131,7 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         if lat.dtype != torch.bfloat16 or lat.dim() != 3 or lat.stride(-1) != 1:

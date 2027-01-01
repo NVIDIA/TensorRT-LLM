@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (
     SCALE_LD_ALIGN,
     quantize_k128_ue8m0_exponents,
@@ -364,7 +365,7 @@ def fused_add_rmsnorm_quantize_launch(
     fp4_scales_arg = fp4_scales if write_fp4 else fp8_codes
 
     if rows:
-        pdl = True if use_pdl is None else bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         aligned = (x.stride(0) % 8 == 0) and (residual.stride(0) % 8 == 0)
         if rows > _ONEPASS_MAX_ROWS and n % _TILED_BLOCK_C == 0:
             fused_add_rmsnorm_quantize_tiled_kernel[(scale_ld,)](
@@ -615,7 +616,7 @@ def add2_rmsnorm_quantize_launch(
 
     grid_rows = scale_ld if emit_fp8 else rows
     if grid_rows:
-        pdl = True if use_pdl is None else bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         aligned = (
             (routed.stride(0) % 8 == 0)
             and (shared.stride(0) % 8 == 0)

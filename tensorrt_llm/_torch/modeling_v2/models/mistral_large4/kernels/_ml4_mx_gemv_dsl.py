@@ -240,6 +240,21 @@ def _multimem_st_relaxed_sys_v4_f32_if(addr, w0, w1, w2, w3, pred, *, loc=None, 
 
 
 @dsl_user_op
+def _fence_proxy_alias(*, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.alias;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _ld_global_s32(addr, *, loc=None, ip=None):
     return cutlass.Int32(
         _llvm.inline_asm(
@@ -519,6 +534,7 @@ def _emit_ar_push_v4(
             slot_l3 = _ld_acquire_gpu_s32(ar_flags + cutlass.Int64(4)) % cutlass.Int32(3)
     else:
         slot_l3 = cutlass.Int32(0)
+    _fence_proxy_alias()
     for t in range(mma_n):
         ar_v = cutlass.Float32(vals[t])
         ar_hi = cute.arch.shuffle_sync_bfly(ar_v, offset=1)
@@ -556,6 +572,7 @@ def _emit_ar_push_v4(
                 + cutlass.Int64(t_safe)
             ) * cutlass.Int64(n_out // 2) + n_half
         _multimem_st_relaxed_sys_v4_f32_if(ar_ws + ar_off * cutlass.Int64(4), w0, w1, w2, w3, pred)
+    _fence_proxy_alias()
 
 
 @dsl_user_op

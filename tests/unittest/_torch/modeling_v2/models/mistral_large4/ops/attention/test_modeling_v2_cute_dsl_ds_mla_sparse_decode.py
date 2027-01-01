@@ -19,6 +19,7 @@ those pages at the pool's top so the slots read pass 2**31 bytes; every output r
 checked finite (a key read from anywhere else turns its row NaN), then gated as above.
 """
 
+import contextlib
 import math
 import zlib
 from types import SimpleNamespace
@@ -28,6 +29,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _ds_mla_sparse_decode_kernel as kernel,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+    cute_dsl_ds_mla_sparse_decode as ds_mla_mod,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     GLOBAL_SPLITS,
@@ -56,7 +60,13 @@ from _validating import certifying, validating  # noqa: E402,F401 — needs the 
 
 from ._ds_mla_pool import ds_mla_rows  # noqa: E402
 
-assert torch.cuda.is_available(), "cute_dsl_ds_mla_sparse_decode requires a CUDA device"
+
+@pytest.fixture(autouse=True)
+def _require_cuda(request: pytest.FixtureRequest) -> None:
+    if request.node.get_closest_marker("cpu_only") is not None:
+        return
+    assert torch.cuda.is_available(), "cute_dsl_ds_mla_sparse_decode requires a CUDA device"
+
 
 SCALE = 128**-0.5
 BLOCKS = 2048 // 64  # FlashMLA's 64-token blocks per row
@@ -951,3 +961,43 @@ def test_coop_direct_vup_shared_disjoint_empty_and_graph(heads: int, rows: int) 
         eager = vup_op(q, kv, idx_cg, v_b, SCALE, torch.empty_like(out), compiled=compiled, **kw)
         torch.cuda.synchronize()
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
+
+
+@pytest.mark.cpu_only
+def test_build_respects_trtllm_enable_pdl_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """build() passes use_pdl=False to every compile helper when TRTLLM_ENABLE_PDL=0."""
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=152),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    monkeypatch.setattr(ds_mla_mod, "_WorkspacePool", lambda *_a, **_kw: SimpleNamespace())
+
+    recorded: dict[str, list[bool]] = {}
+    compile_names = (
+        "compile_variant",
+        "compile_direct_variant",
+        "_compile_global_variant",
+        "compile_global_direct_variant",
+        "compile_coop_direct_vup_variant",
+        "compile_combine_vup_variant",
+    )
+
+    def _rec(name: str):
+        def _fn(*_a, **kw):
+            recorded.setdefault(name, []).append(kw["use_pdl"])
+            return name
+
+        return _fn
+
+    for name in compile_names:
+        monkeypatch.setattr(kernel, name, _rec(name))
+
+    build(0, num_heads=16)
+
+    assert set(recorded) == set(compile_names)
+    for name, flags in recorded.items():
+        assert flags and all(flag is False for flag in flags), (name, flags)

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 import torch
 import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.comm import _moe_lamport_kernel as _k
@@ -59,7 +60,7 @@ def precompile_sparse_dispatch(
     threads: int | None = None,
     store_mode: str | None = None,
     poll_mode: str | None = None,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
 ) -> None:
     """Compile sparse Lamport dispatch CuTe DSL variants ahead of CUDA-graph capture."""
     if local_experts <= 0 or world < _SPARSE_MIN_WORLD or world > _MAX_WORLD or hidden % 256 != 0:
@@ -68,6 +69,7 @@ def precompile_sparse_dispatch(
     th = cute_k.DEFAULT_THREADS if threads is None else int(threads)
     sm = cute_k.DEFAULT_STORE_MODE if store_mode is None else str(store_mode)
     pm = cute_k.DEFAULT_POLL_MODE if poll_mode is None else str(poll_mode)
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     batch_choices = _RECV_BATCH_CHOICES if world > _SPARSE_MIN_WORLD else (1, 2, 4)
     for sync_ack in (False, True):
         for recv_batch in batch_choices:
@@ -81,8 +83,105 @@ def precompile_sparse_dispatch(
                 recv_batch=recv_batch,
                 store_mode=sm,
                 poll_mode=pm,
-                use_pdl=use_pdl,
+                use_pdl=pdl,
             )
+
+
+def _call_sparse_cute(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    counts: Sequence[int],
+    workspace: MoeCommWorkspace,
+    *,
+    local_experts: int,
+    threads: int | None = None,
+    recv_batch: int | None = None,
+    store_mode: str | None = None,
+    poll_mode: str | None = None,
+    max_blocks_per_sm_cap: int | None = None,
+    use_pdl: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    cute_k = _get_cute_sparse_dispatch()
+    total, widest = sum(counts), max(counts)
+    tile_rows = workspace.max_rows
+    hidden = codes.shape[1] * 2
+    scales_words = codes.shape[1] // 16
+    out_codes = codes.new_empty((total, codes.shape[1]))
+    out_scales = scales.new_empty((total * scales_words * 2,))
+    out_ids = ids.new_empty((total, ids.shape[1]))
+    out_weights = weights.new_empty((total, weights.shape[1]))
+    padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
+    multi_round = widest > tile_rows
+    sync_ack = multi_round or min(counts) == 0
+    device_id = workspace.buffer.device.index
+    th = cute_k.DEFAULT_THREADS if threads is None else int(threads)
+    sm = cute_k.DEFAULT_STORE_MODE if store_mode is None else str(store_mode)
+    pm = cute_k.DEFAULT_POLL_MODE if poll_mode is None else str(poll_mode)
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    region_bytes = workspace.region_words * 2
+    ack_off_bytes = workspace.ack_off * 2
+    payload_base_bytes = cute_k.payload_base_bytes_for(tile_rows)
+    rem_peers = workspace.world - 1
+
+    codes_u8 = codes.view(torch.uint8).reshape(-1)
+    scales_u8 = scales.view(torch.uint8).reshape(-1)
+    ids_u8 = ids.view(torch.uint8).reshape(-1)
+    weights_u8 = weights.view(torch.uint8).reshape(-1)
+    out_codes_u8 = out_codes.view(torch.uint8).reshape(-1)
+    out_scales_u8 = out_scales.view(torch.uint8).reshape(-1)
+    out_ids_u8 = out_ids.view(torch.uint8).reshape(-1)
+    out_weights_u8 = out_weights.view(torch.uint8).reshape(-1)
+    buf_u8 = workspace.buffer.view(torch.uint8).reshape(-1)
+
+    for row_off in range(0, max(widest, 1), tile_rows):
+        round_widest = max(0, min(tile_rows, widest - row_off))
+        if recv_batch is not None:
+            rb = int(recv_batch)
+        else:
+            rb = _select_recv_batch(rem_peers, round_widest, workspace.programs)
+        compiled = cute_k.get_compiled_sparse_dispatch(
+            device_id,
+            hidden=hidden,
+            world=workspace.world,
+            local_experts=local_experts,
+            sync_ack=sync_ack,
+            threads=th,
+            recv_batch=rb,
+            store_mode=sm,
+            poll_mode=pm,
+            use_pdl=pdl,
+        )
+        max_ctas = compiled.max_resident_ctas
+        if max_blocks_per_sm_cap is not None:
+            max_ctas = min(max_ctas, compiled.sm_count * max(1, int(max_blocks_per_sm_cap)))
+        peer_batches = (round_widest + rb - 1) // rb if round_widest > 0 else 0
+        num_batches = rem_peers * peer_batches
+        programs = min(max(round_widest, num_batches, 1), max_ctas)
+        compiled.launch(
+            codes_u8,
+            scales_u8,
+            ids_u8,
+            weights_u8,
+            out_codes_u8,
+            out_scales_u8,
+            out_ids_u8,
+            out_weights_u8,
+            buf_u8,
+            workspace.peers,
+            workspace.state,
+            workspace.rank,
+            *padded,
+            region_bytes,
+            row_off,
+            tile_rows,
+            round_widest,
+            ack_off_bytes,
+            payload_base_bytes,
+            programs,
+        )
+    return out_codes, out_scales, out_ids, out_weights
 
 
 #: The most ranks the kernel's row counts address.
@@ -200,102 +299,6 @@ class LamportMoeDispatch(OpWrapper):
       polling.
     """
 
-    def _call_sparse_cute(
-        self,
-        codes: torch.Tensor,
-        scales: torch.Tensor,
-        ids: torch.Tensor,
-        weights: torch.Tensor,
-        counts: Sequence[int],
-        workspace: MoeCommWorkspace,
-        *,
-        local_experts: int,
-        threads: int | None = None,
-        recv_batch: int | None = None,
-        store_mode: str | None = None,
-        poll_mode: str | None = None,
-        max_blocks_per_sm_cap: int | None = None,
-        use_pdl: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        cute_k = _get_cute_sparse_dispatch()
-        total, widest = sum(counts), max(counts)
-        tile_rows = workspace.max_rows
-        hidden = codes.shape[1] * 2
-        scales_words = codes.shape[1] // 16
-        out_codes = codes.new_empty((total, codes.shape[1]))
-        out_scales = scales.new_empty((total * scales_words * 2,))
-        out_ids = ids.new_empty((total, ids.shape[1]))
-        out_weights = weights.new_empty((total, weights.shape[1]))
-        padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
-        multi_round = widest > tile_rows
-        sync_ack = multi_round or min(counts) == 0
-        device_id = workspace.buffer.device.index
-        th = cute_k.DEFAULT_THREADS if threads is None else int(threads)
-        sm = cute_k.DEFAULT_STORE_MODE if store_mode is None else str(store_mode)
-        pm = cute_k.DEFAULT_POLL_MODE if poll_mode is None else str(poll_mode)
-        region_bytes = workspace.region_words * 2
-        ack_off_bytes = workspace.ack_off * 2
-        payload_base_bytes = cute_k.payload_base_bytes_for(tile_rows)
-        rem_peers = workspace.world - 1
-
-        codes_u8 = codes.view(torch.uint8).reshape(-1)
-        scales_u8 = scales.view(torch.uint8).reshape(-1)
-        ids_u8 = ids.view(torch.uint8).reshape(-1)
-        weights_u8 = weights.view(torch.uint8).reshape(-1)
-        out_codes_u8 = out_codes.view(torch.uint8).reshape(-1)
-        out_scales_u8 = out_scales.view(torch.uint8).reshape(-1)
-        out_ids_u8 = out_ids.view(torch.uint8).reshape(-1)
-        out_weights_u8 = out_weights.view(torch.uint8).reshape(-1)
-        buf_u8 = workspace.buffer.view(torch.uint8).reshape(-1)
-
-        for row_off in range(0, max(widest, 1), tile_rows):
-            round_widest = max(0, min(tile_rows, widest - row_off))
-            if recv_batch is not None:
-                rb = int(recv_batch)
-            else:
-                rb = _select_recv_batch(rem_peers, round_widest, workspace.programs)
-            compiled = cute_k.get_compiled_sparse_dispatch(
-                device_id,
-                hidden=hidden,
-                world=workspace.world,
-                local_experts=local_experts,
-                sync_ack=sync_ack,
-                threads=th,
-                recv_batch=rb,
-                store_mode=sm,
-                poll_mode=pm,
-                use_pdl=use_pdl,
-            )
-            max_ctas = compiled.max_resident_ctas
-            if max_blocks_per_sm_cap is not None:
-                max_ctas = min(max_ctas, compiled.sm_count * max(1, int(max_blocks_per_sm_cap)))
-            peer_batches = (round_widest + rb - 1) // rb if round_widest > 0 else 0
-            num_batches = rem_peers * peer_batches
-            programs = min(max(round_widest, num_batches, 1), max_ctas)
-            compiled.launch(
-                codes_u8,
-                scales_u8,
-                ids_u8,
-                weights_u8,
-                out_codes_u8,
-                out_scales_u8,
-                out_ids_u8,
-                out_weights_u8,
-                buf_u8,
-                workspace.peers,
-                workspace.state,
-                workspace.rank,
-                *padded,
-                region_bytes,
-                row_off,
-                tile_rows,
-                round_widest,
-                ack_off_bytes,
-                payload_base_bytes,
-                programs,
-            )
-        return out_codes, out_scales, out_ids, out_weights
-
     def __call__(
         self,
         codes: torch.Tensor,
@@ -306,7 +309,7 @@ class LamportMoeDispatch(OpWrapper):
         workspace: MoeCommWorkspace,
         *,
         local_experts: int = 0,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden = codes.shape[1] * 2
         if (
@@ -315,7 +318,7 @@ class LamportMoeDispatch(OpWrapper):
             and hidden % 256 == 0
             and workspace.buffer.is_cuda
         ):
-            return self._call_sparse_cute(
+            return _call_sparse_cute(
                 codes,
                 scales,
                 ids,
@@ -422,7 +425,7 @@ class LamportMoeDispatch(OpWrapper):
         workspace: MoeCommWorkspace,
         *,
         local_experts: int = 0,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         assert local_experts >= 0, local_experts

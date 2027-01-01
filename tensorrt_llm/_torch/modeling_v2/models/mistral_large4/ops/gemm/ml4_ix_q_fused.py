@@ -32,6 +32,8 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 try:
     import torch
 except ImportError:  # pragma: no cover - pure-Python host helpers work without torch
@@ -394,7 +396,7 @@ def _run(
     use_cluster = resolved.reduce_mode == "cluster"
     trigger_early = resolved.trigger_early
     max_m = 4 if m <= 4 else 8
-    use_pdl = True if use_pdl is None else bool(use_pdl)
+    use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
 
     key = (
         resolved.reduce_mode,
@@ -673,7 +675,7 @@ class Ml4IxQFused(OpWrapper):
             head_weight_scale,
             q_fp8_out,
             weights_out,
-            use_pdl=True if use_pdl is None else bool(use_pdl),
+            use_pdl=get_env_enable_pdl() if use_pdl is None else bool(use_pdl),
         )
         return True
 

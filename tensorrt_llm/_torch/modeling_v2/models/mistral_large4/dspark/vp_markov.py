@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import triton
 
 from tensorrt_llm._torch.distributed import allgather
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.speculative.vocab_parallel import (
     _LOCAL_BLOCK_V,
     _REDUCE_BLOCK_ROWS,
@@ -215,7 +216,7 @@ def build_symm_pair_exchange(
     fallback: _PairExchange,
     *,
     max_rows: int = _SYMM_EXCHANGE_MAX_ROWS,
-    use_pdl: bool = True,
+    use_pdl: Optional[bool] = None,
 ) -> Optional[SymmPairExchange]:
     """Build or fetch a cached 3-slot MNNVL ``SymmPairExchange`` for ``mapping``."""
     if (
@@ -232,7 +233,8 @@ def build_symm_pair_exchange(
     dev_idx = torch.cuda.current_device()
     if torch.cuda.get_device_capability(dev_idx) not in ((10, 3), (10, 7)):
         return None
-    key = (int(mapping.tp_rank), int(mapping.tp_size), int(dev_idx), bool(use_pdl))
+    use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    key = (int(mapping.tp_rank), int(mapping.tp_size), int(dev_idx), use_pdl)
     cached = _SYMM_EXCHANGE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -685,10 +687,10 @@ class SoftcapVocabParallelHead(VocabParallelHead):
         *,
         softcap: Optional[float] = None,
         gather_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-        use_pdl: bool = True,
+        use_pdl: Optional[bool] = None,
     ) -> None:
         super().__init__(lm_head)
-        self._use_pdl = bool(use_pdl)
+        self._use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         symm_ex = build_symm_pair_exchange(lm_head.mapping, self._exchange, use_pdl=self._use_pdl)
         if symm_ex is not None:
             self._exchange = symm_ex

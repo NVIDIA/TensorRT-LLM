@@ -241,8 +241,8 @@ def build_workspace(
     peer_flags = [fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)]
     state = torch.zeros(_SIGNAL_STATE, dtype=torch.int32, device=dev)
 
-    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
-    common = dict(use_ready_flags=False, use_pdl=pdl)
+    use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    common = dict(use_ready_flags=False, use_pdl=use_pdl)
     # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled across
     # all TP sizes on SM103; SM107 defers to the kernel's world_size >= 8 default.
     if parallel_poll_peers is not None:

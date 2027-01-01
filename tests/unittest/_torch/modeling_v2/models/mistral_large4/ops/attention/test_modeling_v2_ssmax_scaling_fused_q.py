@@ -354,8 +354,11 @@ def test_ssmax_fused_q_with_rope_table_exact_parity(heads: int, tokens: int, rop
     """`rope_table` rotates the fused-query tail bitwise against reference and preserves poison."""
     g = torch.Generator(device="cuda").manual_seed(3000 + heads * 31 + tokens + int(rope))
     q = _queries((tokens, heads, 128), "normal", g)
-    positions = torch.randint(-2, 4096, (tokens,), generator=g, device="cuda", dtype=torch.int32)
+    positions = torch.randint(0, 4096, (tokens,), generator=g, device="cuda", dtype=torch.int32)
     positions[0] = 0
+    if tokens > 2:
+        positions[1] = -1
+        positions[-1] = -2
     s = (torch.rand((heads,), generator=g, device="cuda") * 0.66 - 0.08).to(torch.bfloat16)
     b = (torch.rand((heads,), generator=g, device="cuda") * 0.70 + 0.90).to(torch.bfloat16)
     ang = torch.randn((4096, 32), generator=g, device="cuda", dtype=torch.float32)

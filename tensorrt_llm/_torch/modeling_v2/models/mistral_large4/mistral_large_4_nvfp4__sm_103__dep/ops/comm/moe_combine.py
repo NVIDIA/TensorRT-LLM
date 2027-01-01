@@ -9,6 +9,7 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
@@ -35,7 +36,7 @@ def moe_combine_epilogue(
     eps: float,
     *,
     emit_fp8: bool = False,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse ``routed + shared`` with optional in-place residual add, RMSNorm, and FP8 quant."""
     if residual is None:
@@ -53,7 +54,8 @@ def moe_combine_epilogue(
             return out, fp8_codes, fp8_scale
         return out
     routed.add_(shared)
-    out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps, use_pdl=use_pdl)
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps, use_pdl=pdl)
     if emit_fp8:
         fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
         return out, fp8_codes, fp8_scale
@@ -107,7 +109,7 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         *,
         emit_fp8: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if use_one_shot(counts, comm):
             out = lamport_moe_combine(
@@ -173,7 +175,7 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         *,
         emit_fp8: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         if use_one_shot(counts, comm):

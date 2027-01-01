@@ -13,6 +13,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -362,12 +363,12 @@ class SSMaxIndexerQSideFused(OpWrapper):
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = q.shape[0]
         if tokens == 0:
             return q_fp8_out, weights_out
-        pdl = bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         _ssmax_indexer_q_side_kernel[(tokens,)](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0), cos_sin,
             cos_sin.shape[0] - 1, wq, wq.stride(0), float(weight_scale), q_fp8_out, weights_out,
@@ -387,12 +388,14 @@ class SSMaxIndexerQSideFused(OpWrapper):
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fresh ``(q_fp8, weights)`` from `ssmax_scaling`, RoPE, FP8 quantization, and weighting.
+
+        Callers pre-clamp `positions` to be non-negative (enforced by `is_valid`).
+        Ignores `q_fp8_out`, `weights_out`, and `use_pdl`.
+        """
         del use_pdl
-        """Fresh ``(q_fp8, weights)``: `ssmax_scaling`'s reference chain, then interleaved RoPE,
-        UE8M0 FP8 quantization and head-weight folding; `q_fp8_out` and `weights_out` are not
-        read."""
         scaled = ssmax_scaling.reference(q, positions, s, b)
         tokens = scaled.shape[0]
         pe_bf16 = scaled[..., :ROPE_DIM]
@@ -436,7 +439,7 @@ class SSMaxIndexerQSideFused(OpWrapper):
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         # Each is addressed through a layout the kernel assumes and answers wrongly otherwise.

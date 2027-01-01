@@ -24,6 +24,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
 PING_PONG = 3
+EPOCH_WRAP = (
+    PING_PONG << 29
+)  # Multiple of PING_PONG below 2^31 so cur_epoch % 3 never wraps negative.
 STATE_WORDS = 8
 _STATE_EPOCH = 0
 _STATE_SLOT_ROWS = 1  # slots 1, 2, 3
@@ -155,6 +158,21 @@ def _fence_acq_rel_sys(*, loc=None, ip=None):
         None,
         [],
         "fence.acq_rel.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_proxy_alias(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.alias;",
         "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -393,6 +411,8 @@ class SymmPairExchangeKernel:
         uc_base = uc_buf.iterator.toint()
 
         # Step 1: Reduce local splits per row and 1-shot multicast publish to all peers.
+        if cutlass.const_expr(self.use_mc):
+            _fence_proxy_alias()
         row = warp
         while row < rows:
             best_v = neg_inf
@@ -437,6 +457,8 @@ class SymmPairExchangeKernel:
                 sentinel,
             )
             cidx = cidx + cutlass.Int32(NUM_THREADS)
+        if cutlass.const_expr(self.use_mc):
+            _fence_proxy_alias()
         _fence_acq_rel_sys()
 
         # Step 2: Relaxed-sys poll all W peers per row + single acquire fence + global argmax.
@@ -474,7 +496,12 @@ class SymmPairExchangeKernel:
                 state.iterator + cutlass.Int64(_STATE_SLOT_ROWS) + cutlass.Int64(cur_slot)
             ).llvm_ptr
             cute.arch.store(cur_rows_ptr, rows, sem="release", scope="gpu")
-            cute.arch.store(epoch_ptr, cur_epoch + cutlass.Int32(1), sem="release", scope="gpu")
+            cute.arch.store(
+                epoch_ptr,
+                (cur_epoch + cutlass.Int32(1)) % cutlass.Int32(EPOCH_WRAP),
+                sem="release",
+                scope="gpu",
+            )
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -593,13 +620,14 @@ class FusedSymmExchangeMarkovGateKernel:
 
         cur_epoch = cutlass.Int32(0)
         cur_slot = cutlass.Int32(0)
+        target_epoch = cutlass.Int32(0)
         epoch_ptr = (state.iterator + cutlass.Int64(_STATE_EPOCH)).llvm_ptr
         ready_ptr = (state.iterator + cutlass.Int64(_STATE_READY_EPOCH)).llvm_ptr
 
         if cutlass.const_expr(self.do_exchange):
             cur_epoch = cute.arch.load(epoch_ptr, cutlass.Int32, sem="acquire", scope="gpu")
             cur_slot = cur_epoch % cutlass.Int32(PING_PONG)
-            target_epoch = cur_epoch + cutlass.Int32(1)
+            target_epoch = (cur_epoch + cutlass.Int32(1)) % cutlass.Int32(EPOCH_WRAP)
             if cta == zero:
                 neg_inf = _u32_to_f32(cutlass.Uint32(0xFF800000))
                 int32_max = cutlass.Int32(0x7FFFFFFF)
@@ -614,6 +642,8 @@ class FusedSymmExchangeMarkovGateKernel:
                 uc_base = uc_buf.iterator.toint()
 
                 # Publish local argmax per row.
+                if cutlass.const_expr(self.use_mc):
+                    _fence_proxy_alias()
                 row = warp
                 while row < rows:
                     best_v = neg_inf
@@ -663,6 +693,8 @@ class FusedSymmExchangeMarkovGateKernel:
                         sentinel,
                     )
                     cidx = cidx + cutlass.Int32(NUM_THREADS)
+                if cutlass.const_expr(self.use_mc):
+                    _fence_proxy_alias()
                 _fence_acq_rel_sys()
 
                 # Poll all W peers with relaxed.sys + single acquire fence.
@@ -836,9 +868,7 @@ class FusedSymmExchangeMarkovGateKernel:
                     ).llvm_ptr
                     cute.arch.store(done_llvm, zero, sem="release", scope="gpu")
                     cute.arch.store(cur_rows_ptr, rows, sem="release", scope="gpu")
-                    cute.arch.store(
-                        epoch_ptr, cur_epoch + cutlass.Int32(1), sem="release", scope="gpu"
-                    )
+                    cute.arch.store(epoch_ptr, target_epoch, sem="release", scope="gpu")
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 

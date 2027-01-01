@@ -10,8 +10,8 @@ Covers TP4 (``I=1536``), TP8 (``I=768``), and TP16 (``I=384``) with:
 * Standard SwiGLU (``silu(gate) * up``) for both routed NVFP4 experts and FP8 shared expert,
 * Lossless ``FP8_PB_WO`` (128x128 power-of-2 block scales) and DeepGEMM MN-major packed UE8M0
   ``int32`` scales -> 1x32 UE8M0 R128c4 uint8 conversion for pre-tiled shared-expert execution,
-* Uniform single-domain HBM3e execution (``locality_mode="none"``) sized to 152 SMs on GB300
-  (128 routed CTAs + 24 shared CTAs = 152 CTAs),
+* Uniform single-domain HBM3e execution (``locality_mode="none"``) sized dynamically to
+  ``min(192, sms_all - nsh)`` routed CTAs plus ``nsh`` shared CTAs from the per-M tuning tables,
 * Optional direct multicast all-reduce push (``ar_push_desc``, ``ar_push_desc_from_lamport``,
   ``world_size`` in ``{4, 8, 16}``).
 """
@@ -27,6 +27,7 @@ from typing import Literal, Optional, Sequence
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 __all__ = [
@@ -110,6 +111,8 @@ _TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 16)
 _TP4_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 _TP4_CUM_BALANCE_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
+# Mixing nsh=24 and nsh=12 across M caches a second shared-expert pretiled image
+# (FP8 weights + scales) per MoE layer: 14,598,144 B at TP8 and 7,299,072 B at TP16.
 _TP8_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
 _TP8_B2IMG_BY_M = (0, 0, 1, 1, 0, 0, 0, 1)
 _TP8_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
@@ -728,8 +731,8 @@ Ml4MoeHandle = Ml4MoeLayer
 class Ml4MoeState:
     """Load-time workspace and compiled CuTe DSL kernel owner for SM103 ML4 MoE (1..8 tokens).
 
-    Sizes routed CTAs dynamically to ``min(192, sms_all - 24)`` (128 routed + 24 shared = 152 CTAs
-    on GB300) with ``locality_mode="none"``.
+    Sizes routed CTAs dynamically to ``min(192, sms_all - nsh)`` with ``nsh`` from the per-M tuning
+    tables and ``locality_mode="none"``.
     """
 
     def __init__(
@@ -744,7 +747,7 @@ class Ml4MoeState:
         shared: bool = True,
         locality_mode: Literal["none", "auto"] = "none",
         early_ar_release: bool = False,
-        use_pdl: bool = True,
+        use_pdl: Optional[bool] = None,
         pretiled: Optional[dict[tuple, torch.Tensor]] = None,
         tune_overrides: Optional[dict[str, int]] = None,
     ) -> None:
@@ -818,13 +821,14 @@ class Ml4MoeState:
             cum_balance=cum_balance,
         )
 
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         self.config: dict[str, int] = {
             "m_max": num_tokens,
             "num_ctas": self.num_ctas,
             "nb2_cap": nb_cap,
             "fused_router": 1,
             "timing": 0,
-            "use_pdl": int(bool(use_pdl)),
+            "use_pdl": int(pdl),
             "i_tp": inter,
             "locality_mode": 0,
             "grid_ctas": grid_ctas,
@@ -1165,6 +1169,7 @@ def build(
     shared: bool = True,
     locality_mode: Literal["none", "auto"] = "none",
     early_ar_release: bool = False,
+    use_pdl: Optional[bool] = None,
 ) -> Ml4MoeHandle:
     """Load-time constructor returning a compiled frozen :class:`Ml4MoeHandle`."""
     state = Ml4MoeState(
@@ -1177,6 +1182,7 @@ def build(
         shared=shared,
         locality_mode=locality_mode,
         early_ar_release=early_ar_release,
+        use_pdl=use_pdl,
     )
     handle = state.layer(
         fc1_w,

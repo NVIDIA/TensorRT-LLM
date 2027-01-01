@@ -15,6 +15,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -137,13 +138,14 @@ def _ssmax_fused_q_kernel(
 class SSMaxScalingFusedQ(OpWrapper):
     """``out = ssmax_scaling(q, positions, s, b)``, and the absorbed query's rope tail from it.
 
-    `q` is the MLA query ``[T, H, 128]`` bf16, `positions` the step's ``[T]`` position ids,
+    `q` is the MLA query ``[T, H, 128]`` bf16, `positions` the step's ``[T]`` position ids
+    (negative entries clamp to 0 for both the SSMax scale and the RoPE index),
     `s` and `b` this rank's ``[H]`` slice of the 64 per-head parameters (all 64 at dep4).
     `out` (``[T, H, 128]`` bf16, may be `q` itself) receives the scaled query, bitwise
-    `ssmax_scaling`'s, and `tail` (``[T, H, 64]`` bf16, the ``[..., 512:576]`` view of this
-    rank's heads of the 576-wide fused query) receives ``out[..., 64:]`` when `rope`, zeros
-    otherwise (a NoPE layer, whose 128 dims are all nope and whose query tail is zero).
-    Returns `out`.
+    `ssmax_scaling`'s on ``positions.clamp_min(0)``, and `tail` (``[T, H, 64]`` bf16, the
+    ``[..., 512:576]`` view of this rank's heads of the 576-wide fused query) receives
+    ``out[..., 64:]`` when `rope`, zeros otherwise (a NoPE layer, whose 128 dims are all nope
+    and whose query tail is zero). Returns `out`.
 
     Fusion boundary: the scaling, the rope half's copy into the fused query and a NoPE
     layer's zero tail. The K-B absorption of ``out[..., :nope]`` into the fused query's first
@@ -564,7 +566,7 @@ class SSMaxScalingFusedQ(OpWrapper):
     s and b of all 72 layers at every position 0..1048575 in every call site's layout of the
     fused query (the test runs all three). Stage by stage (the unfused op, then this
     kernel):
-      positions.to(float32)      int to fp32 (exact below 2^24)   the same conversion
+      positions.clamp_min(0).to(float32)  clamp negative positions to 0, then int to fp32 (exact below 2^24)
       + 1                        fp32 add                         fp32 add
       torch.log                  fp32 logf (libdevice __nv_logf)  libdevice.log, the same
                                                                   function: fp32-bitwise at
@@ -611,13 +613,13 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
-        use_pdl: bool = True,
+        use_pdl: Optional[bool] = None,
     ) -> torch.Tensor:
         tokens, heads = q.shape[0], q.shape[1]
         if tokens == 0:
             return out
         hb = min(_HEADS_PER_PROGRAM, triton.next_power_of_2(heads))
-        pdl = bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         apply_rope = bool(rope) and rope_table is not None
         table = rope_table if apply_rope else q
         max_pos = rope_table.shape[0] - 1 if apply_rope else 0
@@ -641,12 +643,15 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
-        use_pdl: bool = True,
+        use_pdl: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fresh ``(out, tail)`` from `ssmax_scaling`'s reference chain on non-negative positions.
+
+        Clamps negative positions to 0 before scaling and RoPE indexing.
+        Ignores `out`, `tail`, and `use_pdl`.
+        """
         del use_pdl
-        """Fresh ``(out, tail)``: `ssmax_scaling`'s reference chain, then its rope half (optionally
-        rotated with `rope_table`) or zeros; `out` and `tail` are not read."""
-        scaled = ssmax_scaling.reference(q, positions, s, b)
+        scaled = ssmax_scaling.reference(q, positions.clamp_min(0), s, b)
         if not rope:
             return scaled, torch.zeros_like(scaled[..., HALF:])
         new_tail = scaled[..., HALF:].clone()
@@ -672,7 +677,7 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
-        use_pdl: bool = True,
+        use_pdl: Optional[bool] = None,
     ) -> None:
         del use_pdl
         # Each is addressed through strides the kernel assumes, and answers wrongly otherwise.

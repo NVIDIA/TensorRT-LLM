@@ -51,6 +51,8 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 try:
     from cutlass._mlir import ir as _ir
     from cutlass._mlir.dialects import llvm as _llvm
@@ -704,6 +706,20 @@ if _dsl_user_op is not None:
             ip=ip,
         )
 
+    @_dsl_user_op
+    def _fence_proxy_alias(*, loc=None, ip=None):
+        """Alias-proxy fence ordering multicast and unicast views of the same memory."""
+        _llvm.inline_asm(
+            None,
+            [],
+            "fence.proxy.alias;",
+            "~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
 else:  # pragma: no cover - older DSL packages
 
     def _multimem_st_v4_b32(*args, **kwargs):
@@ -754,8 +770,8 @@ else:  # pragma: no cover - older DSL packages
     def _add_bf16x2_word_to_u32(*args, **kwargs):
         raise RuntimeError("packed bf16x2 add requires cutlass._mlir.dialects.llvm")
 
-    def _fence_acq_rel_sys(*args, **kwargs):
-        raise RuntimeError("system fence requires cutlass._mlir.dialects.llvm")
+    def _fence_proxy_alias(*args, **kwargs):
+        raise RuntimeError("alias proxy fence requires cutlass._mlir.dialects.llvm")
 
 
 @cute.jit
@@ -4461,6 +4477,7 @@ def _twoshot_stage_group(
                             _BF16_VEC_SIZE,
                             alignment=_ALIGNMENT_BYTES,
                         )
+    _fence_proxy_alias()
     prims.barrier_cta_sync(0)
     if tidx == 0:
         for r in cutlass.range_constexpr(WORLD_SIZE):
@@ -4995,6 +5012,7 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
                                     VECS_PER_THREAD,
                                     EMIT_NVFP4,
                                 )
+                _fence_proxy_alias()
                 prims.barrier_cta_sync(0)
                 if tidx == 0:
                     for target_rank in cutlass.range_constexpr(WORLD_SIZE):
@@ -5415,6 +5433,7 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
                                         VECS_PER_THREAD,
                                         EMIT_NVFP4,
                                     )
+                    _fence_proxy_alias()
                     prims.barrier_cta_sync(0)
                     if tidx == 0:
                         for target_rank in cutlass.range_constexpr(WORLD_SIZE):
@@ -6141,7 +6160,7 @@ def compile_fused_out_quant_for_rank(
     _validate_pdl_release_policy(pdl_release_policy)
     _validate_multicast_publish(multicast_publish, use_ready_flags, split_rows)
     if use_pdl is None:
-        use_pdl = True
+        use_pdl = get_env_enable_pdl()
     _validate_signal_advance_flags(
         last_cta_signal_advance,
         aggregate_signal_at_cluster_root,
@@ -6349,7 +6368,7 @@ def _compile_twoshot_common(
             f"got {pdl_release_policy!r}"
         )
     if use_pdl is None:
-        use_pdl = True
+        use_pdl = get_env_enable_pdl()
     if not use_device_signal_state:
         raise ValueError("two-shot kernel requires device signal state")
     if max_ctas < 0 or consumer_ctas < 0:

@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _widen_softcap_kernel as _kernel,
@@ -68,11 +69,11 @@ class TritonWidenSoftcap(OpWrapper):
         ),
     )
 
-    def __call__(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, cap: float, *, use_pdl: bool | None = None) -> torch.Tensor:
         rows, cols = x.shape
         out = x.new_empty((rows, cols), dtype=torch.float32)
         inv_cap = float(np.float32(1.0) / np.float32(cap))
-        pdl = bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         _kernel.softcap_gather_kernel[(rows, 1, triton.cdiv(cols, _BLOCK_V))](
             x,
             rows,
@@ -89,11 +90,13 @@ class TritonWidenSoftcap(OpWrapper):
         )
         return out
 
-    def reference(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
+    def reference(
+        self, x: torch.Tensor, cap: float, *, use_pdl: bool | None = None
+    ) -> torch.Tensor:
         del use_pdl
         return torch.tanh(x.float() / cap) * cap
 
-    def is_valid(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> None:
+    def is_valid(self, x: torch.Tensor, cap: float, *, use_pdl: bool | None = None) -> None:
         del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous():
             raise ValueError(

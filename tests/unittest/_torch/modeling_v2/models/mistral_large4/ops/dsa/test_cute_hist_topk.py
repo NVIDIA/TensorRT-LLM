@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     cute_hist_shard_meta,
     cute_hist_topk,
     default_l_thresh,
+    hist_topk_logits_width,
     hist_topk_supported,
     iss_l_thresh,
     paged_mqa_logits_metadata,
@@ -62,6 +63,12 @@ def test_should_use_iss_static_eligibility(monkeypatch: pytest.MonkeyPatch) -> N
     assert not should_use_iss(1_048_576, 1, 4, 8, 32, has_workspace=False)
     assert shard_capacity(1_048_584, 4) == MAX_SHARD_W4 == max_shard_for_world(4)
     assert shard_capacity(1_048_584, 8) == MAX_SHARD == max_shard_for_world(8)
+    assert hist_topk_logits_width(32776, 8) == 32896
+    assert hist_topk_logits_width(32776, 4) == 32896
+    assert hist_topk_logits_width(32768, 8) == 32768
+    assert hist_topk_logits_width(9000, 4) == 9088
+    assert hist_topk_logits_width(1_048_584, 8) == MAX_SHARD
+    assert hist_topk_logits_width(1_048_584, 4) == MAX_SHARD_W4
     assert workspace_words(4, MAX_ROWS) * 4 <= 32 * 1024 * 1024
     assert default_l_thresh(4) == 32768
     assert default_l_thresh(8) == ISS_DEFAULT_L_THRESH
@@ -292,23 +299,26 @@ def test_cute_hist_topk_local_bypass_cells(cell) -> None:
 
 @pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
 @pytest.mark.parametrize(
-    ("kv_lens_list", "pattern"),
+    ("kv_lens_list", "pattern", "logits_width"),
     [
-        ([2048], "randn"),
-        ([2051], "randn"),
-        ([32768], "randn"),
-        ([131072], "randn"),
-        ([65536], "ties"),
-        ([65536], "special"),
-        ([131072], "saturated"),
-        ([2049, 32768, 65536, 131072], "randn"),
-        ([32768, 65536, 131072, 131072], "ties"),
-        ([65536, 131072, 131072, 131072], "saturated"),
-        ([2048, 2051, 32768, 65536, 98304, 131072] * 2, "randn"),
-        ([2048, 4096, 32768, 65536, 98304, 110000, 131072, 131072] * 2, "ties"),
+        ([2048], "randn", MAX_SHARD),
+        ([2051], "randn", MAX_SHARD),
+        ([32768], "randn", MAX_SHARD),
+        ([32770], "randn", hist_topk_logits_width(32776, 8)),
+        ([131072], "randn", MAX_SHARD),
+        ([65536], "ties", MAX_SHARD),
+        ([65536], "special", MAX_SHARD),
+        ([131072], "saturated", MAX_SHARD),
+        ([2049, 32768, 65536, 131072], "randn", MAX_SHARD),
+        ([32768, 65536, 131072, 131072], "ties", MAX_SHARD),
+        ([65536, 131072, 131072, 131072], "saturated", MAX_SHARD),
+        ([2048, 2051, 32768, 65536, 98304, 131072] * 2, "randn", MAX_SHARD),
+        ([2048, 4096, 32768, 65536, 98304, 110000, 131072, 131072] * 2, "ties", MAX_SHARD),
     ],
 )
-def test_cute_hist_topk_local_bypass_exactness(kv_lens_list: list[int], pattern: str) -> None:
+def test_cute_hist_topk_local_bypass_exactness(
+    kv_lens_list: list[int], pattern: str, logits_width: int
+) -> None:
     dev = torch.device("cuda")
     ws = build_local_hist_topk_workspace(torch.cuda.current_device(), next_n_variants=(4,))
     next_n = 4
@@ -318,7 +328,7 @@ def test_cute_hist_topk_local_bypass_exactness(kv_lens_list: list[int], pattern:
 
     g = torch.Generator(device=dev)
     g.manual_seed(1234 + sum(kv_lens_list))
-    logits = torch.randn((rows, MAX_SHARD), dtype=torch.float32, device=dev, generator=g)
+    logits = torch.randn((rows, logits_width), dtype=torch.float32, device=dev, generator=g)
     if pattern == "ties":
         logits = (logits * 4.0).round() / 4.0
     elif pattern == "special":

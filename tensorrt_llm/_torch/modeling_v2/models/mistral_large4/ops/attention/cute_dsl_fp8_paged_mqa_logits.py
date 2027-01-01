@@ -600,7 +600,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         return _Ml4PagedMQALogitsRunner.forward(
             q,
@@ -614,7 +614,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
             epi_dtype=epi_dtype,
             acc_dtype=acc_dtype,
             output_dtype=output_dtype,
-            pdl=use_pdl,
+            pdl=False if use_pdl is None else bool(use_pdl),
             kv_cache_policy=_L2_EVICT_FIRST_POLICY,
         )
 
@@ -645,15 +645,16 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         """The causal scores in fp64, rounded once; NaN where unspecified.
 
         Each sequence's pages are gathered from `kv_fused` first, so a strided
         or offset view and a pool of any size cost only what the sequence
-        reads. `schedule_meta` and the three dtype/tiling knobs do not change
-        the value and are not read.
+        reads. `schedule_meta`, `use_pdl`, and the three dtype/tiling knobs do
+        not change the value and are not read.
         """
+        del use_pdl
         batch, next_n, heads, head_dim = q.shape
         page = kv_fused.shape[1]
         out = torch.full(
@@ -694,7 +695,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         # One schedule row per CTA plus one, and the op launches one CTA per

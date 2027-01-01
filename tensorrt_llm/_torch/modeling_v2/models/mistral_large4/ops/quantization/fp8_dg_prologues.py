@@ -65,7 +65,7 @@ class LayerNormFp8QuantizeDg(OpWrapper):
         norm_b: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return _kernels.layer_norm_fp8_quantize_dg(x, norm_w, norm_b, eps, use_pdl=use_pdl)
 
@@ -76,7 +76,7 @@ class LayerNormFp8QuantizeDg(OpWrapper):
         norm_b: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del use_pdl
         normed = layer_norm.reference(x, norm_w, norm_b, eps)
@@ -89,7 +89,7 @@ class LayerNormFp8QuantizeDg(OpWrapper):
         norm_b: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del eps, use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(1) != 1 or x.shape[1] % 128 != 0:
@@ -136,7 +136,7 @@ class VUpFp8QuantizeDg(OpWrapper):
         lat: torch.Tensor,
         v_b_t: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return _kernels.v_up_fp8_quantize_dg(lat, v_b_t, use_pdl=use_pdl)
 
@@ -145,7 +145,7 @@ class VUpFp8QuantizeDg(OpWrapper):
         lat: torch.Tensor,
         v_b_t: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del use_pdl
         with true_fp32_matmul():
@@ -158,7 +158,7 @@ class VUpFp8QuantizeDg(OpWrapper):
         lat: torch.Tensor,
         v_b_t: torch.Tensor,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del use_pdl
         if lat.dtype != torch.bfloat16 or lat.dim() != 3 or lat.stride(2) != 1:
@@ -212,7 +212,7 @@ class VUpFp8QuantizeInto(OpWrapper):
         row_offset: int,
         scale_end: int,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         _kernels.v_up_fp8_quantize_into(
             lat, v_b_t, codes, scale_buf, row_offset, scale_end, use_pdl=use_pdl
@@ -227,7 +227,7 @@ class VUpFp8QuantizeInto(OpWrapper):
         row_offset: int,
         scale_end: int,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del use_pdl
         codes_ref = codes.clone()
@@ -250,7 +250,7 @@ class VUpFp8QuantizeInto(OpWrapper):
         row_offset: int,
         scale_end: int,
         *,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         v_up_fp8_quantize_dg.is_valid(lat, v_b_t, use_pdl=use_pdl)
         heads = lat.shape[1]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel, moe_finalize_row_kernel
@@ -77,13 +78,13 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         rows, topk = idx.shape
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
-            pdl = bool(use_pdl)
+            pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
             if skip_empty:
                 moe_finalize_row_kernel[(rows,)](
                     permuted,
@@ -125,7 +126,7 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         """The k-ordered fp32 sum of the weighted rows, rounded to bf16."""
         del use_pdl
@@ -150,7 +151,7 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
-        use_pdl: bool = True,
+        use_pdl: bool | None = None,
     ) -> None:
         del skip_empty, use_pdl
         assert permuted.dtype == torch.bfloat16 and permuted.stride(1) == 1, (

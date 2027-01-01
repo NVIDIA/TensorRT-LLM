@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 #: Leading-dimension alignment (in int32 words = 16 bytes) for DeepGEMM TMA scale loads.
 SCALE_LD_ALIGN = 4
 #: Single-wave row cutoff on GB300 (152 SMs) and tiled chunk width (exact divisor of 6144).
@@ -217,7 +219,7 @@ def layer_norm_fp8_quantize_dg(
     codes = torch.empty((rows, n), dtype=torch.float8_e4m3fn, device=x.device)
     scale_buf = torch.empty((num_words, scale_ld), dtype=torch.int32, device=x.device)
     if rows:
-        pdl = True if use_pdl is None else bool(use_pdl)
+        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
         aligned = x.stride(0) % 8 == 0
         if rows > _ONEPASS_MAX_ROWS and n % _TILED_BLOCK_C == 0:
             layer_norm_fp8_quantize_tiled_kernel[(scale_ld,)](
@@ -394,7 +396,7 @@ def v_up_fp8_quantize_into(
     scale_ld = scale_buf.shape[1]
     span = max(slice_rows, scale_end - row_offset)
     block_m, block_k, warps, stages = _v_up_launch_config(max(slice_rows, 1), kv)
-    pdl = True if use_pdl is None else bool(use_pdl)
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     v_st_h, v_st_k, v_st_n = v_b_t.stride(0), v_b_t.stride(1), v_b_t.stride(2)
     v_k_contig = v_st_k == 1
     v_n_contig = (not v_k_contig) and (v_st_n == 1)

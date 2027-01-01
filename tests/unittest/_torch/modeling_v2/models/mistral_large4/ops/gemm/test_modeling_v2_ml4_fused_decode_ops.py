@@ -29,6 +29,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.ml4_mx_gemv 
     prepare_r128c4_weight_scale,
 )
 
+__extra_import_path__ = ["../../../.."]
+from _validating import validating  # noqa: E402,F401 — needs the path declared above
+
 _SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="SM103 (GB300) required",
@@ -186,9 +189,20 @@ def test_ml4_wkv_a_rmsnorm_rope_append_parity(cell) -> None:
     ref_pool = ml4_wkv_a_rmsnorm_rope_append.reference(
         x, wkv_a_t, kv_norm, 1e-6, pos, rope_table, req_idx, block_table, pool, pool_row, is_rope
     )
-    ml4_wkv_a_rmsnorm_rope_append(
-        x, wkv_a_t, kv_norm, 1e-6, pos, rope_table, req_idx, block_table, pool, pool_row, is_rope
-    )
+    with validating(ml4_wkv_a_rmsnorm_rope_append):
+        ml4_wkv_a_rmsnorm_rope_append(
+            x,
+            wkv_a_t,
+            kv_norm,
+            1e-6,
+            pos,
+            rope_table,
+            req_idx,
+            block_table,
+            pool,
+            pool_row,
+            is_rope,
+        )
     for t in range(m):
         p = int(pos[t].item())
         blk = int(block_table[t, p // tpb].item())
@@ -234,9 +248,10 @@ def test_ml4_ix_wk_wp_cache_update_parity(cell) -> None:
     ref_kw_w, ref_pool = ml4_ix_wk_wp_cache_update.reference(
         x, wk_wp_t, k_norm_w, k_norm_b, pos, rope_table, k_pool, slot_fp8, slot_scale
     )
-    got_kw_w = ml4_ix_wk_wp_cache_update(
-        x, wk_wp_t, k_norm_w, k_norm_b, pos, rope_table, k_pool, slot_fp8, slot_scale
-    )
+    with validating(ml4_ix_wk_wp_cache_update):
+        got_kw_w = ml4_ix_wk_wp_cache_update(
+            x, wk_wp_t, k_norm_w, k_norm_b, pos, rope_table, k_pool, slot_fp8, slot_scale
+        )
     torch.testing.assert_close(got_kw_w, ref_kw_w, atol=2e-2, rtol=2e-2)
     for t in range(m):
         st = int(slot_tok[t].item())
@@ -266,19 +281,20 @@ def test_ml4_ix_wk_wp_cache_update_parity(cell) -> None:
         k_pool_nw = (
             torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
         )
-        got_nw = ml4_ix_wk_wp_cache_update(
-            x,
-            wk_only_t,
-            k_norm_w,
-            k_norm_b,
-            pos,
-            rope_table,
-            k_pool_nw,
-            slot_fp8,
-            slot_scale,
-            split_k=sk,
-            include_wp=False,
-        )
+        with validating(ml4_ix_wk_wp_cache_update):
+            got_nw = ml4_ix_wk_wp_cache_update(
+                x,
+                wk_only_t,
+                k_norm_w,
+                k_norm_b,
+                pos,
+                rope_table,
+                k_pool_nw,
+                slot_fp8,
+                slot_scale,
+                split_k=sk,
+                include_wp=False,
+            )
         assert got_nw is None
         if sk == 8:
             assert torch.equal(k_pool_nw.contiguous(), k_pool.contiguous())

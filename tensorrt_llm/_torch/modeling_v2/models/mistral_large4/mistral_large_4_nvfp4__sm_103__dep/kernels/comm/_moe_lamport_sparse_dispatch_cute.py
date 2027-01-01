@@ -27,6 +27,8 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 #: Packed two int16 -32768 (0x8000, bf16 -0.0) sentinel words as signed int32 (0x80008000).
 _SENTINEL_I32 = -2147450880
 #: Packed four int32 -1 (0xFFFFFFFF) words for non-target rows as signed int32.
@@ -1026,9 +1028,10 @@ def get_compiled_sparse_dispatch(
     recv_batch: int = DEFAULT_RECV_BATCH,
     store_mode: str = DEFAULT_STORE_MODE,
     poll_mode: str = DEFAULT_POLL_MODE,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
 ) -> CompiledSparseDispatch:
     """Compile (or fetch cached) CuTe DSL sparse Lamport dispatch kernel for ``device_id``."""
+    use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     key = (
         int(device_id),
         int(hidden),
@@ -1039,7 +1042,7 @@ def get_compiled_sparse_dispatch(
         int(recv_batch),
         str(store_mode),
         str(poll_mode),
-        bool(use_pdl),
+        use_pdl,
     )
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:

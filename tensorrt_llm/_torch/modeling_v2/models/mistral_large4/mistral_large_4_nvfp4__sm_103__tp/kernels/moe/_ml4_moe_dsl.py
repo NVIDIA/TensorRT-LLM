@@ -947,6 +947,11 @@ def _fence_proxy_async_global(*, loc=None, ip=None):
     _asm(None, [], "fence.proxy.async.global;", "", True, loc, ip)
 
 
+@dsl_user_op
+def _fence_proxy_alias(*, loc=None, ip=None):
+    _asm(None, [], "fence.proxy.alias;", "~{memory}", True, loc, ip)
+
+
 def _k128_osc(amax128):
     """ML4 1x128 FP8 quantization scale: amax floored at 1e-10, UE8M0 = ceil_pow2(amax / 448),
     exact inverse power of two (matching ``fp8_quantize_1x128_packed_ue8m0``)."""
@@ -3590,6 +3595,8 @@ def ml4_moe_kernel(
                 cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
 
                 # Finalize: fma chain over top-4 in original top-k order + optional shared add + optional AR push.
+                if ar_on:
+                    _fence_proxy_alias()
                 for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
                     pair = warp + cutlass.Int32(bt * 4)
                     bb = pair // cutlass.Int32(M_MAX)
@@ -3639,6 +3646,8 @@ def ml4_moe_kernel(
                                 _ar_push_pre(ard_now, slot_now, _bf16_round(acc_o), lane, t, cl)
                         else:
                             out.store(cutlass.BFloat16(acc_o), idx=ch)
+                if ar_on:
+                    _fence_proxy_alias()
 
             if tidx == 0:
                 epochs.store(ep + cutlass.Int32(1), idx=bx)

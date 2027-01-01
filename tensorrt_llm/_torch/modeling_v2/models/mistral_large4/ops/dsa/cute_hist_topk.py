@@ -106,6 +106,11 @@ def shard_capacity(max_seq_len: int, group_size: int) -> int:
     return shard_size(max_seq_len, group_size)
 
 
+def hist_topk_logits_width(max_ctx_len: int, tp_size: int) -> int:
+    """128-aligned logits width for ``cute_hist_topk``, capped at ``max_shard_for_world``."""
+    return min(shard_capacity(max_ctx_len, 1), max_shard_for_world(tp_size))
+
+
 def should_use_iss(
     max_ctx_len: int,
     num_seqs: int,
