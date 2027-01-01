@@ -8096,12 +8096,18 @@ class PyExecutor:
             draft_kv_cache_manager.free_resources(dummy_request)
         self.active_requests.remove(dummy_request)
 
+    @staticmethod
+    def _v2_draft_kv_cache_manager(executor):
+        """Return the separate V2 draft KV cache manager when active, else None."""
+        if not getattr(executor, "_is_kv_manager_v2", False):
+            return None
+        draft = getattr(executor, "draft_kv_cache_manager", None)
+        return (draft if draft is not getattr(executor, "kv_cache_manager",
+                                              None) else None)
+
     def _revert_ctx_alloc(self, dropped_context_requests):
         """Revert V2 context KV growth for requests deferred after scheduling."""
-        draft_kv_cache_manager = None
-        if getattr(self, "_is_kv_manager_v2", False):
-            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
-                                             None)
+        draft_kv_cache_manager = PyExecutor._v2_draft_kv_cache_manager(self)
         for req in dropped_context_requests:
             target_kept = self.kv_cache_manager.revert_allocate_context(req)
             if draft_kv_cache_manager is not None and (
@@ -8903,10 +8909,7 @@ class PyExecutor:
                     charge_budget=False)
                 continue
             self.kv_cache_manager.drop_context_allocation(req)
-            draft_kv_cache_manager = None
-            if getattr(self, "_is_kv_manager_v2", False):
-                draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
-                                                 None)
+            draft_kv_cache_manager = PyExecutor._v2_draft_kv_cache_manager(self)
             if draft_kv_cache_manager is not None:
                 # The draft pool holds this request's allocation too.
                 draft_kv_cache_manager.free_resources(req)
@@ -12084,6 +12087,9 @@ class PyExecutor:
                                               "reserves_completion",
                                               False) is not True:
             self.kv_cache_manager.validate_completion_capacity(request)
+            draft = PyExecutor._v2_draft_kv_cache_manager(self)
+            if draft is not None:
+                draft.validate_completion_capacity(request)
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
             from ..speculative.dspark import validate_confidence_request
 
@@ -14955,12 +14961,8 @@ class PyExecutor:
             token_num_upper_bound=token_num, max_num_draft_tokens=draft_reserve)
         if available_tokens < token_num:
             return False
-        draft_kv_cache_manager = None
-        if getattr(self, "_is_kv_manager_v2", False):
-            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
-                                             None)
-        if (draft_kv_cache_manager is not None
-                and draft_kv_cache_manager is not self.kv_cache_manager):
+        draft_kv_cache_manager = PyExecutor._v2_draft_kv_cache_manager(self)
+        if draft_kv_cache_manager is not None:
             draft_available = draft_kv_cache_manager.get_num_available_tokens(
                 token_num_upper_bound=token_num,
                 max_num_draft_tokens=draft_reserve)
@@ -15279,10 +15281,7 @@ class PyExecutor:
         # Allocate any V2 draft cache with the dummy, paired or not, so a
         # shortage degrades to an empty batch instead of raising in
         # prepare_resources.
-        draft_kv_cache_manager = None
-        if getattr(self, "_is_kv_manager_v2", False):
-            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
-                                             None)
+        draft_kv_cache_manager = PyExecutor._v2_draft_kv_cache_manager(self)
         try:
             # Degrade to an empty batch rather than propagate: the ranks have
             # yet to agree on can_queue, so a rank-local raise would strand the

@@ -50,6 +50,7 @@ class _Req:
         self.lora_task_id = None
         self.cache_salt = None
         self.is_dummy = False
+        self.is_dummy_request = False
         self.use_draft_model = False
         self.prompt_len = 8
         self.target_position = 0

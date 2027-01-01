@@ -3172,6 +3172,9 @@ class KVCacheManagerV2(BaseResourceManager):
     _disagg_completion_pool_counts: dict[int, int] = {}
     is_draft: bool = False
     is_disagg: bool = False
+    _mirror_uses_draft_view: bool = False
+    _is_dflash_draft: bool = False
+    _completion_dummy_ids: set[int] = set()
     # Per-layer-group resident GPU page bounds tracked by a GPU-only disaggregated draft pool.
     _draft_disagg_completion_limits: dict[int, tuple[int, ...]] = {}
     _gpu_pool_groups: tuple[tuple[int, tuple[int, ...]], ...] | None = None
@@ -4850,6 +4853,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
         if self._reserves_disagg_completion:
             self._measure_disagg_completion_capacity()
+        if self._reserves_draft_disagg_completion and not self.is_estimating_kv_cache:
+            logger.info(
+                "KVCacheManagerV2: GPU-only disaggregated draft pool enables per-pool "
+                "completion headroom reservation so admitted requests can grow on decode."
+            )
 
         # Last: bind the publisher socket and start its thread only once every check
         # above has passed. Constructing the manager is side-effect free, so a failure
@@ -10454,12 +10462,16 @@ class KVCacheManagerV2(BaseResourceManager):
         target = req.context_current_position + num_tokens + self._kv_alloc_extra_tokens
         pre_cap = kv_cache.capacity
         capacity = max(pre_cap, target)
-        if not self._draft_pool_fixes or getattr(self, "_mirror_uses_draft_view", False):
-            resized = kv_cache.resize(capacity)
-        else:
-            # Same committed-history hint as the unpaired path (_prepare_draft_resources).
+        history = None
+        if not self._mirror_uses_draft_view and (
+            pre_cap >= req.context_current_position or self._is_dflash_draft
+        ):
             history = max(kv_cache.history_length, req.context_current_position)
-            resized = _resize_draft_context(kv_cache, capacity, history)
+        resized = (
+            _resize_draft_context(kv_cache, capacity, history)
+            if history is not None and self._draft_pool_fixes
+            else kv_cache.resize(capacity, history)
+        )
         if not resized:
             return False
         req.py_draft_ctx_pre_resize_cap = pre_cap if target > pre_cap else None
@@ -10476,13 +10488,11 @@ class KVCacheManagerV2(BaseResourceManager):
         or suspended cache remains.
         """
         assert self.is_draft
-        if self.completion_admission_blocked(req):
-            return False
         draft_len = get_draft_token_length(req) if req.is_last_context_chunk else 0
         prompt_len = req.context_current_position + req.context_chunk_size
         target = prompt_len + draft_len + self._kv_alloc_extra_tokens
         completion_limit = None
-        if not self.has_cache_tier_below_gpu:
+        if self._reserves_draft_disagg_completion:
             completion_limit = self._reserve_draft_disagg_completion_limit(req, target)
             if completion_limit is None:
                 return False
@@ -10519,18 +10529,141 @@ class KVCacheManagerV2(BaseResourceManager):
         """Resident GPU pages held by ``kv_cache`` in each layer group."""
         num_blocks = int(kv_cache.num_blocks)
         life_cycles = self._life_cycle_by_layer_group()
-        history: int | None = None
+        if not any(lc.window_size is not None for lc in life_cycles):
+            return (num_blocks,) * len(life_cycles)
+        return self._resident_blocks_for_extent(num_blocks, int(kv_cache.history_length))
+
+    def _resident_blocks_for_extent(self, num_blocks: int, history_length: int) -> tuple[int, ...]:
+        """Resident GPU pages per layer group for ``num_blocks`` at ``history_length``."""
+        life_cycles = self._life_cycle_by_layer_group()
         counts: list[int] = []
         for lg_id, lc in enumerate(life_cycles):
             if lc.window_size is None:
                 counts.append(num_blocks)
                 continue
-            if history is None:
-                history = int(kv_cache.history_length)
-            stale_beg, stale_end = self._stale_block_range(lg_id, history)
+            stale_beg, stale_end = self._stale_block_range(lg_id, history_length)
             stale = max(0, min(num_blocks, stale_end) - stale_beg)
             counts.append(max(0, num_blocks - stale))
         return tuple(counts)
+
+    def _draft_idle_pool_slots(
+        self,
+    ) -> tuple[dict[int, int], tuple[tuple[int, tuple[int, ...]], ...], Sequence[Any]]:
+        """Usable idle GPU slots per pool after guard and retained padding dummies."""
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        pool_groups = self._get_gpu_pool_groups()
+        num_groups = len(self._life_cycle_by_layer_group())
+        fixed_ids = _RESERVED_REQUEST_IDS | self._completion_dummy_ids
+        fixed_held = [0] * num_groups
+        for req_id in fixed_ids:
+            kv_cache = self.kv_cache_map.get(req_id)
+            if kv_cache is None:
+                continue
+            held = self._resident_blocks_by_layer_group(kv_cache)
+            for lg_id in range(num_groups):
+                fixed_held[lg_id] += held[lg_id]
+        usable = {
+            pool_id: int(stats[pool_id].total) - sum(fixed_held[lg_id] for lg_id in groups)
+            for pool_id, groups in pool_groups
+        }
+        return usable, pool_groups, stats
+
+    def can_fit_idle_gpu_pool(self, capacity: int, history_length: int) -> bool:
+        """Whether a draft cache of ``capacity`` at ``history_length`` fits an idle GPU pool."""
+        usable, pool_groups, _stats = self._draft_idle_pool_slots()
+        needed = self._resident_blocks_for_extent(
+            ceil_div(capacity, self.tokens_per_block), history_length
+        )
+        return all(
+            usable[pool_id] >= len(groups)
+            and sum(needed[lg_id] for lg_id in groups) <= usable[pool_id]
+            for pool_id, groups in pool_groups
+        )
+
+    def max_idle_gpu_pool_tokens(self, history_length: int) -> int | None:
+        """Largest token capacity fitting an idle GPU pool at ``history_length``."""
+        usable, pool_groups, _stats = self._draft_idle_pool_slots()
+        if not pool_groups:
+            return None
+        if any(usable[pool_id] < len(groups) for pool_id, groups in pool_groups):
+            return 0
+        life_cycles = self._life_cycle_by_layer_group()
+        stale_ranges = [
+            self._stale_block_range(lg_id, history_length) if lc.window_size is not None else (0, 0)
+            for lg_id, lc in enumerate(life_cycles)
+        ]
+
+        def _fits(num_blocks: int) -> bool:
+            return all(
+                sum(
+                    max(
+                        0,
+                        num_blocks
+                        - max(0, min(num_blocks, stale_ranges[lg_id][1]) - stale_ranges[lg_id][0]),
+                    )
+                    for lg_id in groups
+                )
+                <= usable[pool_id]
+                for pool_id, groups in pool_groups
+            )
+
+        hi = min(
+            (
+                usable[pool_id]
+                + sum(stale_ranges[lg_id][1] - stale_ranges[lg_id][0] for lg_id in groups)
+            )
+            // len(groups)
+            for pool_id, groups in pool_groups
+        )
+        if _fits(hi):
+            return hi * self.tokens_per_block
+        lo, best = 0, 0
+        hi -= 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _fits(mid):
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best * self.tokens_per_block
+
+    def has_pending_draft_rewind(self, request_id: int) -> bool:
+        """Whether ``request_id`` has unreconciled speculative draft slots."""
+        inflight = self._inflight_draft_lens.get(request_id)
+        return bool(inflight and any(slots > 0 for slots in inflight))
+
+    def _draft_disagg_min_extent(
+        self, req: LlmRequest, init_target: int | None = None
+    ) -> tuple[int, int, int, bool]:
+        """Return ``(prompt_len, min_end, init_history, grows)`` for a draft disagg request."""
+        prompt_len = (
+            req.prompt_len
+            if req.context_chunk_size == 0
+            else req.context_current_position + req.context_chunk_size
+        )
+        init_history = 0 if self._mirror_uses_draft_view else prompt_len
+        if req.is_context_only_request:
+            return (
+                prompt_len,
+                self._context_only_completion_end(req, prompt_len),
+                init_history,
+                False,
+            )
+        grows = not self._ends_on_transferred_token(req) and (
+            self._takes_decode_step(req) or req.is_disagg_generation_init_state
+        )
+        if init_target is None:
+            draft_len = get_draft_token_length(req) if req.is_last_context_chunk else 0
+            init_end = prompt_len + draft_len + self._kv_alloc_extra_tokens
+        else:
+            init_end = init_target
+        min_end = (
+            init_end + BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req)
+            if grows
+            else init_end
+        )
+        return prompt_len, min_end, init_history, grows
 
     def _get_gpu_pool_groups(self) -> tuple[tuple[int, tuple[int, ...]], ...]:
         """Cached ``(pool_id, (layer_group_ids...))`` mapping for GPU pools."""
@@ -10572,23 +10705,16 @@ class KVCacheManagerV2(BaseResourceManager):
         return unallocated
 
     def _reserve_draft_disagg_completion_limit(
-        self, req: LlmRequest, init_target: int | None = None
+        self, req: LlmRequest, init_target: int
     ) -> tuple[int, ...] | None:
         """Return per-layer-group GPU-only draft completion bounds when they fit, else None.
 
         A disaggregated worker cannot recompute evicted requests, and without a
-        cache tier below GPU, suspending a request frees no GPU pages. Admitting
-        only requests whose resident page bounds fit beside existing bounds and
-        retained padding dummies in each GPU pool group keeps admitted requests
-        able to grow on decode. Sets ``_completion_waiter`` only on transient
-        shortage for a request whose initial mirror fits idle capacity, and
-        clears it as soon as headroom is available so a later mirror-resize
-        failure cannot strand smaller requests.
+        cache tier below GPU, suspending a request frees no GPU pages. This
+        helper checks per-pool bounds against available GPU pages and sets
+        ``_completion_waiter`` only on transient shortage.
         """
-        prompt_len = req.context_current_position + req.context_chunk_size
-        grows = not self._ends_on_transferred_token(req) and (
-            self._takes_decode_step(req) or req.is_disagg_generation_init_state
-        )
+        prompt_len, min_end, init_history, grows = self._draft_disagg_min_extent(req, init_target)
         if grows:
             completion_end = self._generation_completion_end(req, prompt_len)
             lead = self._completion_lead(req)
@@ -10602,30 +10728,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         life_cycles = self._life_cycle_by_layer_group()
         num_groups = len(life_cycles)
-        init_end = (
-            init_target if init_target is not None else self._generation_init_end(req, prompt_len)
+        min_resident = self._resident_blocks_for_extent(
+            ceil_div(min_end, self.tokens_per_block), init_history
         )
-        min_end = (
-            init_end + BASE_GENERATION_TOKEN_COUNT + self._completion_draft_tokens(req)
-            if grows
-            else init_end
-        )
-        min_num_blocks = ceil_div(min_end, self.tokens_per_block)
-        init_history = 0 if self._mirror_uses_draft_view else prompt_len
-        min_resident = [
-            min_num_blocks
-            if lc.window_size is None
-            else max(
-                0,
-                min_num_blocks
-                - max(
-                    0,
-                    min(min_num_blocks, self._stale_block_range(lg_id, init_history)[1])
-                    - self._stale_block_range(lg_id, init_history)[0],
-                ),
-            )
-            for lg_id, lc in enumerate(life_cycles)
-        ]
         raw_limits = [
             min(
                 full_blocks,
@@ -10637,18 +10742,8 @@ class KVCacheManagerV2(BaseResourceManager):
             for lc in life_cycles
         ]
 
-        stats = self._get_storage_statistics(GPU_LEVEL)
-        pool_groups = self._get_gpu_pool_groups()
+        usable_by_pool, pool_groups, stats = self._draft_idle_pool_slots()
         unallocated = self._draft_disagg_unallocated(exclude_request_id=req.py_request_id)
-
-        fixed_held = [0] * num_groups
-        for req_id in _RESERVED_REQUEST_IDS | getattr(self, "_completion_dummy_ids", frozenset()):
-            kv_cache = self.kv_cache_map.get(req_id)
-            if kv_cache is None:
-                continue
-            held = self._resident_blocks_by_layer_group(kv_cache)
-            for lg_id in range(num_groups):
-                fixed_held[lg_id] += held[lg_id]
 
         candidate = self.kv_cache_map.get(req.py_request_id)
         candidate_held = (
@@ -10661,7 +10756,7 @@ class KVCacheManagerV2(BaseResourceManager):
         limits = [0] * num_groups
         for pool_id, groups in pool_groups:
             avail_slots = int(stats[pool_id].available)
-            usable_slots = int(stats[pool_id].total) - sum(fixed_held[lg_id] for lg_id in groups)
+            usable_slots = usable_by_pool[pool_id]
             min_slots = sum(min_resident[lg_id] for lg_id in groups)
             if usable_slots < len(groups) or min_slots > usable_slots:
                 if self._completion_waiter == req.py_request_id:
@@ -11100,6 +11195,15 @@ class KVCacheManagerV2(BaseResourceManager):
             CompletionCapacityError: The request needs more blocks than are idle.
         """
         if not (self._reserves_completion or self._reserves_disagg_completion) or req.is_dummy:
+            if self.is_draft and self.is_disagg and self.mapping.pp_size == 1 and not req.is_dummy:
+                _prompt_len, min_end, init_history, _grows = self._draft_disagg_min_extent(req)
+                if not self.can_fit_idle_gpu_pool(min_end, init_history):
+                    raise CompletionCapacityError(
+                        f"Request {req.request_id} requires more draft KV cache blocks "
+                        f"(min_end={min_end}) than fit the idle GPU draft pool after "
+                        "retained padding allocations; reduce the prompt length or "
+                        "increase the KV cache capacity"
+                    )
             return
         capacity = self.completion_capacity()
         if capacity is None:
@@ -11200,7 +11304,7 @@ class KVCacheManagerV2(BaseResourceManager):
         Returns:
             False when the padding cache does not fit; the caller releases it.
         """
-        if self._reserves_draft_disagg_completion or self._draft_disagg_completion_limits:
+        if self._reserves_draft_disagg_completion:
             if not self._draft_disagg_completion_limits:
                 return True
             stats = self._get_storage_statistics(GPU_LEVEL)
@@ -12774,7 +12878,11 @@ class KVCacheManagerV2(BaseResourceManager):
                             kv_cache.history_length,
                             req.context_current_position + req.context_chunk_size,
                         )
-                    elif kv_cache.capacity >= req.context_current_position or self._is_dflash_draft:
+                    elif (
+                        getattr(req, "py_draft_ctx_pre_resize_cap", None)
+                        if getattr(req, "py_draft_ctx_pre_resize_cap", None) is not None
+                        else kv_cache.capacity
+                    ) >= req.context_current_position or self._is_dflash_draft:
                         # The chunk start is history for a mirror that already
                         # holds [0, chunk start): sliding-window layers keep
                         # pages only from history + 1 - window (AttnLifeCycle::
@@ -14136,17 +14244,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._reserves_completion
                 or self._reserves_disagg_completion
                 or self._reserves_draft_disagg_completion
-                or bool(self._draft_disagg_completion_limits)
             ) and not self._reserve_padding_forward(req, kv_cache, is_gen):
                 release_resources(req, free_draft_resources=draft_kv_cache is not None)
                 return None
             if (
                 draft_kv_cache is not None
                 and isinstance(draft_kv_cache_manager, KVCacheManagerV2)
-                and (
-                    draft_kv_cache_manager._reserves_draft_disagg_completion
-                    or bool(draft_kv_cache_manager._draft_disagg_completion_limits)
-                )
+                and draft_kv_cache_manager._reserves_draft_disagg_completion
                 and not draft_kv_cache_manager._reserve_padding_forward(req, draft_kv_cache, is_gen)
             ):
                 release_resources(req, free_draft_resources=True)
@@ -14521,8 +14625,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self._disagg_completion_limits.pop(request.py_request_id, None)
             self._completion_dummy_ids.discard(request.py_request_id)
             self._completion_dummy_limits.pop(request.py_request_id, None)
-        if self._reserves_draft_disagg_completion or self._draft_disagg_completion_limits:
+        if self._reserves_draft_disagg_completion:
             self._draft_disagg_completion_limits.pop(request.py_request_id, None)
+        if self.is_draft:
             self._completion_dummy_ids.discard(request.py_request_id)
 
         self._inflight_draft_lens.pop(request.py_request_id, None)
@@ -14995,10 +15100,11 @@ class KVCacheManagerV2(BaseResourceManager):
             self._completion_dummy_ids.clear()
             self._completion_dummy_limits.clear()
             self._completion_waiter = None
-        if self._reserves_draft_disagg_completion or self._draft_disagg_completion_limits:
+        if self._reserves_draft_disagg_completion:
             self._draft_disagg_completion_limits.clear()
-            self._completion_dummy_ids.clear()
             self._completion_waiter = None
+        if self.is_draft:
+            self._completion_dummy_ids.clear()
         self._retained_generation_allocations.clear()
         if self._reserves_completion:
             self._completion_limits.clear()
@@ -16300,9 +16406,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl.mark_stats_excluded(request_id)
             kv_cache.discard_pending_stats()
             if (
-                self._reserves_completion
-                or self._reserves_disagg_completion
-                or self._reserves_draft_disagg_completion
+                self._reserves_completion or self._reserves_disagg_completion or self.is_draft
             ) and request_id != _GUARD_PAGE_REQUEST_ID:
                 self._completion_dummy_ids.add(request_id)
         self.index_mapper.add_new_sequence(request_id)

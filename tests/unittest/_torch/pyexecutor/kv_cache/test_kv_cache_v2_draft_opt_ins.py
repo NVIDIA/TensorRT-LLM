@@ -37,15 +37,29 @@ class _Cache:
 class _Req:
     py_request_id = 3
     context_current_position = 64
+    context_chunk_size = 32
+    is_last_context_chunk = False
+    is_disagg_generation_init_state = False
+    is_dummy_request = False
+    py_draft_tokens = None
+    py_draft_ctx_pre_resize_cap = None
+    use_draft_model = False
+
+    def set_use_draft_model(self, value: bool) -> None:
+        self.use_draft_model = value
 
 
-def _draft_manager(draft_pool_fixes, cache):
+def _draft_manager(draft_pool_fixes, cache, *, is_dflash_draft: bool = True):
     manager = object.__new__(kvm.KVCacheManagerV2)
     manager.is_draft = True
     manager.kv_cache_map = {_Req.py_request_id: cache}
     manager._resume_and_restore = lambda request_id, kv_cache: True
+    manager._mirror_draft_kv_cache = lambda req: manager.kv_cache_map.get(req.py_request_id)
     manager.num_extra_kv_tokens = 0
     manager._draft_pool_fixes = draft_pool_fixes
+    manager._mirror_uses_draft_view = False
+    manager._is_dflash_draft = is_dflash_draft
+    manager._allocated_draft_lens = {}
     return manager
 
 
@@ -59,8 +73,29 @@ def test_draft_context_resize_follows_the_manager_opt_in(draft_pool_fixes):
         # History committed first, then the growth.
         assert cache.calls == [(64, 64), (96, 64)]
     else:
-        # The previous single resize, no history hint.
-        assert cache.calls == [(96, None)]
+        # Single resize with the committed-history hint matching _prepare_draft_resources.
+        assert cache.calls == [(96, 64)]
+
+
+@pytest.mark.cpu_only
+def test_draft_context_resize_omits_history_hint_for_non_dflash_first_seen_past_zero() -> None:
+    cache = _Cache(capacity=0, history_length=0)
+    manager = _draft_manager(False, cache, is_dflash_draft=False)
+    req = _Req()
+    assert manager.try_allocate_draft_context(req, 32)
+    assert cache.calls == [(96, None)]
+    assert req.py_draft_ctx_pre_resize_cap == 0
+
+    # Preparation after scheduler growth must consult py_draft_ctx_pre_resize_cap
+    # so the mirror keeps history_length=0 instead of advancing it to 64.
+    batch = SimpleNamespace(
+        context_requests=[req],
+        generation_requests=[],
+        all_requests=lambda: [req],
+    )
+    manager._prepare_draft_resources(batch)
+    assert cache.capacity == 96
+    assert cache.history_length == 0
 
 
 DUMMY_ID = 2**64 - 2

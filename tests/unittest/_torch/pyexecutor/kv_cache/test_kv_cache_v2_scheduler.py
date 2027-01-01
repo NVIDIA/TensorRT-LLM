@@ -2507,7 +2507,7 @@ class TestUnpairedDraftAdmission:
         mgr.suspend_request.assert_not_called()
         mgr.free_resources.assert_called_once_with(req)
 
-    def test_an_unpaired_draft_shortage_on_a_generation_step_rolls_the_target_back(self):
+    def test_an_unpaired_draft_shortage_on_a_generation_step_rolls_the_target_back(self) -> None:
         """A draft generation shortage rolls back target growth during scheduling."""
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False)
@@ -2521,7 +2521,7 @@ class TestUnpairedDraftAdmission:
         mgr.revert_allocate_generation.assert_called_once_with(req)
         assert sched._short_manager is draft_mgr
 
-    def test_context_admission_grows_an_unpaired_draft_mirror(self):
+    def test_context_admission_grows_an_unpaired_draft_mirror(self) -> None:
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()
         sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
@@ -2532,7 +2532,7 @@ class TestUnpairedDraftAdmission:
         assert ids(out.context_requests) == [0]
         draft_mgr.try_allocate_draft_context.assert_called_once_with(req, 100)
 
-    def test_an_unpaired_draft_shortage_on_a_context_chunk_defers_it(self):
+    def test_an_unpaired_draft_shortage_on_a_context_chunk_defers_it(self) -> None:
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()
         draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
@@ -2547,7 +2547,7 @@ class TestUnpairedDraftAdmission:
         draft_mgr.suspend_request.assert_called_once_with(req)
         assert sched._short_manager is draft_mgr
 
-    def test_an_unpaired_target_context_continuation_shortage_suspends_both_pools(self):
+    def test_an_unpaired_target_context_continuation_shortage_suspends_both_pools(self) -> None:
         """Target resize refusal on a non-first context chunk suspends an unpaired draft pool."""
         mgr = make_kv_cache_manager(resize_context_fn=lambda req, n: False)
         draft_mgr = make_kv_cache_manager()
@@ -2564,7 +2564,7 @@ class TestUnpairedDraftAdmission:
         draft_mgr.try_allocate_draft_context.assert_not_called()
         assert sched._short_manager is mgr
 
-    def test_disagg_gen_init_admits_and_sizes_draft_mirror(self):
+    def test_disagg_gen_init_admits_and_sizes_draft_mirror(self) -> None:
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()
         sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
@@ -2576,13 +2576,14 @@ class TestUnpairedDraftAdmission:
         mgr.prepare_disagg_gen_init.assert_called_once_with(req)
         draft_mgr.try_allocate_draft_disagg_gen_init.assert_called_once_with(req)
 
-    def test_disagg_gen_init_draft_shortage_rolls_back_target(self):
+    def test_disagg_gen_init_draft_shortage_rolls_back_target(self) -> None:
         """A draft shortage on disagg gen-init releases the target cache and skips."""
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()
         draft_mgr.try_allocate_draft_disagg_gen_init.side_effect = lambda req: False
         sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
         req = make_disagg_request(0)
+        req.context_current_position = 32
         # Seed target map as real prepare_disagg_gen_init does.
         mgr.kv_cache_map[req.py_request_id]
 
@@ -2594,7 +2595,7 @@ class TestUnpairedDraftAdmission:
         mgr.free_resources.assert_called_once_with(req)
         assert req.context_current_position == 0
 
-    def test_disagg_gen_init_draft_remote_mem_error_releases_target(self):
+    def test_disagg_gen_init_draft_remote_mem_error_releases_target(self) -> None:
         mgr = make_kv_cache_manager()
         draft_mgr = make_kv_cache_manager()
         draft_mgr.try_allocate_draft_disagg_gen_init.side_effect = RemoteMemError("draft lost")
@@ -2626,6 +2627,282 @@ class TestUnpairedDraftAdmission:
         assert ids(out.generation_requests) == [0]
         draft_mgr.admit_mirror.assert_not_called()
         draft_mgr.try_allocate_generation.assert_called_once_with(req)
+
+    @pytest.mark.parametrize("path", ["native_prefix", "deferred_close_retry"])
+    def test_terminal_draft_decode_rejection_skips_without_eviction_across_retries(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        """Impossible draft decode rejects alone with zero evictions in prefix and retry paths."""
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1" if path == "native_prefix" else "0")
+        target_attempts = {"count": 0}
+
+        def target_gen(req):
+            if path == "deferred_close_retry" and req.py_request_id == 1:
+                target_attempts["count"] += 1
+                return target_attempts["count"] > 1
+            return True
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=target_gen)
+        mgr.max_beam_width = 1
+        if path == "deferred_close_retry":
+            mgr.flush_deferred_closes.return_value = True
+        draft_mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: req.py_request_id != 1
+        )
+        draft_mgr.mapping = SimpleNamespace(pp_size=1)
+        draft_mgr.kv_cache_map[1] = SimpleNamespace(capacity=2048, history_length=0, is_active=True)
+        draft_mgr._required_gen_capacity = lambda req, cap: cap + 8
+        draft_mgr.can_fit_idle_gpu_pool = lambda cap, hist: cap <= 2048
+        draft_mgr.has_pending_draft_rewind = lambda rid: False
+
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=8,
+            max_num_tokens=1000,
+            draft_kv_cache_manager=draft_mgr,
+            enable_recompute_pause=True,
+        )
+        observed = _observe_native_prefix(sched, path == "native_prefix")
+        reqs = [_make_native_prefix_request(rid, rid) for rid in range(4)]
+        out = sched.schedule_request(reqs, set())
+
+        if path == "native_prefix":
+            assert observed == [(0, 0, 2)]
+        assert ids(out.generation_requests) == [0, 2, 3]
+        assert out.paused_requests == []
+        mgr.suspend_request.assert_not_called()
+        assert [r.py_request_id for r, _ in sched.take_lost_kv_requests()] == [1]
+
+    @staticmethod
+    def _make_host_draft_manager(
+        *,
+        total_blocks: int,
+        extra_tokens: int = 0,
+        window_size: int | None = None,
+    ):
+        """Real KVCacheManagerV2 on CPU mocking only the native storage boundary."""
+        from test_common.host_cache_manager import make_host_cache_manager
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import AttnLifeCycle
+
+        draft_mgr = make_host_cache_manager(max_batch_size=8)
+        draft_mgr.is_draft = True
+        draft_mgr._mirror_uses_draft_view = False
+        draft_mgr._is_dflash_draft = True
+        draft_mgr.num_extra_kv_tokens = extra_tokens
+        draft_mgr.impl.buffer_grouping = [[SimpleNamespace(layer_id=0)]]
+        draft_mgr.__dict__.pop("_layer_ids_by_group", None)
+        draft_mgr._layer_group_life_cycles = [
+            AttnLifeCycle.make(window_size, None, draft_mgr.tokens_per_block)
+        ]
+        draft_mgr.impl.get_life_cycle_pool_group_indices.return_value = [0]
+        stats_mock = Mock(return_value={0: SimpleNamespace(total=total_blocks)})
+        draft_mgr._get_storage_statistics = stats_mock
+
+        class _NativePoolCache:
+            def __init__(self, req_id: int) -> None:
+                self.req_id = req_id
+                self.capacity = 0
+                self.history_length = 0
+                self.num_blocks = 0
+                self.is_active = False
+
+            def resize(self, capacity: int, history: int | None = None) -> bool:
+                new_hist = self.history_length if history is None else history
+                tpb = draft_mgr.tokens_per_block
+                new_blocks = (capacity + tpb - 1) // tpb
+                needed = draft_mgr._resident_blocks_for_extent(new_blocks, new_hist)[0]
+                other = sum(
+                    draft_mgr._resident_blocks_by_layer_group(c)[0]
+                    for rid, c in draft_mgr.kv_cache_map.items()
+                    if rid != self.req_id
+                )
+                if other + needed > total_blocks:
+                    return False
+                self.capacity = capacity
+                self.num_blocks = new_blocks
+                self.history_length = new_hist
+                self.is_active = True
+                return True
+
+            def suspend(self) -> None:
+                self.is_active = False
+
+        draft_mgr._mirror_draft_kv_cache = lambda req: draft_mgr.kv_cache_map.setdefault(
+            req.py_request_id, _NativePoolCache(req.py_request_id)
+        )
+        draft_mgr._resume_and_restore = lambda req_id, kv_cache, *a, **kw: (
+            setattr(kv_cache, "is_active", True) or True
+        )
+        draft_mgr._flush_deferred_state = lambda req_id, kv_cache: None
+        draft_mgr.free_resources = lambda req, *a, **kw: draft_mgr.kv_cache_map.pop(
+            req.py_request_id, None
+        )
+        return draft_mgr, stats_mock
+
+    def test_block_reuse_without_prefix_aware_scheduling_uses_post_reuse_draft_extent(
+        self,
+    ) -> None:
+        """Post-reuse suffix sizing avoids double-counting prefix and preserves reservation."""
+
+        # Case 1: enable_block_reuse=True with enable_prefix_aware_scheduling=False.
+        # Prompt 2,032 with 2,016 reused tokens leaves 16 physical tokens (+4 draft +3 extra = 2,039 <= 2,048).
+        # Budget charge retains pre-reuse 2,032+4=2,036 tokens out of 2,048, deferring a 64-token peer.
+        def claim_2016(request):
+            if request.py_request_id == 10:
+                request.context_current_position = 2016
+                request.context_remaining_length = 16
+            return True
+
+        mgr = make_kv_cache_manager(
+            tokens_per_block=32,
+            enable_block_reuse=True,
+            prepare_context_fn=claim_2016,
+        )
+        draft_mgr, _ = self._make_host_draft_manager(total_blocks=64, extra_tokens=3)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=2048,
+            draft_kv_cache_manager=draft_mgr,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+            enable_prefix_aware_scheduling=False,
+        )
+        reused_req = make_ctx_request(
+            10, context_remaining_length=2032, prompt_len=2032, num_draft_tokens=4
+        )
+        reused_req.is_dummy = False
+        trailing_req = make_ctx_request(11, context_remaining_length=64, prompt_len=64)
+        trailing_req.is_dummy = False
+        out = sched.schedule_request([reused_req, trailing_req], set())
+        assert ids(out.context_requests) == [10]
+        assert reused_req.context_chunk_size == 16
+        assert sched.take_lost_kv_requests() == []
+        mgr.prepare_context.assert_called_once()
+        mgr.resize_context.assert_called_once_with(reused_req, 20)
+        assert draft_mgr.kv_cache_map[10].capacity == 2039
+
+        # Case 2: Reuse-enabled prefix claim (512 reused, 1,792 remaining on 2,304-token prompt)
+        # capped by draft idle capacity (2,048 -> 1,536 tokens) acquires and retains reservation.
+        reserved: set[int] = set()
+
+        def claim_512(request):
+            request.context_current_position = 512
+            request.context_remaining_length = 1792
+            return True
+
+        def reserve_once(request) -> bool:
+            reserved.add(request.py_request_id)
+            return True
+
+        mgr2 = make_kv_cache_manager(
+            tokens_per_block=32,
+            enable_block_reuse=True,
+            prepare_context_fn=claim_512,
+        )
+        mgr2.reserves_completion = True
+        mgr2.reserve_context_completion.side_effect = reserve_once
+        mgr2.free_resources.side_effect = lambda request: reserved.discard(request.py_request_id)
+        draft_mgr2, _ = self._make_host_draft_manager(total_blocks=64, extra_tokens=0)
+        sched2 = make_scheduler(
+            mgr2,
+            max_num_tokens=4096,
+            draft_kv_cache_manager=draft_mgr2,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        reuse_req = make_ctx_request(12, context_remaining_length=2304, prompt_len=2304)
+        reuse_req.is_dummy = False
+        out2 = sched2.schedule_request([reuse_req], set())
+        assert ids(out2.context_requests) == [12]
+        assert reuse_req.context_chunk_size == 1536
+        assert sched2.take_lost_kv_requests() == []
+        assert reserved == {12}
+        mgr2.prepare_context.assert_called_once()
+        mgr2.revert_allocate_context.assert_not_called()
+        mgr2.resize_context.assert_called_once_with(reuse_req, 1536)
+        assert draft_mgr2.kv_cache_map[12].capacity == 2048
+
+    def test_multimodal_chunk_with_per_pass_cap_snaps_down_within_draft_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Per-pass cap respects draft limit in one storage query and defers overcommitted peers."""
+        # 512-token prompt, bidirectional block [224, 288), 32-token units, 9 draft pages (288
+        # tokens), 128-token SWA window, 3 extra tokens, and TLLM_CTX_REQUEST_CHUNK_CAP=256
+        # across two waiting context requests (per-pass cap=256 with limit=None): initial 256
+        # fits (259 <= 288), but snap-up to 288 requires 291 > 288, so alignment must snap down
+        # to 224 (8 pages), defer peer_req (5 pages > 1 remaining), complete [224, 128, 128, 32],
+        # and admit peer_req once mm_req frees its pages.
+        monkeypatch.setenv("TLLM_CTX_REQUEST_CHUNK_CAP", "256")
+
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        draft_mgr, _ = self._make_host_draft_manager(
+            total_blocks=9, extra_tokens=3, window_size=128
+        )
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=512,
+            draft_kv_cache_manager=draft_mgr,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        mm_req = make_ctx_request(12, context_remaining_length=512, prompt_len=512)
+        mm_req.is_dummy = False
+        mm_req.py_multimodal_data = {
+            "multimodal_embed_mask_cumsum": TestMultimodalAwareChunkingV2._build_cumsum(
+                512, [(224, 288)]
+            ),
+            "mm_bidirectional_blocks": True,
+        }
+        peer_req = make_ctx_request(13, context_remaining_length=128, prompt_len=128)
+        peer_req.is_dummy = False
+        out = sched.schedule_request([mm_req, peer_req], set())
+        assert ids(out.context_requests) == [12]
+        assert mm_req.context_chunk_size == 224
+        assert sched.take_lost_kv_requests() == []
+
+        chunks = [mm_req.context_chunk_size]
+        while mm_req.context_remaining_length > mm_req.context_chunk_size:
+            mm_req.context_current_position += mm_req.context_chunk_size
+            mm_req.context_remaining_length -= mm_req.context_chunk_size
+            mm_req.is_first_context_chunk = False
+            mm_req.context_chunk_size = mm_req.context_remaining_length
+            step = sched.schedule_request([mm_req], set())
+            assert ids(step.context_requests) == [12]
+            assert sched.take_lost_kv_requests() == []
+            chunks.append(mm_req.context_chunk_size)
+        assert chunks == [224, 128, 128, 32]
+
+        draft_mgr.free_resources(mm_req)
+        peer_out = sched.schedule_request([peer_req], set())
+        assert ids(peer_out.context_requests) == [13]
+        assert peer_req.context_chunk_size == 128
+        assert sched.take_lost_kv_requests() == []
+
+        # Long-context MM prompt (131,072 tokens, 64 draft pages, 128-token SWA, 256-token cap)
+        # snaps up to 288 with a single native storage-statistics query per request (no search).
+        mgr_long = make_kv_cache_manager(tokens_per_block=32)
+        draft_long, stats_long = self._make_host_draft_manager(
+            total_blocks=64, extra_tokens=3, window_size=128
+        )
+        sched_long = make_scheduler(
+            mgr_long,
+            max_num_tokens=512,
+            draft_kv_cache_manager=draft_long,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        long_mm_req = make_ctx_request(14, context_remaining_length=131072, prompt_len=131072)
+        long_mm_req.is_dummy = False
+        long_mm_req.py_multimodal_data = {
+            "multimodal_embed_mask_cumsum": TestMultimodalAwareChunkingV2._build_cumsum(
+                131072, [(224, 288)]
+            ),
+            "mm_bidirectional_blocks": True,
+        }
+        long_peer = make_ctx_request(15, context_remaining_length=128, prompt_len=128)
+        long_peer.is_dummy = False
+        out_long = sched_long.schedule_request([long_mm_req, long_peer], set())
+        assert ids(out_long.context_requests) == [14, 15]
+        assert long_mm_req.context_chunk_size == 288
+        assert sched_long.take_lost_kv_requests() == []
+        assert stats_long.call_count == 2
 
 
 class TestKVCacheFailuresCtx:

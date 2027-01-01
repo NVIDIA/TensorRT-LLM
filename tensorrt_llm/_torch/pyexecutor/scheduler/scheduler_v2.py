@@ -285,6 +285,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # Active state of the target cache before the last refused generation admission.
     # Separates genuine self-eviction from rollback of a temporary resume.
     _failed_gen_was_active: bool = True
+    draft_kv_cache_manager: object | None = None
+    _last_draft_ctx_history: int = 0
+    _terminal_draft_gen_req: Optional[LlmRequest] = None
     # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
     # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
@@ -2922,6 +2925,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0
 
         try:
+            if draft_manager is not None:
+                draft_manager.validate_completion_capacity(req)
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
         except CompletionCapacityError as error:
             self._reject_request(req, str(error))
@@ -3218,6 +3223,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._defer_for_completion_headroom(req):
             return ScheduleAction.SKIP, 0, False
         if not self._try_allocate_context(req, context_tokens + draft_len):
+            if (
+                self._short_manager is self.draft_kv_cache_manager
+                and self._reject_unfit_draft_context(
+                    req, context_tokens + draft_len, self._last_draft_ctx_history
+                )
+            ):
+                return ScheduleAction.SKIP, 0, False
             # Out of pages. Give up one started request so this one can
             # proceed, and retry next iteration: a failed resize leaves a
             # first chunk suspended, so the retry has to go back through
@@ -3522,6 +3534,24 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if sizing_budget is not None:
             chunk_size = min(chunk_size, sizing_budget)
+        if self.draft_kv_cache_manager is not None and not force_chunk and pregrown == 0:
+            physical_chunk = min(max(chunk_size, fill_alloc_tokens), context_remaining)
+            draft_limit = self._draft_idle_context_limit(req, physical_chunk, context_remaining)
+            if draft_limit is not None:
+                if draft_limit <= 0:
+                    self._reject_request(
+                        req,
+                        f"Request {req.request_id} context chunk exceeds idle draft KV cache capacity",
+                    )
+                    if req.is_first_context_chunk:
+                        self.release_context_admission(req)
+                    else:
+                        self._suspend_request(req)
+                    return ScheduleAction.SKIP, 0, False
+                limit = draft_limit if limit is None else min(limit, draft_limit)
+                if draft_limit < physical_chunk:
+                    chunk_size = min(chunk_size, draft_limit)
+                    fill_alloc_tokens = min(fill_alloc_tokens, draft_limit)
         oop_gate_budget_chunk = chunk_size
 
         # Preserve prompt ends and checkpoint boundaries. Models that support finer
@@ -3587,6 +3617,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         # V2 resizes KV cache directly in the scheduler, so include
         # draft tokens for last chunk.
         if not self._try_allocate_context(req, resize_tokens):
+            if (
+                self._short_manager is self.draft_kv_cache_manager
+                and self._reject_unfit_draft_context(
+                    req, resize_tokens, self._last_draft_ctx_history
+                )
+            ):
+                return ScheduleAction.SKIP, 0, False
             # Out of pages, as in _try_schedule_context_full.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False
@@ -3846,6 +3883,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None or draft_manager.try_allocate_draft_context(req, num_tokens):
             return True
         self._short_manager = draft_manager
+        self._last_draft_ctx_history = self._draft_context_pre_growth_history(req, draft_manager)
 
         if not self.kv_cache_manager.revert_allocate_context(req):
             # The target dropped its cache and rewound the shared cursor, so
@@ -3853,6 +3891,95 @@ class KVCacheV2Scheduler(RequestScheduler):
             draft_manager.free_resources(req)
         self._suspend_request(req)
         return False
+
+    @staticmethod
+    def _draft_context_pre_growth_history(req: LlmRequest, draft_manager: object) -> int:
+        """Committed history length used by ``try_allocate_draft_context`` for *req*."""
+        kv_map = getattr(draft_manager, "kv_cache_map", None)
+        draft_cache = kv_map.get(req.py_request_id) if isinstance(kv_map, dict) else None
+        pre_cap = draft_cache.capacity if draft_cache is not None else 0
+        pre_hist = int(draft_cache.history_length) if draft_cache is not None else 0
+        if not getattr(draft_manager, "_mirror_uses_draft_view", False) and (
+            pre_cap >= req.context_current_position
+            or getattr(draft_manager, "_is_dflash_draft", False)
+        ):
+            return max(pre_hist, req.context_current_position)
+        return pre_hist
+
+    def _reject_unfit_draft_context(self, req: LlmRequest, num_tokens: int, history: int) -> bool:
+        """Reject *req* alone when its draft context chunk can never fit an idle GPU pool."""
+        draft_manager = self.draft_kv_cache_manager
+        if draft_manager is None:
+            return False
+        if getattr(getattr(draft_manager, "mapping", None), "pp_size", None) != 1 or req.is_dummy:
+            return False
+        can_fit = getattr(draft_manager, "can_fit_idle_gpu_pool", None)
+        if not callable(can_fit):
+            return False
+        target_cap = (
+            req.context_current_position + num_tokens + draft_manager._kv_alloc_extra_tokens
+        )
+        if can_fit(target_cap, history) is False:
+            self._reject_request(
+                req,
+                f"Request {req.request_id} context chunk ({target_cap} tokens) exceeds idle draft KV cache capacity",
+            )
+            return True
+        return False
+
+    def _draft_idle_context_limit(
+        self,
+        req: LlmRequest,
+        physical_chunk: int,
+        context_remaining: int,
+    ) -> int | None:
+        """Max context tokens fitting an idle GPU draft pool (``None`` if uncapped, ``0`` impossible)."""
+        draft_manager = self.draft_kv_cache_manager
+        if (
+            draft_manager is None
+            or getattr(getattr(draft_manager, "mapping", None), "pp_size", None) != 1
+            or req.is_dummy
+        ):
+            return None
+        max_tokens_fn = getattr(draft_manager, "max_idle_gpu_pool_tokens", None)
+        if not callable(max_tokens_fn):
+            return None
+        history = self._draft_context_pre_growth_history(req, draft_manager)
+        max_cap = max_tokens_fn(history)
+        if not isinstance(max_cap, int) or isinstance(max_cap, bool):
+            return None
+        extra = draft_manager._kv_alloc_extra_tokens
+        pos = req.context_current_position
+        full_draft_len = get_draft_token_length(req)
+        if pos + context_remaining + full_draft_len + extra <= max_cap:
+            return None
+        non_last_limit = min(context_remaining - 1, max_cap - pos - extra)
+        if physical_chunk < context_remaining and physical_chunk <= non_last_limit:
+            return non_last_limit
+        unit = (
+            self.tokens_per_block
+            if self._block_aligned_context_chunks and self.tokens_per_block >= self.chunk_unit_size
+            else self.chunk_unit_size
+        )
+        if unit <= 0 or physical_chunk <= unit or non_last_limit < unit:
+            return 0
+        return non_last_limit
+
+    @staticmethod
+    def _finish_terminal_draft_gen_refusal(
+        scheduler: object, req: LlmRequest, was_active: bool
+    ) -> bool:
+        """Consume a terminal draft generation refusal and clean up any temporary resume."""
+        if getattr(scheduler, "_terminal_draft_gen_req", None) is not req:
+            return False
+        scheduler._terminal_draft_gen_req = None
+        if (
+            not was_active
+            and any(rejected is req for rejected, _ in getattr(scheduler, "_lost_kv_requests", ()))
+            and scheduler.kv_cache_manager.is_request_active(req.py_request_id)
+        ):
+            scheduler._suspend_request(req)
+        return True
 
     def _align_chunk_to_mm_block(
         self,
@@ -4171,6 +4298,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
             was_active = self._failed_gen_was_active
 
+        if KVCacheV2Scheduler._finish_terminal_draft_gen_refusal(self, req, was_active):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(
                 req,
@@ -4195,6 +4325,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                     rollback_temporary_resume=not was_active,
                 )
                 return lost, 0, scheduled_beam_width, req_it_end
+            if not success and KVCacheV2Scheduler._finish_terminal_draft_gen_refusal(
+                self, req, was_active
+            ):
+                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         if not success and req.py_request_id == pending_multistep_request_id:
             # The executor must harvest the completed graph while its cache is active.
@@ -4234,6 +4368,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req, requests_list, req_it, req_it_end, evicted, inflight_request_ids
                 )
 
+        if not success and KVCacheV2Scheduler._finish_terminal_draft_gen_refusal(
+            self, req, was_active
+        ):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if not success and self._lost_kv_error is None:
             req_it_end, success = self._try_recompute_pause_for_gen(
                 req,
@@ -4255,6 +4394,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 rollback_temporary_resume=not was_active,
             )
             return lost, 0, scheduled_beam_width, req_it_end
+
+        if not success and KVCacheV2Scheduler._finish_terminal_draft_gen_refusal(
+            self, req, was_active
+        ):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
         if success:
             return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
@@ -4312,6 +4456,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         step the scheduler already grew.
         """
         draft_kv_manager = self.draft_kv_cache_manager
+        self._terminal_draft_gen_req = None
         target_was_active = (
             self.kv_cache_manager.is_request_active(req.py_request_id)
             if draft_kv_manager is not None
@@ -4351,6 +4496,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._failed_gen_was_active = target_was_active
         # Shrink target capacity while the target cache is active.
         self.kv_cache_manager.revert_allocate_generation(req)
+        if (
+            self._lost_kv_error is None
+            and getattr(getattr(draft_kv_manager, "mapping", None), "pp_size", None) == 1
+            and not req.is_dummy
+        ):
+            can_fit = getattr(draft_kv_manager, "can_fit_idle_gpu_pool", None)
+            draft_cache = draft_kv_manager.kv_cache_map.get(req.py_request_id)
+            if callable(can_fit) and draft_cache is not None:
+                req_cap = draft_kv_manager._required_gen_capacity(req, draft_cache.capacity)
+                if can_fit(req_cap, int(draft_cache.history_length)) is False:
+                    has_rewind = getattr(draft_kv_manager, "has_pending_draft_rewind", None)
+                    if not (callable(has_rewind) and has_rewind(req.py_request_id) is True):
+                        self._reject_request(
+                            req,
+                            f"Request {req.request_id} decode step ({req_cap} tokens) "
+                            "exceeds idle draft KV cache capacity",
+                        )
+                    self._terminal_draft_gen_req = req
         return False
 
     def _on_lost_kv_cache(
@@ -4998,7 +5161,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
             if self._try_allocate_generation(req):
                 return req_it_end, True
-            if self._lost_kv_error is not None:
+            if (
+                self._lost_kv_error is not None
+                or getattr(self, "_terminal_draft_gen_req", None) is req
+            ):
                 break  # no victim brings its pages back
 
         return req_it_end, False
@@ -5093,7 +5259,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # secondary-tier capacity just released to ordinary-suspend another
             # active victim.
             success = self._try_allocate_generation(req)
-            if self._lost_kv_error is not None:
+            if (
+                self._lost_kv_error is not None
+                or getattr(self, "_terminal_draft_gen_req", None) is req
+            ):
                 return req_it_end, False
             if not success and self.kv_cache_manager.can_evict:
                 req_it_end, success = self._try_evict_for_gen(
