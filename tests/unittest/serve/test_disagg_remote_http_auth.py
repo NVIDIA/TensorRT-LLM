@@ -723,13 +723,14 @@ async def test_upstream_loggers_sanitize_opaque_state() -> None:
     assert frames and all(_no_handoff_leak(str(f)) for f in frames)
     _assert_clean_logs(mock_anth_log)
 
-    client = OpenAIHttpClient(
-        router=MagicMock(),
-        role=ServerRole.GENERATION,
-        max_retries=0,
-        session=MagicMock(),
-        internal_disagg_auth_key="secret",
-    )
+    with patch("tensorrt_llm.serve.openai_client.ClientMetricsCollector"):
+        client = OpenAIHttpClient(
+            router=MagicMock(),
+            role=ServerRole.GENERATION,
+            max_retries=0,
+            session=MagicMock(),
+            internal_disagg_auth_key="secret",
+        )
     err_msg = f"Bad Request: encoded_opaque_state={_B64_HANDOFF} {_RAW_HANDOFF!r}"
     client_err = aiohttp.ClientResponseError(MagicMock(), (), status=400, message=err_msg)
     mock_cm = MagicMock(
