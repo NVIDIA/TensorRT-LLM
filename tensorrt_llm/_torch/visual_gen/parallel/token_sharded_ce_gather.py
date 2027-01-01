@@ -657,6 +657,7 @@ def ce_gather_gemm_impl(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """One projection using the shared copy-engine gather protocol."""
     return ce_gather_gemms_impl(
@@ -670,6 +671,7 @@ def ce_gather_gemm_impl(
         batch_size,
         seq_len,
         padded_seq_len,
+        [bias],
     )[0]
 
 
@@ -684,11 +686,12 @@ def ce_gather_gemms_impl(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    biases: list[torch.Tensor | None] | None = None,
 ) -> list[torch.Tensor]:
     """One exchange, all consumer GEMMs per source, then release the shared slot.
 
     Returns the ``[batch_size * seq_len, N]`` bf16 GEMM output of every rank's real rows (pad
-    rows dropped), without bias, for each weight. Order on the current stream: own chunk, then each
+    rows dropped), with its optional bias, for each weight. Order on the current stream: own chunk, then each
     remote source in ``transport.consume_order`` after a stream wait for its arrival, each into
     its row block ``out[src * m:(src + 1) * m]`` of the padded ``[tp_size * m, N]`` output.
 
@@ -707,6 +710,17 @@ def ce_gather_gemms_impl(
     """
     if not weights or len(weights) != len(weight_scales):
         raise ValueError("shared gather needs a nonempty weight list and one scale per weight")
+    if biases is None:
+        biases = [None] * len(weights)
+    if len(biases) != len(weights):
+        raise ValueError("shared gather needs one optional bias per weight")
+    for weight, bias in zip(weights, biases):
+        if bias is not None and (
+            bias.dtype != torch.bfloat16
+            or bias.shape != (weight.shape[0],)
+            or bias.device != x_fp8.device
+        ):
+            raise ValueError("gather bias must be bf16 [N] on the input device")
     try:
         state = get_state(group_name)
     except KeyError:
@@ -750,5 +764,11 @@ def ce_gather_gemms_impl(
     except CeUnavailableError as exc:
         state.disable(str(exc))
         raise
-    outputs = [drop_padding(out, batch_size, seq_len, padded_seq_len) for out in outputs]
-    return [out if out.is_contiguous() else out.contiguous() for out in outputs]
+    result = []
+    for out, bias in zip(outputs, biases):
+        if bias is None:
+            result.append(drop_padding(out, batch_size, seq_len, padded_seq_len))
+        else:
+            real_rows = out.view(batch_size, padded_seq_len, -1)[:, :seq_len]
+            result.append((real_rows + bias).reshape(batch_size * seq_len, -1))
+    return result

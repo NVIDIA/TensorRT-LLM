@@ -122,11 +122,9 @@ def share_input(
             plan.batch_size,
             plan.seq_len,
             plan.padded_seq_len,
+            biases=[projection.bias for projection in projections],
         )
-        outputs = tuple(
-            out + projection.bias if projection.bias is not None else out
-            for projection, out in zip(projections, outputs)
-        )
+        outputs = tuple(outputs)
         return SharedTokenShardedInput(tp, tp.plan, consumers, None, outputs)
     if compatible:
         gathered = tp.gather_input(projections[0], act)

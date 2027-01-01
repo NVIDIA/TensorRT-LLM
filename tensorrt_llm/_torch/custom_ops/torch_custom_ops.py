@@ -2507,19 +2507,20 @@ def token_sharded_fp8_ce_gather_gemms(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    biases: Optional[List[Optional[torch.Tensor]]] = None,
 ) -> List[torch.Tensor]:
     """Gather FP8 rows and packed UE8M0 scales once for several column GEMMs.
 
     Each source chunk feeds every weight before its pool slot is released.
     Returns one bf16 [batch_size * seq_len, N_local] tensor per weight;
-    biases are applied by the caller. The rank-symmetric call ordering and
+    optional biases are applied while removing padding. The rank-symmetric call ordering and
     hidden transport effects are those of token_sharded_fp8_ce_gather_gemm.
     """
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import \
         ce_gather_gemms_impl
     return ce_gather_gemms_impl(x_fp8, x_sf, weights, weight_scales, group_name,
                                 tp_rank, tp_size, batch_size, seq_len,
-                                padded_seq_len)
+                                padded_seq_len, biases)
 
 
 @token_sharded_fp8_ce_gather_gemms.register_fake
@@ -2534,6 +2535,7 @@ def _(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    biases: Optional[List[Optional[torch.Tensor]]] = None,
 ) -> List[torch.Tensor]:
     del x_sf, group_name, tp_rank, tp_size, padded_seq_len
     if not weights or len(weights) != len(weight_scales):
@@ -2559,6 +2561,7 @@ def token_sharded_fp8_ce_gather_gemm(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Token-sharded TP: copy-engine all-gather of this rank's FP8 block-scale
     rows fused with the consumer's DeepGEMM, one GEMM per source rank.
@@ -2569,7 +2572,7 @@ def token_sharded_fp8_ce_gather_gemm(
     weight and packed weight scale. Returns ``[batch_size * seq_len, N]``
     bf16: the GEMM output of every rank's real rows (pad rows dropped), the
     same bytes ``trtllm::fp8_prequantized_swap_ab_gemm`` produces on the
-    NCCL-gathered input; the bias is added by the caller.
+    NCCL-gathered input, with optional bias added while removing padding.
 
     Hidden side effects (the op is registered without mutated args so a
     compiled block stays one graph): it pushes the rows into every peer's
@@ -2583,7 +2586,8 @@ def token_sharded_fp8_ce_gather_gemm(
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import \
         ce_gather_gemm_impl
     return ce_gather_gemm_impl(x_fp8, x_sf, w_fp8, w_sf, group_name, tp_rank,
-                               tp_size, batch_size, seq_len, padded_seq_len)
+                               tp_size, batch_size, seq_len, padded_seq_len,
+                               bias)
 
 
 @token_sharded_fp8_ce_gather_gemm.register_fake
@@ -2598,6 +2602,7 @@ def _(
     batch_size: int,
     seq_len: int,
     padded_seq_len: int,
+    bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     del x_sf, w_sf, group_name, tp_rank, tp_size, padded_seq_len
     return x_fp8.new_empty((batch_size * seq_len, w_fp8.shape[0]),

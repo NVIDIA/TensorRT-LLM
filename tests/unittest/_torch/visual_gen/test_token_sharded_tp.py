@@ -1635,10 +1635,11 @@ def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False, split_gate_up=Fal
         result = x.to(torch.bfloat16) @ module.weight.to(torch.bfloat16).t()
         return result + module.bias if module.bias is not None else result
 
-    def multi(x, sf, weights, scales, *plan):
+    def multi(x, sf, weights, scales, *plan, biases=None):
         calls["multi"].append((weights, scales, plan))
         full = torch.cat([x, x]).to(torch.bfloat16)
-        return [full @ weight.to(torch.bfloat16).t() for weight in weights]
+        outputs = [full @ weight.to(torch.bfloat16).t() for weight in weights]
+        return [out if bias is None else out + bias for out, bias in zip(outputs, biases)]
 
     monkeypatch.setattr(shared_mod, "quantize_fp8_block", quantize)
     monkeypatch.setattr(token_sharded_tp, "quantize_fp8_block", quantize)

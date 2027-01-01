@@ -486,14 +486,30 @@ def test_shared_op_one_exchange_all_readers_before_release(batch, seq, tp, monke
     )
     monkeypatch.setattr(tsc, "fp8_block_gemm_out", gemm)
     sf = torch.zeros(m, fp8_scale_cols(k), dtype=torch.int32)
+    padding_copies = []
+    original_drop = tsc.drop_padding
+
+    def drop(out, *shape):
+        padding_copies.append(out.shape[1])
+        return original_drop(out, *shape)
+
+    monkeypatch.setattr(tsc, "drop_padding", drop)
+    biases = [
+        None,
+        torch.arange(32, dtype=torch.bfloat16)[::2],
+        torch.ones(24, dtype=torch.bfloat16),
+    ]
     result = tsc.ce_gather_gemms_impl(
-        full[:m], sf, weights, scales, "cpu", 0, tp, batch, seq, plan.padded_seq_len
+        full[:m], sf, weights, scales, "cpu", 0, tp, batch, seq, plan.padded_seq_len, biases
     )
     assert len(result) == len(weights)
-    for out, w in zip(result, weights):
+    assert padding_copies == [8]
+    for out, w, bias in zip(result, weights, biases):
         expected = drop_padding(
             full.to(torch.bfloat16) @ w.to(torch.bfloat16).t(), batch, seq, plan.padded_seq_len
         )
+        if bias is not None:
+            expected = expected + bias
         assert torch.equal(out, expected) and out.is_contiguous()
     assert events == ["issue"] + [("chunk", src) for src in range(tp)] + ["done"]
     # Reject a later incompatible consumer before any rank starts its exchange.
@@ -536,14 +552,14 @@ def test_shared_op_fake_and_export():
     op = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemms
 
     class Boundary(torch.nn.Module):
-        def forward(self, x, sf, w, ws, w2, ws2):
-            return op(x, sf, [w, w2], [ws, ws2], "tp", 0, 2, 2, 5, 6)
+        def forward(self, x, sf, w, ws, w2, ws2, bias):
+            return op(x, sf, [w, w2], [ws, ws2], "tp", 0, 2, 2, 5, 6, [None, bias])
 
     with FakeTensorMode():
         x, sf, w, ws = _op_inputs(6, 256, 128)
         _, _, w2, ws2 = _op_inputs(6, 256, 256)
-        outputs = Boundary()(x, sf, w, ws, w2, ws2)
+        outputs = Boundary()(x, sf, w, ws, w2, ws2, torch.zeros(256, dtype=torch.bfloat16))
     assert [tuple(t.shape) for t in outputs] == [(10, 128), (10, 256)]
     args = (*_op_inputs(6, 256, 128), *_op_inputs(6, 256, 256)[2:])
-    exported = torch.export.export(Boundary(), args)
+    exported = torch.export.export(Boundary(), (*args, torch.zeros(256, dtype=torch.bfloat16)))
     assert sum(node.target is op.default for node in exported.graph.nodes) == 1

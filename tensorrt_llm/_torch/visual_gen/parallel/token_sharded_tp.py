@@ -1113,14 +1113,11 @@ class TokenShardedTP:
     def ce_gather_gemm(
         self, consumer: Linear, act: torch.Tensor | Fp8BlockScaledActivation
     ) -> torch.Tensor:
-        """``consumer`` applied to all ``B * S`` real rows, gathered with copy engines.
+        """Apply the projection to all real rows with copy-engine input gathering.
 
-        ``act`` is this rank's ``[n, g, K]`` / ``[m, K]`` bf16 rows (quantized here with
-        :func:`quantize_fp8_block`) or :class:`Fp8BlockScaledActivation`. Returns the
-        ``[B * S, N_local]`` bf16 output ``Linear.forward`` gives on the gathered input: the
-        fused op ``trtllm::token_sharded_fp8_ce_gather_gemm`` (one GEMM per source rank into
-        its row block, pad rows dropped) plus ``consumer.bias`` added once, outside the op,
-        so it traces and fuses as in the NCCL mode. Call only when :meth:`uses_ce_gather`.
+        Quantize BF16 input once, or reuse the provided FP8 activation and scales.
+        The operator removes padding and applies the bias in one output pass.
+        Call only when :meth:`uses_ce_gather` accepts the projection and activation.
         """
         p = self.plan
         if isinstance(act, Fp8BlockScaledActivation):
@@ -1139,9 +1136,8 @@ class TokenShardedTP:
             p.batch_size,
             p.seq_len,
             p.padded_seq_len,
+            consumer.bias,
         )
-        if consumer.bias is not None:
-            out = out + consumer.bias
         return out
 
     def close(self) -> None:
