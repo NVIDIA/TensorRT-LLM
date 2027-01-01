@@ -416,5 +416,27 @@ def test_warp_fp8_quant_graph_replay(monkeypatch, compile_model):
     assert any("warpPerTokenFp8QuantKernel" in event.name for event in profile.events())
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+# Exercise all dynamic block-size regimes: <=2048 (128), (2048, 16384) (256), >=16384 (512 on SM90+
+# when num_tokens <= 2 * sm_count, 256 for larger batches), including odd widths.
+@pytest.mark.parametrize("num_tokens", [17, 512])
+@pytest.mark.parametrize("hidden_size", [136, 513, 2048, 4096, 16384, 20480])
+def test_vectorized_fp8_quant_dynamic_block_sizes(dtype, num_tokens, hidden_size):
+    """Vectorized per-token FP8 quantization matches FP32 reference across all block-size regimes."""
+    import tensorrt_llm  # noqa: F401
+
+    torch.manual_seed(61)
+    x = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
+    x[0].zero_()
+    x[1].fill_(1e-6)
+    expected_scale = (x.float().abs().amax(-1, keepdim=True) / 448).clamp_min(1 / (448 * 512))
+    expected_q = (x.float() / expected_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+
+    q, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
+    torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
+    assert torch.equal(q[:2].view(torch.uint8), expected_q[:2].view(torch.uint8))
+    _assert_quantized_parity(q.float() * scale, expected_q.float() * expected_scale)
+
+
 if __name__ == "__main__":
     unittest.main()
