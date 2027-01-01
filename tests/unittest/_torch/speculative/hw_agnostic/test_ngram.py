@@ -16,13 +16,16 @@
 import gc
 import unittest
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-from tensorrt_llm._torch.speculative.ngram import NGramPoolManager
+from tensorrt_llm._torch.speculative.ngram import NGramDrafter, NGramPoolManager
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, NGramDecodingConfig
 
@@ -255,6 +258,112 @@ def test_ngram_pool_manager_draft_order():
         prefix=[50, 100, 101], request_id=2, max_sequence_length=100
     )
     assert draft_newest == [3, 4]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("is_public_pool", [True, False])
+def test_ngram_pool_manager_free_and_update_resources_cleanup(is_public_pool: bool):
+    spec_config = NGramDecodingConfig(
+        max_draft_len=4,
+        max_matching_ngram_size=2,
+        is_keep_all=True,
+        is_use_oldest=True,
+        is_public_pool=is_public_pool,
+    )
+    manager = NGramPoolManager(spec_config=spec_config, max_num_requests=4)
+    manager.get_draft_tokens(prefix=[10, 20, 30, 40, 50], request_id=1, max_sequence_length=100)
+    manager.get_draft_tokens(prefix=[10, 20, 60, 70, 80], request_id=2, max_sequence_length=100)
+    assert set(manager.start_index.keys()) == {1, 2}
+
+    # Cancelled/aborted request freed via free_resources() must not leak state.
+    req1 = SimpleNamespace(request_id=1, state=LlmRequestState.GENERATION_IN_PROGRESS)
+    manager.free_resources(req1)
+    assert 1 not in manager.start_index
+    if not is_public_pool:
+        assert 1 not in manager.pool
+        assert 2 in manager.pool
+    else:
+        assert (10, 20) in manager.pool
+
+    # Calling free_resources() twice must be idempotent.
+    manager.free_resources(req1)
+
+    # Completed request in update_resources() frees start_index in both modes,
+    # and drops the private pool entry in private mode.
+    req2 = SimpleNamespace(request_id=2, state=LlmRequestState.GENERATION_COMPLETE)
+    batch = SimpleNamespace(all_requests=lambda: [req2])
+    manager.update_resources(batch)
+    assert 2 not in manager.start_index
+    if not is_public_pool:
+        assert 2 not in manager.pool
+    else:
+        assert (10, 20) in manager.pool
+
+    # Reusing a freed request_id must index the new prompt from position 0.
+    manager.get_draft_tokens(prefix=[90, 91, 92, 93], request_id=1, max_sequence_length=100)
+    draft = manager.get_draft_tokens(prefix=[5, 90, 91], request_id=1, max_sequence_length=100)
+    assert draft == [92, 93]
+
+    # shutdown() releases all state while keeping the manager reusable.
+    manager.shutdown()
+    assert manager.pool == {}
+    assert manager.start_index == {}
+
+
+@pytest.mark.cpu_only
+def test_ngram_drafter_sorts_batch_idx_zero_first():
+    spec_config = NGramDecodingConfig(
+        max_draft_len=2,
+        max_matching_ngram_size=2,
+        is_keep_all=True,
+        is_use_oldest=True,
+        is_public_pool=True,
+    )
+    manager = NGramPoolManager(spec_config=spec_config, max_num_requests=4)
+    drafter = NGramDrafter(spec_config=spec_config, ngram_pool_manager=manager)
+
+    # Batch slot 0 has a larger request_id than batch slot 1; because 0 is falsy,
+    # `py_batch_idx or request_id` previously sorted slot 0 after slot 1.
+    req_slot_0 = SimpleNamespace(
+        request_id=100,
+        py_batch_idx=0,
+        py_orig_prompt_len=4,
+        py_max_new_tokens=16,
+        py_draft_tokens=[],
+        get_tokens=lambda beam: [10, 20, 30, 40],
+    )
+    req_slot_1 = SimpleNamespace(
+        request_id=1,
+        py_batch_idx=1,
+        py_orig_prompt_len=3,
+        py_max_new_tokens=16,
+        py_draft_tokens=[],
+        get_tokens=lambda beam: [99, 10, 20],
+    )
+    req_unassigned = SimpleNamespace(
+        request_id=0,
+        py_batch_idx=None,
+        py_orig_prompt_len=3,
+        py_max_new_tokens=16,
+        py_draft_tokens=[],
+        get_tokens=lambda beam: [88, 10, 20],
+    )
+
+    visited: list[int] = []
+    orig_get_draft_tokens = manager.get_draft_tokens
+
+    def _recording_get_draft_tokens(prefix, request_id, max_sequence_length):
+        visited.append(request_id)
+        return orig_get_draft_tokens(prefix, request_id, max_sequence_length)
+
+    manager.get_draft_tokens = _recording_get_draft_tokens
+    batch = SimpleNamespace(generation_requests=[req_unassigned, req_slot_1, req_slot_0])
+    drafter.prepare_draft_tokens(batch)
+
+    assert visited == [100, 1, 0]
+    # Because slot 0 ran first, slot 1 sees the (10, 20) -> (30, 40) pattern slot 0 indexed.
+    assert req_slot_1.py_draft_tokens == [30, 40]
+    assert req_unassigned.py_draft_tokens == [30, 40]
 
 
 if __name__ == "__main__":
