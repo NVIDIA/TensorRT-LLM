@@ -506,6 +506,11 @@ def _default_rnn_markov_gate(
     return gate * state + (1 - gate) * torch.tanh(candidate), torch.tanh(emitted)
 
 
+# FusedSymmExchangeMarkovGateKernel is a warp-GEMV that re-reads W_se per 4-row tile, so its
+# latency scales linearly with num_reqs; keep the fused chain at low batch sizes (<= 16).
+_FUSED_MARKOV_MAX_REQS = 16
+
+
 def _default_linear(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
@@ -560,6 +565,7 @@ def rnn_markov_chain_tokens(
         and markov_output_rows.dtype == torch.bfloat16
         and markov_output_rows.is_contiguous()
         and isinstance(exchange, SymmPairExchange)
+        and num_reqs <= _FUSED_MARKOV_MAX_REQS
         and exchange._uses_symm(num_reqs, device)
         and exchange.compiled_fused_step0 is not None
         and exchange.compiled_fused_stepn is not None

@@ -314,6 +314,14 @@ def test_sm103_ultra_moe_cells_parity(cell, certifying) -> None:  # noqa: F811
     ids[:64] = (torch.arange(0, top_k, dtype=torch.int32, device=device) + nonlocal_base) % (
         num_experts
     )
+    # Guarantee rows [64, 68) route into local experts so the 4-row decode parity slice is non-zero.
+    ids[64:68] = expert_offset + (
+        (
+            torch.arange(4, dtype=torch.int32, device=device)[:, None]
+            + torch.arange(top_k, dtype=torch.int32, device=device)[None, :]
+        )
+        % local_experts
+    )
     weights = torch.softmax(torch.randn((rows, top_k), generator=g, device=device), dim=1).to(
         torch.bfloat16
     )

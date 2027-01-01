@@ -102,7 +102,10 @@ def _check_parallel(want: CoreChecks, cfg: Any, mapping: Any) -> list[str]:
         reasons.append(f"pp={mapping.pp_size}, expected 1")
     if tp != world:
         reasons.append(f"tp={tp} != world_size={world}")
-    tp_group = list(getattr(mapping, "tp_group", ()) or ())
+    try:
+        tp_group = list(getattr(mapping, "tp_group", ()) or ())
+    except RuntimeError:
+        tp_group = []
     if tp_group and len(tp_group) != world:
         reasons.append(f"tp_group has {len(tp_group)} ranks, expected {world}")
 

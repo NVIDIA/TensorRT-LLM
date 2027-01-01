@@ -219,6 +219,7 @@ if TYPE_CHECKING:
 from ..common import (
     _CTX_DECODE_ROWS,
     _CTX_WORKSPACE_ROWS,
+    _FLASH_MLA_HEAD_TILE,
     _FLASH_MLA_HEADS,
     _LATENT_LAYOUT,
     _MOE_ACT_SWIGLU,
@@ -1678,8 +1679,8 @@ class PrefillTarget:
             self._indexer(step, x, pos, L, topk_buf, tc, skip_ctx, skip_gen)
         q_heads = _FLASH_MLA_HEADS if pad_heads else core.heads
         q_buf = torch.empty([rows, q_heads, core.lat_dim], dtype=x.dtype, device=x.device)
-        if pad_heads and q_heads > core.heads:
-            q_buf[:, core.heads :].zero_()
+        if pad_heads and core.heads < _FLASH_MLA_HEAD_TILE:
+            q_buf[:, core.heads : _FLASH_MLA_HEAD_TILE].zero_()
         fq = q_buf[:, : core.heads]
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])

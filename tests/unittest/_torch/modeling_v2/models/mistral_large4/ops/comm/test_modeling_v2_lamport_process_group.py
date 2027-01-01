@@ -284,7 +284,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["quant_skip_publish"]["elide_self_rank"] is False
     assert ws_mc.fused_twoshot_quant == "twoshot_quant"
     assert recorded["twoshot_quant"]["pdl_release_policy"] == "output_safe"
-    # SM103 world=4 preserves HEAD two-shot defaults and TWOSHOT_ABOVE unchanged.
+    # SM103 world=4 keeps parallel_poll_peers=False while preserving HEAD two-shot defaults.
+    for key in ("fused", "fused_add2", "quant"):
+        assert recorded[key]["parallel_poll_peers"] is False
     assert "direct" not in recorded["twoshot"]
     assert "clear_mode" not in recorded["twoshot"]
     assert tuple(ws_mc.flags.shape) == (3, 2, 8192)

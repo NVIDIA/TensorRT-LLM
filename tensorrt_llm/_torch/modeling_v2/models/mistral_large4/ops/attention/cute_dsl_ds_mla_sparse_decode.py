@@ -137,10 +137,13 @@ class CompiledDsMlaSparseDecode:
     coop_direct_vup_fns: Mapping[tuple[int, bool], Callable] | None = None
     direct_fns: Mapping[int, Callable] | None = None
     workspaces: _WorkspacePool | None = None
+    is_sm103: bool = True
 
 
-def pick_vup_blocks(rows: int, num_heads: int, num_sms: int) -> int:
+def pick_vup_blocks(rows: int, num_heads: int, num_sms: int, *, is_sm103: bool = True) -> int:
     """Choose the largest supported V-block split fitting one combine+V-up wave."""
+    if not is_sm103 and num_heads == 16 and rows <= GLOBAL_MAX_ROWS:
+        return VUP_BLOCKS
     budget = num_sms * _VUP_CTAS_PER_SM
     for vb in reversed(VUP_BLOCKS_SUPPORTED):
         if rows * num_heads * vb <= budget:
@@ -175,7 +178,9 @@ def _coop_direct_vup_modes(num_heads: int) -> tuple[tuple[int, bool], ...]:
     return ((32, True),)
 
 
-def _coop_direct_vup_key(num_heads: int, rows: int, num_splits: int) -> tuple[int, bool] | None:
+def _coop_direct_vup_key(
+    num_heads: int, rows: int, num_splits: int, *, is_sm103: bool = True
+) -> tuple[int, bool] | None:
     """Select single-launch cooperative combine+V-up variant for winning low-row (H, M, ns) cells."""
     if num_splits != 32:
         return None
@@ -184,7 +189,7 @@ def _coop_direct_vup_key(num_heads: int, rows: int, num_splits: int) -> tuple[in
     if num_heads == 8:
         return (32, rows == 1)
     if num_heads == 16:
-        return (32, True)
+        return (32, True) if is_sm103 else None
     return None
 
 
@@ -232,7 +237,9 @@ def build(
         combine_vup_fns: dict[tuple[int, int], Callable] | None = None
         coop_direct_vup_fns: dict[tuple[int, bool], Callable] | None = None
         workspaces: _WorkspacePool | None = None
-        if torch.cuda.get_device_capability(device_id) in ((10, 3), (10, 7)):
+        cap = torch.cuda.get_device_capability(device_id)
+        is_sm103 = cap == (10, 3)
+        if cap in ((10, 3), (10, 7)):
             global_fns = _kernel._compile_global_variant(
                 num_heads, GLOBAL_SPLITS[0], device_id, use_pdl=pdl
             )
@@ -260,9 +267,14 @@ def build(
                     r, num_sms, global_direct_fns, allow_ns8=True, num_heads=num_heads
                 )
                 if ns is not None:
-                    vup_keys.add((ns, pick_vup_blocks(r, num_heads, num_sms)))
+                    vup_keys.add((ns, pick_vup_blocks(r, num_heads, num_sms, is_sm103=is_sm103)))
                 if r <= GLOBAL_MAX_ROWS and r * GLOBAL_SPLITS[0] <= num_sms:
-                    vup_keys.add((GLOBAL_SPLITS[0], pick_vup_blocks(r, num_heads, num_sms)))
+                    vup_keys.add(
+                        (
+                            GLOBAL_SPLITS[0],
+                            pick_vup_blocks(r, num_heads, num_sms, is_sm103=is_sm103),
+                        )
+                    )
             combine_vup_fns = {
                 (ns, vb): _kernel.compile_combine_vup_variant(
                     num_heads, ns, vb, device_id, use_pdl=pdl
@@ -287,6 +299,7 @@ def build(
         coop_direct_vup_fns=coop_direct_vup_fns,
         direct_fns=direct_fns,
         workspaces=workspaces,
+        is_sm103=is_sm103,
     )
 
 
@@ -1321,7 +1334,11 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             else GLOBAL_SPLITS[0]
         )
         workspace = _acquire_workspace(rows, ns, compiled, q.device)
-        coop_key = _coop_direct_vup_key(compiled.num_heads, rows, ns) if direct else None
+        coop_key = (
+            _coop_direct_vup_key(compiled.num_heads, rows, ns, is_sm103=compiled.is_sm103)
+            if direct
+            else None
+        )
         if (
             coop_key is not None
             and compiled.coop_direct_vup_fns is not None
@@ -1347,7 +1364,7 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
                     stride_factor=stride_factor,
                     layer_id=layer_id,
                 )
-        vb = pick_vup_blocks(rows, compiled.num_heads, compiled.num_sms)
+        vb = pick_vup_blocks(rows, compiled.num_heads, compiled.num_sms, is_sm103=compiled.is_sm103)
         combine_vup_fn = compiled.combine_vup_fns[(ns, vb)]
         if direct and compiled.global_direct_fns is not None and ns in compiled.global_direct_fns:
             return _kernel.launch_global_direct_vup(

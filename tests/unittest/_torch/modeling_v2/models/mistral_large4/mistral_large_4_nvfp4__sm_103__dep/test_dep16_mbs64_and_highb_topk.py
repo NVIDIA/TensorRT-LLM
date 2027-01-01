@@ -147,8 +147,8 @@ def test_dep16_mbs64_one_shot_lamport_and_zero_a2a(monkeypatch: pytest.MonkeyPat
 
     mapping = _dep_mapping(16)
     max_num_tokens = 256  # mbs=64, DSpark next_n=4
-    one_shot_rows = min(M._ONE_SHOT_ROWS[len(mapping.tp_group)], max_num_tokens)
-    lamport_rows = M._LAMPORT_TILE_ROWS[len(mapping.tp_group)]
+    one_shot_rows = min(M._ONE_SHOT_ROWS[mapping.tp_size], max_num_tokens)
+    lamport_rows = M._LAMPORT_TILE_ROWS[mapping.tp_size]
     assert one_shot_rows == 256
 
     built_ws: list[tuple[int, int, int, int]] = []

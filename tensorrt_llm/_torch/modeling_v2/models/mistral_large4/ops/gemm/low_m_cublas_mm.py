@@ -45,7 +45,17 @@ _LOW_M_DIRECT_TACTICS: dict[tuple[int, int, int], tuple[int, int, int]] = {
     (9, 768, 6144): (64, 4, 3),
     (12, 512, 6144): (64, 2, 4),
     (12, 576, 6144): (64, 2, 4),
+}
+_LOW_M_DIRECT_TACTICS_SM103_ONLY: dict[tuple[int, int, int], tuple[int, int, int]] = {
     (12, 768, 6144): (64, 4, 4),
+}
+_LOW_M_DIRECT_TACTICS_SM107_ONLY: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    (16, 160, 6144): (128, 2, 8),
+}
+_ALL_LOW_M_DIRECT_TACTICS: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    **_LOW_M_DIRECT_TACTICS,
+    **_LOW_M_DIRECT_TACTICS_SM103_ONLY,
+    **_LOW_M_DIRECT_TACTICS_SM107_ONLY,
 }
 
 
@@ -75,10 +85,13 @@ def _low_m_direct_tactic(
         or mat_b.data_ptr() % 32 != 0
     ):
         return None
-    tactic = _LOW_M_DIRECT_TACTICS.get((mat_a.shape[0], mat_b.shape[1], mat_a.shape[1]))
-    if tactic is None or torch.cuda.get_device_capability(mat_a.device) not in ((10, 3), (10, 7)):
-        return None
-    return tactic
+    key = (mat_a.shape[0], mat_b.shape[1], mat_a.shape[1])
+    cap = torch.cuda.get_device_capability(mat_a.device)
+    if cap == (10, 3):
+        return _LOW_M_DIRECT_TACTICS.get(key) or _LOW_M_DIRECT_TACTICS_SM103_ONLY.get(key)
+    if cap == (10, 7):
+        return _LOW_M_DIRECT_TACTICS.get(key) or _LOW_M_DIRECT_TACTICS_SM107_ONLY.get(key)
+    return None
 
 
 class LowMCublasMm(CublasMm):
@@ -99,10 +112,10 @@ class LowMCublasMm(CublasMm):
     """
     CELLS = tuple(
         Cell(
-            why=f"SM107 low-M direct projection {m}x{k}x{n}",
+            why=f"SM103/SM107 low-M direct projection {m}x{k}x{n}",
             spec=dict(m=m, k=k, n=n, dtype=torch.bfloat16, bias=False, out_dtype=None),
         )
-        for m, n, k in _LOW_M_DIRECT_TACTICS
+        for m, n, k in _ALL_LOW_M_DIRECT_TACTICS
     )
 
     def __call__(

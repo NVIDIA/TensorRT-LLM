@@ -226,6 +226,7 @@ if TYPE_CHECKING:
 from ..common import (
     _CTX_DECODE_ROWS,
     _CTX_WORKSPACE_ROWS,
+    _FLASH_MLA_HEAD_TILE,
     _FLASH_MLA_HEADS,
     _LATENT_LAYOUT,
     _MOE_ACT_SWIGLU,
@@ -1758,17 +1759,17 @@ class PrefillTarget:
         self, rows: int, dtype, dev, *, pad_heads: bool = True, alloc_attn_out: bool = True
     ) -> SimpleNamespace:
         """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
-        query (padded to 64 heads with zero tail for workspace prefill, or unpadded at this
-        rank's heads for direct paged-FP8 decode), the latent attention output, a NoPE owner's
-        576-wide latent rows (the rope key zero for the step), and the legacy FlashMLA
-        scheduler slot."""
+        query (padded to 64 heads with `[core.heads, 32)` zeroed when `core.heads < 32` and an
+        uninitialized `[32, 64)` tail for workspace prefill, or unpadded at this rank's heads
+        for direct paged-FP8 decode), the latent attention output, a NoPE owner's 576-wide
+        latent rows (the rope key zero for the step), and the legacy FlashMLA scheduler slot."""
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
-        fused_q = (
-            torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16)
-            if pad_heads
-            else torch.empty([rows, core.heads, core.lat_dim], **bf16)
+        fused_q = torch.empty(
+            [rows, _FLASH_MLA_HEADS if pad_heads else core.heads, core.lat_dim], **bf16
         )
+        if pad_heads and core.heads < _FLASH_MLA_HEAD_TILE:
+            fused_q[:, core.heads : _FLASH_MLA_HEAD_TILE].zero_()
         return SimpleNamespace(
             attn_out=(
                 torch.empty([rows, core.heads * core.v_dim], **bf16) if alloc_attn_out else None

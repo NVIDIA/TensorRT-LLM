@@ -243,12 +243,13 @@ def build_workspace(
 
     use_pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     common = dict(use_ready_flags=False, use_pdl=use_pdl)
-    # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled across
-    # all TP sizes on SM103; SM107 defers to the kernel's world_size >= 8 default.
+    # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled for
+    # world >= 8 on SM103 (world == 4 stays on standard polling, which is faster at
+    # low rows on GB300); SM107 defers to the kernel's world_size >= 8 default.
     if parallel_poll_peers is not None:
         parallel_poll_kw = {"parallel_poll_peers": bool(parallel_poll_peers)}
     elif is_sm103:
-        parallel_poll_kw = {"parallel_poll_peers": True}
+        parallel_poll_kw = {"parallel_poll_peers": world >= 8}
     elif cap == (10, 7):
         parallel_poll_kw = {}
     else:

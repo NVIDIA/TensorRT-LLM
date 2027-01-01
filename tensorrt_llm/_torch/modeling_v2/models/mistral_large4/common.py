@@ -19,6 +19,9 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 _LATENT_LAYOUT = "fp8_ds_mla"
 # The query heads FlashMLA's sm100 sparse kernels run; this rank's heads go first.
 _FLASH_MLA_HEADS = 64
+# FlashMLA processes the 64 query heads as two independent 32-head tiles ([0, 32) and [32, 64));
+# padding heads inside [h_out, 32) must be zero when h_out < 32, while [32, 64) may hold stale data.
+_FLASH_MLA_HEAD_TILE = 32
 # The pre-routed MoE call: the runner's routing method is inert once ids and weights are
 # given; 1 (renormalize) is the value its cells drive.
 _MOE_ROUTING_METHOD = 1

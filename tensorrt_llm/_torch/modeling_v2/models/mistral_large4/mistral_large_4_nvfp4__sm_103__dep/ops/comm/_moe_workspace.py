@@ -498,7 +498,10 @@ def build_moe_comm_handle(
 ) -> MoeCommHandle:
     """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
     pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
-    dp_group = list(mapping.tp_group)
+    try:
+        dp_group = list(mapping.tp_group)
+    except RuntimeError:
+        dp_group = list(range(mapping.tp_size))
     world = len(dp_group)
     a2a_worlds = (a2a_world,) if isinstance(a2a_world, int) else tuple(a2a_world)
     tiled_lamport = world in a2a_worlds

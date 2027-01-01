@@ -714,6 +714,11 @@ def test_global_split_row_gate(num_sms, global_fns, global_rows) -> None:
         assert _coop_direct_vup_key(16, 4, 32) == (32, True)
         assert _coop_direct_vup_key(16, 8, 16) is None
         assert _coop_direct_vup_key(16, 16, 8) is None
+        # SM107 keeps vb=8 for H=16 rows<=8 and gates H=16 coop_direct_vup to SM103.
+        assert pick_vup_blocks(5, 16, 212, is_sm103=False) == 8
+        assert pick_vup_blocks(8, 16, 212, is_sm103=False) == 8
+        assert _coop_direct_vup_key(16, 1, 32, is_sm103=False) is None
+        assert _coop_direct_vup_key(16, 4, 32, is_sm103=False) is None
 
 
 @pytest.mark.parametrize("heads", [8, 16])
