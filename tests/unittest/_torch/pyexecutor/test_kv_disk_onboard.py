@@ -1539,18 +1539,22 @@ def test_host_oom_bypasses_oversized_request_under_load():
     assert manager.is_context_onboard_bypassed(41)
     assert manager.should_defer_context_for_disk_onboard(waiting_req) is False
 
-    # Iter 2: Peer onboard completes; refresh OOM also bypasses immediately.
+    # Iter 2: Peer onboard completes; waiting_req keeps its bypass while active,
+    # and refresh OOM also bypasses immediately.
     PyExecutor._prefetch_for_context_requests(executor)
     assert peer_req.py_kv_onboard_pending is False
     assert manager.num_ready_context_onboards == 1
+    assert manager.is_context_onboard_bypassed(41)
     retry_cache.prefetch_result = False
-    assert manager.refresh_ready_context_onboards({42}) == ([], [])
+    assert manager.refresh_ready_context_onboards({41, 42}) == ([], [])
     assert retry_cache.closed and manager.is_context_onboard_bypassed(42)
+    assert manager.is_context_onboard_bypassed(41)
 
-    # Terminal release drops the bypass.
-    waiting_req.is_finished = True
-    manager.free_resources(waiting_req)
+    # Departure from active_requests removes the bypass in any terminal state.
+    executor.active_requests = [running_req, peer_req]
+    PyExecutor._prefetch_for_context_requests(executor)
     assert not manager.is_context_onboard_bypassed(41)
+    assert manager.is_context_onboard_bypassed(42)
 
 
 def test_completion_waiter_never_gates_and_no_host_tier_skips():

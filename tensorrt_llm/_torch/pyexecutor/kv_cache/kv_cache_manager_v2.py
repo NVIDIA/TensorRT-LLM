@@ -17279,13 +17279,17 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> tuple[list[LlmRequest], list[LlmRequest]]:
         """Keep completed onboards at host MRU and re-onboard pages evicted to disk.
 
-        Re-onboards stay within ``disk_prefetch_num_reqs`` and
+        Removes inactive request IDs from synchronous-resume bypass tracking on
+        every pass. Re-onboards stay within ``disk_prefetch_num_reqs`` and
         ``context_onboard_byte_budget``. Entries evicted to disk while at capacity
         close their stale ready hold and return to the pending queue.
 
         Returns ``(re_onboarded, out_of_pages)`` lists for entries that re-entered
         async onboarding or could not fit back into host memory.
         """
+        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+        if bypassed:
+            bypassed.intersection_update(active_request_ids)
         ready = getattr(self, "_ready_context_onboards", None)
         if not ready:
             return [], []
@@ -17439,9 +17443,6 @@ class KVCacheManagerV2(BaseResourceManager):
             failed = getattr(self, "_failed_protected_onboard_ids", None)
             if failed is not None:
                 failed.discard(request_id)
-            bypassed = getattr(self, "_onboard_bypass_request_ids", None)
-            if bypassed is not None:
-                bypassed.discard(request_id)
 
     def cancel_all_context_onboards(self) -> list[LlmRequest]:
         """Close all in-flight and held ready context onboarding caches."""
