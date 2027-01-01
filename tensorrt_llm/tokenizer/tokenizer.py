@@ -333,9 +333,9 @@ class TransformersTokenizer(TokenizerBase):
         return self.tokenizer.num_special_tokens_to_add(pair)
 
     def decode(self, token_ids: List[int], *args, **kwargs) -> str:
-        if self._is_bpe:
-            # Without this argument, the inner tokenizer applies its own flag.
-            kwargs.setdefault("clean_up_tokenization_spaces", False)
+        if self._is_bpe and kwargs.get("clean_up_tokenization_spaces") is None:
+            # Without a value, the inner tokenizer applies its own flag.
+            kwargs["clean_up_tokenization_spaces"] = False
         return self.tokenizer.decode(token_ids, *args, **kwargs)
 
     def convert_tokens_to_ids(self, tokens, *args, **kwargs):
