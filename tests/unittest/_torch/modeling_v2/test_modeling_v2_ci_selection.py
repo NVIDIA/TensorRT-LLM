@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """What per-scope CI test selection relies on, read from the source tree.
 
@@ -427,6 +427,23 @@ def _qa_entries(repo: Path) -> list[str]:
 # Unit tests that need hardware no CI stage provides, by test-db path, with what they
 # wait for. No test-db entry may run them.
 _NO_CI_STAGE = {
+    (
+        "unittest/_torch/modeling_v2/models/glm_moe_dsa/"
+        "glm_5_2_nvfp4__sm_107__low_latency/dsa/test_modeling_v2_hist_topk_op_matrix.py"
+    ): "4 visible SM107 GPUs; CI has only the single-GPU GR100 stage (auto:gr100-x1)",
+    (
+        "unittest/_torch/modeling_v2/models/glm_moe_dsa/"
+        "glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_ehproj_table.py"
+    ): "4 visible SM107 GPUs; CI has only the single-GPU GR100 stage (auto:gr100-x1)",
+    (
+        "unittest/_torch/modeling_v2/models/glm_moe_dsa/"
+        "glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_sample_glue.py"
+    ): "4 visible SM107 GPUs; CI has only the single-GPU GR100 stage (auto:gr100-x1)",
+    (
+        "unittest/_torch/modeling_v2/models/glm_moe_dsa/"
+        "glm_5_2_nvfp4__sm_107__low_latency/ops/comm/"
+        "test_modeling_v2_intra_node_reduce_op_matrix.py"
+    ): "4 visible SM107 GPUs; CI has only the single-GPU GR100 stage (auto:gr100-x1)",
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/comm": (
         "2 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
