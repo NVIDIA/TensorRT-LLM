@@ -559,24 +559,28 @@ void VerifiedDramRegistry::drainFaultPinsOnDevice()
     {
         return;
     }
-    int prevDev = -1;
-    cudaError_t const getErr = cudaGetDevice(&prevDev);
-    cudaError_t const setErr = cudaSetDevice(mDeviceId);
-    cudaError_t const syncErr = (setErr == cudaSuccess) ? cudaDeviceSynchronize() : setErr;
-    if (getErr == cudaSuccess && prevDev >= 0 && prevDev != mDeviceId)
+    ScopedDeviceContext const ctxGuard(mDeviceId);
+    if (!ctxGuard.ok())
     {
-        (void) cudaSetDevice(prevDev);
+        TLLM_LOG_WARNING(
+            "VerifiedDramRegistry: failed to bind primary CUDA context for device %d during DRAM deregistration; "
+            "returning so same-thread teardown can proceed",
+            mDeviceId);
+        return;
     }
-    if (syncErr == cudaSuccess)
+    CUresult const syncRes = cuCtxSynchronize();
+    if (syncRes == CUDA_SUCCESS)
     {
         mFaultedPins.fetch_sub(observed, std::memory_order_acq_rel);
     }
     else
     {
+        char const* errStr = nullptr;
+        (void) cuGetErrorString(syncRes, &errStr);
         TLLM_LOG_WARNING(
             "VerifiedDramRegistry: device %d synchronize during DRAM deregistration failed (%s); "
             "returning so same-thread teardown can proceed",
-            mDeviceId, cudaGetErrorString(syncErr));
+            mDeviceId, errStr != nullptr ? errStr : "unknown CUDA error");
     }
 }
 

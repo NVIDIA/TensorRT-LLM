@@ -1107,6 +1107,30 @@ TEST(BounceTransport, FaultedDramPinDoesNotDeadlockDeregistrationAndShutdown)
     EXPECT_TRUE(receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty());
     EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 0u);
 
+    // Deregistering with a fault pin from a thread with no current CUDA context must synchronize
+    // the device and restore the caller's null context instead of binding GPU 0's primary context.
+    receiver->tx->registerVerifiedDramSlab(hAddr, kBytes);
+    receiver->tx->retainFaultedDramPinForTest();
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 1u);
+    CUresult ctxBeforeRes = CUDA_ERROR_UNKNOWN;
+    CUresult ctxAfterRes = CUDA_ERROR_UNKNOWN;
+    CUcontext ctxBefore = reinterpret_cast<CUcontext>(0x1);
+    CUcontext ctxAfter = reinterpret_cast<CUcontext>(0x1);
+    std::thread(
+        [&]()
+        {
+            ctxBeforeRes = cuCtxGetCurrent(&ctxBefore);
+            receiver->tx->deregisterVerifiedDramSlab(hAddr, kBytes);
+            ctxAfterRes = cuCtxGetCurrent(&ctxAfter);
+        })
+        .join();
+    EXPECT_EQ(ctxBeforeRes, CUDA_SUCCESS);
+    EXPECT_EQ(ctxBefore, nullptr);
+    EXPECT_EQ(ctxAfterRes, CUDA_SUCCESS);
+    EXPECT_EQ(ctxAfter, nullptr);
+    EXPECT_TRUE(receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty());
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 0u);
+
     kvc::TransferDescs const srcDescs{
         kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
     kvc::TransferDescs const dstDescs{

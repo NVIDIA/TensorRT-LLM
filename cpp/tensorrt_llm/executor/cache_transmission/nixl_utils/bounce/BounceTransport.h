@@ -183,7 +183,9 @@ struct VerifiedDramSlab
 ///     stream synchronization.
 ///   - remove() / removeSlab() take an exclusive writer-preferring lock so deregisterMemory(kDRAM)
 ///     blocks until every already-admitted DRAM scatter finishes, and no new scatter can enter while
-///     removal is waiting.
+///     removal is waiting. If a prior DRAM scatter faulted and retained a fault pin, removal runs
+///     cuCtxSynchronize() on the device context; if that sync also fails (sticky device fault),
+///     removal logs a warning and returns fail-open so same-thread teardown can proceed.
 ///   - Unregistered host memory and non-DEVICEMAP host memory are never admitted.
 class VerifiedDramRegistry
 {
@@ -855,9 +857,9 @@ private:
     std::unordered_map<std::uint64_t, PendingDrain> mAwaitingDrain;
 
     // Failed requests that still have one or more active gather streams parked in mOrphanGather.
-    // The promise is resolved ONLY once every parked gather for `rid` is proven quiescent (or at
-    // shutdown after device drain), so the caller never frees source VRAM while DMA still reads it.
-    // Keyed by rid. IO-thread-only.
+    // The promise resolves once every parked gather stream for `rid` is quiescent, fails a sticky
+    // sync (retiring its exec context and staging region; the gather only reads source VRAM), or
+    // runs during shutdown after device drain. Keyed by rid. IO-thread-only.
     struct PendingFailure
     {
         std::shared_ptr<std::promise<BounceResult>> promise;
