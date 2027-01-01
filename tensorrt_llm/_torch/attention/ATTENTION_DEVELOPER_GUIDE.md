@@ -398,6 +398,7 @@ The KV splits by length in `fmha/kv_splits.py` declare a fixed reserve
 (`split_scratch_reserve`). An eager step can be the first one that needs the
 scratch of the added splits. `_MAX_CTAS_PER_SM` limits this scratch (140 MB for
 head size 128 on 148 SMs). The largest head size of the model sets the reserve.
+With `max_batch_size` 1 there is no reserve, because one request never gets more splits.
 Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference

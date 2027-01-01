@@ -146,17 +146,20 @@ def _kv_splits_by_length_enabled() -> bool:
     return False
 
 
-def split_scratch_reserve(model_config: "ModelConfig") -> int:
+def split_scratch_reserve(model_config: "ModelConfig", max_batch_size: int) -> int:
     """Bytes of the largest scratch that a launch with more splits needs.
 
     The first launch that needs it can be an eager step after the KV cache took the free memory, so
     the KV cache sizing reserves it (``AttentionBackend.runtime_workspace_fixed_bytes``). A GQA
     drafter of an MLA or sparse target has no reserve. It uses the memory that the KV cache leaves.
+
+    A launch with one request never gets more splits, because its longest KV length is also the mean.
+    Thus, a ``max_batch_size`` of 1 needs no reserve.
     """
     from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
     from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
 
-    if not _kv_splits_by_length_enabled():
+    if max_batch_size <= 1 or not _kv_splits_by_length_enabled():
         return 0
     config = model_config.pretrained_config
     if is_mla(config):

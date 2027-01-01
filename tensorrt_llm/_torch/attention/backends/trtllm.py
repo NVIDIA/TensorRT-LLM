@@ -4475,7 +4475,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                       enable_cuda_graph: bool) -> int:
         if model_config.sparse_attention_config is None:
             from .fmha.kv_splits import split_scratch_reserve
-            return split_scratch_reserve(model_config)
+            return split_scratch_reserve(model_config, max_batch_size)
         if getattr(model_config.sparse_attention_config, "algorithm",
                    None) != "csa2":
             return 0

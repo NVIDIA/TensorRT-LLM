@@ -372,7 +372,9 @@ def test_model_declares_no_variant_by_default(monkeypatch: pytest.MonkeyPatch) -
 def test_kv_cache_sizing_reserves_the_scratch_of_each_launch(
     switch_on: pytest.MonkeyPatch,
 ) -> None:
-    def reserve(layer_head_dims: tuple[int, ...] = (), **config: Any) -> int:
+    def reserve(
+        layer_head_dims: tuple[int, ...] = (), max_batch_size: int = 2048, **config: Any
+    ) -> int:
         model_config = SimpleNamespace(
             pretrained_config=SimpleNamespace(**config),
             sparse_attention_config=None,
@@ -384,7 +386,7 @@ def test_kv_cache_sizing_reserves_the_scratch_of_each_launch(
         return TrtllmAttention.runtime_workspace_fixed_bytes(
             model_config,
             Mapping(),
-            max_batch_size=2048,
+            max_batch_size=max_batch_size,
             max_num_tokens=8192,
             max_seq_len=131072,
             enable_cuda_graph=True,
@@ -402,6 +404,14 @@ def test_kv_cache_sizing_reserves_the_scratch_of_each_launch(
     assert reserve(**llama, head_dim=512) > reserve(**llama)
     # The layers of a model can have different head sizes.
     assert reserve((256, 512), **llama, head_dim=256) == reserve(**llama, head_dim=512)
+    # One request never gets more splits, also when it has draft tokens.
+    for num_kv_heads in (1, 8, 32):
+        rule = RULE._replace(num_kv_heads=num_kv_heads)
+        assert not any(
+            rule.min_kv_splits(1, query_len, longest=131072, total=131072) for query_len in (1, 4)
+        )
+    assert reserve(**llama, max_batch_size=1) == 0
+    assert reserve(**llama, max_batch_size=2) == reserve(**llama)
     # MLA has no rule.
     assert reserve(**llama, kv_lora_rank=512, qk_rope_head_dim=64) == 0
     switch_on.delenv(GQA_KV_SPLITS_BY_LENGTH_ENV)
