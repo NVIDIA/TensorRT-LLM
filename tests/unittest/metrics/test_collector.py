@@ -33,6 +33,7 @@ from tensorrt_llm.bindings.executor import IterationStats
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import MAX_SPEC_DECODE_POSITION_LABELS, MetricsCollector
 from tensorrt_llm.metrics.enums import MetricNames, RequestEventTiming
+from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import process_req_perf_metrics
 
 pytestmark = pytest.mark.cpu_only
@@ -1413,6 +1414,9 @@ class TestLogIterationStatsKvCacheIteration:
                 disk_io_stats=disk_io_r0,
             ),
         )
+        record = PerfMetricsCollector.collect_iteration(stats_r0)
+        assert record.per_rank["iterDiskIo"] == stats_r0["iterDiskIo"]
+        assert "iterDiskIo" not in record.per_iter
         collector.log_iteration_stats(stats_r0)
         assert _get_gauge_value(collector, "kv_cache_disk_pending_write_bytes", dp_rank=0) == 4096
         assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=0) == 3
