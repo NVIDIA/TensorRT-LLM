@@ -1795,7 +1795,7 @@ class ConversationAwareADPRouter(ADPRouter):
         token_load: List[int],
         expected_num_active_requests: int,
         avoid: frozenset | tuple,
-    ) -> Optional[Tuple[int, int]]:
+    ) -> Optional[int]:
         if not self._all_ranks_prefix_matches or not token_load:
             return None
         req_tokens = _item_num_input_tokens(req_item)
@@ -1826,7 +1826,7 @@ class ConversationAwareADPRouter(ADPRouter):
             ),
         )
         self._round_robin_cursor = (best_rank + 1) % tp_size
-        return best_rank, match_lens[best_rank]
+        return best_rank
 
     def _prefill_load(self, pending: int, prompt_len: int) -> int:
         """Weight prompt tokens already cached or processed, including during decode."""
@@ -2246,17 +2246,14 @@ class ConversationAwareADPRouter(ADPRouter):
                 # else: target saturated this batch -> fall through to overflow
                 # WITHOUT rebinding, so the conversation returns next batch.
 
-            matched_len = 0
             if rank is None and home_rank is None:
-                matched = self._pick_prefix_matched_rank(
+                rank = self._pick_prefix_matched_rank(
                     req_item,
                     all_ranks_num_active_requests,
                     token_load,
                     expected_num_active_requests,
                     avoid,
                 )
-                if matched is not None:
-                    rank, matched_len = matched
 
             if rank is None:
                 # First turn of a new conversation, sticky-overflow, or no
@@ -2277,7 +2274,9 @@ class ConversationAwareADPRouter(ADPRouter):
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             if tracks_token_load:
-                token_load[rank] += added_placement_tokens(req_item, matched_len)
+                token_load[rank] += added_placement_tokens(
+                    req_item, self._match_len(rank, req_item.id)
+                )
 
         self._all_ranks_prefix_matches = []
 

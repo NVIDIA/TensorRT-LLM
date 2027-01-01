@@ -4658,10 +4658,7 @@ class TestConversationAwareHybridPrefixRouting:
         """Unbound prefix-matched placement stops at expected_num_active_requests."""
         router, _, _ = self._make_hybrid_router(
             tp_size=2,
-            matches_by_rank={
-                0: {rid: 900 for rid in range(1, 9)},
-                1: {rid: 0 for rid in range(1, 9)},
-            },
+            matches_by_rank={0: dict.fromkeys(range(1, 9), 900), 1: dict.fromkeys(range(1, 9), 0)},
             new_conv_placement="round_robin",
             load_balance_weight=0.0,
             match_rate_threshold=0.1,
@@ -4670,12 +4667,10 @@ class TestConversationAwareHybridPrefixRouting:
         batch = [
             self._make_prompt_item(rid, f"conv-{rid}", list(range(1000))) for rid in range(1, 9)
         ]
-        states = [
-            RankState(rank=0, num_active_requests=0, num_active_tokens=0),
-            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
-        ]
         router.gather_prefix_matches(batch)
-        routed, expected = router.route_requests(states, batch, max_num_active_requests=8)
+        routed, expected = router.route_requests(
+            [RankState(0), RankState(1)], batch, max_num_active_requests=8
+        )
         assert expected == 4
         assert len(routed[0]) == 4
         assert len(routed[1]) == 4
@@ -4731,17 +4726,25 @@ class TestConversationAwareHybridPrefixRouting:
         routed, _ = router.route_requests([RankState(0), RankState(1)], [req], 4)
         assert req in routed[0]
 
-    def test_explicit_first_turn_subtracts_gathered_match_before_prefix_scoring(self) -> None:
-        """Explicit first turns deduct gathered cache matches before subsequent prefix scoring."""
+    @pytest.mark.parametrize(
+        ("explicit", "matches", "threshold"),
+        [
+            (True, {0: {1: 900, 2: 800}, 1: {1: 0, 2: 500}}, 0.1),
+            (False, {0: {1: 400, 2: 900}, 1: {1: 0, 2: 100}}, 0.5),
+        ],
+    )
+    def test_non_prefix_placements_deduct_gathered_match(
+        self, explicit: bool, matches: dict, threshold: float
+    ) -> None:
+        """Explicit and fallback placements deduct gathered matches before prefix scoring."""
         router, _, _ = self._make_hybrid_router(
-            tp_size=2,
-            matches_by_rank={0: {1: 900, 2: 800}, 1: {1: 0, 2: 500}},
-            load_balance_weight=1.0,
+            2, matches, load_balance_weight=1.0, match_rate_threshold=threshold
         )
-        req1 = self._make_prompt_item(1, "exp-1", range(1000))
-        req1.request.py_scheduling_params = SimpleNamespace(
-            attention_dp_rank=0, attention_dp_relax=False
-        )
+        req1 = self._make_prompt_item(1, "first-1", range(1000))
+        if explicit:
+            req1.request.py_scheduling_params = SimpleNamespace(
+                attention_dp_rank=0, attention_dp_relax=False
+            )
         req2 = self._make_prompt_item(2, "next-2", range(1000))
         router.gather_prefix_matches([req1, req2])
         routed, _ = router.route_requests([RankState(0), RankState(1)], [req1, req2], 8)
