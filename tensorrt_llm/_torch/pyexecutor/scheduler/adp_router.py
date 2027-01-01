@@ -49,7 +49,7 @@ from collections import OrderedDict, namedtuple
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -110,7 +110,18 @@ def _item_num_input_tokens(req_item: RequestQueueItem) -> int:
     return _num_input_tokens(req_item.request)
 
 
-def _kv_cache_manager_accepts_ndarray(kv_cache_manager) -> bool:
+class _PrefixProbeKVCacheManager(Protocol):
+    enable_block_reuse: bool
+
+    def probe_prefix_match_length(
+        self,
+        input_tokens: list[int] | np.ndarray,
+        lora_task_id: int | None = None,
+        cache_salt: str | None = None,
+    ) -> int: ...
+
+
+def _kv_cache_manager_accepts_ndarray(kv_cache_manager: object) -> bool:
     """Return True when *kv_cache_manager* is a V2 manager accepting an int32 ndarray probe."""
     if kv_cache_manager is None:
         return False
@@ -397,14 +408,16 @@ class ADPRouter(ABC):
                 the saved prefill covers its extra queued work.
 
         Returns:
-            A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
-            is set (with KV-prefix probing enabled for unbound requests when
-            enable_kv_cache_aware_routing is also set, block reuse is enabled,
-            and helix CP is off); otherwise a KVCacheAwareADPRouter if
-            enable_kv_cache_aware_routing is set, the kv_cache_manager has block
-            reuse enabled and helix CP is off; otherwise a WorkAwareADPRouter if
-            enable_work_aware_routing is set and the attached connector shares
-            prefixes across the ranks; otherwise a DefaultADPRouter.
+            An ADPRouter selected in priority order. Returns a
+            ConversationAwareADPRouter when
+            kv_cache_routing_conversation_affinity is True. That router probes
+            KV prefixes for unbound requests when
+            enable_kv_cache_aware_routing and block reuse are on and helix CP
+            is off. Otherwise returns a KVCacheAwareADPRouter when
+            enable_kv_cache_aware_routing and block reuse are on and helix CP
+            is off. Otherwise returns a WorkAwareADPRouter when
+            enable_work_aware_routing is True and the connector shares prefixes
+            across ranks. Otherwise returns a DefaultADPRouter.
         """
         bucket_routing_requested = (
             attention_dp_config is not None and attention_dp_config.enable_cuda_graph_bucket_routing
@@ -422,32 +435,19 @@ class ADPRouter(ABC):
                     "takes precedence (using ConversationAwareADPRouter).",
                     key="adp_router.bucket_routing.conversation_affinity",
                 )
-            # Explicit conversation_id -> rank affinity. Independent of the KV
-            # cache manager (works with or without block reuse, though it is
-            # most beneficial with reuse on), so it is checked before the
-            # KV-cache-aware path and takes precedence when both are enabled.
-            probe_kv_cache_manager = None
-            probe_kwargs = {}
-            if (
-                getattr(attention_dp_config, "enable_kv_cache_aware_routing", False) is True
-                and kv_cache_manager is not None
-                and kv_cache_manager.enable_block_reuse
-            ):
-                if dist.has_cp_helix:
-                    logger.warning(
-                        "attention_dp_config.enable_kv_cache_aware_routing is not "
-                        "supported with helix context parallelism; disabling KV-prefix "
-                        "probing in ConversationAwareADPRouter."
-                    )
-                else:
-                    probe_kv_cache_manager = kv_cache_manager
-                    probe_kwargs["load_balance_weight"] = (
-                        attention_dp_config.kv_cache_routing_load_balance_weight
-                    )
-                    probe_kwargs["match_rate_threshold"] = (
+            # Explicit conversation_id -> rank affinity. Works with or without
+            # KV block reuse. When enable_kv_cache_aware_routing is also True,
+            # pass the KV cache manager so unbound requests probe KV prefixes.
+            probe_kwargs: dict = {}
+            if getattr(attention_dp_config, "enable_kv_cache_aware_routing", False) is True:
+                probe_kwargs = {
+                    "kv_cache_manager": kv_cache_manager,
+                    "load_balance_weight": attention_dp_config.kv_cache_routing_load_balance_weight,
+                    "match_rate_threshold": (
                         attention_dp_config.kv_cache_routing_match_rate_threshold
-                    )
-            return ConversationAwareADPRouter(
+                    ),
+                }
+            router = ConversationAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 max_sessions=attention_dp_config.kv_cache_routing_max_sessions,
@@ -460,9 +460,25 @@ class ADPRouter(ABC):
                 strict_affinity_max_wait_iters=(
                     attention_dp_config.kv_cache_routing_strict_affinity_max_wait_iters
                 ),
-                kv_cache_manager=probe_kv_cache_manager,
                 **probe_kwargs,
             )
+            if router.reads_prompt_tokens:
+                ignored = [
+                    opt
+                    for opt in (
+                        "kv_cache_routing_cold_start_warmup",
+                        "kv_cache_routing_account_for_in_transfer",
+                    )
+                    if getattr(attention_dp_config, opt, False) is True
+                ]
+                if ignored:
+                    logger.warning_once(
+                        f"ConversationAwareADPRouter hybrid prefix mode ignores "
+                        f"{', '.join(ignored)}; those options apply only to "
+                        f"standalone KVCacheAwareADPRouter.",
+                        key="adp_router.conversation_hybrid.ignored_kv_options",
+                    )
+            return router
 
         if (
             attention_dp_config is not None
@@ -1245,6 +1261,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.prefer_cached_prefix = prefer_cached_prefix
         self.kv_cache_manager = kv_cache_manager
+        self._probe_accepts_ndarray = _kv_cache_manager_accepts_ndarray(kv_cache_manager)
         self.load_balance_weight = load_balance_weight
         self.match_rate_threshold = match_rate_threshold
         self.fair_share_multiplier = fair_share_multiplier
@@ -1296,11 +1313,18 @@ class KVCacheAwareADPRouter(ADPRouter):
         )
 
     @staticmethod
-    def _probe_request_prefix_match(kv_cache_manager, req) -> int:
+    def _probe_request_prefix_match(
+        kv_cache_manager: _PrefixProbeKVCacheManager,
+        req: object,
+        *,
+        prefer_ndarray: bool | None = None,
+    ) -> int:
         if req is None or _prompt_trimmed_prefix(req):
             return 0
-        prefer_ndarray = _kv_cache_manager_accepts_ndarray(kv_cache_manager)
-        probe_tokens = None
+        if prefer_ndarray is None:
+            prefer_ndarray = _kv_cache_manager_accepts_ndarray(kv_cache_manager)
+        probe_tokens: list[int] | np.ndarray | None = None
+        fallback_arr: np.ndarray | list[int] | tuple[int, ...] | None = None
         if prefer_ndarray:
             get_array = getattr(req, "get_input_token_ids_array", None)
             if callable(get_array):
@@ -1314,26 +1338,21 @@ class KVCacheAwareADPRouter(ADPRouter):
                     if len(arr) <= 1:
                         return 0
                     probe_tokens = arr[:-1]
+                elif isinstance(arr, (np.ndarray, list, tuple)):
+                    fallback_arr = arr
         if probe_tokens is None:
             input_tokens = getattr(req, "input_token_ids", None)
             if input_tokens is None:
-                get_array = getattr(req, "get_input_token_ids_array", None)
-                if callable(get_array):
-                    arr = get_array()
+                input_tokens = fallback_arr
+                if input_tokens is None and not prefer_ndarray:
+                    get_array = getattr(req, "get_input_token_ids_array", None)
+                    arr = get_array() if callable(get_array) else None
                     if isinstance(arr, (np.ndarray, list, tuple)):
                         input_tokens = arr
             if input_tokens is None or len(input_tokens) <= 1:
                 return 0
             sliced = input_tokens[:-1]
-            if (
-                prefer_ndarray
-                and isinstance(sliced, np.ndarray)
-                and sliced.ndim == 1
-                and sliced.dtype == np.int32
-                and sliced.flags.c_contiguous
-            ):
-                probe_tokens = sliced
-            elif isinstance(sliced, np.ndarray):
+            if isinstance(sliced, np.ndarray):
                 probe_tokens = sliced.tolist()
             elif isinstance(sliced, list):
                 probe_tokens = sliced
@@ -1361,7 +1380,11 @@ class KVCacheAwareADPRouter(ADPRouter):
         """
         local_matches: list[int] = []
         for req_item in new_requests:
-            match_len = self._probe_request_prefix_match(self.kv_cache_manager, req_item.request)
+            match_len = self._probe_request_prefix_match(
+                self.kv_cache_manager,
+                req_item.request,
+                prefer_ndarray=self._probe_accepts_ndarray,
+            )
             local_matches.extend([req_item.id, match_len])
 
         all_data = self.dist.tp_allgather(local_matches)
@@ -1629,19 +1652,21 @@ class ConversationAwareADPRouter(ADPRouter):
     (``scheduler_config.context_demote_uncached_tokens`` or its environment fallback), every routed request gets
     ``py_uncached_prefill_tokens`` once placed: a conversation's prompt grows by
     appending, so a later turn on the rank that served its previous turn there adds
-    ``prompt_len`` minus that turn's prompt, which the rank caches; a first turn, a
-    turn on another rank or a prompt that shrank adds its whole prompt. A turn that
-    overflows off its conversation's rank leaves that rank's record unchanged.
+    ``prompt_len`` minus that turn's prompt, which the rank caches. A first turn
+    without a prefix match, a turn on another rank, or a prompt that shrank adds
+    its whole prompt. A prefix-matched first turn adds only its uncached tokens.
+    A turn that overflows off its conversation's rank leaves that rank's record
+    unchanged.
     ``least_prefill`` places by these pending-prefill tokens instead of the prompt
     lengths of ``least_tokens``, which multi-turn traffic with long cached histories
     dominates. A nonzero cached token weight also charges a fraction of the
     estimated cached prefix for placement, including active decode requests.
 
-    When configured with a ``kv_cache_manager`` (block reuse enabled, helix CP
-    off), unbound requests (first turns of new conversations and keyless
-    requests) probe local KV-cache radix trees across ranks before falling back
-    to ``new_conv_placement``; already-bound conversations skip probing and
-    keep sticky affinity to their recorded rank.
+    Pass a ``kv_cache_manager`` with block reuse enabled and helix CP off to
+    enable hybrid prefix probing. Unbound requests (first turns and keyless
+    requests) probe KV radix trees across ranks before falling back to
+    ``new_conv_placement``. Already-bound conversations skip probing and keep
+    sticky affinity to their home rank.
     """
 
     # Default LRU cap on the conversation->rank map (entries are ~tens of
@@ -1673,10 +1698,10 @@ class ConversationAwareADPRouter(ADPRouter):
         strict_affinity_max_wait_iters: int = 0,
         cached_token_weight: float = 0.0,
         cached_token_threshold: int = 0,
-        kv_cache_manager=None,
+        kv_cache_manager: Optional[_PrefixProbeKVCacheManager] = None,
         load_balance_weight: float = 1.0,
         match_rate_threshold: float = 0.1,
-    ):
+    ) -> None:
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
         self._strict_affinity_max_wait_iters = strict_affinity_max_wait_iters
@@ -1701,13 +1726,23 @@ class ConversationAwareADPRouter(ADPRouter):
             cached_token_weight if self._new_conv_placement == "least_prefill" else 0.0
         )
         self._cached_token_threshold = cached_token_threshold
-        prefix_enabled = (
-            kv_cache_manager is not None
-            and getattr(kv_cache_manager, "enable_block_reuse", True) is not False
-            and getattr(dist, "has_cp_helix", False) is not True
+        reuse_on = kv_cache_manager is not None and bool(
+            getattr(kv_cache_manager, "enable_block_reuse", False)
         )
-        self._kv_cache_manager = kv_cache_manager if prefix_enabled else None
-        self.needs_prefix_matches = prefix_enabled
+        has_helix = getattr(dist, "has_cp_helix", False) is True
+        if reuse_on and has_helix:
+            logger.warning(
+                "attention_dp_config.enable_kv_cache_aware_routing is not "
+                "supported with helix context parallelism; disabling KV-prefix "
+                "probing in ConversationAwareADPRouter."
+            )
+        prefix_enabled = reuse_on and not has_helix
+        self._kv_cache_manager: Optional[_PrefixProbeKVCacheManager] = (
+            kv_cache_manager if prefix_enabled else None
+        )
+        self._probe_accepts_ndarray = (
+            _kv_cache_manager_accepts_ndarray(self._kv_cache_manager) if prefix_enabled else False
+        )
         self.reads_prompt_tokens = prefix_enabled
         self._load_balance_weight = float(load_balance_weight)
         self._match_rate_threshold = float(match_rate_threshold)
@@ -1717,7 +1752,13 @@ class ConversationAwareADPRouter(ADPRouter):
         self,
         new_requests: list[RequestQueueItem],
     ) -> None:
-        """Probe KV prefixes for unbound requests across ranks."""
+        """Probe KV prefixes for unbound requests across ranks.
+
+        Skips ``tp_allgather`` when every request is already bound. This is safe
+        only because ``_conv_to_rank`` changes exclusively in ``route_requests``
+        identically across all ranks, so every rank agrees on entering the
+        collective.
+        """
         if self._kv_cache_manager is None:
             self._all_ranks_prefix_matches = []
             return
@@ -1732,7 +1773,9 @@ class ConversationAwareADPRouter(ADPRouter):
         local_matches: list[int] = []
         for req_item in unbound:
             match_len = KVCacheAwareADPRouter._probe_request_prefix_match(
-                self._kv_cache_manager, req_item.request
+                self._kv_cache_manager,
+                req_item.request,
+                prefer_ndarray=self._probe_accepts_ndarray,
             )
             local_matches.extend([req_item.id, match_len])
         all_data = self.dist.tp_allgather(local_matches)
@@ -1766,17 +1809,17 @@ class ConversationAwareADPRouter(ADPRouter):
         ]
         if not cands:
             return None
-        match_lens = {r: min(max(self._match_len(r, req_item.id), 0), req_tokens) for r in cands}
+        match_lens = {r: min(self._match_len(r, req_item.id), req_tokens) for r in cands}
         max_match = max(match_lens.values(), default=0)
         if max_match <= 0 or (max_match / req_tokens) <= self._match_rate_threshold:
             return None
-        total_load = sum(max(token_load[r], 0) for r in cands)
+        total_load = sum(token_load[r] for r in cands)
         load_denom = max(float(total_load), float(req_tokens))
         best_rank = min(
             cands,
             key=lambda r: (
                 (req_tokens - match_lens[r])
-                + self._load_balance_weight * (max(token_load[r], 0) / load_denom * req_tokens),
+                + self._load_balance_weight * (token_load[r] / load_denom * req_tokens),
                 token_load[r],
                 num_active[r],
                 (r - self._round_robin_cursor) % tp_size,
@@ -1803,6 +1846,13 @@ class ConversationAwareADPRouter(ADPRouter):
             )
         elif self._new_conv_placement == "least_prefill":
             num_active_tokens = sum(_pending_prefill_tokens(req) for req in active_requests)
+        elif self._kv_cache_manager is not None and self._new_conv_placement in (
+            "round_robin",
+            "least_queued",
+        ):
+            num_active_tokens = sum(
+                max(req.py_orig_prompt_len - req.cached_tokens, 0) for req in active_requests
+            )
         elif self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
@@ -2130,7 +2180,7 @@ class ConversationAwareADPRouter(ADPRouter):
 
         # Only allgathered state and broadcast requests enter the estimate;
         # local KV statistics would make ranks disagree on placement.
-        by_tokens = (
+        tracks_token_load = (
             self._new_conv_placement in ("least_tokens", "least_prefill")
             or self._kv_cache_manager is not None
         )
@@ -2145,7 +2195,7 @@ class ConversationAwareADPRouter(ADPRouter):
             return _item_num_input_tokens(req_item)
 
         token_load: list[int] = []
-        if by_tokens:
+        if tracks_token_load:
             token_load = [0] * tp_size
             for state in all_rank_states:
                 token_load[state.rank] = state.num_active_tokens + sum(
@@ -2217,13 +2267,13 @@ class ConversationAwareADPRouter(ADPRouter):
             self._publish_uncached_prefill_estimate(req_item, rank, home_rank)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
-            if by_tokens:
+            if tracks_token_load:
                 added_tokens = placement_tokens(req_item)
                 if matched_len > 0 and not (
                     self._new_conv_placement == "least_prefill" and req_item.request is not None
                 ):
                     added_tokens = max(added_tokens - matched_len, 0)
-                token_load[rank] += max(added_tokens, 0)
+                token_load[rank] += added_tokens
 
         self._all_ranks_prefix_matches = []
 
