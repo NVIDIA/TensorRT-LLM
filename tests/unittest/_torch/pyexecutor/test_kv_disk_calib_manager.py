@@ -255,13 +255,40 @@ def test_collect_disk_calib_iteration_stats_requires_controller_and_skips_headro
 
 
 @pytest.mark.parametrize(
-    ("params", "write_through", "lock_step", "owns_pool_stats", "expect_active"),
+    (
+        "params",
+        "write_through",
+        "lock_step",
+        "owns_pool_stats",
+        "native_host_quota",
+        "expect_active",
+        "expect_quota_query",
+    ),
     [
-        pytest.param(None, False, False, True, False, id="layer1-declined"),
-        pytest.param(_CALIB_PARAMS, True, False, True, False, id="write-through"),
-        pytest.param(_CALIB_PARAMS, False, True, True, False, id="lock-step"),
-        pytest.param(_CALIB_PARAMS, False, False, False, False, id="secondary-manager"),
-        pytest.param(_CALIB_PARAMS, False, False, True, True, id="layer1-calibrated-owner"),
+        pytest.param(None, False, False, True, 768 * GIB, False, False, id="layer1-declined"),
+        pytest.param(_CALIB_PARAMS, True, False, True, 768 * GIB, False, False, id="write-through"),
+        pytest.param(_CALIB_PARAMS, False, True, True, 768 * GIB, False, False, id="lock-step"),
+        pytest.param(
+            _CALIB_PARAMS, False, False, False, 768 * GIB, False, False, id="secondary-manager"
+        ),
+        pytest.param(
+            SimpleNamespace(
+                reserve_fraction=0.0, onboard_share=0.40, max_pending_write_bytes=16 * GIB
+            ),
+            False,
+            False,
+            True,
+            768 * GIB,
+            False,
+            False,
+            id="zero-reserve-fraction",
+        ),
+        pytest.param(
+            _CALIB_PARAMS, False, False, True, 0, False, True, id="zero-native-host-quota"
+        ),
+        pytest.param(
+            _CALIB_PARAMS, False, False, True, 768 * GIB, True, True, id="layer1-calibrated-owner"
+        ),
     ],
 )
 def test_init_disk_reserve_controller_gating_and_seeds(
@@ -270,17 +297,18 @@ def test_init_disk_reserve_controller_gating_and_seeds(
     write_through: bool,
     lock_step: bool,
     owns_pool_stats: bool,
+    native_host_quota: int,
     expect_active: bool,
+    expect_quota_query: bool,
 ) -> None:
     """_init_disk_reserve_controller trusts Layer-1 params and reads post-growth host quota."""
     monkeypatch.setenv("TLLM_KV_DISK_AUTO_CALIBRATE", "1")
     monkeypatch.setenv("TLLM_KV_ONBOARD_RESERVE_SHARE", "0.30")
-    grown_quota = 768 * GIB
     manager = _make_manager(
         with_controller=False,
         lock_step=lock_step,
         owns_pool_stats=owns_pool_stats,
-        host_quota_bytes=grown_quota,
+        host_quota_bytes=native_host_quota,
     )
     manager._disk_auto_calibrate_params = params
     manager._init_disk_reserve_controller(
@@ -288,6 +316,10 @@ def test_init_disk_reserve_controller_gating_and_seeds(
         kv_cache_type=SimpleNamespace(),
         host_quota=512 * GIB,
     )
+    if expect_quota_query:
+        manager.impl.get_quota.assert_called_once_with(kv_cache_manager_v2_module.CACHE_LEVEL1)
+    else:
+        manager.impl.get_quota.assert_not_called()
     if not expect_active:
         assert manager._disk_reserve_controller is None
         manager.impl.set_disk_host_reserve_fraction.assert_not_called()
@@ -296,8 +328,8 @@ def test_init_disk_reserve_controller_gating_and_seeds(
 
     ctrl = manager._disk_reserve_controller
     assert ctrl is not None
-    assert ctrl.host_quota_bytes == grown_quota
+    assert ctrl.host_quota_bytes == native_host_quota
     assert ctrl.reserve_fraction == pytest.approx(0.14)
     assert ctrl.onboard_share == pytest.approx(0.40)
     assert ctrl.max_pending_write_bytes == 16 * GIB
-    assert manager._disk_evict_floor_bytes == int(grown_quota * ctrl.evict_floor_fraction)
+    assert manager._disk_evict_floor_bytes == int(native_host_quota * ctrl.evict_floor_fraction)
