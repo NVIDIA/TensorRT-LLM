@@ -193,22 +193,41 @@ def test_accuracy_worker_placement(monkeypatch, tmp_path, world, local, gpu, fab
 
 
 @pytest.mark.parametrize(
-    "second_domain,skip",
-    [((b"rack-a", 0), False), ((b"rack-b", 0), True), ((b"rack-a", 1), True)],
+    "domains,skip,error",
+    [
+        pytest.param([(b"rack-a", 0)] * 8, False, None, id="same-domain"),
+        pytest.param([(b"rack-a", 0)] * 4 + [(b"rack-b", 0)] * 4, True, None, id="different-uuid"),
+        pytest.param(
+            [(b"rack-a", 0)] * 4 + [(b"rack-a", 1)] * 4, True, None, id="different-clique"
+        ),
+        pytest.param(
+            [(b"rack-a", 0)] * 7, False, "Expected 8 worker fabric domains, got 7", id="incomplete"
+        ),
+        pytest.param(
+            RuntimeError("worker NVML query failed"),
+            False,
+            "worker NVML query failed",
+            id="query-error",
+        ),
+    ],
 )
-def test_cross_host_b300_fabric_domains(monkeypatch, second_domain, skip):
+def test_cross_host_b300_fabric_domains(monkeypatch, domains, skip, error):
     from defs.accuracy.modeling_v2._peer_memory import skip_unsupported_peer_placement
 
     from tensorrt_llm.executor import mpi_session, utils
 
     # Each host supports fabric handles, even when its NVLink domain is local.
     workers = [((host, host), "NVIDIA B300 SXM6 AC", True) for host in ("a", "b") for _ in range(4)]
+    responses = iter((workers, domains))
     session = Mock()
-    session.submit_sync.side_effect = [workers, [(b"rack-a", 0)] * 4 + [second_domain] * 4]
+    session.submit_sync.side_effect = lambda probe: next(responses)
     monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: True)
     monkeypatch.setattr(mpi_session, "get_mpi_world_size", lambda: 8)
     monkeypatch.setattr(utils, "create_mpi_comm_session", lambda world: session)
-    if skip:
+    if error is not None:
+        with pytest.raises(RuntimeError, match=error):
+            skip_unsupported_peer_placement(8, "DeepSeek-V4.1")
+    elif skip:
         with pytest.raises(pytest.skip.Exception, match="NVLink domains"):
             skip_unsupported_peer_placement(8, "DeepSeek-V4.1")
     else:
