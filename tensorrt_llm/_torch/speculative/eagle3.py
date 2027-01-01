@@ -563,20 +563,49 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
 
-    def _step0_draft_layer_picks_rows(self, draft_model: nn.Module,
-                                      use_epilogue: bool) -> bool:
-        """Whether the draft layer of step 0 takes ``pick_rows`` (see
-        draft_layer_picks_rows). Not with the step-0 epilogue, which gathers
-        the rows from the full output itself."""
+    def _step0_pick_rows(
+        self,
+        draft_model: nn.Module,
+        inputs: dict,
+        spec_metadata: Eagle3OneModelSpecMetadata,
+        attn_metadata: AttentionMetadata,
+        step0_seq_lens: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        num_contexts: int,
+        num_gens: int,
+        use_epilogue: bool,
+    ) -> Optional[torch.Tensor]:
+        """Return the original row indices for a compact step-0 output."""
         if self.is_mtp_eagle:
             mtp_layers = getattr(draft_model, "mtp_layers", None)
-            draft_layer = mtp_layers[0] if mtp_layers else None
+            layer = mtp_layers[0] if mtp_layers else None
         else:
-            draft_layer = getattr(draft_model, "model", None)
-        return self._step0_row_pick.resolve(
-            [draft_layer],
-            self.mapping,
-            decline="spec-decode fast paths" if use_epilogue else None)
+            layer = getattr(draft_model, "model", None)
+        context_only = getattr(layer, "pick_rows_context_only", False)
+        if context_only:
+            # These layers use a separate generation-only path. The compact
+            # epilogue reads the same original indices as the eager loop.
+            if not num_contexts or not self._can_pick_context_rows(
+                    inputs["hidden_states"], spec_metadata, num_contexts,
+                    attn_metadata.num_ctx_tokens):
+                return None
+        decline = ("spec-decode fast paths"
+                   if use_epilogue and not context_only else None)
+        if not self._step0_row_pick.resolve([layer], self.mapping, decline):
+            return None
+        if context_only:
+            return kept_row_ids(step0_seq_lens,
+                                spec_metadata.batch_indices_cuda,
+                                num_accepted_tokens, num_contexts, num_gens,
+                                spec_metadata.runtime_draft_len,
+                                attn_metadata.num_ctx_tokens)
+        # set_spec_metadata_all_rank_num_tokens sets both.
+        assert (spec_metadata.all_rank_num_tokens is None
+                or spec_metadata.subseq_all_rank_num_tokens is not None)
+        return self._step0_gather_ids(step0_seq_lens, num_accepted_tokens,
+                                      spec_metadata, num_contexts, num_gens,
+                                      spec_metadata.runtime_draft_len,
+                                      attn_metadata.num_ctx_tokens)
 
     @property
     def max_draft_len(self) -> int:
@@ -944,6 +973,32 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                              compact=kept_counts is None and use_epilogue
                              and not spec_metadata.is_layer_capture(0))
 
+    def _can_pick_context_rows(self, hidden: torch.Tensor,
+                               spec_metadata: SpecMetadata, num_contexts: int,
+                               num_ctx_tokens: int) -> bool:
+        """Check that no other consumer needs the full step-0 output."""
+        if self.guided_decoder is not None:
+            reason = "guided decoding"
+        elif self.sa_enhancer is not None:
+            reason = "suffix automaton"
+        elif spec_metadata.is_layer_capture(0):
+            reason = "hidden-state capture"
+        elif torch.compiler.is_compiling():
+            reason = "draft loop compilation"
+        elif torch.cuda.is_current_stream_capturing():
+            reason = "draft loop CUDA graph capture"
+        elif (not isinstance(hidden, torch.Tensor) or not hidden.is_cuda
+              or hidden.dtype != torch.bfloat16 or hidden.ndim != 2):
+            reason = "expected a 2D BF16 CUDA tensor"
+        elif not num_contexts < num_ctx_tokens <= hidden.shape[0]:
+            reason = "no extra prompt rows or inconsistent token count"
+        else:
+            return True
+
+        logger.debug_once(f"MTP context pass 0 skips row selection: {reason}",
+                          key=f"mtp_context_decline:{reason}")
+        return False
+
     def _forward_linear_draft_loop(self,
                                    inputs,
                                    attn_metadata,
@@ -1041,35 +1096,17 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             for i in range(runtime_draft_len):
                 if uses_mtp_index_share:
                     attn_metadata.set_skip_topk(i > 0)
-                # Step 0 with a row-picking draft layer: the rows the loop
-                # reads (step 0's gather ids) are known before the forward, and
-                # the layer runs everything after its attention on them only.
-                # Under attention DP every rank makes the same decision (it
-                # depends on the model and config only), and the
-                # post-attention collectives get the per-request counts the
-                # later steps use.
+                # Attention writes every KV row. A layer that takes pick_rows
+                # returns one post-attention row per request, in gather order.
                 pick_rows = None
-                if i == 0 and self._step0_draft_layer_picks_rows(
-                        draft_model, use_epilogue):
-                    # set_spec_metadata_all_rank_num_tokens sets both.
-                    assert (spec_metadata.all_rank_num_tokens is None
-                            or spec_metadata.subseq_all_rank_num_tokens
-                            is not None)
-                    pick_rows = self._step0_gather_ids(
-                        step0_seq_lens, num_accepted_tokens, spec_metadata,
-                        num_contexts, num_gens, runtime_draft_len,
-                        attn_metadata.num_ctx_tokens)
+                if i == 0:
+                    pick_rows = self._step0_pick_rows(
+                        draft_model, inputs, spec_metadata, attn_metadata,
+                        step0_seq_lens, num_accepted_tokens, num_contexts,
+                        num_gens, use_epilogue)
+                if pick_rows is not None:
                     inputs["pick_rows"] = pick_rows
-                    logger.info_once(
-                        f"Draft step 0 picks {batch_size} of "
-                        f"{inputs['input_ids'].shape[0]} rows after attention",
-                        key="spec_draft_step0_pick_rows")
-                # Run draft model (mode-specific via helper). The helper
-                # passes ``all_rank_num_tokens`` as a kwarg so the draft model
-                # handles save/restore internally (Eagle3DraftModel.forward
-                # uses try/finally); attn_metadata is left untouched here.
-                # A kept-rows draft layer (MTP declares it) selects its own
-                # step-0 rows; it never also takes pick_rows.
+                # Keep the generation-only layout and its rank counts.
                 kept_rows = None
                 if (i == 0 and self._draft_takes_kept_rows and pick_rows is None
                         and self.guided_decoder is None):
@@ -1083,9 +1120,13 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     hidden_states, hidden_states_to_save = self._run_draft_forward(
                         draft_model, inputs, spec_metadata, i)
                 finally:
+                    if pick_rows is not None:
+                        inputs.pop("pick_rows")
                     inputs.pop("kept_rows", None)
                     inputs.pop("prompt_embeds_rows", None)
-                compact = kept_rows is not None and kept_rows.compact
+                compact_ids = pick_rows
+                if kept_rows is not None and kept_rows.compact:
+                    compact_ids = kept_rows.ids
 
                 # Compute gather_ids: on the first draft step each generation
                 # request may have accepted multiple tokens, so we index into
@@ -1111,13 +1152,21 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                            token_buffer is not None else None,
                                            last_out=token_buffer[0] if
                                            token_buffer is not None else None,
-                                           hidden_compact=compact)
+                                           hidden_compact=compact_ids
+                                           is not None,
+                                           kept_ids=compact_ids)
                     if step0 is None:
                         token_buffer = None  # needs the epilogue's row 0
+                if pick_rows is not None:
+                    logger.info_once(
+                        f"Draft step 0 picks {batch_size} of "
+                        f"{inputs['input_ids'].shape[0]} rows after attention "
+                        f"(use_epilogue={step0 is not None})",
+                        key=f"spec_draft_step0_pick_rows:{step0 is not None}")
                 if i == 0 and step0 is not None:
                     gather_ids = step0.gather_ids
-                elif i == 0 and pick_rows is not None:
-                    gather_ids = pick_rows
+                elif compact_ids is not None:
+                    gather_ids = compact_ids
                 elif i == 0:
                     gather_ids = self._step0_gather_ids(
                         step0_seq_lens, num_accepted_tokens, spec_metadata,
@@ -1132,7 +1181,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # step and the draft input on the next.
                 if i == 0 and step0 is not None:
                     request_hidden_states = step0.hidden
-                elif compact:
+                elif kept_rows is not None and kept_rows.compact:
                     request_hidden_states = hidden_states
                 elif self.is_mtp_eagle:
                     request_hidden_states = hidden_states[output_rows]

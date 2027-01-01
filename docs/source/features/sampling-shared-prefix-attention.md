@@ -21,9 +21,9 @@ This feature is a prototype: its settings and metrics may change.
 
 ## Support
 
-- H100 (SM90) and GB200/B200 (SM100) GPUs run FlashAttention-4 kernels. RTX PRO 6000 Blackwell
-  (SM120) runs a Triton paged-attention kernel, with split-KV for the shared prefix. The kernel
-  is chosen automatically from the GPU, the head size and the data type.
+- H100 (SM90), GB200/B200 (SM100) and B300 (SM103) GPUs run FlashAttention-4 kernels.
+  RTX PRO 6000 Blackwell (SM120) runs a Triton paged-attention kernel with split-KV for the shared prefix.
+  The library selects the kernel from the GPU, the head size and the data type.
 - The speed-up is measured on RTX PRO 6000 Blackwell (SM120). The Triton kernel also accepts other
   GPUs with bf16 tensor cores (SM80 and newer). These GPUs are not validated.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`), KV cache block
@@ -52,13 +52,16 @@ Set the environment variable before starting `trtllm-serve` or creating the `LLM
 export TLLM_FMHA_LIBS=+sampling_shared_prefix
 ```
 
-`+sampling_shared_prefix` enables shared-prefix attention on every supported GPU. On H100 (SM90) and
-GB200/B200 (SM100), add `+flash_attn4_generation` to run the remaining decode batches through
-FlashAttention-4 as well:
+`+sampling_shared_prefix` enables shared-prefix attention on every supported GPU. On H100 (SM90)
+and GB200/B200 (SM100), add `+flash_attn4_generation` to run the remaining
+decode batches through FlashAttention-4 as well.
 
 ```bash
 export TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation
 ```
+
+B300 (SM103) also supports both libraries. For one-model EAGLE-3 on B300, compare
+decode latency with and without `+flash_attn4_generation` on your workload.
 
 No per-request setting is needed: the samples of each `n > 1` request are grouped
 automatically. Samples without a group to share with, including `n = 1` requests, are

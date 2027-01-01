@@ -3,21 +3,29 @@
 """Common runtime pipeline for cold-page quantization."""
 
 import math
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
+from tensorrt_llm._utils import binding_dtype_size
 from tensorrt_llm.logger import logger
 
 from ...pyexecutor.resource_manager import DataType, KVCacheCompressionManager
+from ..buffers import KVCCBuffers
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm.bindings.internal.kv_cache_compression import (
+        ResolvedHotBuffer,
+        ResolvedHotLifecycle,
+    )
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, KVCacheManagerConfig
 
-_RUNTIME_TYPES = {DataType.HALF: 0, DataType.BF16: 1, DataType.FP8: 2}
-"""Runtime KV dtypes a cold-page quantizer reads, as the kernels' runtime type codes."""
+# The native codec ABI uses indices into this order.
+_RUNTIME_DTYPES = (DataType.HALF, DataType.BF16, DataType.FP8)
+_ELEMENT_BYTES = tuple(map(binding_dtype_size, _RUNTIME_DTYPES))
 
 # These models use contiguous RoPE: key-only buffers are MLA latents with RoPE
 # trailing; key+value buffers are partial-rotary GQA with RoPE leading. Adding a
@@ -79,7 +87,8 @@ class _ColdPageCodecState:
     layer_layouts: dict[int, _ColdPageLayerLayout]
     layer_ids: tuple[int, ...]
     runtime_type: int
-    lifecycle_metadata: tuple = field(init=False)
+    lifecycle_metadata: tuple = field(default=(), init=False)
+    buffers: KVCCBuffers | None = field(default=None, init=False, repr=False)
 
 
 class ColdPageQuantizationCompression(KVCacheCompressionManager):
@@ -175,42 +184,99 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
         )
         return native.create_python_cold_page_codec(self, codec_state)
 
-    def configure(self, codec_state: Any, lifecycles: Sequence[object]) -> Sequence[object]:
+    def configure(
+        self, codec_state: _ColdPageCodecState, lifecycles: Sequence["ResolvedHotLifecycle"]
+    ) -> Sequence[object]:
         """Resolve hot buffers and publish each lifecycle's cold-page size."""
 
         from tensorrt_llm.bindings.internal import kv_cache_compression as native
 
-        codec_state.lifecycle_metadata = tuple(
-            self.build_lifecycle_metadata(codec_state, lifecycle) for lifecycle in lifecycles
-        )
+        # A KVCM can create a codec before the iteration policy binds. Its retry
+        # and draft codecs have independent lifetimes and page addresses.
+        buffers = None
+        metadata = ()
+        if lifecycles:
+            buffers = KVCCBuffers()
+            metadata = self.build_lifecycle_metadata(buffers, codec_state, lifecycles)
         properties = []
-        for metadata in codec_state.lifecycle_metadata:
+        for entry in metadata:
             lifecycle = native.ColdPageLifecycleProperties()
-            lifecycle.cold_page_bytes = metadata.cold_page_bytes
+            lifecycle.cold_page_bytes = entry.cold_page_bytes
             lifecycle.page_index_location = self._page_index_location(native)
             properties.append(lifecycle)
+        # Native code validates the returned properties after this assignment.
+        codec_state.buffers, codec_state.lifecycle_metadata = buffers, metadata
         return properties
 
     def _page_index_location(self, native: Any) -> object:
         """Where KVCM places the Page-index pairs passed to encode and decode."""
         return native.ColdPageIndexLocation.HOST
 
+    def _attention_layers(
+        self, cache_config: "KVCacheManagerConfig", runtime_dtype: DataType
+    ) -> tuple[list["AttentionLayerConfig"], int]:
+        """Resolve the native type once. State-only layers bypass the attention codec."""
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+
+        layers = [layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)]
+        if runtime_dtype not in _RUNTIME_DTYPES:
+            if not layers:
+                return layers, 0
+            raise RuntimeError(
+                f"{self._FORMAT_NAME} cold-page compression supports FP16, BF16, or FP8 "
+                f"Attention KV, not {runtime_dtype}"
+            )
+        return layers, _RUNTIME_DTYPES.index(runtime_dtype)
+
     def build_codec_state(
         self,
-        cache_config: object,
+        cache_config: "KVCacheManagerConfig",
         *,
         runtime_dtype: DataType,
         pp_layers: Sequence[int],
         num_kv_heads_per_layer: Sequence[int],
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
-    ) -> object:
+    ) -> _ColdPageCodecState:
         """Build the format-specific state owned by one native codec."""
         raise NotImplementedError
 
-    def build_lifecycle_metadata(self, codec_state: object, lifecycle: object) -> object:
-        """Resolve one KVCM lifecycle into format-specific launch metadata."""
+    def build_lifecycle_metadata(
+        self,
+        buffers: KVCCBuffers,
+        codec_state: _ColdPageCodecState,
+        lifecycles: Sequence["ResolvedHotLifecycle"],
+    ) -> tuple:
+        """Build launch metadata for all lifecycles in a single codec allocation."""
         raise NotImplementedError
+
+    def _hot_buffers(
+        self,
+        layout: _ColdPageLayerLayout,
+        hot_buffers: Mapping[str, "ResolvedHotBuffer"],
+        element_bytes: int,
+    ) -> Iterator[tuple[_ColdPageBufferLayout, int, int, int]]:
+        """Resolve KVCM addresses in layout order. Only quantized rows require aligned access."""
+        if set(hot_buffers) != {buffer.role for buffer in layout.buffers}:
+            raise ValueError(
+                f"Cold-page layer {layout.layer_id} roles do not match its KVCM layout"
+            )
+        rows = layout.num_kv_heads * layout.tokens_per_page
+        for buffer in layout.buffers:
+            hot = hot_buffers[buffer.role]
+            raw_base = int(hot.raw_base)
+            raw_slot_bytes = int(hot.raw_slot_bytes)
+            raw_bytes = int(hot.raw_bytes)
+            if raw_base <= 0 or not 0 < raw_bytes <= raw_slot_bytes:
+                raise ValueError("Cold-page hot buffer has invalid address or size")
+            if buffer.quantized_range_elements:
+                if raw_bytes != rows * layout.raw_row_stride_elements * element_bytes:
+                    raise ValueError(f"Hot buffer size does not match {self._FORMAT_NAME} geometry")
+                if raw_base % 16 or raw_slot_bytes % 16:
+                    raise ValueError(
+                        f"{self._FORMAT_NAME} hot address and Slot stride must be 16-byte aligned"
+                    )
+            yield buffer, raw_base, raw_slot_bytes, raw_bytes
 
     def _calculate_quantized_range(
         self,
@@ -362,15 +428,14 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
             raise ValueError("DeepSeek-V4 CSA Page geometry must divide tokens_per_block by 4")
         tokens_per_page //= 4
 
-        element_bytes = 1 if runtime_type == 2 else 2
-        raw_bytes = tokens_per_page * _DEEPSEEK_V4_ROW_STRIDE * element_bytes
+        raw_bytes = tokens_per_page * _DEEPSEEK_V4_ROW_STRIDE * _ELEMENT_BYTES[runtime_type]
         configured_bytes = next(
             int(buffer.size)
             for buffer in layer.buffers
             if str(buffer.role) == _DEEPSEEK_V4_COMPRESS
         )
         footer_bytes = tokens_per_page * _DEEPSEEK_V4_FOOTER_SCALE_ROW_BYTES
-        if runtime_type == 2 and configured_bytes == footer_bytes:
+        if _RUNTIME_DTYPES[runtime_type] == DataType.FP8 and configured_bytes == footer_bytes:
             raise NotImplementedError(
                 f"{self._FORMAT_NAME} cold-page compression does not support DeepSeek-V4 "
                 "fp8_ds_mla footer-scale Pages"

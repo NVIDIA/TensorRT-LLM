@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,7 +33,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobMode
 
-from ..._utils import get_sm_version, maybe_pin_memory, prefer_pinned
+from ..._utils import (env_switch, get_sm_version, maybe_pin_memory,
+                       prefer_pinned)
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import (AttentionBackend, TrtllmAttention,
                                          TrtllmAttentionMetadata)
@@ -540,6 +541,11 @@ def get_force_num_accepted_tokens_float() -> float:
 DISABLE_DRAFT_ROW_PICK_ENV_VAR = "TLLM_SPEC_DISABLE_DRAFT_ROW_PICK"
 
 
+def draft_row_pick_enabled() -> bool:
+    """Return whether the environment permits draft row selection."""
+    return env_switch(DISABLE_DRAFT_ROW_PICK_ENV_VAR) is not True
+
+
 def draft_layer_picks_rows(layer: nn.Module | None,
                            mapping: Mapping | None = None) -> bool:
     """Whether ``layer`` is fed the rows to keep after its attention.
@@ -554,6 +560,10 @@ def draft_layer_picks_rows(layer: nn.Module | None,
     passes the per-rank picked row counts as ``all_rank_num_tokens``, which a
     supporting layer uses only after the pick.
 
+    A layer can set ``pick_rows_context_only = True`` to reserve
+    ``pick_rows`` for MTP-Eagle batches with context requests. Its compact
+    rows also support the step-0 epilogue. The layer must decline vanilla MTP.
+
     Declined: context parallelism (sharded attention outputs) and layers
     without the attribute. A subclass of a supporting layer that overrides
     ``forward`` without ``pick_rows``, or keeps its own row selection, sets
@@ -564,7 +574,7 @@ def draft_layer_picks_rows(layer: nn.Module | None,
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
-    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+    return draft_row_pick_enabled()
 
 
 class DraftRowPick:
@@ -573,6 +583,8 @@ class DraftRowPick:
     change: a model may re-class its draft layers after the worker is built."""
 
     def __init__(self, layers_name: str) -> None:
+        # Validate the switch before the first draft step.
+        draft_row_pick_enabled()
         self._layers_name = layers_name
         self._key: tuple[tuple[type, ...], str | None] | None = None
         self._picks_rows = False
@@ -584,15 +596,15 @@ class DraftRowPick:
         """``decline``: the reason this worker cannot pick (None: it can)."""
         layer_classes = tuple(type(layer) for layer in layers)
         if (layer_classes, decline) != self._key:
-            self._key = (layer_classes, decline)
-            self._picks_rows = (decline is None and len(layers) > 0 and all(
+            picks = (decline is None and len(layers) > 0 and all(
                 draft_layer_picks_rows(layer, mapping) for layer in layers))
+            self._key = (layer_classes, decline)
+            self._picks_rows = picks
             names = ", ".join(sorted({c.__name__
                                       for c in layer_classes})) or "none"
-            logger.info(
-                f"{self._layers_name} ({names}) run after attention on " +
-                ("one row per request" if self._picks_rows else "every row") +
-                (f" ({decline})" if decline is not None else ""))
+            logger.info(f"{self._layers_name} ({names}) pick_rows: " +
+                        ("enabled" if self._picks_rows else "disabled") +
+                        (f" ({decline})" if decline is not None else ""))
         return self._picks_rows
 
 
