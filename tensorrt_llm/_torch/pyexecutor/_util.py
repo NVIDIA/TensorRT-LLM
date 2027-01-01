@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026-2027, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1133,6 +1133,8 @@ def _derive_v2_layer_type_attention_windows(
 def _kv_cache_dtype(
         quant_config: Optional[QuantConfig],
         fallback_dtype: torch.dtype) -> tensorrt_llm.bindings.DataType:
+    if quant_config is not None and quant_config.quant_mode.has_int8_kv_cache():
+        return tensorrt_llm.bindings.DataType.INT8
     if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
         return tensorrt_llm.bindings.DataType.FP8
     if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
@@ -5667,6 +5669,27 @@ def _create_kv_cache_manager(
         kv_cache_config.max_attention_window = derived_windows
 
     kv_cache_dtype = _kv_cache_dtype(quant_config, dtype)
+    if kv_cache_dtype == tensorrt_llm.bindings.DataType.INT8:
+        if is_disagg or kv_connector_manager is not None:
+            raise ValueError(
+                "INT8 KV cache does not support disaggregated serving or KV connectors."
+            )
+        if declares_recurrent_state(
+                _model_config) or _model_config.is_encoder_decoder:
+            raise ValueError(
+                "INT8 KV cache currently supports dense decoder-only models.")
+        if kv_cache_config.enable_block_reuse:
+            raise ValueError(
+                "INT8 KV cache requires kv_cache_config.enable_block_reuse=False; "
+                "paged context attention does not support INT8 KV cache.")
+        if spec_config is not None:
+            raise ValueError(
+                "INT8 KV cache does not support speculative decoding.")
+        if (model_engine is not None
+                and model_engine.attn_runtime_features.chunked_prefill):
+            raise ValueError(
+                "INT8 KV cache requires enable_chunked_prefill=False; "
+                "paged context attention does not support INT8 KV cache.")
 
     # Use provided num_layers if available, otherwise use config.
     # When layer_mask is set (e.g., KV sharing), num_layers for the cache

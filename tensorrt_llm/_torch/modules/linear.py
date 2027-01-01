@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -465,6 +465,69 @@ def _load_kv_cache_scales(module: Linear, k_scales: List[torch.Tensor],
     copy_weight(module.inv_kv_scales, module.kv_scales.reciprocal())
 
 
+def _load_fused_qkv_cache_scales(module: Linear,
+                                 weights: List[Dict],
+                                 allow_partial_loading: bool = False) -> None:
+    """Read paired K/V scales once for fused QKV projections."""
+    int8_cache = hasattr(module, "kv_cache_scaling_factor")
+    if not int8_cache and not hasattr(module, "kv_scales"):
+        return
+    # Do not materialize checkpoint slices when calibration is disabled.
+    if os.environ.get("TRTLLM_LOAD_KV_SCALES", "1") != "1":
+        if int8_cache:
+            raise ValueError("INT8 KV cache requires TRTLLM_LOAD_KV_SCALES=1 "
+                             "to load calibrated scales.")
+        return
+    scales = {
+        name: [w[name][...] for w in weights if name in w]
+        for name in ("k_scale", "v_scale")
+    }
+    if not int8_cache:
+        _load_kv_cache_scales(module,
+                              [s.reshape([]) for s in scales["k_scale"]],
+                              [s.reshape([]) for s in scales["v_scale"]])
+        return
+
+    # A weight-only refit preserves the current INT8 calibration.
+    if allow_partial_loading and not any(scales.values()):
+        return
+    if not all(scales.values()):
+        raise ValueError(
+            "INT8 KV cache requires calibrated k_scale and v_scale "
+            "checkpoint tensors, and both scales must be loaded together.")
+    values = []
+    for tensors in scales.values():
+        largest = 0.0
+        for scale in tensors:
+            if scale.numel() != 1:
+                raise ValueError("INT8 KV cache scales must be scalar tensors.")
+            value = scale.item()
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(
+                    "INT8 KV cache scales must be finite and positive.")
+            largest = max(largest, value)
+        values.append(largest)
+    # The largest dequantization scale covers both calibrated ranges.
+    # Copy into stable parameters so weight reloads preserve graph pointers.
+    scale = module.kv_cache_scaling_factor.new_tensor([max(values)])
+    inverse = scale.reciprocal()
+    if not (torch.isfinite(scale).all() and torch.isfinite(inverse).all() and
+            (scale > 0).all() and (inverse > 0).all()):
+        raise ValueError(
+            "INT8 KV cache scale and reciprocal must be finite and "
+            "positive in float32.")
+    # With absmax/127 calibration the smaller range can fit entirely
+    # below half a quantization step of the shared scale.
+    if 127 * min(values) < 0.5 * max(values):
+        logger.warning_once(
+            f"INT8 KV cache shares one scale for K and V (k_scale={values[0]:.4g}, "
+            f"v_scale={values[1]:.4g}). With absmax/127 calibration the smaller "
+            "calibrated range rounds entirely to zero. Check model quality.",
+            key="int8_kv_cache_shared_scale_range")
+    module.kv_cache_scaling_factor.copy_(scale)
+    module.inv_kv_cache_scaling_factor.copy_(inverse)
+
+
 def copy_weight_shard(dst: Parameter, src: torch.Tensor, shard_offset: int,
                       shard_size: int):
     if dst.dtype != src.dtype:
@@ -852,15 +915,22 @@ class UnquantizedLinearMethod(LinearMethodBase):
         module.weight = Parameter(torch.empty(weight_shape, dtype=dtype),
                                   requires_grad=False)
         if (module.quant_config is not None
-                and module.quant_config.layer_quant_mode.has_fp4_kv_cache()
                 and module.weights_loading_config.weight_mode
                 == WeightMode.FUSED_QKV_LINEAR):
-            # KV-only FP4 cache override can run with unquantized fused QKV weights.
-            # Attention still expects KV cache scales in this mode.
-            module.kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
-                                         requires_grad=False)
-            module.inv_kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
+            mode = module.quant_config.layer_quant_mode
+            if mode.has_int8_kv_cache():
+                # Reloads must advance version counters even in inference mode.
+                with torch.inference_mode(False):
+                    module.kv_cache_scaling_factor = Parameter(
+                        torch.ones(1, dtype=torch.float32), requires_grad=False)
+                    module.inv_kv_cache_scaling_factor = Parameter(
+                        torch.ones(1, dtype=torch.float32), requires_grad=False)
+            elif mode.has_fp4_kv_cache():
+                module.kv_scales = Parameter(torch.ones(3, dtype=torch.float32),
                                              requires_grad=False)
+                module.inv_kv_scales = Parameter(torch.ones(
+                    3, dtype=torch.float32),
+                                                 requires_grad=False)
 
         if bias:
             module.bias = Parameter(torch.empty((out_features), dtype=dtype),
@@ -974,6 +1044,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             module: Linear,
             weights: List[Dict],
             allow_partial_loading: bool = False) -> None:
+        _load_fused_qkv_cache_scales(module, weights, allow_partial_loading)
         q_weight, k_weight, v_weight = load_weights_fused_qkv_helper(
             module, weights, allow_partial_loading=allow_partial_loading)
         if not allow_partial_loading:
@@ -988,24 +1059,6 @@ class UnquantizedLinearMethod(LinearMethodBase):
                         shard_key]
                     copy_weight_shard(module.weight, weight, shard_offset,
                                       shard_size)
-
-        if hasattr(module, "kv_scales") and os.environ.get(
-                "TRTLLM_LOAD_KV_SCALES", "1") == "1":
-            k_scales = [
-                w["k_scale"][...].reshape([]) for w in weights if "k_scale" in w
-            ]
-            v_scales = [
-                w["v_scale"][...].reshape([]) for w in weights if "v_scale" in w
-            ]
-            if k_scales:
-                assert v_scales, "k_scale and v_scale must be loaded together"
-                copy_weight(
-                    module.kv_scales,
-                    torch.tensor(
-                        [1.0, max(k_scales).item(),
-                         max(v_scales).item()],
-                        dtype=torch.float32))
-                copy_weight(module.inv_kv_scales, module.kv_scales.reciprocal())
 
     def load_weights_fused_gate_up_linear(
             self,
@@ -4747,15 +4800,7 @@ class MXFP8LinearMethod(LinearMethodBase):
 
     def load_kv_cache_scales(self, module: Linear, weights: List[Dict]) -> None:
         """Load per-tensor KV calibration for ordinary and prepacked QKV."""
-        # Do not materialize checkpoint slices when calibration is disabled.
-        if not hasattr(module, "kv_scales") or os.environ.get(
-                "TRTLLM_LOAD_KV_SCALES", "1") != "1":
-            return
-        _load_kv_cache_scales(
-            module,
-            [w["k_scale"][...].reshape([]) for w in weights if "k_scale" in w],
-            [w["v_scale"][...].reshape([]) for w in weights if "v_scale" in w],
-        )
+        _load_fused_qkv_cache_scales(module, weights)
 
     def load_weights_fused_gate_up_linear(
             self,

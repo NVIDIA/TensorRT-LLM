@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1893,14 +1893,17 @@ def _get_static_cache_size_layer_components(
             head_dim,
             num_key_value_heads,
             local_layer_ids,
-            round_up=is_external_draft and draft_pool_fixes,
+            round_up=not is_external_draft or draft_pool_fixes,
         )
         cache_sizes_per_token = [2 * width for width in widths]
 
     quant_config = model_config.quant_config
 
     def get_layer_size(cache_size_per_token: int) -> int:
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
+        if quant_config is not None and (
+            quant_config.quant_mode.has_fp8_kv_cache()
+            or quant_config.quant_mode.has_int8_kv_cache()
+        ):
             return cache_size_per_token
         if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
             return math.ceil(cache_size_per_token / 2) + math.ceil(cache_size_per_token / 16)
@@ -14480,6 +14483,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             return self._mixed_precision_layer_bytes_per_token(local_layer_idx, data_role)
         if self.dtype not in (
+            DataType.INT8,
             DataType.FP8,
             DataType.HALF,
             DataType.BF16,
