@@ -12368,17 +12368,16 @@ class TestDiskTierConfig(unittest.TestCase):
                 config.validate()
         config.protected_copy_fraction = 1.0
 
-        mixed = KVCacheManagerConfig(
-            tokens_per_block=4,
-            cache_tiers=[
-                GpuCacheTierConfig(quota=1 << 20),
-                DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=True),
-                DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=False),
-            ],
-            layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
-        )
         with self.assertRaises(AssertionError):
-            mixed.validate()
+            KVCacheManagerConfig(
+                tokens_per_block=4,
+                cache_tiers=[
+                    GpuCacheTierConfig(quota=1 << 20),
+                    DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=True),
+                    DiskCacheTierConfig(quota=1 << 20, path="/tmp", unfenced_disk_io=False),
+                ],
+                layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
+            )
 
 
 @pytest.mark.cpu_only
@@ -13113,7 +13112,7 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
 
             self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt_reuse))
             prefetch_cache, migrated = self.manager.start_prefetch_reuse(
-                input_tokens=prompt_reuse, target_level=self.HOST_LEVEL
+                reuse_scope=ReuseScope(), input_tokens=prompt_reuse, target=self.HOST_LEVEL
             )
             self.assertIsNotNone(prefetch_cache)
             assert prefetch_cache is not None

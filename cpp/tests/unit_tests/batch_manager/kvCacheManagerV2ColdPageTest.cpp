@@ -31,6 +31,7 @@
 #include <cuda_runtime_api.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +39,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -45,6 +48,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -2471,13 +2475,67 @@ TEST_F(KvCacheManagerV2DiskIoTest, DiskTierAlignsDefaultColdPagesToDirectIoBound
         storage().slotSize(kDiskLevel, storage().getPoolGroupIndex(kDiskLevel, mLifeCycle)).at(PoolIndex{0}), 5120U);
 }
 
+bool probeOsDirectIoSupport(char const* directory)
+{
+    int fd = ::open(directory, O_TMPFILE | O_RDWR | O_EXCL, 0664);
+    if (fd < 0)
+    {
+        std::string tmpl = std::string(directory) + "/kvcm2_odirect_probe_XXXXXX";
+        fd = ::mkstemp(tmpl.data());
+        if (fd < 0)
+        {
+            return false;
+        }
+        ::unlink(tmpl.c_str());
+    }
+
+    struct FdCloser
+    {
+        int fd;
+
+        ~FdCloser()
+        {
+            if (fd >= 0)
+            {
+                ::close(fd);
+            }
+        }
+    } closer{fd};
+
+    int const flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_DIRECT) < 0)
+    {
+        return false;
+    }
+    if ((::fcntl(fd, F_GETFL) & O_DIRECT) == 0)
+    {
+        return false;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(kDirectIoAlignment)) != 0)
+    {
+        return false;
+    }
+    void* raw = nullptr;
+    if (::posix_memalign(&raw, kDirectIoAlignment, kDirectIoAlignment) != 0)
+    {
+        return false;
+    }
+    std::unique_ptr<void, decltype(&std::free)> buf(raw, &std::free);
+    std::memset(buf.get(), 0x5A, kDirectIoAlignment);
+    ssize_t const expected = static_cast<ssize_t>(kDirectIoAlignment);
+    return ::pwrite(fd, buf.get(), kDirectIoAlignment, 0) == expected
+        && ::pread(fd, buf.get(), kDirectIoAlignment, 0) == expected;
+}
+
 TEST_F(KvCacheManagerV2DiskIoTest, DiskTierDirectIoOpensBackingFileWithODirect)
 {
-    DiskSlotPool probePool("/tmp", kDirectIoAlignment, SlotCount{1}, /*directIo=*/true);
-    if (!probePool.directIo())
+    if (!probeOsDirectIoSupport("/tmp"))
     {
-        GTEST_SKIP() << "O_DIRECT probe unsupported on /tmp";
+        GTEST_SKIP() << "Filesystem at /tmp does not support O_DIRECT";
     }
+
+    DiskSlotPool probePool("/tmp", kDirectIoAlignment, SlotCount{1}, /*directIo=*/true);
+    EXPECT_TRUE(probePool.directIo());
 
     auto directDisk = defaultAsyncDiskConfig();
     directDisk.directIo = true;
@@ -2997,10 +3055,10 @@ TEST_F(KvCacheManagerV2DiskIoTest, PausedWriteThroughDefersHostSlotAndRestoresCl
     {
         PausedDiskIoWatchdog paused;
         pressure(kHotLevel);
-        ASSERT_LT(storage().getStatistics(kHostLevel, hostGroup).free, hostTotal);
+        ASSERT_EQ(storage().getStatistics(kHostLevel, hostGroup).free, hostTotal - 2);
         // Restore host -> GPU while write-through still reads the host slots; those slots stay deferred.
         ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
-        EXPECT_LT(storage().getStatistics(kHostLevel, hostGroup).free, hostTotal);
+        EXPECT_EQ(storage().getStatistics(kHostLevel, hostGroup).free, hostTotal - 2);
         paused.release();
     }
     storage().flushDiskIo();
