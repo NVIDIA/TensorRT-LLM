@@ -297,7 +297,7 @@ public:
         size_t bytes_per_element = input.element_size();
         TLLM_LOG_DEBUG("All reduce message size is %zu", size * bytes_per_element);
 
-        AllReduceStrategyType runtime_strategy = selectImplementation(seq_len, hidden_size);
+        AllReduceStrategyType runtime_strategy = selectImplementation(seq_len, hidden_size, workspace.has_value());
 
         // Log runtime strategy
         auto const rank = getRank();
@@ -1441,7 +1441,7 @@ private:
         }
     }
 
-    AllReduceStrategyType selectImplementation(size_t seq_len, size_t hidden_size)
+    AllReduceStrategyType selectImplementation(size_t seq_len, size_t hidden_size, bool has_workspace)
     {
         if (mStrategy != AllReduceStrategyType::AUTO)
         {
@@ -1466,7 +1466,7 @@ private:
         auto const max_workspace_size
             = tensorrt_llm::utils::customAllReduceUtils::getMaxRequiredWorkspaceSize(mGroup.size());
 
-        if (ifFallbackToNCCL(seq_len, message_size_bytes, max_workspace_size))
+        if (ifFallbackToNCCL(seq_len, message_size_bytes, max_workspace_size, has_workspace))
         {
             return AllReduceStrategyType::NCCL;
         }
@@ -1493,10 +1493,11 @@ private:
         }
     }
 
-    bool ifFallbackToNCCL(size_t seq_len, size_t message_size_bytes, size_t max_workspace_size)
+    bool ifFallbackToNCCL(size_t seq_len, size_t message_size_bytes, size_t max_workspace_size, bool has_workspace)
     {
-        // If messageSize is greater than maxWorkspaceSize or topology is unsuitable, use NCCL fallback.
-        if (message_size_bytes > max_workspace_size || !mIsP2PSupported || !mIsNVLINKSupported)
+        // Use NCCL fallback if the message exceeds workspace capacity, topology is unsuitable,
+        // or no custom workspace is present.
+        if (message_size_bytes > max_workspace_size || !mIsP2PSupported || !mIsNVLINKSupported || !has_workspace)
         {
             return true;
         }
