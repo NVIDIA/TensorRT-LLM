@@ -349,14 +349,14 @@ six = "*"
 
 [[package]]
 name = "attrs"
-version = "26.1.0"
+version = "26.2.0"
 description = "Classes Without Boilerplate"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "attrs-26.1.0-py3-none-any.whl", hash = "sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"},
-    {file = "attrs-26.1.0.tar.gz", hash = "sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32"},
+    {file = "attrs-26.2.0-py3-none-any.whl", hash = "sha256:8ce5fc34601b12750c76ec11f80e940ae90a292b2f881d7f20a2a5a7a6a5f410"},
+    {file = "attrs-26.2.0.tar.gz", hash = "sha256:6e19876ece1d8bd5020d0b66478b4142e1e24ba33a98e56124f3fec104b5fcb2"},
 ]
 
 [[package]]
@@ -3225,6 +3225,17 @@ files = [
     {file = "kornia_rs-0.2.1-cp314-cp314t-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d97cb81122975da32bc60b64541e570d03cd95661e681c8bab48d1dd44b479e5"},
     {file = "kornia_rs-0.2.1-cp314-cp314t-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:f8c6614cd617ae10b95cdbd5f65d3606794dd3e19ed7b2457e95176a3e3b7d99"},
     {file = "kornia_rs-0.2.1-cp314-cp314t-win_amd64.whl", hash = "sha256:5cac2f7cdcdfb3d96251733f26ca3bc610a02b05294e2e652fb7a4ca0a792c38"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-macosx_10_12_x86_64.whl", hash = "sha256:121fea300c91f4770c9e4d51454e1d0ebedc2069b36ee9fc3ab67a4edde24c97"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:ebe1bb7a1a9d28964f0275164bb8871ec2add3634ef3be552b9523982c1e0388"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:58515ee6ffd92fcd28e173db33984ffc3239e023351bfd27a58ec737e6664cfb"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:791c5b3ee7a51c8c8b8826bcdd4feed0a812c6c6b8e50ec686f41859b277bdfb"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-win_amd64.whl", hash = "sha256:185290df5db8098827bbd412ac15b0e8507eca33bef32ec3e58275af1c5b8e17"},
+    {file = "kornia_rs-0.2.1-cp315-cp315-win_arm64.whl", hash = "sha256:33e1a877a5921fcfd8ad4b4909f90d92089be744a0332f96d8f02c2e52363356"},
+    {file = "kornia_rs-0.2.1-cp315-cp315t-macosx_10_12_x86_64.whl", hash = "sha256:bfc7e352a5f05b2678c5b4914c1e3bdcdf543d8fd239a23849f0157d341a563b"},
+    {file = "kornia_rs-0.2.1-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:aff0bf4698777fcb2e9c3588684b44eaa2f1a4b35dee0f035a320b7e256827b7"},
+    {file = "kornia_rs-0.2.1-cp315-cp315t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:74d9836784da0532a23cc1239c64c6ed78e913817986b896a2644d7084ab8cbb"},
+    {file = "kornia_rs-0.2.1-cp315-cp315t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:4627319809efcb4b49ea8351997ba66afe2d8901e3f14469cc6b8d73dfc30e99"},
+    {file = "kornia_rs-0.2.1-cp315-cp315t-win_amd64.whl", hash = "sha256:86bf7ee94d68aab7861efbf35d1651045a85ad93de3443cedf96c54ccae55b8e"},
     {file = "kornia_rs-0.2.1-cp38-cp38-macosx_10_12_x86_64.whl", hash = "sha256:5fc99c958d9863be0c13a01876f86385ca2b68b2dd6594b3b7f0cd7fa16fe6be"},
     {file = "kornia_rs-0.2.1-cp38-cp38-macosx_11_0_arm64.whl", hash = "sha256:f4071d8df7f6d89485dbfce53a47d47fc9545d70b0cfe83a591877c86378058f"},
     {file = "kornia_rs-0.2.1-cp38-cp38-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:52b123768147ffa31bb670a41698fb1992ba7b27daa98fff29aec50310f4d40a"},
