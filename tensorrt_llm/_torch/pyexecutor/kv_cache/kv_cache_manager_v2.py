@@ -17181,9 +17181,9 @@ class KVCacheManagerV2(BaseResourceManager):
             failed = getattr(self, "_failed_protected_onboard_ids", None)
             if failed is not None:
                 failed.discard(request_id)
-        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
-        if bypassed is not None:
-            bypassed.discard(request_id)
+            bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+            if bypassed is not None:
+                bypassed.discard(request_id)
 
     def cancel_all_context_onboards(self) -> list[LlmRequest]:
         """Close all in-flight and held ready context onboarding caches."""

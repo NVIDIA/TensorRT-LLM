@@ -8501,16 +8501,17 @@ class PyExecutor:
         """Settle finished disk transfers and refill the host reserve."""
         if not self._is_kv_manager_v2:
             return
-        kv_cache_manager = cast(KVCacheManagerV2, self.kv_cache_manager)
+        kv_cache_manager = getattr(self, "kv_cache_manager", None)
         if getattr(kv_cache_manager, "_disk_tier_enabled", False) is not True:
             return
-        kv_cache_manager.maintain_host_reserve()
+        cast(KVCacheManagerV2, kv_cache_manager).maintain_host_reserve()
 
     def _pace_idle_for_disk_onboards(self, slept: bool) -> None:
         """Sleep briefly on idle passes while requests wait on disk onboarding."""
+        kv_cache_manager = getattr(self, "kv_cache_manager", None)
         if (not slept and self._is_kv_manager_v2 and getattr(
-                self.kv_cache_manager, "_disk_tier_enabled", False) is True):
-            kv_cache_manager = cast(KVCacheManagerV2, self.kv_cache_manager)
+                kv_cache_manager, "_disk_tier_enabled", False) is True):
+            kv_cache_manager = cast(KVCacheManagerV2, kv_cache_manager)
             if (kv_cache_manager.num_context_onboards > 0 or any(
                     is_context_request_waiting_for_kv_onboard(req)
                     for req in getattr(self, "active_requests", ()))):

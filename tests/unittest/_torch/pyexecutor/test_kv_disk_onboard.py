@@ -581,7 +581,8 @@ def _executor(kv_cache_manager, requests):
     )
 
 
-def test_executor_gates_disk_hits_when_budget_full_and_releases_non_disk():
+def test_executor_gates_disk_hits_when_budget_full_and_releases_non_disk(monkeypatch):
+    monkeypatch.setattr(py_executor_module.time, "monotonic", lambda: 100.0)
     kv_manager = _OnboardingKvManager(on_disk={1, 3}, limit=1)
     requests = [_context_request(i) for i in (1, 2, 3)]
     executor = _executor(kv_manager, requests)
@@ -791,12 +792,13 @@ def test_maintain_kv_disk_tier_runs_only_when_disk_tier_enabled():
     )
     disabled_mgr.maintain_host_reserve.assert_not_called()
 
-    # Plain Mock without explicit True must not trigger maintenance.
+    # Plain Mock without explicit True or bare stub without kv_cache_manager must not fail.
     unconfigured_mgr = Mock()
     PyExecutor._maintain_kv_disk_tier(
         SimpleNamespace(_is_kv_manager_v2=True, kv_cache_manager=unconfigured_mgr)
     )
     unconfigured_mgr.maintain_host_reserve.assert_not_called()
+    PyExecutor._maintain_kv_disk_tier(SimpleNamespace(_is_kv_manager_v2=True))
 
 
 def test_scheduler_base_leaves_onboarding_requests_out():
@@ -1101,6 +1103,10 @@ def test_pace_idle_for_disk_onboards(monkeypatch):
     # An OOM-deferred pending context request (num_context_onboards == 0) paces idle loops.
     exe.active_requests = [_context_request(99, py_kv_onboard_pending=True)]
     PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
+    assert slept_calls == [0.001, 0.001]
+
+    # Bare stub without kv_cache_manager does not raise or sleep.
+    PyExecutor._pace_idle_for_disk_onboards(SimpleNamespace(_is_kv_manager_v2=True), slept=False)
     assert slept_calls == [0.001, 0.001]
 
 
@@ -1525,6 +1531,12 @@ def test_host_oom_bypasses_oversized_request_under_load():
     assert manager.num_context_onboards == 1
     assert not retry_cache.closed
 
+    # Non-terminal first-chunk rollback keeps the bypass while peer_req stays in flight.
+    waiting_req.is_finished = False
+    manager.free_resources(waiting_req)
+    assert manager.is_context_onboard_bypassed(41)
+    assert manager.should_defer_context_for_disk_onboard(waiting_req) is False
+
     # Iter 2: Peer onboard completes; refresh OOM also bypasses immediately.
     PyExecutor._prefetch_for_context_requests(executor)
     assert peer_req.py_kv_onboard_pending is False
@@ -1532,6 +1544,11 @@ def test_host_oom_bypasses_oversized_request_under_load():
     retry_cache.prefetch_result = False
     assert manager.refresh_ready_context_onboards({42}) == ([], [])
     assert retry_cache.closed and manager.is_context_onboard_bypassed(42)
+
+    # Terminal release drops the bypass.
+    waiting_req.is_finished = True
+    manager.free_resources(waiting_req)
+    assert not manager.is_context_onboard_bypassed(41)
 
 
 def test_completion_waiter_never_gates_and_no_host_tier_skips():
@@ -1792,6 +1809,7 @@ def test_write_through_onboard_byte_budget_disables_cap_when_host_reserve_is_zer
 def test_dynamic_onboard_byte_budget_gates_concurrent_burst_without_bypass(monkeypatch):
     """Verify dynamic reserve budget stops mid-burst prefetching without sync bypass."""
     gib = 1 << 30
+    monkeypatch.setattr(py_executor_module.time, "monotonic", lambda: 100.0)
     monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
     monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
     monkeypatch.delenv("TLLM_KV_ONBOARD_RESERVE_SHARE", raising=False)
