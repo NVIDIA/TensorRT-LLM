@@ -198,7 +198,6 @@ def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
             kv_cache_manager=_Mgr(),
             _num_embeddings=1024,
         )
-        stub._cancel_queued_context_requests = lambda _wq: None
         stub._cancel_queued_requests = lambda _wq: None
         stub._fetch_and_enqueue_requests = lambda _wq, _live, **kw: None
         stub._pop_from_waiting_queue = lambda _wq, _active, _states: ([item], {})
