@@ -3,6 +3,7 @@
 """CPU coverage for request batching, independent RNG streams and response routing."""
 
 import asyncio
+import os
 import queue
 import threading
 from collections import deque
@@ -677,5 +678,94 @@ def test_coordinator_drains_ready_batch_responses_without_repeated_input_wait():
             1:
         ] == [0, 0]
         client._cleanup_ipc.assert_called_once()
+
+    asyncio.run(check())
+
+
+def test_coordinator_waits_for_traffic_when_the_wake_switch_is_on(monkeypatch):
+    """With ``TLLM_VISUAL_GEN_CLIENT_WAKE=1`` no pass blocks on the request queue or the
+    response socket. An enqueue and a response on a real socket each wake the idle loop."""
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    monkeypatch.setenv("TLLM_VISUAL_GEN_CLIENT_WAKE", "1")
+
+    async def check():
+        loop = asyncio.get_running_loop()
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client.args = VisualGenArgs(batching_config={"max_batch_size": 2})
+        client.shutdown_event = threading.Event()
+        client._event_loop = loop
+        client._worker_failure = None
+        client._shutdown_started = True
+        client._request_to_send = None
+        client._iter_stats = Mock()
+        client.pending_requests = Mock(wraps=queue.Queue())
+        client.request_queue_addr = client.response_queue_addr = "tcp://127.0.0.1:*"
+        client.req_hmac_key, client.resp_hmac_key = os.urandom(32), os.urandom(32)
+        passes = Mock(return_value=None)
+        client._check_worker_liveness = passes
+        ipc_ready = asyncio.Event()
+        init_ipc = client._init_ipc
+
+        def init_ipc_and_watch_polls():
+            ready = init_ipc()
+            client.responses_ipc.poll = Mock(wraps=client.responses_ipc.poll)
+            ipc_ready.set()
+            return ready
+
+        client._init_ipc = init_ipc_and_watch_polls
+        delivered = asyncio.Queue()
+
+        async def store(response):
+            await delivered.put(response.request_id)
+
+        client._store_response = store
+        serving = asyncio.ensure_future(client._serve_forever())
+        worker_requests = worker_responses = None
+        try:
+            await asyncio.wait_for(ipc_ready.wait(), timeout=10)
+            assert client._traffic is not None
+            worker_requests = ZeroMqQueue(
+                (client.requests_ipc.address_endpoint, client.req_hmac_key),
+                is_server=False,
+                socket_type=zmq.PULL,
+                use_hmac_encryption=True,
+            )
+            worker_responses = ZeroMqQueue(
+                (client.responses_ipc.address_endpoint, client.resp_hmac_key),
+                is_server=False,
+                socket_type=zmq.PUSH,
+                use_hmac_encryption=True,
+            )
+
+            assert client.enqueue_requests([_request(7)]) == [7]
+            sent = await asyncio.to_thread(
+                lambda: worker_requests.poll(10) and worker_requests.get()
+            )
+            assert sent and sent.request_id == 7
+
+            await asyncio.to_thread(worker_responses.put, DiffusionResponse(7))
+            assert await asyncio.wait_for(delivered.get(), timeout=10) == 7
+
+            # An idle loop waits for traffic between passes instead of spinning.
+            idle_start = passes.call_count
+            await asyncio.sleep(0.1)
+            assert passes.call_count - idle_start < 100
+
+            client.pending_requests.put(None)
+            client._wake_loop()
+            await asyncio.wait_for(serving, timeout=10)
+        finally:
+            for worker_queue in (worker_requests, worker_responses):
+                if worker_queue is not None:
+                    worker_queue.close()
+            if not serving.done():
+                client.shutdown_event.set()
+                await asyncio.wait_for(serving, timeout=10)
+
+        assert {c.kwargs["timeout"] for c in client.pending_requests.get.call_args_list} == {0}
+        assert {c.kwargs["timeout"] for c in client.responses_ipc.poll.call_args_list} == {0}
+        assert client._traffic is None
+        assert not loop.remove_reader(client._responses_fd)
 
     asyncio.run(check())
