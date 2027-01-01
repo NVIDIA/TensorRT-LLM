@@ -810,6 +810,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
     """
 
     supports_token_id_mm_expansion = True
+    supports_tokenization_cache = True
 
     def __init__(
         self,
@@ -817,17 +818,20 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         config: PretrainedConfig,
         tokenizer: AutoTokenizer | None,
         trust_remote_code: bool = False,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(model_path=model_path,
                          config=config,
                          tokenizer=tokenizer,
                          trust_remote_code=trust_remote_code,
+                         enable_tokenization_cache=enable_tokenization_cache,
                          **kwargs)
         self._config = config
         self._dtype = self._config.torch_dtype
         self._model_path = model_path
-        self._tokenizer = MistralTokenizer.from_pretrained(model_path)
+        self._tokenizer = MistralTokenizer.from_pretrained(
+            model_path, enable_message_cache=enable_tokenization_cache)
         self._processor = MistralCommonImageProcessor(tokenizer=self._tokenizer,
                                                       dtype=self.dtype)
         logger.info(

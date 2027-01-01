@@ -13,13 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """MistralTokenizer over a Tekken vocabulary: pickling, streaming detokenization, guided-decoding
-vocabulary, and v15 fast chat rendering with per-message caching."""
+vocabulary, IDs-only Tekken chat rendering, and opt-in v15 per-message caching."""
 
-import json
+import copy
 import pickle
+from array import array
+from importlib.metadata import PackageNotFoundError
 
 import pytest
-from test_common.mistral_tekken import bundled_tekken_file, load_tekken
+from test_common.mistral_tekken import (
+    load_tekken,
+    mistral_reference_chat_ids,
+    write_synthetic_v15_tekken,
+)
 
 from tensorrt_llm._torch.models.checkpoints.mistral import tokenizer as mistral_tokenizer_mod
 from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
@@ -28,6 +34,20 @@ pytestmark = pytest.mark.cpu_only
 
 PROMPT = "The capital of France is"
 
+_FAST_PATH_SKIP = pytest.mark.skipif(
+    not mistral_tokenizer_mod._is_supported_mistral_common(),
+    reason=(
+        "fast Mistral chat path supports mistral-common up to "
+        f"{mistral_tokenizer_mod._MAX_FAST_MISTRAL_COMMON_MINOR}"
+    ),
+)
+
+
+def _has_json_schema_support() -> bool:
+    from mistral_common.protocol.instruct import request as mistral_request
+
+    return hasattr(mistral_request, "JsonSchema")
+
 
 # None of these paths depends on the Tekken version: the file mistral-common ships.
 @pytest.fixture(scope="module")
@@ -35,45 +55,22 @@ def tokenizer():
     return load_tekken("bundled")
 
 
-def _make_v15_tekken_path(tmp_path):
-    """Build a v15 Tekken JSON file from mistral-common's bundled vocabulary."""
-    from mistral_common.tokens.tokenizers.base import SpecialTokens
-    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
-
-    data = json.loads(bundled_tekken_file().read_text())
-    data["config"]["version"] = "v15"
-    special_tokens = [dict(tok) for tok in Tekkenizer.DEPRECATED_SPECIAL_TOKENS]
-    existing = {tok["token_str"] for tok in special_tokens}
-    next_rank = max(tok["rank"] for tok in special_tokens) + 1
-    for tok_enum in SpecialTokens:
-        if tok_enum.value not in existing:
-            special_tokens.append(
-                {"rank": next_rank, "token_str": tok_enum.value, "is_control": True}
-            )
-            existing.add(tok_enum.value)
-            next_rank += 1
-    data["special_tokens"] = special_tokens
-    data["model_settings_builder"] = {
-        "reasoning_effort": {
-            "type": "enum",
-            "accepts_none": True,
-            "default": None,
-            "values": ["none", "high"],
-        }
-    }
-    path = tmp_path / "tekken_v15.json"
-    path.write_text(json.dumps(data))
-    return path
+@pytest.fixture(scope="module")
+def v15_tekken_path(tmp_path_factory):
+    return write_synthetic_v15_tekken(tmp_path_factory.mktemp("tekken_v15"))
 
 
 @pytest.fixture(scope="module")
-def v15_tekken_path(tmp_path_factory):
-    return _make_v15_tekken_path(tmp_path_factory.mktemp("tekken_v15"))
+def _v15_tokenizer_module(v15_tekken_path):
+    return MistralTokenizer.from_pretrained(str(v15_tekken_path), enable_message_cache=True)
 
 
 @pytest.fixture
-def v15_tokenizer(v15_tekken_path):
-    return MistralTokenizer.from_pretrained(str(v15_tekken_path))
+def v15_tokenizer(_v15_tokenizer_module):
+    _v15_tokenizer_module.enable_message_cache = True
+    _v15_tokenizer_module._cached_chat_encoder = None
+    _v15_tokenizer_module._msg_token_cache.clear()
+    return _v15_tokenizer_module
 
 
 def _text(tokenizer, text):
@@ -81,16 +78,23 @@ def _text(tokenizer, text):
 
 
 @pytest.mark.parametrize("serializer", ["pickle", "cloudpickle"])
-def test_pickle_round_trip_keeps_the_class(tokenizer, serializer):
+@pytest.mark.parametrize("enable_message_cache", [False, True])
+def test_pickle_round_trip_keeps_the_class(tokenizer, serializer, enable_message_cache):
     module = pickle if serializer == "pickle" else pytest.importorskip("cloudpickle")
-    restored = module.loads(module.dumps(tokenizer))
+    source = (
+        MistralTokenizer(tokenizer.transformers_tokenizer, enable_message_cache=True)
+        if enable_message_cache
+        else tokenizer
+    )
+    restored = module.loads(module.dumps(source))
     assert type(restored) is MistralTokenizer
-    assert type(restored.tokenizer) is type(tokenizer.tokenizer)
-    ids = tokenizer.encode(PROMPT)
-    assert ids[0] == tokenizer.bos_token_id
+    assert type(restored.tokenizer) is type(source.tokenizer)
+    assert restored.enable_message_cache is enable_message_cache
+    ids = source.encode(PROMPT)
+    assert ids[0] == source.bos_token_id
     assert restored.encode(PROMPT) == restored.encode(PROMPT, add_special_tokens=True) == ids
     assert restored.decode(ids, skip_special_tokens=True) == PROMPT
-    assert restored.vocab_size == tokenizer.vocab_size
+    assert restored.vocab_size == source.vocab_size
     assert all(isinstance(piece, str) for piece in restored._vocab_dict)
 
 
@@ -143,31 +147,48 @@ def test_the_grammar_vocabulary_it_describes(tokenizer):
     assert tokenizer.llguidance_tokenizer(n_vocab).vocab_size == n_vocab
 
 
-def _reference_v15_tokens(v15_tokenizer, messages, *, tools=None, chat_template_kwargs=None):
-    """Unmodified upstream mistral-common reference encoding for a text chat."""
-    from mistral_common.protocol.instruct.request import ChatCompletionRequest
-
-    requested = chat_template_kwargs or {}
-    request = ChatCompletionRequest.from_openai(
-        messages=messages,
-        tools=tools,
-        continue_final_message=bool(requested.get("continue_final_message", False)),
-        reasoning_effort=requested.get("reasoning_effort"),
+@_FAST_PATH_SKIP
+def test_ids_only_chat_encoder_matches_bundled_v3_and_preserves_decode(tokenizer):
+    """IDs-only Tekken chat rendering works on older Tekken versions and preserves decode."""
+    assert tokenizer.version < 15
+    assert tokenizer._render_ids_only is True
+    assert tokenizer._supports_v15_cache is False
+    assert tokenizer._chat_encoder is not tokenizer.grid_only_mistral
+    assert (
+        tokenizer._chat_encoder.instruct_tokenizer.decode is mistral_tokenizer_mod._omit_prompt_text
     )
-    return v15_tokenizer.mistral.encode_chat_completion(request).tokens
+    assert (
+        tokenizer.grid_only_mistral.instruct_tokenizer.decode
+        is not mistral_tokenizer_mod._omit_prompt_text
+    )
+    assert tokenizer.instruct.decode is not mistral_tokenizer_mod._omit_prompt_text
+
+    long_prompt = "Shared bundled Tekken v3 prompt segment. " * 10
+    assert len(long_prompt) >= 256
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": long_prompt},
+    ]
+    ref = mistral_reference_chat_ids(tokenizer, messages)
+    assert tokenizer.render_chat(messages) == ref
+    # The shallow copy keeps _omit_prompt_text off self.instruct.
+    assert "Shared bundled Tekken v3" in tokenizer.instruct.decode(ref)
+    assert "Shared bundled Tekken v3" in tokenizer.decode(ref, skip_special_tokens=True)
 
 
-@pytest.mark.parametrize("cache_chat_segments", [False, True])
-def test_fast_encode_chat_v15_matches_mistral_common(
-    v15_tokenizer, cache_chat_segments, monkeypatch
-):
-    """Fast v15 per-message cache and Tekken offset path match mistral-common bit-for-bit."""
+@_FAST_PATH_SKIP
+@pytest.mark.parametrize("enable_message_cache", [False, True])
+def test_v15_message_cache_matches_mistral_common(v15_tokenizer, enable_message_cache):
+    """V15 IDs-only encoder and opt-in message cache match mistral-common bit-for-bit."""
     assert v15_tokenizer.version == 15
     assert v15_tokenizer._render_ids_only is True
+    assert v15_tokenizer._supports_v15_cache is True
+    # Text-only v15 Tekken has no image section, so grid_only_mistral returns self.mistral.
+    assert v15_tokenizer.grid_only_mistral is v15_tokenizer.mistral
+    assert v15_tokenizer._chat_encoder is not v15_tokenizer.grid_only_mistral
+    assert v15_tokenizer.instruct.decode is not mistral_tokenizer_mod._omit_prompt_text
 
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "256")
-    v15_tokenizer.cache_chat_segments = cache_chat_segments
-
+    v15_tokenizer.enable_message_cache = enable_message_cache
     tools = [
         {
             "type": "function",
@@ -203,48 +224,48 @@ def test_fast_encode_chat_v15_matches_mistral_common(
         {"role": "user", "content": f"Follow-up prompt reusing history: {long_text}"},
     ]
 
-    ref = _reference_v15_tokens(
-        v15_tokenizer,
-        messages,
-        tools=tools,
-        chat_template_kwargs={"reasoning_effort": "high"},
-    )
-
-    # _chat_encoder direct path (fast per-message cache disabled) matches upstream bit-for-bit.
-    monkeypatch.setattr(v15_tokenizer, "_fast_render_chat", False)
-    assert (
-        v15_tokenizer.render_chat(
-            messages, tools=tools, chat_template_kwargs={"reasoning_effort": "high"}
-        )
-        == ref
-    )
-    # Repeat when segment caching is enabled to exercise both cold fill and warm segment hit.
-    assert (
-        v15_tokenizer.render_chat(
-            messages, tools=tools, chat_template_kwargs={"reasoning_effort": "high"}
-        )
-        == ref
-    )
-
-    # Fast per-message cache path: cold fill + warm hit + returned-list mutation immunity.
-    monkeypatch.setattr(v15_tokenizer, "_fast_render_chat", True)
+    ref = mistral_reference_chat_ids(v15_tokenizer, messages, tools=tools, reasoning_effort="high")
     cold = v15_tokenizer.render_chat(
         messages, tools=tools, chat_template_kwargs={"reasoning_effort": "high"}
     )
     assert cold == ref
-    assert len(v15_tokenizer._msg_token_cache) == len(messages)
-    assert all(isinstance(v, tuple) for v in v15_tokenizer._msg_token_cache.values())
+    assert "First user prompt:" in v15_tokenizer.instruct.decode(ref)
 
+    if not enable_message_cache:
+        assert len(v15_tokenizer._msg_token_cache._entries) == 0
+        return
+
+    assert len(v15_tokenizer._msg_token_cache._entries) == len(messages)
+    assert all(
+        isinstance(v, array) and v.typecode == "i"
+        for v in v15_tokenizer._msg_token_cache._entries.values()
+    )
+
+    # Mutating the returned list must not alter cached arrays.
     cold.append(-999)
+
+    # Count underlying Tekken encode calls during the warm render to prove cache hits.
+    chat_tok = v15_tokenizer._chat_encoder.instruct_tokenizer.tokenizer
+    orig_encode = chat_tok.encode
+    encode_calls = 0
+
+    def counting_encode(*args, **kwargs):
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(*args, **kwargs)
+
+    chat_tok.encode = counting_encode
     warm = v15_tokenizer.render_chat(
         messages, tools=tools, chat_template_kwargs={"reasoning_effort": "high"}
     )
     assert warm == ref
     assert warm is not cold
+    assert encode_calls == 0
 
 
-def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
-    """Per-message cache isolates tools, ModelSettings, tool_call_id, ThinkChunk, prefix, system."""
+@_FAST_PATH_SKIP
+def test_v15_message_cache_key_isolation(v15_tokenizer):
+    """Per-message cache isolates tools, non-finite numbers, settings, calls, prefix, and system."""
     from mistral_common.exceptions import (
         InvalidAssistantMessageException,
         InvalidSystemPromptException,
@@ -257,68 +278,117 @@ def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
     )
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
 
-    # 1. Differing tools on identical user prompt.
+    # 1. Differing tools, including non-finite floats vs None in parameter schemas.
     base_user = [{"role": "user", "content": "Call a tool."}]
-    tool_a = [
-        {
-            "type": "function",
-            "function": {"name": "alpha", "parameters": {"type": "object", "properties": {}}},
-        }
-    ]
-    tool_b = [
-        {
-            "type": "function",
-            "function": {"name": "beta", "parameters": {"type": "object", "properties": {}}},
-        }
-    ]
+
+    def _tool(name, default_value=None, include_default=False):
+        prop = {"type": "number"}
+        if include_default:
+            prop["default"] = default_value
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {"type": "object", "properties": {"x": prop}},
+                },
+            }
+        ]
+
+    tool_a = _tool("alpha")
+    tool_b = _tool("beta")
+    tool_inf = _tool("alpha", float("inf"), include_default=True)
+    tool_neg_inf = _tool("alpha", float("-inf"), include_default=True)
+    tool_nan = _tool("alpha", float("nan"), include_default=True)
+    tool_none = _tool("alpha", None, include_default=True)
+
     toks_no_tools = v15_tokenizer.render_chat(base_user)
     toks_tool_a = v15_tokenizer.render_chat(base_user, tools=tool_a)
     toks_tool_b = v15_tokenizer.render_chat(base_user, tools=tool_b)
-    assert toks_no_tools == _reference_v15_tokens(v15_tokenizer, base_user)
-    assert toks_tool_a == _reference_v15_tokens(v15_tokenizer, base_user, tools=tool_a)
-    assert toks_tool_b == _reference_v15_tokens(v15_tokenizer, base_user, tools=tool_b)
-    assert len({tuple(toks_no_tools), tuple(toks_tool_a), tuple(toks_tool_b)}) == 3
+    toks_inf = v15_tokenizer.render_chat(base_user, tools=tool_inf)
+    toks_neg_inf = v15_tokenizer.render_chat(base_user, tools=tool_neg_inf)
+    toks_nan = v15_tokenizer.render_chat(base_user, tools=tool_nan)
+    toks_none = v15_tokenizer.render_chat(base_user, tools=tool_none)
 
-    # 2. Differing ModelSettings (reasoning_effort none vs high vs unset).
+    assert toks_no_tools == mistral_reference_chat_ids(v15_tokenizer, base_user)
+    assert toks_tool_a == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_a)
+    assert toks_tool_b == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_b)
+    assert toks_inf == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_inf)
+    assert toks_neg_inf == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_neg_inf)
+    assert toks_nan == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_nan)
+    assert toks_none == mistral_reference_chat_ids(v15_tokenizer, base_user, tools=tool_none)
+    assert len({tuple(toks_no_tools), tuple(toks_tool_a), tuple(toks_tool_b)}) == 3
+    assert len({tuple(toks_inf), tuple(toks_neg_inf), tuple(toks_nan), tuple(toks_none)}) == 4
+
+    # 2. Differing ModelSettings: fixture declares default "none", so unset renders as "none".
     toks_effort_none = v15_tokenizer.render_chat(
         base_user, chat_template_kwargs={"reasoning_effort": "none"}
     )
     toks_effort_high = v15_tokenizer.render_chat(
         base_user, chat_template_kwargs={"reasoning_effort": "high"}
     )
-    assert toks_effort_none == _reference_v15_tokens(
-        v15_tokenizer, base_user, chat_template_kwargs={"reasoning_effort": "none"}
+    assert toks_effort_none == mistral_reference_chat_ids(
+        v15_tokenizer, base_user, reasoning_effort="none"
     )
-    assert toks_effort_high == _reference_v15_tokens(
-        v15_tokenizer, base_user, chat_template_kwargs={"reasoning_effort": "high"}
+    assert toks_effort_high == mistral_reference_chat_ids(
+        v15_tokenizer, base_user, reasoning_effort="high"
     )
+    assert toks_no_tools == toks_effort_none
     assert toks_effort_none != toks_effort_high
-    assert toks_effort_high != toks_no_tools
 
-    # 3. Differing tool_call_id creates distinct tool cache entries.
+    # 3. Distinct assistant tool-call names/arguments and tool-message contents never collide,
+    # and long tool_call_id/name values never enter the cache keys.
     v15_tokenizer._msg_token_cache.clear()
-    v15_tokenizer._msg_token_cache_tokens = 0
-    for call_id in ("call_aaaa", "call_bbbb"):
+    variants = [
+        ("alpha", '{"k": 1}', "result_one"),
+        ("alpha", '{"k": 2}', "result_one"),
+        ("beta", '{"k": 1}', "result_one"),
+        ("alpha", '{"k": 1}', "result_two"),
+    ]
+    rendered_variants = []
+    for fn_name, fn_args, tool_content in variants:
         msgs = [
             {"role": "user", "content": "Run lookup"},
             {
                 "role": "assistant",
                 "tool_calls": [
                     {
-                        "id": call_id,
+                        "id": "call_aaaa",
                         "type": "function",
-                        "function": {"name": "alpha", "arguments": "{}"},
+                        "function": {"name": fn_name, "arguments": fn_args},
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": call_id, "name": "alpha", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_aaaa", "name": fn_name, "content": tool_content},
         ]
-        assert v15_tokenizer.render_chat(msgs, tools=tool_a) == _reference_v15_tokens(
-            v15_tokenizer, msgs, tools=tool_a
-        )
-    tool_keys = [k for k in v15_tokenizer._msg_token_cache if k[0] == "t"]
-    assert len(tool_keys) == 2
-    assert {k[1] for k in tool_keys} == {"call_aaaa", "call_bbbb"}
+        toks = v15_tokenizer.render_chat(msgs, tools=tool_a)
+        assert toks == mistral_reference_chat_ids(v15_tokenizer, msgs, tools=tool_a)
+        rendered_variants.append(tuple(toks))
+    assert len(set(rendered_variants)) == len(variants)
+
+    long_id = "id_" + ("x" * 65536)
+    max_name = "fn_" + ("y" * 61)
+    long_id_msgs = [
+        {"role": "user", "content": "Run lookup"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": long_id,
+                    "type": "function",
+                    "function": {"name": "alpha", "arguments": '{"k": 1}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": long_id, "name": max_name, "content": "result_one"},
+    ]
+    assert v15_tokenizer.render_chat(long_id_msgs, tools=tool_a) == mistral_reference_chat_ids(
+        v15_tokenizer, long_id_msgs, tools=tool_a
+    )
+    for cache_key in v15_tokenizer._msg_token_cache._entries:
+        for item in cache_key:
+            if isinstance(item, (str, bytes)):
+                assert len(item) <= 32
 
     # 4. ThinkChunk(closed=False) vs ThinkChunk(closed=True) on AssistantMessage(prefix=True).
     req_open = ChatCompletionRequest(
@@ -333,36 +403,46 @@ def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
             AssistantMessage(content=[ThinkChunk(thinking="step 1", closed=True)], prefix=True),
         ]
     )
-    toks_open = v15_tokenizer._fast_encode_chat_v15(req_open)
-    toks_closed = v15_tokenizer._fast_encode_chat_v15(req_closed)
+    toks_open = v15_tokenizer._chat_encoder.encode_chat_completion(req_open).tokens
+    toks_closed = v15_tokenizer._chat_encoder.encode_chat_completion(req_closed).tokens
     assert toks_open == v15_tokenizer.mistral.encode_chat_completion(req_open).tokens
     assert toks_closed == v15_tokenizer.mistral.encode_chat_completion(req_closed).tokens
     assert toks_open != toks_closed
 
-    # 5. AssistantMessage(prefix=True) vs AssistantMessage(prefix=False) with identical text.
+    # 5. AssistantMessage(prefix=True) vs prefix=False with identical content, tool_calls, and
+    # is_before_last_user=False: prefix=True omits EOS, prefix=False appends EOS.
+    call_spec = [
+        {
+            "id": "call_pref",
+            "type": "function",
+            "function": {"name": "alpha", "arguments": '{"k": 1}'},
+        }
+    ]
     prefix_msgs = [
         {"role": "user", "content": "Say hello"},
-        {"role": "assistant", "content": "Hello"},
+        {"role": "assistant", "content": "Hello", "tool_calls": call_spec},
+    ]
+    non_prefix_msgs = [
+        *prefix_msgs,
+        {"role": "tool", "tool_call_id": "call_pref", "name": "alpha", "content": "ok"},
     ]
     toks_prefix = v15_tokenizer.render_chat(
         prefix_msgs,
+        tools=tool_a,
         add_generation_prompt=False,
         chat_template_kwargs={"continue_final_message": True},
     )
-    toks_non_prefix = v15_tokenizer.render_chat(
-        [*prefix_msgs, {"role": "user", "content": "Continue"}],
-        add_generation_prompt=True,
+    toks_non_prefix = v15_tokenizer.render_chat(non_prefix_msgs, tools=tool_a)
+    assert toks_prefix == mistral_reference_chat_ids(
+        v15_tokenizer, prefix_msgs, tools=tool_a, continue_final_message=True
     )
-    assert toks_prefix == _reference_v15_tokens(
-        v15_tokenizer,
-        prefix_msgs,
-        chat_template_kwargs={"continue_final_message": True},
-    )
-    assert toks_non_prefix == _reference_v15_tokens(
-        v15_tokenizer, [*prefix_msgs, {"role": "user", "content": "Continue"}]
+    assert toks_non_prefix == mistral_reference_chat_ids(
+        v15_tokenizer, non_prefix_msgs, tools=tool_a
     )
     assert toks_prefix[-1] != v15_tokenizer.eos_token_id
-    # Re-sending a cached prefix=True assistant message in non-final position still fails.
+    assert toks_non_prefix[len(toks_prefix)] == v15_tokenizer.eos_token_id
+
+    # Re-sending a cached prefix=True assistant message in a non-final position still fails.
     invalid_prefix_req = ChatCompletionRequest(
         messages=[
             UserMessage(content="Say hello"),
@@ -371,11 +451,11 @@ def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
         ]
     )
     with pytest.raises(InvalidAssistantMessageException):
-        v15_tokenizer._fast_encode_chat_v15(invalid_prefix_req)
+        v15_tokenizer._chat_encoder.encode_chat_completion(invalid_prefix_req)
     with pytest.raises(InvalidAssistantMessageException):
         v15_tokenizer.mistral.encode_chat_completion(invalid_prefix_req)
 
-    # 6. Distinct SystemMessages do not collide; ThinkChunk in SystemMessage is still rejected.
+    # 6. Distinct SystemMessages do not collide; ThinkChunk in SystemMessage still fails.
     sys_a = [
         {"role": "system", "content": "Respond in French."},
         {"role": "user", "content": "Hi"},
@@ -386,8 +466,8 @@ def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
     ]
     toks_sys_a = v15_tokenizer.render_chat(sys_a)
     toks_sys_b = v15_tokenizer.render_chat(sys_b)
-    assert toks_sys_a == _reference_v15_tokens(v15_tokenizer, sys_a)
-    assert toks_sys_b == _reference_v15_tokens(v15_tokenizer, sys_b)
+    assert toks_sys_a == mistral_reference_chat_ids(v15_tokenizer, sys_a)
+    assert toks_sys_b == mistral_reference_chat_ids(v15_tokenizer, sys_b)
     assert toks_sys_a != toks_sys_b
 
     bad_sys_req = ChatCompletionRequest(
@@ -397,127 +477,164 @@ def test_fast_encode_chat_v15_cache_key_isolation(v15_tokenizer):
         ]
     )
     with pytest.raises(InvalidSystemPromptException):
-        v15_tokenizer._fast_encode_chat_v15(bad_sys_req)
+        v15_tokenizer._chat_encoder.encode_chat_completion(bad_sys_req)
     with pytest.raises(InvalidSystemPromptException):
         v15_tokenizer.mistral.encode_chat_completion(bad_sys_req)
 
 
-def test_fast_encode_chat_v15_settings_digest_preserves_nested_key_order():
-    """Settings digest sorts only top-level setting names so nested JSON schema order is kept."""
-    from types import SimpleNamespace
+def test_tools_settings_digest_preserves_nested_key_order():
+    """Settings digest sorts only top-level setting names to keep nested JSON schema order."""
 
     class _FakeSettings:
         def __init__(self, payload):
             self._payload = payload
 
-        def model_dump(self, *, mode="json", exclude_none=True):
-            del mode, exclude_none
+        def model_dump(self, *, exclude_none=True):
+            del exclude_none
             return self._payload
 
-    req_ab = SimpleNamespace(
-        available_tools=None,
-        settings=_FakeSettings(
-            {
-                "response_format": {"type": "json_schema", "schema": {"a": 1, "b": 2}},
-                "reasoning_effort": "high",
-            }
-        ),
+    s_ab = _FakeSettings(
+        {
+            "response_format": {"type": "json_schema", "schema": {"a": 1, "b": 2}},
+            "reasoning_effort": "high",
+        }
     )
-    req_ba = SimpleNamespace(
-        available_tools=None,
-        settings=_FakeSettings(
-            {
-                "reasoning_effort": "high",
-                "response_format": {"type": "json_schema", "schema": {"b": 2, "a": 1}},
-            }
-        ),
+    s_ba = _FakeSettings(
+        {
+            "reasoning_effort": "high",
+            "response_format": {"type": "json_schema", "schema": {"b": 2, "a": 1}},
+        }
     )
-    req_top_reordered = SimpleNamespace(
-        available_tools=None,
-        settings=_FakeSettings(
-            {
-                "reasoning_effort": "high",
-                "response_format": {"type": "json_schema", "schema": {"a": 1, "b": 2}},
-            }
-        ),
+    s_top_reordered = _FakeSettings(
+        {
+            "reasoning_effort": "high",
+            "response_format": {"type": "json_schema", "schema": {"a": 1, "b": 2}},
+        }
     )
-    d_ab = mistral_tokenizer_mod._tools_settings_digest(req_ab)
-    d_ba = mistral_tokenizer_mod._tools_settings_digest(req_ba)
-    d_top = mistral_tokenizer_mod._tools_settings_digest(req_top_reordered)
+    d_ab = mistral_tokenizer_mod._tools_settings_digest(None, s_ab)
+    d_ba = mistral_tokenizer_mod._tools_settings_digest(None, s_ba)
+    d_top = mistral_tokenizer_mod._tools_settings_digest(None, s_top_reordered)
     assert d_ab == d_top
     assert d_ab != d_ba
 
 
-def test_fast_encode_chat_v15_multiturn_position_key_isolation(v15_tokenizer):
-    """Moving ThinkChunk assistant, tool, and user messages across last_user_idx never serves stale cache."""
+@_FAST_PATH_SKIP
+@pytest.mark.skipif(
+    not _has_json_schema_support(),
+    reason="response_format JSON schema requires mistral-common >= 1.13.0",
+)
+def test_v15_message_cache_json_schema_order_and_nan(tmp_path):
+    """Real ModelSettings(json_schema=...) preserves nested property order and NaN vs None."""
+    from mistral_common.protocol.instruct.request import ModelSettings
+
+    path = write_synthetic_v15_tekken(tmp_path, with_json_schema=True)
+    tok = MistralTokenizer.from_pretrained(str(path), enable_message_cache=True)
+
+    schema_ab = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+        "required": ["a", "b"],
+    }
+    schema_ba = {
+        "type": "object",
+        "properties": {"b": {"type": "integer"}, "a": {"type": "string"}},
+        "required": ["a", "b"],
+    }
+    schema_nan = {
+        "type": "object",
+        "properties": {"score": {"type": "number", "default": float("nan")}},
+    }
+    schema_none = {
+        "type": "object",
+        "properties": {"score": {"type": "number", "default": None}},
+    }
+    assert mistral_tokenizer_mod._tools_settings_digest(
+        None, ModelSettings(json_schema=schema_nan)
+    ) != mistral_tokenizer_mod._tools_settings_digest(None, ModelSettings(json_schema=schema_none))
+
+    msgs = [{"role": "user", "content": "Return JSON."}]
+    rf_ab = {"type": "json_schema", "json_schema": {"name": "pair", "schema": schema_ab}}
+    rf_ba = {"type": "json_schema", "json_schema": {"name": "pair", "schema": schema_ba}}
+    rf_nan = {"type": "json_schema", "json_schema": {"name": "score", "schema": schema_nan}}
+    rf_none = {"type": "json_schema", "json_schema": {"name": "score", "schema": schema_none}}
+
+    toks_ab = tok.render_chat(msgs, chat_template_kwargs={"response_format": rf_ab})
+    toks_ba = tok.render_chat(msgs, chat_template_kwargs={"response_format": rf_ba})
+    toks_nan = tok.render_chat(msgs, chat_template_kwargs={"response_format": rf_nan})
+    toks_none = tok.render_chat(msgs, chat_template_kwargs={"response_format": rf_none})
+
+    assert toks_ab == mistral_reference_chat_ids(tok, msgs, response_format=rf_ab)
+    assert toks_ba == mistral_reference_chat_ids(tok, msgs, response_format=rf_ba)
+    assert toks_nan == mistral_reference_chat_ids(tok, msgs, response_format=rf_nan)
+    assert toks_none == mistral_reference_chat_ids(tok, msgs, response_format=rf_none)
+    assert toks_ab != toks_ba
+    assert toks_nan != toks_none
+
+
+@_FAST_PATH_SKIP
+def test_v15_message_cache_multiturn_reuse(v15_tokenizer):
+    """Subsequent turns reuse earlier system, user-with-tools, assistant, and tool messages."""
     from mistral_common.protocol.instruct.chunk import ThinkChunk
-    from mistral_common.protocol.instruct.messages import AssistantMessage, ToolMessage, UserMessage
+    from mistral_common.protocol.instruct.messages import (
+        AssistantMessage,
+        SystemMessage,
+        ToolMessage,
+        UserMessage,
+    )
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
-    from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall
+    from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 
-    gm = v15_tokenizer._chat_encoder
-    it = gm.instruct_tokenizer
-    orig_encode_user = it.encode_user_message
-    orig_encode_tool = it.encode_tool_message
-    orig_encode_assistant = it.encode_assistant_message
+    # Instrument the base instruct encoders before _chat_encoder wraps them with the cache.
+    base_instruct = copy.copy(v15_tokenizer.instruct)
+    orig_user = base_instruct.encode_user_message
+    orig_tool = base_instruct.encode_tool_message
+    orig_assistant = base_instruct.encode_assistant_message
+    orig_system = base_instruct.encode_system_message
+    misses = {"system": [], "user": [], "tool": [], "assistant": []}
 
-    calls = {"user": [], "tool": [], "assistant": []}
+    def tracked_system(message):
+        misses["system"].append(message.content)
+        return orig_system(message)
 
-    def encode_user_message(
-        message,
-        available_tools,
-        is_last,
-        is_first,
-        system_prompt=None,
-        force_img_first=False,
-        settings=None,
-    ):
-        calls["user"].append((message.content, is_first, is_last))
-        toks, imgs, auds = orig_encode_user(
-            message,
-            available_tools,
-            is_last,
-            is_first,
-            system_prompt=system_prompt,
-            force_img_first=force_img_first,
-            settings=settings,
-        )
-        # Emit a distinct marker when is_last changes to verify user key includes is_last.
-        return ([*toks, 999001 if is_last else 999002], imgs, auds)
+    def tracked_user(message, available_tools, is_last, is_first, **kwargs):
+        misses["user"].append((message.content, is_first))
+        return orig_user(message, available_tools, is_last, is_first, **kwargs)
 
-    def encode_tool_message(message, is_before_last_user_message):
-        calls["tool"].append((message.tool_call_id, is_before_last_user_message))
-        toks, imgs, auds = orig_encode_tool(message, is_before_last_user_message)
-        return ([*toks, 999011 if is_before_last_user_message else 999012], imgs, auds)
+    def tracked_tool(message, is_before_last_user_message):
+        misses["tool"].append(message.content)
+        return orig_tool(message, is_before_last_user_message)
 
-    def encode_assistant_message(message, is_before_last_user_message):
-        calls["assistant"].append(is_before_last_user_message)
-        if is_before_last_user_message and isinstance(message.content, list):
-            # Simulate stripping ThinkChunks for assistant messages before the last user turn.
-            stripped = AssistantMessage(
-                content=[c for c in message.content if not isinstance(c, ThinkChunk)] or None,
-                tool_calls=message.tool_calls,
-                prefix=message.prefix,
-            )
-            return orig_encode_assistant(
-                message=stripped, is_before_last_user_message=is_before_last_user_message
-            )
-        return orig_encode_assistant(
+    def tracked_assistant(message, is_before_last_user_message):
+        misses["assistant"].append(message.content)
+        return orig_assistant(
             message=message, is_before_last_user_message=is_before_last_user_message
         )
 
-    it.encode_user_message = encode_user_message
-    it.encode_tool_message = encode_tool_message
-    it.encode_assistant_message = encode_assistant_message
+    base_instruct.encode_system_message = tracked_system
+    base_instruct.encode_user_message = tracked_user
+    base_instruct.encode_tool_message = tracked_tool
+    base_instruct.encode_assistant_message = tracked_assistant
+    mistral_tokenizer_mod._install_v15_message_cache(base_instruct, v15_tokenizer._msg_token_cache)
+    encoder = type(v15_tokenizer.mistral)(
+        base_instruct,
+        v15_tokenizer.mistral._chat_completion_request_validator,
+        v15_tokenizer.mistral._instruct_request_normalizer,
+    )
 
+    tools = [
+        Tool(
+            function=Function(
+                name="lookup",
+                parameters={"type": "object", "properties": {"id": {"type": "integer"}}},
+            )
+        )
+    ]
+    sys1 = SystemMessage(content="Be concise.")
     user1 = UserMessage(content="Find item 42.")
-    asst_think_tc = AssistantMessage(
+    asst1 = AssistantMessage(
         content=[ThinkChunk(thinking="Let me look up item 42.", closed=True)],
         tool_calls=[
-            ToolCall(
-                id="call_42",
-                function=FunctionCall(name="lookup", arguments='{"id": 42}'),
-            )
+            ToolCall(id="call_42", function=FunctionCall(name="lookup", arguments='{"id": 42}'))
         ],
     )
     tool1 = ToolMessage(tool_call_id="call_42", name="lookup", content='{"found": true}')
@@ -525,134 +642,177 @@ def test_fast_encode_chat_v15_multiturn_position_key_isolation(v15_tokenizer):
     asst2 = AssistantMessage(content="Item 42 was found.")
     user3 = UserMessage(content="Thanks!")
 
-    # Turn 1: user1 is last (is_last=True); asst_think_tc & tool1 are AFTER last_user_idx (False).
-    turn1 = ChatCompletionRequest(messages=[user1, asst_think_tc, tool1])
-    fast_t1 = v15_tokenizer._fast_encode_chat_v15(turn1)
-    ref_t1 = gm.encode_chat_completion(turn1).tokens
-    assert fast_t1 == ref_t1
-    assert it.BEGIN_THINK in fast_t1
+    # Turn 1 populates the cache for system, user1 (with tools), asst1, and tool1.
+    turn1 = ChatCompletionRequest(messages=[sys1, user1, asst1, tool1], tools=tools)
+    assert (
+        encoder.encode_chat_completion(turn1).tokens
+        == v15_tokenizer.mistral.encode_chat_completion(turn1).tokens
+    )
+    assert misses == {
+        "system": ["Be concise."],
+        "user": [("Find item 42.", True)],
+        "tool": ['{"found": true}'],
+        "assistant": [asst1.content],
+    }
 
-    # Turn 2: user2 becomes last_user_idx; user1 moves to is_last=False, while
-    # asst_think_tc and tool1 move from msg_idx > last_user_idx to msg_idx < last_user_idx!
-    calls["user"].clear()
-    calls["tool"].clear()
-    calls["assistant"].clear()
-    turn2 = ChatCompletionRequest(messages=[user1, asst_think_tc, tool1, user2])
-    fast_t2 = v15_tokenizer._fast_encode_chat_v15(turn2)
-    assert calls["user"] == [("Find item 42.", True, False), ("Now summarize it.", False, True)]
-    assert calls["tool"] == [("call_42", True)]
-    assert calls["assistant"] == [True]
-    ref_t2 = gm.encode_chat_completion(turn2).tokens
-    assert fast_t2 == ref_t2
-    # ThinkChunk was stripped in turn 2 because asst_think_tc moved before last_user_idx.
-    assert it.BEGIN_THINK not in fast_t2
+    # Turn 2 appends user2; all four prior messages hit the cache despite last_user_idx moving.
+    for bucket in misses.values():
+        bucket.clear()
+    turn2 = ChatCompletionRequest(messages=[sys1, user1, asst1, tool1, user2], tools=tools)
+    assert (
+        encoder.encode_chat_completion(turn2).tokens
+        == v15_tokenizer.mistral.encode_chat_completion(turn2).tokens
+    )
+    assert misses == {
+        "system": [],
+        "user": [("Now summarize it.", False)],
+        "tool": [],
+        "assistant": [],
+    }
 
-    # Turn 3: user1, asst_think_tc, and tool1 retain their historical positions and hit the cache.
-    calls["user"].clear()
-    calls["tool"].clear()
-    calls["assistant"].clear()
-    turn3 = ChatCompletionRequest(messages=[user1, asst_think_tc, tool1, user2, asst2, user3])
-    fast_t3 = v15_tokenizer._fast_encode_chat_v15(turn3)
-    assert calls["user"] == [("Now summarize it.", False, False), ("Thanks!", False, True)]
-    assert calls["tool"] == []
-    assert calls["assistant"] == [True]  # only asst2 encoded; asst_think_tc hit cache
-    ref_t3 = gm.encode_chat_completion(turn3).tokens
-    assert fast_t3 == ref_t3
+    # Turn 3 appends asst2 and user3; all five prior messages hit the cache.
+    for bucket in misses.values():
+        bucket.clear()
+    turn3 = ChatCompletionRequest(
+        messages=[sys1, user1, asst1, tool1, user2, asst2, user3], tools=tools
+    )
+    assert (
+        encoder.encode_chat_completion(turn3).tokens
+        == v15_tokenizer.mistral.encode_chat_completion(turn3).tokens
+    )
+    assert misses == {
+        "system": [],
+        "user": [("Thanks!", False)],
+        "tool": [],
+        "assistant": ["Item 42 was found."],
+    }
 
 
-def test_fast_encode_chat_v15_version_and_signature_gating(
-    v15_tekken_path, v15_tokenizer, monkeypatch
+@pytest.mark.parametrize(
+    ("raw_version", "expected"),
+    [
+        ("1.12.0", True),
+        ("1.13.1", True),
+        ("1.13.2", True),
+        ("1.11.2", False),
+        ("1.14.0.dev0", False),
+        ("1.14.0rc1", False),
+        ("1.14.0", False),
+        ("2.0.0rc1", False),
+        ("not a version", False),
+        (None, False),
+    ],
+)
+def test_is_supported_mistral_common_version_bounds(monkeypatch, raw_version, expected):
+    """Version gate accepts only verified 1.12-1.13 minor lines and rejects unknown versions."""
+
+    def fake_package_version(_pkg):
+        if raw_version is None:
+            raise PackageNotFoundError("mistral-common")
+        return raw_version
+
+    monkeypatch.setattr(mistral_tokenizer_mod, "package_version", fake_package_version)
+    assert mistral_tokenizer_mod._is_supported_mistral_common() is expected
+
+
+@pytest.mark.parametrize(
+    ("raw_version", "expected_log_token"),
+    [("1.14.0", "1.14.0"), (None, "unknown")],
+)
+def test_v15_fast_path_version_and_signature_gating(
+    v15_tekken_path, v15_tokenizer, monkeypatch, raw_version, expected_log_token
 ):
-    """Fast path cleanly falls back on unsupported mistral-common versions or changed signatures."""
-    from mistral_common.protocol.instruct.messages import UserMessage
-    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    """Unsupported mistral-common versions and changed signatures fall back cleanly."""
+    logs = []
+    monkeypatch.setattr(
+        mistral_tokenizer_mod.logger, "info_once", lambda msg, key: logs.append((key, msg))
+    )
 
-    # 1. Unsupported package versions (e.g. 2.0.0rc1 or 1.11.2) disable both fast paths cleanly.
-    for bad_ver in ("2.0.0rc1", "2.0.0", "1.11.2"):
-        monkeypatch.setattr(mistral_tokenizer_mod, "package_version", lambda _pkg: bad_ver)
-        gated = MistralTokenizer.from_pretrained(str(v15_tekken_path))
-        assert gated._render_ids_only is False
-        req = ChatCompletionRequest(messages=[UserMessage(content="Hello")])
-        assert gated._fast_encode_chat_v15(req) is None
-        assert gated.render_chat([{"role": "user", "content": "Hello"}]) == _reference_v15_tokens(
-            gated, [{"role": "user", "content": "Hello"}]
-        )
+    def fake_package_version(_pkg):
+        if raw_version is None:
+            raise PackageNotFoundError("mistral-common")
+        return raw_version
 
-    # 2. Required keyword-only arg added to an encoder method (e.g. media_encoding_policy in v2)
-    # causes signature check to return False and fall back instead of raising TypeError.
+    monkeypatch.setattr(mistral_tokenizer_mod, "package_version", fake_package_version)
+    gated = MistralTokenizer.from_pretrained(str(v15_tekken_path), enable_message_cache=True)
+    assert gated._render_ids_only is False
+    assert gated._supports_v15_cache is False
+    assert gated._chat_encoder is gated.grid_only_mistral
+    assert any(expected_log_token in msg for _, msg in logs)
+    assert gated.render_chat([{"role": "user", "content": "Hello"}]) == mistral_reference_chat_ids(
+        gated, [{"role": "user", "content": "Hello"}]
+    )
+
+    # Restore package_version and check signature gating when mistral-common is supported.
     monkeypatch.undo()
-    it = v15_tokenizer._chat_encoder.instruct_tokenizer
-    orig_encode_tool = it.encode_tool_message
+    if not mistral_tokenizer_mod._is_supported_mistral_common():
+        return
+    mutated = copy.copy(v15_tokenizer.instruct)
+    orig_encode_tool = mutated.encode_tool_message
 
     def encode_tool_v2_sig(message, is_before_last_user_message, *, media_encoding_policy):
         del media_encoding_policy
         return orig_encode_tool(message, is_before_last_user_message)
 
-    it.encode_tool_message = encode_tool_v2_sig
-    req = ChatCompletionRequest(messages=[UserMessage(content="Hello")])
-    assert v15_tokenizer._fast_encode_chat_v15(req) is None
+    mutated.encode_tool_message = encode_tool_v2_sig
+    assert mistral_tokenizer_mod._supports_v15_message_cache(mutated) is False
 
 
-def test_fast_encode_chat_v15_cache_eviction_and_accounting(v15_tokenizer, monkeypatch):
-    """Per-message cache enforces entry/token limits, rejects oversized entries, and keeps accounting exact."""
+@_FAST_PATH_SKIP
+def test_v15_message_cache_eviction_and_accounting(v15_tokenizer, monkeypatch):
+    """Per-message cache enforces entry and token bounds, skips oversized entries, and stays exact."""
+    cache = v15_tokenizer._msg_token_cache
 
     def _assert_accounting():
-        assert v15_tokenizer._msg_token_cache_tokens == sum(
-            len(v) for v in v15_tokenizer._msg_token_cache.values()
-        )
+        assert cache._tokens == sum(len(v) for v in cache._entries.values())
 
     m1 = [{"role": "user", "content": "alpha one"}]
     m2 = [{"role": "user", "content": "beta two"}]
     m3 = [{"role": "user", "content": "gamma three"}]
 
-    # 1. Entry-limit LRU eviction: promote m1 before inserting m3 so m2 is evicted.
+    # 1. Entry-limit LRU eviction: promote m1 before inserting m3 so cache evicts m2.
     monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_ENTRIES", 2)
     monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_TOKENS", 10_000)
     t1 = v15_tokenizer.render_chat(m1)
-    k1 = next(iter(v15_tokenizer._msg_token_cache))
+    k1 = next(iter(cache._entries))
     t2 = v15_tokenizer.render_chat(m2)
-    k2 = [k for k in v15_tokenizer._msg_token_cache if k != k1][0]
+    k2 = [k for k in cache._entries if k != k1][0]
     assert v15_tokenizer.render_chat(m1) == t1  # promote m1 to MRU
     t3 = v15_tokenizer.render_chat(m3)
-    assert len(v15_tokenizer._msg_token_cache) == 2
-    assert k1 in v15_tokenizer._msg_token_cache and k2 not in v15_tokenizer._msg_token_cache
+    assert len(cache._entries) == 2
+    assert k1 in cache._entries and k2 not in cache._entries
     _assert_accounting()
-    assert v15_tokenizer.render_chat(m2) == _reference_v15_tokens(v15_tokenizer, m2) == t2
+    assert v15_tokenizer.render_chat(m2) == mistral_reference_chat_ids(v15_tokenizer, m2) == t2
     _assert_accounting()
 
     # 2. Token-limit eviction: budget fits one message (minus BOS) but not two.
-    v15_tokenizer._msg_token_cache.clear()
-    v15_tokenizer._msg_token_cache_tokens = 0
+    cache.clear()
     msg_tok_len = len(t1) - 1
     monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_ENTRIES", 100)
     monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_TOKENS", msg_tok_len + 1)
     assert v15_tokenizer.render_chat(m1) == t1
     assert v15_tokenizer.render_chat(m3) == t3
-    assert len(v15_tokenizer._msg_token_cache) == 1
-    assert k1 not in v15_tokenizer._msg_token_cache
-    assert v15_tokenizer._msg_token_cache_tokens <= msg_tok_len + 1
+    assert len(cache._entries) == 1
+    assert k1 not in cache._entries
+    assert cache._tokens <= msg_tok_len + 1
     _assert_accounting()
-    assert v15_tokenizer.render_chat(m1) == _reference_v15_tokens(v15_tokenizer, m1)
+    assert v15_tokenizer.render_chat(m1) == mistral_reference_chat_ids(v15_tokenizer, m1)
     _assert_accounting()
 
-    # 3. Oversized single message is not cached and does not evict existing entries.
-    before_keys = list(v15_tokenizer._msg_token_cache)
-    before_tokens = v15_tokenizer._msg_token_cache_tokens
+    # 3. Cache skips an oversized single message and keeps existing entries intact.
+    before_keys = list(cache._entries)
+    before_tokens = cache._tokens
     m_big = [{"role": "user", "content": "oversized payload " * 20}]
-    assert v15_tokenizer.render_chat(m_big) == _reference_v15_tokens(v15_tokenizer, m_big)
-    assert list(v15_tokenizer._msg_token_cache) == before_keys
-    assert v15_tokenizer._msg_token_cache_tokens == before_tokens
+    assert v15_tokenizer.render_chat(m_big) == mistral_reference_chat_ids(v15_tokenizer, m_big)
+    assert list(cache._entries) == before_keys
+    assert cache._tokens == before_tokens
     _assert_accounting()
 
 
 def test_chat_tekken_handles_long_text_and_surrogates(v15_tokenizer):
-    """_chat_tekken matches Tekkenizer.encode bit-for-bit and _TekkenSegments enforces LRU limits."""
-    from types import SimpleNamespace
-
-    import numpy as np
-
+    """_chat_tekken matches Tekkenizer.encode bit-for-bit on long text and lone surrogates."""
     raw = v15_tokenizer.tokenizer
-    wrapped = mistral_tokenizer_mod._chat_tekken(raw, cache_segments=True)
+    wrapped = mistral_tokenizer_mod._chat_tekken(raw)
     long_text = "Tekken NumPy offset verification 巴黎 🙂 " * 20
     assert len(long_text) >= 256
     assert wrapped.encode(long_text, bos=False, eos=False) == raw.encode(
@@ -662,28 +822,3 @@ def test_chat_tekken_handles_long_text_and_surrogates(v15_tokenizer):
     assert wrapped.encode(surrogate_text, bos=False, eos=False) == raw.encode(
         surrogate_text, bos=False, eos=False
     )
-
-    # Entry-limit LRU eviction: accessing the older entry keeps it over the newer untouched one.
-    entry_cache = mistral_tokenizer_mod._TekkenSegments(
-        SimpleNamespace(min_chars=1, max_entries=2, max_total_chars=100)
-    )
-    entry_cache.put("aaa", np.array([1, 2]))
-    entry_cache.put("bbb", np.array([3, 4]))
-    cached_a = entry_cache.get("aaa")
-    assert cached_a is not None and not cached_a.flags.writeable
-    entry_cache.put("ccc", np.array([5, 6]))
-    assert list(entry_cache._entries) == ["aaa", "ccc"]
-    assert entry_cache.get("bbb") is None
-    assert entry_cache._chars == 6
-
-    # Character-limit LRU eviction independent of entry limit.
-    char_cache = mistral_tokenizer_mod._TekkenSegments(
-        SimpleNamespace(min_chars=1, max_entries=10, max_total_chars=6)
-    )
-    char_cache.put("aaaa", np.array([1]))
-    char_cache.put("bb", np.array([2]))
-    assert char_cache.get("aaaa") is not None
-    char_cache.put("cc", np.array([3]))
-    assert list(char_cache._entries) == ["aaaa", "cc"]
-    assert char_cache.get("bb") is None
-    assert char_cache._chars == 6

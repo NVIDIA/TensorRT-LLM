@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
 import copy
 import hashlib
 import inspect
 import json
 import threading
+from array import array
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -31,9 +32,19 @@ from tensorrt_llm.logger import logger
 if TYPE_CHECKING:
     import llguidance
     from mistral_common.guidance.grammar_factory import GrammarFactory
+    from mistral_common.protocol.instruct.chunk import ContentChunk
+    from mistral_common.protocol.instruct.messages import (
+        AssistantMessage,
+        SystemMessage,
+        ToolMessage,
+        UserMessage,
+    )
+    from mistral_common.protocol.instruct.request import ModelSettings
+    from mistral_common.protocol.instruct.tool_calls import Tool, ToolCall
+    from mistral_common.tokens.tokenizers.audio import Audio
+    from mistral_common.tokens.tokenizers.base import Tokenizer
+    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer as MistralCommonTokenizer
-
-    from tensorrt_llm.inputs.prefix_token_cache import PrefixTokenCacheConfig
 
 
 class _ImageGridEncoder(ImageEncoder):
@@ -61,16 +72,10 @@ _CHAT_KWARGS = frozenset(("continue_final_message", "reasoning_effort", "respons
 # takes a blank image of the loaded image's size there.
 _IMAGE_SLOT = "trtllm-loaded-image"
 
-_MIN_FAST_V15_MISTRAL_COMMON = Version("1.12.0")
-_V15_FAST_CHAT_METHODS = (
-    "start",
-    "validate_messages",
-    "find_first_last_user",
-    "encode_user_message",
-    "encode_tool_message",
-    "encode_assistant_message",
-    "encode_system_message",
-)
+_MIN_FAST_MISTRAL_COMMON = Version("1.12.0")
+_MAX_FAST_MISTRAL_COMMON_MINOR = (1, 13)
+# These limits bound stored int32 token IDs only (~31 MiB at 8M tokens).
+# Keys and OrderedDict nodes add roughly 440 bytes per entry (~7 MiB at 16,384 entries).
 _MSG_TOKEN_CACHE_MAX_ENTRIES = 16384
 _MSG_TOKEN_CACHE_MAX_TOKENS = 8_000_000
 
@@ -78,74 +83,25 @@ _MSG_TOKEN_CACHE_MAX_TOKENS = 8_000_000
 def _omit_prompt_text(
     tokens: list[int], special_token_policy: SpecialTokenPolicy = SpecialTokenPolicy.IGNORE
 ) -> str:
-    """Private chat encoder consumes IDs only, skipping full-prompt text decode."""
+    """Return an empty string so the IDs-only chat encoder skips full-prompt text decoding."""
     del tokens, special_token_policy
     return ""
 
 
-class _TekkenSegments:
-    """Thread-safe LRU cache for whole Tekken BPE segment encodings."""
-
-    def __init__(self, config: "PrefixTokenCacheConfig"):
-        self.config = config
-        self._entries: OrderedDict[str, np.ndarray] = OrderedDict()
-        self._chars = 0
-        self._lock = threading.Lock()
-
-    def get(self, text: str) -> Optional[np.ndarray]:
-        with self._lock:
-            codes = self._entries.get(text)
-            if codes is not None:
-                self._entries.move_to_end(text)
-            return codes
-
-    def put(self, text: str, codes: np.ndarray) -> None:
-        codes.flags.writeable = False
-        with self._lock:
-            if text in self._entries:
-                self._entries.move_to_end(text)
-                return
-            self._entries[text] = codes
-            self._chars += len(text)
-            while (
-                self._chars > self.config.max_total_chars
-                or len(self._entries) > self.config.max_entries
-            ):
-                oldest, _ = self._entries.popitem(last=False)
-                self._chars -= len(oldest)
-
-
-def _chat_tekken(tokenizer: Tekkenizer, *, cache_segments: bool = False) -> Tekkenizer:
-    """Apply regular-token offset in NumPy and optionally cache long BPE text segments."""
+def _chat_tekken(tokenizer: Tekkenizer) -> Tekkenizer:
+    """Apply the Tekken regular-token offset in NumPy for long non-special-token strings."""
     encode_array = getattr(tokenizer._model, "encode_to_numpy", None)
     if encode_array is None:
         return tokenizer
     offset = tokenizer.num_special_tokens
-    cache: Optional[_TekkenSegments] = None
-    if cache_segments:
-        from tensorrt_llm.inputs.prefix_token_cache import PrefixTokenCacheConfig
-
-        cache = _TekkenSegments(PrefixTokenCacheConfig.from_env())
 
     def encode(s: str, bos: bool, eos: bool) -> list[int]:
         if len(s) < 256 or bos or eos:
             return tokenizer.encode(s, bos=bos, eos=eos)
-        target = cache
-        if (
-            target is not None
-            and not target.config.min_chars <= len(s) <= target.config.max_total_chars
-        ):
-            target = None
-        if target is not None:
-            cached = target.get(s)
-            if cached is not None:
-                return cached.tolist()
         try:
             codes = encode_array(s) + offset
         except UnicodeEncodeError:
             return tokenizer.encode(s, bos=bos, eos=eos)
-        if target is not None:
-            target.put(s, codes)
         return codes.tolist()
 
     private = copy.copy(tokenizer)
@@ -153,24 +109,42 @@ def _chat_tekken(tokenizer: Tekkenizer, *, cache_segments: bool = False) -> Tekk
     return private
 
 
-def _is_supported_v15_mistral_common() -> bool:
-    """Return True when installed mistral-common is a compatible 1.x release (>= 1.12.0)."""
+def _installed_mistral_common() -> Optional[Version]:
+    """Return the installed ``mistral-common`` version, or ``None`` if unavailable."""
     try:
-        installed = Version(package_version("mistral-common"))
+        return Version(package_version("mistral-common"))
     except (PackageNotFoundError, InvalidVersion):
-        return False
-    return installed.major == 1 and installed >= _MIN_FAST_V15_MISTRAL_COMMON
+        return None
 
 
-def _supports_ids_only_chat_encoder(mistral: Any, tokenizer: Any) -> bool:
-    """Return True when ``mistral`` matches the private IDs-only chat encoder contract."""
-    if not _is_supported_v15_mistral_common() or not isinstance(tokenizer, Tekkenizer):
+def _is_supported_mistral_common(installed: Optional[Version] = None) -> bool:
+    """Return True when ``mistral-common`` falls within the verified 1.12-1.13 minor lines.
+
+    A new minor line must pass the chat parity tests before raising
+    ``_MAX_FAST_MISTRAL_COMMON_MINOR``.
+    """
+    version = _installed_mistral_common() if installed is None else installed
+    return (
+        version is not None
+        and version >= _MIN_FAST_MISTRAL_COMMON
+        and version.release[:2] <= _MAX_FAST_MISTRAL_COMMON_MINOR
+    )
+
+
+def _supports_ids_only_chat_encoder(
+    mistral: "MistralCommonTokenizer",
+    tokenizer: "Tokenizer",
+    *,
+    installed: Optional[Version] = None,
+) -> bool:
+    """Return True when ``mistral`` matches the private IDs-only Tekken chat encoder contract."""
+    if not _is_supported_mistral_common(installed) or not isinstance(tokenizer, Tekkenizer):
         return False
-    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV15
+    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
 
     instruct = getattr(mistral, "instruct_tokenizer", None)
     if (
-        not isinstance(instruct, InstructTokenizerV15)
+        not isinstance(instruct, InstructTokenizerBase)
         or not hasattr(mistral, "_chat_completion_request_validator")
         or not hasattr(mistral, "_instruct_request_normalizer")
         or not hasattr(tokenizer, "_model")
@@ -186,23 +160,24 @@ def _supports_ids_only_chat_encoder(mistral: Any, tokenizer: Any) -> bool:
     return True
 
 
-def _supports_fast_v15_chat(instruct: Any) -> bool:
-    """Return True when ``instruct`` matches the V15 per-message encoding signatures."""
-    if not _is_supported_v15_mistral_common():
+def _supports_v15_message_cache(
+    instruct: "InstructTokenizerBase",
+    *,
+    installed: Optional[Version] = None,
+) -> bool:
+    """Return True when ``instruct`` matches the V15 per-message cache contract."""
+    if not _is_supported_mistral_common(installed):
         return False
     from mistral_common.tokens.tokenizers.base import UserMessagePosition
     from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV15
 
     if (
-        not isinstance(instruct, InstructTokenizerV15)
+        type(instruct) is not InstructTokenizerV15
         or getattr(instruct, "_message_position_to_encode_tools_settings", None)
         != UserMessagePosition.first
     ):
         return False
     try:
-        inspect.signature(instruct.start).bind()
-        inspect.signature(instruct.validate_messages).bind([])
-        inspect.signature(instruct.find_first_last_user).bind(None)
         inspect.signature(instruct.encode_user_message).bind(
             None,
             None,
@@ -222,79 +197,248 @@ def _supports_fast_v15_chat(instruct: Any) -> bool:
     return True
 
 
-def _content_digest(content: Any) -> Optional[bytes]:
-    """Return a length-prefixed digest for text/thinking message content, or None if unsupported."""
+def _hash_field(hasher: "hashlib._Hash", tag: bytes, text: str) -> None:
+    """Feed a tagged, length-prefixed UTF-8 string into ``hasher``."""
+    raw = text.encode("utf-8", errors="surrogatepass")
+    hasher.update(tag)
+    hasher.update(len(raw).to_bytes(8, "little"))
+    hasher.update(raw)
+
+
+def _content_digest(content: Optional[Union[str, Sequence["ContentChunk"]]]) -> Optional[bytes]:
+    """Return a length-prefixed digest for text or thinking content, or ``None`` if unsupported."""
     from mistral_common.protocol.instruct.chunk import TextChunk, ThinkChunk
 
     if content is None:
         return b"N"
     h = hashlib.blake2b(digest_size=16)
     if isinstance(content, str):
-        h.update(b"S")
-        raw = content.encode("utf-8", errors="surrogatepass")
-        h.update(len(raw).to_bytes(8, "little"))
-        h.update(raw)
+        _hash_field(h, b"S", content)
         return h.digest()
     if isinstance(content, list):
         h.update(b"L")
         for chunk in content:
             if isinstance(chunk, TextChunk):
-                raw = chunk.text.encode("utf-8", errors="surrogatepass")
-                h.update(b"T")
-                h.update(len(raw).to_bytes(8, "little"))
-                h.update(raw)
+                _hash_field(h, b"T", chunk.text)
             elif isinstance(chunk, ThinkChunk):
-                raw = chunk.thinking.encode("utf-8", errors="surrogatepass")
-                h.update(b"K1" if chunk.closed else b"K0")
-                h.update(len(raw).to_bytes(8, "little"))
-                h.update(raw)
+                _hash_field(h, b"K1" if chunk.closed else b"K0", chunk.thinking)
             else:
                 return None
         return h.digest()
     return None
 
 
-def _tool_calls_digest(tool_calls: Optional[list[Any]]) -> bytes:
-    """Return a length-prefixed digest for assistant tool calls."""
+def _tool_calls_digest(tool_calls: Optional[Sequence["ToolCall"]]) -> bytes:
+    """Return a length-prefixed digest over encoded assistant tool-call fields."""
     if not tool_calls:
         return b""
     h = hashlib.blake2b(digest_size=16)
     for tc in tool_calls:
-        for field in (tc.id, tc.type, tc.function.name, tc.function.arguments):
+        for field in (tc.function.name, tc.function.arguments):
             if field is None:
                 h.update(b"N")
             else:
-                raw = str(field).encode("utf-8", errors="surrogatepass")
-                h.update(b"S")
-                h.update(len(raw).to_bytes(8, "little"))
-                h.update(raw)
+                _hash_field(h, b"S", str(field))
     return h.digest()
 
 
-def _tools_settings_digest(instruct_request: Any) -> bytes:
-    """Return a digest over available tools and top-level-sorted model settings."""
+def _tools_settings_digest(
+    available_tools: Optional[Sequence["Tool"]],
+    settings: "ModelSettings",
+) -> Optional[bytes]:
+    """Return a digest over Python-mode tool dumps and top-level-sorted model settings."""
     from mistral_common.protocol.instruct.request import ModelSettings
 
     h = hashlib.blake2b(digest_size=16)
-    if instruct_request.available_tools:
-        tools_dump = json.dumps(
-            [tool.model_dump(mode="json") for tool in instruct_request.available_tools],
-            ensure_ascii=False,
-        ).encode("utf-8", errors="surrogatepass")
-        h.update(b"T")
-        h.update(len(tools_dump).to_bytes(8, "little"))
-        h.update(tools_dump)
-    if instruct_request.settings != ModelSettings.none():
-        dumped = instruct_request.settings.model_dump(mode="json", exclude_none=True)
-        # Sort only top-level setting names to preserve nested JSON schema property order.
-        ordered = {k: dumped[k] for k in sorted(dumped)}
-        settings_dump = json.dumps(ordered, ensure_ascii=False).encode(
-            "utf-8", errors="surrogatepass"
-        )
-        h.update(b"M")
-        h.update(len(settings_dump).to_bytes(8, "little"))
-        h.update(settings_dump)
+    try:
+        if available_tools:
+            tools_dump = json.dumps(
+                [tool.model_dump() for tool in available_tools],
+                ensure_ascii=False,
+            )
+            _hash_field(h, b"T", tools_dump)
+        if settings != ModelSettings.none():
+            dumped = settings.model_dump(exclude_none=True)
+            # Sort only top-level setting names to preserve nested JSON schema property order.
+            ordered = {k: dumped[k] for k in sorted(dumped)}
+            settings_dump = json.dumps(ordered, ensure_ascii=False)
+            _hash_field(h, b"M", settings_dump)
+    except TypeError:
+        return None
     return h.digest()
+
+
+class _MessageTokenCache:
+    """Thread-safe LRU cache that stores per-message token IDs as compact int32 arrays."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[tuple[object, ...], array] = OrderedDict()
+        self._tokens: int = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[object, ...]) -> Optional[list[int]]:
+        with self._lock:
+            toks = self._entries.get(key)
+            if toks is not None:
+                self._entries.move_to_end(key)
+        return None if toks is None else toks.tolist()
+
+    def put(self, key: tuple[object, ...], raw_tokens: list[int]) -> None:
+        if len(raw_tokens) > _MSG_TOKEN_CACHE_MAX_TOKENS:
+            return
+        packed = array("i", raw_tokens)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return
+            self._entries[key] = packed
+            self._tokens += len(packed)
+            while (
+                len(self._entries) > _MSG_TOKEN_CACHE_MAX_ENTRIES
+                or self._tokens > _MSG_TOKEN_CACHE_MAX_TOKENS
+            ) and len(self._entries) > 1:
+                _, evicted = self._entries.popitem(last=False)
+                self._tokens -= len(evicted)
+
+    def get_or_encode(
+        self,
+        key: tuple[object, ...],
+        encode: Callable[[], list[int]],
+    ) -> list[int]:
+        cached = self.get(key)
+        if cached is not None:
+            return cached
+        raw_tokens = encode()
+        self.put(key, raw_tokens)
+        return raw_tokens
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._tokens = 0
+
+
+def _install_v15_message_cache(
+    instruct: "InstructTokenizerBase",
+    cache: _MessageTokenCache,
+) -> None:
+    """Wrap the four V15 per-message encoders on a private instruct copy with ``cache``."""
+    from mistral_common.protocol.instruct.request import ModelSettings
+
+    orig_user = instruct.encode_user_message
+    orig_tool = instruct.encode_tool_message
+    orig_assistant = instruct.encode_assistant_message
+    orig_system = instruct.encode_system_message
+
+    def encode_user_message(
+        message: "UserMessage",
+        available_tools: Optional[list["Tool"]],
+        is_last: bool,
+        is_first: bool,
+        system_prompt: Optional[str] = None,
+        force_img_first: bool = False,
+        settings: Optional["ModelSettings"] = None,
+    ) -> tuple[list[int], list[np.ndarray], list["Audio"]]:
+        resolved_settings = ModelSettings.none() if settings is None else settings
+        if system_prompt is not None:
+            return orig_user(
+                message,
+                available_tools,
+                is_last,
+                is_first,
+                system_prompt=system_prompt,
+                force_img_first=force_img_first,
+                settings=resolved_settings,
+            )
+        cd = _content_digest(message.content)
+        if cd is None:
+            return orig_user(
+                message,
+                available_tools,
+                is_last,
+                is_first,
+                system_prompt=None,
+                force_img_first=force_img_first,
+                settings=resolved_settings,
+            )
+        ts_digest = _tools_settings_digest(available_tools, resolved_settings) if is_first else b""
+        if ts_digest is None:
+            return orig_user(
+                message,
+                available_tools,
+                is_last,
+                is_first,
+                system_prompt=None,
+                force_img_first=force_img_first,
+                settings=resolved_settings,
+            )
+        key: tuple[object, ...] = ("u", True, cd, ts_digest) if is_first else ("u", False, cd)
+        tokens = cache.get_or_encode(
+            key,
+            lambda: orig_user(
+                message,
+                available_tools,
+                is_last,
+                is_first,
+                system_prompt=None,
+                force_img_first=force_img_first,
+                settings=resolved_settings,
+            )[0],
+        )
+        return tokens, [], []
+
+    def encode_tool_message(
+        message: "ToolMessage", is_before_last_user_message: bool
+    ) -> tuple[list[int], list[np.ndarray], list["Audio"]]:
+        cd = None if message.tool_call_id is None else _content_digest(message.content)
+        if cd is None:
+            return orig_tool(message, is_before_last_user_message)
+        tokens = cache.get_or_encode(
+            ("t", cd),
+            lambda: orig_tool(message, is_before_last_user_message)[0],
+        )
+        return tokens, [], []
+
+    def encode_assistant_message(
+        message: "AssistantMessage", is_before_last_user_message: bool
+    ) -> list[int]:
+        if (not message.content and not message.tool_calls) or (
+            message.tool_calls and any(not tc.id or tc.id == "null" for tc in message.tool_calls)
+        ):
+            return orig_assistant(
+                message=message, is_before_last_user_message=is_before_last_user_message
+            )
+        cd = _content_digest(message.content)
+        if cd is None:
+            return orig_assistant(
+                message=message, is_before_last_user_message=is_before_last_user_message
+            )
+        key: tuple[object, ...] = (
+            "a",
+            cd,
+            _tool_calls_digest(message.tool_calls),
+            bool(message.prefix),
+        )
+        return cache.get_or_encode(
+            key,
+            lambda: orig_assistant(
+                message=message, is_before_last_user_message=is_before_last_user_message
+            ),
+        )
+
+    def encode_system_message(
+        message: "SystemMessage",
+    ) -> tuple[list[int], list["Audio"]]:
+        cd = _content_digest(message.content)
+        if cd is None:
+            return orig_system(message)
+        tokens = cache.get_or_encode(("s", cd), lambda: orig_system(message)[0])
+        return tokens, []
+
+    instruct.encode_user_message = encode_user_message
+    instruct.encode_tool_message = encode_tool_message
+    instruct.encode_assistant_message = encode_assistant_message
+    instruct.encode_system_message = encode_system_message
 
 
 def _response_format(response_format: Any) -> Optional[Any]:
@@ -382,10 +526,13 @@ class MistralTokenizer(TransformersTokenizer):
     # llguidance_tokenizer.
     describes_grammar_vocabulary = True
     _render_ids_only: bool = False
-    _fast_render_chat: bool = True
-    cache_chat_segments: bool = False
+    enable_message_cache: bool = False
 
-    def __init__(self, tokenizer: "TransformersMistralTokenizer"):
+    def __init__(
+        self,
+        tokenizer: "TransformersMistralTokenizer",
+        enable_message_cache: bool = False,
+    ) -> None:
         self.transformers_tokenizer = tokenizer
         self.mistral = tokenizer.tokenizer
         self.instruct = self.mistral.instruct_tokenizer
@@ -423,26 +570,41 @@ class MistralTokenizer(TransformersTokenizer):
         self._encoding_identity: Optional[dict] = None
         self._grid_only_mistral: Optional["MistralCommonTokenizer"] = None
         self._grammar_factory_and_template: Optional[tuple["GrammarFactory", str]] = None
-        self._msg_token_cache: OrderedDict[tuple[Any, ...], tuple[int, ...]] = OrderedDict()
-        self._msg_token_cache_tokens: int = 0
-        self._msg_token_cache_lock = threading.Lock()
+        self.enable_message_cache = bool(enable_message_cache)
+        self._msg_token_cache = _MessageTokenCache()
         self._chat_encoder_lock = threading.Lock()
-        self._cached_chat_encoder: Optional[tuple[Any, bool, "MistralCommonTokenizer"]] = None
-        self._fast_v15_compat_cache: Optional[tuple[Any, bool]] = None
-        self._render_ids_only = (
-            self.is_tekken
-            and self.version == 15
-            and _supports_ids_only_chat_encoder(self.mistral, self.tokenizer)
+        self._cached_chat_encoder: Optional[
+            tuple["MistralCommonTokenizer", bool, "MistralCommonTokenizer"]
+        ] = None
+        installed = _installed_mistral_common()
+        self._render_ids_only = self.is_tekken and _supports_ids_only_chat_encoder(
+            self.mistral, self.tokenizer, installed=installed
         )
-        self._fast_render_chat = True
-        self.cache_chat_segments = False
+        self._supports_v15_cache = self._render_ids_only and _supports_v15_message_cache(
+            self.instruct, installed=installed
+        )
+        if self.is_tekken and not self._render_ids_only:
+            version_str = str(installed) if installed is not None else "unknown"
+            logger.info_once(
+                f"Fast Tekken chat encoder is disabled for mistral-common {version_str}; "
+                "using standard mistral-common rendering.",
+                key="mistral_fast_chat_encoder_fallback",
+            )
+        elif self.enable_message_cache and not self._supports_v15_cache:
+            version_str = str(installed) if installed is not None else "unknown"
+            logger.info_once(
+                f"Mistral per-message token cache requires a v15 Tekken tokenizer on "
+                f"mistral-common 1.12-1.13 (got v{self.version}, tekken={self.is_tekken}, "
+                f"mistral-common={version_str}); rendering without message cache.",
+                key="mistral_v15_message_cache_fallback",
+            )
 
     def __reduce__(self):
         # TransformersTokenizer.__reduce__ would rebuild a TransformersTokenizer
         # around ``self.tokenizer``, which here is the raw mistral-common
         # tokenizer. Rebuild this class from the transformers wrapper instead;
         # mistral-common pickles the tokenizer by the path of its file.
-        return (self.__class__, (self.transformers_tokenizer,))
+        return (self.__class__, (self.transformers_tokenizer, self.enable_message_cache))
 
     @property
     def encoding_identity(self) -> Optional[dict]:
@@ -492,43 +654,35 @@ class MistralTokenizer(TransformersTokenizer):
 
     @property
     def _chat_encoder(self) -> "MistralCommonTokenizer":
+        """Private IDs-only Tekken encoder whose ``decode`` and ``Tokenized.text`` return ``""``.
+
+        When ``enable_message_cache`` is enabled on a supported V15 Tekken tokenizer,
+        this property wraps the four per-message encoders with ``self._msg_token_cache``.
+        """
         grid = self.grid_only_mistral
         if not self._render_ids_only:
             return grid
-        cache_segments = bool(self.cache_chat_segments)
-        cached = getattr(self, "_cached_chat_encoder", None)
-        if cached is not None and cached[0] is grid and cached[1] == cache_segments:
+        use_cache = bool(self.enable_message_cache) and self._supports_v15_cache
+        cached = self._cached_chat_encoder
+        if cached is not None and cached[0] is grid and cached[1] == use_cache:
             return cached[2]
-        lock = getattr(self, "_chat_encoder_lock", None)
-        with lock if lock is not None else contextlib.nullcontext():
-            cached = getattr(self, "_cached_chat_encoder", None)
-            if cached is not None and cached[0] is grid and cached[1] == cache_segments:
+        with self._chat_encoder_lock:
+            cached = self._cached_chat_encoder
+            if cached is not None and cached[0] is grid and cached[1] == use_cache:
                 return cached[2]
             instruct = copy.copy(grid.instruct_tokenizer)
             instruct.decode = _omit_prompt_text
-            if isinstance(self.tokenizer, Tekkenizer):
-                instruct.tokenizer = _chat_tekken(
-                    self.tokenizer,
-                    cache_segments=cache_segments,
-                )
+            assert isinstance(self.tokenizer, Tekkenizer)
+            instruct.tokenizer = _chat_tekken(self.tokenizer)
+            if use_cache:
+                _install_v15_message_cache(instruct, self._msg_token_cache)
             encoder = type(grid)(
-                instruct, grid._chat_completion_request_validator, grid._instruct_request_normalizer
+                instruct,
+                grid._chat_completion_request_validator,
+                grid._instruct_request_normalizer,
             )
-            self._cached_chat_encoder = (grid, cache_segments, encoder)
+            self._cached_chat_encoder = (grid, use_cache, encoder)
             return encoder
-
-    def _check_fast_v15_compat(self, instruct: Any) -> bool:
-        sig_key = (
-            id(instruct),
-            type(instruct),
-            tuple(instruct.__dict__.get(name) for name in _V15_FAST_CHAT_METHODS),
-        )
-        cached = getattr(self, "_fast_v15_compat_cache", None)
-        if cached is not None and cached[0] == sig_key:
-            return cached[1]
-        supported = _supports_fast_v15_chat(instruct)
-        self._fast_v15_compat_cache = (sig_key, supported)
-        return supported
 
     def _get_special_tokens(self, all_special_ids: list[int]) -> list[str]:
         from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
@@ -553,12 +707,18 @@ class MistralTokenizer(TransformersTokenizer):
         return self._special_token_ids
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_dir: str, **kwargs):
+    def from_pretrained(
+        cls,
+        pretrained_model_dir: str,
+        *,
+        enable_message_cache: bool = False,
+        **kwargs,
+    ) -> "MistralTokenizer":
         if Path(pretrained_model_dir).is_file():
             tokenizer = TransformersMistralTokenizer(tokenizer_path=pretrained_model_dir)
         else:
             tokenizer = TransformersMistralTokenizer.from_pretrained(pretrained_model_dir)
-        return cls(tokenizer)
+        return cls(tokenizer, enable_message_cache=enable_message_cache)
 
     def xgrammar_tokenizer_info(self) -> dict:
         """The vocabulary xgrammar matches grammars against, for a Tekken tokenizer.
@@ -1032,152 +1192,7 @@ class MistralTokenizer(TransformersTokenizer):
             message.content = chunks
         if filled != len(image_sizes):
             raise ValueError(f"The chat has {filled} image slots for {len(image_sizes)} images.")
-        if num_slots == 0 and self._fast_render_chat:
-            fast_tokens = self._fast_encode_chat_v15(request)
-            if fast_tokens is not None:
-                return fast_tokens
         return self._chat_encoder.encode_chat_completion(request).tokens
-
-    def _fast_encode_chat_v15(self, request: Any) -> Optional[list[int]]:
-        """Bit-exact InstructTokenizerV15 chat encoder with per-message LRU cache."""
-        if getattr(request, "truncate_for_context_length", False):
-            return None
-        gm = self._chat_encoder
-        it = getattr(gm, "instruct_tokenizer", None)
-        if it is None or not self._check_fast_v15_compat(it):
-            return None
-        from mistral_common.protocol.instruct.messages import (
-            AssistantMessage,
-            SystemMessage,
-            ToolMessage,
-            UserMessage,
-        )
-
-        validated_request = gm._chat_completion_request_validator.validate_request(request)
-        instruct_request = gm._instruct_request_normalizer.from_chat_completion_request(
-            validated_request
-        )
-        if getattr(instruct_request, "truncate_at_max_tokens", None) is not None:
-            return None
-        if instruct_request.system_prompt is not None:
-            return None
-        it.validate_messages(instruct_request.messages)
-
-        first_user_idx, last_user_idx = it.find_first_last_user(instruct_request)
-        tools_settings_digest = (
-            _tools_settings_digest(instruct_request) if first_user_idx >= 0 else None
-        )
-
-        cache = self._msg_token_cache
-        lock = self._msg_token_cache_lock
-
-        def _cache_get(cache_key: tuple[Any, ...]) -> Optional[tuple[int, ...]]:
-            with lock:
-                toks = cache.get(cache_key)
-                if toks is not None:
-                    cache.move_to_end(cache_key)
-                return toks
-
-        def _cache_put(cache_key: tuple[Any, ...], msg_tokens: tuple[int, ...]) -> None:
-            if len(msg_tokens) > _MSG_TOKEN_CACHE_MAX_TOKENS:
-                return
-            with lock:
-                if cache_key in cache:
-                    cache.move_to_end(cache_key)
-                    return
-                cache[cache_key] = msg_tokens
-                self._msg_token_cache_tokens += len(msg_tokens)
-                while (
-                    len(cache) > _MSG_TOKEN_CACHE_MAX_ENTRIES
-                    or self._msg_token_cache_tokens > _MSG_TOKEN_CACHE_MAX_TOKENS
-                ) and len(cache) > 1:
-                    _, evicted = cache.popitem(last=False)
-                    self._msg_token_cache_tokens -= len(evicted)
-
-        parts: list[tuple[int, ...]] = []
-        for msg_idx, msg in enumerate(instruct_request.messages):
-            if isinstance(msg, UserMessage):
-                cd = _content_digest(msg.content)
-                if cd is None:
-                    return None
-                is_first = msg_idx == first_user_idx
-                is_last = msg_idx == last_user_idx
-                key: tuple[Any, ...] = (
-                    ("u", True, is_last, cd, tools_settings_digest)
-                    if is_first
-                    else ("u", False, is_last, cd)
-                )
-                toks = _cache_get(key)
-                if toks is None:
-                    raw_toks, imgs, auds = it.encode_user_message(
-                        msg,
-                        instruct_request.available_tools,
-                        is_last,
-                        is_first,
-                        system_prompt=None,
-                        force_img_first=True,
-                        settings=instruct_request.settings,
-                    )
-                    if imgs or auds:
-                        return None
-                    toks = tuple(raw_toks)
-                    _cache_put(key, toks)
-            elif isinstance(msg, ToolMessage):
-                cd = _content_digest(msg.content)
-                if cd is None:
-                    return None
-                is_before_last_user = msg_idx < last_user_idx
-                key = ("t", msg.tool_call_id, msg.name, is_before_last_user, cd)
-                toks = _cache_get(key)
-                if toks is None:
-                    raw_toks, imgs, auds = it.encode_tool_message(msg, is_before_last_user)
-                    if imgs or auds:
-                        return None
-                    toks = tuple(raw_toks)
-                    _cache_put(key, toks)
-            elif isinstance(msg, AssistantMessage):
-                cd = _content_digest(msg.content)
-                if cd is None:
-                    return None
-                is_before_last_user = msg_idx < last_user_idx
-                key = (
-                    "a",
-                    cd,
-                    _tool_calls_digest(msg.tool_calls),
-                    bool(msg.prefix),
-                    is_before_last_user,
-                )
-                toks = _cache_get(key)
-                if toks is None:
-                    raw_toks = it.encode_assistant_message(
-                        message=msg, is_before_last_user_message=is_before_last_user
-                    )
-                    if msg.prefix:
-                        assert msg_idx == len(instruct_request.messages) - 1
-                    toks = tuple(raw_toks)
-                    _cache_put(key, toks)
-                elif msg.prefix:
-                    assert msg_idx == len(instruct_request.messages) - 1
-            elif isinstance(msg, SystemMessage):
-                cd = _content_digest(msg.content)
-                if cd is None:
-                    return None
-                key = ("s", cd)
-                toks = _cache_get(key)
-                if toks is None:
-                    raw_toks, auds = it.encode_system_message(msg)
-                    if auds:
-                        return None
-                    toks = tuple(raw_toks)
-                    _cache_put(key, toks)
-            else:
-                return None
-            parts.append(toks)
-
-        tokens = list(it.start())
-        for part in parts:
-            tokens.extend(part)
-        return tokens
 
     def apply_chat_template(
         self, conversation: Union[list[dict[str, str]], list[list[dict[str, str]]]], *args, **kwargs

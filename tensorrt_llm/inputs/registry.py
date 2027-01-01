@@ -1884,9 +1884,10 @@ def create_input_processor(
         trust_remote_code: Whether Hugging Face config/processor loading may run
             model-provided Python code.
         enable_tokenization_cache: Whether the ``DefaultInputProcessor`` caches
-            the tokenization of recent prompts. Ignored for model-specific
-            (multimodal) input processors unless they set
-            ``supports_tokenization_cache``.
+            the tokenization of recent prompts. Model-specific input processors
+            ignore this option unless they set ``supports_tokenization_cache``.
+            Mistral-native checkpoints pass this option to ``MistralTokenizer``
+            for per-message v15 chat caching.
         prompt_token_cache_config: Node-shared prompt token cache, passed to
             input processors that set ``supports_prompt_token_cache``.
         **kwargs: Additional arguments passed to input processor constructors
@@ -1921,11 +1922,13 @@ def create_input_processor(
         if prompt_token_cache_config is not None:
             _warn_prompt_token_cache_ignored(
                 MistralNativeInputProcessor.__name__)
-        return MistralNativeInputProcessor(model_path_or_dir,
-                                           config,
-                                           tokenizer,
-                                           trust_remote_code=trust_remote_code,
-                                           **kwargs)
+        return MistralNativeInputProcessor(
+            model_path_or_dir,
+            config,
+            tokenizer,
+            trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
+            **kwargs)
     else:
         logger.debug(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")

@@ -62,7 +62,81 @@ def write_hf_tokenizer(directory: Path) -> None:
     )
 
 
-def load_tekken(source: str):
+def write_synthetic_v15_tekken(
+    directory: Path, *, with_json_schema: bool = False, with_image: bool = False
+) -> Path:
+    """Write a synthetic v15 Tekken file built from mistral-common's bundled vocabulary."""
+    from mistral_common.tokens.tokenizers.base import SpecialTokens
+    from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+
+    data = json.loads(bundled_tekken_file().read_text())
+    if not with_image:
+        data.pop("image", None)
+    data["config"]["version"] = "v15"
+    special_tokens = [dict(tok) for tok in Tekkenizer.DEPRECATED_SPECIAL_TOKENS]
+    existing = {tok["token_str"] for tok in special_tokens}
+    next_rank = max(tok["rank"] for tok in special_tokens) + 1
+    for tok_enum in SpecialTokens:
+        if tok_enum.value not in existing:
+            special_tokens.append(
+                {"rank": next_rank, "token_str": tok_enum.value, "is_control": True}
+            )
+            existing.add(tok_enum.value)
+            next_rank += 1
+    data["special_tokens"] = special_tokens
+    settings_builder = {
+        "reasoning_effort": {
+            "type": "enum",
+            "accepts_none": True,
+            "default": "none",
+            "values": ["none", "high"],
+        }
+    }
+    if with_json_schema:
+        settings_builder["json_schema"] = {
+            "type": "json_schema",
+            "accepts_none": False,
+            "default": None,
+        }
+    data["model_settings_builder"] = settings_builder
+    filename = "tekken_v15_schema.json" if with_json_schema else "tekken_v15.json"
+    path = directory / filename
+    path.write_text(json.dumps(data))
+    return path
+
+
+def mistral_reference_chat_ids(
+    tokenizer,
+    messages,
+    *,
+    tools=None,
+    continue_final_message: bool = False,
+    reasoning_effort=None,
+    response_format=None,
+) -> list[int]:
+    """Encode an OpenAI-format chat directly with unmodified ``tokenizer.mistral``."""
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+
+    kwargs = {
+        "messages": messages,
+        "tools": tools,
+        "continue_final_message": continue_final_message,
+        "reasoning_effort": reasoning_effort,
+    }
+    if response_format is not None:
+        from mistral_common.protocol.instruct.request import JsonSchema, ResponseFormat
+
+        if isinstance(response_format, dict):
+            kind = response_format["type"]
+            schema = JsonSchema(**response_format["json_schema"]) if kind == "json_schema" else None
+            kwargs["response_format"] = ResponseFormat(type=kind, json_schema=schema)
+        else:
+            kwargs["response_format"] = response_format
+    request = ChatCompletionRequest.from_openai(**kwargs)
+    return tokenizer.mistral.encode_chat_completion(request).tokens
+
+
+def load_tekken(source: str, *, enable_message_cache: bool = False):
     """A ``MistralTokenizer`` over the ``source`` Tekken file; skips when it is not there."""
     pytest.importorskip("mistral_common")
     from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
@@ -74,4 +148,4 @@ def load_tekken(source: str):
         path = None if root is None else root / TEKKEN_CHECKPOINT_FILES[source]
     if path is None or not path.is_file():
         pytest.skip(f"no {source} Tekken file")
-    return MistralTokenizer.from_pretrained(str(path))
+    return MistralTokenizer.from_pretrained(str(path), enable_message_cache=enable_message_cache)
