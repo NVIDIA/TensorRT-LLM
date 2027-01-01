@@ -157,6 +157,21 @@ def test_context_output_matches_reference(uses_spcompress: bool) -> None:
     assert _rel_err(output, _reference(qkv, not uses_spcompress)) > 2 * _MAX_REL_ERR
 
 
+def test_sparse_causal_context_ignores_future_tokens() -> None:
+    qkv = _inputs(head_dim=128)
+    # Not a multiple of four, so one 2:4 group has both visible and masked keys.
+    num_visible = _NUM_TOKENS // 2 + 1
+    changed = qkv.clone()
+    changed[1:, num_visible:] = -qkv[1:, num_visible:]
+    output, kernels = _context_forward(qkv, uses_spcompress=True)
+    changed_output, _ = _context_forward(changed, uses_spcompress=True)
+
+    assert any("Spcomp" in name for name in kernels), kernels
+    assert torch.equal(output[:num_visible], changed_output[:num_visible])
+    # The later rows do use the changed keys and values.
+    assert not torch.equal(output[num_visible:], changed_output[num_visible:])
+
+
 def test_error_names_uses_spcompress_without_sparse_kernel() -> None:
     with pytest.raises(RuntimeError, match="retry with uses_spcompress=False"):
         _context_forward(_inputs(head_dim=128), uses_spcompress=True, tokens_per_block=64)
