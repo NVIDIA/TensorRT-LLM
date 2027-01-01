@@ -3346,7 +3346,7 @@ class KVCacheCompressionManager(BaseResourceManager):
     ) -> None:
         """Deliver live final chunks, then run the generation hook once per step."""
         if self.query_capture is not None:
-            self.query_capture.prepare_step_end(scheduled_batch)
+            self.query_capture.commit_step(scheduled_batch)
         pending = self._pending_prefills
         if pending and scheduled_batch.context_requests_last_chunk:
             batch_id = id(scheduled_batch)

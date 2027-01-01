@@ -94,7 +94,7 @@ class QueryCapture:
 
     KVCC resolves local sources and allocates the windows once per binding.
     At dispatch, prepare_batch selects the requests. Attention calls record for each field.
-    prepare_step_end commits accepted tokens before the policy reads with take or take_window.
+    commit_step applies sampler results before the policy calls read().
     """
 
     layers: tuple[int, ...]
@@ -254,89 +254,91 @@ class QueryCapture:
             return
         indices = buffers["query_indices"]
         capacity = indices.size(1)
-        self._slot_owners = np.empty(capacity, dtype=object)
+        self._last_use_events: dict[QueryKey, torch.cuda.Event] = {}
+        self._index_staging = deque()
+        self._buffers_by_id: list[QueryBufferView] = []
+        self._buffers_by_dtype = {}
+        self._layer_layouts: dict[int | None, tuple[slice, torch.Tensor]] = {}
+        self._slot_by_id: dict[int, int] = {}
+        self._context_ids: set[int] = set()
+        self._copy_plans = {}
+        self._written_fields: dict[int, int] = {}
+        self._prompt_fields: set[int] = set()
+        # KVCC calls close() on a failed bind, including a failed allocation.
+        stack = self._subscriptions = ExitStack()
+        self._init_slots(capacity, len(sources))
+        self._index_staging.extend(
+            (host, host.numpy(), host_completion_event("fence"))
+            for host in buffers["query_host_indices"].unbind(0)
+        )
+
+        stream = current_cuda_stream()
+        self._write_index, *tables = indices.unbind(0)
+        self._graph_index = buffers.get("query_replay")
+        self._layer_layouts[None] = slice(None), tables[0]
         fields_per_layer = len(self.fields)
+        slot_geometry = capacity, self._rows_per_slot, self._ring_size
+        for column, (key, source) in enumerate(sources.items()):
+            native = buffers[key, source.geometry[2]]
+            for dtype in source.dtypes:
+                data = buffers.get((key, dtype), native)
+                buffer_id = len(self._buffers_by_id)
+                view = QueryBufferView(key, column, buffer_id, data, dtype, *slot_geometry)
+                self._buffers_by_id.append(view)
+                self._buffers_by_dtype[key, dtype] = view
+            layer, name = key
+            if column % fields_per_layer == 0:
+                self._layer_layouts[layer] = (
+                    slice(column, column + fields_per_layer),
+                    tables[column // fields_per_layer],
+                )
+            self._last_use_events[key] = (
+                stream.record_event(host_completion_event("fence", external=True))
+                if self._graph_index is not None and QueryPhase.GENERATION in source.phases
+                else stream.record_event()
+            )
+            source.subscribe(stack, partial(self.record, layer, field=name))
+        if self._graph_index is not None:
+            graph = model_engine.cuda_graph_runner
+            self._graph_index.zero_()
+            graph.register_pre_replay_hook(self._prepare_graph_replay)
+            stack.callback(graph.unregister_pre_replay_hook, self._prepare_graph_replay)
+        model_engine.prepare_query_capture = self.prepare_batch
+        stack.callback(setattr, model_engine, "prepare_query_capture", None)
+
+    def _init_slots(self, capacity: int, field_count: int) -> None:
+        """Index request state by executor slot, and verification state by in-flight step."""
+        self._slot_owners = np.empty(capacity, dtype=object)
         self._request_state = np.zeros(capacity, dtype=_REQUEST_STATE)
         overlap = self._inflight_steps > 1
         # Verification already has staging rows. Snapshot only when the ring can change.
         snapshot = overlap and (self._local_phases & _CONTEXT_MODES or not self._verification_width)
         banks = 2 if snapshot else 1
         # Store step, logical end and contiguous length. Only mixed formats need a buffer ID.
-        shape = banks, capacity, len(sources), 3 + self._has_alternate_dtype
+        shape = banks, capacity, field_count, 3 + self._has_alternate_dtype
         self._coverage = np.zeros(shape, dtype=np.int64)
         self._overlap_flags = np.zeros((capacity, 2), dtype=np.uint8) if overlap else None
         if self._verification_width:
             # One step per slot, one available row count per field.
-            pending = [("decode_step", int), ("row_count", int, (len(sources),))]
+            pending = [("decode_step", int), ("row_count", int, (field_count,))]
             if self._has_alternate_dtype:
-                pending.append(("buffer_id", int, (len(sources),)))
+                pending.append(("buffer_id", int, (field_count,)))
             self._pending_verification = np.zeros((capacity, self._inflight_steps), dtype=pending)
-        self._slot_by_id: dict[int, int] = {}
-        self._context_ids: set[int] = set()
         # Mixed and split projections can coexist. Verification uses an independent table.
         self._copy_spans = np.empty(
             (len(AttentionInputType) + bool(self._verification_width), capacity), dtype=_COPY_SPAN
         )
-        self._copy_plans = {}
         self._uploaded_plan = None, 0
         self._index_stream = self._index_last_use = None
         self._dispatched_batch_id = 0
         self._read_previous_batch = False
-        self._last_use_events: dict[QueryKey, torch.cuda.Event] = {}
         self._graph_rows = 0
-        self._written_fields: dict[int, int] = {}
-        self._prompt_fields: set[int] = set()
-        self._index_staging = deque(
-            (host, host.numpy(), host_completion_event("fence"))
-            for host in buffers["query_host_indices"].unbind(0)
-        )
-
-        with ExitStack() as stack:
-            stream = current_cuda_stream()
-            self._buffers_by_id: list[QueryBufferView] = []
-            self._buffers_by_dtype = {}
-            self._write_index, *tables = indices.unbind(0)
-            self._graph_index = buffers.get("query_replay")
-            self._layer_layouts: dict[int | None, tuple[slice, torch.Tensor]] = {
-                None: (slice(None), tables[0])
-            }
-            stack.callback(self._release_buffers)
-            slot_geometry = capacity, self._rows_per_slot, self._ring_size
-            for column, (key, source) in enumerate(sources.items()):
-                native = buffers[key, source.geometry[2]]
-                for dtype in source.dtypes:
-                    data = buffers.get((key, dtype), native)
-                    buffer_id = len(self._buffers_by_id)
-                    view = QueryBufferView(key, column, buffer_id, data, dtype, *slot_geometry)
-                    self._buffers_by_id.append(view)
-                    self._buffers_by_dtype[key, dtype] = view
-
-                layer, name = key
-                if column % fields_per_layer == 0:
-                    self._layer_layouts[layer] = (
-                        slice(column, column + fields_per_layer),
-                        tables[column // fields_per_layer],
-                    )
-                self._last_use_events[key] = (
-                    stream.record_event(host_completion_event("fence", external=True))
-                    if self._graph_index is not None and QueryPhase.GENERATION in source.phases
-                    else stream.record_event()
-                )
-                source.subscribe(stack, partial(self.record, layer, field=name))
-            if self._graph_index is not None:
-                graph = model_engine.cuda_graph_runner
-                self._graph_index.zero_()
-                graph.register_pre_replay_hook(self._prepare_graph_replay)
-                stack.callback(graph.unregister_pre_replay_hook, self._prepare_graph_replay)
-            model_engine.prepare_query_capture = self.prepare_batch
-            stack.callback(setattr, model_engine, "prepare_query_capture", None)
-            self._subscriptions = stack.pop_all()
 
     # Dispatch and slot ownership
 
     def prepare_batch(self, scheduled_batch: ScheduledRequests) -> None:
         """Select at dispatch. A retry without a forward must not consume a step."""
-        self._track_written_rows()
+        self._update_coverage()
         self._copy_plans.clear()
         self._uploaded_plan = None, 0
         self._slot_by_id.clear()
@@ -506,14 +508,12 @@ class QueryCapture:
         lengths = metadata.prompt_lens if contexts else None
         layout, plan = self._copy_plans.get(input_type, (None, None))
         if layout != (ids, lengths, contexts):
-            self._track_written_rows()
+            self._update_coverage()
             plan = self._plan_row_copies(metadata, input_type)
             if plan is None:
                 return
             self._copy_plans[input_type] = (ids.copy(), lengths and lengths.copy(), contexts), plan
-        spans = self._complete_spans(plan, query.size(0))
-        if len(spans):
-            self._write_field(buffer, query, spans)
+        self._copy_rows(buffer, query, self._complete_spans(plan, query.size(0)))
 
     def _prepare_graph_replay(self, graph_key, num_tokens, static_tensors, current_inputs) -> None:
         """Refresh only the destination map. The captured store writes Q directly to its slots."""
@@ -521,7 +521,7 @@ class QueryCapture:
         fields = self._graph_writes.get(metadata)
         if not fields:
             return
-        self._track_written_rows()
+        self._update_coverage()
         plan = self._plan_row_copies(metadata) if self._slot_by_id else None
         spans = plan[0] if plan is not None else self._copy_spans[0, :0]
         stream = current_cuda_stream()
@@ -532,8 +532,8 @@ class QueryCapture:
                 if written is spans:
                     self._written_fields[buffer.field_column] = buffer.buffer_id
                 elif len(written):
-                    self._track_written_rows(written, {buffer.field_column: buffer.buffer_id})
-        self._track_written_rows(spans)
+                    self._update_coverage(written, {buffer.field_column: buffer.buffer_id})
+        self._update_coverage(spans)
         # Clear the previous live prefix exactly once. All other rows stay zero across buckets.
         if self._graph_rows or len(spans):
             self._upload_row_indices(self._graph_index, spans)
@@ -623,52 +623,53 @@ class QueryCapture:
         else:
             spans["dest_row"] = state["window_end"][slots] - 1
 
-        # Promoted context rows still have step zero and use the prompt window.
         if self._context_ids and self._local_phases & _CONTEXT_MODES:
-            context = decode_steps == 0
-            slots = slots[context]
-            requests = self._slot_owners[slots]
-            chunk_start = _request_column(requests, "context_current_position")
-            chunk_size = _request_column(requests, "context_chunk_size")
-            chunk_end = chunk_start + chunk_size
-            if (
-                (chunk_start < 0) | (chunk_size < 0) | (chunk_end > state["prompt_len"][slots])
-            ).any():
-                raise ValueError("Context rows outside the query window's prompt")
-            packed_rows = spans["row_count"][context]
-            replayed = packed_rows != chunk_size
-            if replayed.any():
-                replay = np.fromiter(map(encoder_replay_tokens, requests[replayed]), int)
-                if (packed_rows[replayed] > chunk_size[replayed] + replay).any() or (
-                    (replay == 0).any()
-                    and getattr(metadata, "csa2_replay_query_rows", None) is None
-                ):
-                    raise ValueError("Query plan does not match packed context rows")
-            if QueryPhase.CONTEXT_CHUNK in self._local_phases:
-                # The decoder may have shortened this chunk after dispatch.
-                window_end = chunk_end
-                state["prompt_rows"][slots] = state["window_end"][slots] = np.minimum(
-                    chunk_size, self.width
-                )
-            else:
-                window_end = state["prompt_end"][slots]
-            window_start = window_end - state["prompt_rows"][slots]
-            packed_start = chunk_end - packed_rows
-            first_row = np.maximum(np.maximum(chunk_start, packed_start), window_start)
-            spans["source_row"][context] += first_row - packed_start
-            spans["dest_row"][context] = first_row - window_start
-            spans["row_count"][context] = np.minimum(chunk_end, window_end) - first_row
-            spans = spans[spans["row_count"] > 0]
+            spans = self._select_prompt_rows(spans, metadata)
         return spans, context_rows, total_rows, {}
 
-    def _track_written_rows(
+    def _select_prompt_rows(self, spans: np.ndarray, metadata: AttentionMetadata) -> np.ndarray:
+        """Intersect packed prompt rows with the selected tail. Promoted prompts still have step zero."""
+        context = spans["decode_step"] == 0
+        slots = spans["slot"][context]
+        state = self._request_state
+        requests = self._slot_owners[slots]
+        chunk_start = _request_column(requests, "context_current_position")
+        chunk_size = _request_column(requests, "context_chunk_size")
+        chunk_end = chunk_start + chunk_size
+        if ((chunk_start < 0) | (chunk_size < 0) | (chunk_end > state["prompt_len"][slots])).any():
+            raise ValueError("Context rows outside the query window's prompt")
+        packed_rows = spans["row_count"][context]
+        replayed = packed_rows != chunk_size
+        if replayed.any():
+            replay = np.fromiter(map(encoder_replay_tokens, requests[replayed]), int)
+            if (packed_rows[replayed] > chunk_size[replayed] + replay).any() or (
+                (replay == 0).any() and getattr(metadata, "csa2_replay_query_rows", None) is None
+            ):
+                raise ValueError("Query plan does not match packed context rows")
+        if QueryPhase.CONTEXT_CHUNK in self._local_phases:
+            # The decoder may have shortened this chunk after dispatch.
+            window_end = chunk_end
+            state["prompt_rows"][slots] = state["window_end"][slots] = np.minimum(
+                chunk_size, self.width
+            )
+        else:
+            window_end = state["prompt_end"][slots]
+        window_start = window_end - state["prompt_rows"][slots]
+        packed_start = chunk_end - packed_rows
+        first_row = np.maximum(np.maximum(chunk_start, packed_start), window_start)
+        spans["source_row"][context] += first_row - packed_start
+        spans["dest_row"][context] = first_row - window_start
+        spans["row_count"][context] = np.minimum(chunk_end, window_end) - first_row
+        return spans[spans["row_count"] > 0]
+
+    def _update_coverage(
         self,
         spans: np.ndarray | None = None,
         fields: dict[int, int] | None = None,
         *,
         verified: bool = False,
     ) -> None:
-        """Update all fields that shared the row map before it changes or a policy reads it."""
+        """Account for the fields that used one row map. Verification waits for the sampler."""
         if fields is None:
             fields = self._written_fields
         if not fields:
@@ -711,7 +712,7 @@ class QueryCapture:
         steps[:], ends[:] = spans["decode_step"][:, None], start + count
         self._coverage[0, slots, columns] = coverage
 
-    def _write_field(
+    def _copy_rows(
         self,
         buffer: QueryBufferView,
         query: torch.Tensor,
@@ -719,17 +720,19 @@ class QueryCapture:
         *,
         verified: bool = False,
     ) -> None:
+        """Share one uploaded row map across the fields of this packed layout."""
+        if not len(spans):
+            return
         key = buffer.key
         if key not in self._last_use_events:
             raise RuntimeError("Query buffer already in use")
         previous, extent = self._uploaded_plan
         column = buffer.field_column
         if self._context_ids and not verified:
-            # Only a repeated prompt producer or a format change needs a per-field mask.
-            repeated = column in self._written_fields or column in self._prompt_fields
-            if repeated or self._has_alternate_dtype:
-                if repeated:
-                    self._track_written_rows()
+            # The same prompt can appear in a graph and an eager projection.
+            if column in self._written_fields:
+                self._update_coverage()
+            if column in self._prompt_fields or self._has_alternate_dtype:
                 coverage = self._coverage[0, spans["slot"], column]
                 _, ends, lengths = coverage.T[:3]
                 valid = (spans["decode_step"] != 0) | (spans["dest_row"] >= ends)
@@ -745,15 +748,15 @@ class QueryCapture:
             if stream is not self._index_stream and self._index_last_use is not None:
                 stream.wait_event(self._index_last_use)
             if spans is not previous:
-                self._track_written_rows(verified=verified)
+                self._update_coverage(verified=verified)
                 self._upload_row_indices(self._write_index, spans, verified=verified)
                 extent = int(spans["row_count"].max())
                 self._uploaded_plan = spans, extent
             buffer.store_rows(query, self._write_index, extent, len(spans))
             self._index_stream, self._index_last_use = stream, event
-            self._written_fields[buffer.field_column] = buffer.buffer_id
+            self._written_fields[column] = buffer.buffer_id
 
-    def _upload_row_indices(self, table: torch.Tensor, indices, *, verified=False) -> None:
+    def _upload_row_indices(self, table: torch.Tensor, indices, *, verified=False) -> torch.Tensor:
         """Stage read indices or packed write spans. Graph replays also consume padding."""
         if isinstance(indices, np.ndarray):
             start = indices["dest_row"]
@@ -780,29 +783,55 @@ class QueryCapture:
         if device_copy.merges_now(site):
             device_copy.barrier()
         ready.record(current_cuda_stream())
+        return table
 
     # Sampler results and borrowed windows
 
-    def prepare_step_end(self, scheduled_batch: ScheduledRequests) -> None:
-        """Expose the batch being scored, including its accepted verification rows."""
+    def commit_step(
+        self, batch: ScheduledRequests | None = None, *, finishing: LlmRequest | None = None
+    ) -> None:
+        """Publish the sampled batch or a request retiring before the batch callback."""
         if self._subscriptions is None:
             return
-        if self._overlap_flags is not None:
-            self._read_previous_batch = id(scheduled_batch) != self._dispatched_batch_id
-        if self._verification_width and scheduled_batch.generation_requests:
-            self._commit_accepted_queries(scheduled_batch.generation_requests)
+        if batch is not None and self._overlap_flags is not None:
+            self._read_previous_batch = id(batch) != self._dispatched_batch_id
+        self._update_coverage()
+        if not self._verification_width:
+            return
+        if batch is not None:
+            requests = batch.generation_requests
+        elif finishing is not None and finishing.is_finished:
+            requests = (finishing,)
+        else:
+            return
+        if not requests or (accepted := self._accepted_rows(requests)) is None:
+            return
+        spans, available, buffer_ids = accepted
+        complete = buffer_ids is None and available.all()
+        for buffer in self._buffers_by_id:
+            rows = spans
+            if not complete:
+                column = buffer.field_column
+                valid = available[:, column]
+                if buffer_ids is not None:
+                    valid = valid & (buffer_ids[:, column] == buffer.buffer_id)
+                if not valid.all():
+                    rows = spans[valid]
+            self._copy_rows(buffer, buffer.flat_rows, rows, verified=True)
+        self._update_coverage(verified=True)
 
-    def _commit_accepted_queries(self, requests: Sequence[LlmRequest]) -> None:
-        """Append only the sampled prefix of the matching verification step."""
-        self._track_written_rows()
+    def _accepted_rows(
+        self, requests: Sequence[LlmRequest]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
+        """Map newly accepted target tokens to their staged Q, preserving gaps from missing rows."""
         _, live_requests, slots = self._request_slots(requests)
         state = self._request_state
-        owned = np.fromiter(map(is_, self._slot_owners[slots], live_requests), bool, len(slots))
-        active = owned & (state["decode_step"][slots] != 0)
+        active = np.fromiter(map(is_, self._slot_owners[slots], live_requests), bool, len(slots))
+        active &= state["decode_step"][slots] != 0
         if not active.all():
             live_requests, slots = live_requests[active], slots[active]
         if not len(slots):
-            return
+            return None
         # Prefill produced the first output. EOS can shorten the accepted prefix.
         token_counts = _request_column(live_requests, "max_beam_num_tokens")
         total_accepted = token_counts - state["prompt_len"][slots] - 1
@@ -821,11 +850,9 @@ class QueryCapture:
                 v[selected] for v in (slots, decode_steps, banks, accepted_rows)
             )
             if not len(slots):
-                return
+                return None
         pending[slots, banks] = 0
         state["window_end"][slots] += accepted_rows
-        available = staged["row_count"][slots, banks] >= accepted_rows[:, None]
-        buffer_ids = staged["buffer_id"][slots, banks] if self._has_alternate_dtype else None
         # All fields commit the same accepted prefix. Only the available rows may differ.
         spans = self._copy_spans[-1, : len(slots)]
         spans["slot"], spans["decode_step"] = slots, decode_steps
@@ -835,29 +862,19 @@ class QueryCapture:
             self._ring_size + banks * self._verification_width + accepted_rows - spans["row_count"]
         )
         spans["source_row"] = slots * self._rows_per_slot + staging_offset
-        complete = buffer_ids is None and available.all()
-        for buffer in self._buffers_by_id:
-            field_spans = spans
-            if not complete:
-                column = buffer.field_column
-                valid = available[:, column]
-                if buffer_ids is not None:
-                    valid = valid & (buffer_ids[:, column] == buffer.buffer_id)
-                if not valid.all():
-                    field_spans = spans[valid]
-            if len(field_spans):
-                self._write_field(buffer, buffer.flat_rows, field_spans, verified=True)
-        self._track_written_rows(verified=True)
+        available = staged["row_count"][slots, banks] >= accepted_rows[:, None]
+        buffer_ids = staged["buffer_id"][slots, banks] if self._has_alternate_dtype else None
+        return spans, available, buffer_ids
 
-    def _iter_readable_windows(self, requests, layer):
-        """Resolve overlap and missing rows once for all fields of the requested batch."""
+    def _readable_windows(self, requests, layer):
+        """Select complete windows in caller order, grouping only incompatible native formats."""
         if self._subscriptions is None or (layout := self._layer_layouts.get(layer)) is None:
-            return
-        self._track_written_rows()
+            return None
+        self._update_coverage()
         columns, read_indices = layout
         order, live_requests, slots = self._request_slots(requests)
         if not len(slots):
-            return
+            return None
         self._check_slot_owners(live_requests, slots)
         decode_steps = self._request_state["decode_step"][slots]
         bank = 0
@@ -885,81 +902,75 @@ class QueryCapture:
             & (contiguous_rows >= length[:, None]),
             axis=1,
         )
-        # An ordinary batch borrows the same native fields in declaration order.
-        remaining = valid.nonzero()[0]
-        while len(remaining):
-            group, remaining = remaining, remaining[:0]
-            if self._has_alternate_dtype:
-                ids = fields[group, :, 3]
+        selected = valid.nonzero()[0]
+        if not len(selected):
+            return None
+        if self._has_alternate_dtype:
+            groups = []
+            remaining = selected
+            while len(remaining):
+                ids = fields[remaining, :, 3]
                 same = (ids == ids[0]).all(axis=1)
-                group, remaining = group[same], group[~same]
                 buffers = tuple(map(self._buffers_by_id.__getitem__, ids[0]))
-            else:
-                buffers = self._buffers_by_id[columns]
-            lengths = length[group]
-            starts = (window_end[group] - lengths) % self._ring_size
-            yield buffers, read_indices, (order[group], slots[group], starts, lengths)
+                count = np.count_nonzero(same)
+                groups.append((buffers, count))
+                if count == len(remaining):
+                    break
+                # Keep caller order within each group and upload the combined index once.
+                matched = remaining[same]
+                remaining[count:] = remaining[~same]
+                remaining[:count] = matched
+                remaining = remaining[count:]
+        else:
+            groups = [(self._buffers_by_id[columns], len(selected))]
+        lengths = length[selected]
+        starts = (window_end[selected] - lengths) % self._ring_size
+        return groups, read_indices, (order[selected], slots[selected], starts, lengths)
 
     @contextmanager
-    def _borrow_field(self, key: QueryKey) -> Iterator[None]:
-        if key not in self._last_use_events:
-            raise RuntimeError("Query buffer already in use")
-        event = self._last_use_events.pop(key)
-        try:
-            with use_buffers(event):
-                yield
-        finally:
-            self._last_use_events[key] = event
-
-    @contextmanager
-    def take(
-        self, requests: Sequence[LlmRequest], layer: int | None = None
-    ) -> Iterator[tuple[QueryBatch, ...]]:
-        """Borrow complete windows grouped by native layout. Missing windows are skipped."""
-        groups = []
-        with ExitStack() as stack:
-            offset = 0
-            for buffers, table, indices in self._iter_readable_windows(requests, layer):
-                rows = {buf.key: buf.rings for buf in buffers}
-                if not groups:
-                    for key in rows:
-                        stack.enter_context(self._borrow_field(key))
-                count = len(indices[0])
-                if count != table.size(0):
-                    table = table[offset : offset + count]
-                self._upload_row_indices(table, indices)
-                groups.append(QueryBatch(rows, table))
-                offset += count
-            yield tuple(groups)
-
-    @contextmanager
-    def take_window(
-        self, request: LlmRequest, layer: int, *, field: str = "q"
-    ) -> Iterator[torch.Tensor | None]:
-        """Borrow one complete field in chronological order."""
-        if request.py_request_resources_released:
+    def read(
+        self,
+        requests: Sequence[LlmRequest] | LlmRequest,
+        layer: int | None = None,
+        *,
+        field: str = "q",
+    ) -> Iterator[tuple[QueryBatch, ...] | torch.Tensor | None]:
+        """Read a batch of native windows or a single request's ordered field on the caller stream."""
+        single = not isinstance(requests, Sequence)
+        if single and requests.py_request_resources_released:
             raise RuntimeError("Query window does not belong to this request or prefill")
-        span = (
-            next(self._iter_readable_windows((request,), layer), None)
-            if field in self.fields
-            else None
-        )
-        if span is None:
-            yield None
+        windows = self._readable_windows((requests,) if single else requests, layer)
+        if windows is None or (single and (layer is None or field not in self.fields)):
+            yield None if single else ()
             return
-        buffers, _, indices = span
-        _, slots, starts, lengths = indices
-        start, length = int(starts[0]), int(lengths[0])
-        buffer = buffers[self.fields.index(field)]
-        with self._borrow_field(buffer.key):
-            rows = buffer.slots[slots[0]]
-            if start + length <= self._ring_size:
-                yield rows if length == self._ring_size else rows[start : start + length]
+
+        groups, table, indices = windows
+        buffers, _ = groups[0]
+        if single:
+            buffers = (buffers[self.fields.index(field)],)
+        with ExitStack() as stack:
+            # All native layouts of a field share its last-use event.
+            for buffer in buffers:
+                key = buffer.key
+                if key not in self._last_use_events:
+                    raise RuntimeError("Query buffer already in use")
+                event = self._last_use_events.pop(key)
+                stack.callback(self._last_use_events.__setitem__, key, event)
+                stack.enter_context(use_buffers(event))
+            if single:
+                _, slots, starts, lengths = indices
+                yield buffers[0].window(slots[0], int(starts[0]), int(lengths[0]))
                 return
-            torch.cat(
-                (rows[start:], rows[: length + start - self._ring_size]), out=buffer.ordered_rows
-            )
-            yield buffer.ordered_rows
+
+            table = self._upload_row_indices(table, indices)
+            batches = []
+            offset = 0
+            for views, count in groups:
+                end = offset + count
+                rows = {view.key: view.rings for view in views}
+                batches.append(QueryBatch(rows, table if len(groups) == 1 else table[offset:end]))
+                offset = end
+            yield tuple(batches)
 
     # Request retirement and worker teardown
 
@@ -970,10 +981,7 @@ class QueryCapture:
             return
         try:
             try:
-                if self._verification_width and request.is_finished:
-                    self._commit_accepted_queries((request,))
-                else:
-                    self._track_written_rows()
+                self.commit_step(finishing=request)
             finally:
                 on_finish(request)
         finally:
@@ -987,34 +995,33 @@ class QueryCapture:
 
     def close(self) -> None:
         """Detach this worker's subscriptions without losing the policy's capture settings."""
-        self._sources = None
+        self._sources = self._graph_writes = self._slot_owners = None
         self._local_phases = QueryPhase(0)
         self.requires_prompt_recomputation = False
+        stack, self._subscriptions = self._subscriptions, None
+        if stack is None:
+            return
         try:
-            if self._subscriptions is not None:
-                self._subscriptions.close()
+            stack.close()
         finally:
-            self._subscriptions = self._slot_owners = self._graph_writes = None
-
-    def _release_buffers(self) -> None:
-        # A failed graph replay may leave an index upload without a later Q write.
-        for _, _, ready in self._index_staging:
-            ready.synchronize()
-        for event in self._last_use_events.values():
-            if event is not None:
-                event.synchronize()
-        self._request_state = self._coverage = self._copy_spans = None
-        self._pending_verification = self._overlap_flags = None
-        self._write_index = self._graph_index = None
-        self._index_stream = self._index_last_use = None
-        self._slot_by_id.clear()
-        self._context_ids.clear()
-        self._copy_plans.clear()
-        self._uploaded_plan = None, 0
-        self._index_staging.clear()
-        self._layer_layouts.clear()
-        self._buffers_by_dtype.clear()
-        self._buffers_by_id.clear()
-        self._written_fields.clear()
-        self._prompt_fields.clear()
-        self._last_use_events.clear()
+            # A failed graph replay may leave an index upload without a later Q write.
+            for _, _, ready in self._index_staging:
+                wait_event(ready)
+            for event in self._last_use_events.values():
+                if event is not None:
+                    wait_event(event)
+            self._request_state = self._coverage = self._copy_spans = None
+            self._pending_verification = self._overlap_flags = None
+            self._write_index = self._graph_index = None
+            self._index_stream = self._index_last_use = None
+            self._uploaded_plan = None, 0
+            self._copy_plans.clear()
+            self._index_staging.clear()
+            self._layer_layouts.clear()
+            self._buffers_by_dtype.clear()
+            self._buffers_by_id.clear()
+            self._last_use_events.clear()
+            self._slot_by_id.clear()
+            self._context_ids.clear()
+            self._written_fields.clear()
+            self._prompt_fields.clear()

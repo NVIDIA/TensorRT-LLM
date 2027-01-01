@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise query capture through the KVCC binding and the public window readers."""
+"""Exercise query capture through the KVCC binding and the public read interface."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -117,7 +117,7 @@ def _write(capture, batch, q, *, lengths=None, field="q"):
 
 
 def _check(capture, request, expected):
-    with capture.take_window(request, 1) as rows:
+    with capture.read(request, 1) as rows:
         if expected is None:
             assert rows is None
         else:
@@ -168,10 +168,10 @@ def test_packed_fields_share_one_index_and_require_complete_rows():
     with _bound(capture, model) as (_, engine, _):
         batch = _dispatch(engine, context=[request])
         _write(capture, batch, q)
-        with capture.take([request]) as groups:
+        with capture.read([request]) as groups:
             assert not groups
         _write(capture, batch, torch.ones(1, 1, device="cuda"), field="scale")
-        with capture.take([request]) as (group,):
+        with capture.read([request]) as (group,):
             assert group.indices.tolist() == [[0, 0, 0, 1]]
             assert torch.equal(group.rows[1, "q"][0, 0], q)
             assert group.rows[1, "scale"].dtype == torch.float32
@@ -181,7 +181,7 @@ def test_packed_fields_share_one_index_and_require_complete_rows():
         batch = _dispatch(engine, generation=[request, other])
         _write(capture, batch, q.repeat(2, 1))
         _write(capture, batch, torch.ones(1, 1, device="cuda"), field="scale")
-        with capture.take([other, request]) as (group,):
+        with capture.read([other, request]) as (group,):
             assert group.indices.tolist() == [[1, 0, 0, 1]]
 
 
@@ -201,7 +201,7 @@ def test_policy_and_queries_share_only_the_current_binding():
         assert not previous.kv_compression_manages_history and cache.kv_compression_manages_history
         scores = policy.kvcc_buffers["scores"]
         _write(capture, _dispatch(engine, context=[request]), torch.ones(1, 6, device="cuda"))
-        with capture.take([request]) as (group,):
+        with capture.read([request]) as (group,):
             views = scores, group.indices, group.rows[1, "q"]
             assert len({v.untyped_storage().data_ptr() for v in views}) == 1
             assert scores.tolist() == [2, 3] and old_scores.tolist() == [7, 7]
@@ -250,7 +250,7 @@ def test_query_indices_land_before_eager_readers(merge):
     ):
         device_copy.begin()
         _write(capture, _dispatch(engine, context=[request]), q)
-        with capture.take([request]) as (group,):
+        with capture.read([request]) as (group,):
             assert group.indices.tolist() == [[0, 0, 0, 1]]
             assert torch.equal(group.rows[1, "q"][0, 0].flatten(), q[1])
         assert [call.args[0] for call in upload.call_args_list] == [site, site]
@@ -274,7 +274,7 @@ def test_reordered_fields_on_different_streams_share_the_write_index():
             with patch.object(other, "wait_event", wraps=other.wait_event) as second:
                 _write(capture, batch, torch.tensor([[4.0], [3.0]], device="cuda"), field="scale")
             second.assert_any_call(first.call_args_list[0].args[0])
-        with capture.take([a, b]) as (group,):
+        with capture.read([a, b]) as (group,):
             assert group.rows[1, "q"].flatten().tolist() == [1, 2]
             assert group.rows[1, "scale"].flatten().tolist() == [3, 4]
 
@@ -339,7 +339,7 @@ def test_mixed_batch_keeps_chunk_boundaries_and_request_order():
         _check(capture, a, None)
         a.context_current_position, a.context_chunk_size, a.is_first_context_chunk = 3, 2, False
         _write(capture, _dispatch(engine, context=[a], generation=[b]), q[5:])
-        with capture.take([b, a]) as (group,):
+        with capture.read([b, a]) as (group,):
             assert group.indices.tolist() == [[0, 1, 0, 3], [1, 0, 0, 3]]
             assert torch.equal(group.rows[1, "q"][0].flatten(1), q[4:7, :6])
             assert torch.equal(group.rows[1, "q"][1].flatten(1), q[[0, 1, 7], :6])
@@ -437,7 +437,7 @@ def test_context_only_skips_imported_rows_without_renumbering_local_requests(mon
     with _bound(capture, disagg=True) as (_, engine, _):
         _write(capture, _dispatch(engine, context=[received, local]), q)
         _check(capture, received, None)
-        with capture.take([received, local]) as (group,):
+        with capture.read([received, local]) as (group,):
             assert group.indices.tolist() == [[1, 1, 0, 1]]
             assert torch.equal(group.rows[1, "q"][1, 0].flatten(), q[1])
 
@@ -490,7 +490,7 @@ def test_finish_before_forward_and_stale_slot_are_distinct():
         with pytest.raises(RuntimeError, match="does not belong"):
             _check(capture, old, None)
         old.py_request_resources_released = True
-        with capture.take([old, new]) as (group,):
+        with capture.read([old, new]) as (group,):
             assert group.indices.tolist() == [[1, 0, 0, 1]]
 
 

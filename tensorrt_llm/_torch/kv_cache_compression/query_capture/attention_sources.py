@@ -110,19 +110,23 @@ def _infer_query_source(layer: torch.nn.Module) -> QuerySource | None:
     phases = QueryPhase.BOTH
     alternate_dtype = None
 
-    def add_hook(name: str, hook: Callable, *params, owner=layer) -> bool:
+    def add_hook(name: str, read: Callable, *, owner=layer, **options) -> bool:
         # Leave instance overrides and active subscriptions untouched.
         if not callable(getattr(owner, name, None)) or name in vars(owner):
             return False
-        hooks.append((owner, name, hook, params))
+        hooks.append((owner, name, read, options))
         return True
 
     def subscribe(stack: ExitStack, record: Callable) -> None:
-        for owner, name, hook, params in hooks:
+        def detach(owner, name, callback):
+            if vars(owner).get(name) is callback:
+                delattr(owner, name)
+
+        for owner, name, read, options in hooks:
             original = getattr(owner, name)
-            callback = update_wrapper(partial(hook, *params, original, record), original)
+            callback = update_wrapper(partial(read, original, record, **options), original)
             setattr(owner, name, callback)
-            stack.callback(_remove_hook, owner, name, callback)
+            stack.callback(detach, owner, name, callback)
 
     if isinstance(layer, Attention):
         if not layer.register_to_config or layer.rope_fusion:
@@ -130,17 +134,17 @@ def _infer_query_source(layer: torch.nn.Module) -> QuerySource | None:
         if layer.rotary_emb is None or getattr(layer, "skip_rope", False):
             return None
         geometry = layer.num_heads, layer.head_dim, layer.qkv_proj.dtype
-        add_hook("preprocess_qkv", _record_rope_output, "position_ids")
+        add_hook("preprocess_qkv", _record_rope, check_positions=True)
     elif hasattr(layer, "_shared_context") and hasattr(layer, "hl") and hasattr(layer, "hd"):
         geometry = layer.hl, layer.hd, torch.bfloat16
         alternate_dtype = torch.float8_e4m3fn
         phases = QueryPhase.CONTEXT
-        add_hook("_shared_context", _record_context_input, 1, None)
+        add_hook("_shared_context", _record_input, q_index=1)
     elif getattr(layer, "qk_rope_head_dim", None) == 0 and hasattr(
         layer, "_select_and_attend_paged"
     ):
         geometry = layer.num_heads, layer.qk_head_dim, layer.q_b_proj.dtype
-        add_hook("_select_and_attend_paged", _record_paged_input)
+        add_hook("_select_and_attend_paged", _record_input, paged=True)
     else:
         # MLA projections share the local head layout, including Modeling V2 targets.
         if not all(hasattr(layer, name) for name in ("num_heads_tp", "qk_head_dim", "dtype")):
@@ -148,100 +152,90 @@ def _infer_query_source(layer: torch.nn.Module) -> QuerySource | None:
         geometry = layer.num_heads_tp, layer.qk_head_dim, layer.dtype
         if hasattr(layer, "_rope_query") and hasattr(layer, "_project_prefill_query_and_swa"):
             alternate_dtype = torch.float8_e4m3fn
-            add_hook("_rope_query", _record_rope_output, None)
-            add_hook("_project_prefill_query_and_swa", _record_prefill_projection)
+            add_hook("_rope_query", _record_rope)
+            add_hook("_project_prefill_query_and_swa", _record_projection)
         elif type(layer).__name__ == "K3MLAAttention":
-            add_hook("_project_q_by_phase", _record_split_projections)
+            add_hook("_project_q_by_phase", _record_projection, split_phases=True)
         elif hasattr(layer, "_quant_scale_qkv") and hasattr(layer, "_attn_forward_gen"):
             alternate_dtype = torch.float8_e4m3fn
-            add_hook("_attn_forward_gen", _record_deepseek_input, layer)
+            add_hook("_attn_forward_gen", _record_input, quantized_layer=layer)
         elif hasattr(layer, "forward_absorption_context"):
             phases = QueryPhase.CONTEXT
             external_rope = getattr(layer, "apply_rotary_emb", False) or any(
                 cls.__name__ in _IDENTITY_ROPE_CLASSES for cls in type(layer).__mro__
             )
-            ready_flag = None if external_rope else "q_rope_applied"
-            add_hook("forward_absorption_context", _record_context_input, 0, ready_flag)
+            add_hook("forward_absorption_context", _record_input, check_rope=not external_rope)
             if external_rope:
-                add_hook("forward_context", _record_context_input, 0, None)
-                # Decode rotates the input in place and returns the absorbed query.
+                add_hook("forward_context", _record_input)
                 decode = AttentionInputType.generation_only
-                if add_hook("forward_absorption_generation", _record_inplace_rope, decode):
+                if add_hook("forward_absorption_generation", _record_rope, inplace_phase=decode):
                     phases = QueryPhase.BOTH
             else:
                 mha = getattr(layer, "mha", None)
                 for name in ("mla_rope_append_paged_kv_assign_q", "append_fp4_mla_context_cache"):
-                    add_hook(name, _record_inplace_rope, AttentionInputType.context_only, owner=mha)
+                    add_hook(
+                        name, _record_rope, owner=mha, inplace_phase=AttentionInputType.context_only
+                    )
 
     return QuerySource(geometry, subscribe, alternate_dtype, phases) if hooks else None
 
 
-def _remove_hook(owner, name, callback) -> None:
-    if vars(owner).get(name) is callback:
-        delattr(owner, name)
-
-
-# Q is ready before the attention method consumes it.
-def _record_context_input(
-    position, ready_flag, original, record, /, *args, **kwargs
-) -> torch.Tensor:
-    if ready_flag is None or kwargs.get(ready_flag):
-        query = args[position] if len(args) > position else kwargs["q"]
+def _record_input(
+    original,
+    record,
+    /,
+    *args,
+    q_index=0,
+    check_rope=False,
+    paged=False,
+    quantized_layer=None,
+    **kwargs,
+):
+    """Read the input before attention consumes it. Only record fully materialized Q."""
+    if paged:
+        query = args[1] if len(args) > 1 else kwargs["query"]
+        phase = args[5] if len(args) > 5 else kwargs["input_type"]
+        record(query, phase)
+    elif quantized_layer is not None:
+        # The split prologue can leave the BF16 placeholder or the FP8 RoPE columns unwritten.
+        query = kwargs.get("quant_q_buffer")
+        if query is None:
+            query = args[1] if len(args) > 1 else kwargs["q"]
+            ready = getattr(quantized_layer, "apply_rotary_emb", False)
+        else:
+            ready = getattr(quantized_layer, "_fused_kv_norm_active", False) or getattr(
+                quantized_layer, "_fused_q_rope_applied", False
+            )
+        record(query if ready else None, kwargs["attention_input_type"])
+    elif not check_rope or kwargs.get("q_rope_applied"):
+        query = args[q_index] if len(args) > q_index else kwargs["q"]
         record(query, AttentionInputType.context_only)
     return original(*args, **kwargs)
 
 
-def _record_paged_input(original, record, /, *args, **kwargs) -> torch.Tensor:
-    query = args[1] if len(args) > 1 else kwargs["query"]
-    phase = args[5] if len(args) > 5 else kwargs["input_type"]
-    record(query, phase)
-    return original(*args, **kwargs)
-
-
-def _record_deepseek_input(layer, original, record, /, *args, **kwargs) -> torch.Tensor:
-    # A split prologue can leave the BF16 placeholder or FP8 RoPE columns unwritten.
-    query = kwargs.get("quant_q_buffer")
-    if query is None:
-        query = args[1] if len(args) > 1 else kwargs["q"]
-        ready = getattr(layer, "apply_rotary_emb", False)
-    else:
-        ready = getattr(layer, "_fused_kv_norm_active", False) or getattr(
-            layer, "_fused_q_rope_applied", False
-        )
-    record(query if ready else None, kwargs["attention_input_type"])
-    return original(*args, **kwargs)
-
-
-# RoPE can update the original Q in place or return the rotated Q.
-def _record_inplace_rope(phase, original, record, /, *args, **kwargs) -> torch.Tensor | None:
+def _record_rope(original, record, /, *args, inplace_phase=None, check_positions=False, **kwargs):
+    """Read Q after RoPE, whether the operator returns it or updates its input."""
     result = original(*args, **kwargs)
-    record(args[0] if args else kwargs["q"], phase)
-    return result
-
-
-def _record_rope_output(position_arg, original, record, /, *args, **kwargs) -> tuple:
-    result = original(*args, **kwargs)
-    ready = True
-    if position_arg is not None:
-        # A deferred prologue leaves the unrotated projection in the Q position.
-        positions = args[1] if len(args) > 1 else kwargs.get(position_arg)
+    if inplace_phase is not None:
+        record(args[0] if args else kwargs["q"], inplace_phase)
+    elif check_positions:
+        # A deferred prologue leaves an unrotated projection in the first output.
+        positions = args[1] if len(args) > 1 else kwargs.get("position_ids")
         ready = positions is not None and getattr(result[-1], "fold", None) is None
-    record(result[0] if ready else None)
+        record(result[0] if ready else None)
+    else:
+        record(result[0])
     return result
 
 
-def _record_prefill_projection(original, record, /, *args, **kwargs) -> tuple:
+def _record_projection(original, record, /, *args, split_phases=False, **kwargs):
     result = original(*args, **kwargs)
-    if kwargs.get("positions") is not None:
+    if split_phases:
+        context, generation = result
+        if context.size(0):
+            record(context, AttentionInputType.context_only)
+        if generation is not None and generation.size(0):
+            record(generation, AttentionInputType.generation_only)
+    elif kwargs.get("positions") is not None:
         record(kwargs.get("quant_q") if kwargs.get("fp8_only") else result[1])
-    return result
-
-
-def _record_split_projections(original, record, /, *args, **kwargs) -> tuple:
-    result = original(*args, **kwargs)
-    context, generation = result
-    if context.size(0):
-        record(context, AttentionInputType.context_only)
-    if generation is not None and generation.size(0):
-        record(generation, AttentionInputType.generation_only)
     return result

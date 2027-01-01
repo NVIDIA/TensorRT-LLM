@@ -20,7 +20,7 @@ class PromptPolicy(KVCacheCompressionManager):
         self.query_capture = QueryCapture(layers=(14,), width=64)
 
     def on_context_step_end(self, requests):
-        with self.query_capture.take(requests) as groups:
+        with self.query_capture.read(requests) as groups:
             if groups:
                 self.score_batch(requests, groups)
 ```
@@ -63,9 +63,9 @@ KVCC decides once per request at dispatch across all layers. A fixed prompt is s
 Chunk and decode counts start at one, ignore retries without a forward and restart on recompute.
 With width two, skipping B allows [A, C]. Missing a selected B leaves a gap until [C, D].
 
-## Read a batch
+## Read queries
 
-`self.query_capture.take(requests)` groups complete windows by native storage. Pass `layer=14` to borrow one layer independently.
+`self.query_capture.read(requests)` groups complete windows by native storage. Pass `layer=14` to borrow one layer independently.
 An empty tuple means no complete window or no local source. A short prompt can provide fewer than `width` rows.
 
 * `group.rows[14, "q"]` aliases storage shaped `[slot, ring_row, local_head, stored_element]`. Respect its strides.
@@ -73,11 +73,12 @@ An empty tuple means no complete window or no local source. A short prompt can p
 * Read row `t` at `(start + t) % rows.size(1)` for `0 <= t < length`. Use only indexed rows inside the context on the current stream.
 
 The executor can release requests before `on_generation_step_end` receives the original batch.
-`take` skips released requests and preserves the original indices of the remaining requests.
+`read` skips released requests and preserves the original indices of the remaining requests.
 Read the final window in `on_request_finish` before KVCC releases the slot.
 
-For one request, `self.query_capture.take_window(request, layer)` returns ordered rows or `None`, copying wrapped rows to scratch.
-It raises if the executor has already released the request. Release a field before borrowing it again.
+For a single request, `self.query_capture.read(request, layer=14)` returns Q rows in order or `None`.
+Use `field="scale"` for scales. Only a wrapped window needs scratch space.
+Single-request reads reject released requests. Release a field before borrowing it again.
 
 ## Prefix reuse and disaggregated serving
 
@@ -139,7 +140,7 @@ Linear MTP, MTP-EAGLE, EAGLE3 and DraftTarget expose only accepted target rows a
 |---|---|
 | Invalid layers, fields, window or phase combination | KVCC rejects the policy during initialization. |
 | Unsupported deployment or no complete source for a layer | Skip capture for the affected scope. Required prompt recomputation fails before changing reuse. |
-| Missing or unwritten Q, incompatible layout, incomplete window, or no local forward | Skip that window. `take_window` returns `None`. |
+| Missing or unwritten Q, incompatible layout, incomplete window, or no local forward | Skip that window. A single-request read returns `None`. |
 | Custom `end(request)` outside the prompt, stale slot owner or conflicting borrow | Raise at the first use of the invalid value or view. |
 
 Context parallelism, prefill CUDA Graphs and Torch compilation disable capture.

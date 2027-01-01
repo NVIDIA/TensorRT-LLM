@@ -97,6 +97,16 @@ class QueryBufferView:
             return strides[1] == 1 and query.size(1) >= self._row_elements
         return query.shape[1:] == rows.shape[1:] and strides[1:] == rows.stride()[1:]
 
+    def window(self, slot: int, start: int, length: int) -> torch.Tensor:
+        """Only a wrapped window needs the reserved scratch rows."""
+        rows = self.slots[slot]
+        if length == self._ring_size and not start:
+            return rows
+        end = start + length
+        if end <= self._ring_size:
+            return rows[start:end]
+        return torch.cat((rows[start:], rows[: end - self._ring_size]), out=self.ordered_rows)
+
     def store_rows(
         self,
         query: torch.Tensor,
