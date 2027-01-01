@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -536,8 +536,8 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
-        # Models can replace the library list during setup. Cache only the classes
-        # that contribute a key, including libraries that do no step planning.
+        # Models can replace the library list during setup. Refresh both the classes
+        # that supply step keys and the instances that supply request keys.
         if self._key_libs_src is not self.fmha_libs:
             self._key_libs_src = self.fmha_libs
             self._key_libs = tuple(

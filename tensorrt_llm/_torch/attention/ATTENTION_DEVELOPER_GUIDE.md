@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Attention Developer Guide
@@ -798,9 +798,9 @@ Size-based checks must give the same result throughout each cache grid cell.
 Add a grid boundary wherever a support or preference decision changes.
 On a cache hit, the manager reuses the selected library without repeating either check.
 
-Override `Fmha.request_selection_key(q, k, v, metadata, forward_args)` for
-request properties that the shared key and per-step plan do not cover.
-The manager collects keys only from candidate libraries that override the hook.
+Use the class method `selection_cache_key(metadata)` for extra step state.
+Override the instance method `request_selection_key(q, k, v, metadata, forward_args)`
+for additional request properties. The manager calls only the hooks that a library overrides.
 Return immutable host values. Do not retain tensors or synchronize the device.
 Keep the key next to the support checks. Separate requests that can select
 different fallback libraries, even if your library declines both.
