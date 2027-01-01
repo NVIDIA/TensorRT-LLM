@@ -10305,6 +10305,35 @@ class KVCacheManagerV2(BaseResourceManager):
             or getattr(self, "_sleep_restore_mode", None) is not None
         )
 
+    def _lower_tiers_can_absorb_eviction(self, evict_needed: int) -> bool:
+        """Return True if lower tiers are guaranteed to absorb ``evict_needed`` HELD GPU pages."""
+        if evict_needed <= 0:
+            return True
+        impl = getattr(self, "impl", None)
+        if impl is None or getattr(impl, "any_remote_level_failed", False):
+            return False
+        tiers = getattr(impl, "cache_tier_list", None)
+        if not isinstance(tiers, (list, tuple)) or len(tiers) <= 1:
+            return False
+        capacity = 0
+        last_level = len(tiers) - 1
+        for level in range(1, len(tiers)):
+            tier_stats = self._get_storage_statistics(CacheLevel(level))
+            if not isinstance(tier_stats, (list, tuple)) or len(tier_stats) != 1:
+                return False
+            tier_st = tier_stats[0]
+            room = (
+                getattr(tier_st, "available", None)
+                if level == last_level
+                else getattr(tier_st, "free", None)
+            )
+            if not _is_strict_int(room) or room < 0:
+                return False
+            capacity += room
+            if capacity >= evict_needed:
+                return True
+        return False
+
     def _can_fit_context_resume(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
         """Return False before cold-tier H2D migration if GPU slots cannot fit prefix + chunk.
 
@@ -10312,7 +10341,8 @@ class KVCacheManagerV2(BaseResourceManager):
         Leaves failed chunk fields as None when native ``KvCache::resume`` itself would fail
         (above ``max_util_for_resume`` or ``cold_blocks + partial_copy_slot > available``).
         Defers to native resume when matched hot GPU pages could be evictable in ``available``
-        and make the failure stage ambiguous (``available < resume_blocks + hot_blocks``).
+        (``available < resume_blocks + hot_blocks``) or when GPU eviction required for resume
+        cannot be guaranteed absorbed by lower tiers (``sum(mid.free) + last.available``).
         Records the pre-alignment chunk budget and settled position when only
         ``cold_blocks + new_blocks > available``.
         """
@@ -10401,6 +10431,12 @@ class KVCacheManagerV2(BaseResourceManager):
         cur_blocks = ceil_div(max(kv_cache.capacity, reused), self.tokens_per_block)
         new_blocks = max(0, ceil_div(target_cap, self.tokens_per_block) - cur_blocks)
         if cold_blocks + new_blocks > st.available:
+            gpu_free = getattr(st, "free", None)
+            if not _is_strict_int(gpu_free) or gpu_free < 0:
+                return True
+            evict_needed = resume_blocks - gpu_free
+            if evict_needed > 0 and not self._lower_tiers_can_absorb_eviction(evict_needed):
+                return True
             self._last_preflight_failed_chunk_tokens = budget_chunk
             self._last_preflight_failed_position = eff_pos
             return False

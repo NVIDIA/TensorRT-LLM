@@ -9117,6 +9117,7 @@ def _make_preflight_manager_stub(
     *,
     tokens_per_block: int = 32,
     available: int = 15,
+    free: int | None = None,
     total: int = 100,
     unavailable: int | None = None,
     max_util_for_resume: float = 0.95,
@@ -9125,6 +9126,7 @@ def _make_preflight_manager_stub(
     regions: list | None = None,
     init_tokens_per_block: int | None = None,
     stats: list | None = None,
+    lower_tier_stats: dict[int, list] | None = None,
     cls: type = KVCacheManagerV2,
 ) -> KVCacheManagerV2:
     """Create a lightweight KVCacheManagerV2 stub for direct preflight unit tests."""
@@ -9164,6 +9166,11 @@ def _make_preflight_manager_stub(
         layers=layer_list,
         regions=regions or [],
     )
+    tier_list = (
+        list(range(max(lower_tier_stats) + 1))
+        if lower_tier_stats
+        else ([0, 1] if has_cache_tier_below_gpu else [0])
+    )
     mgr.impl = SimpleNamespace(
         init_config=SimpleNamespace(
             max_util_for_resume=max_util_for_resume,
@@ -9171,17 +9178,30 @@ def _make_preflight_manager_stub(
             layers=layer_list,
             regions=regions or [],
         ),
-        cache_tier_list=[0, 1] if has_cache_tier_below_gpu else [0],
+        cache_tier_list=tier_list,
         any_remote_level_failed=False,
         num_locality_domains=1,
     )
     unavail = total - available if unavailable is None else unavailable
+    free_slots = available if free is None else free
     stat_list = (
         stats
         if stats is not None
-        else [SimpleNamespace(total=total, available=available, unavailable=unavail, evictable=0)]
+        else [
+            SimpleNamespace(
+                total=total,
+                available=available,
+                free=free_slots,
+                unavailable=unavail,
+                evictable=max(0, available - free_slots),
+            )
+        ]
     )
-    mgr._get_storage_statistics = Mock(return_value=stat_list)
+    if lower_tier_stats is None:
+        mgr._get_storage_statistics = Mock(return_value=stat_list)
+    else:
+        stats_by_level = {0: stat_list, **lower_tier_stats}
+        mgr._get_storage_statistics = Mock(side_effect=lambda level: stats_by_level[int(level)])
     return mgr
 
 
@@ -9350,6 +9370,103 @@ class TestColdPrefixResumePreflight:
         )
         assert mgr_mixed_resize_fail._can_fit_context_resume(mixed_large_req, mixed_cache) is False
         assert mgr_mixed_resize_fail._last_preflight_failed_chunk_tokens == 64
+
+        # Saturated lower tier on GPU eviction: when st.free < resume_blocks, evicting HELD GPU
+        # pages from other suspended requests throws OutOfPagesError if lower tiers cannot absorb
+        # evict_needed = resume_blocks - st.free pages (sum(mid.free) + last.available).
+        sat_req = make_ctx_request(6, 64, prompt_len=64)
+        sat_req.is_disagg_generation_init_state = False
+        sat_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 32),  # 1 cold block
+            num_committed_tokens=32,
+            capacity=32,
+        )
+        mgr_sat_host = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=1,
+            free=0,
+            total=10,
+            lower_tier_stats={1: [SimpleNamespace(total=10, available=0, free=0, evictable=0)]},
+        )
+        mgr_sat_host._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_sat_host._can_fit_context_resume(sat_req, sat_cache) is True
+        assert mgr_sat_host._last_preflight_failed_chunk_tokens is None
+        assert mgr_sat_host._get_storage_statistics.call_count == 2
+
+        mgr_host_ok = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=1,
+            free=0,
+            total=10,
+            lower_tier_stats={1: [SimpleNamespace(total=10, available=1, free=0, evictable=1)]},
+        )
+        mgr_host_ok._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_host_ok._can_fit_context_resume(sat_req, sat_cache) is False
+        assert mgr_host_ok._last_preflight_failed_chunk_tokens == 32
+        mgr_host_ok.impl.any_remote_level_failed = True
+        assert mgr_host_ok._can_fit_context_resume(sat_req, sat_cache) is True
+        assert mgr_host_ok._last_preflight_failed_chunk_tokens is None
+
+        # When GPU free slots already cover resume_blocks, lower tiers are never queried.
+        mgr_gpu_free_ok = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=1,
+            free=1,
+            total=10,
+            lower_tier_stats={1: [SimpleNamespace(total=10, available=0, free=0, evictable=0)]},
+        )
+        mgr_gpu_free_ok._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_gpu_free_ok._can_fit_context_resume(sat_req, sat_cache) is False
+        assert mgr_gpu_free_ok._last_preflight_failed_chunk_tokens == 32
+        assert mgr_gpu_free_ok._get_storage_statistics.call_count == 1
+
+        # 3-tier absorption (GPU -> Host -> Disk): intermediate tier counts only free (its
+        # evictable pages may be HELD), while last tier counts available (free + droppable).
+        tier3_req = make_ctx_request(7, 128, prompt_len=128)
+        tier3_req.is_disagg_generation_init_state = False
+        tier3_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 96),  # 3 cold blocks
+            num_committed_tokens=96,
+            capacity=96,
+        )
+        mgr_3tier_short = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=3,
+            free=0,
+            total=20,
+            lower_tier_stats={
+                1: [SimpleNamespace(total=20, available=6, free=1, evictable=5)],
+                2: [SimpleNamespace(total=20, available=1, free=0, evictable=1)],
+            },
+        )
+        mgr_3tier_short._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_3tier_short._can_fit_context_resume(tier3_req, tier3_cache) is True
+
+        mgr_3tier_ok = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=3,
+            free=0,
+            total=20,
+            lower_tier_stats={
+                1: [SimpleNamespace(total=20, available=6, free=1, evictable=5)],
+                2: [SimpleNamespace(total=20, available=2, free=0, evictable=2)],
+            },
+        )
+        mgr_3tier_ok._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_3tier_ok._can_fit_context_resume(tier3_req, tier3_cache) is False
+        assert mgr_3tier_ok._last_preflight_failed_chunk_tokens == 32
 
         # Utilization above max_util_for_resume also fails as an unconditional resume failure
         # (failed_chunk=None), even when cold_blocks <= available and resize would exceed room.
@@ -9910,7 +10027,57 @@ class TestColdPrefixResumePreflight:
         assert sched_mixed._ctx_prepare_failed is True
         assert preempt_mixed == [1]
 
-        # 3f. Non-chunked mode, preflight_chunk > 0 while !_snapshot_gpu_can_resume() (exceeding
+        # 3f. Non-chunked mode, saturated host tier when GPU eviction is needed (1 cold block,
+        #     1 new block, GPU free=0/available=1, host available=0): preflight defers to native
+        #     resume, which fails with OutOfPagesError -> STOP (not SKIP).
+        pf_sat = _make_preflight_manager_stub(
+            tokens_per_block=32,
+            available=1,
+            free=0,
+            total=10,
+            lower_tier_stats={1: [SimpleNamespace(total=10, available=0, free=0, evictable=0)]},
+        )
+        sat_32_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 32),
+            num_committed_tokens=32,
+            capacity=32,
+        )
+
+        def prepare_sat_host(req: Mock, reuse_limit: int | None = None) -> bool:
+            if req.py_request_id == 1:
+                pf_sat._context_preflight_spec = mgr_sat_sched._context_preflight_spec
+                assert pf_sat._can_fit_context_resume(req, sat_32_cache) is True
+                mgr_sat_sched._last_preflight_failed_chunk_tokens = (
+                    pf_sat._last_preflight_failed_chunk_tokens
+                )
+                mgr_sat_sched._last_preflight_failed_position = (
+                    pf_sat._last_preflight_failed_position
+                )
+                # Simulate native KvCache::resume() failing on saturated last tier.
+                return False
+            return True
+
+        mgr_sat_sched = make_kv_cache_manager(
+            tokens_per_block=32,
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_sat_host,
+        )
+        mgr_sat_sched.can_resume_fresh_cache.return_value = True
+        sched_sat = make_scheduler(mgr_sat_sched, max_num_tokens=1024, ctx_chunk_config=None)
+        preempt_sat: list[int] = []
+        sched_sat._preempt_for_resume = lambda req, _pfp: preempt_sat.append(req.py_request_id)
+        req_sat = make_ctx_request(1, 64, prompt_len=64)
+        req_sat.is_disagg_generation_init_state = False
+        out_sat = sched_sat.schedule_request(
+            [req_sat, make_ctx_request(2, 32, prompt_len=32)], set()
+        )
+        assert out_sat.context_requests == []
+        assert mgr_sat_sched.prepare_context.call_count == 1
+        assert sched_sat._ctx_prepare_failed is True
+        assert preempt_sat == [1]
+
+        # 3g. Non-chunked mode, preflight_chunk > 0 while !_snapshot_gpu_can_resume() (exceeding
         #     max_util_for_resume): treats as prefix-resume failure, sets _ctx_prepare_failed,
         #     invokes _preempt_for_resume, latches _gpu_resume_pressure, and returns STOP.
         def prepare_over_util(req: Mock, reuse_limit: int | None = None) -> bool:
