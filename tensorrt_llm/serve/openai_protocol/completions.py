@@ -129,17 +129,30 @@ class CompletionRequest(OpenAIBaseModel):
     stream: Optional[bool] = False
     stream_options: Optional[StreamOptions] = None
     suffix: Optional[str] = None
-    temperature: Optional[float] = None
-    top_p: Optional[float] = None
+    temperature: Optional[float] = Field(
+        default=None, ge=0.0, description="Sampling temperature; must be >= 0.")
+    top_p: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Nucleus sampling probability; must be in [0, 1].")
     user: Optional[str] = None
     lora_request: Optional[LoRARequest] = None
     prompt_ignore_length: Optional[int] = 0
 
     # doc: begin-completion-sampling-params
     use_beam_search: bool = False
-    top_k: int = 0
+    top_k: int = Field(
+        default=0,
+        ge=0,
+        description="Top-k sampling; must be >= 0 (0 disables top-k).")
     top_p_min: float = 0.0
-    min_p: float = 0.0
+    min_p: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Minimum token probability scaled by the top token's "
+        "probability; must be in [0, 1] (0 disables min-p).")
     repetition_penalty: float = 1.0
     # Unset by default so the engine picks its own beam-search defaults, as it
     # does for requests coming through the Python API. Sending concrete values

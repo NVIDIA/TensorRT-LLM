@@ -241,12 +241,17 @@ class ResponsesRequest(OpenAIBaseModel):
                           "priority"] = "auto"
     store: Optional[bool] = True
     stream: Optional[bool] = False
-    temperature: Optional[float] = None
+    temperature: Optional[float] = Field(
+        default=None, ge=0.0, description="Sampling temperature; must be >= 0.")
     text: Optional[ResponseTextConfig] = None
     tool_choice: ToolChoice = "auto"
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: Optional[int] = 0
-    top_p: Optional[float] = None
+    top_p: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Nucleus sampling probability; must be in [0, 1].")
     truncation: Optional[Literal["auto", "disabled"]] = "disabled"
     user: Optional[str] = None
 
