@@ -2273,8 +2273,7 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
         auto& storage = manager->storage();
 
-        // Range validation and effective-value updates on host reserve fraction [0.0, 0.5]
-        // and max pending write bytes >= 1 GiB.
+        // Range validation and effective-value updates on host reserve fraction [0.0, 0.5].
         EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
         EXPECT_THROW(manager->setDiskHostReserveFraction(-0.01F), TllmException);
         EXPECT_THROW(manager->setDiskHostReserveFraction(0.51F), TllmException);
@@ -2285,15 +2284,6 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.5F);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.0F));
         EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
-
-        auto const initialPendingCap = storage.diskMaxPendingWriteBytes(kDiskLevel);
-        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(0), TllmException);
-        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes((size_t{1} << 30) - 1), TllmException);
-        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), initialPendingCap);
-        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{1} << 30));
-        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{1} << 30);
-        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{16} << 30));
-        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{16} << 30);
 
         auto const hostGroup = storage.getPoolGroupIndex(kHostLevel, lifeCycle);
         auto const hostSlots = storage.getStatistics(kHostLevel, hostGroup).total;
@@ -2310,9 +2300,7 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
 
         // Raising reserve fraction at runtime takes effect on the next maintainHostReserve().
         manager->setDiskHostReserveFraction(0.5F);
-        manager->setDiskMaxPendingWriteBytes(size_t{2} << 30);
         EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.5F);
-        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{2} << 30);
         size_t totalMoved = 0;
         for (SlotCount i = 0; i < hostSlots && storage.getStatistics(kHostLevel, hostGroup).free < targetReserve; ++i)
         {
@@ -2334,7 +2322,7 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         EXPECT_EQ(manager->maintainHostReserve(), 0U);
     }
 
-    // 2. Lock-step disk I/O keeps runtime setters as no-ops while still enforcing range checks.
+    // 2. Lock-step disk I/O keeps the runtime setter as a no-op while enforcing range checks.
     {
         auto config = makeConfig();
         config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
@@ -2348,14 +2336,10 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
 
         auto& storage = manager->storage();
         auto const initialLockStepFraction = storage.diskHostReserveFraction(kDiskLevel);
-        auto const initialLockStepPending = storage.diskMaxPendingWriteBytes(kDiskLevel);
 
         EXPECT_THROW(manager->setDiskHostReserveFraction(0.6F), TllmException);
-        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(size_t{512} << 20), TllmException);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.5F));
-        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{2} << 30));
         EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), initialLockStepFraction);
-        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), initialLockStepPending);
 
         auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
         auto const hostGroup = manager->storage().getPoolGroupIndex(kHostLevel, lifeCycle);
@@ -2375,9 +2359,7 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         FuncGuard shutdownGuard([&] { manager->shutdown(); });
 
         EXPECT_THROW(manager->setDiskHostReserveFraction(-0.1F), TllmException);
-        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(1024), TllmException);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.25F));
-        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{2} << 30));
     }
 }
 

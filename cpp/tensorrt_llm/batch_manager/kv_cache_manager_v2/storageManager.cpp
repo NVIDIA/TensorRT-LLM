@@ -4788,32 +4788,9 @@ void StorageManager::setDiskHostReserveFraction(float fraction)
     }
 }
 
-void StorageManager::setDiskMaxPendingWriteBytes(size_t maxPendingBytes)
-{
-    constexpr size_t kMinDiskMaxPendingWriteBytes = size_t{1} << 30;
-    TLLM_CHECK_WITH_INFO(maxPendingBytes >= kMinDiskMaxPendingWriteBytes,
-        "Disk max pending write bytes must be >= %zu (1 GiB), got %zu", kMinDiskMaxPendingWriteBytes, maxPendingBytes);
-    if (!mHasDiskLevel || mLockStepDiskIo)
-    {
-        return;
-    }
-    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
-    {
-        if (cacheTier(level) == CacheTier::DISK)
-        {
-            mMaxPendingWriteBytesAt.at(level) = maxPendingBytes;
-        }
-    }
-}
-
 float StorageManager::diskHostReserveFraction(CacheLevel level) const
 {
     return mHostReserveFractionAt.at(level);
-}
-
-size_t StorageManager::diskMaxPendingWriteBytes(CacheLevel level) const
-{
-    return mMaxPendingWriteBytesAt.at(level);
 }
 
 // ---------------------------------------------------------------------------

@@ -466,9 +466,6 @@ public:
     // Dynamically update the disk tier's host reserve fraction (in [0.0, 0.5]) for subsequent
     // maintainHostReserve() calls. No-op without a disk tier or under lock-step disk I/O.
     void setDiskHostReserveFraction(float fraction);
-    // Dynamically update the disk tier's pending-write byte cap (>= 1 GiB) for subsequent
-    // maintainHostReserve() calls. No-op without a disk tier or under lock-step disk I/O.
-    void setDiskMaxPendingWriteBytes(size_t maxPendingBytes);
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.

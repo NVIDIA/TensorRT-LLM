@@ -3355,16 +3355,9 @@ class KVCacheManagerV2(BaseResourceManager):
     _disk_calib_window_start: float = 0.0
     _disk_calib_window_required_write_bytes: int = 0
     _disk_calib_window_background_write_bytes: int = 0
-    _disk_calib_window_write_bytes: int = 0
-    _disk_calib_window_busy_time_ns: int = 0
     _disk_calib_window_deferred_pages: int = 0
-    _disk_calib_window_pending_write_peak: int = 0
-    _disk_calib_window_active_onboard: bool = False
-    _disk_calib_onboard_throttled: int = 0
-    _disk_calib_onboard_oom_or_bypass: int = 0
     _disk_calib_last_req_w_ratio: float = 0.0
     _disk_calib_last_deferred_pages: int = 0
-    _disk_calib_last_throttled: int = 0
     _disk_calib_last_host_immediate_free_bytes: int = 0
 
     def enable_prefix_window_retention(self) -> None:
@@ -13629,23 +13622,16 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache_type: CacheTypeCpp,
         host_quota: int,
     ) -> None:
-        """Initialize the AIMD disk-reserve controller from Layer-1 calibration params."""
+        """Initialize the online disk-reserve controller from Layer-1 calibration params."""
         now = time.monotonic()
         self._disk_reserve_controller = None
         self._disk_calib_log_start = now
         self._disk_calib_window_start = now
         self._disk_calib_window_required_write_bytes = 0
         self._disk_calib_window_background_write_bytes = 0
-        self._disk_calib_window_write_bytes = 0
-        self._disk_calib_window_busy_time_ns = 0
         self._disk_calib_window_deferred_pages = 0
-        self._disk_calib_window_pending_write_peak = 0
-        self._disk_calib_window_active_onboard = False
-        self._disk_calib_onboard_throttled = 0
-        self._disk_calib_onboard_oom_or_bypass = 0
         self._disk_calib_last_req_w_ratio = 0.0
         self._disk_calib_last_deferred_pages = 0
-        self._disk_calib_last_throttled = 0
         self._disk_calib_last_host_immediate_free_bytes = 0
 
         params = getattr(self, "_disk_auto_calibrate_params", None)
@@ -13680,7 +13666,6 @@ class KVCacheManagerV2(BaseResourceManager):
             host_quota_bytes=effective_host_quota,
             initial_reserve_fraction=float(params.reserve_fraction),
             initial_onboard_share=float(params.onboard_share),
-            initial_max_pending_write_bytes=int(params.max_pending_write_bytes),
         )
         self._disk_onboard_share = self._disk_reserve_controller.onboard_share
         self._disk_evict_floor_fraction = self._disk_reserve_controller.evict_floor_fraction
@@ -13688,30 +13673,6 @@ class KVCacheManagerV2(BaseResourceManager):
             self._disk_reserve_controller.host_quota_bytes
             * self._disk_reserve_controller.evict_floor_fraction
         )
-
-    def record_disk_onboard_throttled(self, count: int = 1) -> None:
-        """Record context onboard admission throttles for the current AIMD fast window."""
-        if count > 0:
-            self._disk_calib_onboard_throttled += int(count)
-
-    def record_disk_onboard_oom_or_bypass(self, count: int = 1) -> None:
-        """Record onboard OOM/bypass events for the current AIMD fast window."""
-        if count > 0:
-            self._disk_calib_onboard_oom_or_bypass += int(count)
-
-    @property
-    def disk_calib_onboard_share(self) -> Optional[float]:
-        """Current AIMD onboard share of host reserve, or None when inactive."""
-        if self._disk_reserve_controller is None:
-            return None
-        return self._disk_reserve_controller.onboard_share
-
-    @property
-    def disk_calib_evict_floor_fraction(self) -> float:
-        """Current AIMD eviction floor fraction of host slots."""
-        if self._disk_reserve_controller is None:
-            return 0.0
-        return self._disk_reserve_controller.evict_floor_fraction
 
     def _sample_disk_calib_host_headroom(
         self, secondary_stats_by_level: Optional[Sequence[Sequence[Any]]] = None
@@ -13755,7 +13716,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return min_free_frac, free_bytes
 
     def _accumulate_disk_calib_sample(self, sample: Any) -> None:
-        """Fold one DiskIoIterationStats sample into the active AIMD calibration window."""
+        """Fold one DiskIoIterationStats sample into the active calibration window."""
         if self._disk_reserve_controller is None or getattr(self, "_lock_step_disk_io", False):
             return
         self._disk_calib_window_required_write_bytes += max(
@@ -13764,25 +13725,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disk_calib_window_background_write_bytes += max(
             0, int(getattr(sample, "background_write_bytes", 0))
         )
-        self._disk_calib_window_write_bytes += max(0, int(getattr(sample, "write_bytes", 0)))
-        self._disk_calib_window_busy_time_ns += max(0, int(getattr(sample, "busy_time_ns", 0)))
         self._disk_calib_window_deferred_pages = max(
             self._disk_calib_window_deferred_pages,
             max(0, int(getattr(sample, "reserve_deferred_pages", 0))),
         )
-        self._disk_calib_window_pending_write_peak = max(
-            self._disk_calib_window_pending_write_peak,
-            max(0, int(getattr(sample, "pending_write_bytes", 0))),
-        )
-        if (
-            int(getattr(sample, "onboarded_requests", 0)) > 0
-            or int(getattr(sample, "onboard_failures", 0)) > 0
-            or int(getattr(sample, "onboards_in_flight", 0)) > 0
-        ):
-            self._disk_calib_window_active_onboard = True
 
     def _apply_disk_calib_decision(self, decision: DiskCalibDecision) -> None:
-        """Apply AIMD outputs, guarding C++ runtime setters against lock-step and secondary roles."""
+        """Apply calibration outputs, guarding the C++ setter against lock-step and secondary roles."""
         self._disk_onboard_share = decision.onboard_share
         self._disk_evict_floor_fraction = decision.evict_floor_fraction
         ctrl = self._disk_reserve_controller
@@ -13797,14 +13746,11 @@ class KVCacheManagerV2(BaseResourceManager):
         if decision.reserve_changed:
             self.impl.set_disk_host_reserve_fraction(decision.reserve_fraction)
             self._host_reserve_fraction = decision.reserve_fraction
-        if decision.max_pending_changed:
-            self.impl.set_disk_max_pending_write_bytes(decision.max_pending_write_bytes)
-            self._disk_max_pending_write_bytes = decision.max_pending_write_bytes
 
     def _maybe_step_disk_reserve_controller(
         self, *, now: Optional[float] = None
     ) -> Optional[DiskCalibDecision]:
-        """Step the AIMD controller once at least ``fast_interval_s`` has elapsed."""
+        """Step the disk-reserve controller once at least ``fast_interval_s`` has elapsed."""
         ctrl = self._disk_reserve_controller
         if ctrl is None or getattr(self, "_lock_step_disk_io", False):
             return None
@@ -13816,39 +13762,20 @@ class KVCacheManagerV2(BaseResourceManager):
         min_free_frac, _ = self._sample_disk_calib_host_headroom()
         req_writes = self._disk_calib_window_required_write_bytes
         bg_writes = self._disk_calib_window_background_write_bytes
-        active_onboard = (
-            self._disk_calib_window_active_onboard
-            or bool(getattr(self, "_context_onboards", ()))
-            or int(getattr(self, "_iter_onboarded_requests", 0)) > 0
-            or int(getattr(self, "_iter_onboard_failures", 0)) > 0
-        )
         window_stats = DiskCalibWindowStats(
             elapsed_s=elapsed,
             required_write_bytes=req_writes,
             background_write_bytes=bg_writes,
-            write_bytes=self._disk_calib_window_write_bytes,
-            busy_time_ns=self._disk_calib_window_busy_time_ns,
             reserve_deferred_pages=self._disk_calib_window_deferred_pages,
-            pending_write_bytes_peak=self._disk_calib_window_pending_write_peak,
-            onboard_throttled=self._disk_calib_onboard_throttled,
-            onboard_oom_or_bypass=self._disk_calib_onboard_oom_or_bypass,
-            active_onboard=active_onboard,
             min_group_free_fraction=min_free_frac,
         )
         self._disk_calib_last_req_w_ratio = req_writes / max(1, req_writes + bg_writes)
         self._disk_calib_last_deferred_pages = self._disk_calib_window_deferred_pages
-        self._disk_calib_last_throttled = self._disk_calib_onboard_throttled
 
         self._disk_calib_window_start = current_time
         self._disk_calib_window_required_write_bytes = 0
         self._disk_calib_window_background_write_bytes = 0
-        self._disk_calib_window_write_bytes = 0
-        self._disk_calib_window_busy_time_ns = 0
         self._disk_calib_window_deferred_pages = 0
-        self._disk_calib_window_pending_write_peak = 0
-        self._disk_calib_window_active_onboard = False
-        self._disk_calib_onboard_throttled = 0
-        self._disk_calib_onboard_oom_or_bypass = 0
 
         decision = ctrl.update(window_stats)
         self._apply_disk_calib_decision(decision)
@@ -13865,15 +13792,13 @@ class KVCacheManagerV2(BaseResourceManager):
         return (
             f"calib: reserve={ctrl.reserve_fraction:.3f} "
             f"onboard_share={ctrl.onboard_share:.3f} "
-            f"max_pending={ctrl.max_pending_write_bytes / gib:.2f}GiB "
             f"host_free={self._disk_calib_last_host_immediate_free_bytes / gib:.2f}GiB "
             f"deferred={self._disk_calib_last_deferred_pages} "
-            f"req_w_ratio={self._disk_calib_last_req_w_ratio:.3f} "
-            f"throttled={self._disk_calib_last_throttled}"
+            f"req_w_ratio={self._disk_calib_last_req_w_ratio:.3f}"
         )
 
     def _poll_disk_calib_step(self) -> None:
-        """Drive periodic AIMD updates and compact calibration logging from prepare_resources."""
+        """Drive periodic calibration updates and compact logging from prepare_resources."""
         ctrl = self._disk_reserve_controller
         if ctrl is None or getattr(self, "_lock_step_disk_io", False):
             return
@@ -13897,7 +13822,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 logger.info(f"KV cache manager v2 disk {calib_line}")
 
     def _collect_disk_calib_iteration_stats(self) -> Optional[DiskCalibIterationStats]:
-        """Snapshot disk-reserve calibration gauges while the AIMD controller is active."""
+        """Snapshot disk-reserve calibration gauges while the controller is active."""
         ctrl = self._disk_reserve_controller
         if ctrl is None:
             return None

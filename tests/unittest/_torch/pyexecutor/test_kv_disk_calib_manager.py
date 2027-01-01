@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Manager-level regression tests for KVCacheManagerV2 AIMD disk-reserve polling and setters."""
+"""Manager-level regression tests for KVCacheManagerV2 disk-reserve calibration polling and setter."""
 
 from __future__ import annotations
 
@@ -67,12 +67,10 @@ def _make_manager(
     *,
     lock_step: bool = False,
     owns_pool_stats: bool = True,
-    active_onboard: bool = True,
     with_controller: bool = True,
     host_quota_bytes: int = 512 * GIB,
     initial_reserve_fraction: float = 0.10,
     initial_onboard_share: float = 0.50,
-    initial_max_pending_write_bytes: int = 8 * GIB,
     io_samples: list[SimpleNamespace] | None = None,
     headroom_free_bytes: int = 12 * GIB,
     headroom_min_free_fraction: float = 0.04,
@@ -89,8 +87,7 @@ def _make_manager(
         0.04, initial_reserve_fraction * (1.0 - initial_onboard_share)
     )
     manager._disk_evict_floor_bytes = int(host_quota_bytes * manager._disk_evict_floor_fraction)
-    manager._disk_max_pending_write_bytes = initial_max_pending_write_bytes
-    manager._context_onboards = {1: object()} if active_onboard else {}
+    manager._context_onboards = {}
     manager._iter_onboarded_requests = 0
     manager._iter_onboard_failures = 0
     manager._iter_onboard_wait_s = 0.0
@@ -102,22 +99,14 @@ def _make_manager(
     manager._disk_calib_window_start = 0.0
     manager._disk_calib_window_required_write_bytes = 0
     manager._disk_calib_window_background_write_bytes = 0
-    manager._disk_calib_window_write_bytes = 0
-    manager._disk_calib_window_busy_time_ns = 0
     manager._disk_calib_window_deferred_pages = 0
-    manager._disk_calib_window_pending_write_peak = 0
-    manager._disk_calib_window_active_onboard = False
-    manager._disk_calib_onboard_throttled = 0
-    manager._disk_calib_onboard_oom_or_bypass = 0
     manager._disk_calib_last_req_w_ratio = 0.0
     manager._disk_calib_last_deferred_pages = 0
-    manager._disk_calib_last_throttled = 0
     manager._disk_calib_last_host_immediate_free_bytes = 0
     manager._disk_reserve_controller = AdaptiveDiskReserveController(
         host_quota_bytes=host_quota_bytes,
         initial_reserve_fraction=initial_reserve_fraction,
         initial_onboard_share=initial_onboard_share,
-        initial_max_pending_write_bytes=initial_max_pending_write_bytes,
         allow_slow_loop=owns_pool_stats,
     )
     if not with_controller:
@@ -135,46 +124,37 @@ def _make_manager(
             )
         ),
         set_disk_host_reserve_fraction=Mock(),
-        set_disk_max_pending_write_bytes=Mock(),
     )
     return manager
 
 
 @pytest.mark.parametrize("drain_before_poll", [False, True])
-def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
+def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setter(
     monkeypatch: pytest.MonkeyPatch, drain_before_poll: bool
 ) -> None:
-    """Polling across fast/slow intervals forwards I/O samples and calls C++ runtime setters."""
+    """Polling across slow intervals forwards I/O samples and updates the native reserve setter."""
     now = [0.5]
     monkeypatch.setattr(kv_cache_manager_v2_module.time, "monotonic", lambda: now[0])
     info_mock = Mock()
     monkeypatch.setattr(kv_cache_manager_v2_module.logger, "info", info_mock)
 
     manager = _make_manager(
-        active_onboard=False,
         io_samples=[
-            # t=4.0s: deferred write pressure + 12 GiB/s write BW expands max_pending to 24 GiB.
+            # t=4.0s: deferred writes trigger the anti-avalanche hold; reserve stays at 0.10.
             _io_sample(
                 required_write_bytes=2 * GIB,
                 background_write_bytes=10 * GIB,
-                write_bytes=12 * GIB,
-                busy_time_ns=1_000_000_000,
                 reserve_deferred_pages=8,
-                pending_write_bytes=4 * GIB,
             ),
             # t=8.0s & t=12.0s: two pure shortfall slow windows grow reserve_fraction to 0.12.
             _io_sample(
                 required_write_bytes=2 * GIB,
                 background_write_bytes=8 * GIB,
-                write_bytes=10 * GIB,
-                busy_time_ns=1_000_000_000,
                 reserve_deferred_pages=0,
             ),
             _io_sample(
                 required_write_bytes=2 * GIB,
                 background_write_bytes=8 * GIB,
-                write_bytes=10 * GIB,
-                busy_time_ns=1_000_000_000,
                 reserve_deferred_pages=0,
             ),
             # t=60.0s: triggers periodic compact calibration log.
@@ -202,26 +182,22 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
         else:
             manager._accumulate_disk_calib_sample(prior_samples[idx])
 
-    # Below fast_interval_s (1.0s): no drain, no controller step, no setters.
+    # Below fast_interval_s (1.0s): no drain, no controller step, no setter.
     manager._poll_disk_calib_step()
     manager.impl.get_and_reset_disk_io_stats.assert_not_called()
-    manager.impl.set_disk_max_pending_write_bytes.assert_not_called()
     manager.impl.set_disk_host_reserve_fraction.assert_not_called()
 
-    # Cross slow interval (4.0s): fast MD shrinks onboard_share; slow Case 1 raises max_pending.
-    manager._iter_onboarded_requests = 1
+    # Cross slow interval (4.0s): deferred writes hold reserve_fraction and keep Layer-1 share.
     _run_prior_drain(0)
     now[0] = 4.0
     manager._poll_disk_calib_step()
-    manager._iter_onboarded_requests = 0
     manager.impl.get_and_reset_disk_io_stats.assert_called_with(include_pool_stats=True)
-    assert manager._disk_onboard_share == pytest.approx(0.35)
-    assert manager._disk_evict_floor_fraction == pytest.approx(0.065)
-    assert manager._disk_evict_floor_bytes == int(512 * GIB * 0.065)
-    manager.impl.set_disk_max_pending_write_bytes.assert_called_once_with(24 * GIB)
+    assert manager._disk_onboard_share == pytest.approx(0.50)
+    assert manager._disk_evict_floor_fraction == pytest.approx(0.05)
+    assert manager._disk_evict_floor_bytes == int(512 * GIB * 0.05)
     manager.impl.set_disk_host_reserve_fraction.assert_not_called()
 
-    # Two pure shortfall slow windows trigger Case 3 reserve growth (0.10 -> 0.12).
+    # Two pure shortfall slow windows grow reserve_fraction (0.10 -> 0.12) and raise evict floor.
     _run_prior_drain(1)
     now[0] = 8.0
     manager._poll_disk_calib_step()
@@ -233,6 +209,9 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
     manager.impl.set_disk_host_reserve_fraction.assert_called_once()
     assert manager.impl.set_disk_host_reserve_fraction.call_args.args[0] == pytest.approx(0.12)
     assert manager._host_reserve_fraction == pytest.approx(0.12)
+    assert manager._disk_onboard_share == pytest.approx(0.50)
+    assert manager._disk_evict_floor_fraction == pytest.approx(0.06)
+    assert manager._disk_evict_floor_bytes == int(512 * GIB * 0.06)
 
     # Reaching the 60s log interval emits the compact calib summary line.
     now[0] = 60.0
@@ -240,7 +219,9 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
     assert info_mock.call_count == 1
     log_msg = info_mock.call_args.args[0]
     assert "calib: reserve=0.120" in log_msg
-    assert "max_pending=24.00GiB" in log_msg
+    assert "onboard_share=0.500" in log_msg
+    assert "max_pending=" not in log_msg
+    assert "throttled=" not in log_msg
 
 
 def test_collect_disk_calib_iteration_stats_requires_controller_and_skips_headroom_snapshot() -> (
@@ -332,7 +313,6 @@ def test_init_disk_reserve_controller_gating_and_seeds(
     if not expect_active:
         assert manager._disk_reserve_controller is None
         manager.impl.set_disk_host_reserve_fraction.assert_not_called()
-        manager.impl.set_disk_max_pending_write_bytes.assert_not_called()
         return
 
     ctrl = manager._disk_reserve_controller
@@ -340,7 +320,6 @@ def test_init_disk_reserve_controller_gating_and_seeds(
     assert ctrl.host_quota_bytes == native_host_quota
     assert ctrl.reserve_fraction == pytest.approx(0.14)
     assert ctrl.onboard_share == pytest.approx(0.40)
-    assert ctrl.max_pending_write_bytes == 16 * GIB
     assert manager._disk_evict_floor_bytes == int(native_host_quota * ctrl.evict_floor_fraction)
 
 

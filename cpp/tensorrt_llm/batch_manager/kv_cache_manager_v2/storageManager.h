@@ -320,16 +320,8 @@ public:
     //! is active.
     void setDiskHostReserveFraction(float fraction);
 
-    //! Update the disk tier's pending-write byte cap (must be >= 1 GiB) for subsequent
-    //! maintainHostReserve() calls. No-op when no disk tier is configured or lock-step disk I/O
-    //! is active.
-    void setDiskMaxPendingWriteBytes(size_t maxPendingBytes);
-
     //! Return the effective host reserve fraction configured for `level`.
     [[nodiscard]] float diskHostReserveFraction(CacheLevel level) const;
-
-    //! Return the effective pending-write byte cap configured for `level`.
-    [[nodiscard]] size_t diskMaxPendingWriteBytes(CacheLevel level) const;
 
     // ---- Query helpers -----------------------------------------------------
 
