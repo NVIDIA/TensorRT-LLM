@@ -150,12 +150,25 @@ def _req(request_id, *, error=False, prompt_len=4):
 class _Coordinator:
     """Stand-in for the coordinator surface the packed exchange uses."""
 
-    def __init__(self, pending_ctx_failures=(), pending_timed_out=()):
+    def __init__(self, pending_ctx_failures=(), pending_timed_out=(), retiring_gen_receives=False):
         self._pending_ctx = set(pending_ctx_failures)
         self._timed_out = list(pending_timed_out)
+        self._has_local_retiring_gen_receives = bool(retiring_gen_receives)
+        self._fleet_has_retiring_gen_receives = False
         self.failed_synced = []
         self.handle_errors_synced = Mock()
         self._ex = None
+
+    @property
+    def has_local_retiring_gen_receives(self):
+        return self._has_local_retiring_gen_receives
+
+    @property
+    def has_retiring_gen_receives(self):
+        return self._fleet_has_retiring_gen_receives
+
+    def set_fleet_has_retiring_gen_receives(self, value):
+        self._fleet_has_retiring_gen_receives = bool(value)
 
     def bind(self, ex):
         self._ex = ex
@@ -203,7 +216,8 @@ def _make_executor(group, rank, *, active_requests, coordinator=None, runner=Non
     ex._prefetched_rank_states = None
     ex._packed_can_queue = None
     coordinator = coordinator or _Coordinator()
-    coordinator.bind(ex)
+    if hasattr(coordinator, "bind"):
+        coordinator.bind(ex)
     ex._disagg_coordinator = coordinator
     ex.resource_manager = None
     ex.enable_spec_decode = False
@@ -285,8 +299,8 @@ def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():
         # States are stale after the error handler; the fetch gathers again.
         assert ex._prefetched_rank_states is None
     width = len(RankState(rank=0).serialize())
-    assert group.payloads[0][0][width:] == [0, 0, 0]
-    assert group.payloads[1][0][width:] == [1, 0, 0]
+    assert group.payloads[0][0][width:] == [0, 0, 0, 0]
+    assert group.payloads[1][0][width:] == [1, 0, 0, 0]
 
 
 def test_loop_head_timeout_vote_fails_drained_buffer_on_every_rank():
@@ -309,6 +323,77 @@ def test_loop_head_timeout_vote_fails_drained_buffer_on_every_rank():
         ex._disagg_coordinator.handle_errors_synced.assert_not_called()
         # Failing the timed-out requests makes the gathered states stale.
         assert ex._prefetched_rank_states is None
+
+
+def _make_real_coordinator(group, rank, ex, *, retiring_gen_receives=None):
+    coord = object.__new__(DisaggTransferCoordinator)
+    coord._dist = group.dist(rank)
+    coord._enable_attention_dp = True
+    coord._pending_ctx_transfer_failures = set()
+    coord._pending_timed_out_requests = []
+    coord._retiring_gen_receives = dict(retiring_gen_receives or {})
+    coord._fleet_has_retiring_gen_receives = False
+    coord._registry = SimpleNamespace(
+        active_requests=lambda: ex.active_requests,
+        canceled_request_ids=lambda: set(),
+    )
+    coord._transfers = SimpleNamespace(requests_in_transfer=lambda: set())
+    coord.inflight_cancel_active = lambda: False
+    coord._fail_transfer_requests = lambda _msg, reqs: [
+        ex.active_requests.remove(r) for r in list(reqs) if r in ex.active_requests
+    ]
+    ex._disagg_coordinator = coord
+    return coord
+
+
+def test_loop_head_propagates_retiring_gen_receives_without_errors():
+    """Active retiring gen receives propagate TP-wide without triggering legacy error sync."""
+    group = _FakeGroup(2)
+    executors = [
+        _make_executor(group, 0, active_requests=[_req(1)]),
+        _make_executor(group, 1, active_requests=[_req(2)]),
+    ]
+    _make_real_coordinator(group, 0, executors[0])
+    _make_real_coordinator(group, 1, executors[1], retiring_gen_receives={42: _req(42)})
+
+    results = _run_loop_head(group, executors)
+    width = len(RankState(rank=0).serialize())
+    assert group.payloads[0][0][width:] == [0, 0, 0, 0]
+    assert group.payloads[1][0][width:] == [0, 0, 0, 1]
+    for rank, ex in enumerate(executors):
+        assert group.ops[rank] == ["allgather_ints"]
+        assert not results[rank].any_error
+        assert results[rank].any_retiring_gen_receives is True
+        assert ex.disagg.has_retiring_gen_receives is True
+        assert ex._prefetched_rank_states is not None
+    assert executors[0].disagg.has_local_retiring_gen_receives is False
+    assert executors[1].disagg.has_local_retiring_gen_receives is True
+
+
+def test_loop_head_clears_latched_retiring_gen_receives_after_retirement():
+    """Clearing retiring receives resets a previously latched fleet flag on error-free passes."""
+    group = _FakeGroup(2)
+    executors = [
+        _make_executor(group, 0, active_requests=[]),
+        _make_executor(group, 1, active_requests=[_req(100, error=True)]),
+    ]
+    _make_real_coordinator(group, 0, executors[0])
+    coord1 = _make_real_coordinator(group, 1, executors[1], retiring_gen_receives={99: _req(99)})
+
+    # Iteration 1: error vote runs legacy handle_errors_synced(), latching the
+    # fleet retiring-receive flag to True and clearing the failed request.
+    iter1 = _run_loop_head(group, executors)
+    assert all(r.any_error for r in iter1)
+    assert all(r.any_retiring_gen_receives for r in iter1)
+    assert all(ex.disagg.has_retiring_gen_receives for ex in executors)
+
+    # Iteration 2: retiring receive completes; error-free packed pass must clear
+    # the latched fleet flag on every rank.
+    coord1._retiring_gen_receives.clear()
+    iter2 = _run_loop_head(group, executors)
+    assert all(not r.any_error for r in iter2)
+    assert all(not r.any_retiring_gen_receives for r in iter2)
+    assert all(not ex.disagg.has_retiring_gen_receives for ex in executors)
 
 
 # ---------------------------------------------------------------------------
@@ -447,3 +532,5 @@ def test_coordinator_local_error_vote_marks_pending_failures_and_counts_blocked(
 
     noop = NoopDisaggCoordinator()
     assert noop.local_error_vote() == {"error_ids": [], "blocked_ids": []}
+    noop.set_fleet_has_retiring_gen_receives(True)
+    assert noop.has_retiring_gen_receives is False
