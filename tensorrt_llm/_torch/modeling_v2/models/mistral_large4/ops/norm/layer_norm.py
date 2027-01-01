@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """LayerNorm over the last dim -- mean subtraction, biased variance, weight and
 bias -- in one Triton kernel, through the FLA module callable
@@ -111,8 +111,8 @@ class LayerNorm(OpWrapper):
     )
 
     note = """
-    Metadata consumed: none. Inputs are not mutated; two scratch fp32 [M]
-    tensors (mean, rstd) are allocated per call and discarded.
+    Metadata consumed: none. The operation leaves the inputs unchanged.
+    It computes the mean and reciprocal standard deviation without storing them.
 
     Layout: `x.stride(-1) == 1` is read in place through its row stride; any
     other `x`, and non-contiguous `weight`/`bias`, are silently `.contiguous()`d

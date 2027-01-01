@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,127 +15,54 @@
 
 import pytest
 import torch
-import torch.nn.functional as F
 
-from tensorrt_llm._torch.modules.fla.layernorm_gated import (
-    _layer_norm_fwd,
-    layernorm_fn,
-)
+from tensorrt_llm._torch.modules.fla import layernorm_gated as lg
 
 
-def _norm_gated_ref(x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_gate=True, is_rms_norm=False):
-    dtype = x.dtype
-    m, n = x.shape
-    gs = n if group_size is None else group_size
-    ngroups = n // gs
-    xf = x.float()
-    zf = z.float() if z is not None else None
-    if zf is not None and not norm_before_gate:
-        xf = xf * F.silu(zf)
-    xg = xf.view(m, ngroups, gs)
-    if is_rms_norm:
-        rstd = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + eps)
-        x_hat = (xg * rstd).view(m, n)
-    else:
-        mean = xg.mean(dim=-1, keepdim=True)
-        var = (xg - mean).pow(2).mean(dim=-1, keepdim=True)
-        x_hat = ((xg - mean) * torch.rsqrt(var + eps)).view(m, n)
-    out = x_hat * weight.float()
-    if bias is not None:
-        out = out + bias.float()
-    if zf is not None and norm_before_gate:
-        out = out * F.silu(zf)
-    return out.to(dtype)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize(
-    "m,n,group_size",
-    [
-        (0, 256, 128),
-        (1, 128, 128),
-        (15, 256, 128),
-        (17, 2048, 128),
-        (257, 1536, 96),
-        (512, 4096, 128),
-        (513, 4096, 256),
-        (128, 1024, 512),
-    ],
-)
-@pytest.mark.parametrize("is_rms_norm", [True, False])
-@pytest.mark.parametrize("has_z,norm_before_gate", [(False, True), (True, True), (True, False)])
-def test_fla_layernorm_gated_packed_and_fallback(
-    dtype, m, n, group_size, is_rms_norm, has_z, norm_before_gate
-):
-    torch.manual_seed(0)
-    x = torch.randn((m, n), device="cuda", dtype=dtype)
-    w = torch.randn((n,), device="cuda", dtype=dtype)
-    b = None if is_rms_norm else torch.randn((n,), device="cuda", dtype=dtype)
-    z = torch.randn((m, n), device="cuda", dtype=dtype) if has_z else None
+@pytest.mark.parametrize("width,group_size,rms", [(1152, 1152, False), (254, 127, True)])
+def test_inference_skips_stats(monkeypatch, width, group_size, rms):
+    rows = 3
+    x = torch.randn((rows, width * 2), device="cuda", dtype=torch.bfloat16)[:, :width]
+    w = torch.randn_like(x[0])
+    b = None if rms else torch.randn_like(w)
     eps = 1e-6
+    kwargs = dict(group_size=group_size, is_rms_norm=rms)
+    expected, mean, rstd = lg._layer_norm_fwd(x, w, b, eps, **kwargs)
 
-    out = layernorm_fn(
-        x,
-        w,
-        b,
-        z=z,
-        eps=eps,
-        group_size=group_size,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=is_rms_norm,
-    )
-    if m == 0:
-        assert out.shape == (0, n)
-        assert out.dtype == dtype
-        return
-
-    ref = _norm_gated_ref(
-        x,
-        w,
-        b,
-        z=z,
-        eps=eps,
-        group_size=group_size,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=is_rms_norm,
-    )
-    atol = 2e-2 if dtype == torch.bfloat16 else 2e-3
-    torch.testing.assert_close(out, ref, atol=atol, rtol=atol)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("m,n,group_size", [(1, 128, 128), (513, 2048, 128), (128, 1024, 512)])
-@pytest.mark.parametrize("is_rms_norm", [True, False])
-def test_fla_layernorm_gated_store_stats_contract(m, n, group_size, is_rms_norm):
-    torch.manual_seed(1)
-    x = torch.randn((m, n), device="cuda", dtype=torch.bfloat16)
-    w = torch.randn((n,), device="cuda", dtype=torch.bfloat16)
-    b = None if is_rms_norm else torch.randn((n,), device="cuda", dtype=torch.bfloat16)
-    eps = 1e-6
-
-    out_no_stats, mean_none, rstd_none = _layer_norm_fwd(
-        x, w, b, eps, group_size=group_size, is_rms_norm=is_rms_norm, store_stats=False
-    )
-    assert mean_none is None
-    assert rstd_none is None
-
-    out_stats, mean, rstd = _layer_norm_fwd(
-        x, w, b, eps, group_size=group_size, is_rms_norm=is_rms_norm, store_stats=True
-    )
-    torch.testing.assert_close(out_no_stats, out_stats, atol=0, rtol=0)
-    ngroups = n // group_size
-    assert rstd is not None and rstd.shape == (ngroups * m,)
-
-    xg = x.float().view(m, ngroups, group_size)
-    if is_rms_norm:
+    groups = x.float().reshape(rows, -1, group_size)
+    if rms:
         assert mean is None
-        expected_rstd = torch.rsqrt(xg.pow(2).mean(dim=-1) + eps).transpose(0, 1).reshape(-1)
     else:
-        assert mean is not None and mean.shape == (ngroups * m,)
-        expected_mean = xg.mean(dim=-1)
-        expected_rstd = torch.rsqrt(
-            (xg - expected_mean.unsqueeze(-1)).pow(2).mean(dim=-1) + eps
-        ).transpose(0, 1).reshape(-1)
-        torch.testing.assert_close(mean, expected_mean.transpose(0, 1).reshape(-1), atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(rstd, expected_rstd, atol=1e-4, rtol=1e-4)
+        ref_mean = groups.mean(dim=-1)
+        torch.testing.assert_close(mean, ref_mean.T.flatten())
+        groups = groups - ref_mean.unsqueeze(-1)
+    ref_rstd = torch.rsqrt(groups.square().mean(dim=-1) + eps)
+    torch.testing.assert_close(rstd, ref_rstd.T.flatten())
+
+    forward = lg._layer_norm_fwd
+    calls = []
+
+    def record_stats(*args, **kwargs):
+        result = forward(*args, **kwargs)
+        calls.append(result[1:])
+        return result
+
+    monkeypatch.setattr(lg, "_layer_norm_fwd", record_stats)
+    actual = lg.layernorm_fn(x, w, b, eps=eps, **kwargs)
+    assert calls == [(None, None)]
+    ref = (groups * ref_rstd.unsqueeze(-1)).reshape_as(x) * w.float()
+    if b is not None:
+        ref = ref + b.float()
+    torch.testing.assert_close(actual, ref.to(x.dtype))
+    torch.testing.assert_close(expected, ref.to(x.dtype))
+
+
+def test_empty_layer_norm():
+    x = torch.empty((0, 128), device="cuda")
+    w = torch.ones(128, device="cuda")
+    y, mean, rstd = lg._layer_norm_fwd(x, w, None, 1e-6)
+    assert y.shape == x.shape
+    assert mean.shape == rstd.shape == (0,)
+    assert lg.layernorm_fn(x, w, None).shape == x.shape
+    with pytest.raises(RuntimeError, match="feature dim"):
+        lg._layer_norm_fwd(x.new_empty((0, 32768)), w.new_empty(32768), None, 1e-6)

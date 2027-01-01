@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/modules/layernorm_gated.py
 # Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/fla/layernorm_gated.py
 
@@ -48,84 +51,6 @@ def rms_norm_ref(
     return out.to(dtype)
 
 
-_PACK_MAX_BLOCK_N = 256
-_PACK_BLOCK_ELEMENTS = 4096
-_PACK_MIN_WORK = 2048
-
-
-@triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
-@triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.jit
-def _layer_norm_fwd_1pass_packed_kernel(
-    X,  # pointer to the input
-    Y,  # pointer to the output
-    W,  # pointer to the weights
-    B,  # pointer to the biases
-    Z,  # pointer to the other branch
-    Mean,  # pointer to the mean
-    Rstd,  # pointer to the 1/std
-    stride_x_row,
-    stride_y_row,
-    stride_z_row,
-    M,  # number of rows in X
-    N,  # group_size
-    eps,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_Z: tl.constexpr,
-    NORM_BEFORE_GATE: tl.constexpr,
-    IS_RMS_NORM: tl.constexpr,
-    STORE_STATS: tl.constexpr,
-):
-    row_block = tl.program_id(0).to(tl.int64)
-    group = tl.program_id(1).to(tl.int64)
-    rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
-    cols = tl.arange(0, BLOCK_N)
-    row_mask = rows < M
-    col_mask = cols < N
-    mask = row_mask[:, None] & col_mask[None, :]
-
-    group_off = group * N
-    x_ptrs = X + rows[:, None] * stride_x_row + group_off + cols[None, :]
-    x = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
-
-    if HAS_Z and not NORM_BEFORE_GATE:
-        z_ptrs = Z + rows[:, None] * stride_z_row + group_off + cols[None, :]
-        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
-        x *= z * tl.sigmoid(z)
-
-    if not IS_RMS_NORM:
-        mean = tl.sum(x, axis=1) / N
-        if STORE_STATS:
-            tl.store(Mean + group * M + rows, mean, mask=row_mask)
-        xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
-    else:
-        xbar = tl.where(col_mask[None, :], x, 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
-
-    rstd = 1.0 / tl.sqrt(var + eps)
-    if STORE_STATS:
-        tl.store(Rstd + group * M + rows, rstd, mask=row_mask)
-
-    w = tl.load(W + group_off + cols, mask=col_mask, other=0.0).to(tl.float32)
-    x_hat = (x - mean[:, None]) * rstd[:, None] if not IS_RMS_NORM else x * rstd[:, None]
-    if HAS_BIAS:
-        b = tl.load(B + group_off + cols, mask=col_mask, other=0.0).to(tl.float32)
-        y = x_hat * w[None, :] + b[None, :]
-    else:
-        y = x_hat * w[None, :]
-
-    if HAS_Z and NORM_BEFORE_GATE:
-        z_ptrs = Z + rows[:, None] * stride_z_row + group_off + cols[None, :]
-        z = tl.load(z_ptrs, mask=mask, other=0.0).to(tl.float32)
-        y *= z * tl.sigmoid(z)
-
-    y_ptrs = Y + rows[:, None] * stride_y_row + group_off + cols[None, :]
-    tl.store(y_ptrs, y, mask=mask)
-
-
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
 @triton.jit
@@ -157,10 +82,6 @@ def _layer_norm_fwd_1pass_kernel(
     Y += row * stride_y_row + group * N
     if HAS_Z:
         Z += row * stride_z_row + group * N
-    if STORE_STATS:
-        if not IS_RMS_NORM:
-            Mean += group * M
-        Rstd += group * M
     W += group * N
     if HAS_BIAS:
         B += group * N
@@ -173,7 +94,7 @@ def _layer_norm_fwd_1pass_kernel(
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=0) / N
         if STORE_STATS:
-            tl.store(Mean + row, mean)
+            tl.store(Mean + group * M + row, mean)
         xbar = tl.where(cols < N, x - mean, 0.0)
         var = tl.sum(xbar * xbar, axis=0) / N
     else:
@@ -181,7 +102,7 @@ def _layer_norm_fwd_1pass_kernel(
         var = tl.sum(xbar * xbar, axis=0) / N
     rstd = 1 / tl.sqrt(var + eps)
     if STORE_STATS:
-        tl.store(Rstd + row, rstd)
+        tl.store(Rstd + group * M + row, rstd)
     # Normalize and apply linear transformation
     mask = cols < N
     w = tl.load(W + cols, mask=mask).to(tl.float32)
@@ -228,53 +149,19 @@ def _layer_norm_fwd(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
-    if M == 0:
-        mean = (torch.empty((0, ), dtype=torch.float32, device=x.device)
-                if store_stats and not is_rms_norm else None)
-        rstd = (torch.empty((0, ), dtype=torch.float32, device=x.device)
-                if store_stats else None)
-        return out, mean, rstd
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError(
             "This layer norm doesn't support feature dim >= 64KB.")
-    if BLOCK_N <= _PACK_MAX_BLOCK_N and M * ngroups >= _PACK_MIN_WORK and M >= 16:
-        max_rows = max(1, _PACK_BLOCK_ELEMENTS // BLOCK_N)
-        block_m = min(max_rows, triton.next_power_of_2(M))
-        mean = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
-                if store_stats and not is_rms_norm else None)
-        rstd = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
-                if store_stats else None)
-        grid = (triton.cdiv(M, block_m), ngroups)
-        with torch.get_device_module(x.device).device(x.device.index):
-            _layer_norm_fwd_1pass_packed_kernel[grid](
-                x,
-                out,
-                weight,
-                bias,
-                z,
-                mean,
-                rstd,
-                x.stride(0),
-                out.stride(0),
-                z.stride(0) if z is not None else 0,
-                M,
-                group_size,
-                eps,
-                BLOCK_M=block_m,
-                BLOCK_N=BLOCK_N,
-                NORM_BEFORE_GATE=norm_before_gate,
-                IS_RMS_NORM=is_rms_norm,
-                STORE_STATS=store_stats,
-                num_warps=4,
-            )
-        return out, mean, rstd
-    mean = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
+    stats_shape = (ngroups * M, )
+    mean = (torch.empty(stats_shape, dtype=torch.float32, device=x.device)
             if store_stats and not is_rms_norm else None)
-    rstd = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
+    rstd = (torch.empty(stats_shape, dtype=torch.float32, device=x.device)
             if store_stats else None)
+    if M == 0:
+        return out, mean, rstd
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
     grid = (M, ngroups)
@@ -331,7 +218,7 @@ class LayerNormFn(torch.autograd.Function):
         weight = weight.contiguous()
         if bias is not None:
             bias = bias.contiguous()
-        y, mean, rstd = _layer_norm_fwd(
+        y, _, _ = _layer_norm_fwd(
             x,
             weight,
             bias,
