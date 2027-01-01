@@ -110,6 +110,25 @@ def test_build_cluster_handles_unsupported_cluster_compile_error() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("cause_attr", ["cause", "__cause__"])
+def test_build_cluster_handles_explicit_cause_cluster_compile_error(cause_attr: str) -> None:
+    """Cluster CTA-limit diagnostics linked via cause or __cause__ map to RuntimeError."""
+    outer_err = DSLRuntimeError("IR verification failed: internal compiler wrapper.")
+    inner_err = RuntimeError("cluster shape must contain at most 30 CTAs.")
+    assert "cluster shape" not in str(outer_err).lower()
+    setattr(outer_err, cause_attr, inner_err)
+
+    with (
+        patch.dict(topk_mod._CLUSTER_COMPILED, {}, clear=True),
+        patch.object(topk_mod.torch.cuda, "device", return_value=contextlib.nullcontext()),
+        patch.object(topk_mod.cute, "compile", side_effect=outer_err),
+    ):
+        with pytest.raises(RuntimeError, match="not supported") as exc_info:
+            build_cluster(0, next_n=4, cluster=32)
+        assert exc_info.value.__cause__ is outer_err
+
+
+@pytest.mark.cpu_only
 def test_build_cluster_propagates_unrelated_and_portable_compile_errors() -> None:
     """Unrelated non-portable compile errors and portable compile errors propagate untouched."""
     cluster_err = DSLRuntimeError(
