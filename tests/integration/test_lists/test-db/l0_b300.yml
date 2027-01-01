@@ -38,6 +38,9 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
   - unittest/_torch/speculative/test_dspark_markov_logits.py
   - unittest/_torch/speculative/test_dep_sampler_rows.py
+  # The SM103 sampling kernels of one-model speculative decoding at decode batch sizes.
+  - unittest/_torch/speculative/test_chain_speculative_sampling_op.py::test_cluster_rejection_matches_single_block_on_replay
+  - unittest/_torch/speculative/test_fused_sampling_op.py::test_split_sampler_preserves_rows_at_decode_batch_sizes
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
   - unittest/_torch/moe/kernels/serial/decode/test_sm103_shared_fc2.py
   - unittest/_torch/moe/kernels/serial/decode/test_sm103_draft_moe.py
