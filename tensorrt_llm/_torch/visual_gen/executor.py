@@ -52,6 +52,14 @@ from tensorrt_llm._torch.visual_gen.batching import (
 )
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.output_slots import (
+    OFFER_KEY,
+    OutputSlotConsumer,
+    OutputSlotProducer,
+    accept_output_slot_offer,
+    output_slot_count,
+    take_output_slots,
+)
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
@@ -660,6 +668,9 @@ class DiffusionExecutor:
     # Rank 0: what each request of the current pipeline call got back, by request id, for its
     # denoise line. None outside a request.
     _output_media: Optional[Dict[int, Dict[str, Any]]] = None
+    # Rank 0: the output slots of TLLM_VISUAL_GEN_OUTPUT_SLOTS, which it makes before READY.
+    # None when the slots are off.
+    _output_slots: Optional[OutputSlotProducer] = None
 
     def __init__(
         self,
@@ -788,6 +799,7 @@ class DiffusionExecutor:
 
             # Send READY signal with pipeline metadata for the client.
             if self.rank == 0:
+                self._output_slots = self._make_output_slots()
                 logger.info(f"Worker {self.device_id}: Sending READY")
                 self.response_queue.put(
                     DiffusionResponse(request_id=-1, output=self._ready_payload())
@@ -798,7 +810,7 @@ class DiffusionExecutor:
 
     def _ready_payload(self) -> Dict[str, Any]:
         """What the READY signal tells the client about the loaded pipeline."""
-        return {
+        payload = {
             "status": "READY",
             "default_generation_params": self.pipeline.default_generation_params,
             "extra_param_specs": self.pipeline.extra_param_specs,
@@ -806,6 +818,25 @@ class DiffusionExecutor:
             "supports_dynamic_batching": self.pipeline.supports_dynamic_batching,
             "ref_slot_specs": self.pipeline.ref_slot_specs,
         }
+        if self._output_slots is not None:
+            payload[OFFER_KEY] = self._output_slots.offer()
+        return payload
+
+    def _make_output_slots(self) -> Optional[OutputSlotProducer]:
+        """Rank 0: make the output slots that ``TLLM_VISUAL_GEN_OUTPUT_SLOTS`` sets, or return None.
+
+        A client in this process gets the media tensors themselves, so it needs no slots.
+        """
+        num_slots = output_slot_count()
+        if num_slots == 0 or self.in_client_process:
+            return None
+        try:
+            slots = OutputSlotProducer(num_slots, torch.device("cuda", self.device_id))
+        except RuntimeError as e:
+            logger.warning(f"Worker {self.device_id}: output slots are off: {e}")
+            return None
+        logger.info(f"Worker {self.device_id}: delivers media through {num_slots} output slots")
+        return slots
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -1132,9 +1163,14 @@ class DiffusionExecutor:
                             if self._output_media is not None
                             else {}
                         )
+                        delivery = None
                         try:
+                            if self._output_slots is not None:
+                                delivery = self._output_slots.deliver(request_output, request_id)
                             request_output.to_handle(local=self.in_client_process)
                         except Exception as e:
+                            if delivery is not None:
+                                self._output_slots.abandon(delivery)
                             request_output.release_handles()
                             if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
                                 raise
@@ -1422,6 +1458,9 @@ class DiffusionRemoteClient:
         and terminates its worker group. ``srun`` deployments must enable
         ``KillOnBadExit`` or ``--kill-on-bad-exit`` to provide that guarantee.
     """
+
+    # The output slots that the workers offered and this client mapped, or None.
+    _output_slot_consumer: Optional[OutputSlotConsumer] = None
 
     def __init__(
         self,
@@ -1895,8 +1934,16 @@ class DiffusionRemoteClient:
             logger.error(f"DiffusionClient: IPC init failed: {e}")
             return False
 
+    def _release_output_slots(self) -> None:
+        """Unmap the output slots. Call it before the workers stop."""
+        consumer, self._output_slot_consumer = self._output_slot_consumer, None
+        if consumer is not None:
+            consumer.release()
+
     def _send_shutdown(self):
         """Send shutdown signal."""
+        # The workers then stop with no mapping of their output slots open.
+        self._release_output_slots()
         logger.info("DiffusionClient: Sending shutdown signal")
         if self.requests_ipc:
             try:
@@ -1997,10 +2044,13 @@ class DiffusionRemoteClient:
 
     def _materialize_response(self, response: DiffusionResponse) -> None:
         output = response.output
+        if response.request_id == -1 and isinstance(output, dict) and OFFER_KEY in output:
+            self._output_slot_consumer = accept_output_slot_offer(output[OFFER_KEY])
         pending = getattr(self, "_ce_pending_response_ids", set())
         ce_request = response.request_id in pending
         if isinstance(output, PipelineOutput):
             try:
+                take_output_slots(output, self._output_slot_consumer)
                 output.to_tensor()
             finally:
                 if ce_request:
@@ -2121,6 +2171,7 @@ class DiffusionRemoteClient:
     def _cleanup_ipc(self):
         """Cleanup IPC."""
         logger.info("DiffusionClient: Cleaning up IPC")
+        self._release_output_slots()
         self._discard_ce_batch_candidates()
         self._close_socket(self.requests_ipc)
         self._close_socket(self.responses_ipc)
