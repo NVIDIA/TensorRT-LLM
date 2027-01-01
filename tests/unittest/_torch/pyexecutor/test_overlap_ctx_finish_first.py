@@ -470,13 +470,39 @@ def test_context_sampler_wait_failure_stops_before_update() -> None:
     ex._context_votes.assert_not_called()
 
 
-def test_fatal_closes_admission_before_publishing(monkeypatch):
-    ex = _executor(monkeypatch, [], finish_first=True, previous=None, batch=_batch())
+class _ProbeRoot:
+    """Rank 0 of two ranks on a transport with a nonblocking int64 broadcast; records its payloads."""
+
+    rank = 0
+    world_size = 2
+    has_pp = False
+    supports_nonblocking_int64_broadcast = True
+    supports_single_round_broadcast = False
+
+    def __init__(self) -> None:
+        self.payloads = []
+
+    def ibroadcast_int64(self, values, root=0):
+        return SimpleNamespace(wait=lambda: list(values))
+
+    def broadcast(self, obj, root=0):
+        self.payloads.append(obj)
+        return obj
+
+
+@pytest.mark.parametrize("finish_first", [True, False], ids=["on", "off"])
+def test_fatal_closes_admission_before_publishing(monkeypatch, finish_first):
+    ex = _executor(monkeypatch, [], finish_first=finish_first, previous=None, batch=_batch())
     ex._fatal_error = RuntimeError("fatal")
     ex.executor_request_queue = ExecutorRequestQueue(ex.dist, 8, False, 0)
     ex._response_channel = None
     # A submission behind a control item has already left the raw queue.
     ex.request_accumulated = [RequestQueueItem(7, request=SimpleNamespace(client_id=None))]
+    # Rank 0 fetched another in the failing pass; the pipelined probe delivers it a pass later.
+    root = _ProbeRoot()
+    ex.request_broadcaster = RequestBroadcaster(root, ex.hang_detector)
+    assert ex.request_broadcaster.pipeline_count_probe()
+    ex.request_broadcaster.broadcast([RequestQueueItem(8, request=SimpleNamespace(client_id=None))])
     ex._enqueue_responses = Mock()
     attempts = []
 
@@ -489,8 +515,14 @@ def test_fatal_closes_admission_before_publishing(monkeypatch):
     ex._handle_errors("fatal", charge_budget=False)
     assert attempts == [False]
     assert ex.request_accumulated == []
-    ((request_id, response),) = ex._enqueue_responses.call_args.args[0]
-    assert request_id == 7 and response.error_msg == "fatal"
+    responses = ex._enqueue_responses.call_args.args[0]
+    assert [(request_id, response.error_msg) for request_id, response in responses] == [
+        (7, "fatal"),
+        (8, "fatal"),
+    ]
+    # The next pass completes the started probe on every rank and sends the peers nothing.
+    assert ex.request_broadcaster.broadcast([]) == []
+    assert root.payloads == [[]]
     assert ex.executor_request_queue.get_request_queue().get_nowait().is_shutdown_request
     assert ex.executor_request_queue.get_request_queue_size() == 0
     ex._disagg_coordinator.has_retiring_gen_receives = False

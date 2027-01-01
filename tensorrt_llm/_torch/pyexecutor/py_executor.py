@@ -16855,15 +16855,18 @@ class PyExecutor:
             # enters the same number of collectives (attention-DP /
             # gather-all modes use collective gathers internally).
             waiting_responses: List[Tuple[int, LlmResponse]] = []
-            if self._early_host_work or self._overlap_ctx_finish_first:
-                # The drain consumes control items too. Close admission now,
-                # but leave the shutdown marker for the next rank broadcast.
-                self.executor_request_queue.close_admission()
-            queued = drain_queued_items(self.waiting_queue,
-                                        self.executor_request_queue)
-            if self._early_host_work or self._overlap_ctx_finish_first:
-                queued = itertools.chain(queued, self.request_accumulated)
-                self.request_accumulated = []
+            # The drain consumes control items too. Close admission now,
+            # but leave the shutdown marker for the next rank broadcast.
+            self.executor_request_queue.close_admission()
+            # Rank 0 also holds requests parked behind a control item and
+            # requests the pipelined probe announced but has not delivered.
+            broadcaster = getattr(self, "request_broadcaster", None)
+            queued = itertools.chain(
+                drain_queued_items(self.waiting_queue,
+                                   self.executor_request_queue),
+                getattr(self, "request_accumulated", []),
+                [] if broadcaster is None else broadcaster.take_announced())
+            self.request_accumulated = []
             for item in queued:
                 if (self.gather_all_responses
                         or self.dist.rank == 0) and item.request is not None:

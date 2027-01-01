@@ -674,6 +674,12 @@ class RequestBroadcaster:
         announced, self._announced = self._announced, []
         return announced
 
+    def take_announced(self) -> list["RequestQueueItem"]:
+        """Rank-local: forget and return what the started probe announced (rank 0). The next
+        ``broadcast`` still completes the probe on every rank, delivering none of it."""
+        announced, self._announced = self._announced, []
+        return announced
+
     def _deliver_announced(self) -> list["RequestQueueItem"]:
         """Complete the started probe and deliver the requests it announced.
         Every rank runs the same collectives in the same order."""

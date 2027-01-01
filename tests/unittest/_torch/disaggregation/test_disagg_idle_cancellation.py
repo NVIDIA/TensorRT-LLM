@@ -151,7 +151,9 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     monkeypatch.setattr(coordinator_mod, "is_disagg_inflight_cancel_enabled", lambda: False)
     engine = object.__new__(PyExecutor)
-    engine.request_broadcaster = SimpleNamespace(holds_requests=False, drain=Mock())
+    engine.request_broadcaster = SimpleNamespace(
+        holds_requests=False, drain=Mock(), take_announced=Mock(return_value=[])
+    )
     engine.enable_iter_perf_stats = False
     engine.model_engine = SimpleNamespace(wait_for_input_copy=Mock(), is_spec_decode=False)
     engine.dense_dwdp_manager = None

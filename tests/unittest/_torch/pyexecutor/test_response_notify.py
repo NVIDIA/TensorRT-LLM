@@ -20,8 +20,6 @@ class _PyExecutorStandIn(SimpleNamespace):
     """The attributes the bound PyExecutor methods read, plus PyExecutor's own execution_error."""
 
     execution_error = PyExecutor.execution_error
-    _early_host_work = PyExecutor._early_host_work
-    _overlap_ctx_finish_first = PyExecutor._overlap_ctx_finish_first
 
 
 class _CountingCondition:
@@ -84,7 +82,9 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         active_requests=[],
         _error_budget=SimpleNamespace(consume=lambda message: True, budget=0.0),
         waiting_queue=None,
-        executor_request_queue=SimpleNamespace(enqueue_shutdown_request=lambda: None),
+        executor_request_queue=SimpleNamespace(
+            close_admission=lambda: None, enqueue_shutdown_request=lambda: None
+        ),
         disagg=SimpleNamespace(retain_fatal_gen_receive=lambda request: None),
         _pending_transfer_responses=[],
         _pending_response_terminations=[],
