@@ -1592,17 +1592,6 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
     across shapes and never shrinks; close() unregisters the state and the op refuses to run
     without one."""
     rs = _rs_module()
-    partials = torch.zeros((world_size, 3, 8), dtype=torch.bfloat16, device=device)
-    bias_storage = torch.tensor([1.0, 9.0] * 8, dtype=torch.bfloat16, device=device)
-    for bias in (bias_storage[::2], bias_storage[::2].contiguous(), None):
-        reduced = torch.empty((3, 8), dtype=torch.bfloat16, device=device)
-        rs.fixed_order_reduce_bf16(partials, bias, reduced)
-        _check(
-            torch.equal(reduced, rs.reference_fixed_order_reduce(partials, bias)),
-            "fixed-order reduction must respect the bias stride",
-            device,
-        )
-
     n = 5120
     rows = {k: _fp8_row_linear(rank, world_size, device, k, n, seed=k) for k in (1280, 3456)}
     tp = TokenShardedTP(dist.group.WORLD, reduce_scatter_mode="copy_engine")

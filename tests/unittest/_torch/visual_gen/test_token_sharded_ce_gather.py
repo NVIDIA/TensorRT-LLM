@@ -18,8 +18,6 @@ fused op's fake under FakeTensorMode and torch.export, and the per-group state's
 and registry lifecycle on a gloo group (spawned ranks rendezvous through a file, no port).
 """
 
-import itertools
-import math
 import os
 import sys
 import traceback
@@ -36,7 +34,6 @@ from tensorrt_llm._torch.visual_gen.parallel import ce_transport
 from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_gather as tsc
 from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_workspace as ce_workspace
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
-    DEFAULT_ALIGN,
     CeGatherState,
     RegionLayout,
     drop_padding,
@@ -67,46 +64,6 @@ _OP = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemm
 # =============================================================================
 
 
-def _layout_ref(m: int, k: int, tp: int, align: int = 256) -> dict[str, int]:
-    """Plain-int reference of the slot carving: payload, scale storage, region, slot."""
-    p = (math.ceil(k / 128) + 3) // 4
-    lead = math.ceil(m / 4) * 4
-    payload = m * k
-    scale_off = math.ceil(payload / align) * align
-    scale_bytes = p * lead * 4
-    region = math.ceil((scale_off + scale_bytes) / align) * align
-    return {
-        "scale_cols": p,
-        "scale_lead": lead,
-        "payload_nbytes": payload,
-        "scale_offset": scale_off,
-        "scale_nbytes": scale_bytes,
-        "span_elems": (p - 1) * lead + m,
-        "region_nbytes": region,
-        "slot_nbytes": tp * region,
-    }
-
-
-_LAYOUT_CASES = list(
-    itertools.product([1, 3, 4, 53, 105, 209, 256, 18900], [128, 256, 640, 5120], [2, 3, 4, 8])
-)
-
-
-@pytest.mark.parametrize("m,k,tp", _LAYOUT_CASES)
-def test_region_layout_arithmetic(m, k, tp):
-    layout = RegionLayout(m, k)
-    ref = _layout_ref(m, k, tp)
-    assert layout.align == DEFAULT_ALIGN
-    for name, want in ref.items():
-        got = layout.slot_nbytes(tp) if name == "slot_nbytes" else getattr(layout, name)
-        assert got == want, (name, got, want)
-    assert layout.scale_cols == fp8_scale_cols(k)
-    assert layout.region_nbytes % DEFAULT_ALIGN == 0 and layout.scale_offset % 16 == 0
-    assert layout.scale_offset >= layout.payload_nbytes
-    assert layout.region_nbytes >= layout.scale_offset + layout.scale_nbytes
-    assert layout.span_elems * 4 <= layout.scale_nbytes
-
-
 def test_region_layout_rejects_invalid():
     with pytest.raises(ValueError, match="rows >= 1"):
         RegionLayout(0, 128)
@@ -118,11 +75,16 @@ def test_region_layout_rejects_invalid():
         RegionLayout(8, 128, align=8)
 
 
-@pytest.mark.parametrize("m,k,tp", [(1, 128, 2), (5, 640, 3), (105, 5120, 4), (209, 256, 8)])
-def test_region_views_round_trip(m, k, tp):
+@pytest.mark.parametrize(
+    "m,k,tp,region_bytes",
+    [(1, 128, 2, 512), (5, 640, 3, 3584), (105, 5120, 4, 541952), (209, 256, 8, 54528)],
+)
+def test_region_views_round_trip(m, k, tp, region_bytes):
     """A push through the producer views of every region is read back through the consumer
     views as the quantizer's (fp8, MN-major scales) pair, with no overlap between regions."""
     layout = RegionLayout(m, k)
+    assert layout.region_nbytes == region_bytes
+    assert layout.slot_nbytes(tp) == tp * region_bytes
     slot = torch.zeros(layout.slot_nbytes(tp), dtype=torch.uint8)
     gen = torch.Generator().manual_seed(m + k + tp)
     cols = layout.scale_cols

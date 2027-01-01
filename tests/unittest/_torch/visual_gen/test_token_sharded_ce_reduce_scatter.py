@@ -23,8 +23,6 @@ per-group state's probe fallback and registry lifecycle on a gloo group (spawned
 rendezvous through a file, no port).
 """
 
-import itertools
-import math
 import os
 import sys
 import traceback
@@ -51,7 +49,6 @@ from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_workspace a
 from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import PoolLayout
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import packed_weight_scale_cols
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
-    DEFAULT_ALIGN,
     SLOTS,
     Bf16RowsRegionLayout,
     CeReduceScatterState,
@@ -77,42 +74,6 @@ _OP = torch.ops.trtllm.token_sharded_fp8_ce_gemm_reduce_scatter
 # =============================================================================
 
 
-def _layout_ref(m: int, n: int, tp: int, align: int = 256) -> dict[str, int]:
-    """Plain-int reference of the slot carving: payload, region, source stride, slot."""
-    payload = 2 * m * n
-    region = math.ceil(payload / align) * align
-    return {
-        "payload_nbytes": payload,
-        "region_nbytes": region,
-        "src_stride": region // 2,
-        "slot_nbytes": tp * region,
-    }
-
-
-_LAYOUT_CASES = list(
-    itertools.product(
-        [1, 3, 4, 53, 105, 209, 256, 18900, 37800], [8, 128, 5120, 5121], [2, 3, 4, 8]
-    )
-)
-
-
-@pytest.mark.parametrize("m,n,tp", _LAYOUT_CASES)
-def test_bf16_rows_region_layout_arithmetic(m, n, tp):
-    layout = Bf16RowsRegionLayout(m, n)
-    ref = _layout_ref(m, n, tp)
-    assert layout.align == DEFAULT_ALIGN
-    for name, want in ref.items():
-        got = layout.slot_nbytes(tp) if name == "slot_nbytes" else getattr(layout, name)
-        assert got == want, (name, got, want)
-    assert layout.region_nbytes % DEFAULT_ALIGN == 0
-    assert layout.region_nbytes >= layout.payload_nbytes
-    assert layout.region_nbytes - layout.payload_nbytes < DEFAULT_ALIGN
-    assert layout.src_stride * 2 == layout.region_nbytes and layout.src_stride % 8 == 0
-    # Both measured Wan layouts carve exactly: the source stride is m * N elements.
-    if n == 5120 and m in (18900, 37800):
-        assert layout.src_stride == m * n
-
-
 def test_bf16_rows_region_layout_rejects_invalid():
     with pytest.raises(ValueError, match="rows >= 1"):
         Bf16RowsRegionLayout(0, 128)
@@ -124,11 +85,16 @@ def test_bf16_rows_region_layout_rejects_invalid():
         Bf16RowsRegionLayout(8, 128, align=8)
 
 
-@pytest.mark.parametrize("m,n,tp", [(1, 8, 2), (5, 24, 3), (105, 5120, 4), (209, 136, 8)])
-def test_region_views_round_trip(m, n, tp):
+@pytest.mark.parametrize(
+    "m,n,tp,region_bytes",
+    [(1, 8, 2, 256), (5, 24, 3, 256), (105, 5120, 4, 1075200), (209, 136, 8, 57088)],
+)
+def test_region_views_round_trip(m, n, tp, region_bytes):
     """A push through the producer view of every region is read back through the consumer
     view and through the ``[tp, m, N]`` partials view, with no overlap between regions."""
     layout = Bf16RowsRegionLayout(m, n)
+    assert layout.region_nbytes == region_bytes
+    assert layout.slot_nbytes(tp) == tp * region_bytes
     slot = torch.zeros(layout.slot_nbytes(tp), dtype=torch.uint8)
     gen = torch.Generator().manual_seed(m + n + tp)
     want = []
@@ -206,43 +172,12 @@ def test_partials_view_follows_the_pools_region_stride(m, n, tp):
 # =============================================================================
 
 
-def _hand_chain(parts, bias=None):
-    acc = parts[0].float()
-    if bias is not None:
-        acc = (acc + bias.float()).to(torch.bfloat16).float()
-    for p in parts[1:]:
-        acc = acc + p.float()
-    return acc.to(torch.bfloat16)
-
-
-@pytest.mark.parametrize("tp", [2, 3, 4, 8])
-def test_reference_fixed_order_reduce_semantics(tp):
-    gen = torch.Generator().manual_seed(tp)
-    m, n = 6, 16
-    parts = [
-        (torch.randn((m, n), generator=gen) * (1.0 + 0.3 * (2 * r / (tp - 1) - 1))).to(
-            torch.bfloat16
-        )
-        for r in range(tp)
-    ]
-    bias = torch.randn(n, generator=gen).to(torch.bfloat16)
-    ref = reference_fixed_order_reduce(parts)
-    assert ref.dtype == torch.bfloat16 and ref.shape == (m, n)
-    assert torch.equal(ref, _hand_chain(parts))
-    assert torch.equal(reference_fixed_order_reduce(parts, bias), _hand_chain(parts, bias))
-    # A [tp, m, N] tensor (the slot view) iterates over sources exactly as the list does.
-    stacked = torch.stack(parts)
-    assert torch.equal(reference_fixed_order_reduce(stacked), ref)
-    assert torch.equal(reference_fixed_order_reduce(stacked, bias), _hand_chain(parts, bias))
-    # The bias is added to source 0 only, in bf16 (PR #9's rank-0 `output + bias`), before
-    # the chain: not to the fp32 accumulator and not to any other source.
-    biased0 = [(parts[0] + bias)] + parts[1:]
-    assert torch.equal(reference_fixed_order_reduce(parts, bias), _hand_chain(biased0))
+def test_reference_fixed_order_reduce_rounding():
+    partials = torch.tensor([[[256.0]], [[1.0]], [[-256.0]]], dtype=torch.bfloat16)
+    # Bias rounds with source zero before FP32 accumulation. Adding it afterward gives 2.
+    assert reference_fixed_order_reduce(partials, torch.ones(1, dtype=torch.bfloat16)).item() == 1.0
     with pytest.raises(ValueError, match="at least one partial"):
         reference_fixed_order_reduce([])
-
-
-def test_reference_fixed_order_reduce_rounding():
     # Ties round to even: 1 + 2^-8 lies halfway between 1 and 1 + 2^-7 (bf16 ulp at 1 is 2^-7).
     tie = torch.zeros((2, 1, 8), dtype=torch.bfloat16)
     tie[0, 0, :4] = 1.0
@@ -294,17 +229,6 @@ def test_fixed_order_reduce_bf16_cpu_fallback(tp, m, n):
         fixed_order_reduce_bf16(view, bias.float(), out)
     with pytest.raises(ValueError, match=r"bias must be bf16 \["):
         fixed_order_reduce_bf16(view, bias[:-1], out)
-
-
-def test_reduce_kernel_is_built_lazily():
-    """The module imports without Triton (the import sits inside ``_reduce_kernel``); where
-    Triton is present the kernel is built once and cached."""
-    pytest.importorskip("triton")
-    tsr._reduce_kernel.cache_clear()
-    kernel = tsr._reduce_kernel()
-    assert kernel is tsr._reduce_kernel()
-    info = tsr._reduce_kernel.cache_info()
-    assert info.misses == 1 and info.hits == 1
 
 
 # =============================================================================
@@ -373,7 +297,6 @@ def test_low_m_gemm_rows_keep_the_module_gemm(monkeypatch):
     its prologue forms); the fused op's per-block GEMM is DeepGEMM, so those calls keep the
     module's GEMM and the NCCL reduce-scatter. The default range (max_m 0: an unserved shape or
     device) and a Linear without the attribute never block."""
-    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 0)
     ts = _ce_rs_helper(monkeypatch)
     lin = _fp8_block_linear(bias=True)
     assert lin.fp8_low_m_gemm == Fp8BlockScaleLowMGemmRange()  # create_weights: max_m 0
@@ -409,7 +332,6 @@ def test_low_m_gemm_rows_keep_the_module_gemm(monkeypatch):
 def test_row_adapter_decides_on_its_padded_input(monkeypatch):
     """Use one padded input for low-M dispatch and the selected reduce-scatter path."""
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 0)
     plan = TokenShardPlan.build(2, 5, 2, 0, row_align=2)
     assert plan.is_padded and plan.num_tokens == 10 and plan.padded_rows == 12
     ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")

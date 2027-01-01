@@ -553,7 +553,10 @@ def _wan22_fp8_ce_quality_worker(
         attention_config={"backend": "VANILLA"},
         torch_compile_config={"enable": False, "enable_autotune": False},
         cuda_graph_config={"enable": True},
-        compilation_config={"resolutions": [(512, 512)], "num_frames": [61]},
+        compilation_config={
+            "resolutions": [(WAN22_LPIPS_HEIGHT, WAN22_LPIPS_WIDTH)],
+            "num_frames": [WAN22_LPIPS_NUM_FRAMES],
+        },
     )
     with _lpips_deterministic_algorithms(fully_eager=True), torch.no_grad():
         torch.cuda.reset_peak_memory_stats(rank)
@@ -610,9 +613,9 @@ def _wan22_fp8_ce_quality_worker(
                         prompt=[WAN22_LPIPS_PROMPT],
                         params=VisualGenParams(
                             negative_prompt=WAN22_LPIPS_NEGATIVE_PROMPT,
-                            height=512,
-                            width=512,
-                            num_frames=61,
+                            height=WAN22_LPIPS_HEIGHT,
+                            width=WAN22_LPIPS_WIDTH,
+                            num_frames=WAN22_LPIPS_NUM_FRAMES,
                             num_inference_steps=WAN22_LPIPS_NUM_INFERENCE_STEPS,
                             guidance_scale=WAN22_LPIPS_GUIDANCE_SCALE,
                             seed=WAN22_LPIPS_SEED,
@@ -645,7 +648,7 @@ def _wan22_fp8_ce_quality_worker(
                             "drains": drains[workspace] - drained,
                         }
                     assert graph_counts == {name: len(r.graphs) for name, r in runners.items()}
-                    assert all(h.plan.local_rows >= 8192 for h in helpers)
+                    assert all(h.plan.is_padded for h in helpers)
                     assert all(h.effective_gather_mode == "copy_engine" for h in helpers)
                     assert all(h.effective_reduce_scatter_mode == mode for h in helpers)
                     metrics["arms"][label] = arm
