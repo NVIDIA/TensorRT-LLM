@@ -308,6 +308,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _num_ctx_decoder_held_requests = 0
     _gpu_resume_pressure: bool = False
     _phase2_gpu_can_resume: Optional[bool] = None
+    _pass_draft_idle_cap0: Optional[int] = None
     _ctx_prepare_failed: bool = False
     # Out-of-pages retry gate defaults (set per instance by _oop_gate_init); an instance built
     # without __init__ attempts every pass.
@@ -792,6 +793,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._reuse_probes: dict[int, Optional[int]] = {}
         self._gpu_resume_pressure = False
         self._phase2_gpu_can_resume: Optional[bool] = None
+        self._pass_draft_idle_cap0: Optional[int] = None
         self._ctx_prepare_failed = False
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
@@ -2053,6 +2055,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 eligible_left -= 1
 
         self._phase2_gpu_can_resume = None
+        self._pass_draft_idle_cap0 = None
         for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
             if starved_pass:
                 if not ctx_requests:
@@ -2228,6 +2231,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                             first_chunk_contributors[first_new_block] = req.py_request_id
 
         self._phase2_gpu_can_resume = None
+        self._pass_draft_idle_cap0 = None
         if not self._adp_prefill_hold:
             self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
@@ -3940,24 +3944,47 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> int | None:
         """Max context tokens fitting an idle GPU draft pool (``None`` if uncapped, ``0`` impossible)."""
         draft_manager = self.draft_kv_cache_manager
-        if (
-            draft_manager is None
-            or getattr(getattr(draft_manager, "mapping", None), "pp_size", None) != 1
-            or req.is_dummy
-        ):
+        if draft_manager is None or req.is_dummy:
             return None
-        max_tokens_fn = getattr(draft_manager, "max_idle_gpu_pool_tokens", None)
-        if not callable(max_tokens_fn):
+        cap0 = self._pass_draft_idle_cap0
+        if cap0 is None:
+            if getattr(getattr(draft_manager, "mapping", None), "pp_size", None) != 1:
+                self._pass_draft_idle_cap0 = -1
+                return None
+            max_tokens_fn = getattr(draft_manager, "max_idle_gpu_pool_tokens", None)
+            if not callable(max_tokens_fn):
+                self._pass_draft_idle_cap0 = -1
+                return None
+            raw_cap0 = max_tokens_fn(0)
+            if not isinstance(raw_cap0, int) or isinstance(raw_cap0, bool):
+                self._pass_draft_idle_cap0 = -1
+                return None
+            cap0 = raw_cap0
+            self._pass_draft_idle_cap0 = cap0
+        elif cap0 < 0:
             return None
-        history = self._draft_context_pre_growth_history(req, draft_manager)
-        max_cap = max_tokens_fn(history)
-        if not isinstance(max_cap, int) or isinstance(max_cap, bool):
-            return None
+
         extra = draft_manager._kv_alloc_extra_tokens
         pos = req.context_current_position
         full_draft_len = get_draft_token_length(req)
-        if pos + context_remaining + full_draft_len + extra <= max_cap:
+        full_cap = pos + context_remaining + full_draft_len + extra
+        if full_cap <= cap0:
             return None
+
+        max_tokens_fn = draft_manager.max_idle_gpu_pool_tokens
+        history = self._draft_context_pre_growth_history(req, draft_manager)
+        max_cap = cap0 if history == 0 else max_tokens_fn(history)
+        if not isinstance(max_cap, int) or isinstance(max_cap, bool):
+            return None
+        if full_cap <= max_cap:
+            return None
+        # Reject before the first chunk when the full prompt cannot fit even at the
+        # latest history its last chunk can start from (history-independent on
+        # full-attention pools, most lenient on windowed pools).
+        max_final_history = max(history, pos + context_remaining - 1)
+        final_cap = max_cap if max_final_history == history else max_tokens_fn(max_final_history)
+        if isinstance(final_cap, int) and not isinstance(final_cap, bool) and full_cap > final_cap:
+            return 0
         non_last_limit = min(context_remaining - 1, max_cap - pos - extra)
         if physical_chunk < context_remaining and physical_chunk <= non_last_limit:
             return non_last_limit

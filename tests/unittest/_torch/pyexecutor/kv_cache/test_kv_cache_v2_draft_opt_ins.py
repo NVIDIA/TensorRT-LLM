@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """KVCacheManagerV2 draft-manager opt-ins and guards.
 
-- ``draft_pool_fixes`` resizes a windowed draft mirror in two steps (history, then growth).
+- ``try_allocate_draft_context`` resizes a hinted windowed draft mirror in two steps (history, then growth).
 - ``skip_unchanged_draft_block_offsets`` skips an unchanged block-table upload; guarded copies
   leave the destination equal to always copying.
 - A terminated attention-DP dummy never resizes a newer dummy's draft mirror (same request id).
@@ -49,7 +49,7 @@ class _Req:
         self.use_draft_model = value
 
 
-def _draft_manager(draft_pool_fixes, cache, *, is_dflash_draft: bool = True):
+def _draft_manager(draft_pool_fixes, cache, *, is_dflash_draft: bool = True, windowed: bool = True):
     manager = object.__new__(kvm.KVCacheManagerV2)
     manager.is_draft = True
     manager.kv_cache_map = {_Req.py_request_id: cache}
@@ -59,6 +59,7 @@ def _draft_manager(draft_pool_fixes, cache, *, is_dflash_draft: bool = True):
     manager._draft_pool_fixes = draft_pool_fixes
     manager._mirror_uses_draft_view = False
     manager._is_dflash_draft = is_dflash_draft
+    manager._has_windowed_layer_groups = windowed
     manager._allocated_draft_lens = {}
     return manager
 
@@ -69,12 +70,14 @@ def test_draft_context_resize_follows_the_manager_opt_in(draft_pool_fixes):
     cache = _Cache(capacity=64, history_length=0)
     manager = _draft_manager(draft_pool_fixes, cache)
     assert manager.try_allocate_draft_context(_Req(), 32)
-    if draft_pool_fixes:
-        # History committed first, then the growth.
-        assert cache.calls == [(64, 64), (96, 64)]
-    else:
-        # Single resize with the committed-history hint matching _prepare_draft_resources.
-        assert cache.calls == [(96, 64)]
+    # Windowed admission commits history first, then grows, so peak matches idle-pool checks.
+    assert cache.calls == [(64, 64), (96, 64)]
+
+    # Full-attention mirrors have no stale window pages and take a single resize.
+    full_cache = _Cache(capacity=64, history_length=0)
+    full_manager = _draft_manager(draft_pool_fixes, full_cache, windowed=False)
+    assert full_manager.try_allocate_draft_context(_Req(), 32)
+    assert full_cache.calls == [(96, 64)]
 
 
 @pytest.mark.cpu_only

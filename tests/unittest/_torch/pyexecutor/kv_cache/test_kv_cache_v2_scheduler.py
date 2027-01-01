@@ -2695,6 +2695,7 @@ class TestUnpairedDraftAdmission:
         draft_mgr._layer_group_life_cycles = [
             AttnLifeCycle.make(window_size, None, draft_mgr.tokens_per_block)
         ]
+        draft_mgr._has_windowed_layer_groups = window_size is not None
         draft_mgr.impl.get_life_cycle_pool_group_indices.return_value = [0]
         stats_mock = Mock(return_value={0: SimpleNamespace(total=total_blocks)})
         draft_mgr._get_storage_statistics = stats_mock
@@ -2707,8 +2708,8 @@ class TestUnpairedDraftAdmission:
                 self.num_blocks = 0
                 self.is_active = False
 
-            def resize(self, capacity: int, history: int | None = None) -> bool:
-                new_hist = self.history_length if history is None else history
+            def resize(self, capacity: int, history_length: int | None = None) -> bool:
+                new_hist = self.history_length if history_length is None else history_length
                 tpb = draft_mgr.tokens_per_block
                 new_blocks = (capacity + tpb - 1) // tpb
                 needed = draft_mgr._resident_blocks_for_extent(new_blocks, new_hist)[0]
@@ -2782,7 +2783,8 @@ class TestUnpairedDraftAdmission:
         assert draft_mgr.kv_cache_map[10].capacity == 2039
 
         # Case 2: Reuse-enabled prefix claim (512 reused, 1,792 remaining on 2,304-token prompt)
-        # capped by draft idle capacity (2,048 -> 1,536 tokens) acquires and retains reservation.
+        # on a windowed draft pool (where the full prompt can finish) capped by draft idle capacity
+        # at history=512 (2,048 -> 1,536 tokens) acquires and retains reservation.
         reserved: set[int] = set()
 
         def claim_512(request):
@@ -2802,7 +2804,9 @@ class TestUnpairedDraftAdmission:
         mgr2.reserves_completion = True
         mgr2.reserve_context_completion.side_effect = reserve_once
         mgr2.free_resources.side_effect = lambda request: reserved.discard(request.py_request_id)
-        draft_mgr2, _ = self._make_host_draft_manager(total_blocks=64, extra_tokens=0)
+        draft_mgr2, _ = self._make_host_draft_manager(
+            total_blocks=64, extra_tokens=0, window_size=512
+        )
         sched2 = make_scheduler(
             mgr2,
             max_num_tokens=4096,
@@ -2877,7 +2881,7 @@ class TestUnpairedDraftAdmission:
         assert sched.take_lost_kv_requests() == []
 
         # Long-context MM prompt (131,072 tokens, 64 draft pages, 128-token SWA, 256-token cap)
-        # snaps up to 288 with a single native storage-statistics query per request (no search).
+        # snaps up to 288 while caching pool totals after a single storage-statistics query.
         mgr_long = make_kv_cache_manager(tokens_per_block=32)
         draft_long, stats_long = self._make_host_draft_manager(
             total_blocks=64, extra_tokens=3, window_size=128
@@ -2902,7 +2906,26 @@ class TestUnpairedDraftAdmission:
         assert ids(out_long.context_requests) == [14, 15]
         assert long_mm_req.context_chunk_size == 288
         assert sched_long.take_lost_kv_requests() == []
-        assert stats_long.call_count == 2
+        assert stats_long.call_count == 1
+
+    def test_full_attention_oversized_chunked_prompt_rejects_before_first_chunk(self) -> None:
+        """A full-attention draft pool rejects an oversized chunked prompt on pass 1 without prefill."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        draft_mgr, stats_mock = self._make_host_draft_manager(total_blocks=64, extra_tokens=0)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            draft_kv_cache_manager=draft_mgr,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        req = make_ctx_request(21, context_remaining_length=4000, prompt_len=4000)
+        req.is_dummy = False
+        out = sched.schedule_request([req], set())
+        assert out.context_requests == []
+        assert out.paused_requests == []
+        assert [r.py_request_id for r, _ in sched.take_lost_kv_requests()] == [21]
+        assert 21 not in draft_mgr.kv_cache_map
+        assert stats_mock.call_count == 1
 
     def test_destination_replay_stays_atomic_and_rejects_when_exceeding_idle_draft_pool(
         self,

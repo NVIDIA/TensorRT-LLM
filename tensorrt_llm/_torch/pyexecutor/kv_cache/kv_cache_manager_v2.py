@@ -1613,8 +1613,10 @@ def _estimate_swa_cache_size(
 # - draft_kv_reserve_guard (RuntimeHooks.draft_kv_reserve_guard): reserve the drafter's block width
 #   per generation step (see _get_generation_kv_capacity) and the guard page (page 0, see
 #   KVCacheManagerV2.__init__; TRTLLM_KV_GUARD_PAGE, when set, still wins).
-# - draft_pool_fixes (RuntimeHooks.draft_pool_fixes): _resize_draft_context, the committed-history
-#   hints and the ceil(heads / tp) cost. Off: a plain kv_cache.resize and the floor(heads / tp) cost.
+# - draft_pool_fixes (RuntimeHooks.draft_pool_fixes): _resize_draft_context in prepare/gen-init,
+#   generation dummy committed-history hints, and the ceil(heads / tp) cost (try_allocate_draft_context
+#   always uses _resize_draft_context when a committed-history hint is present so admission peak
+#   matches idle-pool checks). Off: single-step resize outside context admission and floor(heads / tp).
 DRAFT_KV_OPT_IN_KWARGS = ("draft_kv_reserve_guard", "draft_pool_fixes")
 
 
@@ -3178,6 +3180,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # Per-layer-group resident GPU page bounds tracked by a GPU-only disaggregated draft pool.
     _draft_disagg_completion_limits: dict[int, tuple[int, ...]] = {}
     _gpu_pool_groups: tuple[tuple[int, tuple[int, ...]], ...] | None = None
+    _gpu_pool_totals: dict[int, int] | None = None
     # Ledger blocks the free GPU pool holds for one completion bound, measured at construction
     # and again after warmup where `_clamps_to_completion_pool`; None otherwise.
     _disagg_completion_cap_blocks: Optional[int] = None
@@ -4712,6 +4715,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_completion_pool_counts: dict[int, int] = {}
         self._draft_disagg_completion_limits: dict[int, tuple[int, ...]] = {}
         self._gpu_pool_groups: tuple[tuple[int, tuple[int, ...]], ...] | None = None
+        self._gpu_pool_totals: dict[int, int] | None = None
         self._completion_waiter = None
         self._disagg_completion_capacity = None
         self._completion_dummy_ids: set[int] = set()
@@ -10469,7 +10473,7 @@ class KVCacheManagerV2(BaseResourceManager):
             history = max(kv_cache.history_length, req.context_current_position)
         resized = (
             _resize_draft_context(kv_cache, capacity, history)
-            if history is not None and self._draft_pool_fixes
+            if history is not None and self._has_windowed_layer_groups
             else kv_cache.resize(capacity, history)
         )
         if not resized:
@@ -10554,16 +10558,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _draft_idle_pool_slots(
         self,
-    ) -> tuple[dict[int, int], tuple[tuple[int, tuple[int, ...]], ...], Sequence[Any]]:
+    ) -> tuple[dict[int, int], tuple[tuple[int, tuple[int, ...]], ...]]:
         """Usable idle GPU slots per pool after guard and retained padding dummies."""
-        stats = self._get_storage_statistics(GPU_LEVEL)
         pool_groups = self._get_gpu_pool_groups()
+        totals = self._gpu_pool_totals
+        if totals is None:
+            stats = self._get_storage_statistics(GPU_LEVEL)
+            totals = {pool_id: int(stats[pool_id].total) for pool_id, _groups in pool_groups}
+            self._gpu_pool_totals = totals
         num_groups = len(self._life_cycle_by_layer_group())
-        fixed_ids = (_RESERVED_REQUEST_IDS | self._completion_dummy_ids) - {
-            ATTENTION_DP_DUMMY_REQUEST_ID
-        }
         fixed_held = [0] * num_groups
-        for req_id in fixed_ids:
+        for req_id in _RESERVED_REQUEST_IDS | self._completion_dummy_ids:
             kv_cache = self.kv_cache_map.get(req_id)
             if kv_cache is None:
                 continue
@@ -10571,14 +10576,14 @@ class KVCacheManagerV2(BaseResourceManager):
             for lg_id in range(num_groups):
                 fixed_held[lg_id] += held[lg_id]
         usable = {
-            pool_id: int(stats[pool_id].total) - sum(fixed_held[lg_id] for lg_id in groups)
+            pool_id: totals[pool_id] - sum(fixed_held[lg_id] for lg_id in groups)
             for pool_id, groups in pool_groups
         }
-        return usable, pool_groups, stats
+        return usable, pool_groups
 
     def can_fit_idle_gpu_pool(self, capacity: int, history_length: int) -> bool:
         """Whether a draft cache of ``capacity`` at ``history_length`` fits an idle GPU pool."""
-        usable, pool_groups, _stats = self._draft_idle_pool_slots()
+        usable, pool_groups = self._draft_idle_pool_slots()
         needed = self._resident_blocks_for_extent(
             ceil_div(capacity, self.tokens_per_block), history_length
         )
@@ -10590,11 +10595,16 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def max_idle_gpu_pool_tokens(self, history_length: int) -> int | None:
         """Largest token capacity fitting an idle GPU pool at ``history_length``."""
-        usable, pool_groups, _stats = self._draft_idle_pool_slots()
+        usable, pool_groups = self._draft_idle_pool_slots()
         if not pool_groups:
             return None
         if any(usable[pool_id] < len(groups) for pool_id, groups in pool_groups):
             return 0
+        if not self._has_windowed_layer_groups:
+            return (
+                min(usable[pool_id] // len(groups) for pool_id, groups in pool_groups)
+                * self.tokens_per_block
+            )
         life_cycles = self._life_cycle_by_layer_group()
         stale_ranges = [
             self._stale_block_range(lg_id, history_length) if lc.window_size is not None else (0, 0)
@@ -10750,7 +10760,8 @@ class KVCacheManagerV2(BaseResourceManager):
             for lc in life_cycles
         ]
 
-        usable_by_pool, pool_groups, stats = self._draft_idle_pool_slots()
+        usable_by_pool, pool_groups = self._draft_idle_pool_slots()
+        stats = self._get_storage_statistics(GPU_LEVEL)
         unallocated = self._draft_disagg_unallocated(exclude_request_id=req.py_request_id)
 
         candidate = self.kv_cache_map.get(req.py_request_id)
@@ -15689,6 +15700,8 @@ class KVCacheManagerV2(BaseResourceManager):
         layer. In non-overlap scheduler, you should call it together with
         update_resources().
         """
+        if self.is_draft and self._mirror_uses_draft_view and not self.enable_joint_kv_cache_reuse:
+            return
         for req in scheduled_batch.context_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -15721,6 +15734,17 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             should_advance_history = not should_block_reuse or not is_all_reusable
             should_commit = is_all_reusable or is_branch_point or req.context_remaining_length == 0
+            last_chunk = getattr(req, "py_last_context_chunk", None)
+            if (
+                self.is_draft
+                and not self.enable_joint_kv_cache_reuse
+                and not self._is_dflash_draft
+                and kv_cache.history_length == 0
+                and getattr(req, "py_draft_ctx_pre_resize_cap", None) == 0
+                and last_chunk is not None
+                and last_chunk[0] > 0
+            ):
+                should_advance_history = False
 
             if should_advance_history:
                 self._resize_context_history(req, kv_cache, req.context_current_position)
@@ -16414,8 +16438,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl.mark_stats_excluded(request_id)
             kv_cache.discard_pending_stats()
             if (
-                self._reserves_completion or self._reserves_disagg_completion or self.is_draft
-            ) and request_id != _GUARD_PAGE_REQUEST_ID:
+                (self._reserves_completion or self._reserves_disagg_completion)
+                and request_id != _GUARD_PAGE_REQUEST_ID
+            ) or (self.is_draft and is_cuda_graph_dummy_request_id(request_id)):
                 self._completion_dummy_ids.add(request_id)
         self.index_mapper.add_new_sequence(request_id)
         self._set_page_index_bufs(request_id, kv_cache)

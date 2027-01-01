@@ -10222,11 +10222,14 @@ def _make_unpaired_draft_pools(
     ctx_chunk_config: tuple | None = None,
     disable_overlap_scheduler: bool = False,
     joint_reuse: bool = False,
-) -> tuple[
-    KVCacheManagerV2, KVCacheManagerV2, ResourceManager, KVCacheV2Scheduler, DFlashDecodingConfig
-]:
+    spec_config=None,
+) -> tuple[KVCacheManagerV2, KVCacheManagerV2, ResourceManager, KVCacheV2Scheduler, object]:
     """Build real target and smaller unpaired disaggregated draft KV pools."""
-    spec = DFlashDecodingConfig(max_draft_len=max_draft_len, speculative_model="draft")
+    spec = (
+        spec_config
+        if spec_config is not None
+        else DFlashDecodingConfig(max_draft_len=max_draft_len, speculative_model="draft")
+    )
     tokens_per_block = 32
     cleanup.callback(torch.cuda.empty_cache)
     managers: list[KVCacheManagerV2] = []
@@ -11511,15 +11514,13 @@ def test_host_backed_unpaired_draft_disagg_rejects_impossible_mirror_and_defers_
         assert scheduler.take_lost_kv_requests() == []
 
 
-def test_unpaired_draft_chunked_context_rejects_impossible_mixed_and_shrinks_swa_chunk() -> None:
-    """Mixed full+SWA chunked context rejects when min chunk cannot fit; SWA-only shrinks and progresses."""
+def test_unpaired_draft_mixed_pool_chunked_context_rejects_before_first_chunk() -> None:
+    """Mixed full+SWA chunked context rejects an oversized prompt on Pass 1 without prefill."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.cuda.init()
     from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
-    # Part 1: Mixed full-attention + sliding-window draft pool rejects when full-attention
-    # exceeds idle capacity even for the smallest chunk_unit_size chunk (zero preemptions).
     with ExitStack() as cleanup:
         target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
             cleanup,
@@ -11546,31 +11547,35 @@ def test_unpaired_draft_chunked_context_rejects_impossible_mixed_and_shrinks_swa
             draft_tokens=[1] * spec.max_draft_len,
         )
         cleanup.callback(lambda: resources.free_resources(impossible_mixed))
-        # Pass 1 fills the full-attention pool via chunk shrinking; Pass 2 has 64 remaining
-        # tokens (> chunk_unit_size=32) at the full-attention limit, where even a 32-token
-        # chunk cannot fit idle capacity and must reject immediately without stalling.
-        out = scheduler.schedule_request([impossible_mixed], set())
-        assert [r.py_request_id for r in out.context_requests] == [551]
-        chunk_batch = ScheduledRequests()
-        chunk_batch.context_requests_chunking = [impossible_mixed]
-        resources.prepare_resources(chunk_batch)
-        resources.update_resources(chunk_batch)
-        impossible_mixed.move_to_next_context_chunk()
-        assert impossible_mixed.context_current_position > 0
-        assert impossible_mixed.context_remaining_length > 32
-
+        # Full-attention layer group bounds the prompt regardless of history, so an oversized
+        # prompt must be rejected on Pass 1 before any chunk prefill or preemption.
         out = scheduler.schedule_request([impossible_mixed], set())
         assert out.context_requests == []
         assert out.paused_requests == []
         assert [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()] == [551]
+        assert 551 not in draft.kv_cache_map
 
-    # Part 2: Sliding-window-only draft pool where the whole prompt exceeds idle blocks
-    # while a smaller chunk_unit_size chunk fits: shrinks chunk and completes prefill.
+
+@pytest.mark.parametrize("spec_kind", ["dflash", "pard"])
+def test_unpaired_draft_swa_chunked_prefill_and_first_decode_with_default_opt_ins(
+    spec_kind: str,
+) -> None:
+    """Default draft_pool_fixes=False SWA draft pool completes last-page chunked prefill and first decode."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy, PARDDecodingConfig
+
+    spec_config = (
+        DFlashDecodingConfig(max_draft_len=4, speculative_model="draft")
+        if spec_kind == "dflash"
+        else PARDDecodingConfig(max_draft_len=4, speculative_model="draft")
+    )
     with ExitStack() as cleanup:
         target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
             cleanup,
-            draft_gpu_bytes=1 << 20,
-            target_gpu_bytes=8 << 20,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
             host_cache_size=0,
             num_layers=1,
             max_seq_len=8192,
@@ -11579,13 +11584,45 @@ def test_unpaired_draft_chunked_context_rejects_impossible_mixed_and_shrinks_swa
             is_disagg=False,
             enable_recompute_pause=True,
             ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+            spec_config=spec_config,
         )
-        # Windowed GPU-only draft pools enable draft_pool_fixes so stale window pages
-        # are released before growing the next chunk.
-        draft._draft_pool_fixes = True
+        # Even with draft_pool_fixes=False (default), admission uses _resize_draft_context so
+        # stale window pages are released before growing the next chunk, and the executor context
+        # update advances target-view draft history across context->generation transition.
+        assert not draft._draft_pool_fixes
+        assert not draft._mirror_uses_draft_view
+        assert draft._is_dflash_draft == (spec_kind == "dflash")
+
+        executor = object.__new__(PyExecutor)
+        executor._is_kv_manager_v2 = True
+        executor.kv_cache_manager = target
+        executor.draft_kv_cache_manager = draft
+        executor.enable_joint_kv_cache_reuse = False
+        executor.disable_overlap_scheduler = True
+        executor.resource_manager = resources
+        executor.active_requests = []
+        executor._release_multimodal_resources = lambda _req: None
+        executor._terminate_attention_dp_dummy_requests = lambda: None
+
         tokens_per_block = draft.tokens_per_block
         draft_blocks = draft.num_free_gpu_blocks()
-        prompt_len = (draft_blocks + 4) * tokens_per_block
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        # Size prompt to fill the entire idle SWA draft pool on chunk 2 (last-page boundary), so
+        # first decode would exceed idle capacity if history stayed at chunk 1's end.
+        chunk1_cap = draft.max_idle_gpu_pool_tokens(0)
+        assert chunk1_cap is not None
+        chunk1 = ((chunk1_cap - draft._kv_alloc_extra_tokens) // 32) * 32
+        chunk2_cap = draft.max_idle_gpu_pool_tokens(chunk1)
+        assert chunk2_cap is not None
+        prompt_len = chunk2_cap - overhead
+        assert prompt_len > draft_blocks * tokens_per_block
+        assert not draft.can_fit_idle_gpu_pool(
+            prompt_len + overhead + 1 + spec.max_draft_len, chunk1
+        )
+        assert draft.can_fit_idle_gpu_pool(
+            prompt_len + overhead + 1 + spec.max_draft_len, prompt_len
+        )
+
         swa_req = LlmRequest(
             request_id=552,
             max_new_tokens=8,
@@ -11603,12 +11640,24 @@ def test_unpaired_draft_chunked_context_rejects_impossible_mixed_and_shrinks_swa
             out = scheduler.schedule_request([swa_req], set())
             assert scheduler.take_lost_kv_requests() == []
             assert [r.py_request_id for r in out.context_requests] == [552]
-            batch = ScheduledRequests()
-            if swa_req.is_last_context_chunk:
-                batch.context_requests_last_chunk = [swa_req]
-            else:
-                batch.context_requests_chunking = [swa_req]
+            batch = _context_batch(swa_req)
             resources.prepare_resources(batch)
             resources.update_resources(batch)
-            swa_req.move_to_next_context_chunk()
+            PyExecutor._update_request_states_tp(executor, batch)
+            PyExecutor._update_v2_context_resources(executor, batch)
         assert steps >= 2
+        assert swa_req.state == LlmRequestState.GENERATION_IN_PROGRESS
+        assert draft.kv_cache_map[552].history_length == prompt_len
+
+        # Transition to first decode at the last-page boundary and verify real decode progress.
+        gen_out = scheduler.schedule_request([swa_req], set())
+        assert scheduler.take_lost_kv_requests() == []
+        assert [r.py_request_id for r in gen_out.generation_requests] == [552]
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [swa_req]
+        resources.prepare_resources(gen_batch)
+        swa_req.add_new_token(42, 0)
+        swa_req.py_decoding_iter += 1
+        resources.update_resources(gen_batch)
+        assert swa_req.get_num_tokens(0) == prompt_len + 1
+        assert draft.kv_cache_map[552].history_length >= prompt_len

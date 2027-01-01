@@ -6969,6 +6969,85 @@ def test_revert_context_chunks_reverts_unpaired_draft_pool() -> None:
     stub.draft_kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(request)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["target_view_non_dflash_from_zero", "target_view_non_dflash_past_zero", "draft_view"],
+)
+def test_update_v2_context_resources_updates_unpaired_target_view_draft(case: str) -> None:
+    """Real LlmRequest context->generation transition updates unpaired target-view draft history."""
+    from test_common.host_cache_manager import make_host_cache_manager
+
+    from tensorrt_llm.bindings import SamplingConfig
+
+    class _HostCache:
+        def __init__(self, capacity: int) -> None:
+            self.capacity = capacity
+            self.history_length = 0
+            self.is_active = True
+            self.enable_swa_scratch_reuse = True
+
+        def resize(self, capacity, history_length=None, **_kwargs) -> bool:
+            if capacity is not None:
+                self.capacity = capacity
+            if history_length is not None:
+                self.history_length = history_length
+            return True
+
+    target_mgr = make_host_cache_manager(max_batch_size=4)
+    draft_mgr = make_host_cache_manager(max_batch_size=4)
+    draft_mgr.is_draft = True
+    draft_mgr._can_publish_block_reuse = False
+    draft_mgr.enable_joint_kv_cache_reuse = False
+    draft_mgr._is_dflash_draft = False
+    draft_mgr._mirror_uses_draft_view = case == "draft_view"
+
+    req = LlmRequest(
+        request_id=17,
+        max_new_tokens=4,
+        input_tokens=[1] * 64,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    if case == "target_view_non_dflash_past_zero":
+        req.context_current_position = 32
+        req.context_chunk_size = 32
+    else:
+        req.context_chunk_size = 64
+    req.py_draft_ctx_pre_resize_cap = 0
+
+    target_cache = _HostCache(capacity=64)
+    draft_cache = _HostCache(capacity=64)
+    target_mgr.kv_cache_map[17] = target_cache
+    draft_mgr.kv_cache_map[17] = draft_cache
+
+    stub = object.__new__(PyExecutor)
+    stub._is_kv_manager_v2 = True
+    stub.kv_cache_manager = target_mgr
+    stub.draft_kv_cache_manager = draft_mgr
+    stub.enable_joint_kv_cache_reuse = False
+    stub.disable_overlap_scheduler = True
+    stub.active_requests = [req]
+    stub.resource_manager = Mock()
+    stub.resource_manager.get_resource_manager.return_value = None
+    stub._release_multimodal_resources = Mock()
+    stub._terminate_attention_dp_dummy_requests = Mock()
+
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [req]
+
+    # Real executor state transition: records py_last_context_chunk, advances cursor,
+    # and moves req into GENERATION_IN_PROGRESS (where context_chunk_size raises).
+    PyExecutor._update_request_states_tp(stub, batch)
+    assert req.state == LlmRequestState.GENERATION_IN_PROGRESS
+    PyExecutor._update_v2_context_resources(stub, batch)
+
+    assert target_cache.history_length == 64
+    if case == "target_view_non_dflash_from_zero":
+        assert draft_cache.history_length == 64
+    else:
+        assert draft_cache.history_length == 0
+
+
 def test_restart_failed_connector_loads_frees_unpaired_draft_pool() -> None:
     stub = object.__new__(PyExecutor)
     stub._is_kv_manager_v2 = True

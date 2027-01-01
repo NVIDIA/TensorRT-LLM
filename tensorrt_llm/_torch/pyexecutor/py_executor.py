@@ -8030,6 +8030,11 @@ class PyExecutor:
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
+        else:
+            draft_kv_cache_manager = PyExecutor._v2_draft_kv_cache_manager(self)
+            if draft_kv_cache_manager is not None and not getattr(
+                    draft_kv_cache_manager, "_mirror_uses_draft_view", False):
+                draft_kv_cache_manager.update_context_resources(scheduled_batch)
         cross_kv_cache_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER)
         if cross_kv_cache_manager is not None:
