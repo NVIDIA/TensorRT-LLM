@@ -810,8 +810,11 @@ def _tep8_allreduce_refused(
 def _tp16_replicas_refused(model_config: ModelConfig) -> List[str]:
     """The TP16 layout's attention-replica mapping (`Mapping.split_tp_replicas`, as its ModelCores build it), which
     some MPI topologies cannot give."""
+    from tensorrt_llm._utils import mpi_disabled
+
     mapping = model_config.mapping
-    if mapping.world_size != 16:
+    # Without MPI `_common_refused` names the refusal; the replica split itself needs MPI.
+    if mapping.world_size != 16 or mpi_disabled():
         return []
     try:
         mapping.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)

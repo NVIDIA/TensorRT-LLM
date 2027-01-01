@@ -632,6 +632,17 @@ def test_routing(case, monkeypatch, tmp_path):
             assert got is not None and _qualified(got) == want, mode
 
 
+def test_tp16_limits_without_mpi_name_the_mpi_refusal(monkeypatch):
+    """Without MPI the TP16 limits return the MPI refusal instead of raising from the replica split."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import tep8_refused
+
+    monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: True)
+    monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: True)
+    config = _model_config(_case("sm103-tep16-no-mpi", "tep8", mapping=_TEP16).values[0])
+    assert type(config.mapping).__name__ == "DeviceMeshTopology"
+    assert any("TLLM_DISABLE_MPI" in reason for reason in tep8_refused(config))
+
+
 def test_cep2_is_opt_in(monkeypatch):
     """A deployment that leaves ``modeling_v2`` at its default keeps the built-in model at the cep2 layout."""
     case = _case("cep2-unset", "cep2").values[0]
