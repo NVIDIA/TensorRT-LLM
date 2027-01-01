@@ -55,6 +55,8 @@ def test_u8_cublaslt_pinned_bf16_linear_and_all_routes_cuda() -> None:
                 checked += 1
                 if plan is None:
                     failures.append(f"{proj_name}[exact_m={m_val}]: {reason}")
+                else:
+                    plan.destroy()
             for rng in proj_cfg.get("ranges") or []:
                 spec_str = rng.get("spec")
                 if not spec_str:
@@ -68,6 +70,8 @@ def test_u8_cublaslt_pinned_bf16_linear_and_all_routes_cuda() -> None:
                     checked += 1
                     if plan is None:
                         failures.append(f"{proj_name}[range {bound_name}={m_val}]: {reason}")
+                    else:
+                        plan.destroy()
         assert checked > 0
         assert not failures, "Pinned cuBLASLt routes fell back:\n" + "\n".join(failures)
 
@@ -90,3 +94,8 @@ def test_u8_cublaslt_pinned_bf16_linear_and_all_routes_cuda() -> None:
         lr = F.linear(lx.float(), lw.float()).to(torch.bfloat16)
         torch.testing.assert_close(lo, lr, atol=3e-2, rtol=3e-2)
     st_u8.cleanup()
+
+    # Standalone call outside u8_runtime_state_context must keep handle/workspace/plan alive through run.
+    with target_policy_context(TARGET_POLICY):
+        lo_standalone = pinned_mod.cublaslt_pinned_bf16_linear(lx, lw)
+        torch.testing.assert_close(lo_standalone, lr, atol=3e-2, rtol=3e-2)

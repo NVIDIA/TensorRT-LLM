@@ -401,3 +401,134 @@ def test_u8_ensure_runtime_state_ephemeral_gc_finalizer() -> None:
     gc.collect()
     assert ref() is None
     assert destroyed == ["plan"]
+
+
+def test_u8_fmha_delegation_auto_calibrates_and_arms() -> None:
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
+        fmha_delegation as deleg_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.ops.target_policy import (
+        target_policy_context,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.policy import (
+        TARGET_POLICY,
+    )
+
+    st = U8RuntimeState()
+    fake_group = MagicMock(name="pg_u8")
+    cal_calls: list[int] = []
+    fake_times = (3.35, 3.40, 3.42, 3.30, 3.45, 3.34, 3.46, 3.62)
+
+    def _fake_cal(group, device, *, group_name="", heads_per_rank=7, head_dim=128, **_kw):
+        cal_calls.append(1)
+        st.calibrated_fmha_times[(group_name or f"pg_{id(group)}", 8)] = fake_times
+        return fake_times
+
+    with (
+        target_policy_context(TARGET_POLICY),
+        u8_runtime_state_context(st),
+        deleg_mod.fmha_delegation_request_scope(),
+        patch.object(deleg_mod.dist, "get_world_size", return_value=8),
+        patch.object(deleg_mod.dist, "get_rank", return_value=0),
+        patch.object(deleg_mod, "_get_agreed_group_sm_count", return_value=152),
+        patch.object(deleg_mod, "calibrate_powercap_fmha_rates", side_effect=_fake_cal),
+    ):
+        plan1 = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
+            fake_group,
+            torch.device("cpu"),
+            valid_seq_len=37912,
+            num_heads=56,
+            head_dim=128,
+            group_name="g0",
+            ce_tail_heads=2,
+        )
+        plan2 = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
+            fake_group,
+            torch.device("cpu"),
+            valid_seq_len=37912,
+            num_heads=56,
+            head_dim=128,
+            group_name="g0",
+            ce_tail_heads=2,
+        )
+    assert len(cal_calls) == 1
+    assert plan1 is not None and plan1 is plan2
+    assert plan1.cta_allocation[7] < plan1.cta_allocation[3]
+    st.cleanup()
+
+
+def test_u8_distributed_vae_multiwave_memory_estimator() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
+        estimate_distributed_vae_wave_peak_bytes,
+    )
+
+    base = dict(
+        max_wave_tiles=14,
+        per_tile_peak_bytes=1e8,
+        batch=1,
+        out_channels=3,
+        kept_frames=16,
+        tile_out_h=512,
+        tile_out_w=512,
+        out_frames=248,
+        out_h=768,
+        out_w=1344,
+        dtype_bytes=2,
+        output_dtype_bytes=1,
+        last_wave_kept_tiles=4,
+    )
+    tile_out = 1 * 3 * 16 * 512 * 512 * 2
+    r0_rank0_only = estimate_distributed_vae_wave_peak_bytes(
+        gather_tiles=256, send_tiles=0, allocates_output=True, **base
+    )
+    peer_rank0_only = estimate_distributed_vae_wave_peak_bytes(
+        gather_tiles=0, send_tiles=32, allocates_output=False, **base
+    )
+    peer_allgather = estimate_distributed_vae_wave_peak_bytes(
+        gather_tiles=256, send_tiles=32, allocates_output=True, **base
+    )
+    assert r0_rank0_only >= 256 * tile_out + int(14 * 1e8)
+    assert peer_rank0_only < r0_rank0_only
+    assert peer_allgather > r0_rank0_only
+
+
+def test_u8_rank0_stitch_failure_aborts_calibration_collectively() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.components.tiled_vae import (
+        TiledAutoencoderKLMiniMaxH3,
+    )
+
+    vae = TiledAutoencoderKLMiniMaxH3.__new__(TiledAutoencoderKLMiniMaxH3)
+    vae._silicon_tile_plans = {}
+    vae._pending_tile_calib = {
+        "device": torch.device("cpu"),
+        "group": object(),
+        "world_size": 2,
+        "rank": 0,
+        "plan_key": ("k",),
+        "total_tiles": 8,
+        "n_local": 4,
+        "baseline_counts": (4, 4),
+        "audio_owner_rank": 0,
+        "ev_vid_start": SimpleNamespace(elapsed_time=lambda _end: 10.0),
+        "ev_vid_end": SimpleNamespace(elapsed_time=lambda _end: 2.0),
+        "ev_ag_start": SimpleNamespace(elapsed_time=lambda _end: 1.0),
+        "ev_ag_end": SimpleNamespace(elapsed_time=lambda _end: 3.0),
+        "ev_stitch_end": object(),
+        "rank0_only": True,
+        "aborted": True,
+        "stitch_exc": RuntimeError("stitch boom"),
+    }
+    gathered_seen: list[list[float]] = []
+
+    def _fake_all_gather(dst, src, group=None):
+        gathered_seen.append(src.tolist())
+        dst[0].copy_(src)
+        dst[1].copy_(torch.tensor([2.5, 1.0, 0.0, 0.0, 0.0, 0.0]))
+
+    with patch("torch.distributed.all_gather_into_tensor", side_effect=_fake_all_gather):
+        out = vae.finalize_pending_tile_calibration(audio_events=None, aborted=False)
+    assert out is None
+    assert len(gathered_seen) == 1 and gathered_seen[0][3] < 0.0
+    assert vae._silicon_tile_plans == {}

@@ -1497,6 +1497,14 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             wave_spans, own_indices, rank, effective_audio_owner
         )
 
+        pixel_norm = self._uint8_pixel_norm
+        rank0_only = (
+            bool(getattr(self, "_rank0_only_output", False))
+            and world_size > 1
+            and pixel_norm is not None
+        )
+        rank0_gather_mode = resolve_vae_rank0_gather_mode() if rank0_only else "allgather"
+
         needed_batch_sizes = sorted(
             {
                 len(own_indices[s : s + w]) * batch
@@ -1504,16 +1512,23 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 if len(own_indices[s : s + w]) > 0
             }
         )
-        if (
-            z_work.device.type == "cuda"
-            and self._decode_bytes_per_latent is not None
-            and needed_batch_sizes
-        ):
-            max_wave_tiles = max(needed_batch_sizes)
+        if z_work.device.type == "cuda" and self._decode_bytes_per_latent is not None:
+            max_wave_tiles = max(needed_batch_sizes) if needed_batch_sizes else 0
+            last_start, last_w = wave_spans[-1] if wave_spans else (0, 0)
+            last_wave_kept = len(own_indices[last_start : last_start + last_w])
+            allocates_gather = not rank0_only or rank == 0 or rank0_gather_mode == "allgather"
+            gather_tiles = (world_size * slots) if allocates_gather else 0
+            if rank0_only and rank0_gather_mode == "p2p":
+                send_tiles = 0 if rank == 0 else len(own_indices)
+            else:
+                send_tiles = slots
+            allocates_output = (not rank0_only) or (rank == 0)
             per_tile_peak = self._decode_bytes_per_latent * float(
                 int(z_work.shape[1]) * t_clip_lat * h_lat * w_lat
             )
             dtype_bytes = 2 if torch.is_autocast_enabled() else z_work.element_size()
+            out_dtype_bytes = 1 if pixel_norm is not None else dtype_bytes
+            out_frames = int(z_work.shape[2] - pad_tokens) * int(self.temporal_compression_ratio)
             est_peak = estimate_distributed_vae_wave_peak_bytes(
                 max_wave_tiles=max_wave_tiles,
                 per_tile_peak_bytes=per_tile_peak,
@@ -1522,12 +1537,15 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 kept_frames=int(l_main + l_ov),
                 tile_out_h=int(h_lat * self.spatial_compression_ratio),
                 tile_out_w=int(w_lat * self.spatial_compression_ratio),
-                out_frames=int((num_chunks + int(token_drop > 0)) * chunk_num_frames),
-                out_h=int(z_work.shape[-2] * self.spatial_compression_ratio),
-                out_w=int(z_work.shape[-1] * self.spatial_compression_ratio),
-                world_size=world_size,
+                out_frames=out_frames,
+                out_h=int(height),
+                out_w=int(width),
                 dtype_bytes=dtype_bytes,
-                is_rank0_gather=(rank == 0 or not bool(getattr(self, "_rank0_only_output", False))),
+                gather_tiles=gather_tiles,
+                send_tiles=send_tiles,
+                last_wave_kept_tiles=last_wave_kept,
+                allocates_output=allocates_output,
+                output_dtype_bytes=out_dtype_bytes,
             )
             fits = int(
                 est_peak <= int(available_device_bytes(z_work.device) * TILE_DECODE_MEMORY_FRACTION)
@@ -1539,14 +1557,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         self._prepare_decoder_wave_kernels(
             needed_batch_sizes, t_clip_lat, h_lat, w_lat, z_work.device
         )
-
-        pixel_norm = self._uint8_pixel_norm
-        rank0_only = (
-            bool(getattr(self, "_rank0_only_output", False))
-            and world_size > 1
-            and pixel_norm is not None
-        )
-        rank0_gather_mode = resolve_vae_rank0_gather_mode() if rank0_only else "allgather"
 
         gathered_flat: torch.Tensor | None = None
         pending_comms: list[tuple[Any, Any]] = []

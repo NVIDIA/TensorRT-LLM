@@ -63,11 +63,9 @@ from .components.transformer import (
 from .components.vae import (
     _prepare_audio_vae_decoder,
     _prepare_vae_decoder,
-    cleanup_audio_vae_graphs,
     cleanup_vae_caches,
     decode_audio,
     decode_video,
-    ensure_audio_vae_graph_captured,
 )
 from .kernels.bookend_ops import (
     pre_denoise_opt_enabled,
@@ -391,8 +389,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 if hasattr(self.vae, "cleanup"):
                     self.vae.cleanup(clear_compiled=False)
                 self._clear_vae_decoder_rope_caches(self.vae)
-            if self.audio_vae is not None:
-                cleanup_audio_vae_graphs(self.audio_vae)
             if getattr(self, "text_encoder", None) is not None and hasattr(
                 self.text_encoder, "cleanup"
             ):
@@ -426,7 +422,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 self._clear_vae_decoder_rope_caches(self.vae)
                 cleanup_vae_caches(self.vae)
             if self.audio_vae is not None:
-                cleanup_audio_vae_graphs(self.audio_vae)
                 cleanup_vae_caches(self.audio_vae)
             if getattr(self, "text_encoder", None) is not None and hasattr(
                 self.text_encoder, "cleanup"
@@ -1035,13 +1030,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 audio_stream = None
                 if group_rank == audio_owner_group_rank:
                     audio_stream = self._get_audio_decode_stream()
-                    ensure_audio_vae_graph_captured(
-                        self.audio_vae,
-                        self.device,
-                        audio_latents,
-                        num_audio_latents,
-                        stream=audio_stream,
-                    )
                     wave_done_event = torch.cuda.Event()
 
                 overlap_ctx = (
@@ -1062,8 +1050,16 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 audio_calib_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
                 audio_result: torch.Tensor | None = None
                 audio_exc: Exception | None = None
+                pending_calib_dict = (
+                    getattr(self.vae, "_pending_tile_calib", None) if pending_tile_calib else None
+                )
+                stitch_exc = (
+                    pending_calib_dict.get("stitch_exc")
+                    if isinstance(pending_calib_dict, dict)
+                    else None
+                )
                 try:
-                    if group_rank == audio_owner_group_rank:
+                    if group_rank == audio_owner_group_rank and stitch_exc is None:
                         assert audio_stream is not None and wave_done_event is not None
                         try:
                             if wave_event_recorded:
@@ -1113,15 +1109,18 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                                 device=self.device,
                             )
                         dist.broadcast(audio_result, src=audio_src_global_rank, group=vae_group)
+                    aborted_any = (audio_exc is not None) or (stitch_exc is not None)
                     if pending_tile_calib and hasattr(
                         self.vae, "finalize_pending_tile_calibration"
                     ):
                         self.vae.finalize_pending_tile_calibration(
                             audio_events=audio_calib_events,
-                            aborted=audio_exc is not None,
+                            aborted=aborted_any,
                         )
-                        if audio_exc is None and pre_post_warmup_pool_refresh_enabled():
+                        if not aborted_any and pre_post_warmup_pool_refresh_enabled():
                             prewarm_pre_denoise_pools(self.device)
+                    if stitch_exc is not None:
+                        raise stitch_exc
                     if audio_exc is not None:
                         raise audio_exc
                 except Exception:

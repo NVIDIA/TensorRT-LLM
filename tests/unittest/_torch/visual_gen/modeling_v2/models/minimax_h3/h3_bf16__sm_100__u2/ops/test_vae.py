@@ -76,6 +76,10 @@ def test_u2_vae_qkv_qk_rope_cells_cuda(cell) -> None:
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 @pytest.mark.parametrize("cell", vae.h3_vae_attn_cute.CELLS, ids=lambda c: c.why)
 def test_u2_vae_attn_cute_cells_cuda(cell) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.kernels import (
+        vae_attn_persistent_cute,
+    )
+
     torch.manual_seed(1)
     dev = torch.device("cuda")
     b, s, h, d = (
@@ -84,20 +88,38 @@ def test_u2_vae_attn_cute_cells_cuda(cell) -> None:
         cell.spec["num_heads"],
         cell.spec["head_dim"],
     )
-    q = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    k = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    vae.h3_vae_attn_cute.is_valid(q, k, v, persistent=True, poly_mode="v2_deg3")
-    va = vae.h3_vae_attn_cute(q, k, v, persistent=True, poly_mode="v2_deg3")
+    q_raw = torch.randn(b, s, h, d, device=dev, dtype=torch.float32)
+    k_raw = torch.randn(b, s, h, d, device=dev, dtype=torch.float32)
+    q = (q_raw * torch.rsqrt(q_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(torch.float16)
+    k = (k_raw * torch.rsqrt(k_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-6)).to(torch.float16)
+    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16)
+
+    vae_attn_persistent_cute._COMPILED_PERSISTENT_ATTN.clear()
+    vae.h3_vae_attn_cute.is_valid(
+        q, k, v, persistent=True, bounded_qk=True, fma_pairs=3, poly_mode="v2_deg3"
+    )
+    va = vae.h3_vae_attn_cute(
+        q, k, v, persistent=True, bounded_qk=True, fma_pairs=3, poly_mode="v2_deg3"
+    )
     var = vae.h3_vae_attn_cute.reference(q, k, v)
-    torch.testing.assert_close(va, var, atol=2.5e-2, rtol=2.5e-2)
+    rel_l2 = ((va.float() - var.float()).norm() / var.float().norm()).item()
+    assert rel_l2 < 2e-3, f"u2 persistent VAE attention rel_l2={rel_l2:.5f}"
 
     scale = 1.0 / math.sqrt(d)
     q_pre = (q.float() * (scale * math.log2(math.e))).to(torch.float16)
     va_pre = vae.h3_vae_attn_cute(
-        q_pre, k, v, persistent=True, poly_mode="v2_deg3", prescaled_q=True
+        q_pre,
+        k,
+        v,
+        persistent=True,
+        bounded_qk=True,
+        fma_pairs=3,
+        poly_mode="v2_deg3",
+        prescaled_q=True,
     )
-    torch.testing.assert_close(va_pre, var, atol=2.5e-2, rtol=2.5e-2)
+    rel_l2_pre = ((va_pre.float() - var.float()).norm() / var.float().norm()).item()
+    assert rel_l2_pre < 2e-3, f"u2 prescaled persistent VAE attention rel_l2={rel_l2_pre:.5f}"
+    assert len(vae_attn_persistent_cute._COMPILED_PERSISTENT_ATTN) == 2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

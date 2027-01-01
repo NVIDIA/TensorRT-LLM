@@ -74,7 +74,6 @@ class U8RuntimeState:
 
         # Transformer & VAE runtime caches
         self.valid_seq_anchors: dict[tuple[torch.device, int, bool], torch.Tensor] = {}
-        self.audio_direct_warm_keys: set[tuple[Any, ...]] = set()
         self.latents_norm_cache: dict[
             int, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
         ] = {}
@@ -169,7 +168,6 @@ class U8RuntimeState:
         self.cublaslt_plan_cache.clear()
         self.registered_to_out_rows.clear()
         self.valid_seq_anchors.clear()
-        self.audio_direct_warm_keys.clear()
         self.latents_norm_cache.clear()
         self.vae_proj_dummy_bufs.clear()
 

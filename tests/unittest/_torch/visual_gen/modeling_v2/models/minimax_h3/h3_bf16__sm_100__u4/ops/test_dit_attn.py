@@ -198,3 +198,140 @@ def test_u4_dit_attn_hybrid_producer_cert_and_p2p_scatter_cuda() -> None:
             assert ((got.float() - exp.float()).norm() / exp.float().norm()).item() < 1.5e-2
             assert torch.all(peer_bufs[peer_idx][:256, :dst_head_offset, :] == -5.0)
     st_u4.cleanup()
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+def test_u4_ulysses_overlap_producer_norm_meta_uneven_rows_cuda() -> None:
+    """Exercise _run_ulysses_fmha_p2p_out_overlap_impl with producer_norm_meta, uneven rows, and padding."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        ulysses_p2p_out_overlap as overlap_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
+        ulysses_p2p_scatter as scatter_mod,
+    )
+
+    PRODUCER_NORM_MAX_M_TILES = scatter_mod.PRODUCER_NORM_MAX_M_TILES
+    PRODUCER_NORM_TAIL_BYTES = scatter_mod.PRODUCER_NORM_TAIL_BYTES
+
+    dev = torch.device("cuda", 0)
+    torch.manual_seed(17)
+    h0, h1 = 2, 12
+    h_local = h0 + h1
+    full_heads = 56
+    head_offset = 14
+    rank_rows = (384, 256, 256, 128)
+    r_offs = (0, 384, 640, 896, 1024)
+    s_valid = 1024
+    s_pad = 1048
+
+    qkv = torch.randn(3, 1, s_pad, h_local, 128, device=dev, dtype=torch.bfloat16) * 0.5
+    # Distinct head scales + outlier heads (head 1 in chunk 0, head 13 in chunk 1) + garbage tail padding.
+    for h_idx in range(h_local):
+        qkv[:, :, :s_valid, h_idx, :] *= 0.6 + 0.05 * h_idx
+    qkv[:2, :, :s_valid, 1, :] *= 20.0
+    qkv[:2, :, :s_valid, h0 + h1 - 1, :] *= 20.0
+    qkv[:, :, s_valid:, :, :] = 100.0
+
+    qkv0 = qkv[:, :, :, :h0, :].contiguous()
+    qkv1 = qkv[:, :, :, h0:, :].contiguous()
+
+    # Populate producer_norm_tensor from actual QKV squared norms per uneven rank tile at non-zero byte offset.
+    norm_byte_offset = 1024
+    qkv_slot_bytes = norm_byte_offset + PRODUCER_NORM_TAIL_BYTES
+    local_buf = torch.zeros(2 * qkv_slot_bytes, device=dev, dtype=torch.uint8)
+    prod_slot = 1
+    base_byte = prod_slot * qkv_slot_bytes + norm_byte_offset
+    n_bytes = h_local * 2 * 4 * PRODUCER_NORM_MAX_M_TILES * 4
+    partials = (
+        local_buf[base_byte : base_byte + n_bytes]
+        .view(torch.float32)
+        .view(h_local, 2, 4, PRODUCER_NORM_MAX_M_TILES)
+    )
+    for r_idx in range(4):
+        lo, hi = r_offs[r_idx], r_offs[r_idx + 1]
+        n_tiles = (hi - lo + 127) // 128
+        for t_idx in range(n_tiles):
+            t_lo = lo + t_idx * 128
+            t_hi = min(hi, t_lo + 128)
+            partials[:, 0, r_idx, t_idx] = (
+                qkv[0, 0, t_lo:t_hi].float().pow(2).sum(dim=-1).amax(dim=0)
+            )
+            partials[:, 1, r_idx, t_idx] = (
+                qkv[1, 0, t_lo:t_hi].float().pow(2).sum(dim=-1).amax(dim=0)
+            )
+
+    max_rows = max(rank_rows)
+    peer_bufs = [
+        torch.full((max_rows, full_heads, 128), -3.0, device=dev, dtype=torch.bfloat16)
+        for _ in range(4)
+    ]
+    ptrs_host = [int(b.data_ptr()) for b in peer_bufs]
+    ptrs_gpu = torch.tensor(ptrs_host, device=dev, dtype=torch.int64)
+
+    class _FakeWS:
+        rank = 0
+        world_size = 4
+        out_slot_bytes = max_rows * full_heads * 128 * 2 * 2
+        out_peer_ptrs_host = [ptrs_host, ptrs_host]
+        out_local_bf16 = peer_bufs[0].reshape(-1)
+        handle = SimpleNamespace(barrier=lambda **_kw: None)
+
+        def next_out_slot(self):
+            return 0, ptrs_gpu, 0
+
+        def producer_norm_tensor(
+            self, slot: int, num_heads: int, *, norm_byte_offset: int | None = None
+        ):
+            off = norm_byte_offset if norm_byte_offset is not None else 0
+            b0 = int(slot) * qkv_slot_bytes + int(off)
+            nb = int(num_heads) * 2 * 4 * PRODUCER_NORM_MAX_M_TILES * 4
+            return (
+                local_buf[b0 : b0 + nb]
+                .view(torch.float32)
+                .view(int(num_heads), 2, 4, PRODUCER_NORM_MAX_M_TILES)
+            )
+
+    fake_ce = SimpleNamespace(available=False)
+    st_u4 = U4RuntimeState()
+    with (
+        u4_runtime_state_context(st_u4),
+        patch.object(overlap_mod, "_get_workspace", return_value=_FakeWS()),
+        patch.object(overlap_mod, "_get_ce_scatter", return_value=fake_ce),
+    ):
+        overlap_mod._run_ulysses_fmha_p2p_out_overlap_impl(
+            qkv0,
+            qkv1,
+            "ulysses_test",
+            local_rows=rank_rows[0],
+            world_size=4,
+            valid_seq_len=s_valid,
+            scale=1.0 / (128**0.5),
+            mode="auto",
+            head_offset=head_offset,
+            full_heads=full_heads,
+            max_rows=max_rows,
+            r0=r_offs[0],
+            r1=r_offs[1],
+            r2=r_offs[2],
+            r3=r_offs[3],
+            r4=r_offs[4],
+            producer_norm_meta=(prod_slot, norm_byte_offset, s_valid),
+        )
+    torch.cuda.synchronize(dev)
+
+    ref0 = _sdpa_ref(qkv0[0, :, :s_valid], qkv0[1, :, :s_valid], qkv0[2, :, :s_valid])[0]
+    ref1 = _sdpa_ref(qkv1[0, :, :s_valid], qkv1[1, :, :s_valid], qkv1[2, :, :s_valid])[0]
+    for peer_idx in range(4):
+        lo, hi = r_offs[peer_idx], r_offs[peer_idx + 1]
+        n_rows = hi - lo
+        got0 = peer_bufs[peer_idx][:n_rows, head_offset : head_offset + h0, :]
+        got1 = peer_bufs[peer_idx][:n_rows, head_offset + h0 : head_offset + h_local, :]
+        exp0 = ref0[lo:hi]
+        exp1 = ref1[lo:hi]
+        assert ((got0.float() - exp0.float()).norm() / exp0.float().norm()).item() < 1.5e-2
+        assert ((got1.float() - exp1.float()).norm() / exp1.float().norm()).item() < 1.5e-2
+        assert torch.all(peer_bufs[peer_idx][:n_rows, :head_offset, :] == -3.0)
+    st_u4.cleanup()

@@ -45,7 +45,7 @@ from tensorrt_llm._utils import get_sm_version as _trtllm_get_sm_version
 from tensorrt_llm.logger import logger as _trtllm_logger
 
 from ..ops.target_policy import get_target_policy
-from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
+from ..runtime_state import U8RuntimeState, ensure_u8_runtime_state, get_u8_runtime_state
 
 # ---------------------------------------------------------------------------
 # MiniMax-H3 projection geometry & dispatch constants
@@ -757,8 +757,12 @@ def cublaslt_pinned_bf16_available() -> bool:
     )
 
 
-def _get_device_handle(dev_idx: int) -> ctypes.c_void_p:
-    state = ensure_u8_runtime_state()
+def _get_device_handle(
+    dev_idx: int,
+    *,
+    state: U8RuntimeState | None = None,
+) -> ctypes.c_void_p:
+    state = ensure_u8_runtime_state() if state is None else state
     handle = state.cublaslt_handles.get(dev_idx)
     if handle is not None:
         return handle
@@ -774,10 +778,15 @@ def _get_device_handle(dev_idx: int) -> ctypes.c_void_p:
     return h
 
 
-def _get_device_workspace(dev_idx: int, min_bytes: int) -> tuple[int, int]:
+def _get_device_workspace(
+    dev_idx: int,
+    min_bytes: int,
+    *,
+    state: U8RuntimeState | None = None,
+) -> tuple[int, int]:
     if min_bytes <= 0:
         return 0, 0
-    state = ensure_u8_runtime_state()
+    state = ensure_u8_runtime_state() if state is None else state
     alloc_bytes = max(int(min_bytes), _get_workspace_bytes())
     key = (dev_idx, alloc_bytes)
     buf = state.cublaslt_workspaces.get(key)
@@ -1065,6 +1074,7 @@ def build_plan_for_spec_with_reason(
     beta_val: float = 0.0,
     raw_algo: CublasLtMatmulAlgo | None = None,
     pad_to_m: int | None = None,
+    state: U8RuntimeState | None = None,
 ) -> tuple[CachedPlan | None, str | None]:
     """Validate ``spec`` via ``cublasLtMatmulAlgoCheck`` and return ``(plan, failure_reason)``."""
     lib = get_cublaslt_lib()
@@ -1079,7 +1089,8 @@ def build_plan_for_spec_with_reason(
     eff_pad = int(pad_to_m) if (pad_to_m is not None and int(pad_to_m) > int(m)) else None
     exec_m = eff_pad if eff_pad is not None else int(m)
     ws_limit = _get_workspace_bytes() if max_workspace_bytes is None else int(max_workspace_bytes)
-    handle = _get_device_handle(dev_idx)
+    owner_state = ensure_u8_runtime_state() if state is None else state
+    handle = _get_device_handle(dev_idx, state=owner_state)
     matmul_desc, a_desc, b_desc, c_desc = _create_tn_bf16_descriptors(lib, exec_m, n, k)
 
     algo = raw_algo if raw_algo is not None else lib.init_algo_from_spec(handle, spec)
@@ -1112,7 +1123,7 @@ def build_plan_for_spec_with_reason(
             f"workspace {req_ws} exceeds limit {ws_limit} for {spec.tactic_name} ({ver_ctx})",
         )
 
-    ws_ptr, ws_size = _get_device_workspace(dev_idx, req_ws)
+    ws_ptr, ws_size = _get_device_workspace(dev_idx, req_ws, state=owner_state)
     decoded_spec = lib.read_algo_spec(algo)
     x_pad_buf: torch.Tensor | None = None
     if eff_pad is not None:
@@ -1153,6 +1164,7 @@ def build_plan_for_spec(
     beta_val: float = 0.0,
     raw_algo: CublasLtMatmulAlgo | None = None,
     pad_to_m: int | None = None,
+    state: U8RuntimeState | None = None,
 ) -> CachedPlan | None:
     """Validate ``spec`` via ``cublasLtMatmulAlgoCheck`` and construct a ``CachedPlan``."""
     plan, _ = build_plan_for_spec_with_reason(
@@ -1165,6 +1177,7 @@ def build_plan_for_spec(
         beta_val=beta_val,
         raw_algo=raw_algo,
         pad_to_m=pad_to_m,
+        state=state,
     )
     return plan
 
@@ -1335,11 +1348,16 @@ def resolve_pinned_spec(m: int, n: int, k: int) -> AlgoSpec | None:
     return resolve_pinned_route(m, n, k).spec
 
 
-def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
+def _get_or_create_plan(
+    x2d: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    state: U8RuntimeState | None = None,
+) -> CachedPlan:
     m, k = int(x2d.shape[0]), int(x2d.shape[1])
     n = int(weight.shape[0])
     dev_idx = x2d.device.index if x2d.device.index is not None else torch.cuda.current_device()
-    state = ensure_u8_runtime_state()
+    state = ensure_u8_runtime_state() if state is None else state
     key = (dev_idx, m, n, k)
     plan = state.cublaslt_plan_cache.get(key)
     if plan is not None:
@@ -1354,7 +1372,7 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
     fallback_reason: str | None = None
     if route.spec is not None:
         built, fallback_reason = build_plan_for_spec_with_reason(
-            m=m, n=n, k=k, spec=route.spec, device=dev_idx, pad_to_m=route.pad_to_m
+            m=m, n=n, k=k, spec=route.spec, device=dev_idx, pad_to_m=route.pad_to_m, state=state
         )
         if built is not None:
             state.cublaslt_plan_cache[key] = built
@@ -1408,8 +1426,18 @@ else:
         device_types="cuda",
     )
     def _cublaslt_pinned_bf16_op(x2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        plan = _get_or_create_plan(x2d, weight)
-        return plan.run(x2d, weight)
+        active = get_u8_runtime_state()
+        if active is not None:
+            plan = _get_or_create_plan(x2d, weight, state=active)
+            return plan.run(x2d, weight)
+        ephemeral = U8RuntimeState()
+        try:
+            plan = _get_or_create_plan(x2d, weight, state=ephemeral)
+            out = plan.run(x2d, weight)
+            torch.cuda.current_stream(x2d.device).synchronize()
+            return out
+        finally:
+            ephemeral.cleanup(preserve_topology=False)
 
     @_cublaslt_pinned_bf16_op.register_fake
     def _(x2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

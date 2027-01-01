@@ -953,12 +953,13 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     max(baseline_counts[rank], int(budget_bytes // per_tile_bytes))
                 )
 
+        eff_aborted = bool(aborted or calib.get("aborted", False))
         local_stats = torch.tensor(
             [
                 local_ms_per_tile,
                 ag_ms,
                 stitch_ms,
-                -1.0 if aborted else audio_ms,
+                -1.0 if eff_aborted else audio_ms,
                 local_hot_clk_mhz,
                 local_mem_cap,
             ],
@@ -1183,16 +1184,34 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 wave_plan = (slots,)
                 rank_tile_counts_key = custom_counts
 
+        own_indices = owner_tiles[rank]
+        wave_spans: list[tuple[int, int]] = []
+        ss = 0
+        for w_slots in wave_plan:
+            wave_spans.append((ss, w_slots))
+            ss += w_slots
+        rank0_only = self.is_rank0_output_only() and not getattr(self, "use_slicing", False)
+        dst_rank = 0
+
         if z_work.device.type == "cuda" and self._decode_bytes_per_latent is not None:
-            max_wave_tiles = (
-                max(len(t) for t in owner_tiles) * batch
-                if len(wave_plan) == 1
-                else max(wave_plan) * batch
+            rank_wave_counts = [len(own_indices[s : s + w]) for s, w in wave_spans]
+            max_wave_tiles = (max(rank_wave_counts) if rank_wave_counts else 0) * batch
+            last_wave_kept = rank_wave_counts[-1] if rank_wave_counts else 0
+            allocates_gather = (not rank0_only) or (rank == dst_rank)
+            gather_tiles = (
+                (total_tiles if rank0_only else world_size * slots) if allocates_gather else 0
             )
+            if rank0_only:
+                send_tiles = 0 if rank == dst_rank else len(own_indices)
+            else:
+                send_tiles = slots
+            allocates_output = (not rank0_only) or (rank == dst_rank)
             per_tile_peak = self._decode_bytes_per_latent * float(
                 c_lat * t_clip_lat * h_lat * w_lat
             )
             dtype_bytes = 2 if torch.is_autocast_enabled() else z_work.element_size()
+            out_dtype_bytes = 1 if self._uint8_pixel_norm is not None else dtype_bytes
+            out_frames = int(z_work.shape[2] - pad_tokens) * int(self.temporal_compression_ratio)
             est_peak = estimate_distributed_vae_wave_peak_bytes(
                 max_wave_tiles=max_wave_tiles,
                 per_tile_peak_bytes=per_tile_peak,
@@ -1201,12 +1220,15 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 kept_frames=int(l_main + l_ov),
                 tile_out_h=int(h_lat * self.spatial_compression_ratio),
                 tile_out_w=int(w_lat * self.spatial_compression_ratio),
-                out_frames=int((num_chunks + int(token_drop > 0)) * chunk_num_frames),
-                out_h=int(z_work.shape[-2] * self.spatial_compression_ratio),
-                out_w=int(z_work.shape[-1] * self.spatial_compression_ratio),
-                world_size=world_size,
+                out_frames=out_frames,
+                out_h=int(height),
+                out_w=int(width),
                 dtype_bytes=dtype_bytes,
-                is_rank0_gather=(rank == 0 or not bool(getattr(self, "_rank0_only_output", False))),
+                gather_tiles=gather_tiles,
+                send_tiles=send_tiles,
+                last_wave_kept_tiles=last_wave_kept,
+                allocates_output=allocates_output,
+                output_dtype_bytes=out_dtype_bytes,
             )
             fits = int(
                 est_peak <= int(available_device_bytes(z_work.device) * TILE_DECODE_MEMORY_FRACTION)
@@ -1223,14 +1245,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             and not self._in_startup_warmup
             and (self._silicon_tile_plans is None or plan_key not in self._silicon_tile_plans)
         )
-
-        own_indices = owner_tiles[rank]
-
-        wave_spans: list[tuple[int, int]] = []
-        ss = 0
-        for w_slots in wave_plan:
-            wave_spans.append((ss, w_slots))
-            ss += w_slots
 
         autocast_enabled = torch.is_autocast_enabled("cuda")
         autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
@@ -1255,9 +1269,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             autocast_dtype,
             kept_ranges,
         )
-
-        rank0_only = self.is_rank0_output_only() and not getattr(self, "use_slicing", False)
-        dst_rank = 0
         dst_global_rank = dist.get_global_rank(group, dst_rank) if rank0_only else 0
         peer_global_ranks = (
             [dist.get_global_rank(group, peer_rank) for peer_rank in range(world_size)]
@@ -1465,71 +1476,75 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         if ev_ag_end is not None:
             ev_ag_end.record(cur_stream)
 
-        result: torch.Tensor | None
-        if rank0_only and rank != dst_rank:
-            result = None
-        else:
-            assert gathered_flat is not None
-            tile_lut, box_luts, t_luts, max_box_h, max_box_w = self._get_stitch_box_luts(
-                height=height,
-                width=width,
-                tile_h=tile_h,
-                tile_w=tile_w,
-                y_starts=y_starts,
-                y_overlaps=y_overlaps,
-                x_starts=x_starts,
-                x_overlaps=x_overlaps,
-                num_chunks=num_chunks,
-                pad_tokens=pad_tokens,
-                z_frames_padded=int(z_work.shape[2]),
-                l_main=l_main,
-                l_ov=l_ov,
-                world_size=world_size,
-                wave_plan=wave_plan,
-                audio_owner_rank=effective_audio_owner,
-                tile_owner_slot=tile_owner_slot,
-                device=z_work.device,
-                rank_tile_counts=rank_tile_counts_key,
-                compact_rank0=rank0_only,
-            )
-            pixel_norm = self._uint8_pixel_norm
-            if pixel_norm is not None and h3_vae_stitch_boxes_to_uint8.can_use(
-                gathered_flat, tile_lut, box_luts, t_luts
-            ):
-                result = h3_vae_stitch_boxes_to_uint8(
-                    gathered_flat,
-                    tile_lut,
-                    box_luts,
-                    t_luts,
-                    height,
-                    width,
-                    max_box_h,
-                    max_box_w,
-                    pixel_norm[0],
-                    pixel_norm[1],
+        stitch_exc: Exception | None = None
+        result: torch.Tensor | None = None
+        if not (rank0_only and rank != dst_rank):
+            try:
+                assert gathered_flat is not None
+                tile_lut, box_luts, t_luts, max_box_h, max_box_w = self._get_stitch_box_luts(
+                    height=height,
+                    width=width,
+                    tile_h=tile_h,
+                    tile_w=tile_w,
+                    y_starts=y_starts,
+                    y_overlaps=y_overlaps,
+                    x_starts=x_starts,
+                    x_overlaps=x_overlaps,
+                    num_chunks=num_chunks,
+                    pad_tokens=pad_tokens,
+                    z_frames_padded=int(z_work.shape[2]),
+                    l_main=l_main,
+                    l_ov=l_ov,
+                    world_size=world_size,
+                    wave_plan=wave_plan,
+                    audio_owner_rank=effective_audio_owner,
+                    tile_owner_slot=tile_owner_slot,
+                    device=z_work.device,
+                    rank_tile_counts=rank_tile_counts_key,
+                    compact_rank0=rank0_only,
                 )
-            elif h3_vae_stitch_boxes.can_use(gathered_flat, tile_lut, box_luts, t_luts):
-                result = h3_vae_stitch_boxes(
-                    gathered_flat,
-                    tile_lut,
-                    box_luts,
-                    t_luts,
-                    height,
-                    width,
-                    max_box_h,
-                    max_box_w,
-                )
-            else:
-                result = h3_vae_stitch_boxes.reference(
-                    gathered_flat,
-                    tile_lut,
-                    box_luts,
-                    t_luts,
-                    height,
-                    width,
-                    max_box_h,
-                    max_box_w,
-                )
+                pixel_norm = self._uint8_pixel_norm
+                if pixel_norm is not None and h3_vae_stitch_boxes_to_uint8.can_use(
+                    gathered_flat, tile_lut, box_luts, t_luts
+                ):
+                    result = h3_vae_stitch_boxes_to_uint8(
+                        gathered_flat,
+                        tile_lut,
+                        box_luts,
+                        t_luts,
+                        height,
+                        width,
+                        max_box_h,
+                        max_box_w,
+                        pixel_norm[0],
+                        pixel_norm[1],
+                    )
+                elif h3_vae_stitch_boxes.can_use(gathered_flat, tile_lut, box_luts, t_luts):
+                    result = h3_vae_stitch_boxes(
+                        gathered_flat,
+                        tile_lut,
+                        box_luts,
+                        t_luts,
+                        height,
+                        width,
+                        max_box_h,
+                        max_box_w,
+                    )
+                else:
+                    result = h3_vae_stitch_boxes.reference(
+                        gathered_flat,
+                        tile_lut,
+                        box_luts,
+                        t_luts,
+                        height,
+                        width,
+                        max_box_h,
+                        max_box_w,
+                    )
+            except Exception as exc:
+                if ev_stitch_end is None:
+                    raise
+                stitch_exc = exc
 
         if ev_stitch_end is not None:
             ev_stitch_end.record(cur_stream)
@@ -1573,9 +1588,15 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 "l_main": l_main,
                 "l_ov": l_ov,
                 "rank0_only": rank0_only,
+                "aborted": stitch_exc is not None,
+                "stitch_exc": stitch_exc,
             }
             if overlap_state is None:
-                self.finalize_pending_tile_calibration(audio_events=None)
+                self.finalize_pending_tile_calibration(
+                    audio_events=None, aborted=stitch_exc is not None
+                )
+                if stitch_exc is not None:
+                    raise stitch_exc
 
         return result
 

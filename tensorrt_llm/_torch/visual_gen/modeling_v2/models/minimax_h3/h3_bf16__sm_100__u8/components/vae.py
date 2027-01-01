@@ -57,7 +57,7 @@ from ..ops.vae import (
     vae_extra_fusions_enabled,
     vae_rmsnorm_mode_name,
 )
-from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
+from ..runtime_state import get_u8_runtime_state
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 
 _ROPE_CACHE_MAX_ENTRIES = 16
@@ -859,14 +859,6 @@ def cleanup_vae_caches(vae=None) -> None:
     rt.latents_norm_cache.pop(id(vae), None)
 
 
-def cleanup_audio_vae_graphs(audio_vae=None) -> None:
-    """Clear direct Audio VAE prewarm keys."""
-    del audio_vae
-    rt = get_u8_runtime_state()
-    if rt is not None:
-        rt.audio_direct_warm_keys.clear()
-
-
 def _get_cached_latents_norm(
     vae, device: torch.device, view_shape: tuple[int, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -881,60 +873,6 @@ def _get_cached_latents_norm(
     if cache is not None:
         cache[key] = entry
     return entry
-
-
-def _has_offload_hook(module) -> bool:
-    return getattr(module, "_hf_hook", None) is not None
-
-
-def _audio_warm_key(
-    audio_vae, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
-) -> tuple | None:
-    if (
-        device.type != "cuda"
-        or not hasattr(audio_vae, "dec_in_proj")
-        or not hasattr(audio_vae, "decoder")
-        or _has_offload_hook(audio_vae)
-    ):
-        return None
-    norm_dev = (
-        torch.device("cuda", torch.cuda.current_device())
-        if (device.type == "cuda" and device.index is None)
-        else device
-    )
-    first_param = next(audio_vae.decoder.parameters(), None)
-    if first_param is None or first_param.device != norm_dev:
-        return None
-    return (shape, dtype, norm_dev, int(first_param.data_ptr()), _audio_vae_mode())
-
-
-def ensure_audio_vae_graph_captured(
-    audio_vae,
-    device: torch.device,
-    rows: torch.Tensor,
-    num_audio_latents: int,
-    stream: torch.cuda.Stream | None = None,
-) -> None:
-    """Prewarm direct BigVGAN Audio VAE execution for the graph-off u8 target."""
-    if audio_vae is None or device.type != "cuda" or not rows.is_cuda:
-        return
-    shape = (2, int(rows.shape[-1]), int(num_audio_latents))
-    rt = ensure_u8_runtime_state()
-    key = _audio_warm_key(audio_vae, shape, rows.dtype, device)
-    if key is None or (id(audio_vae), key) in rt.audio_direct_warm_keys:
-        return
-    current = torch.cuda.current_stream(device)
-    target = stream if stream is not None else current
-    if target != current:
-        target.wait_stream(current)
-    with torch.inference_mode(), torch.cuda.stream(target):
-        sample = torch.zeros(shape, dtype=rows.dtype, device=device)
-        for _ in range(2):
-            decode_audio_graphed(audio_vae, sample)
-    target.synchronize()
-    if target != current:
-        current.wait_stream(target)
-    rt.audio_direct_warm_keys.add((id(audio_vae), key))
 
 
 def decode_audio_graphed(

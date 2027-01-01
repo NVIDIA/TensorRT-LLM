@@ -121,6 +121,20 @@ def test_u4_runtime_state_isolation_lifecycle_and_finalizer_gc() -> None:
     gc.collect()
     assert ref_a() is None
 
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.runtime_state import (
+        ensure_u4_runtime_state,
+    )
+
+    assert get_u4_runtime_state() is None
+    eph = ensure_u4_runtime_state()
+    ws_ref = eph.workspaces
+    ws_ref["k"] = object()
+    eph_ref = weakref.ref(eph)
+    del eph
+    gc.collect()
+    assert eph_ref() is None
+    assert not ws_ref
+
     seen: list[object] = []
     pipe = MiniMaxH3Bf16Sm100U4Pipeline.__new__(MiniMaxH3Bf16Sm100U4Pipeline)
     pipe._runtime_state = st_b
@@ -137,8 +151,9 @@ def test_u4_runtime_state_isolation_lifecycle_and_finalizer_gc() -> None:
 
 
 def test_u4_plan_hetero_token_rows_respects_overlap_floor() -> None:
-    rows, _meta = u4_sharder.plan_hetero_token_rows(1344, 4, [10.3, 10.3, 10.0, 12.0])
-    assert sum(rows) == 1344
+    rows, meta = u4_sharder.plan_hetero_token_rows(1344, 4, [10.3, 10.3, 10.0, 12.0], damping=1.0)
+    assert rows == (336, 336, 336, 336)
+    assert meta["reason"] == "below_overlap_min_local_rows"
     assert min(rows) >= OVERLAP_MIN_LOCAL_ROWS
 
 
@@ -150,23 +165,42 @@ def test_u4_distributed_vae_peak_bytes_estimate() -> None:
         kept_frames=16,
         tile_out_h=512,
         tile_out_w=512,
-        out_frames=121,
+        out_frames=124,
         out_h=768,
-        out_w=1280,
-        world_size=4,
+        out_w=1344,
         dtype_bytes=2,
+        output_dtype_bytes=1,
     )
-    peak_w1_r1 = estimate_distributed_vae_wave_peak_bytes(
-        max_wave_tiles=1, is_rank0_gather=False, **base_kwargs
+    # Multi-wave (48, 48, 4) across 4 ranks: slots=100, gathered_flat holds 400 tiles on rank 0.
+    tile_out = 1 * 3 * 16 * 512 * 512 * 2
+    peak_r0_p2p = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=48,
+        gather_tiles=4 * 100,
+        send_tiles=0,
+        last_wave_kept_tiles=4,
+        allocates_output=True,
+        **base_kwargs,
     )
-    peak_w2_r1 = estimate_distributed_vae_wave_peak_bytes(
-        max_wave_tiles=2, is_rank0_gather=False, **base_kwargs
+    peak_r1_p2p = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=48,
+        gather_tiles=0,
+        send_tiles=100,
+        last_wave_kept_tiles=4,
+        allocates_output=False,
+        **base_kwargs,
     )
-    peak_w2_r0 = estimate_distributed_vae_wave_peak_bytes(
-        max_wave_tiles=2, is_rank0_gather=True, **base_kwargs
+    peak_r1_allgather = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=48,
+        gather_tiles=4 * 100,
+        send_tiles=100,
+        last_wave_kept_tiles=4,
+        allocates_output=True,
+        **base_kwargs,
     )
-    assert peak_w2_r1 > peak_w1_r1
-    assert peak_w2_r0 > peak_w2_r1
+    # Must charge all 400 retained gather slots, not just 48*4=192 from one wave.
+    assert peak_r0_p2p >= 400 * tile_out + int(48 * 1e8)
+    assert peak_r0_p2p > peak_r1_p2p
+    assert peak_r1_allgather > peak_r0_p2p
 
 
 def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> None:

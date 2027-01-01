@@ -90,9 +90,10 @@ def _policy_max_donors() -> int:
 _DEFAULT_MIN_GAIN_FRAC = 0.005
 _DEFAULT_MCAST_FRAC_PER_LINK = 0.0007  # ~2.5 us / 3.5 ms per extra K,V multicast link
 _DEFAULT_CAL_SEQ = 37912
-_DEFAULT_CAL_WARM_ITERS = 250
-_DEFAULT_CAL_MEAS_ITERS = 50
-_DEFAULT_CAL_TAIL_ITERS = 20
+_DEFAULT_CAL_WARM_S = 1.8
+_DEFAULT_CAL_MEAS_S = 0.6
+_DEFAULT_CAL_TAIL_S = 0.3
+_DEFAULT_CAL_PILOT_ITERS = 8
 _K_BASE_ALIGN_TOKENS = 16  # 16 * 256 B = 4 KiB TMA-friendly alignment
 
 # Mode 1 Copy-Engine + SM hybrid defaults (enabled by default in baseline, k=4).
@@ -1657,14 +1658,13 @@ def calibrate_powercap_fmha_rates(
     tail_iters: int | None = None,
     force: bool = False,
 ) -> tuple[float, ...]:
-    """Measure steady-state per-rank FlashInfer CuTe-DSL FMHA times (ms/call) under SwPowerCap.
+    """Measure steady-state per-rank FMHA times (ms/call) under simultaneous 100%-duty SwPowerCap.
 
-    All ranks launch full-size BF16 FMHA (``S=37912, H=7, D=128`` by default) simultaneously
-    so the 1200W tray power cap engages identically to production denoising, with a deep
-    preheat window (default 250 iters, ~0.9s), timed window, and power-tail so fast ranks
-    keep tray power loaded until the slowest rank finishes. Cached once per
-    ``(group_name, world_size)`` and pre-triggered during untimed WARMUP so timed videos
-    pay 0.0 ms calibration overhead.
+    Times the active 2-CTA CuTe-DSL FMHA kernel when enabled (falling back to FlashInfer
+    CuTe-DSL otherwise) across all ranks simultaneously so the tray power cap engages
+    identically to production denoising. Cached once per ``(group_name, world_size)`` during
+    startup warmup so timed requests pay 0.0 ms calibration overhead and execute identically
+    from Request 0 onward.
     """
     world_size = dist.get_world_size(group)
     rank = dist.get_rank(group)
@@ -1674,60 +1674,122 @@ def calibrate_powercap_fmha_rates(
         if cached is not None:
             return cached
 
-    from ...kernels.sdpa_flashinfer_cute import (
-        flashinfer_cute_dsl_sdpa,
-        flashinfer_cute_dsl_sdpa_available,
-    )
-
-    cal_seq = _DEFAULT_CAL_SEQ
-    eff_warm = _DEFAULT_CAL_WARM_ITERS if warm_iters is None else max(5, int(warm_iters))
-    eff_meas = _DEFAULT_CAL_MEAS_ITERS if meas_iters is None else max(5, int(meas_iters))
-    eff_tail = _DEFAULT_CAL_TAIL_ITERS if tail_iters is None else max(0, int(tail_iters))
-    scale = head_dim**-0.5
-
-    if not device.type == "cuda" or not flashinfer_cute_dsl_sdpa_available():
+    if (
+        device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+    ):
         uniform = tuple(1.0 for _ in range(world_size))
         ensure_u8_runtime_state().calibrated_fmha_times[cache_key] = uniform
         return uniform
 
-    with torch.cuda.device(device), torch.no_grad():
+    from ..ops.dit_attn_cute import (
+        dit_attn_cute_available,
+        minimax_h3_v2_dit_attn_cute,
+        two_cta_dit_attn_enabled,
+    )
+
+    use_2cta = bool(
+        two_cta_dit_attn_enabled()
+        and head_dim == _DEFAULT_HEAD_DIM
+        and dit_attn_cute_available(device)
+    )
+    if use_2cta:
+
+        def _run_fmha(qt: torch.Tensor, kt: torch.Tensor, vt: torch.Tensor) -> torch.Tensor:
+            return minimax_h3_v2_dit_attn_cute(qt, kt, vt)
+
+        backend_tag = "2cta_cute"
+    else:
+        from ...kernels.sdpa_flashinfer_cute import (
+            flashinfer_cute_dsl_sdpa,
+            flashinfer_cute_dsl_sdpa_available,
+        )
+
+        if not flashinfer_cute_dsl_sdpa_available():
+            uniform = tuple(1.0 for _ in range(world_size))
+            ensure_u8_runtime_state().calibrated_fmha_times[cache_key] = uniform
+            return uniform
+        scale = head_dim**-0.5
+
+        def _run_fmha(qt: torch.Tensor, kt: torch.Tensor, vt: torch.Tensor) -> torch.Tensor:
+            return flashinfer_cute_dsl_sdpa(qt, kt, vt, scale)
+
+        backend_tag = "flashinfer_cute"
+
+    cal_seq = _DEFAULT_CAL_SEQ
+    with torch.cuda.device(device), torch.inference_mode():
         gen = torch.Generator(device=device)
         gen.manual_seed(67890)
-        q = torch.randn(
+        q = torch.empty(
             (1, cal_seq, heads_per_rank, head_dim),
             dtype=torch.bfloat16,
             device=device,
-            generator=gen,
-        )
-        k = torch.randn(
+        ).normal_(0.0, 0.5, generator=gen)
+        k = torch.empty(
             (1, cal_seq, heads_per_rank, head_dim),
             dtype=torch.bfloat16,
             device=device,
-            generator=gen,
-        )
-        v = torch.randn(
+        ).normal_(0.0, 0.5, generator=gen)
+        v = torch.empty(
             (1, cal_seq, heads_per_rank, head_dim),
             dtype=torch.bfloat16,
             device=device,
-            generator=gen,
-        )
-        # Trigger FlashInfer CuTe-DSL JIT/plan before synchronized barrier.
-        _ = flashinfer_cute_dsl_sdpa(q, k, v, scale)
+        ).normal_(0.0, 0.5, generator=gen)
+        # Trigger JIT compilation before synchronized timing.
+        _ = _run_fmha(q, k, v)
         torch.cuda.synchronize(device)
+
+        if warm_iters is None or meas_iters is None or tail_iters is None:
+            pilot_iters = _DEFAULT_CAL_PILOT_ITERS
+            ev_p0 = torch.cuda.Event(enable_timing=True)
+            ev_p1 = torch.cuda.Event(enable_timing=True)
+            ev_p0.record()
+            for _ in range(pilot_iters):
+                _ = _run_fmha(q, k, v)
+            ev_p1.record()
+            torch.cuda.synchronize(device)
+            pilot_ms = torch.tensor(
+                [max(float(ev_p0.elapsed_time(ev_p1)), 1e-3)],
+                dtype=torch.float64,
+                device=device,
+            )
+            dist.all_reduce(pilot_ms, op=dist.ReduceOp.MAX, group=group)
+            sec_per_iter = max((float(pilot_ms.item()) / 1000.0) / float(pilot_iters), 1e-6)
+            eff_warm = (
+                max(5, int(round(_DEFAULT_CAL_WARM_S / sec_per_iter)))
+                if warm_iters is None
+                else max(5, int(warm_iters))
+            )
+            eff_meas = (
+                max(5, int(round(_DEFAULT_CAL_MEAS_S / sec_per_iter)))
+                if meas_iters is None
+                else max(5, int(meas_iters))
+            )
+            eff_tail = (
+                max(0, int(round(_DEFAULT_CAL_TAIL_S / sec_per_iter)))
+                if tail_iters is None
+                else max(0, int(tail_iters))
+            )
+        else:
+            eff_warm = max(5, int(warm_iters))
+            eff_meas = max(5, int(meas_iters))
+            eff_tail = max(0, int(tail_iters))
+
         dist.barrier(group=group)
 
         for _ in range(eff_warm):
-            _ = flashinfer_cute_dsl_sdpa(q, k, v, scale)
+            _ = _run_fmha(q, k, v)
 
         ev_start = torch.cuda.Event(enable_timing=True)
         ev_end = torch.cuda.Event(enable_timing=True)
         ev_start.record()
         for _ in range(eff_meas):
-            _ = flashinfer_cute_dsl_sdpa(q, k, v, scale)
+            _ = _run_fmha(q, k, v)
         ev_end.record()
 
         for _ in range(eff_tail):
-            _ = flashinfer_cute_dsl_sdpa(q, k, v, scale)
+            _ = _run_fmha(q, k, v)
 
         ev_end.synchronize()
         ms_per_call = max(float(ev_start.elapsed_time(ev_end)) / float(eff_meas), 1e-6)
@@ -1745,8 +1807,9 @@ def calibrate_powercap_fmha_rates(
         spread_pct = 100.0 * (t_max - t_min) / max(t_min, 1e-6)
         t_str = ", ".join(f"r{i}={t:.3f}ms" for i, t in enumerate(times_ms))
         logger.info(
-            f"H3FmhaDelegation: calibrated steady-state FMHA (S={cal_seq}, H={heads_per_rank}, "
-            f"warm={eff_warm}, meas={eff_meas}, spread={spread_pct:.2f}%): {t_str}"
+            f"H3FmhaDelegation: calibrated steady-state FMHA (backend={backend_tag}, "
+            f"S={cal_seq}, H={heads_per_rank}, warm={eff_warm}, meas={eff_meas}, "
+            f"tail={eff_tail}, spread={spread_pct:.2f}%): {t_str}"
         )
     return times_ms
 
@@ -2985,9 +3048,18 @@ def resolve_dit_attn_2cta_delegation_plan(
         return None
     times_ms = ensure_u8_runtime_state().calibrated_fmha_times.get((key_name, world_size))
     if times_ms is None:
-        if req_scope is not None and req_key is not None:
-            req_scope[req_key] = None
-        return None
+        if fmha_delegation_enabled() and dit_attn_2cta_delegation_enabled():
+            times_ms = calibrate_powercap_fmha_rates(
+                group,
+                device,
+                group_name=key_name,
+                heads_per_rank=heads_per_rank,
+                head_dim=head_dim,
+            )
+        else:
+            if req_scope is not None and req_key is not None:
+                req_scope[req_key] = None
+            return None
 
     # Belt-and-suspenders: ensure warmup Pass-2 detector is collective-locked even if
     # prewarm_fmha_delegation_for_locked_group was bypassed (idempotent once already locked).

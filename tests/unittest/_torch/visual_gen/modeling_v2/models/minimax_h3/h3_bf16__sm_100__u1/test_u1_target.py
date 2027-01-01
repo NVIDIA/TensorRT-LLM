@@ -96,6 +96,12 @@ def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
 
 
 def test_u1_vision_fallback_releases_failed_candidate_before_restore() -> None:
+    import traceback
+    from contextlib import nullcontext
+
+    cand_refs: list[weakref.ref] = []
+    restore_saw_candidate_dead: list[bool] = []
+
     class _FakeEncoder:
         def __init__(self) -> None:
             self.devices: list[object] = []
@@ -103,14 +109,12 @@ def test_u1_vision_fallback_releases_failed_candidate_before_restore() -> None:
 
         def to(self, dev: object) -> _FakeEncoder:
             self.devices.append(dev)
+            if cand_refs and dev == torch.device("cpu"):
+                restore_saw_candidate_dead.append(cand_refs[0]() is None)
             return self
-
-    import traceback
-    from contextlib import nullcontext
 
     old_enc = _FakeEncoder()
     old_enc._text_encoder_is_fused = True
-    cand_refs: list[weakref.ref[_FakeEncoder]] = []
 
     def _load_candidate(*_args, **_kwargs) -> _FakeEncoder:
         cand = _FakeEncoder()
@@ -143,6 +147,7 @@ def test_u1_vision_fallback_releases_failed_candidate_before_restore() -> None:
             pipe._encode_text_tokens([1, 2], {"pixel_values": torch.zeros(1)})
 
     assert len(cand_refs) == 1 and cand_refs[0]() is None
+    assert restore_saw_candidate_dead == [True]
     assert pipe.text_encoder is old_enc
     assert pipe._text_encoder_is_fused is True
     assert old_enc.devices == ["cpu", torch.device("cpu")]

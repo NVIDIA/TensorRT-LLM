@@ -47,11 +47,14 @@ def estimate_distributed_vae_wave_peak_bytes(
     out_frames: int,
     out_h: int,
     out_w: int,
-    world_size: int,
     dtype_bytes: int,
-    is_rank0_gather: bool = True,
+    gather_tiles: int,
+    send_tiles: int,
+    last_wave_kept_tiles: int = 0,
+    allocates_output: bool = True,
+    output_dtype_bytes: int | None = None,
 ) -> int:
-    """Estimate peak GPU bytes for one distributed tiled-VAE wave plus gather and output buffers."""
+    """Estimate peak GPU bytes across retained gather/send buffers, decoder waves, and stitched output."""
     tile_act_bytes = int(max(0, max_wave_tiles) * max(0.0, float(per_tile_peak_bytes)))
     tile_out_bytes = (
         int(batch)
@@ -61,9 +64,11 @@ def estimate_distributed_vae_wave_peak_bytes(
         * int(tile_out_w)
         * int(dtype_bytes)
     )
-    send_bytes = max(0, max_wave_tiles) * tile_out_bytes
-    gather_bytes = (
-        (max(0, max_wave_tiles) * int(world_size) * tile_out_bytes) if is_rank0_gather else 0
+    gather_bytes = max(0, int(gather_tiles)) * tile_out_bytes
+    send_bytes = max(0, int(send_tiles)) * tile_out_bytes
+    last_wave_kept_bytes = max(0, int(last_wave_kept_tiles)) * tile_out_bytes
+    eff_out_dtype_bytes = (
+        int(dtype_bytes) if output_dtype_bytes is None else int(output_dtype_bytes)
     )
     output_bytes = (
         int(batch)
@@ -71,11 +76,11 @@ def estimate_distributed_vae_wave_peak_bytes(
         * int(out_frames)
         * int(out_h)
         * int(out_w)
-        * int(dtype_bytes)
-        if is_rank0_gather
+        * eff_out_dtype_bytes
+        if allocates_output
         else 0
     )
-    return tile_act_bytes + send_bytes + gather_bytes + output_bytes
+    return gather_bytes + send_bytes + max(tile_act_bytes, output_bytes + last_wave_kept_bytes)
 
 
 class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
