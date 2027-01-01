@@ -937,6 +937,17 @@ def _ref_attention_fp32(
     return out_fp32, out_e4m3p
 
 
+def _inverse_rope_o_a(o: torch.Tensor, pos: torch.Tensor, cs: torch.Tensor) -> torch.Tensor:
+    """An FP32 attention output with each head's last 64 channels rotated back in GPT-J pairs, laid out as the O-A
+    input [groups, tokens, 128-channel blocks, 128]."""
+    o = o.clone()
+    cos, sin = cs[pos.long(), None, :32], cs[pos.long(), None, 32:]
+    a, b = o[..., DIM - 64 :: 2].clone(), o[..., DIM - 63 :: 2].clone()
+    o[..., DIM - 64 :: 2] = a * cos + b * sin
+    o[..., DIM - 63 :: 2] = b * cos - a * sin
+    return o.view(o.shape[0], 8, 32, 128).transpose(0, 1)
+
+
 def _require_sm103_context_mxfp8() -> None:
     if not torch.cuda.is_available() or not gen_fmha.sm103_engine_supported(
         torch.cuda.current_device()
@@ -1177,14 +1188,28 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     assert _snr_db(dec_out, ref) > 75.0
     assert (ctx_s[:, :, tokens:] == 0).all()
     assert torch.allclose(ctx_s, ref_s, rtol=1e-2, atol=1e-5)
-    ctx_deq = (
-        ctx_fp8.float().view(8, tokens, 32, 128) * ctx_s[:, :, :tokens].transpose(1, 2)[..., None]
-    )
-    ref_deq = (
-        ref_fp8.float().view(8, tokens, 32, 128) * ref_s[:, :, :tokens].transpose(1, 2)[..., None]
-    )
-    assert _snr_db(ctx_deq[:, 0], ref_deq[:, 0]) > 100.0
-    assert _snr_db(ctx_deq, ref_deq) > 60.0
+
+    def o_a(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        return (
+            data.float().view(8, tokens, 32, 128) * scale[:, :, :tokens].transpose(1, 2)[..., None]
+        )
+
+    def o_a_of_bf16(out: torch.Tensor) -> torch.Tensor:
+        quantize = torch.ops.trtllm.fused_inv_rope_fp8_quant_vllm_port
+        return o_a(*quantize(out, pos, cs, 8, 8, DIM - 64, 64, 128, False))
+
+    # Each O-A input against a reference under its kernel's rounding rule. E4M3 Q over at most 128 keys takes the
+    # SM103 engine, which rounds O to BF16 first: its bytes are the inverse-RoPE FP8 quantizer's of the BF16 output
+    # its decode launch writes from the same O. Over more keys E4M3 Q and BF16 Q write the same three-slot bytes.
+    ctx_deq, ref_deq = o_a(ctx_fp8, ctx_s), o_a(ref_fp8, ref_s)
+    expected = o_a_of_bf16(dec_out) if max_keys <= 128 else ref_deq
+    assert _snr_db(ctx_deq[:, 0], expected[:, 0]) > 100.0
+    assert _snr_db(ctx_deq, expected) > 100.0
+    # The three-slot kernel quantizes FP32 O: as accurate against the FP32 reference as quantizing its BF16 output.
+    _, e4m3p = _ref_attention_fp32(bank, q, idx, lens, sinks)
+    fp32_o_a, bf16_deq = _inverse_rope_o_a(e4m3p, pos, cs), o_a_of_bf16(ref)
+    assert _snr_db(ref_deq[:, 0], fp32_o_a[:, 0]) >= _snr_db(bf16_deq[:, 0], fp32_o_a[:, 0]) - 0.1
+    assert _snr_db(ref_deq, fp32_o_a) >= _snr_db(bf16_deq, fp32_o_a) - 0.1
     assert torch.equal(ctx_fp8_tm.view(torch.uint8), ctx_fp8.view(torch.uint8))
     assert torch.equal(ctx_s_tm, ctx_s)
 
