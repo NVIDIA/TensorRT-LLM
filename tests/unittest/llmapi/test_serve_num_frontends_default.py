@@ -61,7 +61,7 @@ def test_default_falls_back_to_one_frontend(monkeypatch, llm_args, conflict, rea
 @pytest.mark.parametrize(
     "args,config,expected",
     [
-        pytest.param([], None, 8, id="default"),
+        pytest.param([], None, 4, id="default"),
         pytest.param([], "num_serve_frontends: 1", 1, id="yaml_opt_out"),
         pytest.param(["--port", "0"], None, 1, id="port0"),
         pytest.param(["--enable_sleep_mode"], None, 1, id="sleep_mode"),

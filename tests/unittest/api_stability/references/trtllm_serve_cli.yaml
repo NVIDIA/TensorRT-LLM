@@ -361,7 +361,7 @@ commands:
         - "--num_postprocess_workers"
       num_serve_frontends:
         type: int
-        default: 8
+        default: 4
         status: beta
         required: false
         multiple: false

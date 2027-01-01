@@ -1562,7 +1562,7 @@ def _validate_parser_choice(value: str, choices: list[str],
     "--num_serve_frontends",
     type=click.IntRange(min=1, max=MAX_NUM_FRONTENDS),
     # LlmArgs keeps 1: only trtllm-serve spawns frontends.
-    default=8,
+    default=4,
     help="Number of HTTP or OpenEngine frontend processes serving one "
     "executor; values > 1 share the serving port via "
     "SO_REUSEPORT (classic IPC or external gRPC executor path). Without an "
