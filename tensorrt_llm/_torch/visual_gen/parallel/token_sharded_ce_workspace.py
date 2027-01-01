@@ -78,6 +78,7 @@ class CeWorkspace:
         self.device = device
         self.slots = slots
         self._in_flight = [False] * slots
+        self._sources: list[list[torch.Tensor]] = [[] for _ in range(slots)]
         self._views: dict[tuple, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] = {}
         self._captured = False
         self._capturing = False
@@ -206,6 +207,11 @@ class CeWorkspace:
         self._capturing = _is_capturing()
         self._in_flight[slot] = True
 
+    def retain_sources(self, slot: int, *sources: torch.Tensor) -> None:
+        """Retain copy operands until completion or successful collective recovery."""
+        self._require_in_flight(slot, "retain_sources")
+        self._sources[slot].extend(sources)
+
     def done(self, slot: int) -> None:
         self._require_in_flight(slot, "done")
         boundary, self._boundary = self._boundary, None
@@ -213,6 +219,7 @@ class CeWorkspace:
         try:
             boundary.__exit__(None, None, None)
             self._captured |= self._capturing
+            self._sources[slot].clear()
         except BaseException:
             self._needs_recovery = True
             self._interrupted_capture = self._capturing
@@ -358,6 +365,8 @@ class CeWorkspace:
                 self._fail_group("Shared CE transport could not recover the boundary")
             self._needs_recovery = False
             self._interrupted_capture = False
+        for sources in self._sources:
+            sources.clear()
 
     @torch.inference_mode(False)
     def close(self) -> None:
@@ -399,6 +408,8 @@ class CeWorkspace:
         self._needs_recovery = False
         self._interrupted_capture = False
         self._closed = True
+        for sources in self._sources:
+            sources.clear()
         if self._owns_control_group:
             dist.destroy_process_group(self._control_group)
 

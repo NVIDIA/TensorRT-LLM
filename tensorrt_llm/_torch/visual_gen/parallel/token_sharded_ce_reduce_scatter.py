@@ -12,19 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Copy-engine token-sharded TP using the shared :class:`CeTransport`.
+"""FP8 block-scale row projections with copy-engine reduce-scatter.
 
-The caller owns payload layouts, FP8 GEMM scheduling and deterministic reduction.
-Each boundary declares its incoming ready flags, submits peer copies through
-``CeTransport.push``, and waits before reading remote regions. Boundary exit joins the
-copy streams and fences every rank's final read before scratch can be reused. Slots
-select payload storage; one boundary is active at a time on an ordered compute stream.
-
-Reserve the largest workspace eagerly before CUDA graph capture. Captured allocations
-cannot grow until all graphs using them are retired. Interrupted eager boundaries use
-explicit collective drain before reuse. Mixed completion or unmatched device waits
-require restarting the process group at its deadline.
-"""
+Each source computes destination chunks and transfers their BF16 partial outputs.
+Destinations accumulate partials in FP32 in fixed source order.
+Bias rounds with source zero's partial before that accumulation.
+Reserve payload storage eagerly. Drain interrupted eager work collectively before reuse."""
 
 import functools
 from collections.abc import Sequence
@@ -528,6 +521,7 @@ class CeReduceScatter(CeWorkspace):
                 f"CeReduceScatter.push: block must be a contiguous bf16 [{layout.rows}, "
                 f"{layout.cols}]; got {block.dtype} {tuple(block.shape)}."
             )
+        self.retain_sources(slot, block)
         view = self._peer_view(slot, dst)
         payload = block.view(torch.uint8).view(-1)
 

@@ -1674,3 +1674,37 @@ def test_interrupted_transport_boundary_joins_copy_streams(
     assert caught.value is error
     assert events == ["copy", "signal", ("join", copy_stream), "release source"]
     assert transport._unfinished and transport._expected is None
+
+
+@pytest.mark.parametrize("recoverable", [False, True])
+def test_reduce_scatter_retains_interrupted_sources(recoverable: bool) -> None:
+    import weakref
+
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
+        Bf16RowsRegionLayout,
+        CeReduceScatter,
+    )
+
+    ce = _Transport()
+    workspace = CeReduceScatter(ce, 2, 0, torch.device("cpu"))
+    layout = Bf16RowsRegionLayout(1, 8)
+    workspace.reserve(layout)
+    with pytest.raises(KeyboardInterrupt):
+        with workspace.boundary(0):
+            workspace.begin(0, layout)
+            source = torch.ones((1, 8), dtype=torch.bfloat16)
+            reference = weakref.ref(source)
+            workspace.push(1, 0, source)
+            del source
+            assert reference() is not None
+            raise KeyboardInterrupt
+    assert reference() is not None
+    ce.recoverable = recoverable
+    if recoverable:
+        workspace.drain()
+        assert reference() is None
+        workspace.close()
+    else:
+        with pytest.raises(ws.CeRestartRequiredError):
+            workspace.drain()
+        assert reference() is not None
