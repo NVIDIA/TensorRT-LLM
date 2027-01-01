@@ -3,9 +3,13 @@
 """The family's Engram look-back hash (`engram_hash.EngramHash`, every target's) over context chunks longer than the
 history ring equals the token-by-token look-back."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.engram_hash import ENGRAM_RING as _RING
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.engram_hash import EngramHash
@@ -64,3 +68,25 @@ def test_chunked_equals_token_by_token(chunk):
     assert got.keys() == ref.keys()
     for k in ref:
         assert torch.equal(got[k], ref[k]), k
+
+
+def test_ids_past_the_tokenizer_map_as_clamped_reads(tmp_path):
+    """With config.vocab_size above the tokenizer's size, the look-back seeds' unclamped map reads of every admitted id
+    give the compressed id a clamped read gives."""
+    words = ["<pad>", "a", "A", "b", "c"]  # "a" and "A" share a compressed id
+    Tokenizer(WordLevel({w: i for i, w in enumerate(words)}, unk_token="<pad>")).save(
+        str(tmp_path / "tokenizer.json")
+    )
+    cfg = SimpleNamespace(
+        vocab_size=len(words) + 3,
+        engram_max_ngram_size=3,
+        engram_n_heads=2,
+        engram_layer_ids=[1],
+        engram_vocab_size=11,
+        engram_num_embeddings=[11 + 13 + 17 + 19],  # the two prime buckets of each n-gram size
+        engram_compressed_vocab_size=4,
+        engram_pad_token_id=0,
+    )
+    h = EngramHash(cfg, str(tmp_path), DEV)
+    ids = torch.arange(cfg.vocab_size, device=DEV)
+    assert torch.equal(h.token_map[ids], h.token_map[ids.clamp(max=len(words) - 1)])
