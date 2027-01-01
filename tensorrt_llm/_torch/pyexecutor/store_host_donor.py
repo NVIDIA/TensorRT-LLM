@@ -2954,7 +2954,7 @@ class StoreHostDonor:
         it lends no AUTO share.
         """
         self._egm_scope = scope
-        if self.late_auto is None or self._permit_issued:
+        if (self.late_auto is None and self.measured is None) or self._permit_issued:
             return
         self._permit_issued = True
         permit, _ = self._lend_permit()
@@ -3058,7 +3058,9 @@ class StoreHostDonor:
         permit; a fixed one is checked against the node's free memory.
         """
         permit, revoked = self._lend_permit()
-        if self.late_auto is None or permit is None:
+        # A measured late size also comes from the job cgroup (this PR), so a
+        # measured donor takes the permit as an AUTO one does.
+        if (self.late_auto is None and self.measured is None) or permit is None:
             return False
         if self._permit_failed:
             return True

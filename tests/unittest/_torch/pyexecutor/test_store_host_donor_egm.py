@@ -599,6 +599,30 @@ def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(l
     assert other_driver.calls == [(0, 4 * GIB)] and other._egm_stop is None
 
 
+def test_a_revocation_stops_the_servers_measured_donors(tmp_path):
+    # Measured donors size from the job cgroup too, so they take the permit:
+    # one rank's revocation stops the server's other measured donors on the
+    # node, even if the registry write that would carry the stop fails, and
+    # so does the permit's removal when a rank shuts down.
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    first, peer, other = (
+        make_donor(
+            [], node, local_rank=r, node_lock=lock, measured=shd.MeasuredAuto(), probes=probes
+        )
+        for r in range(3)
+    )
+    for donor, scope in ((first, "server"), (peer, "server"), (other, "another server")):
+        donor.set_egm_scope(scope)
+    with first._node_serialized():
+        assert not peer._uncharged_marked()
+        first._mark_uncharged()
+        assert peer._uncharged_marked() and not other._uncharged_marked()
+        first._release_permit()
+        assert peer._uncharged_marked()
+
+
 def test_an_uncharged_adoption_stops_the_adoption_of_the_servers_other_ranks(logs, tmp_path):
     # Under an AUTO late size, rank 0's adopted segment is found uncharged and
     # marks the node; rank 1's adoption then makes no setup and lends nothing.
