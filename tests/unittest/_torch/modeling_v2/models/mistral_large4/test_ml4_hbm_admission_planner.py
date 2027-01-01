@@ -352,7 +352,9 @@ def test_admission_groups_and_cross_rank_determinism() -> None:
     assert all(p == plan for p in plans)
 
 
-def test_runtime_hooks_and_perf_cache_manager_registration_gating() -> None:
+def test_runtime_hooks_and_perf_cache_manager_registration_gating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     dep_graph = build_dep_runtime_hooks(
         SimpleNamespace(local_rank=0, enable_attention_dp=True),
         use_cuda_graph=True,
@@ -409,7 +411,17 @@ def test_runtime_hooks_and_perf_cache_manager_registration_gating() -> None:
     assert planner.max_util_for_resume == pytest.approx(0.985)
     assert planner.rank_plan_cap == int(119_349 * 32 * 0.985)
 
-    # Resetting on manager shutdown leaves no stale capacity behind.
-    for registered in gen_mgr._registered_hbm_planners:
-        registered.reset_rank_capacity()
+    # Manager shutdown resets registered planners and clears tracked conversation IDs.
+    base_shutdown_calls: list[object] = []
+    monkeypatch.setattr(
+        MistralLarge4PerfCacheManager.__mro__[1],
+        "shutdown",
+        lambda self: base_shutdown_calls.append(self),
+        raising=False,
+    )
+    gen_mgr._ml4_seen_conv_ids = {"conv-shutdown": None}
+    gen_mgr.shutdown()
     assert planner.rank_hbm_tokens is None
+    assert gen_mgr._registered_hbm_planners == ()
+    assert gen_mgr._ml4_seen_conv_ids == {}
+    assert base_shutdown_calls == [gen_mgr]

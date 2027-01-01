@@ -52,6 +52,25 @@ def test_fp8_dg_prologues_is_valid_contracts() -> None:
     v_up_fp8_quantize_into.is_valid(lat, v_b_t, codes, scale_buf, 2, 8)
     with pytest.raises(ValueError):
         v_up_fp8_quantize_into.is_valid(lat, v_b_t, codes, scale_buf, 6, 8)
+    strided_backing = torch.empty((8, 1024), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError):
+        v_up_fp8_quantize_into.is_valid(lat, v_b_t, strided_backing[:, ::2], scale_buf, 2, 8)
+
+
+@_SM103
+@pytest.mark.parametrize("width", (128, 256, 512))
+def test_layer_norm_fp8_quantize_dg_small_widths(width: int) -> None:
+    """Small widths (< 512) pad BLOCK_N to 512 so 4-block UE8M0 scale packing stays valid."""
+    rows, eps = 4, 1e-6
+    g = torch.Generator(device="cuda").manual_seed(900 + width)
+    x = torch.randn((rows, width), generator=g, device="cuda", dtype=torch.bfloat16)
+    w = (1.0 + 0.1 * torch.randn((width,), generator=g, device="cuda")).to(torch.bfloat16)
+    b = (0.05 * torch.randn((width,), generator=g, device="cuda")).to(torch.bfloat16)
+    layer_norm_fp8_quantize_dg.is_valid(x, w, b, eps)
+    got_q, got_s = layer_norm_fp8_quantize_dg(x, w, b, eps, use_pdl=True)
+    ref_q, ref_s = layer_norm_fp8_quantize_dg.reference(x, w, b, eps)
+    assert torch.equal(got_s, ref_s)
+    torch.testing.assert_close(got_q.float(), ref_q.float(), atol=0.125, rtol=0.125)
 
 
 @_SM103

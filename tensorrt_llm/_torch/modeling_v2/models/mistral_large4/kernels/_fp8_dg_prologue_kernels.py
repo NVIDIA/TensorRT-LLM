@@ -253,7 +253,7 @@ def layer_norm_fp8_quantize_dg(
                 scale_ld,
                 n,
                 float(eps),
-                BLOCK_N=triton.next_power_of_2(n),
+                BLOCK_N=max(512, triton.next_power_of_2(n)),
                 USE_PDL=pdl,
                 ALIGNED_STRIDE=aligned,
                 num_warps=warps,

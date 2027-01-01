@@ -1521,19 +1521,26 @@ def test_ml4_executor_events_gc_lifecycle_and_explicit_retention_passthrough() -
         assert not hasattr(hooks.executor_events, "_disable_gc")
 
     events = rh.Ml4ExecutorEvents(freeze_gc=True)
+    was_enabled = gc.isenabled()
+    cycle: list = []
+    cycle.append(cycle)
     try:
         base_freeze = gc.get_freeze_count()
         events.after_warmup()
         frozen_count = gc.get_freeze_count()
-        assert frozen_count >= base_freeze
+        assert frozen_count > base_freeze
+        assert gc.isenabled() is was_enabled
         assert events._gc_frozen is True
         # Idempotent second call leaves freeze state intact.
         events.after_warmup()
         assert gc.get_freeze_count() == frozen_count
+        assert gc.isenabled() is was_enabled
         events.at_shutdown()
         assert events._gc_frozen is False
         assert gc.get_freeze_count() == 0
+        assert gc.isenabled() is was_enabled
     finally:
+        cycle.clear()
         gc.unfreeze()
 
     # Explicit user cold_tier_offload_min_priority (_ml4_auto_retention=False) bypasses the filter.

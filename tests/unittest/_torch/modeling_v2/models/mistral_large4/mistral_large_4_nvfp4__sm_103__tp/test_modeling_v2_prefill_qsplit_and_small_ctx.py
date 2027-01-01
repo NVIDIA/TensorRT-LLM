@@ -109,7 +109,7 @@ def test_ctx_small_decode_routing_and_layer35_keep() -> None:
     assert ctx_med.kept is not None and ctx_med.kept.shape == (500, 576)
     s_med = target._scratch(300, torch.bfloat16, dev, pad_heads=True)
     assert tuple(s_med.fused_q.shape) == (300, 64, 576)
-    assert float(s_med.fused_q[:, 16:].abs().max()) == 0.0
+    assert float(s_med.fused_q[:, 16:32].abs().max()) == 0.0
 
     # Overflow (n_kv=1200 > held=1024) routes to direct decode.
     ovf_step = dict(

@@ -255,9 +255,14 @@ class VUpFp8QuantizeInto(OpWrapper):
         v_up_fp8_quantize_dg.is_valid(lat, v_b_t, use_pdl=use_pdl)
         heads = lat.shape[1]
         num_words = (heads + 3) // 4
-        if codes.dtype != torch.float8_e4m3fn or codes.dim() != 2 or codes.shape[1] != heads * 128:
+        if (
+            codes.dtype != torch.float8_e4m3fn
+            or codes.dim() != 2
+            or not codes.is_contiguous()
+            or codes.shape[1] != heads * 128
+        ):
             raise ValueError(
-                f"v_up_fp8_quantize_into: codes must be e4m3 [M, {heads * 128}], got "
+                f"v_up_fp8_quantize_into: codes must be contiguous e4m3 [M, {heads * 128}], got "
                 f"{codes.dtype} {tuple(codes.shape)}"
             )
         if (
