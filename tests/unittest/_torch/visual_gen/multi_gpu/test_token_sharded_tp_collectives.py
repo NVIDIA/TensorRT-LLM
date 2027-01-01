@@ -1496,12 +1496,13 @@ def _rs_partials(partial_padded, plan, group):
     return parts.view(plan.tp_size, plan.local_rows, -1)
 
 
-def _rs_stats(c5, nccl, parts):
-    """Design 5.2 (C) statistics of a copy-engine reduce-scatter ``c5`` against NCCL's ``nccl``
-    on the same partials ``parts`` (``[tp, m, N]`` bf16, rank 0's carrying the bias)."""
+def _rs_stats(actual, nccl, parts):
+    """Compare CE and NCCL results over the same BF16 partials.
+
+    Rank zero's partial carries the bias."""
     exact = parts.double().sum(0)  # <= 8 bf16 addends: exact in f64
     tiny = torch.finfo(torch.float64).tiny
-    diff = (c5.float() - nccl.float()).abs()
+    diff = (actual.float() - nccl.float()).abs()
     denom = exact.norm().clamp_min(tiny)
     exact_bf16 = exact.to(torch.bfloat16)
     # Result ulps are unbounded under cancellation (|sum| << |partials|): reported only, over
@@ -1510,28 +1511,24 @@ def _rs_stats(c5, nccl, parts):
     return {
         "max_ulps_of_max_partial": (diff / _bf16_ulp(parts.abs().amax(0))).max().item(),
         "max_result_ulps": result_ulps.max().item(),
-        "differ_frac": (c5 != nccl).float().mean().item(),
-        "rel_l2_c5_nccl": (diff.double().norm() / nccl.double().norm().clamp_min(tiny)).item(),
-        "rel_l2_c5_exact": ((c5.double() - exact).norm() / denom).item(),
+        "differ_frac": (actual != nccl).float().mean().item(),
+        "rel_l2_ce_nccl": (diff.double().norm() / nccl.double().norm().clamp_min(tiny)).item(),
+        "rel_l2_ce_exact": ((actual.double() - exact).norm() / denom).item(),
         "rel_l2_nccl_exact": ((nccl.double() - exact).norm() / denom).item(),
-        "c5_ne_bf16_exact": int((c5 != exact_bf16).sum().item()),
-        "numel": c5.numel(),
+        "ce_ne_bf16_exact": int((actual != exact_bf16).sum().item()),
+        "numel": actual.numel(),
     }
 
 
-def _check_rs_vs_nccl(c5, nccl, parts, device, what):
-    """The copy-engine result against NCCL's reduce-scatter of the same partials: bitwise at
-    tp = 2 (one add), else within U(tp) ulps of the largest partial, rel-L2 <= 1e-2, at least
-    as close to the f64 sum as NCCL, and equal to bf16(f64 sum) everywhere (tp <= 4, where the
-    fp32 chain is exact for every realistic exponent spread; on > 16M elements a 1e-5 fraction
-    is allowed) or all but a 1e-5 fraction, at least 4 elements (tp = 8: the seven-add chain can
-    double-round against the f64 sum; 1 of 271,360 observed). Returns the statistics (None at
-    tp = 2)."""
+def _check_rs_vs_nccl(actual, nccl, parts, device, what):
+    """Compare CE with NCCL using bounds based on the largest partial.
+
+    TP2 requires exact equality. Other TP sizes return diagnostic statistics."""
     tp = parts.shape[0]
     if tp == 2:
-        _check(torch.equal(c5, nccl), f"{what}: copy-engine RS != NCCL RS at tp=2", device)
+        _check(torch.equal(actual, nccl), f"{what}: copy-engine RS != NCCL RS at tp=2", device)
         return None
-    s = _rs_stats(c5, nccl, parts)
+    s = _rs_stats(actual, nccl, parts)
     bound = _ring_ulp_bound(tp)
     # tp <= 4: the fp32 chain equals bf16(f64 sum) everywhere (every realistic exponent spread).
     # tp = 8: the chain's seventh fp32 add can double-round against the f64 sum; measured 1 of
@@ -1539,9 +1536,9 @@ def _check_rs_vs_nccl(c5, nccl, parts, device, what):
     exact_limit = 0 if tp <= 4 and s["numel"] <= 1 << 24 else max(4.0, 1e-5 * s["numel"])
     ok = (
         s["max_ulps_of_max_partial"] <= bound
-        and s["rel_l2_c5_nccl"] <= 1e-2
-        and s["rel_l2_c5_exact"] <= s["rel_l2_nccl_exact"] + 1e-9
-        and s["c5_ne_bf16_exact"] <= exact_limit
+        and s["rel_l2_ce_nccl"] <= 1e-2
+        and s["rel_l2_ce_exact"] <= s["rel_l2_nccl_exact"] + 1e-9
+        and s["ce_ne_bf16_exact"] <= exact_limit
     )
     _check(ok, f"{what}: copy-engine RS vs NCCL RS out of bound U({tp})={bound}: {s}", device)
     return s
@@ -1582,15 +1579,9 @@ def _fp8_row_linear(rank, world_size, device, k_local, n, seed):
 
 
 def _logic_ce_reduce_scatter_op(rank, world_size, device):
-    """The fused op ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter`` on real FP8 block-scale
-    row Linears (K_local 1280 / 3456, N 5120) over small-M and 32K/64K-token plans, including
-    a one-row tail chunk: bitwise the explicit fp32 chain over the all-to-all'd bf16 partials
-    with the bias entering as rank 0's bf16 partial carries it (A), within the fixed-order reduction bound of
-    NCCL's reduce-scatter of BF16 partials with bias on rank zero and bitwise at tp = 2 (C), deterministic over 24
-    boundaries with a rotating source's push to a rotating destination delayed on its side
-    stream (B); after a rank-symmetric GEMM failure, collective recovery allows reuse; the pool grows
-    across shapes and never shrinks; close() unregisters the state and the op refuses to run
-    without one."""
+    """Exercise real FP8 row projections across small and chunked shapes.
+
+    Compare fixed-order and NCCL results, replay graphs, inject delayed copies, and test collective recovery."""
     rs = _rs_module()
     n = 5120
     rows = {k: _fp8_row_linear(rank, world_size, device, k, n, seed=k) for k in (1280, 3456)}
@@ -1629,9 +1620,11 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
         raw = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
             fp8, sf, row.weight, row.weight_scale, torch.bfloat16, True
         )
-        pr9 = raw + row.bias if with_bias and rank == 0 else raw
-        c5 = op(fp8, sf, row, row.bias if with_bias else None, plan)  # every rank passes the bias
-        return fp8, sf, raw, pr9, c5
+        nccl_partial = raw + row.bias if with_bias and rank == 0 else raw
+        actual = op(
+            fp8, sf, row, row.bias if with_bias else None, plan
+        )  # every rank passes the bias
+        return fp8, sf, raw, nccl_partial, actual
 
     shapes = _FP8_SHAPES + [(1, 768), (1, (rs.CHUNK_ROWS + 1) * world_size), (1, 32768), (1, 65536)]
     pool_bytes = []
@@ -1651,10 +1644,10 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                 what = f"K_local={k_local} {(b, s)} m={m} bias={with_bias}"
                 # Per rank (its own K slice), per bias variant.
                 seed = 1000 * b + 7 * s + k_local + 31 * rank + int(with_bias)
-                _, _, raw, pr9, c5 = boundary(row, k_local, plan, seed, with_bias)
+                _, _, raw, nccl_partial, actual = boundary(row, k_local, plan, seed, with_bias)
                 _check(
-                    c5.shape == (m, n) and c5.dtype == torch.bfloat16,
-                    f"{what}: output {c5.dtype} {tuple(c5.shape)}",
+                    actual.shape == (m, n) and actual.dtype == torch.bfloat16,
+                    f"{what}: output {actual.dtype} {tuple(actual.shape)}",
                     device,
                 )
                 parts_raw = _rs_partials(raw, plan, tp.group)
@@ -1667,9 +1660,9 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                 ref = rs.reference_fixed_order_reduce(list(parts_raw.unbind(0)), bias)
                 # (A) Bitwise the sequential fp32 chain over the same partial bytes.
                 _check(
-                    torch.equal(c5, ref),
+                    torch.equal(actual, ref),
                     f"{what}: copy-engine RS != the fixed-order fp32 chain "
-                    f"({(c5 != ref).sum().item()} of {c5.numel()} differ)",
+                    f"({(actual != ref).sum().item()} of {actual.numel()} differ)",
                     device,
                 )
                 _check(
@@ -1679,13 +1672,13 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                 )
                 # (C) vs NCCL's reduce-scatter of BF16 partials with bias on rank zero, itself repeated once (the
                 # baseline's determinism is measured per node, not assumed).
-                nccl = tp.reduce_scatter(pr9)
+                nccl = tp.reduce_scatter(nccl_partial)
                 _check(
-                    torch.equal(nccl, tp.reduce_scatter(pr9)),
+                    torch.equal(nccl, tp.reduce_scatter(nccl_partial)),
                     f"{what}: the NCCL reduce-scatter is not repeatable on this node",
                     device,
                 )
-                stats = _check_rs_vs_nccl(c5, nccl, parts, device, what)
+                stats = _check_rs_vs_nccl(actual, nccl, parts, device, what)
                 if rank == 0 and stats is not None:
                     print(f"CE_RS_VS_NCCL tp={world_size} {what} {stats}", flush=True)
         if m <= 512:
@@ -1739,9 +1732,9 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                 patch.object(transport, "push", hold_push),
                 patch.object(transport, "wait_all", release_after_other_sources),
             ):
-                _, _, raw, _, c5 = boundary(row, k_local, plan, 5 + k_local + 31 * rank, True)
+                _, _, raw, _, actual = boundary(row, k_local, plan, 5 + k_local + 31 * rank, True)
             if first is None:
-                first = c5
+                first = actual
                 ref = rs.reference_fixed_order_reduce(
                     list(_rs_partials(raw, plan, tp.group).unbind(0)), row.bias
                 )
@@ -1753,7 +1746,7 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
                 )
             else:
                 _check(
-                    torch.equal(c5, first),
+                    torch.equal(actual, first),
                     f"K_local={k_local}: boundary {i} differs from boundary 0 "
                     f"(source {i % world_size} delayed its push to destination "
                     f"{transport.dest_order[i % len(transport.dest_order)]})",
@@ -1784,15 +1777,15 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
             rs.fp8_block_gemm_out = real_gemm
         _check(len(gemms) == fail_at + 1, f"the injected failure did not fire at {fail_at}", device)
         transport.drain()
-        _, _, raw, _, c5 = boundary(row, 1280, plan, 800 + fail_at + 31 * rank, True)
+        _, _, raw, _, actual = boundary(row, 1280, plan, 800 + fail_at + 31 * rank, True)
         ref = rs.reference_fixed_order_reduce(
             list(_rs_partials(raw, plan, tp.group).unbind(0)), row.bias
         )
         torch.cuda.synchronize()  # a trapped context (a wait spun to the deadline) raises here
         _check(
-            torch.equal(c5, ref),
+            torch.equal(actual, ref),
             f"the boundary after a rank-symmetric raise at GEMM {fail_at} != the fixed-order "
-            f"chain ({(c5 != ref).sum().item()} of {ref.numel()} differ)",
+            f"chain ({(actual != ref).sum().item()} of {ref.numel()} differ)",
             device,
         )
 
