@@ -1588,7 +1588,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         echo "Fat sqsh ready; using it as agent container image: ${fatCheckResult}"
                         containerImageForAgent = fatCheckResult
                     } else {
-                        echo "Fat sqsh not ready; falling back to base image."
+                        infraLog.warn("FAT_SQSH_FALLBACK", "reason=fat_sqsh_not_ready")
                     }
                 }
 
