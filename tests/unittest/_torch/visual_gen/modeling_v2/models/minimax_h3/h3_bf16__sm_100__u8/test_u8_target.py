@@ -426,18 +426,27 @@ def test_u8_fmha_delegation_auto_calibrates_and_arms() -> None:
         st.calibrated_fmha_times[(group_name or f"pg_{id(group)}", 8)] = fake_times
         return fake_times
 
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+
+    def _fake_build_plan(**kw):
+        return SimpleNamespace(
+            cta_allocation=kw["cta_allocation"], valid_seq_len=kw["valid_seq_len"]
+        )
+
     with (
         target_policy_context(TARGET_POLICY),
         u8_runtime_state_context(st),
         deleg_mod.fmha_delegation_request_scope(),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
         patch.object(deleg_mod.dist, "get_world_size", return_value=8),
         patch.object(deleg_mod.dist, "get_rank", return_value=0),
         patch.object(deleg_mod, "_get_agreed_group_sm_count", return_value=152),
         patch.object(deleg_mod, "calibrate_powercap_fmha_rates", side_effect=_fake_cal),
+        patch.object(deleg_mod, "build_fmha_delegation_plan", side_effect=_fake_build_plan),
     ):
         plan1 = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
             fake_group,
-            torch.device("cpu"),
+            fake_dev,  # type: ignore[arg-type]
             valid_seq_len=37912,
             num_heads=56,
             head_dim=128,
@@ -446,7 +455,7 @@ def test_u8_fmha_delegation_auto_calibrates_and_arms() -> None:
         )
         plan2 = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
             fake_group,
-            torch.device("cpu"),
+            fake_dev,  # type: ignore[arg-type]
             valid_seq_len=37912,
             num_heads=56,
             head_dim=128,
@@ -500,6 +509,7 @@ def test_u8_rank0_stitch_failure_aborts_calibration_collectively() -> None:
     )
 
     vae = TiledAutoencoderKLMiniMaxH3.__new__(TiledAutoencoderKLMiniMaxH3)
+    vae._decode_bytes_per_latent = None
     vae._silicon_tile_plans = {}
     vae._pending_tile_calib = {
         "device": torch.device("cpu"),
@@ -527,7 +537,11 @@ def test_u8_rank0_stitch_failure_aborts_calibration_collectively() -> None:
         dst[0].copy_(src)
         dst[1].copy_(torch.tensor([2.5, 1.0, 0.0, 0.0, 0.0, 0.0]))
 
-    with patch("torch.distributed.all_gather_into_tensor", side_effect=_fake_all_gather):
+    fake_stream = SimpleNamespace(synchronize=lambda: None)
+    with (
+        patch.object(torch.cuda, "current_stream", return_value=fake_stream),
+        patch("torch.distributed.all_gather_into_tensor", side_effect=_fake_all_gather),
+    ):
         out = vae.finalize_pending_tile_calibration(audio_events=None, aborted=False)
     assert out is None
     assert len(gathered_seen) == 1 and gathered_seen[0][3] < 0.0
