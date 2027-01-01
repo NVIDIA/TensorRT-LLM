@@ -59,6 +59,35 @@ def _count_fusions(patch: pytest.MonkeyPatch) -> Counter[str]:
     return hits
 
 
+def _check_gate_up_prefill(llm: LLM, modules: list[torch.nn.Module], hits: Counter[str]) -> None:
+    """Check native dispatch independently of the batches formed by GSM8K."""
+    from tensorrt_llm._torch.modules.fp8_block_gate_up import Fp8BlockGateUp
+    from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+
+    # All dense layers use the same projection layout in this TP1 checkpoint.
+    mlp = next(m for m in modules if isinstance(m, GatedMLP))
+    projection = mlp.gate_up_proj
+    device = projection.weight.device
+    rows = 1024
+    eligible = (
+        Fp8BlockGateUp._supports_device(device)
+        and mlp._can_fuse_fp8_block_gate_up()
+        and getattr(projection, "weight_scale_block128", None) is None
+        and projection.accepts_packed_block_fp8(
+            torch.empty((rows, mlp.hidden_size), device=device, dtype=torch.bfloat16)
+        )
+    )
+    # A single request fits the token budget and max_tokens=1 avoids a decode step.
+    before = hits["gate_up"]
+    output = llm.generate(
+        [42] * rows, SamplingParams(max_tokens=1, temperature=0.0), use_tqdm=False
+    )
+    assert len(output.outputs[0].token_ids) == 1
+    prefill_hits = hits["gate_up"] - before
+    print(f"Gate/Up prefill {rows=} {eligible=} {prefill_hits=}")
+    assert bool(prefill_hits) == eligible
+
+
 def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
     from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextAttention
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -117,7 +146,8 @@ def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
             )
             assert evaluator.evaluated_samples == GSM8K.NUM_SAMPLES
             assert 0 < score <= 100
-            expected = {"residual", "gdn_norm", "gate_up"} if eager else set()
+            expected = {"residual", "gdn_norm"} if eager else set()
+            optional = {"gate_up"} if eager else set()
             # GQA decode FMHA applies the gate inside the attention backend.
             if eager and not gate_in_backend:
                 expected.add("output_gate")
@@ -127,7 +157,9 @@ def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
                 f"{eager=} {qkvz_fp8=} {conv=} {gate_in_backend=} "
                 f"GSM8K={score:.3f} hits={dict(hits)}"
             )
-            assert set(hits) == expected
+            assert expected <= set(hits) <= expected | optional
+            if eager and not qkvz_fp8:
+                _check_gate_up_prefill(llm, modules, hits)
             return score
 
 
