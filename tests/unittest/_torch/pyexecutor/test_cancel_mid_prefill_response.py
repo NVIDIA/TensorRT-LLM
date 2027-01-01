@@ -107,7 +107,18 @@ def _executor():
 
 @pytest.mark.parametrize(
     "case",
-    ["local", "no_attention_dp", "cp", "pp", "group", "child", "device", "fatal", "unpinned"],
+    [
+        "local",
+        "no_attention_dp",
+        "cp",
+        "pp",
+        "group",
+        "child",
+        "device",
+        "fatal",
+        "pinned_send",
+        "unpinned",
+    ],
 )
 def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, case):
     executor, enqueued = _executor()
@@ -130,9 +141,13 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
     monkeypatch.setattr(LlmRequest, "is_child", property(lambda req: case == "child"))
     if case == "device":
         monkeypatch.setattr(f"{PY_EXECUTOR}.torch.AcceleratorError", RuntimeError, raising=False)
-    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device", "fatal"):
-        # A request its peers share, one of a sequence group, or a device
-        # error (which poisons every later step) cannot be retired by one rank.
+    if case == "pinned_send":
+        executor.kv_cache_transceiver = Mock()
+        monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: False)
+    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device", "fatal", "pinned_send"):
+        # A request its peers share, one of a sequence group, a device error
+        # (which poisons every later step), or a pinned context send still
+        # waiting for its generation peer cannot be retired by one rank.
         with pytest.raises(RuntimeError, match="no result"):
             executor._handle_responses()
         assert enqueued == []

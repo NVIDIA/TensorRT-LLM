@@ -17947,12 +17947,17 @@ class PyExecutor:
         absorbed, since it poisons every later step. Neither is a failure of an
         unfinished request whose pages an unpinned transfer still uses while a
         KV-moving connector is attached: retiring it later would skip the
-        connector's save handoff.
+        connector's save handoff. Nor is one whose context KV send is pinned:
+        retiring it here would leave the send waiting for a generation peer.
         """
         accelerator_error = getattr(torch, "AcceleratorError", None)
         dist = getattr(self, "dist", None)
         if (not request.is_finished and self._kv_connector_moves_kv
                 and self._transfer_owns_request_blocks(request)):
+            return False
+        if (getattr(self, "kv_cache_transceiver", None) is not None
+                and request.is_disagg_context_transmission_state
+                and not self._transfer_owns_request_blocks(request)):
             return False
         return (bool(getattr(self, "enable_attention_dp", False))
                 and getattr(dist, "cp_size", 1) == 1
