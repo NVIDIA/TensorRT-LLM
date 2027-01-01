@@ -19,7 +19,7 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k o_a_mxfp8 TIMEOUT (5)
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_107__dep16/ops/residual/test_modeling_v2_ob_mhc_kplane.py TIMEOUT (10)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_decode_sc.py TIMEOUT (15)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_decode.py -k direct_decode TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_decode.py -k "direct_decode or exit_release_qb" TIMEOUT (10)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_store_rows.py TIMEOUT (10)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_context_sm107.py TIMEOUT (5)
   - unittest/_torch/modules/test_low_m_gemm.py::test_sm107_draft_q_b_matches_the_cute_kernel TIMEOUT (5)
