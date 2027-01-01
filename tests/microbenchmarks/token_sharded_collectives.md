@@ -3,7 +3,7 @@
 
 # Token-sharded collective benchmarks
 
-Use these scripts on peer-accessible SM100-family GPUs with a matching TensorRT-LLM build.
+Use these scripts on peer-accessible SM100-family GPUs with a matching TensorRT LLM build.
 The projection microbenchmarks compare complete projection paths through CUDA graph replay.
 They report the slowest rank and the median of repeated samples.
 

@@ -39,11 +39,25 @@ An allocation failure during CUDA graph capture requires worker restart.
 Automatic reduce-scatter also keeps small shards on NCCL; see `MIN_CE_REDUCE_SCATTER_ROWS` for the current crossover.
 Explicit mode permits smaller shards when their GEMM supports this path.
 
+## Memory use
+
+Gather holds one payload slot with FP8 rows and packed scales from every TP source.
+Its per-rank payload size is `tp_size * region_nbytes`, including each region's alignment.
+The gather state sizes regions for the largest eligible input width.
+
+Reduce-scatter holds one receive slot with at most `CHUNK_ROWS` rows per source.
+For output width `N`, its BF16 receive payload is `tp_size * chunk_rows * N * 2` bytes, plus alignment.
+Temporary staging holds `(tp_size - 1) * chunk_rows * N * 2` bytes.
+Signal storage and model activations add to these payload sizes.
+Retained graph allocations also remain in the worker's memory budget.
+
 ## Integrating projections
 
 The gather path transfers quantized input and scales, then runs consumer GEMMs as source shards arrive.
 Sibling projections share this transfer only through an explicit `TokenShardedTP.share_input` scope.
 Enabling copy engines does not automatically rewrite sibling model projections.
+The current Wan integration issues independent projection calls.
+Use the shared-input benchmark to evaluate a sibling scope before integrating that scope into a model.
 Consumers in that scope must use compatible input quantization and the same input tensor.
 
 The row path computes and transfers destination chunks, then accumulates landed BF16 partials in FP32.
@@ -62,6 +76,8 @@ After capture, shapes beyond reserved capacity use NCCL instead of growing those
 An ordinary NCCL capture error must retain its original exception when no CE work is outstanding.
 
 Drain outstanding transfers before request completion, shape changes, and teardown.
+Direct callers can recover interrupted eager work through an explicit collective drain.
+Serving retires the worker group when a request fails after CE communication begins.
 Interrupted gathers retain local operands until recovery fences complete.
 Successful drain or close releases those operands.
 If recovery cannot prove transfer completion, treat the worker as failed and preserve the allocation.
