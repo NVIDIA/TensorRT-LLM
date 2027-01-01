@@ -83,6 +83,13 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k3-fp4-nvfp4kv_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
   # GB300 Kimi-K3 stress
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_stress-kimi-k3-fp4-nvfp4kv_8k1k_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
+  # GB300 Kimi K3.1 Pro MXFP4, 15-minute AgentX replay per Pareto point.
+  # min_latency
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con1_ctx1_tep8_gen1_tep32_eplb0_dflash2w8_ccb-NIXL] | 03:00:00
+  # intermediate
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con56_ctx1_tep8_gen3_tep8_eplb0_dflash2w5_ccb-NIXL] | 03:00:00
+  # max_throughput
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con540_ctx2_dep16_gen1_dep16_eplb896_dflash2w5_ccb-NIXL] | 03:00:00
   # GB300 MiniMax-M3
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_minimax-m3-fp4_8k1k_con256_ctx4_tp4_gen1_dep16_eplb0_eagle3_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_minimax-m3-fp4_8k1k_con256_ctx4_tp4_gen1_dep8_eplb0_eagle3_ccb-NIXL]
