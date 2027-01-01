@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Measure request latency and CUDA-event denoise time for token-sharded Wan TP."""
 
@@ -62,7 +62,7 @@ def provenance(source: Path) -> dict:
         raise RuntimeError(
             "Native registration differs from the build checkout; remove the overlay."
         )
-    if subprocess.run(["git", "-C", str(source), "diff", "--quiet", "HEAD"]).returncode:
+    if subprocess.run(["git", "-C", str(source), "diff", "--quiet", "HEAD"], timeout=60).returncode:
         raise RuntimeError(
             "The build checkout has tracked edits; archive and benchmark a clean revision."
         )
