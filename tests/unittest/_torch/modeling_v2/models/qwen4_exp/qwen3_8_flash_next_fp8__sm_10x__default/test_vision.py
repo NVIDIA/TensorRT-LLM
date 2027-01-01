@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import zlib
 from typing import List, Sequence, Tuple
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import _vision
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
     modeling as M,
 )
@@ -21,9 +23,15 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
     NUM_HEADS,
     vision_rope_2d_packed_qk,
 )
+from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 
 __extra_import_path__ = ["../../..", ".."]
-from _multimodal import check_declarations, check_grouped_tower, requires_blackwell  # noqa: E402
+from _multimodal import (  # noqa: E402
+    check_declarations,
+    check_grouped_tower,
+    one_block_tower,
+    requires_blackwell,
+)
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 MERGE = 2
@@ -44,6 +52,52 @@ def test_the_class_declares_what_the_shared_base_needs() -> None:
 @requires_blackwell
 def test_qwen4_exp_grouped_tower_matches_independent_items(monkeypatch: pytest.MonkeyPatch) -> None:
     check_grouped_tower(V, monkeypatch)
+
+
+@pytest.mark.cpu_only
+def test_vision_graph_hit_uses_frame_lengths() -> None:
+    tower = _vision.VisionInputs()
+    runner = tower._blocks_graph_runner = MagicMock()
+    x, cos, sin, result = torch.arange(4).unbind()
+    runner.maybe_run.return_value = {"x": result}
+    assert tower._run_blocks(x, [16, 32], cos, sin) is result
+    runner.maybe_run.assert_called_once_with(
+        seq_lengths=[16, 32], inputs={"x": x, "cos": cos, "sin": sin}
+    )
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_flash_next_fp8_vision_cuda_graph_replay_matches_eager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tower = one_block_tower(V)
+    # Unit gains keep errors in frame boundaries visible after the merger.
+    for norm in ("l0_vis_n1", "l0_vis_n2", "vis_m_n"):
+        tower.w[f"{norm}_w"].fill_(1)
+        tower.w[f"{norm}_b"].zero_()
+    two_frames = torch.tensor([[1, 4, 4], [1, 4, 8]])
+    three_frames = torch.tensor([[3, 4, 4]])
+    grids = [two_frames, three_frames, two_frames, two_frames.flip(0)]
+    pixels = torch.randn(48, tower.pixel_width, dtype=tower.dtype, device="cuda")
+    expected = [tower(pixels, grid) for grid in grids]
+    monkeypatch.setattr(_vision, "VISION_CALL_MAX_PATCHES", 65)
+    with pytest.raises(ValueError, match="at most 64 real patches"):
+        tower.enable_blocks_cuda_graph(MultimodalEncoderCudaGraphConfig(buckets=[(65, 2)]))
+    tower.enable_blocks_cuda_graph(
+        MultimodalEncoderCudaGraphConfig(max_batch_size=2), max_num_tokens=128
+    )
+    try:
+        eager = MagicMock(wraps=tower._run_blocks_eager)
+        monkeypatch.setattr(tower, "_run_blocks_eager", eager)
+        for grid, reference, calls in zip(grids, expected, (0, 1, 1, 1), strict=True):
+            actual = tower(pixels, grid)
+            assert eager.call_count == calls
+            torch.testing.assert_close(actual, reference, rtol=5e-2, atol=5e-2)
+        captured = tower._blocks_graph_runner._captured[(65, 3)]
+        assert captured.metadata.lengths.tolist() == [32, 16, 17]
+    finally:
+        tower.clear_blocks_cuda_graph()
 
 
 def _mismatch(got: torch.Tensor, want: torch.Tensor) -> Tuple[int, float]:
