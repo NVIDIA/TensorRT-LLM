@@ -929,6 +929,7 @@ class BasePipeline(nn.Module):
             model.forward = runner.wrap(
                 model.forward,
                 replay_guard=getattr(sharder, "graph_replay", None),
+                replay_use_counts=getattr(sharder, "graph_ce_use_counts", None),
                 capture_guard=getattr(model, "cuda_graph_capture_guard", None)
                 or getattr(sharder, "graph_capture", None),
             )

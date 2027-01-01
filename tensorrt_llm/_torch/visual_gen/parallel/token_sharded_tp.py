@@ -1563,7 +1563,11 @@ class TokenShardedSequenceSharder(SequenceSharder):
             plan = self._tp._plan_for_shape(batch_size, seq_len)
         return self._tp.graph_capture(plan=plan)
 
-    def graph_replay(self):
+    def graph_ce_use_counts(self) -> dict[object, int]:
+        """Return live workspace counts for per-graph capture accounting."""
+        return {workspace: workspace.ce_use_count for workspace in self.ce_workspaces}
+
+    def graph_replay(self) -> AbstractContextManager[None]:
         """Guard graph input copies and submission through the owning TP helper."""
         return self._tp.graph_replay()
 

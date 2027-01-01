@@ -1563,3 +1563,102 @@ def test_workspace_close_agrees_across_ranks(tmp_path: Path) -> None:
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("blockwise", [False, True])
+def test_graph_guard_counts_only_captured_ce_work(
+    monkeypatch: pytest.MonkeyPatch, blockwise: bool
+) -> None:
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.visual_gen import cuda_graph_runner as graphs
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+    workspace, ce = _workspace()
+    tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
+    tp._plan = None
+    sharder = TokenShardedSequenceSharder(tp)
+    capturing = False
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+
+    @contextmanager
+    def capture(*args: object, **kwargs: object) -> Iterator[None]:
+        nonlocal capturing
+        capturing = True
+        try:
+            yield
+        finally:
+            capturing = False
+
+    class Graph:
+        def replay(self) -> None:
+            ce.events.append("replay")
+
+        def reset(self) -> None:
+            pass
+
+    monkeypatch.setattr(ws, "_is_capturing", lambda: capturing)
+    monkeypatch.setattr(graphs, "nccl_window_graph_capture", capture)
+    monkeypatch.setattr(graphs, "make_weak_ref", lambda value: value)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 0))
+
+    class Block(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.numel() == 4:
+                with workspace.boundary(0):
+                    workspace.open(0, [])
+            return x + 1
+
+    model = torch.nn.Module()
+    model.sharder = sharder
+    model.blocks = torch.nn.ModuleList([Block()])
+    if blockwise:
+        runner = graphs.wrap_blocks_with_cuda_graphs(model, ["blocks"])["transformer.blocks.0"]
+        forward = model.blocks[0]
+    else:
+        runner = graphs.CUDAGraphRunner(graphs.CUDAGraphRunnerConfig(use_cuda_graph=True))
+        forward = runner.wrap(
+            model.blocks[0].forward,
+            replay_guard=sharder.graph_replay,
+            replay_use_counts=sharder.graph_ce_use_counts,
+            capture_guard=sharder.graph_capture,
+        )
+    runner.before_replay = lambda: ce.events.append("before replay")
+    forward(torch.ones(4))
+    before = workspace.ce_use_count
+    forward(torch.ones(4))
+    assert workspace.ce_use_count == before + 1
+    # Capture another key after CE capture, including its first replay.
+    forward(torch.ones(8))
+    before = workspace.ce_use_count
+    replays = workspace._replays
+    forward(torch.ones(8))
+    assert workspace.ce_use_count == before
+    assert workspace._replays == replays
+    assert sorted(runner._graph_requires_replay_guard.values()) == [False, True]
+    static = next(
+        values[0][0] for values in runner.static_inputs.values() if values[0][0].numel() == 8
+    )
+    error = torch.OutOfMemoryError("NCCL graph input copy failed")
+    original_copy = torch.Tensor.copy_
+
+    def copy(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if tensor is static:
+            raise error
+        return original_copy(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy)
+    with pytest.raises(torch.OutOfMemoryError) as caught:
+        forward(torch.ones(8))
+    assert caught.value is error
+    assert workspace.ce_use_count == before
+    assert workspace._restart_reason is None
+    runner.clear()
+    assert runner._graph_requires_replay_guard == {}
+    tp.close()
