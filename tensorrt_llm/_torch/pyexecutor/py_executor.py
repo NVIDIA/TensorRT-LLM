@@ -14808,9 +14808,11 @@ class PyExecutor:
             scheduled_batch.failed_requests = []
             # Every participant advances once per scheduling pass, including
             # empty passes. Phase rebinding resets the counter on every rank.
-            between_votes = (self._scheduler_failure_sync_tick %
-                             self._scheduler_failure_vote_every)
-            if between_votes:
+            if self._scheduler_failure_vote_every > 64:
+                if (self._scheduler_failure_sync_tick %
+                        self._scheduler_failure_vote_every):
+                    return
+            elif self._scheduler_failure_sync_tick % 64:
                 return
             active_ids = {req.py_request_id for req in self.active_requests}
             vote = (list(pending & active_ids),

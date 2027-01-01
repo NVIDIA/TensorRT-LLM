@@ -755,7 +755,8 @@ class RequestBroadcaster:
         else:
             with self.hang_detector.pause():
                 new_requests = self._broadcast_requests(new_requests)
-        return delivered + new_requests
+        # Without an announced delivery, the caller's own list, as the plain broadcast returns it.
+        return delivered + new_requests if delivered else new_requests
 
     def _single_round(self, prefer_cpu: bool) -> bool:
         """Whether the count probe + payload pair collapses into one collective.
