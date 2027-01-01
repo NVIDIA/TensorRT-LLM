@@ -47,9 +47,6 @@ _DISK_IO_SAMPLE_DEFAULTS: dict[str, int] = {
     "reserve_evicted_pages": 0,
     "reserve_deferred_pages": 0,
     "failed_pages": 0,
-    "onboarded_requests": 0,
-    "onboard_failures": 0,
-    "onboards_in_flight": 0,
 }
 
 _CALIB_PARAMS = SimpleNamespace(
@@ -164,7 +161,6 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
                 busy_time_ns=1_000_000_000,
                 reserve_deferred_pages=8,
                 pending_write_bytes=4 * GIB,
-                onboarded_requests=1,
             ),
             # t=8.0s & t=12.0s: two pure shortfall slow windows grow reserve_fraction to 0.12.
             _io_sample(
@@ -185,12 +181,26 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
             _io_sample(),
         ],
     )
+    drain_prior = getattr(manager, "_drain_disk_io_stats", None)
     prior_samples: list[SimpleNamespace] = []
     if drain_before_poll:
         prior_samples = list(manager.impl.get_and_reset_disk_io_stats.side_effect)
-        manager.impl.get_and_reset_disk_io_stats = Mock(
-            side_effect=[_io_sample() for _ in prior_samples]
-        )
+        if callable(drain_prior):
+            manager.impl.get_and_reset_disk_io_stats = Mock(
+                side_effect=[s for p in prior_samples for s in (p, _io_sample())]
+            )
+        else:
+            manager.impl.get_and_reset_disk_io_stats = Mock(
+                side_effect=[_io_sample() for _ in prior_samples]
+            )
+
+    def _run_prior_drain(idx: int) -> None:
+        if not drain_before_poll:
+            return
+        if callable(drain_prior):
+            drain_prior()
+        else:
+            manager._accumulate_disk_calib_sample(prior_samples[idx])
 
     # Below fast_interval_s (1.0s): no drain, no controller step, no setters.
     manager._poll_disk_calib_step()
@@ -199,10 +209,11 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
     manager.impl.set_disk_host_reserve_fraction.assert_not_called()
 
     # Cross slow interval (4.0s): fast MD shrinks onboard_share; slow Case 1 raises max_pending.
-    if drain_before_poll:
-        manager._accumulate_disk_calib_sample(prior_samples[0])
+    manager._iter_onboarded_requests = 1
+    _run_prior_drain(0)
     now[0] = 4.0
     manager._poll_disk_calib_step()
+    manager._iter_onboarded_requests = 0
     manager.impl.get_and_reset_disk_io_stats.assert_called_with(include_pool_stats=True)
     assert manager._disk_onboard_share == pytest.approx(0.35)
     assert manager._disk_evict_floor_fraction == pytest.approx(0.065)
@@ -211,14 +222,12 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setters(
     manager.impl.set_disk_host_reserve_fraction.assert_not_called()
 
     # Two pure shortfall slow windows trigger Case 3 reserve growth (0.10 -> 0.12).
-    if drain_before_poll:
-        manager._accumulate_disk_calib_sample(prior_samples[1])
+    _run_prior_drain(1)
     now[0] = 8.0
     manager._poll_disk_calib_step()
     manager.impl.set_disk_host_reserve_fraction.assert_not_called()
 
-    if drain_before_poll:
-        manager._accumulate_disk_calib_sample(prior_samples[2])
+    _run_prior_drain(2)
     now[0] = 12.0
     manager._poll_disk_calib_step()
     manager.impl.set_disk_host_reserve_fraction.assert_called_once()
