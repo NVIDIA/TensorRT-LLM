@@ -3635,8 +3635,8 @@ _V41_REQUANT_STEM_TAILS = (
 
 
 def _keeps_stored_weights() -> bool:
-    """Whether DeepSeek-V4.1 runs the checkpoint's stored weight values, with no copy re-encoded
-    at load (SM103)."""
+    """Whether DeepSeek-V4.1 runs the checkpoint's stored weight values, with no value-changing
+    re-encode at load (SM103)."""
     return get_sm_version() == 103
 
 

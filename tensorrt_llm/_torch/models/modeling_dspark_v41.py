@@ -115,15 +115,7 @@ _DRAFT_EXPERT_KEY = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.
 
 def _draft_experts_as_nvfp4(draft_moe_backend: str | None) -> bool:
     """Whether the draft's MXFP4 routed experts load as NVFP4 (an explicit MegaMoE draft)."""
-    if draft_moe_backend != "MEGAMOE_CUTEDSL":
-        return False
-    if _keeps_stored_weights():
-        raise ValueError(
-            "speculative_config.moe_backend MEGAMOE_CUTEDSL would re-encode the draft's MXFP4 "
-            "experts as NVFP4 at load; on SM103 pick a draft MoE backend that runs MXFP4 "
-            "(TRTLLM, MEGAMOE_DEEPGEMM)"
-        )
-    return True
+    return draft_moe_backend == "MEGAMOE_CUTEDSL"
 
 
 def _materialize(value) -> torch.Tensor:

@@ -1341,10 +1341,6 @@ def test_v41_sampled_batch_keeps_the_heads_greedy_proposals(monkeypatch, num_gen
 
 @pytest.mark.cpu_only
 def test_v41_explicit_draft_backend_preserves_nvfp4_conversion(monkeypatch):
-    from tensorrt_llm._torch.models import modeling_deepseekv41
-
-    # An SM100 host: SM103 refuses to re-encode the draft experts as NVFP4.
-    monkeypatch.setattr(modeling_deepseekv41, "get_sm_version", lambda: 100)
     monkeypatch.setattr(
         ModelConfig,
         "_get_safetensors_header_for_tensor",
