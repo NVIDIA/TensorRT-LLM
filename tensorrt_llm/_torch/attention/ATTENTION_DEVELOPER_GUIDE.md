@@ -537,14 +537,23 @@ enable this path. It is off by default.
 
 The view describes a generation step with one query per sequence.
 Each query attends to the same cached tokens as the last query of the full step.
-`TrtllmAttentionMetadata` reuses the block tables and KV lengths.
+Inside the block, use only the yielded object, and take the KV lengths from its prepared state.
+`TrtllmAttentionMetadata` changes only its request and token counts, and reuses the block tables
+and KV lengths. Its `seq_lens` and `kv_cache_params` still describe the full step.
 It restores the original metadata when the context manager exits.
 `FlashInferAttentionMetadata` prepares a separate decode plan over the same KV cache.
 
 Gemma 4 keeps all rows for context logits, speculative decoding, bidirectional masks,
-LoRA, attention DP, padded inputs, compiled forwards and CUDA graphs.
-Backends without this interface, including `TrtllmCoreMetadata`, keep all rows.
+LoRA, attention DP, padded inputs, compiled forwards and CUDA graphs. It also keeps all rows
+in the forwards that size the KV cache, because their memory peak must cover these steps.
+Each backend refuses more steps in its `can_present_last_rows()`.
+On TRTLLM, only the dense `TrtllmAttentionMetadata` supports the view. A sparse subclass must
+override the two methods to support it.
+Metadata without this interface, such as `TrtllmCoreMetadata` (metadata v2), keeps all rows.
 Decode kernels can round differently from prefill kernels.
+
+`context_last_rows_only` (section 3.2.2.2) is a different option. It is for a layer that writes
+K/V, and it keeps the number of rows.
 
 ### 3.2 KV-cache and decode-time semantics
 

@@ -419,8 +419,13 @@ class AttentionMetadata:
         """Yield metadata for one query per sequence over the full KV cache.
 
         Check ``can_present_last_rows()`` before entering the context manager.
-        Use this view only inside the block, after all layers that write K/V have run.
+        Use only the yielded object inside the block, after all layers that write K/V have run.
         Pass the last row of each sequence in batch order to layers that only read K/V.
+
+        The view has no context requests and one token per sequence. The KV lengths and block
+        tables are those of the full step. Take the KV lengths from the prepared state, because
+        ``seq_lens`` and ``kv_cache_params`` can still describe the full step. Do not nest the
+        block, and do not capture it in a CUDA graph.
 
         Raises:
             NotImplementedError: The backend does not support last-row queries.

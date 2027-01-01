@@ -2052,11 +2052,18 @@ class TrtllmAttentionMetadata(AttentionMetadata):
              self.max_num_sequences) = saved
 
     def can_present_last_rows(self) -> bool:
-        """Check that each generation request has one query and a supported cache layout."""
-        return (self.kv_cache_manager is not None and not self.is_cross
-                and not self.is_cuda_graph and self.beam_width == 1
-                and not self.use_spec_decoding and not self.enable_helix
-                and not self.locality_domain_enabled and
+        """Check that each generation request has one query and a supported cache layout.
+
+        Only the dense metadata supports the view. A subclass keeps state of its own for the step,
+        so it must override this method and ``presented_last_rows()`` to support the view.
+        """
+        return (type(self) is TrtllmAttentionMetadata
+                and self.kv_cache_manager is not None and not self.is_cross
+                and not self.has_cross_sub_metadata and not self.is_cuda_graph
+                and self.beam_width == 1 and not self.use_spec_decoding
+                and not self.enable_helix and not self.locality_domain_enabled
+                and not self.enable_flash_mla and self.fp4_mla_state is None
+                and not step_planning_fmha_lib_classes() and
                 self.num_tokens - self.num_ctx_tokens == self.num_generations)
 
     @contextlib.contextmanager
@@ -2065,6 +2072,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
         ``prepare()`` already includes the current step in the KV lengths and block tables.
         Only the counts and host metadata that distinguish context from generation change.
+        ``seq_lens``, ``seq_lens_cuda`` and ``kv_cache_params`` keep the values of the full step.
         """
         num_seqs = self.num_seqs
         saved = (self._num_contexts, self._num_generations,

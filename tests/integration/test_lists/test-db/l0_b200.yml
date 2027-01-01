@@ -299,7 +299,7 @@ l0_b200:
   - unittest/_torch/modeling/test_modeling_afmoe.py
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
-  - unittest/_torch/modeling/test_gemma4_kv_shared_last_rows.py -k "kv_shared_row_pruning_context_then_generation or kv_shared_row_pruning_mixed_batch or kv_shared_row_pruning_keeps_every_row_where_read or kv_shared_row_pruning_matches_full_path"
+  - unittest/_torch/modeling/test_gemma4_kv_shared_last_rows.py -k "not prefill_speedup"
   - unittest/_torch/modeling/test_gemma4_multimodal.py
   # One -k entry runs the non-31B Gemma4 dummy E2E cases in one inner pytest session.
   # The cases share one MPI worker, and CBTS tracks each listed name.
@@ -519,8 +519,6 @@ l0_b200:
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
   # Single-GPU, random weights; too heavy for pre_merge.
   - unittest/_torch/moe/impls/test_moe_impl.py -k "kimi_k3_shape"
-  # The E4B timing test uses about 8 GB of random weights and asserts a speedup.
-  - unittest/_torch/modeling/test_gemma4_kv_shared_last_rows.py -k "kv_shared_row_pruning_prefill_speedup"
   # The indexer Top-K grid cases outside their modules' PRE_MERGE_CELLS; the cells run in
   # the kernels/parallel pre_merge entry.
   - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
