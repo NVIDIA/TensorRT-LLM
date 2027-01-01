@@ -17,6 +17,7 @@ import functools
 import hashlib
 import math
 import os
+import struct
 import sys
 import weakref
 from collections import OrderedDict, defaultdict, deque
@@ -851,7 +852,12 @@ def _kept_generation_capacity(
 
 
 def _swa_endpoint_priority(
-    prompt_length: int, tokens_per_block: int, rewind_tokens: int, *, rewind_priority: int = 70
+    prompt_length: int,
+    tokens_per_block: int,
+    rewind_tokens: int,
+    *,
+    rewind_priority: int = 70,
+    decode_tokens: int = 0,
 ) -> Callable[[int, object], int]:
     """Assign page priorities around a fixed reusable prompt endpoint.
 
@@ -860,6 +866,8 @@ def _swa_endpoint_priority(
     Intermediate pages remain reusable until evicted.
     """
 
+    protected_end = prompt_length + decode_tokens
+
     def priority(ordinal: int, life_cycle: object) -> int:
         if not isinstance(life_cycle, AttnLifeCycle) or life_cycle.window_size is None:
             return 35
@@ -867,7 +875,7 @@ def _swa_endpoint_priority(
         block_start = ordinal * tokens_per_block
         if ordinal < life_cycle.num_sink_blocks:
             return 70
-        if block_start < prompt_length and block_start + tokens_per_block > first_protected_token:
+        if block_start < protected_end and block_start + tokens_per_block > first_protected_token:
             # The committed window's drop plan excludes the extra pages for rewind.
             if ordinal < (prompt_length + 1 - life_cycle.window_size) // tokens_per_block:
                 return rewind_priority
@@ -2210,6 +2218,29 @@ def _augment_tokens_with_mm_run_metadata(
     return result
 
 
+_NON_CONTENT_MM_DATA_KEYS = frozenset({"mrope_config"})
+
+
+def _unhashed_mm_request_hashes(req: LlmRequest, num_items: int) -> list[list[int]]:
+    """Mint and memoize per-request random 256-bit hashes for hashless multimodal items."""
+    cached = getattr(req, "py_unhashed_mm_hashes", None)
+    if cached is not None and len(cached) == num_items:
+        return cached
+    hashes = [list(struct.unpack(">8i", os.urandom(32))) for _ in range(num_items)]
+    setattr(req, "py_unhashed_mm_hashes", hashes)
+    return hashes
+
+
+def _has_unhashed_multimodal_content(req: LlmRequest) -> bool:
+    """Return True when ``req`` carries multimodal payloads without hash metadata."""
+    mm_data = getattr(req, "py_multimodal_data", None)
+    if isinstance(mm_data, dict):
+        return any(
+            key not in _NON_CONTENT_MM_DATA_KEYS and val is not None for key, val in mm_data.items()
+        )
+    return mm_data is not None
+
+
 def _augment_multimodal_tokens(
     vocab_size: Optional[int], tokens: Sequence[int], req: LlmRequest, start: int, end: int
 ) -> Sequence[TokenIdExt]:
@@ -2218,12 +2249,45 @@ def _augment_multimodal_tokens(
     chunk_end = end
     is_sliced = chunk_start != 0 or chunk_end != len(tokens)
 
-    if (
-        req.multimodal_hashes is None
-        or req.multimodal_positions is None
-        or req.multimodal_lengths is None
-    ):
+    mm_positions = req.multimodal_positions
+    mm_lengths = req.multimodal_lengths
+    if not mm_positions or not mm_lengths:
+        dp = getattr(req, "py_disaggregated_params", None)
+        if dp is not None:
+            dp_positions = getattr(dp, "multimodal_positions", None)
+            dp_lengths = getattr(dp, "multimodal_lengths", None)
+            if dp_positions and dp_lengths:
+                mm_positions = dp_positions
+                mm_lengths = dp_lengths
+
+    has_spans = (
+        mm_positions is not None
+        and mm_lengths is not None
+        and len(mm_positions) > 0
+        and len(mm_lengths) > 0
+    )
+    has_hashes = (
+        req.multimodal_hashes is not None
+        and has_spans
+        and len(req.multimodal_hashes) == len(mm_positions)
+    )
+
+    if not has_spans:
+        if _has_unhashed_multimodal_content(req) and chunk_start == 0 and chunk_end > 0:
+            chunk = tokens[chunk_start:chunk_end]
+            result: list[TokenIdExt] = chunk.tolist() if hasattr(chunk, "tolist") else list(chunk)
+            nonce = getattr(req, "py_unhashed_mm_root_nonce", None)
+            if nonce is None:
+                nonce = os.urandom(32)
+                setattr(req, "py_unhashed_mm_root_nonce", nonce)
+            result[0] = MmItemContext(nonce, None)
+            return result
         return tokens[chunk_start:chunk_end] if is_sliced else tokens
+
+    if has_hashes:
+        effective_hashes = req.multimodal_hashes
+    else:
+        effective_hashes = _unhashed_mm_request_hashes(req, len(mm_positions))
 
     # Reached only with block reuse on, since every caller gates on it, and
     # only for a multimodal request. Both augment helpers below mint synthetic
@@ -2248,7 +2312,7 @@ def _augment_multimodal_tokens(
         return _augment_tokens_with_mm_run_metadata(
             vocab_size,
             result,
-            req.multimodal_hashes,
+            effective_hashes,
             req.multimodal_uuids,
             run_metadata,
             chunk_start,
@@ -2258,10 +2322,10 @@ def _augment_multimodal_tokens(
     return _augment_tokens_with_contiguous_mm_metadata(
         vocab_size,
         result,
-        req.multimodal_hashes,
+        effective_hashes,
         req.multimodal_uuids,
-        req.multimodal_positions,
-        req.multimodal_lengths,
+        mm_positions,
+        mm_lengths,
         chunk_start,
         chunk_end,
     )
@@ -3028,6 +3092,7 @@ class _BlockOffsetPatch:
 
 
 class KVCacheManagerV2(BaseResourceManager):
+    _swa_protected_decode_tokens: int = 0
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
@@ -15982,6 +16047,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.tokens_per_block,
                 self._swa_endpoint_rewind,
                 rewind_priority=50 if self._prefix_windows is not None else 70,
+                decode_tokens=self._swa_protected_decode_tokens,
             )
         if custom_priority_callback is not None and not is_dummy:
             swa_priority = priority_kwargs.get("custom_priority_callback")

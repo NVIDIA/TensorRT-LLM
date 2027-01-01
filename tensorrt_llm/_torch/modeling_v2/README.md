@@ -354,6 +354,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | NVFP4 default on sm103 (TP4, TEP4 and DEP4, speculation off) | — |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
+| Step-5-Preview-NVFP4 (sm103) | NVFP4, images | — | — | Encoder cache and item scheduling are off pending validation of partial hits and per-item crop budgets. The tower is replicated without encoder DP. Breakable multimodal graphs are off because the decoder uses its own prefill capture path. |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode

@@ -125,3 +125,10 @@ Qwen/Qwen4-35B-A3B:
   - quant_algo: MIXED_PRECISION
     spec_dec_algo: MTP
     accuracy: 58.78
+stepfun-ai/Step-5-Preview-NVFP4:
+  # GB300 TEP4 MTP3, HF bc246cc, native BF16 KV. Zero-shot MMMU validation
+  # with 512 greedy output tokens and unmodified lm-eval scoring (394/900).
+  # 401 responses hit the length limit. The scorer guessed 143 unparsed
+  # answers with seed 42 and counted 38 as correct. Use for regression only.
+  - quant_algo: NVFP4
+    accuracy: 43.77777777777778

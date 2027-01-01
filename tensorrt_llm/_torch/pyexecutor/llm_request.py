@@ -2261,6 +2261,14 @@ def executor_request_to_llm_request(
             executor_request.multimodal_input.multimodal_run_positions)
         multimodal_run_lengths = (
             executor_request.multimodal_input.multimodal_run_lengths)
+    elif inputs.disaggregated_params is not None:
+        dp_positions = getattr(inputs.disaggregated_params,
+                               "multimodal_positions", None)
+        dp_lengths = getattr(inputs.disaggregated_params, "multimodal_lengths",
+                             None)
+        if dp_positions and dp_lengths:
+            multimodal_positions = list(dp_positions)
+            multimodal_lengths = list(dp_lengths)
 
     # Python multimodal data is the canonical source for mRoPE model inputs.
     # Preserve input-processor values and fill only missing entries when a

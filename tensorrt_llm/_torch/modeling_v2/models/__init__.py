@@ -26,3 +26,4 @@ from .mistral_large4 import routing as mistral_large4_routing  # noqa: F401
 from .nemotron_shortcut import routing as nemotron_shortcut_routing  # noqa: F401
 from .qwen3_5 import routing as qwen3_5_routing  # noqa: F401
 from .qwen4_exp import routing as qwen4_exp_routing  # noqa: F401
+from .step5 import routing as step5_routing  # noqa: F401

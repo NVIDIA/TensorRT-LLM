@@ -2109,9 +2109,27 @@ class BaseLLM:
                     raise ValueError(
                         "tokenizer is required to reset end_id if it is None, or you can explicitly specify the end_id for sampling_params"
                     )
-                sampling_params._setup(self.tokenizer,
-                                       self._config_eos_token_id,
-                                       self._generation_config)
+                config_eos = getattr(self, "_config_eos_token_id", None)
+                hf_cfg = getattr(self, "_hf_model_config", None)
+                text_cfg = (getattr(hf_cfg, "text_config", hf_cfg)
+                            if hf_cfg is not None else None)
+                include_config_eos = bool(
+                    hf_cfg is not None and
+                    (getattr(hf_cfg, "include_config_eos_in_stop_ids", False) or
+                     getattr(text_cfg, "include_config_eos_in_stop_ids", False)
+                     or (isinstance(text_cfg, Mapping) and text_cfg.get(
+                         "include_config_eos_in_stop_ids", False))))
+                if (include_config_eos and config_eos is None
+                        and text_cfg is not None):
+                    config_eos = (text_cfg.get("eos_token_id")
+                                  if isinstance(text_cfg, Mapping) else getattr(
+                                      text_cfg, "eos_token_id", None))
+                sampling_params._setup(
+                    self.tokenizer,
+                    config_eos,
+                    self._generation_config,
+                    include_config_eos=include_config_eos,
+                )
             elif (sampling_params.stop is not None
                   or sampling_params.bad is not None):
                 # An explicit end_id skips the end_id/pad_id/EOS defaults of

@@ -187,6 +187,11 @@ l0_gb300_multi_gpus:
   # MTP drafts, chunked prefill, block reuse; NVFP4 adds FP8 KV), gsm8k and 3k-30k-token pass keys.
   - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp4_low_latency_gsm8k_long_context TIMEOUT (60)
   - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_tp4_low_latency_gsm8k_long_context TIMEOUT (60)
+  # Step-5-Preview: tray layouts with BF16 K/V and 512-token chunked prefill.
+  - accuracy/modeling_v2/step5/step5_preview_nvfp4__sm_103__unified/test_accuracy.py::TestModelingV2Step5PreviewNvfp4Sm103Unified::test_gsm8k[tp4] TIMEOUT (60)
+  - accuracy/modeling_v2/step5/step5_preview_nvfp4__sm_103__unified/test_accuracy.py::TestModelingV2Step5PreviewNvfp4Sm103Unified::test_gsm8k[tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/step5/step5_preview_nvfp4__sm_103__unified/test_accuracy.py::TestModelingV2Step5PreviewNvfp4Sm103Unified::test_gsm8k[dep4] TIMEOUT (60)
+  - accuracy/modeling_v2/step5/step5_preview_nvfp4__sm_103__unified/test_accuracy.py::TestModelingV2Step5PreviewNvfp4Sm103Unified::test_gsm8k_chunked_prefill[dep4] TIMEOUT (60)
   # Covers the GPU cases of tests/unittest/_torch/attention/ on GB300, kernels/ and
   # multi_gpu/ included; its cpu_only cases run on CPU (l0_cpu). The GPU cases of
   # kernels/parallel_hw_agnostic/ run here too, although l0_b200 and l0_b300 ignore that

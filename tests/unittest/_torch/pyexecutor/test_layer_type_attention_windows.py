@@ -275,3 +275,33 @@ def test_draft_manager_skips_derivation(monkeypatch):
     _run_create_kv_cache_manager(monkeypatch, manager_cls, kv_cache_config, is_draft=True)
 
     assert captured["kv_cache_config"].max_attention_window is None
+
+
+def test_composite_config_derives_windows_and_spec_layer_windows():
+    """Composite configs expose decoder windows under text_config and honor mtp_layer_types."""
+    from types import SimpleNamespace
+
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    text = PretrainedConfig(
+        num_hidden_layers=4,
+        layer_types=["sliding_attention"] * 3 + ["full_attention"],
+        mtp_layer_types=["sliding_attention", "full_attention"],
+        sliding_window=512,
+    )
+    composite = PretrainedConfig(text_config=text)
+    model_config = SimpleNamespace(pretrained_config=composite)
+    windows = util._derive_v2_layer_type_attention_windows(
+        KvCacheConfig(), util.KVCacheManagerV2, model_config, 9216
+    )
+    assert windows == [512, 512, 512, 9216]
+    spec = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)
+    spec.num_nextn_predict_layers = 2
+    spec_windows = util._derive_spec_layer_attention_windows(
+        util._kv_cache_text_config(composite),
+        spec,
+        9216,
+    )
+    assert spec_windows == [512, 9216]

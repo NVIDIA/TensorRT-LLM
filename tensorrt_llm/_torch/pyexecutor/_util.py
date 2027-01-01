@@ -368,6 +368,15 @@ def _validate_v2_mamba_block_reuse_without_rebalance(
             "yet model retained recurrent-state snapshots.")
 
 
+def _kv_cache_text_config(config):
+    """The decoder config the KV cache is laid out from."""
+    if getattr(config, "num_hidden_layers", None) is None:
+        text_config = getattr(config, "text_config", None)
+        if text_config is not None:
+            return text_config
+    return config
+
+
 def _require_kda_2fp4_support(
         manager_cls: type | None) -> Callable[..., dict[str, bool]]:
     """Return the manager's replay option resolver or reject unsupported 2FP4 replay."""
@@ -1070,6 +1079,37 @@ def _derive_layer_type_attention_windows(
     return resolved
 
 
+def _derive_spec_layer_attention_windows(
+    config: object,
+    spec_config: object,
+    max_seq_len: int,
+) -> List[int]:
+    """Per-layer attention windows for speculative layers appended to a V2 manager.
+
+    Respects `config.mtp_layer_types` + `config.sliding_window` when declared
+    (e.g., Step-5 MTP layers are `sliding_attention` with window 512, so Layer 92
+    lands in the SWA-512 pool group rather than inflating the full-attention
+    pool). Falls back to `max_seq_len` for models that do not declare MTP layer
+    types.
+    """
+    num_spec_layers = get_num_spec_layers(spec_config)
+    if num_spec_layers <= 0:
+        return []
+    mtp_layer_types = getattr(config, "mtp_layer_types", None)
+    sliding_window = getattr(config, "sliding_window", None)
+    windows: List[int] = []
+    for idx in range(num_spec_layers):
+        layer_type = (mtp_layer_types[idx]
+                      if isinstance(mtp_layer_types, (list, tuple))
+                      and idx < len(mtp_layer_types) else None)
+        if (layer_type is not None and _is_sliding_attention_layer(layer_type)
+                and isinstance(sliding_window, int) and sliding_window > 0):
+            windows.append(min(int(max_seq_len), int(sliding_window)))
+        else:
+            windows.append(int(max_seq_len))
+    return windows
+
+
 def _derive_v2_layer_type_attention_windows(
     kv_cache_config: KvCacheConfig,
     kv_cache_manager_cls: type,
@@ -1099,7 +1139,7 @@ def _derive_v2_layer_type_attention_windows(
     if not (isinstance(kv_cache_manager_cls, type)
             and issubclass(kv_cache_manager_cls, KVCacheManagerV2)):
         return None
-    config = model_config.pretrained_config
+    config = _kv_cache_text_config(model_config.pretrained_config)
     layer_specs = _get_kv_cache_layer_specs(model_config)
     if layer_specs and any(spec.attention_window is not None
                            for spec in layer_specs):
@@ -1179,7 +1219,7 @@ def _get_num_pool_groups_for_estimation(
     Hybrid recurrent/attention models also retain their distinct layer types
     when automatic window derivation does not apply.
     """
-    config = model_config.pretrained_config
+    config = _kv_cache_text_config(model_config.pretrained_config)
     attention_windows = kv_cache_config.max_attention_window
     if attention_windows is None and _has_variable_kv_cache_geometry(
             model_config):
@@ -1731,11 +1771,18 @@ class KvCacheCreator:
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
                 # Cost the manager with the per-layer windows
-                # `_create_kv_cache_manager` builds it with, so the budget
-                # split between the target and draft managers matches their
-                # pools. The draft manager never derives (see there).
+                # `_create_kv_cache_manager` builds it with, including appended
+                # unified speculative layers, so static cost sizing matches the
+                # manager's actual pool groups. The draft manager never derives.
+                cost_windows = derived_windows
+                if self._speculative_config is not None:
+                    cost_windows = derived_windows + _derive_spec_layer_attention_windows(
+                        _kv_cache_text_config(model_config.pretrained_config),
+                        self._speculative_config,
+                        self._max_seq_len,
+                    )
                 kv_cache_config = kv_cache_config.model_copy(
-                    update={"max_attention_window": derived_windows})
+                    update={"max_attention_window": cost_windows})
         model = (self._model_engine.model
                  if not is_draft and self._model_engine is not None else None)
         cost = CacheCost.from_raw(
@@ -5591,6 +5638,7 @@ def _create_kv_cache_manager(
         config = model_engine.model.model_config.pretrained_config
         quant_config = model_engine.model.model_config.quant_config
         _model_config = model_engine.model.model_config
+    config = _kv_cache_text_config(config)
 
     if dtype is None:
         dtype = model_engine.model.config.torch_dtype
@@ -5651,11 +5699,11 @@ def _create_kv_cache_manager(
         if layer_mask is None and spec_config is not None:
             # `get_pp_layers` appends the one-model speculative layers after
             # the decoder layers when they share this manager, and V2 resolves
-            # each layer's window by global layer id: give them the full
-            # context the single-window default gave them instead of wrapping
-            # them onto the decoder pattern.
-            derived_windows = derived_windows + [int(
-                max_seq_len)] * get_num_spec_layers(spec_config)
+            # each layer's window by global layer id: honor `mtp_layer_types`
+            # (sliding vs full) instead of wrapping onto the decoder pattern or
+            # forcing sliding MTP layers into the full-attention pool.
+            derived_windows = derived_windows + _derive_spec_layer_attention_windows(
+                config, spec_config, max_seq_len)
         assert uses_vswa_kv_cache_layout(derived_windows), (
             "derived per-layer windows must select a VSWA layout; a non-VSWA "
             "vector would reshape the single pool instead of splitting it")

@@ -1364,6 +1364,23 @@ def load_pretrained_config(model_name_or_path: str,
                                  config_dict["quantization_config"])
         model_config = transformers.ApertusConfig.from_dict(text_dict)
         model_config.architectures = ["Apertus1p5ForConditionalGeneration"]
+    elif model_type == "step5_vl":
+        # Step-5 ships no configuration class; keep the published composite and
+        # its architecture names, which modeling_v2 routes on.
+        from tensorrt_llm._torch.configs import Step5Config
+        text_dict = dict(config_dict.get("text_config") or {})
+        resolved_dtype = _resolve_composite_torch_dtype(config_dict, text_dict)
+        model_config = Step5Config.from_dict(config_dict)
+        model_config.architectures = list(architectures
+                                          or ["Step5ForConditionalGeneration"])
+        model_config.text_config.architectures = list(
+            text_dict.get("architectures") or ["Step5ForCausalLM"])
+        model_config.text_config.torch_dtype = resolved_dtype
+        model_config.torch_dtype = resolved_dtype
+    elif model_type == "step5":
+        from tensorrt_llm._torch.configs import Step5TextConfig
+        model_config = Step5TextConfig.from_dict(config_dict)
+        model_config.architectures = list(architectures or ["Step5ForCausalLM"])
     elif model_type in ("deepseek_v41", "deepseek_v41_text"):
         # Preserve the composite config and propagate its dtype to the text tower.
         # Vision checkpoints use the internal ConditionalGeneration dispatch alias.
