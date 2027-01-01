@@ -134,6 +134,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication.pull_combine import (
     PullCombineRegions,
     PullCombineSync,
 )
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import CtxDecoderHoldPolicy, RuntimeHooks
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
@@ -1118,9 +1119,13 @@ class ModelingV2Core(DecoderModel):
     def _build_a2a(self) -> MoeA2AWorkspace:
         """The experts' all-to-all workspace shared by every layer, sized for the step's token budget, with the EP2 pull
         combine and the tiled dispatch; collective, built once in `post_load`."""
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import _TIMEOUT_PROXY
+
         m = self.mapping
         h, k = self.cfg.hidden_size, self.cfg.num_experts_per_tok
         rows = self._a2a_rows
+        # The all-to-all waits on NVLinkOneSided's process-wide budget; registering it applies the engine's timeouts.
+        register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
         a2a = moe_a2a_workspace(
             m,
             rows,

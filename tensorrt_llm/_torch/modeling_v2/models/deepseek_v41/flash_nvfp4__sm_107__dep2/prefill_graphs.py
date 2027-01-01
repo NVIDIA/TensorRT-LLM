@@ -16,6 +16,7 @@ import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.configs.deepseek_v41 import decoder_pass_buckets
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import moe_comm_serving_timeouts
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
@@ -247,21 +248,22 @@ class _PassGraph:
                 torch.cuda.empty_cache()
                 _capture.forks = True
                 _capture.any_size = self.forks_any_size
-                for bucket in reversed(
-                    self.buckets
-                ):  # largest first, so the smaller captures reuse the pool
-                    graph = BreakableCUDAGraph()
-                    # thread-local: other threads (KV transfer, offload) may launch work
-                    with BreakableCUDAGraphCapture(
-                        graph,
-                        pool=self._pool,
-                        stream=self._stream,
-                        capture_error_mode="thread_local",
-                    ):
-                        outputs = self._run_bucket(bucket)
-                    self._graphs[bucket] = _Captured(
-                        graph, tuple(make_weak_ref(t) for t in outputs)
-                    )
+                # replays keep the MoE communication timeouts they were captured with
+                with moe_comm_serving_timeouts():
+                    # largest first, so the smaller captures reuse the pool
+                    for bucket in reversed(self.buckets):
+                        graph = BreakableCUDAGraph()
+                        # thread-local: other threads (KV transfer, offload) may launch work
+                        with BreakableCUDAGraphCapture(
+                            graph,
+                            pool=self._pool,
+                            stream=self._stream,
+                            capture_error_mode="thread_local",
+                        ):
+                            outputs = self._run_bucket(bucket)
+                        self._graphs[bucket] = _Captured(
+                            graph, tuple(make_weak_ref(t) for t in outputs)
+                        )
         except BaseException:
             self.reset(release_nccl_window_owners=False, abandon_nccl_window_owners=True)
             raise
