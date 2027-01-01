@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1 multi-rank launch paths, timeouts and peer memory requirements."""
 
@@ -141,6 +141,7 @@ def test_moe_a2a_worker_adds_modeling_v2_root_for_fp4_helpers():
         (8, 4, "NVIDIA B300 SXM6 AC", False, True),
         (32, 8, "NVIDIA B300 SXM6 AC", False, True),
         (8, 8, "NVIDIA B300 SXM6 AC", False, False),
+        (8, 8, "NVIDIA B300 SXM6 AC", True, False),
         (8, 4, "NVIDIA GB300", True, False),
         (32, 4, "NVIDIA GB300", True, False),
     ],
@@ -188,6 +189,30 @@ def test_accuracy_worker_placement(monkeypatch, tmp_path, world, local, gpu, fab
         else:
             assert kwargs["disable_mm_encoder"] is True
     create_session.assert_called_once_with(world)
+    session.submit_sync.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "second_domain,skip",
+    [((b"rack-a", 0), False), ((b"rack-b", 0), True), ((b"rack-a", 1), True)],
+)
+def test_cross_host_b300_fabric_domains(monkeypatch, second_domain, skip):
+    from defs.accuracy.modeling_v2._peer_memory import skip_unsupported_peer_placement
+
+    from tensorrt_llm.executor import mpi_session, utils
+
+    # Each host supports fabric handles, even when its NVLink domain is local.
+    workers = [((host, host), "NVIDIA B300 SXM6 AC", True) for host in ("a", "b") for _ in range(4)]
+    session = Mock()
+    session.submit_sync.side_effect = [workers, [(b"rack-a", 0)] * 4 + [second_domain] * 4]
+    monkeypatch.setattr(utils, "get_spawn_proxy_process_env", lambda: True)
+    monkeypatch.setattr(mpi_session, "get_mpi_world_size", lambda: 8)
+    monkeypatch.setattr(utils, "create_mpi_comm_session", lambda world: session)
+    if skip:
+        with pytest.raises(pytest.skip.Exception, match="NVLink domains"):
+            skip_unsupported_peer_placement(8, "DeepSeek-V4.1")
+    else:
+        skip_unsupported_peer_placement(8, "DeepSeek-V4.1")
 
 
 @pytest.mark.parametrize(

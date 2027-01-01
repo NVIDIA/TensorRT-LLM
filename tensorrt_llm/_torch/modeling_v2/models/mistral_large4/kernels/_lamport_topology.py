@@ -1,8 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Cross-host peer memory requirements of the Mistral Large 4 Lamport kernels."""
-
-import ctypes
 
 import pynvml
 import torch
@@ -11,29 +9,13 @@ import torch.distributed._symmetric_memory as symm_mem
 from cuda.bindings import driver as cuda
 
 from tensorrt_llm._torch.distributed import peer_buffers
-from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm._utils import CUASSERT
-from tensorrt_llm.profiler import pynvml_context
 
 _FABRIC = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
 _REQUIREMENT = (
     "Mistral Large 4 Lamport requires all TP ranks on one host or in one multi-node "
     "NVLink domain with working IMEX"
 )
-
-
-def _fabric_domain(device: int) -> tuple[bytes, int]:
-    with pynvml_context():
-        gpu = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(device))
-        info = pynvml.c_nvmlGpuFabricInfo_v2_t()
-        pynvml.nvmlDeviceGetGpuFabricInfoV(gpu, ctypes.byref(info))
-    if (
-        info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED
-        or info.status != pynvml.NVML_SUCCESS
-        or not any(info.clusterUuid)
-    ):
-        raise RuntimeError(f"NVLink fabric is not ready (state={info.state}, status={info.status})")
-    return bytes(info.clusterUuid), info.cliqueId
 
 
 def _export_fabric_handle(buffer: torch.Tensor) -> bytes:
@@ -68,7 +50,7 @@ def check_lamport_topology(buffer: torch.Tensor, world: int) -> None:
     domain = backend = handle = error = None
     try:
         backend = symm_mem.get_backend(buffer.device)
-        domain = _fabric_domain(buffer.get_device())
+        domain = peer_buffers.fabric_domain(buffer.get_device())
         if backend == "CUDA":
             handle = _export_fabric_handle(buffer)
     except (pynvml.NVMLError, RuntimeError) as exc:
