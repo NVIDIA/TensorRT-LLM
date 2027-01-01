@@ -119,6 +119,23 @@ def test_dispatch_falls_back_to_torch():
     _assert_bitwise(dispatch.ordered_top_k(logits, 16), torch.topk(logits, 16, dim=-1))
 
 
+def test_strided_pairs_fall_back_to_torch(monkeypatch):
+    """Strided pair rows take ``torch.topk``: the merge kernel reads a compact layout."""
+    top_k, pairs = 16, 64
+    merge = mock.Mock(wraps=kernel.merge_ordered_top_k)
+    monkeypatch.setattr(kernel, "merge_ordered_top_k", merge)
+    gathered = _logits("ties", 2 * ROWS, 2 * pairs, torch.float32)
+    gathered[..., 0::2] = torch.arange(pairs, device="cuda")
+    strided = gathered[::2]
+    # Only the strides make the kernel refuse these rows.
+    assert kernel.supports_pairs(strided.contiguous(), top_k)
+    assert not kernel.supports_pairs(strided, top_k)
+    values, selected = torch.topk(strided[..., 1::2], top_k, dim=-1)
+    ids = strided[..., 0::2].gather(-1, selected).long()
+    _assert_bitwise(dispatch.merge_top_k_pairs(strided, top_k), (values, ids))
+    merge.assert_not_called()
+
+
 def test_row_limit():
     """The kernel takes ``MAX_ROWS`` rows, and one more row takes ``torch.topk``."""
     top_k = 2
