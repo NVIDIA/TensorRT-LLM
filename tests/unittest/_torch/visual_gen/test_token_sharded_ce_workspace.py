@@ -1545,7 +1545,8 @@ def test_graph_guard_counts_only_captured_ce_work(
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
 
     workspace, ce = _workspace()
-    tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
+    tp, state = _tp_with_workspace(monkeypatch, "gather", workspace)
+    state.transport = None
     tp._plan = None
     sharder = TokenShardedSequenceSharder(tp)
     capturing = False
@@ -1581,6 +1582,7 @@ def test_graph_guard_counts_only_captured_ce_work(
     class Block(torch.nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             if x.numel() == 4:
+                state.transport = workspace
                 with workspace.boundary(0):
                     workspace.open(0, [])
             return x + 1
@@ -1600,18 +1602,20 @@ def test_graph_guard_counts_only_captured_ce_work(
             capture_guard=sharder.graph_capture,
         )
     runner.before_replay = lambda: ce.events.append("before replay")
+    forward(torch.ones(8))
+    assert state.transport is None
     forward(torch.ones(4))
     before = workspace.ce_use_count
     forward(torch.ones(4))
     assert workspace.ce_use_count == before + 1
-    # Capture another key after CE capture, including its first replay.
-    forward(torch.ones(8))
     before = workspace.ce_use_count
     replays = workspace._replays
     forward(torch.ones(8))
+    forward(torch.ones(12))
+    forward(torch.ones(12))
     assert workspace.ce_use_count == before
     assert workspace._replays == replays
-    assert sorted(runner._graph_requires_replay_guard.values()) == [False, True]
+    assert sorted(runner._graph_requires_replay_guard.values()) == [False, False, True]
     static = next(
         values[0][0] for values in runner.static_inputs.values() if values[0][0].numel() == 8
     )

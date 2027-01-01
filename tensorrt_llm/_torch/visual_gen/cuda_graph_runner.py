@@ -391,11 +391,10 @@ class CUDAGraphRunner:
             self._record_ce_capture(key, ce_before)
             if self._replay_use_counts is not None:
                 replay_after = self._replay_use_counts()
-                if replay_after:
-                    self._graph_requires_replay_guard[key] = any(
-                        count > replay_before.get(workspace, 0)
-                        for workspace, count in replay_after.items()
-                    )
+                self._graph_requires_replay_guard[key] = any(
+                    count > replay_before.get(workspace, 0)
+                    for workspace, count in replay_after.items()
+                )
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
