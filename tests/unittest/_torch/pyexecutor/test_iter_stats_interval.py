@@ -496,8 +496,8 @@ def test_queue_snapshot_leaves_kv_iteration_stats_to_measured_records():
     fake._take_scheduling_counters.assert_called_once()
 
 
-def test_v2_report_folds_secondary_draft_disk_page_stats():
-    """V2 reports fold secondary draft and cross page counters without affecting V1 dict reports."""
+def test_v2_report_folds_secondary_draft_disk_page_stats() -> None:
+    """V2 reports fold secondary draft and cross disk page stats into the primary report."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
         DiskIoIterationStats,

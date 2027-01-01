@@ -1791,8 +1791,8 @@ class PrometheusExposure:
                             ifb_stats["numDeferredGenReceives"],
                             labels=rank_labels)
 
-    def _log_disk_io_stats(self, disk_io: Mapping,
-                           rank_labels: Dict[str, str]) -> None:
+    def _log_disk_io_stats(self, disk_io: Mapping[str, int | float],
+                           rank_labels: dict[str, str]) -> None:
         """Log one rank's KV cache disk tier counters and gauges."""
         for key, counter in self._disk_io_counters:
             value = disk_io.get(key, 0)

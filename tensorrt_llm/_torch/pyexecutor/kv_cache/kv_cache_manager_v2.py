@@ -13300,12 +13300,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _current_disk_retained_copies(self) -> int:
         """Total retained disk copies across all configured disk levels."""
-        cache_tiers = getattr(self.impl, "cache_tier_list", ())
         total = 0
-        for level, tier in enumerate(cache_tiers):
+        for level, tier in enumerate(self.impl.cache_tier_list):
             if tier == CacheTier.DISK:
                 total += sum(
-                    int(getattr(stat, "retained_copies", 0))
+                    int(stat.retained_copies)
                     for stat in self._get_storage_statistics(CacheLevel(level))
                 )
         return total
@@ -13318,7 +13317,7 @@ class KVCacheManagerV2(BaseResourceManager):
         assert stats is not None
         return stats
 
-    def drain_secondary_disk_page_stats(self) -> Optional[DiskIoIterationStats]:
+    def drain_secondary_disk_page_stats(self) -> DiskIoIterationStats | None:
         """Drain manager-local disk page stats without touching process-wide DiskIoPool counters."""
         if not self._disk_tier_enabled:
             return None

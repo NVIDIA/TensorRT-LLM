@@ -23,9 +23,11 @@ from prometheus_client import REGISTRY
 
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
+    DISK_IO_GAUGE_FIELDS,
     DiskIoIterationStats,
     KVCacheV2IterationStatsReport,
     append_kv_cache_iteration_stats,
+    serialize_disk_io_iteration_stats,
 )
 from tensorrt_llm.bindings.executor import IterationStats
 from tensorrt_llm.logger import logger
@@ -1379,7 +1381,7 @@ class TestLogIterationStatsKvCacheIteration:
             {**collector.labels, "dp_rank": "0", "cache_level": "", "cache_tier": "connector"},
         )
 
-    def test_disk_io_metrics_accumulation_and_gauges(self):
+    def test_disk_io_metrics_accumulation_and_gauges(self) -> None:
         """IterDiskIo counters accumulate and gauges refresh on sampled dp_rank=0 records."""
         collector = _make_kv_iter_collector()
         disk_io_r0 = DiskIoIterationStats(
@@ -1464,6 +1466,25 @@ class TestLogIterationStatsKvCacheIteration:
         assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=0) == 0
         assert _get_gauge_value(collector, "kv_cache_disk_retained_copies", dp_rank=0) == 12
         assert _get_gauge_value(collector, "kv_cache_disk_onboards_in_flight", dp_rank=0) == 0
+
+    def test_disk_io_collector_keys_partition_serialized_fields(self) -> None:
+        """Collector counter, gauge, and special keys partition serialized iterDiskIo fields."""
+        collector = _make_kv_iter_collector()
+        serialized_keys = set(serialize_disk_io_iteration_stats(DiskIoIterationStats()))
+        counter_keys = {key for key, _ in collector._disk_io_counters}
+        gauge_keys = {key for key, _ in collector._disk_io_gauges}
+        special_keys = {"busyTimeMs", "onboardWaitMs"}
+
+        assert counter_keys.isdisjoint(gauge_keys)
+        assert counter_keys.isdisjoint(special_keys)
+        assert gauge_keys.isdisjoint(special_keys)
+        assert counter_keys | gauge_keys | special_keys == serialized_keys
+
+        expected_gauge_keys = {
+            name.split("_")[0] + "".join(part.capitalize() for part in name.split("_")[1:])
+            for name in DISK_IO_GAUGE_FIELDS
+        }
+        assert gauge_keys == expected_gauge_keys
 
     def test_connector_cached_tokens_logged_as_connector_tier(self):
         collector = _make_kv_iter_collector()

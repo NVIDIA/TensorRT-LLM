@@ -160,7 +160,10 @@ class KVCacheV2SsmLifeCycleIterationStats:
 
 @dataclass(slots=True)
 class DiskIoIterationStats:
-    """Disk tier I/O, host-reserve, and context-onboarding stats for one iteration."""
+    """Disk tier I/O, host-reserve, and context-onboarding stats collected since the last drain.
+
+    Delta fields accumulate across drains; fields in ``DISK_IO_GAUGE_FIELDS`` hold the latest value.
+    """
 
     read_bytes: int = 0
     write_bytes: int = 0
@@ -268,6 +271,16 @@ DISK_IO_GAUGE_FIELDS: frozenset[str] = frozenset(
         "onboards_in_flight",
     }
 )
+
+
+def fold_secondary_disk_page_stats(
+    target: DiskIoIterationStats, secondary: DiskIoIterationStats
+) -> None:
+    """Add a secondary manager's local disk page counters into the primary report."""
+    target.reserve_evicted_pages += secondary.reserve_evicted_pages
+    target.reserve_deferred_pages += secondary.reserve_deferred_pages
+    target.failed_pages += secondary.failed_pages
+    target.retained_copies += secondary.retained_copies
 
 
 def serialize_disk_io_iteration_stats(
