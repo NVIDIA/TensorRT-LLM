@@ -2261,7 +2261,7 @@ def test_disk_tier_disables_bypass_on_lockstep_ranks(
         Distributed,
         "get",
         mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
-            staticmethod(lambda _mapping: dist)
+            staticmethod(lambda mapping: dist)
         ),
     )
     with patch.object(kv_cache_v2_module.logger, "warning_once") as warning_once:
