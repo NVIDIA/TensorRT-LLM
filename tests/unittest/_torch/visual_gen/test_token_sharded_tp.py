@@ -917,6 +917,11 @@ def test_mixed_ce_schedule_probes_explicit_modes_before_first_forward(
 ) -> None:
     monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, value, group: out.__setitem__(slice(None), [value] * len(out)),
+    )
     rs, _, _ = _fake_rs_module(monkeypatch, probe_ok=probe_ok)
     gather, _, _ = _fake_ce_module(monkeypatch, probe_ok=probe_ok)
     modes = dict(gather_mode=gather_mode, reduce_scatter_mode=reduce_scatter_mode)
@@ -1857,13 +1862,21 @@ def test_model_config_defaults_keep_nccl_and_unaligned_rows(monkeypatch):
     assert tp.row_align == 1
 
 
-@pytest.mark.parametrize("eligible,supported", [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "eligible,supported,peer_supported",
+    [(False, True, True), (True, False, False), (True, True, True), (True, True, False)],
+)
 def test_auto_startup_drops_alignment_without_ce(
-    monkeypatch: pytest.MonkeyPatch, eligible: bool, supported: bool
+    monkeypatch: pytest.MonkeyPatch, eligible: bool, supported: bool, peer_supported: bool
 ) -> None:
     monkeypatch.setattr(token_sharded_tp.dist, "get_world_size", lambda group: 4)
     monkeypatch.setattr(token_sharded_tp.dist, "get_rank", lambda group=None: 0)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: supported)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, value, group: out.__setitem__(slice(None), [value, peer_supported] * 2),
+    )
     cfg = SimpleNamespace(
         visual_gen_mapping=SimpleNamespace(
             tp_group_pg=_FAKE_GROUP, tp_rank=0, tp_control_group=object()
@@ -1875,7 +1888,7 @@ def test_auto_startup_drops_alignment_without_ce(
     if eligible:
         tp.note_consumer(_as_tp(_fp8_block_linear(), TensorParallelMode.COLUMN))
     TokenShardedSequenceSharder.prepare_copy_engines([TokenShardedSequenceSharder(tp)])
-    active = eligible and supported
+    active = eligible and supported and peer_supported
     assert tp.gather_mode == ("auto" if active else "nccl")
     assert tp.row_align == (64 if active else 1)
     monkeypatch.setattr(tp, "_check_rank_agreement", lambda batch, seq: None)
