@@ -17,7 +17,7 @@
 import queue
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import msgpack
 import numpy as np
@@ -619,11 +619,23 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
     else:
         now[0] = 11.0
     transceiver = _gen_transceiver(session)
-    for _ in range(2):
+    dealer = session._receiver._get_or_connect_dealer.return_value
+    # Publication can still hold the lock when cancellation starts.
+    with patch.object(session, "_publication_lock") as busy:
+        busy.acquire.return_value = False
         assert transceiver.check_gen_transfer_status(0) == ([], [], [])
-    session._receiver._get_or_connect_dealer.return_value.send.assert_called_once_with(
-        _cancel(routing=True)
-    )
+        busy.acquire.assert_called_once_with(blocking=False)
+        dealer.try_send.assert_not_called()
+        assert not session.close()
+
+    dealer.try_send.side_effect = [False, True]
+    for attempt in range(3):
+        assert transceiver.check_gen_transfer_status(0) == ([], [], [])
+        assert dealer.try_send.call_count == min(attempt + 1, 2)
+        assert not session.resources_drained()
+        assert not session.close()
+    dealer.send.assert_not_called()
+    dealer.try_send.assert_called_with(_cancel(routing=True))
     assert transceiver._recv_sessions == {401: session}
     assert not session.resources_drained()
     for rank in (0, 1, 2, 3):

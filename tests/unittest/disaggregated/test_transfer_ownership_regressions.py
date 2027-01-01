@@ -26,6 +26,7 @@ from unittest.mock import DEFAULT, Mock
 import numpy as np
 import pytest
 import torch
+import zmq
 from profiler_test_utils import capture_cpu_event_names, mock_kv_transport, select_kv
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
@@ -154,8 +155,11 @@ class _ReceiverProbe:
         task.expected_transfers = 2
         self._session.mark_transferring(task.slice_id, writer_cohort={0, 1})
 
-    def send_cancel_to_senders(self, _unique_rid: int, _sender_endpoints: set[str]) -> None:
+    def send_cancel_to_senders(
+        self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
+    ) -> set[str]:
         self.cancel_count += 1
+        return set(sender_endpoints)
 
     def clear_session(self, _unique_rid: int) -> None:
         self.clear_count += 1
@@ -3787,7 +3791,9 @@ def test_cancelled_receive_drains_after_no_session_reply_and_sibling_result(monk
     )
     sender._add_req_info(rid, 0, info)
     receiver.send_cancel_to_senders = Mock(
-        side_effect=lambda *_: sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"131"])
+        side_effect=lambda *_, nonblocking: sender._handle_cancel_session(
+            [MessageType.CANCEL_SESSION, b"131"]
+        )
     )
 
     assert not gen.cancel_request(request)
@@ -3922,6 +3928,78 @@ def _drive_sync_receive_of(
     monkeypatch.setattr(session, "close", counted_close)
     transceiver.request_and_receive_sync(request)
     return closes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("trigger", ["timeout", "cancel"])
+def test_sync_aux_wait_preserves_destination_under_backpressure(
+    trigger: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A local timeout or cancellation cannot retire an outstanding AUX writer."""
+    monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
+    rid = 143
+    aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    receiver, session, gen, request = _two_writer_receive_failed_by_one(
+        rid, 0.0025, first_result=False, aux_buffer=aux
+    )
+    for rank in (3, 4):
+        session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(3, AgentResult.SUCCESS)
+
+    def dealer() -> ZMQMessenger:
+        messenger = object.__new__(ZMQMessenger)
+        messenger._mode = "DEALER"
+        messenger._socket = Mock()
+        return messenger
+
+    ready, full = dealer(), dealer()
+    full._socket.send_multipart.side_effect = [zmq.Again(), None]
+    receiver._dealers = {"ready": ready, "full": full}
+    session._sender_endpoints.update(receiver._dealers)
+    now = 0.0
+
+    def advance(delay: float) -> None:
+        nonlocal now
+        assert 0 < delay <= 0.0025 - now
+        now += delay
+        if trigger == "cancel":
+            assert session.cancel()
+
+    monkeypatch.setattr(transfer_mod, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    assert session.wait_complete(blocking=False) is None
+    closes = _drive_sync_receive_of(gen, session, request, monkeypatch)
+    assert session.timed_out is (trigger == "timeout")
+    if trigger == "timeout":
+        assert now == pytest.approx(0.0025)
+        assert request.py_kv_transfer_timed_out
+    else:
+        assert now < 0.0025
+    assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert session._cancelled_sender_endpoints == {"ready"}
+    assert not closes and not session.close()
+    assert not gen.reap_sync_receives()
+    assert session._cancelled_sender_endpoints == {"ready", "full"}
+    # A duplicate from the first writer cannot retire the second writer.
+    session.process_aux_agent_result(3, AgentResult.SUCCESS)
+    now += 60
+    assert not gen.reap_sync_receives()
+    assert ready._socket.send_multipart.call_count == 1
+    assert full._socket.send_multipart.call_count == 2
+    for socket in (ready._socket, full._socket):
+        assert all(
+            call.kwargs == {"flags": zmq.DONTWAIT} for call in socket.send_multipart.call_args_list
+        )
+    assert gen._recv_sessions[rid] is session and not session.resources_drained()
+    with pytest.raises(ValueError, match="No free auxiliary buffer slots"):
+        aux.alloc_slot()
+
+    session.process_aux_agent_result(4, AgentResult.SUCCESS)
+    assert session.has_failed()
+    assert session.timed_out is (trigger == "timeout")
+    assert gen.reap_sync_receives()
+    assert not gen.reap_sync_receives()
+    assert closes == [False, True]
+    assert aux.alloc_slot().id == 0
 
 
 @pytest.mark.cpu_only
