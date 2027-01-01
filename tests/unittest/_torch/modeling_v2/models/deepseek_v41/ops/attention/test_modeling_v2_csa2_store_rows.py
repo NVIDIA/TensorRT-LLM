@@ -117,6 +117,7 @@ def test_store_certified_cells(cell, certifying):  # noqa: F811
         index_q_pad=pad,
         index_q_rope=qrope,
         packed_scale_stores=packed_scales,
+        release_at_exit=s.get("release_at_exit", False),
     )
     # `release_after_wait` moves only the launch's PDL release: the same bytes everywhere
     rel_pools = {k: v.clone() for k, v in pools.items()}

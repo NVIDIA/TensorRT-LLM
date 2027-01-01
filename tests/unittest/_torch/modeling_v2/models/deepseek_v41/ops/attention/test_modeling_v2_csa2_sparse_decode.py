@@ -386,13 +386,17 @@ def test_direct_decode_exported_slots_feed_a_later_layer(ratio):
 
 
 @pytest.mark.parametrize(
-    "reqs", [[(3000, 6)], [(3000, 6), (1500, 6)]], ids=["six_rows", "twelve_rows"]
+    "reqs, side_store",
+    [([(3000, 6)], False), ([(3000, 6), (1500, 6)], False), ([(3000, 6)], True)],
+    ids=["six_rows", "twelve_rows", "six_rows_side_store"],
 )
 @torch.inference_mode()
-def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs):
+def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs, side_store):
     """The tep8 index source's graph chain: the late Q-B on a side stream, launched with `release_at_exit` and joined by
-    an event, feeds the direct decode that loads its query before its dependency wait (`swa_ready`). Replays with new
-    latents give the eager chain's bits (six rows: the `lowm_decode_sm107` part; twelve: the CuTe low-M kernel)."""
+    an event, feeds the direct decode that loads its query before its dependency wait (`swa_ready`). With `side_store`
+    (the tep16 candidate consumer) the Q-B releases early and the step's window rows, stored behind it on the side
+    stream with `release_at_exit`, are loaded before the wait too. Replays with new latents and window rows give the
+    eager chain's bits (six rows: the `lowm_decode_sm107` part; twelve: the CuTe low-M kernel)."""
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
         csa2_mxfp8_linear,
         mxfp8_row_scales,
@@ -400,6 +404,9 @@ def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs):
     )
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
         csa2_direct_decode_sm107_forms,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+        csa2_store_rows,
     )
     from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
 
@@ -420,6 +427,12 @@ def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs):
     attn = (c["sink"], c["pos"], c["rid"], c["swa_pool"], c["swa_table"], WIN, D**-0.5)
     attn += (c["main_pool"], c["main_table"], c["idx"], 2, reads, visible)
     side, fork, done = torch.cuda.Stream(), torch.cuda.Event(), torch.cuda.Event()
+    # `side_store`: the step's window rows as the layer stores them, normalized and rotated into their pool rows
+    rows_gen = torch.Generator(device=DEV).manual_seed(11)
+    kv = torch.empty(n, D, dtype=torch.bfloat16, device=DEV)
+    norm = (torch.rand(D, generator=rows_gen, device=DEV).bfloat16() + 0.5, 1e-6)
+    slots = csa2_row_addr(c["swa_table"], c["rid"], c["pos"], 128)
+    swa = (c["swa_pool"].view(-1, 528), slots, kv, norm, (*rope, 64))
 
     def qb(release_at_exit):
         q = csa2_mxfp8_linear(
@@ -431,7 +444,9 @@ def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs):
         fork.record()
         with torch.cuda.stream(side):
             fork.wait()
-            q = qb(release_at_exit=True)
+            q = qb(release_at_exit=not side_store)
+            if side_store:
+                csa2_store_rows(swa, None, None, None, release_at_exit=True)
             done.record()
         torch.cuda.current_stream().wait_event(done)
         q.record_stream(torch.cuda.current_stream())
@@ -441,14 +456,18 @@ def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs):
 
     with flashinfer_mxfp8_decode_graph_capture():
         x.copy_(torch.randn(n, k, generator=gen, device=DEV) * 0.25)
+        kv.copy_(torch.randn(n, D, generator=rows_gen, device=DEV))
         chain()  # builds the kernels the capture launches
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             got = chain()
         for _ in range(3):
             x.copy_(torch.randn(n, k, generator=gen, device=DEV) * 0.25)
+            kv.copy_(torch.randn(n, D, generator=rows_gen, device=DEV))
             graph.replay()
             q = qb(release_at_exit=False)
+            if side_store:
+                csa2_store_rows(swa, None, None, None)
             want = csa2_direct_decode(
                 q, *attn, q_rope=rope, o_rope=True, smem_carveout=0, cluster16=True
             )

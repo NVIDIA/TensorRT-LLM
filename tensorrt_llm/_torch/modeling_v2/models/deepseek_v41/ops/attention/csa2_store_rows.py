@@ -361,10 +361,12 @@ class Csa2StoreRows(OpWrapper):
     logits' input). `index_q_rope = (pos int32 [n * heads], csa2_stock_rope_table, 64)` (each query row's position
     repeated per head) rotates the queries first, with `csa2_rope_inplace`'s bits. `release_after_wait` releases the
     next launch from this one's dependency wait on, for a next launch that reads these rows only after its own wait
-    (the same bytes). `packed_scale_stores` (SM107): steps of `_PACKED_SCALE_STORE_MIN_ROWS` rows or more quantize
-    with the engine's packed-scale vector kernel, the same bytes. `rows_ready` (timing only): the rows' slots and
-    positions (and the norm weights and rope tables) were final before the launch's producers started, so the launch
-    reads them before its dependency wait and only the values after it (the same bytes).
+    (the same bytes). `release_at_exit` releases it only once every CTA has fenced its stores, for a next launch that
+    reads these rows before its own wait (the same bytes). `packed_scale_stores` (SM107): steps of
+    `_PACKED_SCALE_STORE_MIN_ROWS` rows or more quantize with the engine's packed-scale vector kernel, the same
+    bytes. `rows_ready` (timing only): the rows' slots and positions (and the norm weights and rope tables) were final
+    before the launch's producers started, so the launch reads them before its dependency wait and only the values
+    after it (the same bytes).
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107, Arch.SM_120})
@@ -400,6 +402,10 @@ class Csa2StoreRows(OpWrapper):
         Cell(
             why="tep8 SM107 LL decode (one request of six rows): an index source's SWA rows and index queries",
             spec=dict(n=6, main=False, index=False, index_q=True),
+        ),
+        Cell(
+            why="tep16 SM107 LL candidate consumer: six SWA rows alone, released at exit after fenced stores",
+            spec=dict(n=6, main=False, index=False, index_q=False, release_at_exit=True),
         ),
         Cell(
             why="dep16 SM107 MID decode with the packed-scale vector store, padded layout, queries rotated at 300x",
@@ -468,6 +474,7 @@ class Csa2StoreRows(OpWrapper):
         packed_scale_stores: bool = False,
         index_q_rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
         rows_ready: bool = False,
+        release_at_exit: bool = False,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
             footer_job,
@@ -525,6 +532,7 @@ class Csa2StoreRows(OpWrapper):
                 packed_scale_stores=packed_scale_stores
                 and step_rows >= _PACKED_SCALE_STORE_MIN_ROWS,
                 rows_ready=rows_ready,
+                release_at_exit=release_at_exit,
             )
         return packed
 
@@ -541,6 +549,7 @@ class Csa2StoreRows(OpWrapper):
         packed_scale_stores: bool = False,
         index_q_rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
         rows_ready: bool = False,
+        release_at_exit: bool = False,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """RMS-norm, rope (the checkpoint's complex form), `csa2_pack_rows`, then the masked scatter,
         written into the pools passed in (pass copies) exactly like the op (the `index_q_pad` padding rows zero)."""
@@ -605,6 +614,7 @@ class Csa2StoreRows(OpWrapper):
         packed_scale_stores: bool = False,
         index_q_rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
         rows_ready: bool = False,
+        release_at_exit: bool = False,
     ) -> None:
         assert any(t is not None for t in (swa, main, index)), "nothing to store"
         if index_q_rope is not None:

@@ -1084,8 +1084,9 @@ class _Attention(nn.Module):
             side.wait_event(fork)
         # Index-source / owner layers project the attention query on the side stream after their compression.
         late_q = side is not None and full
-        # An index source's direct decode reads its query and window rows before its wait, so the late Q-B releases at
-        # its exit.
+        # An index source's direct decode reads its query and window rows before its wait, so the side-stream launch it
+        # joins (the late Q-B, or with `idxq_pack` the window-row store behind it) releases it at exit, after fencing
+        # its stores.
         ready_rows = bool(
             late_q
             and self.ratio
@@ -1159,7 +1160,7 @@ class _Attention(nn.Module):
                 # this layer's window rows, behind its late query on the side stream
                 for t in (kv_raw, swa_slots):
                     t.record_stream(side)
-                csa2_store_rows(swa, None, None, None)
+                csa2_store_rows(swa, None, None, None, release_at_exit=ready_rows)
                 self._q_events[1].record()
         elif self.ratio and self.is_index_source:  # this stream's half, next to the side stream's
             index_q = csa2_mxfp8_linear(

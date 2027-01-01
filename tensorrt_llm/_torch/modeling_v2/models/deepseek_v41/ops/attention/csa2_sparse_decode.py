@@ -475,10 +475,10 @@ class Csa2DirectDecode(OpWrapper):
 
     Keys-as-M launches (8 heads, a 128-row window, <= 16 rows; on SM103 six mapped rows over 512 selections): `rows_out`
     also stores the decoded main rows and `rows_in` copies them in (final when the launch starts); `swa_ready` (SM107):
-    the window rows and the query were final before the preceding launch (same bits). `cluster16`: SM107 16-CTA rows,
-    another FP32 sum, deterministic. `paired_rows` (the caller's load-time choice): an SM103 launch of six rows over
-    512 selections under PDL that writes or reads the main-row image decodes its cache rows with BF16x2 products; same
-    bits.
+    the window rows and the query are final when the launch starts (each producer completed, or released it only after
+    fencing its stores; same bits). `cluster16`: SM107 16-CTA rows, another FP32 sum, deterministic. `paired_rows` (the
+    caller's load-time choice): an SM103 launch of six rows over 512 selections under PDL that writes or reads the
+    main-row image decodes its cache rows with BF16x2 products; same bits.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})

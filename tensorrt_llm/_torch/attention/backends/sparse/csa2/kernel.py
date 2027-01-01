@@ -4635,7 +4635,8 @@ def _cache_kernels():
         quantization groups reduce with butterfly shuffles.
 
         ``rows_ready``: a thread loads its row's slot, norm weights and RoPE coefficients before the
-        dependency wait and only the values after it.
+        dependency wait and only the values after it. ``release_at_exit``: no early release; each
+        CTA releases the dependents once all its threads have fenced their stores.
         """
 
         def __init__(
@@ -4644,13 +4645,17 @@ def _cache_kernels():
             pdl: bool = False,
             release_after_wait: bool = False,
             rows_ready: bool = False,
+            release_at_exit: bool = False,
         ):
             if not 1 <= len(jobs) <= _MAX_QUANTIZE_JOBS:
                 raise ValueError("A CSA2 quantize launch takes one to four jobs")
+            if release_after_wait and release_at_exit:
+                raise ValueError("release_after_wait and release_at_exit are exclusive")
             self.jobs = tuple(jobs)
             self.pdl = pdl
             self.release_after_wait = release_after_wait
             self.rows_ready = rows_ready
+            self.release_at_exit = release_at_exit
             self.threads = max(job.threads for job in self.jobs)
             # A norm row wider than a warp reduces through ``partial`` and a CTA barrier, so it
             # cannot share its CTA with other rows.
@@ -4950,6 +4955,13 @@ def _cache_kernels():
                                         eps3,
                                         partial,
                                     )
+            if cutlass.const_expr(self.pdl and self.release_at_exit):
+                # A dependent may read the rows before its own wait: only a fence ahead of the
+                # trigger makes the stores visible to it, so every thread fences, then the CTA
+                # triggers.
+                cute.arch.fence_acq_rel_gpu()
+                cute.arch.barrier()
+                base.griddepcontrol_launch_dependents()
 
         def _ctas(self, rows0, rows1, rows2, rows3):
             per = self.rows_per_cta
@@ -5349,8 +5361,14 @@ def _cache_kernels():
         THREADS = 256
         PACKED_SCALES = False
 
-        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
-            super().__init__(jobs, pdl, release_after_wait)
+        def __init__(
+            self,
+            jobs,
+            pdl: bool = False,
+            release_after_wait: bool = False,
+            release_at_exit: bool = False,
+        ):
+            super().__init__(jobs, pdl, release_after_wait, release_at_exit=release_at_exit)
             if any(job.head_dim not in (128, 512) for job in self.jobs):
                 raise ValueError("QuantizeScatterVecKernel takes 128- or 512-channel rows")
             self.threads = self.THREADS
@@ -5678,8 +5696,15 @@ def _cache_kernels():
         """``QuantizeScatterVecKernel`` with ``rpt`` rows per thread: every row's loads are issued first, then
         the rows are finished one by one with the base kernel's arithmetic (the same bytes)."""
 
-        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False, rpt: int = 2):
-            super().__init__(jobs, pdl, release_after_wait)
+        def __init__(
+            self,
+            jobs,
+            pdl: bool = False,
+            release_after_wait: bool = False,
+            rpt: int = 2,
+            release_at_exit: bool = False,
+        ):
+            super().__init__(jobs, pdl, release_after_wait, release_at_exit)
             if rpt not in (1, 2, 4):
                 raise ValueError("QuantizeScatterVecMRKernel takes 1, 2 or 4 rows per thread")
             self.rpt = rpt
@@ -8652,12 +8677,14 @@ def quantize_scatter_jobs(
     release_after_wait: bool = False,
     packed_scale_stores: bool = False,
     rows_ready: bool = False,
+    release_at_exit: bool = False,
 ) -> None:
     """Run up to four quantize jobs (``None`` entries skipped) as one launch; with
     ``release_after_wait`` (under PDL) the next kernel may launch right after its wait. ``packed_scale_stores``:
     SM107 runs small packed-scale launches with ``QuantizeScatterVecPackedScaleKernel``; ``rows_ready``: slots,
     positions, norm weights and RoPE tables were final before the producers started, so a scalar PDL launch loads
-    them before its wait."""
+    them before its wait. ``release_at_exit`` (under PDL): the next kernel launches only once every CTA has fenced
+    its stores, for a next kernel that reads the rows before its own wait."""
     jobs = [job for job in jobs if job is not None]
     if not jobs:
         return
@@ -8684,6 +8711,7 @@ def quantize_scatter_jobs(
         ]
     pdl = _pdl()
     release = pdl and release_after_wait
+    at_exit = pdl and release_at_exit
     vec = (
         all(job.vec_ok for job in jobs)
         and sum(job.rows * job.spec.head_dim for job in jobs) >= _QUANTIZE_VEC_MIN_ELEMENTS
@@ -8705,22 +8733,27 @@ def quantize_scatter_jobs(
             if packed_scales
             else ns.QuantizeScatterVecMRKernel
         )
-        make = lambda: mr_kernel([job.spec for job in jobs], pdl, release, rpt)  # noqa: E731
+        make = lambda: mr_kernel(  # noqa: E731
+            [job.spec for job in jobs], pdl, release, rpt, release_at_exit=at_exit
+        )
     elif early:
         make = lambda: ns.QuantizeScatterKernel(  # noqa: E731
-            [job.spec for job in jobs], pdl, release, True
+            [job.spec for job in jobs], pdl, release, True, at_exit
         )
     else:
         if packed_scales:
             kernel = ns.QuantizeScatterVecPackedScaleKernel
         else:
             kernel = ns.QuantizeScatterVecKernel if vec else ns.QuantizeScatterKernel
-        make = lambda: kernel([job.spec for job in jobs], pdl, release)  # noqa: E731
+        make = lambda: kernel(  # noqa: E731
+            [job.spec for job in jobs], pdl, release, release_at_exit=at_exit
+        )
     _launch(
         ("quantize", vec, tuple(job.spec for job in jobs), pdl, release, device.index)
         + ((("rows_per_thread", rpt, packed_scales),) if rpt > 1 else ())
         + (("packed_scales",) if packed_scales and rpt == 1 else ())
-        + (("rows_ready",) if early else ()),
+        + (("rows_ready",) if early else ())
+        + (("release_at_exit",) if at_exit else ()),
         make,
         *args,
         _stream(device),
