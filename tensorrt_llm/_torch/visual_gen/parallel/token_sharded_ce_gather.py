@@ -12,21 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Copy-engine token-sharded TP using the shared :class:`CeTransport`.
+"""FP8 block-scale gather and per-source column projections for token-sharded TP.
 
-The caller owns payload layouts, FP8 GEMM scheduling and deterministic reduction.
-Each boundary declares its incoming ready flags, submits peer copies through
-``CeTransport.push``, and waits before reading remote regions. Boundary exit joins the
-copy streams and fences every rank's final read before scratch can be reused. Slots
-select payload storage; one boundary is active at a time on an ordered compute stream.
+The workspace stores FP8 rows and packed scales from each TP source.
+Each boundary completes before its payload slot is reused.
+Warm intended shapes before capture. Drain interrupted eager work collectively before reuse.
+Failed recovery requires worker restart."""
 
-Reserve the largest workspace eagerly before CUDA graph capture. Captured allocations
-cannot grow until all graphs using them are retired. Interrupted eager boundaries use
-explicit collective drain before reuse. Mixed completion or unmatched device waits
-require restarting the process group at its deadline.
-"""
-
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -41,7 +33,13 @@ from ...modules.linear import FP8BlockScalesLinearMethod, Linear
 from .ce_transport import CeTransport
 from .symm_mem_pool import DEFAULT_ALIGN, DEFAULT_TIMEOUT_MS
 from .token_sharded_ce_workspace import CeState, CeWorkspace, _is_capturing
-from .token_sharded_tp import FP8_BLOCK_SIZE, drop_padding, fp8_ce_device_error, fp8_scale_cols
+from .token_sharded_tp import (
+    FP8_BLOCK_SIZE,
+    drop_padding,
+    fp8_ce_device_error,
+    fp8_scale_cols,
+    fp8_scales_mn_major,
+)
 
 if TYPE_CHECKING:
     from .token_sharded_tp import TokenShardPlan
@@ -69,8 +67,6 @@ __all__ = [
 SLOTS = 1
 """int: One payload slot reused after the boundary completion fence."""
 
-_PACKED_SCALES_PER_INT32 = 4
-
 
 # =============================================================================
 # Shape helpers
@@ -93,7 +89,7 @@ def scale_span_elems(rows: int, scale_cols: int) -> int:
 
 def packed_weight_scale_cols(k: int) -> int:
     """int32 columns of DeepGEMM's packed weight scale for ``K = k``: ``ceil(ceil(K/128) / 4)``."""
-    return math.ceil(math.ceil(k / FP8_BLOCK_SIZE) / _PACKED_SCALES_PER_INT32)
+    return fp8_scale_cols(k)
 
 
 def mn_major_scales(sf: torch.Tensor) -> torch.Tensor:
@@ -106,9 +102,7 @@ def mn_major_scales(sf: torch.Tensor) -> torch.Tensor:
     lead = _pad4(sf.shape[0])
     if sf.stride() == (1, lead):
         return sf
-    fixed = torch.empty_strided(sf.shape, (1, lead), dtype=sf.dtype, device=sf.device)
-    fixed.copy_(sf)
-    return fixed
+    return fp8_scales_mn_major(sf)
 
 
 def _scale_span(sf: torch.Tensor) -> torch.Tensor:

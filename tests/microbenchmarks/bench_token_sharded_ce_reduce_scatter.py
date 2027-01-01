@@ -15,12 +15,13 @@ staging bytes. Repeat on each target topology before lowering the conservative c
 
 import argparse
 import os
-import statistics
 import sys
 
 import torch
 import torch.distributed as dist
+from token_sharded_bench_utils import measure as _measure
 
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_reduce_scatter as rs
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
     fp8_block_gemm_out,
@@ -36,37 +37,7 @@ from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.math_utils import pad_up
 
 
-def _capture(fn):
-    for _ in range(3):
-        fn()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        result = fn()
-    return graph, result
-
-
-def _measure(nccl_fn, ce_fn, iterations, repeats):
-    # Keep both outputs alive throughout the paired, alternating-order measurements.
-    captured = [_capture(nccl_fn), _capture(ce_fn)]
-    samples = [[], []]
-    for repeat in range(repeats):
-        for arm in (0, 1) if repeat % 2 == 0 else (1, 0):
-            dist.barrier()
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(iterations):
-                captured[arm][0].replay()
-            end.record()
-            end.synchronize()
-            elapsed = torch.tensor(start.elapsed_time(end) * 1000 / iterations, device="cuda")
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            samples[arm].append(elapsed.item())
-    return tuple(statistics.median(arm_samples) for arm_samples in samples)
-
-
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--rows",
@@ -100,8 +71,11 @@ def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     rank, tp = dist.get_rank(), dist.get_world_size()
+    mapping = VisualGenMapping(world_size=tp, rank=rank, tp_size=tp, enable_tp_control_group=True)
+    group = mapping.tp_group_pg
+    assert group is not None
     state = rs.register_rs_state(
-        rs.CeReduceScatterState(dist.group.WORLD, dist.group.WORLD.group_name)
+        rs.CeReduceScatterState(group, group.group_name, control_group=mapping.tp_control_group)
     )
     try:
         if tp < 2 or not is_sm_100f():
@@ -143,7 +117,7 @@ def main():
             x = torch.randn(plan.padded_rows, args.k_local, device="cuda", dtype=torch.bfloat16)
             fp8, sf = quantize_fp8_block(x)
 
-            def nccl():
+            def nccl() -> torch.Tensor:
                 partial = torch.empty(
                     (plan.padded_rows, args.n), dtype=torch.bfloat16, device="cuda"
                 )
@@ -154,7 +128,7 @@ def main():
                 dist.reduce_scatter_tensor(out, partial)
                 return out
 
-            def ce():
+            def ce() -> torch.Tensor:
                 return torch.ops.trtllm.token_sharded_fp8_ce_gemm_reduce_scatter(
                     fp8, sf, w, ws, bias, state.group_name, rank, tp, 1, rows, plan.padded_seq_len
                 )
@@ -164,7 +138,7 @@ def main():
             dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
             if not agreed.item():
                 raise RuntimeError(f"CE and NCCL outputs disagree beyond tolerance at M={rows}")
-            nccl_us, ce_us = _measure(nccl, ce, args.iterations, args.repeats)
+            nccl_us, ce_us = _measure([nccl, ce], args.iterations, args.repeats)
             if rank == 0:
                 staging = (tp - 1) * min(plan.local_rows, rs.CHUNK_ROWS) * args.n * 2
                 dispatch = (

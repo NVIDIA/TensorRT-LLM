@@ -11,12 +11,13 @@ The default widths are representative per-rank output widths.
 
 import argparse
 import os
-import statistics
 import sys
 
 import torch
 import torch.distributed as dist
+from token_sharded_bench_utils import measure as _measure
 
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import (
     CeGatherState,
     packed_weight_scale_cols,
@@ -29,35 +30,7 @@ from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
 from tensorrt_llm.math_utils import pad_up
 
 
-def _capture(fn):
-    for _ in range(3):
-        fn()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        result = fn()
-    return graph, result
-
-
-def _measure(functions, iterations, repeats):
-    graphs = [_capture(fn) for fn in functions]
-    samples = [[], []]
-    for repeat in range(repeats):
-        for arm in (0, 1) if repeat % 2 == 0 else (1, 0):
-            dist.barrier()
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(iterations):
-                graphs[arm][0].replay()
-            end.record()
-            end.synchronize()
-            elapsed = torch.tensor(start.elapsed_time(end) * 1000 / iterations, device="cuda")
-            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-            samples[arm].append(elapsed.item())
-    return [statistics.median(values) for values in samples]
-
-
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, nargs="+", default=[768, 4096, 32768, 65536])
     parser.add_argument("--k", type=int, default=5120)
@@ -73,7 +46,14 @@ def main():
     rank, size = dist.get_rank(), dist.get_world_size()
     if size < 2:
         raise RuntimeError("requires at least two peer-accessible SM100 GPUs")
-    state = register_state(CeGatherState(dist.group.WORLD, dist.group.WORLD.group_name))
+    mapping = VisualGenMapping(
+        world_size=size, rank=rank, tp_size=size, enable_tp_control_group=True
+    )
+    group = mapping.tp_group_pg
+    assert group is not None
+    state = register_state(
+        CeGatherState(group, group.group_name, control_group=mapping.tp_control_group)
+    )
     state.note_consumer(args.k)
     torch.manual_seed(41 + rank)
     weights = [
@@ -110,7 +90,7 @@ def main():
             x = torch.randn(plan.local_rows, args.k, device=device, dtype=torch.bfloat16)
             ints = (state.group_name, rank, size, 1, rows, plan.padded_seq_len)
 
-            def independent():
+            def independent() -> list[torch.Tensor]:
                 outputs = []
                 for w, sf in zip(weights, scales):
                     packed = quantize_fp8_block(x)
@@ -119,7 +99,7 @@ def main():
                     )
                 return outputs
 
-            def shared():
+            def shared() -> list[torch.Tensor]:
                 packed = quantize_fp8_block(x)
                 return torch.ops.trtllm.token_sharded_fp8_ce_gather_gemms(
                     *packed, weights, scales, *ints
