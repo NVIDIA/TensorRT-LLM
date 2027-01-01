@@ -481,11 +481,8 @@ files in `disk_cache_path` and stay reusable until they are evicted from disk; r
 through host memory. The disk tier is enabled with `disk_cache_size` (bytes, per rank) and
 `disk_cache_path`, and requires `use_kv_cache_manager_v2: true`. A disk tier without a host tier is
 allowed, but the options below that involve the host tier then have no effect.
-`disk_prefetch_num_reqs` limits how many queued context requests prefetch disk-resident prefix blocks
-to host memory concurrently (0 disables it; it requires block reuse). With a disk tier and attention
-TP 1 (no PP or CP), requests with disk prefixes wait outside scheduling until async reads reach host.
-This avoids stalling admission on disk I/O. On lock-step ranks (attention TP > 1, PP, or CP), prefetch
-stays fenced and non-gating.
+`disk_prefetch_num_reqs` starts copying the disk-resident prefix blocks of that many queued context
+requests to host memory ahead of time (0 disables it; it requires block reuse).
 
 Six prototype options control disk I/O behavior (off by default except `disk_protected_copy_fraction`):
 
@@ -495,8 +492,10 @@ Six prototype options control disk I/O behavior (off by default except `disk_pro
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
 | `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0). Lock-step ranks or configs without a host tier disable it with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
-| `disk_direct_io` | Opt-in (default `false`). Opens the disk backing file with `O_DIRECT` to bypass the OS page cache. Activates when cold pages are 4 KiB-aligned (padded automatically for the default codec) and the filesystem passes a 4 KiB `pwrite`/`pread` probe. Falls back to buffered I/O otherwise. |
-| `disk_host_reserve_fraction` | Opt-in (default `0.0`, range `[0, 1)`). Keeps this fraction of host slots free by moving the coldest host pages to disk in the background ahead of demand. Requires `disk_io_threads` > 0 and a host tier. Independent of `disk_write_through`. Lock-step ranks or configs without a host tier disable it with a warning. |
+| `disk_direct_io` | Opt-in (default `false`). Opens the disk backing file with `O_DIRECT` to bypass the OS page cache. The default codec pads host and disk cold pages to 4 KiB boundaries even when the filesystem falls back to buffered I/O. Direct I/O activates when cold pages are 4 KiB-aligned and the filesystem passes a 4 KiB `pwrite`/`pread` probe; otherwise the tier falls back to buffered I/O. |
+| `disk_host_reserve_fraction` | Opt-in (default `0.0`, range `[0, 1)`). Keeps this fraction of host slots free by moving the coldest host pages to disk in the background ahead of demand. Requires `disk_io_threads` > 0 and a host tier. Independent of `disk_write_through`. Lock-step ranks or configs without a host tier disable it with a warning; draft managers also disable it. |
+
+In this section, *lock-step ranks* are ranks that schedule the same requests together (PP, CP, or TP without attention DP).
 
 `disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. They act
 only on blocks that are fully computed and reusable, so they have no effect when block reuse is disabled.

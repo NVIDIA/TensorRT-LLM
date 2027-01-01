@@ -7736,8 +7736,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description=
         "When a reusable block is evicted from GPU to host, also copy it to disk in the background, so its "
         "later host-to-disk eviction writes nothing. Copies use free disk space only and are written after "
-        "restores and evictions. Requires `disk_io_threads` > 0. Only used by KV cache manager v2 with a disk "
-        "cache.")
+        "restores and evictions. Requires `disk_io_threads` > 0. Lock-step ranks (PP, CP, or TP without "
+        "attention DP) or configs without a host tier disable this option with a warning. Only used by KV "
+        "cache manager v2 with a disk cache.")
     disk_protected_copy_fraction: float = Field(
         default=1.0,
         ge=0.0,
@@ -7755,6 +7756,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         status="prototype",
         description=
         "Open disk KV cache backing files with O_DIRECT to bypass the OS page cache. "
+        "The default codec pads host and disk cold pages to 4 KiB boundaries even when the "
+        "filesystem falls back to buffered I/O. "
         "Direct I/O activates when cold pages are 4 KiB-aligned and the filesystem passes a 4 KiB probe. "
         "Otherwise, the tier falls back to buffered I/O. "
         "Opt-in (default False). Only used by KV cache manager v2 with a disk cache."
@@ -7768,7 +7771,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages "
         "to disk in the background. Requires `disk_io_threads` > 0 and a host tier. "
         "Applies independently of `disk_write_through`. "
-        "Lock-step ranks (TP without attention DP, PP, or CP) or configs without a host tier disable this option with a warning. "
+        "Lock-step ranks (PP, CP, or TP without attention DP) or configs without a host tier disable "
+        "this option with a warning. Draft managers also disable it. "
         "Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
@@ -8015,11 +8019,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         default=0,
         ge=0,
         description=
-        "Maximum number of queued context requests that prefetch disk-tier KV cache blocks to host concurrently. "
-        "With a disk tier and attention TP 1 (no PP or CP), requests with disk prefixes wait "
-        "outside scheduling until async reads reach host. "
-        "This avoids stalling admission on disk I/O. Set to 0 to disable. "
-        "Only effective with KV cache manager v2 and block reuse enabled.")
+        "Number of queued context requests to prefetch disk-tier KV cache blocks to host for. "
+        "Set to 0 to disable prefetch. Only effective with KV cache manager v2 and block reuse enabled."
+    )
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     fp8_context_mla_kv_len_cap: Optional[int] = Field(

@@ -3849,7 +3849,7 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                            disk_host_reserve_fraction=0.1)
     assert config.disk_direct_io is True
     assert config.disk_host_reserve_fraction == 0.1
-    # Host reserve applies independently of write-through when explicitly configured.
+    # Host reserve and write-through can be set together.
     config = KvCacheConfig(**disk,
                            disk_io_threads=4,
                            disk_write_through=True,
@@ -3875,12 +3875,14 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
             match="disk_host_reserve_fraction > 0 requires disk_io_threads"):
         KvCacheConfig(**disk, disk_host_reserve_fraction=0.1)
     with pytest.raises(ValidationError,
-                       match="requires use_kv_cache_manager_v2"):
+                       match="disk_direct_io requires use_kv_cache_manager_v2"):
         KvCacheConfig(**disk,
                       disk_direct_io=True,
                       use_kv_cache_manager_v2=False)
-    with pytest.raises(ValidationError,
-                       match="requires use_kv_cache_manager_v2"):
+    with pytest.raises(
+            ValidationError,
+            match="disk_host_reserve_fraction requires use_kv_cache_manager_v2"
+    ):
         KvCacheConfig(**disk,
                       disk_io_threads=4,
                       disk_host_reserve_fraction=0.1,

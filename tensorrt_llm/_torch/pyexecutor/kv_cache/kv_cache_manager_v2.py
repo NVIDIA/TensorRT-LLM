@@ -1367,27 +1367,12 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
 
 
 def _is_lockstep_disk_mapping(mapping: Mapping) -> bool:
-    """Return whether ranks schedule the same requests in lock step (TP without ADP, PP, or CP)."""
+    """Return whether ranks schedule the same requests in lock step (PP, CP, or TP without attention DP)."""
     return bool(
         mapping.has_pp()
         or mapping.has_cp()
         or (mapping.has_tp() and mapping.tp_group_shares_requests)
     )
-
-
-def _disk_host_reserve_fraction(
-    kv_cache_config: KvCacheConfig, host_quota: int, *, lock_step_disk_io: bool = False
-) -> float:
-    """Return the opt-in host-reserve fraction when async disk I/O is eligible."""
-    configured = float(getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0))
-    if (
-        configured > 0.0
-        and not lock_step_disk_io
-        and host_quota > 0
-        and kv_cache_config.disk_io_threads > 0
-    ):
-        return configured
-    return 0.0
 
 
 def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
@@ -4303,26 +4288,32 @@ class KVCacheManagerV2(BaseResourceManager):
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
             write_through = bool(kv_cache_config.disk_write_through)
-            direct_io = bool(getattr(kv_cache_config, "disk_direct_io", False))
-            configured_host_reserve = float(
-                getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0)
+            direct_io = bool(kv_cache_config.disk_direct_io)
+            host_reserve_fraction = (
+                0.0 if self.is_draft else float(kv_cache_config.disk_host_reserve_fraction)
             )
-            host_reserve_fraction = _disk_host_reserve_fraction(
-                kv_cache_config, int(host_quota), lock_step_disk_io=self._lock_step_disk_io
-            )
-            if self._lock_step_disk_io and (write_through or configured_host_reserve > 0.0):
+            # DiskCacheTierConfig.validate() rejects lock_step_disk_io with write_through or host_reserve_fraction > 0.
+            if self._lock_step_disk_io and (write_through or host_reserve_fraction > 0.0):
+                disabled_options = []
+                if write_through:
+                    disabled_options.append("kv_cache_config.disk_write_through")
+                    write_through = False
+                if host_reserve_fraction > 0.0:
+                    disabled_options.append("kv_cache_config.disk_host_reserve_fraction")
+                    host_reserve_fraction = 0.0
                 logger.warning(
-                    "KV cache manager v2 disk tier: disabling write_through and host_reserve_fraction "
-                    "on lock-step ranks (TP without attention DP, PP, or CP) so eviction timing stays "
+                    f"KV cache manager v2 disk tier: disabling {', '.join(disabled_options)} on "
+                    "lock-step ranks (PP, CP, or TP without attention DP; "
+                    f"tp_size={mapping.tp_size}, enable_attention_dp={mapping.enable_attention_dp}, "
+                    f"pp_size={mapping.pp_size}, cp_size={mapping.cp_size}) so eviction timing stays "
                     "aligned across peers."
                 )
-                write_through = False
-                host_reserve_fraction = 0.0
-            elif configured_host_reserve > 0.0 and int(host_quota) <= 0:
+            elif host_reserve_fraction > 0.0 and int(host_quota) <= 0:
                 logger.warning(
-                    "KV cache manager v2 disk tier: disabling host_reserve_fraction because no "
-                    "host tier is configured."
+                    "KV cache manager v2 disk tier: disabling kv_cache_config.disk_host_reserve_fraction "
+                    "because the host tier has quota 0."
                 )
+                host_reserve_fraction = 0.0
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),

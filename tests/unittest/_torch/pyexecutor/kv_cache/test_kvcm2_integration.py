@@ -2230,11 +2230,6 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
             True,
             id="cp-ulysses",
         ),
-        pytest.param(
-            Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
-            True,
-            id="cp-helix",
-        ),
     ],
 )
 def test_disk_tier_config_arguments_and_lockstep_overrides(
@@ -2254,7 +2249,6 @@ def test_disk_tier_config_arguments_and_lockstep_overrides(
         disk_host_reserve_fraction=0.25,
     )
     with (
-        patch.object(kv_cache_v2_module, "mpi_rank", return_value=mapping.rank),
         patch.object(
             Distributed,
             "get",
@@ -2281,8 +2275,115 @@ def test_disk_tier_config_arguments_and_lockstep_overrides(
     assert disk_tier.lock_step_disk_io is expected_lock_step
     assert disk_tier.write_through is (not expected_lock_step)
     assert disk_tier.host_reserve_fraction == (0.0 if expected_lock_step else 0.25)
-    assert any("lock-step ranks" in str(call.args[0]) for call in warning.call_args_list) is (
-        expected_lock_step
+    lockstep_warnings = [
+        str(call.args[0])
+        for call in warning.call_args_list
+        if "lock-step ranks" in str(call.args[0])
+    ]
+    assert bool(lockstep_warnings) is expected_lock_step
+    if expected_lock_step:
+        assert "kv_cache_config.disk_write_through" in lockstep_warnings[0]
+        assert "kv_cache_config.disk_host_reserve_fraction" in lockstep_warnings[0]
+        assert f"tp_size={mapping.tp_size}" in lockstep_warnings[0]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("disk_write_through", "disk_host_reserve_fraction", "expected_named", "expected_omitted"),
+    [
+        pytest.param(
+            False,
+            0.25,
+            "kv_cache_config.disk_host_reserve_fraction",
+            "kv_cache_config.disk_write_through",
+            id="reserve-only",
+        ),
+        pytest.param(
+            True,
+            0.0,
+            "kv_cache_config.disk_write_through",
+            "kv_cache_config.disk_host_reserve_fraction",
+            id="write-through-only",
+        ),
+    ],
+)
+def test_lockstep_disk_overrides_name_only_disabled_options_and_helix_predicate(
+    tmp_path,
+    disk_write_through: bool,
+    disk_host_reserve_fraction: float,
+    expected_named: str,
+    expected_omitted: str,
+) -> None:
+    assert kv_cache_v2_module._is_lockstep_disk_mapping(
+        Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+    )
+    distributed = Mock()
+    distributed.local_world_size = 1
+    distributed.allreduce.side_effect = lambda value, op: value
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=False)
+    kv_cache_config = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=16 << 20,
+        disk_cache_size=16 << 20,
+        disk_cache_path=str(tmp_path),
+        disk_io_threads=4,
+        disk_write_through=disk_write_through,
+        disk_host_reserve_fraction=disk_host_reserve_fraction,
+    )
+    with (
+        patch.object(
+            Distributed,
+            "get",
+            mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+                staticmethod(lambda mapping: distributed)
+            ),
+        ),
+        patch.object(kv_cache_v2_module.logger, "warning") as warning,
+    ):
+        _, impl_constructor = _make_manager_for_cache_tier_test(
+            kv_cache_config,
+            [Mock()],
+            mapping=mapping,
+        )
+
+    disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
+    assert disk_tier.lock_step_disk_io is True
+    assert disk_tier.write_through is False
+    assert disk_tier.host_reserve_fraction == 0.0
+    lockstep_warnings = [
+        str(call.args[0])
+        for call in warning.call_args_list
+        if "lock-step ranks" in str(call.args[0])
+    ]
+    assert len(lockstep_warnings) == 1
+    assert expected_named in lockstep_warnings[0]
+    assert expected_omitted not in lockstep_warnings[0]
+
+
+@pytest.mark.cpu_only
+def test_disk_host_reserve_disabled_for_draft_manager(tmp_path) -> None:
+    kv_cache_config = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=16 << 20,
+        disk_cache_size=16 << 20,
+        disk_cache_path=str(tmp_path),
+        disk_io_threads=4,
+        disk_direct_io=True,
+        disk_host_reserve_fraction=0.25,
+    )
+    with patch.object(kv_cache_v2_module.logger, "warning") as warning:
+        _, impl_constructor = _make_manager_for_cache_tier_test(
+            kv_cache_config,
+            [Mock()],
+            is_draft=True,
+        )
+
+    disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
+    assert disk_tier.direct_io is True
+    assert disk_tier.host_reserve_fraction == 0.0
+    assert disk_tier.lock_step_disk_io is False
+    assert not any(
+        "disk_host_reserve_fraction" in str(call.args[0]) for call in warning.call_args_list
     )
 
 
@@ -2312,7 +2413,7 @@ def test_disk_host_reserve_without_host_tier_warns_and_disables(tmp_path) -> Non
     assert disk_tier.direct_io is True
     assert disk_tier.host_reserve_fraction == 0.0
     assert disk_tier.lock_step_disk_io is False
-    assert any("no host tier" in str(call.args[0]) for call in warning.call_args_list)
+    assert any("host tier has quota 0" in str(call.args[0]) for call in warning.call_args_list)
 
 
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:

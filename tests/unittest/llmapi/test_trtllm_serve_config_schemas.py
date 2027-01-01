@@ -173,6 +173,11 @@ _COLD_PAGE_FORMAT_CASES = [
             {
                 "context_servers": {
                     "kv_cache_config": {
+                        "disk_cache_size": 1 << 30,
+                        "disk_cache_path": "/tmp",
+                        "disk_io_threads": 16,
+                        "disk_keep_copy_after_restore": True,
+                        "disk_write_through": True,
                         "disk_direct_io": True,
                         "disk_host_reserve_fraction": 0.1,
                     }
