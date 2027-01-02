@@ -764,3 +764,32 @@ def test_s3_hook_skips_xdist_controller(monkeypatch):
     worker = Config(numprocesses=2)
     s3_output_hooks.pytest_configure(worker)
     assert registered == [worker]
+
+
+def test_drain_uploads_waits_for_pending_deferred_uploads(tmp_path, monkeypatch):
+    client = BlockingS3Client()
+    plugin = make_uploading_plugin(
+        tmp_path,
+        monkeypatch,
+        client,
+        inline_output_max_bytes=0,
+        upload_mode="deferred",
+    )
+    try:
+        report = Report([("Captured stdout call", "in-flight payload")], when="teardown")
+        process_report(plugin, report)
+        assert client.started.wait(timeout=5)
+        assert len(plugin._pending_uploads) == 1
+
+        releaser = threading.Timer(0.05, client.release.set)
+        releaser.start()
+        try:
+            plugin.drain_uploads()
+        finally:
+            releaser.join()
+
+        assert plugin._pending_uploads == {}
+        assert [upload[0] for upload in client.uploads] == [b"in-flight payload"]
+    finally:
+        client.release.set()
+        plugin.pytest_sessionfinish(None, 0)

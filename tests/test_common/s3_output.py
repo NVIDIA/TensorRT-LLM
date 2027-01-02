@@ -430,6 +430,11 @@ class UploadLogPlugin:
             else:
                 self._remove_source(upload.source_path)
 
+    def drain_uploads(self) -> None:
+        """Wait for all queued deferred uploads to finish."""
+        if self._pending_uploads:
+            self._finish_uploads(set(self._pending_uploads))
+
     def _reap_uploads(self, block_when_full: bool = False) -> None:
         completed = {future for future in self._pending_uploads if future.done()}
         if completed:
