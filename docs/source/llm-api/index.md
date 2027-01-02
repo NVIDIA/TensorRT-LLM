@@ -470,13 +470,27 @@ MiniMax-M3 key their toolchain themselves. TensorRT-LLM also defines
 `TRTLLM_FLASHINFER_INPUTS` in `FLASHINFER_EXTRA_CFLAGS` and
 `FLASHINFER_EXTRA_CUDAFLAGS`, as a digest of the NVCC variables and of the
 installed FlashInfer and TVM FFI files. Ninja then rebuilds a FlashInfer build
-that other NVCC variables or other installed files made. A variable that a process
-inherits with the value that TensorRT-LLM set, as `TRTLLM_KERNEL_CACHE_MANAGED`
-lists, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process. An individually configured
-variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
-caches, such as the AutoTuner's, whose results apply only to the setup that
-tuned them. The Triton and Inductor caches use `TRTLLM_KERNEL_CACHE_DIR` also
-when you set `TRTLLM_LOCAL_CACHE_DIR`, which then gives them no per-worker slots.
+that other NVCC variables or other installed files made.
+
+Each of these caches uses the first directory that applies:
+
+1. The value of its variable, when you set it.
+2. Its directory in `TRTLLM_KERNEL_CACHE_DIR`.
+3. For Triton and Inductor, a per-worker directory of `TRTLLM_LOCAL_CACHE_DIR`.
+4. For `DG_JIT_CACHE_DIR`, the `deep_gemm` directory of a `TLLM_JIT_SHARE_DIR`
+   that you set.
+5. Its directory in `TRTLLM_CACHE_DIR`.
+6. The default directory of the library.
+
+A value that TensorRT-LLM gave a variable in a parent process, in the steps 2
+to 5, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process.
+`TRTLLM_KERNEL_CACHE_MANAGED` lists the values of step 2. A FlashInfer
+workspace `rank-N` that `trtllm-llmapi-launch` or an MPI pool locked for the
+process stays. An empty value counts as unset. `TRTLLM_CACHE_DIR` still
+supplies the other caches, such as the AutoTuner's, whose results apply only to
+the setup that tuned them. The `tensorrt_llm.kernel_cache.CacheLayout` class
+gives these directories to each process, and also to `load`, `store`, MPI pools
+and `trtllm-llmapi-launch`.
 
 The `tensorrt_llm.kernel_cache` commands share the directory between jobs
 through a store directory:
@@ -494,10 +508,11 @@ run and on whichever node, as the units that one build makes, such as a Triton
 kernel's directory. `load` copies every unit that suits the node, checking the
 SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
 that added units; with none, it leaves the directory empty and prints `cold`.
+`load` and `store` leave out a cache whose processes use a directory outside
+`--dir`, in the order above.
 When `load` copies FlashInfer builds, it sets the mtime of the installed files
 of FlashInfer and TVM FFI that match their `RECORD` to 2000-01-01, so that
-Ninja does not build the copies again. `load` does not copy FlashInfer builds
-when `FLASHINFER_WORKSPACE_BASE` names a directory outside `--dir`. After that
+Ninja does not build the copies again. After that
 change, each process that imports TensorRT-LLM examines its FlashInfer
 workspace, also without `TRTLLM_KERNEL_CACHE_DIR`. Each build there that is
 older than the `RECORD` of FlashInfer or TVM FFI gets an mtime before
@@ -665,17 +680,21 @@ process-unique temporary workspace that is removed, artifacts included, when
 the process exits.
 
 An explicitly configured `FLASHINFER_WORKSPACE_BASE` takes precedence in both
-launch modes, while setting `TRTLLM_KERNEL_CACHE_DIR` or `TRTLLM_CACHE_DIR` does
-not: the slots are then under its `flashinfer` directory, that of
-`TRTLLM_KERNEL_CACHE_DIR` first. A `FLASHINFER_WORKSPACE_BASE` that still has
-the value that the kernel cache set, as in a child process, is not explicit:
-the slots are then under the `flashinfer` directory of `TRTLLM_KERNEL_CACHE_DIR`,
-or in that workspace without it. The value that `TRTLLM_CACHE_DIR` gives,
-`$TRTLLM_CACHE_DIR/flashinfer`, is not explicit either: with
-`TRTLLM_KERNEL_CACHE_DIR` set, the slots are under its `flashinfer` directory.
-Without slots (`TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`), the kernel cache of
-each process then sets `FLASHINFER_WORKSPACE_BASE` to that directory. A cache variable in the environment overrides of an MPI pool is explicit, also
-when it has that value. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
+launch modes: the processes share it. The same rules apply to the ranks of
+`trtllm-llmapi-launch` and to the workers of an MPI pool
+(`tensorrt_llm.kernel_cache.CacheLayout`). A workspace that TensorRT-LLM set in
+a parent process is not explicit. Such a workspace is a value that the kernel
+cache set, `$TRTLLM_CACHE_DIR/flashinfer`, or a slot of an outer launcher or
+pool. Each process then locks a slot under the `flashinfer` directory of
+`TRTLLM_KERNEL_CACHE_DIR`. Without `TRTLLM_KERNEL_CACHE_DIR`, the slots are in
+the workspace that the kernel cache set, under `$TRTLLM_CACHE_DIR/flashinfer`,
+or else under `~/.cache/tensorrt_llm/flashinfer`. Without slots
+(`TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`), the kernel cache of each process
+sets `FLASHINFER_WORKSPACE_BASE` to the `flashinfer` directory of
+`TRTLLM_KERNEL_CACHE_DIR`. Without `TRTLLM_KERNEL_CACHE_DIR`, the processes
+share the workspace of the environment, or else `$TRTLLM_CACHE_DIR/flashinfer`.
+A cache variable in the environment overrides of an MPI pool is explicit, also
+when it has a value that TensorRT-LLM gives. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank

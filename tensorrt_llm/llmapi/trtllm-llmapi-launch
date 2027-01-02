@@ -173,85 +173,81 @@ except (ImportError, OSError, TypeError, ValueError) as error:
 PY
 }
 
-# Whether FLASHINFER_WORKSPACE_BASE still has the value that the kernel cache
-# (tensorrt_llm/kernel_cache.py) gave it, as TRTLLM_KERNEL_CACHE_MANAGED lists.
-function is_kernel_cache_workspace {
-    [ -n "$TRTLLM_KERNEL_CACHE_MANAGED" ] || return 1
+# Prints the path of tensorrt_llm/kernel_cache.py for the python3 of the ranks:
+# that of the first tensorrt_llm package that has the file. The search without
+# site initialization covers PYTHONPATH and the site directories, so that
+# startup hooks cannot import FlashInfer before setup. Only an editable install
+# needs site initialization.
+function kernel_cache_script {
     python3 -S -c '
-import json, os, sys
+import importlib.machinery, os, site, sys
 
-try:
-    managed = json.loads(os.environ["TRTLLM_KERNEL_CACHE_MANAGED"])
-except ValueError:
-    sys.exit(1)
-workspace = os.environ.get("FLASHINFER_WORKSPACE_BASE")
-sys.exit(not isinstance(managed, dict) or managed.get("FLASHINFER_WORKSPACE_BASE") != workspace)'
-}
+for path in [*sys.path, *site.getsitepackages(), site.getusersitepackages()]:
+    spec = importlib.machinery.PathFinder.find_spec("tensorrt_llm", [path])
+    for location in (spec and spec.submodule_search_locations) or ():
+        script = os.path.join(location, "kernel_cache.py")
+        if os.path.isfile(script):
+            print(script)
+            sys.exit(0)
+sys.exit(1)' 2>/dev/null ||
+        python3 -c '
+import importlib.util, os, sys
 
-# Whether FLASHINFER_WORKSPACE_BASE is the workspace that TRTLLM_CACHE_DIR gives
-# (tensorrt_llm/_bootstrap.py), which a parent process with it sets.
-function is_unified_workspace {
-    [ -n "$TRTLLM_CACHE_DIR" ] || return 1
-    local unified_root
-    unified_root=$(python3 -S -c \
-        'import os, sys; print(os.path.expanduser(sys.argv[1]))' "$TRTLLM_CACHE_DIR") || return 1
-    [ "$FLASHINFER_WORKSPACE_BASE" = "${unified_root%/}/flashinfer" ]
+spec = importlib.util.find_spec("tensorrt_llm")
+for location in (spec and spec.submodule_search_locations) or ():
+    script = os.path.join(location, "kernel_cache.py")
+    if os.path.isfile(script):
+        print(script)
+        sys.exit(0)
+sys.exit(1)'
 }
 
 # FLASHINFER_CUBIN_DIR is left unset so FlashInfer keeps downloaded artifacts,
 # which include compiler inputs, inside the per-rank workspace. A caller-set
 # value is preserved. See docs/source/llm-api/index.md.
 function configure_flashinfer_workspace {
-    local workspace_root="${HOME:+$HOME/.cache/tensorrt_llm/flashinfer}"
-    # The kernel cache directory (tensorrt_llm/kernel_cache.py) holds the workspaces before
-    # TRTLLM_CACHE_DIR does.
-    local root_variable=
-    if [ -n "$TRTLLM_KERNEL_CACHE_DIR" ]; then
-        root_variable=TRTLLM_KERNEL_CACHE_DIR
-    elif [ -n "$TRTLLM_CACHE_DIR" ]; then
-        root_variable=TRTLLM_CACHE_DIR
+    # The kernel cache (CacheLayout.flashinfer_workspaces in
+    # tensorrt_llm/kernel_cache.py) decides, as it does for the workers of an
+    # MPI pool.
+    local script decision workspace_root
+    if ! script=$(kernel_cache_script) || \
+        ! decision=$(python3 -S -I "$script" flashinfer-workspaces); then
+        log_stderr "Failed to find how the ranks get their FlashInfer JIT workspaces"
+        use_unique_flashinfer_workspace
+        return
     fi
-    if [ -n "$root_variable" ]; then
-        local cache_root
-        if ! cache_root=$(python3 -S -c \
-            'import os, sys; print(os.path.expanduser(sys.argv[1]))' "${!root_variable}"); then
-            log_stderr "Failed to expand $root_variable=${!root_variable}"
+    case "$decision" in
+        keep)
+            return
+            ;;
+        unset)
+            # The kernel cache of each rank sets the workspace, so that it is
+            # not explicit in a nested pool or a child process.
+            unset FLASHINFER_WORKSPACE_BASE TRTLLM_FLASHINFER_WORKSPACE_MANAGED
+            return
+            ;;
+        "share "?*)
+            unset TRTLLM_FLASHINFER_WORKSPACE_MANAGED
+            export FLASHINFER_WORKSPACE_BASE="${decision#share }"
+            return
+            ;;
+        "slots "?*)
+            workspace_root="${decision#slots }"
+            ;;
+        *)
+            log_stderr "Unexpected FlashInfer JIT workspace setup: $decision"
             use_unique_flashinfer_workspace
             return
-        fi
-        workspace_root="${cache_root%/}/flashinfer"
-    fi
-
-    # A workspace that the kernel cache did not set is explicit, also when it is
-    # the directory of TRTLLM_KERNEL_CACHE_DIR.
-    if [ -n "$FLASHINFER_WORKSPACE_BASE" ] && \
-        { [ "$FLASHINFER_WORKSPACE_BASE" != "$workspace_root" ] || \
-            [ "$root_variable" = "TRTLLM_KERNEL_CACHE_DIR" ]; }; then
-        # The workspace of TRTLLM_CACHE_DIR follows TRTLLM_KERNEL_CACHE_DIR, as
-        # does a workspace that the kernel cache of a parent process set. Without
-        # TRTLLM_KERNEL_CACHE_DIR, the latter holds the rank workspaces.
-        if ! is_unified_workspace; then
-            is_kernel_cache_workspace || return 0
-            if [ "$root_variable" != "TRTLLM_KERNEL_CACHE_DIR" ]; then
-                workspace_root="$FLASHINFER_WORKSPACE_BASE"
-            fi
-        fi
+            ;;
+    esac
+    # The default root is in the home directory, which must be set.
+    if [ "${workspace_root:0:2}" = "~/" ]; then
+        workspace_root="${HOME:+$HOME/${workspace_root:2}}"
     fi
 
     # Isolate every rank, a single-rank launch included, so processes from
     # concurrent launches cannot share FlashInfer's default workspace.
-    if [ "${TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS:-1}" = "0" ]; then
-        if [ "$root_variable" = "TRTLLM_KERNEL_CACHE_DIR" ]; then
-            # The kernel cache of each rank sets this workspace, so that it is
-            # not explicit in a nested pool or a child process.
-            unset FLASHINFER_WORKSPACE_BASE
-        elif [ -n "$root_variable" ]; then
-            export FLASHINFER_WORKSPACE_BASE="$workspace_root"
-        fi
-        return
-    fi
-
-    if [ "$root_variable" = "TRTLLM_CACHE_DIR" ]; then
+    if [ -z "$TRTLLM_KERNEL_CACHE_DIR" ] && [ -n "$TRTLLM_CACHE_DIR" ]; then
         log_stderr "Warning: FlashInfer isolation remains enabled; set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better cache reuse at the risk of concurrent writes."
     fi
 

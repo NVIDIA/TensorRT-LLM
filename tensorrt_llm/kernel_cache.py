@@ -18,8 +18,9 @@
 With ``TRTLLM_KERNEL_CACHE_DIR=<dir>``, each TensorRT-LLM process keeps the JIT kernels it builds
 in ``<dir>`` and reuses the ones that earlier processes built there. :func:`configure`, which
 ``import tensorrt_llm`` runs before it imports ``torch``, points the caches of :data:`CACHES` into
-``<dir>``, except those whose variables are already set. A value that it gave a variable in a
-parent process does not count (:func:`managed`). Each of these caches keys a kernel by what
+``<dir>``, except those whose variables the user set. :class:`CacheLayout` gives the directory of
+each cache. ``load``, ``store``, MPI pools and ``trtllm-llmapi-launch`` use it too, so that they
+agree with the processes. Each of these caches keys a kernel by what
 the kernel was built from, or keeps it under a directory named after the rest
 (:attr:`Cache.sources`). The compile commands of the FlashInfer builds name the rest
 (:func:`mark_flashinfer_inputs`). A cache keeps its own directory when a variable is set that
@@ -41,7 +42,8 @@ starts afresh only the units of its caches.
   that they compile an old mtime (:func:`settle_ninja_sources`). A process then gives the
   FlashInfer builds of its workspace that are older than the install an older mtime still, so that
   ninja rebuilds them, unless a load for the same installed files, after their install, made the
-  workspace's directory (:func:`expire_old_builds`).
+  workspace's directory (:func:`expire_old_builds`). It does not load a type whose processes use
+  another directory (:attr:`CacheDir.loadable`).
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
   lists the units of the pool that the job read, which loads do not read. It does not add again a
   unit that the load copied and that a prune or a quarantine removed since, also when a library
@@ -49,7 +51,7 @@ starts afresh only the units of its caches.
   the load found missing or damaged, it writes again those that the job built with the same
   contents, and removes the other damaged ones. It removes nothing else. A unit whose origin it
   cannot tell, from the load or from the job, is not added. A type is not stored when a directory
-  of it cannot be listed.
+  of it cannot be listed, or when its processes use another directory.
 * ``prune`` removes from every type of the store the units that no job added or read in the last
   ``--keep-days`` days, unless another prune did so in the last hour or so, and the units whose
   objects are missing, which a later store can add again, and the quarantined records older than
@@ -104,6 +106,7 @@ import time
 import traceback
 from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import BinaryIO, TypeVar
 
 #: Names the directory of the kernel cache.
@@ -111,6 +114,25 @@ KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
 #: Lists, as JSON, the cache variables that :func:`configure` set and their values. Child processes
 #: inherit it with them (:func:`managed`).
 MANAGED_ENV = "TRTLLM_KERNEL_CACHE_MANAGED"
+#: Names the directory with the caches of ``tensorrt_llm._bootstrap`` (:data:`UNIFIED_PATHS`).
+UNIFIED_CACHE_DIR_ENV = "TRTLLM_CACHE_DIR"
+#: Names the node-local directory with a Triton and an Inductor cache for each process
+#: (``tensorrt_llm._local_cache``).
+LOCAL_CACHE_DIR_ENV = "TRTLLM_LOCAL_CACHE_DIR"
+#: Names the directory through which processes share DeepGEMM builds (``tensorrt_llm._jit_share``).
+SHARE_DIR_ENV = "TLLM_JIT_SHARE_DIR"
+#: ``"1"`` when :data:`SHARE_DIR_ENV` is the directory of the launch, which holds no DeepGEMM cache.
+SHARE_DEFAULT_ENV = "TLLM_JIT_SHARE_DEFAULT"
+#: Names the FlashInfer workspace, in whose ``.cache/flashinfer`` FlashInfer keeps its builds.
+FLASHINFER_ENV = "FLASHINFER_WORKSPACE_BASE"
+#: ``"1"`` when :data:`FLASHINFER_ENV` is a workspace ``rank-<n>`` that ``trtllm-llmapi-launch`` or
+#: an MPI pool locked for the process.
+FLASHINFER_SLOT_ENV = "TRTLLM_FLASHINFER_WORKSPACE_MANAGED"
+#: ``"0"`` makes the ranks of ``trtllm-llmapi-launch``, or the workers of an MPI pool, share one
+#: FlashInfer workspace.
+FLASHINFER_PER_PROCESS_ENV = "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"
+#: Directory of the FlashInfer workspaces ``rank-<n>`` when no other directory applies.
+FLASHINFER_SLOT_ROOT = "~/.cache/tensorrt_llm/flashinfer"
 DEFAULT_KEEP_DAYS = 10.0
 DEFAULT_MAX_BYTES = 16 << 30
 #: Directory of the pool in the store; another layout of the pool would take another name.
@@ -211,6 +233,10 @@ class Cache:
             (:func:`unit_key`). The library uses an output of a ninja build when the output
             exists, without ninja, so the store leaves out a unit with an output that ninja did
             not finish (:func:`_ninja_finished`).
+        local: ``TRTLLM_LOCAL_CACHE_DIR`` gives each process a directory of its own for the cache
+            (``tensorrt_llm._local_cache``).
+        share: A ``TLLM_JIT_SHARE_DIR`` that the user sets holds the cache in ``subdir``
+            (``tensorrt_llm._jit_share``).
     """
 
     env: str
@@ -223,6 +249,8 @@ class Cache:
     pool_key: tuple[str, ...] = ("cuda",)
     node_files: tuple[str, ...] = ()
     build_dirs: bool = False
+    local: bool = False
+    share: bool = False
 
 
 #: The caches of the kernel cache directory. Each one's key covers what the cached code was built
@@ -237,9 +265,9 @@ CACHES = (
         pool_key=("cuda", "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base"),
     ),
     # Key: kernel source and the sources it calls, Triton build, options and target.
-    Cache("TRITON_CACHE_DIR", "triton", pool_key=("cuda", "triton")),
+    Cache("TRITON_CACHE_DIR", "triton", pool_key=("cuda", "triton"), local=True),
     # Keys: graph or generated source, torch version and configuration.
-    Cache("TORCHINDUCTOR_CACHE_DIR", "inductor", pool_key=("cuda", "torch", "triton")),
+    Cache("TORCHINDUCTOR_CACHE_DIR", "inductor", pool_key=("cuda", "torch", "triton"), local=True),
     # Ninja builds of the sources of FlashInfer and TVM FFI, whose versions are in the type key;
     # CuTe DSL kernels keyed by their sources; downloaded cubins checked by sha256. The ranks of
     # trtllm-llmapi-launch and the workers of an MPI pool each lock a workspace of their own,
@@ -269,6 +297,7 @@ CACHES = (
         "deep_gemm",
         sources=("tensorrt_llm/deep_gemm/include/",),
         pool_key=("cuda", "nvcc"),
+        share=True,
     ),
     # The DeepGEMM of the TensorRT-LLM library for SM90 keys a kernel by its GEMM shape only. Its
     # kernels compile the deep_gemm and CUDA headers in the include directory of the wheel, and
@@ -317,6 +346,31 @@ _FILES_KEYED = tuple(
     )
 )
 
+#: Path in ``TRTLLM_CACHE_DIR`` of each variable that ``tensorrt_llm._bootstrap`` sets when the
+#: variable is unset.
+UNIFIED_PATHS = {
+    "TLLM_AUTOTUNER_CACHE_PATH": "autotuner/cache.json",
+    "TORCHINDUCTOR_CACHE_DIR": "inductor",
+    "TRITON_CACHE_DIR": "triton",
+    "TORCH_EXTENSIONS_DIR": "torch_extensions",
+    "FLASHINFER_WORKSPACE_BASE": "flashinfer",
+    "CUTE_DSL_CACHE_DIR": "cute_dsl",
+    "DG_JIT_CACHE_DIR": "deep_gemm",
+    "TRTLLM_DG_CACHE_DIR": "trtllm_deep_gemm",
+    "TRTLLM_GEN_JIT_CACHE_DIR": "trtllm_gen",
+    "CUDA_CACHE_PATH": "cuda",
+}
+
+#: What gives the directory of a cache (:attr:`CacheDir.owner`), in the order of
+#: :class:`CacheLayout`.
+USER = "user"
+KERNEL_CACHE = "kernel_cache"
+SLOT = "slot"
+LOCAL = "local"
+SHARE = "share"
+UNIFIED = "unified"
+DEFAULT = "default"
+
 #: Cache variables of ``TRTLLM_CACHE_DIR`` (``tensorrt_llm._bootstrap``) that the kernel cache
 #: directory does not hold, with the reason.
 NOT_KEPT = {
@@ -341,12 +395,10 @@ def log(message: str) -> None:
     print(f"[kernel_cache] {message}", file=sys.stderr, flush=True)
 
 
-def flashinfer_workspace_root(environ: Mapping[str, str]) -> str | None:
-    """Directory of the per-rank FlashInfer workspaces in ``$TRTLLM_KERNEL_CACHE_DIR``, if set."""
-    root = environ.get(KERNEL_CACHE_DIR_ENV)
-    if not root:
-        return None
-    return str(Path(os.path.expanduser(root)) / _CACHE_BY_ENV["FLASHINFER_WORKSPACE_BASE"].subdir)
+def unified_paths(root: str) -> dict[str, str]:
+    """The value that ``TRTLLM_CACHE_DIR=<root>`` gives each variable of :data:`UNIFIED_PATHS`."""
+    root = os.path.expanduser(root)
+    return {name: os.path.join(root, *path.split("/")) for name, path in UNIFIED_PATHS.items()}
 
 
 def _nvcc_toolkit(environ: Mapping[str, str]) -> tuple[str, str] | None:
@@ -554,18 +606,284 @@ def disown(environ: MutableMapping[str, str], names: Collection[str]) -> None:
         environ.pop(MANAGED_ENV, None)
 
 
+def _local_cache_module() -> ModuleType | None:
+    """``tensorrt_llm._local_cache``, also when this file runs as a script, or None without it.
+
+    That module also uses only the standard library.
+    """
+    if __package__:
+        return importlib.import_module(f"{__package__}._local_cache")
+    name = "_trtllm_kernel_cache_local_cache"
+    module = sys.modules.get(name)
+    if module is None:
+        path = Path(__file__).with_name("_local_cache.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except OSError:
+            del sys.modules[name]
+            return None
+    return module
+
+
+@dataclasses.dataclass(frozen=True)
+class CacheDir:
+    """The directory of a cache in the processes of an environment (:meth:`CacheLayout.dir`).
+
+    Attributes:
+        cache: The cache.
+        path: The directory, or None when the processes pick it: a directory ``worker-<N>`` of
+            ``TRTLLM_LOCAL_CACHE_DIR``, or the default directory of the library.
+        owner: What gives the directory, from :data:`USER` to :data:`DEFAULT` (:class:`CacheLayout`).
+        kernel_cache: The directory of the cache in the kernel cache directory, or None when the
+            kernel cache directory does not hold the cache.
+    """
+
+    cache: Cache
+    path: str | None
+    owner: str
+    kernel_cache: Path | None
+
+    @property
+    def loadable(self) -> bool:
+        """Whether the processes use the directory of the cache in the kernel cache directory.
+
+        ``load`` then fills the directory that the processes use, and ``store`` reads it.
+        """
+        return (
+            self.kernel_cache is not None
+            and self.path is not None
+            and _is_in_dir(Path(self.path), self.kernel_cache)
+        )
+
+    @property
+    def where(self) -> str:
+        """The directory and its owner, or what picks the directory, for a message."""
+        if self.path is not None:
+            return f"{self.path} ({self.owner})"
+        if self.owner == LOCAL:
+            return f"a directory of {LOCAL_CACHE_DIR_ENV}"
+        return "the default directory of the library"
+
+
+class CacheLayout:
+    """The directory of each cache of :data:`CACHES` in the processes of an environment.
+
+    A cache uses the first of these directories that applies:
+
+    1. The value of its variable, when TensorRT-LLM did not set it (:data:`USER`).
+    2. Its directory in the kernel cache directory, ``$TRTLLM_KERNEL_CACHE_DIR``
+       (:data:`KERNEL_CACHE`, :func:`cache_dirs`).
+    3. A directory ``worker-<N>`` of ``TRTLLM_LOCAL_CACHE_DIR`` (:data:`LOCAL`,
+       :attr:`Cache.local`).
+    4. The directory of a ``TLLM_JIT_SHARE_DIR`` that the user set (:data:`SHARE`,
+       :attr:`Cache.share`).
+    5. Its path in ``TRTLLM_CACHE_DIR`` (:data:`UNIFIED`, :data:`UNIFIED_PATHS`).
+    6. The default directory of the library (:data:`DEFAULT`).
+
+    TensorRT-LLM gives the values of the steps 2 to 5 in this process or in a parent process.
+    :data:`MANAGED_ENV` lists those of step 2 (:func:`managed`). A value of step 2 to 5 yields to
+    the kernel cache directory of the process, as the steps 3 to 5 keep a value that is set. A
+    FlashInfer workspace ``rank-<n>`` that ``trtllm-llmapi-launch`` or an MPI pool locked for the
+    process stays (:data:`SLOT`). An empty value counts as unset.
+
+    :func:`configure`, ``load``, ``store``, MPI pools and ``trtllm-llmapi-launch`` use this class.
+    ``load`` thus fills the directories that the processes use, and ``store`` reads them.
+
+    Args:
+        environ: The environment of the processes.
+        package_dir: The ``tensorrt_llm`` package whose RECORD names the directories of the caches
+            with :attr:`Cache.sources` (:func:`source_digests`).
+        kernel_root: The kernel cache directory of the processes; ``$TRTLLM_KERNEL_CACHE_DIR`` by
+            default.
+        digests: The :func:`source_digests` to use instead of those of ``package_dir``.
+        nvcc: The :func:`nvcc_digest` to use instead of the one of ``environ``.
+    """
+
+    def __init__(
+        self,
+        environ: Mapping[str, str],
+        package_dir: Path | None = None,
+        kernel_root: Path | str | None = None,
+        digests: Mapping[str, str] | None = None,
+        nvcc: str | None = None,
+    ) -> None:
+        self.environ = environ
+        root = environ.get(KERNEL_CACHE_DIR_ENV) if kernel_root is None else str(kernel_root)
+        self.kernel_root = Path(os.path.expanduser(root)) if root else None
+        self._package_dir = package_dir
+        self._digests = digests
+        self._nvcc = nvcc
+        self._managed = managed(environ)
+
+    def _value(self, name: str) -> str | None:
+        return self.environ.get(name) or None
+
+    def _local_base(self) -> str | None:
+        """``TRTLLM_LOCAL_CACHE_DIR`` as ``_local_cache`` reads it."""
+        return (self.environ.get(LOCAL_CACHE_DIR_ENV) or "").strip() or None
+
+    def _kernel_cache_dir(self, cache: Cache) -> Path | None:
+        """The directory of ``cache`` in the kernel cache directory, or None when none applies.
+
+        None applies without a kernel cache directory, when a variable of the cache's
+        :attr:`Cache.unkeyed_env` is set, or when its sources have no digest.
+        """
+        if self.kernel_root is None or any(name in self.environ for name in cache.unkeyed_env):
+            return None
+        if cache.sources:
+            if self._digests is None:
+                self._digests = source_digests(self._package_dir)
+            if self._nvcc is None:
+                self._nvcc = nvcc_digest(self.environ)
+        return _cache_dir(self.kernel_root, cache, self._digests or {}, self._nvcc or "none")
+
+    def _is_local_dir(self, cache: Cache, value: str) -> bool:
+        """Whether ``value`` is the directory of ``cache`` in a ``worker-<N>`` of ``_local_cache``."""
+        base = self._local_base()
+        if not cache.local or base is None:
+            return False
+        local_cache = _local_cache_module()
+        if local_cache is None:
+            return False
+        environ = {LOCAL_CACHE_DIR_ENV: base, cache.env: value}
+        local_cache.strip_managed_env(environ)
+        return cache.env not in environ
+
+    def _share_dir(self, cache: Cache) -> str | None:
+        share = self._value(SHARE_DIR_ENV)
+        if not cache.share or share is None or self.environ.get(SHARE_DEFAULT_ENV) == "1":
+            return None
+        return os.path.join(share, cache.subdir)
+
+    def _unified_path(self, name: str) -> str | None:
+        root = self._value(UNIFIED_CACHE_DIR_ENV)
+        return None if root is None else unified_paths(root).get(name)
+
+    def owner(self, name: str, value: str) -> str:
+        """What gave ``value`` to the variable ``name`` of a cache: :data:`USER` to :data:`UNIFIED`."""
+        cache = _CACHE_BY_ENV[name]
+        if self._managed.get(name) == value:
+            return KERNEL_CACHE
+        if name == FLASHINFER_ENV and self.environ.get(FLASHINFER_SLOT_ENV) == "1":
+            return SLOT
+        if self._is_local_dir(cache, value):
+            return LOCAL
+        if value == self._share_dir(cache):
+            return SHARE
+        if value == self._unified_path(name):
+            return UNIFIED
+        return USER
+
+    def dir(self, name: str) -> CacheDir:
+        """The directory that the processes use for the cache of the variable ``name``."""
+        cache = _CACHE_BY_ENV[name]
+        target = self._kernel_cache_dir(cache)
+        value = self._value(name)
+        if value is not None:
+            owner = self.owner(name, value)
+            if owner in (USER, SLOT):
+                return CacheDir(cache, value, owner, target)
+            if target is not None:
+                return CacheDir(cache, str(target), KERNEL_CACHE, target)
+            # apply() removes a value of step 2 when no directory of the kernel cache directory
+            # applies.
+            if owner != KERNEL_CACHE or self.kernel_root is None:
+                return CacheDir(cache, value, owner, target)
+        elif target is not None:
+            return CacheDir(cache, str(target), KERNEL_CACHE, target)
+        if cache.local and self._local_base() is not None:
+            return CacheDir(cache, None, LOCAL, target)
+        share = self._share_dir(cache)
+        if share is not None:
+            return CacheDir(cache, share, SHARE, target)
+        unified = self._unified_path(name)
+        if unified is not None:
+            return CacheDir(cache, unified, UNIFIED, target)
+        return CacheDir(cache, None, DEFAULT, target)
+
+    def apply(self) -> dict[str, str]:
+        """Point the caches of :data:`CACHES` into the kernel cache directory, as :meth:`dir` gives.
+
+        ``environ`` must be mutable. The variables of step 2 that no directory of the kernel cache
+        directory replaces are removed. A cache whose :attr:`Cache.create` directory cannot be
+        made keeps its other directory. :data:`MANAGED_ENV` then lists the variables that this
+        sets. Without a kernel cache directory, nothing changes.
+
+        Returns:
+            The variables that were set, with their values.
+        """
+        if self.kernel_root is None:
+            return {}
+        environ = self.environ
+        changed = {}
+        for cache in CACHES:
+            directory = self.dir(cache.env)
+            if cache.env in self._managed:
+                del environ[cache.env]
+            if directory.owner != KERNEL_CACHE:
+                continue
+            if cache.create:
+                try:
+                    Path(directory.path).mkdir(parents=True, exist_ok=True)
+                except OSError as error:
+                    log(f"not setting {cache.env}: {error}")
+                    continue
+            environ[cache.env] = changed[cache.env] = directory.path
+        if changed:
+            environ[MANAGED_ENV] = json.dumps(changed, sort_keys=True)
+        else:
+            environ.pop(MANAGED_ENV, None)
+        return changed
+
+    def flashinfer_workspaces(
+        self, explicit: bool = False, default_root: str = FLASHINFER_SLOT_ROOT
+    ) -> tuple[str, str | None]:
+        """How the ranks of ``trtllm-llmapi-launch``, or an MPI pool's workers, get a workspace.
+
+        The processes keep a FlashInfer workspace of :data:`USER`. Each process otherwise locks a
+        workspace ``rank-<n>`` in a root: the FlashInfer directory of the kernel cache directory, a
+        workspace of step 2 without it, the one of ``TRTLLM_CACHE_DIR``, or else ``default_root``.
+        With ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0``, the processes share one workspace
+        instead: the one that the kernel cache of each process gives, or the one that they get.
+
+        Args:
+            explicit: The caller gives the workspace, as the overrides of an MPI pool can.
+            default_root: The root when no other one applies.
+
+        Returns:
+            ``("keep", None)`` when the processes keep the workspace of the environment, or none;
+            ``("unset", None)`` when the kernel cache of each process sets the workspace;
+            ``("share", <path>)`` when the processes share the workspace ``<path>``;
+            ``("slots", <root>)`` when each process locks a workspace ``<root>/rank-<n>``.
+        """
+        value = self._value(FLASHINFER_ENV)
+        if explicit or (value is not None and self.owner(FLASHINFER_ENV, value) == USER):
+            return "keep", None
+        target = self._kernel_cache_dir(_CACHE_BY_ENV[FLASHINFER_ENV])
+        unified = self._unified_path(FLASHINFER_ENV)
+        if self.environ.get(FLASHINFER_PER_PROCESS_ENV, "1") == "0":
+            if target is not None:
+                return "unset", None
+            if value is None and unified is not None:
+                return "share", unified
+            return "keep", None
+        if target is not None:
+            return "slots", str(target)
+        if value is not None and self._managed.get(FLASHINFER_ENV) == value:
+            return "slots", value
+        return "slots", unified or default_root
+
+
 def configure(
     environ: MutableMapping[str, str] | None = None,
     package_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Point the caches of :data:`CACHES` into ``$TRTLLM_KERNEL_CACHE_DIR``.
-
-    A cache whose variable is set keeps it, unless the variable still has the value that a
-    :func:`configure` gave it (:func:`managed`). A child process inherits such a value, which can
-    come from another kernel cache directory, so the variable is set again. A cache is not set
-    when a variable of its :attr:`Cache.unkeyed_env` is set, or when its :attr:`Cache.create`
-    directory cannot be made. Without ``$TRTLLM_KERNEL_CACHE_DIR``, nothing changes.
-    :data:`MANAGED_ENV` lists the variables that it sets.
+    """Point the caches of :data:`CACHES` into ``$TRTLLM_KERNEL_CACHE_DIR`` (:meth:`CacheLayout.apply`).
 
     Args:
         environ: The environment to update; ``os.environ`` by default.
@@ -576,35 +894,7 @@ def configure(
         The variables that were set, with their values.
     """
     environ = os.environ if environ is None else environ
-    root = environ.get(KERNEL_CACHE_DIR_ENV, "")
-    if not root:
-        return {}
-    for name in managed(environ):
-        del environ[name]
-    root = Path(os.path.expanduser(root))
-    digests = None
-    nvcc = nvcc_digest(environ)
-    changed = {}
-    for cache in CACHES:
-        if cache.env in environ or any(name in environ for name in cache.unkeyed_env):
-            continue
-        if cache.sources and digests is None:
-            digests = source_digests(package_dir)
-        path = _cache_dir(root, cache, digests or {}, nvcc)
-        if path is None:
-            continue
-        if cache.create:
-            try:
-                path.mkdir(parents=True, exist_ok=True)
-            except OSError as error:
-                log(f"not setting {cache.env}: {error}")
-                continue
-        environ[cache.env] = changed[cache.env] = str(path)
-    if changed:
-        environ[MANAGED_ENV] = json.dumps(changed, sort_keys=True)
-    else:
-        environ.pop(MANAGED_ENV, None)
-    return changed
+    return CacheLayout(environ, package_dir).apply()
 
 
 def _cache_dir(root: Path, cache: Cache, digests: Mapping[str, str], nvcc: str) -> Path | None:
@@ -1564,10 +1854,9 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
 
     A unit that cannot be copied whole is left out, as are the units still to copy when the
     timeout passes; the load is cold when it copies none. After a load that copied ninja builds,
-    :func:`settle_ninja_sources` lets ninja take them as current. The builds of a cache with
-    :attr:`Cache.ninja_sources` are not loaded when its variable names a directory outside
-    ``dest``: the processes then use that directory, whose builds settled sources can hide a change
-    from.
+    :func:`settle_ninja_sources` lets ninja take them as current. A type is not loaded when its
+    processes use a directory outside ``dest`` (:attr:`CacheDir.loadable`). Settled sources could
+    then also hide a change from the ninja builds of that directory.
 
     The marker of ``dest`` lists, by type, the objects that were missing or damaged
     (``bad_objects``), which :func:`publish_units` writes again or removes. After a load that
@@ -1600,6 +1889,7 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
             raise StoreError("cannot tell which units this node can use")
         digests = source_digests()
         dirs = cache_dirs(partial, digests, versions["nvcc"])
+        layout = CacheLayout(os.environ, kernel_root=dest, digests=digests, nvcc=versions["nvcc"])
         # Per unit: the type's objects directory, the cache directory, the unit's files, the
         # type's name in the store and the unit.
         plan: list[tuple[str, Path, dict[str, list], str, str]] = []
@@ -1607,11 +1897,11 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
         adders = []
         ninja_labels = set()
         for name, unit_type in unit_types(store, versions, digests).items():
+            directory = layout.dir(name)
+            if not directory.loadable:
+                log(f"not loading {unit_type.cache.subdir}: the processes use {directory.where}")
+                continue
             if unit_type.cache.ninja_sources:
-                configured = os.environ.get(name)
-                if configured and not _is_in_dir(Path(configured), dest):
-                    log(f"not loading {unit_type.cache.subdir}: {name} is {configured}")
-                    continue
                 ninja_labels.add(_type_name(unit_type))
             check_pool(store, unit_type)
             found = list_records(unit_type)
@@ -2165,7 +2455,8 @@ def publish_units(
     replaced; :func:`prune_store` removes what no job added or read lately. When the marker of
     ``source``, its list of copied units, or the status of a file, cannot be read, the store does
     not know which files the load copied, and does not store the units concerned. A type is not
-    stored when a directory of it cannot be listed, as its units could then miss files.
+    stored when a directory of it cannot be listed, as its units could then miss files. Nor is it
+    stored when its processes use a directory outside ``source`` (:attr:`CacheDir.loadable`).
 
     Each type is stored on its own, and a type that fails is tried once more (:func:`_try_twice`).
 
@@ -2199,6 +2490,7 @@ def publish_units(
         "-".join(part for part in (name, scope, f"node{node}") if part), shorten=True
     )
     directories = cache_dirs(source, digests, versions["nvcc"])
+    layout = CacheLayout(os.environ, kernel_root=source, digests=digests, nvcc=versions["nvcc"])
     if loaded_at is not None and _atime_moves(source) is False:
         log(
             f"reads do not move atime on in {source}, so the store lists no unit as read: a "
@@ -2208,6 +2500,10 @@ def publish_units(
     plans = []
     for variable, unit_type in types.items():
         label = _type_name(unit_type)
+        directory = layout.dir(variable)
+        if not directory.loadable:
+            log(f"not storing {label}: the processes use {directory.where}")
+            continue
         # A unit with a directory that the search skipped would go into the pool without its files.
         _, units = _try_twice(
             f"not storing {label}", _cache_units, directories[variable], unit_type.cache
@@ -2848,6 +3144,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     directory_arg(sub)
     sub.add_argument("--summary", type=Path, help="Write the JSON report here.")
+
+    commands.add_parser(
+        "flashinfer-workspaces",
+        help="Print how the ranks of trtllm-llmapi-launch get their FlashInfer workspaces: keep, "
+        "unset, share <workspace> or slots <root> (CacheLayout.flashinfer_workspaces).",
+    )
     args = parser.parse_args(argv)
     if not getattr(args, "keep_days", 1.0) > 0:
         parser.error("--keep-days must be positive")
@@ -2860,6 +3162,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.command == "flashinfer-workspaces":
+        action, path = CacheLayout(os.environ).flashinfer_workspaces()
+        print(action if path is None else f"{action} {path}")
+        return 0
     # Directories and files that others can write to are refused when read back.
     os.umask(0o022)
     if args.command == "usage":

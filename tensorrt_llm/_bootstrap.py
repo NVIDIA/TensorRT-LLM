@@ -82,30 +82,24 @@ _UNIFIED_CACHE_ENV_VARS = (
 
 
 def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
-    """Return cache environment defaults rooted at ``cache_root``."""
-    cache_root = os.path.expanduser(cache_root)
-    return {
-        "TLLM_AUTOTUNER_CACHE_PATH": os.path.join(cache_root, "autotuner", "cache.json"),
-        "TORCHINDUCTOR_CACHE_DIR": os.path.join(cache_root, "inductor"),
-        "TRITON_CACHE_DIR": os.path.join(cache_root, "triton"),
-        "TORCH_EXTENSIONS_DIR": os.path.join(cache_root, "torch_extensions"),
-        "FLASHINFER_WORKSPACE_BASE": os.path.join(cache_root, "flashinfer"),
-        "CUTE_DSL_CACHE_DIR": os.path.join(cache_root, "cute_dsl"),
-        "DG_JIT_CACHE_DIR": os.path.join(cache_root, "deep_gemm"),
-        _TRTLLM_DG_CACHE_ENV: os.path.join(cache_root, "trtllm_deep_gemm"),
-        "TRTLLM_GEN_JIT_CACHE_DIR": os.path.join(cache_root, "trtllm_gen"),
-        "CUDA_CACHE_PATH": os.path.join(cache_root, "cuda"),
-    }
+    """Return cache environment defaults rooted at ``cache_root``.
+
+    See :data:`tensorrt_llm.kernel_cache.UNIFIED_PATHS`.
+    """
+    from . import kernel_cache
+
+    return kernel_cache.unified_paths(cache_root)
 
 
 def _setup_kernel_cache() -> None:
     """Point the JIT kernel caches into ``TRTLLM_KERNEL_CACHE_DIR`` when it is set.
 
-    See :mod:`tensorrt_llm.kernel_cache`. Runs before :func:`_setup_jit_share` and
-    :func:`_setup_unified_cache`, so that its directories take precedence over theirs. This
-    includes the per-worker Triton and Inductor directories of ``TRTLLM_LOCAL_CACHE_DIR``
-    (:mod:`tensorrt_llm._local_cache`), which then keeps no directory. A cache variable that the
-    kernel cache of a parent process set follows the directory of this process.
+    :class:`tensorrt_llm.kernel_cache.CacheLayout` gives the directory of each cache. This runs
+    before :func:`_setup_jit_share` and :func:`_setup_unified_cache`, so that its directories take
+    precedence over theirs. This includes the per-worker Triton and Inductor directories of
+    ``TRTLLM_LOCAL_CACHE_DIR`` (:mod:`tensorrt_llm._local_cache`), which then keeps no directory.
+    A cache variable that TensorRT-LLM set in a parent process follows the directory of this
+    process.
     """
     if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
         from . import kernel_cache
