@@ -22,9 +22,11 @@
 #include <csignal>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace
 {
@@ -234,4 +236,77 @@ TEST(MpiUtilsFaultToleranceTest, DefaultHandlerKillsViaSignal)
     {
         EXPECT_EQ(WTERMSIG(status), SIGABRT);
     }
+}
+
+TEST(MpiUtilsGathervLayoutTest, ValidCountsAndBoundaries)
+{
+    {
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({});
+        EXPECT_EQ(layout.totalCount, 0u);
+        EXPECT_TRUE(layout.displs.empty());
+    }
+    {
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({0, 0});
+        EXPECT_EQ(layout.totalCount, 0u);
+        EXPECT_EQ(layout.displs, (std::vector<int>{0, 0}));
+    }
+    {
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({3, 5, 0, 2});
+        EXPECT_EQ(layout.totalCount, 10u);
+        EXPECT_EQ(layout.displs, (std::vector<int>{0, 3, 8, 8}));
+    }
+    {
+        constexpr int kMaxInt = std::numeric_limits<int>::max();
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt, 0});
+        EXPECT_EQ(layout.totalCount, static_cast<size_t>(kMaxInt));
+        EXPECT_EQ(layout.displs, (std::vector<int>{0, kMaxInt}));
+    }
+    {
+        constexpr int kMaxInt = std::numeric_limits<int>::max();
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt, 4});
+        EXPECT_EQ(layout.totalCount, static_cast<size_t>(kMaxInt) + 4u);
+        EXPECT_EQ(layout.displs, (std::vector<int>{0, kMaxInt}));
+    }
+    {
+        constexpr int kMaxInt = std::numeric_limits<int>::max();
+        auto const layout = tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt, 4, 0});
+        EXPECT_EQ(layout.totalCount, static_cast<size_t>(kMaxInt) + 4u);
+        EXPECT_EQ(layout.displs, (std::vector<int>{0, kMaxInt, 0}));
+    }
+}
+
+TEST(MpiUtilsGathervLayoutTest, RejectsNegativeAndDisplacementOverflow)
+{
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    constexpr int kMinInt = std::numeric_limits<int>::min();
+
+    EXPECT_THROW(
+        static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({-1})), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({4, -1})),
+        tensorrt_llm::common::TllmException);
+    EXPECT_THROW(static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({kMinInt, 0})),
+        tensorrt_llm::common::TllmException);
+    EXPECT_THROW(static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt, 1, 1})),
+        tensorrt_llm::common::TllmException);
+    EXPECT_THROW(static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt, 4, 0, 1})),
+        tensorrt_llm::common::TllmException);
+    EXPECT_THROW(
+        static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervLayout({kMaxInt / 2 + 1, kMaxInt / 2 + 1, 1})),
+        tensorrt_llm::common::TllmException);
+}
+
+TEST(MpiUtilsGathervLayoutTest, TotalOnlyValidation)
+{
+    constexpr int kMaxInt = std::numeric_limits<int>::max();
+    constexpr int kMinInt = std::numeric_limits<int>::min();
+
+    EXPECT_EQ(tensorrt_llm::mpi::computeCheckedGathervTotal({}), 0u);
+    EXPECT_EQ(tensorrt_llm::mpi::computeCheckedGathervTotal({3, 5, 0, 2}), 10u);
+    EXPECT_EQ(
+        tensorrt_llm::mpi::computeCheckedGathervTotal({kMaxInt, kMaxInt, 1}), static_cast<size_t>(kMaxInt) * 2u + 1u);
+
+    EXPECT_THROW(
+        static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervTotal({4, -1})), tensorrt_llm::common::TllmException);
+    EXPECT_THROW(static_cast<void>(tensorrt_llm::mpi::computeCheckedGathervTotal({kMinInt, 0})),
+        tensorrt_llm::common::TllmException);
 }

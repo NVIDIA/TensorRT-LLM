@@ -176,27 +176,23 @@ void appendPackedTransferState(
 std::vector<std::uint64_t> gatherPackedTransferStates(
     std::shared_ptr<CacheTransceiverComm> const& comm, std::vector<std::uint64_t> const& packedStates)
 {
-    int localSize = static_cast<int>(packedStates.size());
+    int localSize = (packedStates.size() <= static_cast<size_t>(std::numeric_limits<int>::max()))
+        ? static_cast<int>(packedStates.size())
+        : -1;
     std::vector<int> sizes(comm->getSize());
     std::vector<std::uint64_t> gatheredStates;
     if (useMPI())
     {
         comm->allgather(&localSize, sizes.data(), 1, mpi::MpiType::kINT32);
-        std::vector<int> displs(comm->getSize());
-        size_t totalSize = 0;
-        for (int i = 0; i < comm->getSize(); i++)
-        {
-            displs[i] = static_cast<int>(totalSize);
-            totalSize += sizes[i];
-        }
-        gatheredStates.resize(totalSize);
-        comm->allgatherv(packedStates.data(), static_cast<int>(packedStates.size()), mpi::MpiType::kUINT64,
-            gatheredStates.data(), sizes, displs, mpi::MpiType::kUINT64);
+        auto const layout = mpi::computeCheckedGathervLayout(sizes);
+        gatheredStates.resize(layout.totalCount);
+        comm->allgatherv(packedStates.data(), localSize, mpi::MpiType::kUINT64, gatheredStates.data(), sizes,
+            layout.displs, mpi::MpiType::kUINT64);
     }
     else
     {
         comm->allgather(&localSize, std::ref(sizes), {});
-        size_t totalSize = std::accumulate(sizes.begin(), sizes.end(), 0);
+        size_t const totalSize = mpi::computeCheckedGathervTotal(sizes);
         gatheredStates.resize(totalSize);
         comm->allgatherv(std::ref(packedStates), std::ref(gatheredStates), std::cref(sizes), {});
     }
@@ -910,27 +906,23 @@ void CacheTransceiver::requestAndReceiveAsync(std::shared_ptr<LlmRequest> llmReq
 std::vector<LlmRequest::RequestIdType> gatherRequestIds(
     std::shared_ptr<CacheTransceiverComm> const& mComm, std::vector<LlmRequest::RequestIdType> const& requestIds)
 {
-    int localSize = static_cast<int>(requestIds.size());
+    int localSize = (requestIds.size() <= static_cast<size_t>(std::numeric_limits<int>::max()))
+        ? static_cast<int>(requestIds.size())
+        : -1;
     std::vector<int> sizes(mComm->getSize());
     std::vector<LlmRequest::RequestIdType> retData;
     if (useMPI())
     {
         mComm->allgather(&localSize, sizes.data(), 1, mpi::MpiType::kINT32);
-        std::vector<int> displs(mComm->getSize());
-        size_t totalSize = 0;
-        for (int i = 0; i < mComm->getSize(); i++)
-        {
-            displs[i] = totalSize;
-            totalSize += sizes[i];
-        }
-        retData.resize(totalSize);
-        mComm->allgatherv(requestIds.data(), static_cast<int>(requestIds.size()), mpi::MpiType::kUINT64, retData.data(),
-            sizes, displs, mpi::MpiType::kUINT64);
+        auto const layout = mpi::computeCheckedGathervLayout(sizes);
+        retData.resize(layout.totalCount);
+        mComm->allgatherv(requestIds.data(), localSize, mpi::MpiType::kUINT64, retData.data(), sizes, layout.displs,
+            mpi::MpiType::kUINT64);
     }
     else
     {
         mComm->allgather(&localSize, std::ref(sizes), {});
-        size_t totalSize = std::accumulate(sizes.begin(), sizes.end(), 0);
+        size_t const totalSize = mpi::computeCheckedGathervTotal(sizes);
         retData.resize(totalSize);
         mComm->allgatherv(std::ref(requestIds), std::ref(retData), std::cref(sizes), {});
     }
@@ -963,7 +955,9 @@ std::vector<executor::DisServingRequestStats> batchGenTransferSummary(
 
     auto str = oStream.str();
     std::vector<char> sendBuffer(str.begin(), str.end());
-    int const sendSize = static_cast<int>(sendBuffer.size());
+    int const sendSize = (sendBuffer.size() <= static_cast<size_t>(std::numeric_limits<int>::max()))
+        ? static_cast<int>(sendBuffer.size())
+        : -1;
 
     // --- Step 1: allgather per-rank buffer sizes ---
     std::vector<int> recvCounts(worldSize, 0);
@@ -977,22 +971,18 @@ std::vector<executor::DisServingRequestStats> batchGenTransferSummary(
     }
 
     // --- Step 2: allgatherv the serialized data ---
-    std::vector<int> displs(worldSize, 0);
-    int totalRecvSize = 0;
-    for (int r = 0; r < worldSize; ++r)
-    {
-        displs[r] = totalRecvSize;
-        totalRecvSize += recvCounts[r];
-    }
-    std::vector<char> recvBuffer(totalRecvSize, 0);
-
+    std::vector<char> recvBuffer;
     if (useMPI())
     {
-        comm->allgatherv(sendBuffer.data(), sendSize, mpi::MpiType::kCHAR, recvBuffer.data(), recvCounts, displs,
+        auto const layout = mpi::computeCheckedGathervLayout(recvCounts);
+        recvBuffer.assign(layout.totalCount, 0);
+        comm->allgatherv(sendBuffer.data(), sendSize, mpi::MpiType::kCHAR, recvBuffer.data(), recvCounts, layout.displs,
             mpi::MpiType::kCHAR);
     }
     else
     {
+        size_t const totalSize = mpi::computeCheckedGathervTotal(recvCounts);
+        recvBuffer.assign(totalSize, 0);
         comm->allgatherv(std::ref(sendBuffer), std::ref(recvBuffer), recvCounts, {});
     }
 

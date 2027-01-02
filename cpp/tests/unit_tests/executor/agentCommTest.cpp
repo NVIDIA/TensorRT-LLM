@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,9 +15,12 @@
  * limitations under the License.
  */
 
+#include "../common/stubProcessGroup.h"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/executor/cache_transmission/agent_utils/connection.h"
+#include "tensorrt_llm/executor/serializeUtils.h"
 #include <gtest/gtest.h>
+#include <sstream>
 
 using namespace tensorrt_llm::batch_manager::kv_cache_manager;
 using namespace tensorrt_llm::runtime;
@@ -230,6 +233,65 @@ TEST_P(AgentCommTest, AgentConnectionManagerConnect)
         ASSERT_EQ(recvData[i], 'a');
     }
     TLLM_LOG_INFO("after finish");
+}
+
+TEST_P(AgentCommTest, AgentConnectionManagerProcessGroupBootstrap)
+{
+    namespace su = tensorrt_llm::executor::serialize_utils;
+    using tensorrt_llm::testing::ScopedProcessGroupGuard;
+    using tensorrt_llm::testing::StubProcessGroup;
+    std::vector<tensorrt_llm::batch_manager::BaseTransBufferManager*> bufferManagers{mTransBufferManager.get()};
+
+    // Valid 2-rank ProcessGroup bootstrap control.
+    {
+        AgentState const peerState{"peer_agent", "peer_connection_info"};
+        std::ostringstream oss;
+        su::serialize(peerState, oss);
+        std::string const peerBytes = oss.str();
+        int32_t const peerSize = static_cast<int32_t>(peerBytes.size());
+
+        int callIdx = 0;
+        auto pg = c10::make_intrusive<StubProcessGroup>(0, 2,
+            [&](at::Tensor& out, at::Tensor& in)
+            {
+                if (callIdx++ == 0)
+                {
+                    out.narrow(0, 0, 1).copy_(in);
+                    out.index_put_({1}, peerSize);
+                }
+                else
+                {
+                    int64_t const maxSize = in.numel();
+                    out.narrow(0, 0, maxSize).copy_(in);
+                    auto peerTensor = at::from_blob(
+                        const_cast<char*>(peerBytes.data()), {peerSize}, c10::TensorOptions{}.dtype(torch::kChar));
+                    out.narrow(0, maxSize, peerSize).copy_(peerTensor);
+                }
+            });
+        ScopedProcessGroupGuard guard{pg};
+
+        auto connectionManager = std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend);
+        ASSERT_NE(connectionManager, nullptr);
+        EXPECT_EQ(pg->allgatherCount(), 2);
+        auto const& states = connectionManager->getCommState().getAgentState();
+        ASSERT_EQ(states.size(), 2u);
+        EXPECT_EQ(states[1], peerState);
+    }
+
+    // Negative peer size rejected before payload allgatherv.
+    {
+        auto pg = c10::make_intrusive<StubProcessGroup>(0, 2,
+            [](at::Tensor& out, at::Tensor& in)
+            {
+                out.narrow(0, 0, 1).copy_(in);
+                out.index_put_({1}, -1);
+            });
+        ScopedProcessGroupGuard guard{pg};
+
+        EXPECT_THROW(static_cast<void>(std::make_unique<AgentConnectionManager>(bufferManagers, *mCacheState, backend)),
+            tensorrt_llm::common::TllmException);
+        EXPECT_EQ(pg->allgatherCount(), 1);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(AvailableBackends, AgentCommTest, ::testing::ValuesIn(getAvailableBackends()),

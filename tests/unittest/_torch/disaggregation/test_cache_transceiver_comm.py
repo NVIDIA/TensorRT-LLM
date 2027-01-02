@@ -85,6 +85,20 @@ class TestCacheTransceiverComm(unittest.TestCase):
             for r in expected_world_ranks:
                 expected_char_concat.extend([chr(65 + r)] * (r + 1))
             assert char_out == expected_char_concat
+
+            # Validate allgatherv rejects mismatched dimensions and negative counts.
+            with pytest.raises(RuntimeError, match="worldSize"):
+                sub.allgatherv(payload, [local_len])
+
+            with pytest.raises(RuntimeError, match="local input size"):
+                sub.allgatherv(payload + [rank], sizes)
+
+            bad_sizes = list(sizes)
+            bad_sizes[1 - sub.get_rank()] = -1
+            for bad_payload in (payload, [float(rank)] * local_len,
+                                char_payload):
+                with pytest.raises(RuntimeError, match="non-negative"):
+                    sub.allgatherv(bad_payload, bad_sizes)
         finally:
             if dist.is_initialized():
                 dist.destroy_process_group()

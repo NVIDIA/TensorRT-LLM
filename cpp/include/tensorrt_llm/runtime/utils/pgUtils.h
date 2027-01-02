@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,10 +19,12 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/torch.h>
+#include <type_traits>
 #include <vector>
 
 #include "tensorrt_llm/common/assert.h"
@@ -229,45 +231,66 @@ struct PgHelper
     {
         auto const worldSize = pg->getSize();
 
+        TLLM_CHECK_WITH_INFO(worldSize > 0, "worldSize must be positive in allgatherv");
         TLLM_CHECK_WITH_INFO(
-            static_cast<int>(sizes.size()) == worldSize, "sizes.size() must equal worldSize in allgatherv");
+            sizes.size() == static_cast<size_t>(worldSize), "sizes.size() must equal worldSize in allgatherv");
 
-        at::Tensor inputTensor = wrap_tensor(input);
-        SizeT const localSize = static_cast<SizeT>(inputTensor.numel());
-        TLLM_CHECK_WITH_INFO(
-            sizes[pg->getRank()] == localSize, "sizes[rank] must equal local input size in allgatherv");
-
-        SizeT const maxSize = *std::max_element(sizes.begin(), sizes.end());
-        auto tensorOptions = inputTensor.options();
-
-        at::Tensor paddedInput = at::zeros({static_cast<int64_t>(maxSize)}, tensorOptions);
-        if (localSize > 0)
+        int64_t maxSize = 0;
+        int64_t totalSize = 0;
+        for (int r = 0; r < worldSize; ++r)
         {
-            paddedInput.narrow(0, 0, static_cast<int64_t>(localSize)).copy_(inputTensor);
+            SizeT const rawCount = sizes[static_cast<size_t>(r)];
+            if constexpr (std::is_signed_v<SizeT>)
+            {
+                TLLM_CHECK_WITH_INFO(rawCount >= 0, "allgatherv sizes[%d] must be non-negative", r);
+            }
+            else
+            {
+                TLLM_CHECK_WITH_INFO(rawCount <= static_cast<SizeT>(std::numeric_limits<int64_t>::max()),
+                    "allgatherv sizes[%d] overflows int64", r);
+            }
+            int64_t const count = static_cast<int64_t>(rawCount);
+            TLLM_CHECK_WITH_INFO(
+                count <= std::numeric_limits<int64_t>::max() - totalSize, "allgatherv total size overflows int64");
+            totalSize += count;
+            maxSize = std::max(maxSize, count);
         }
 
-        at::Tensor paddedOutput
-            = at::empty({static_cast<int64_t>(maxSize) * static_cast<int64_t>(worldSize)}, tensorOptions);
+        at::Tensor inputTensor = wrap_tensor(input);
+        int64_t const localSize = inputTensor.numel();
+        TLLM_CHECK_WITH_INFO(static_cast<int64_t>(sizes[static_cast<size_t>(pg->getRank())]) == localSize,
+            "sizes[rank] must equal local input size in allgatherv");
+
+        TLLM_CHECK_WITH_INFO(maxSize <= std::numeric_limits<int64_t>::max() / static_cast<int64_t>(worldSize),
+            "allgatherv padded buffer size overflows int64");
+
+        auto tensorOptions = inputTensor.options();
+
+        at::Tensor paddedInput = at::zeros({maxSize}, tensorOptions);
+        if (localSize > 0)
+        {
+            paddedInput.narrow(0, 0, localSize).copy_(inputTensor);
+        }
+
+        at::Tensor paddedOutput = at::empty({maxSize * static_cast<int64_t>(worldSize)}, tensorOptions);
 
         PGCHECK_THROW(pg->_allgather_base(paddedOutput, paddedInput, options)->wait());
 
         // Prepare compact output tensor backed by 'output'
-        SizeT const totalSize = std::accumulate(sizes.begin(), sizes.end(), static_cast<SizeT>(0));
         at::Tensor outputTensor = wrap_tensor(output);
-        TLLM_CHECK_WITH_INFO(outputTensor.numel() == static_cast<int64_t>(totalSize),
-            "output tensor numel must equal total size in allgatherv");
+        TLLM_CHECK_WITH_INFO(
+            outputTensor.numel() == totalSize, "output tensor numel must equal total size in allgatherv");
 
         // Slice and compact
-        size_t writeOffset = 0;
+        int64_t writeOffset = 0;
         for (int r = 0; r < worldSize; ++r)
         {
             int64_t const validCount = static_cast<int64_t>(sizes[static_cast<size_t>(r)]);
-            int64_t const srcOffset = static_cast<int64_t>(r) * static_cast<int64_t>(maxSize);
+            int64_t const srcOffset = static_cast<int64_t>(r) * maxSize;
             if (validCount > 0)
             {
-                outputTensor.narrow(0, static_cast<int64_t>(writeOffset), validCount)
-                    .copy_(paddedOutput.narrow(0, srcOffset, validCount));
-                writeOffset += static_cast<size_t>(validCount);
+                outputTensor.narrow(0, writeOffset, validCount).copy_(paddedOutput.narrow(0, srcOffset, validCount));
+                writeOffset += validCount;
             }
         }
 
