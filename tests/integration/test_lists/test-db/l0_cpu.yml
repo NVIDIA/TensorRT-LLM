@@ -71,6 +71,7 @@ l0_cpu:
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_binds_endpoint_and_log_specs
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_fails_on_unset_env
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_requires_readable_logs[ctx]
+  - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_requires_readable_logs[server]
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_rejects_an_unhealthy_orchestrator[http_500]
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_rejects_an_unhealthy_orchestrator[refused]
   - stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_setup_external_cluster_rejects_an_unhealthy_orchestrator[timeout]
