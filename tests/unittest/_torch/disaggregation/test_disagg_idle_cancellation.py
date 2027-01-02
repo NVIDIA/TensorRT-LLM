@@ -8,6 +8,8 @@ resource allocation are controlled boundaries; these CPU tests require the
 native TRT-LLM runtime but do not qualify GPU/NIXL deployment or DMA fencing.
 """
 
+import copy
+import queue
 import threading
 from contextlib import nullcontext
 from datetime import timedelta
@@ -45,6 +47,9 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+    DisaggPPTerminationHandler,
+)
 from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
@@ -57,6 +62,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     HostInputs,
 )
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    SHUTDOWN_REQUEST_ID,
     ExecutorRequestQueue,
     RequestQueueItem,
 )
@@ -64,6 +70,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -76,9 +83,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     SchedulerOutput,
     SimpleUnifiedScheduler,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason, RequestType
+from tensorrt_llm.bindings.executor import FinishReason, Request, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.base_worker import BaseWorker
@@ -383,6 +391,440 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
     assert healthy.state == LlmRequestState.CONTEXT_INIT
     assert executor.active_requests == [healthy]
     _assert_released_once(executor, cancelled)
+
+
+def _park_two_context_requests(executor: PyExecutor) -> tuple[LlmRequest, LlmRequest]:
+    """Park two generation-first context requests in the real wait set, without the bridge."""
+    cancelled, healthy = _request(1, context=True), _request(2, context=True)
+    for request in (cancelled, healthy):
+        request.state = LlmRequestState.CONTEXT_INIT
+    executor.active_requests = [cancelled, healthy]
+    transceiver = _require_v2_transceiver(executor)
+    transceiver._fp4_mla_bridge_enabled = False
+    transceiver._ctx_need_tp_sync = False
+    transceiver._ctx_need_pp_sync = False
+    transceiver._transfer_worker = SimpleNamespace(
+        has_all_peer_req_infos_for_send=Mock(return_value=False)
+    )
+    executor.disagg.prepare_context_schedulable([cancelled, healthy])
+    assert transceiver._wait_reqs == {1: cancelled, 2: healthy}
+    return cancelled, healthy
+
+
+def test_post_batch_cancellation_releases_a_parked_request_from_the_wait_set(
+    executor: PyExecutor,
+) -> None:
+    """The cancelled request leaves the transceiver's wait set; its sibling keeps waiting."""
+    cancelled, healthy = _park_two_context_requests(executor)
+    _abort(executor, cancelled)
+
+    executor._handle_canceled_requests()
+
+    assert cancelled.is_finished_due_to_cancellation
+    assert _require_v2_transceiver(executor)._wait_reqs == {2: healthy}
+    assert executor.canceled_req_ids == []
+    assert healthy.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+
+
+def test_cancel_parked_context_requests_retires_through_kv_connector(
+    executor: PyExecutor,
+) -> None:
+    """The parked-request sweep gives a KV connector its finish call while retiring."""
+    cancelled, healthy = _park_two_context_requests(executor)
+    _abort(executor, cancelled)
+    connector = Mock(capacity_only=False)
+    connector.defer_load_termination.return_value = False
+    connector.has_pending_load.return_value = False
+    executor.kv_connector_manager = connector
+    executor._start_connector_async_save = Mock()
+
+    executor._cancel_parked_context_requests()
+
+    connector.defer_load_termination.assert_called_once_with(cancelled)
+    executor._start_connector_async_save.assert_called_once_with(cancelled)
+    assert not healthy.is_finished
+    assert _require_v2_transceiver(executor)._wait_reqs == {2: healthy}
+    assert executor.canceled_req_ids == []
+    _assert_released_once(executor, cancelled)
+
+
+def test_pp_loop_retires_sole_cancelled_parked_context_request_without_new_arrival(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both PP stages finish teardown once without waiting for another request arrival.
+
+    Args:
+        monkeypatch: Fixture isolating CUDA device setup and queue blocking.
+    """
+    for target in ("torch.cuda.set_device", "cudart.cudaSetDevice", "CUASSERT"):
+        monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
+
+    mailbox_lock = threading.Lock()
+    mailboxes: dict[tuple[int, int, object], queue.Queue[object]] = {}
+    pp_barrier = threading.Barrier(2, timeout=5.0)
+    pp_payloads: list[object] = [None, None]
+    aborted = threading.Event()
+
+    def get_mailbox(src: int, dst: int, tag: object) -> queue.Queue[object]:
+        with mailbox_lock:
+            return mailboxes.setdefault((src, dst, tag), queue.Queue())
+
+    def make_pp_dist(rank: int) -> SimpleNamespace:
+        def send_object(payload: object, dest: int, tag: object) -> None:
+            get_mailbox(rank, dest, tag).put(copy.deepcopy(payload))
+
+        def isend_object(payload: object, dest: int, tag: object) -> Mock:
+            send_object(payload, dest, tag)
+            return Mock(wait=Mock(return_value=None))
+
+        def recv_object(src: int, tag: object) -> object:
+            box = get_mailbox(src, rank, tag)
+            deadline = 5.0
+            waited = 0.0
+            while waited < deadline:
+                if aborted.is_set():
+                    raise RuntimeError("peer stage aborted")
+                try:
+                    return box.get(timeout=0.05)
+                except queue.Empty:
+                    waited += 0.05
+            raise TimeoutError(f"recv_object timed out from {src} to {rank} on {tag}")
+
+        def pp_allgather(obj: object) -> list[object]:
+            pp_payloads[rank] = copy.deepcopy(obj)
+            pp_barrier.wait()
+            gathered = list(pp_payloads)
+            pp_barrier.wait()
+            return gathered
+
+        return SimpleNamespace(
+            rank=rank,
+            pp_rank=rank,
+            pp_size=2,
+            tp_size=1,
+            cp_size=1,
+            cp_rank=0,
+            cp_config={},
+            world_size=2,
+            has_pp=True,
+            is_first_pp_rank=rank == 0,
+            is_last_pp_rank=rank == 1,
+            prev_pp_rank=1 - rank,
+            next_pp_rank=1 - rank,
+            mapping=SimpleNamespace(tp_group=[rank]),
+            tp_allreduce=lambda value, op=None: value,
+            tp_cp_broadcast_int64=lambda header, root=0: [int(v) for v in header],
+            tp_cp_broadcast=lambda payloads, root=0: payloads,
+            send_object=send_object,
+            isend_object=isend_object,
+            recv_object=recv_object,
+            pp_allgather=pp_allgather,
+        )
+
+    stages: list[PyExecutor] = []
+    requests: list[LlmRequest] = []
+    stage_terminated = [threading.Event(), threading.Event()]
+    for rank in range(2):
+        stage = _make_executor(monkeypatch)
+        stage.dist = make_pp_dist(rank)
+        stage.device_id = 0
+        stage.enable_kv_cache_reuse = True
+        stage.enable_kv_cache_events = False
+        stage.is_benchmark_disagg = False
+        stage.iter_counter = 0
+        stage._resource_governor_enabled = False
+        stage._is_kv_manager_v2 = False
+        stage.enable_early_first_token_response = False
+        stage.drafter = None
+        stage._intake_window = threading.Event()
+        stage._intake_window_started = 0.0
+        stage._reset_scheduler_failure_state()
+        profiler = MagicMock()
+        profiler.__enter__.return_value = Mock()
+        stage._profiler = Mock(return_value=profiler)
+        stage.hang_detector = MagicMock()
+        stage._disable_mpi = False
+        stage.control_requests = []
+        stage.request_accumulated = []
+        stage._kv_load_tracker = SimpleNamespace(enabled=False, begin_step=Mock(return_value=None))
+        stage._kv_cache_capacity = 0
+        stage.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+        stage.num_fetch_requests = 0
+        stage.should_exclude_last_generation_logits = False
+        stage.track_unique_tokens = False
+        stage._postlaunch_build = False
+        stage._postlaunch_items = []
+        stage._num_embeddings = 1234
+        stage.max_num_active_requests = 8
+        stage._get_request_admission_capacity = lambda: 8
+        stage._stage_responses = False
+        stage._staged_responses = []
+        stage._staged_retirements = []
+        stage._release_multimodal_resources = Mock()
+        stage.executor_request_queue = ExecutorRequestQueue(
+            dist=stage.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0.0,
+        )
+        stage.request_broadcaster = RequestBroadcaster(stage.dist, stage.hang_detector)
+        transceiver = _require_v2_transceiver(stage)
+        transceiver._dist = stage.dist
+        transceiver._mapping = SimpleNamespace(enable_attention_dp=False, pp_size=2)
+        transceiver._fp4_mla_bridge_enabled = False
+        transceiver._ctx_need_tp_sync = False
+        transceiver._ctx_need_pp_sync = True
+        transceiver._ever_had_send_session = False
+        transceiver._pending_rank_info_admissions = None
+        transceiver.kv_transfer_poll_interval_ms = 25
+        transceiver._transfer_worker._sender = Mock()
+        transceiver._transfer_worker.has_all_peer_req_infos_for_send = Mock(return_value=False)
+        stage._disagg_coordinator = DisaggTransferCoordinator(
+            transceiver=transceiver,
+            transfer_manager=stage.async_transfer_manager,
+            kv_cache_manager=None,
+            dist=stage.dist,
+            effects=PyExecutorEffects(stage),
+            registry=PyExecutorRequestRegistry(stage),
+            enable_attention_dp=False,
+        )
+
+        def on_pp_termination(
+            req: LlmRequest, stage_ref: PyExecutor = stage, idx: int = rank
+        ) -> None:
+            stage_ref._on_disagg_pp_termination(req)
+            stage_terminated[idx].set()
+
+        stage._disagg_pp_termination_handler = DisaggPPTerminationHandler(
+            stage.dist, on_pp_termination
+        )
+        stage.num_micro_batches = 1
+        stage.micro_batches = [None]
+        stage.send_handles = [None]
+        stage.send_schedule_handles = [None]
+        stage.send_expected_batch_num_handles = [None]
+        stage.executed_batch_response_queue = queue.Queue()
+        stage.unhandled_batch_counter = 0
+        stage.pp_async_broadcast_sample_state = True
+        stage._pp_rebalance_drain_iters = None
+        stage._pending_recompute_pause_ids = set()
+        stage.inflight_req_ids = set()
+        if rank == 0:
+            stage._schedule = Mock(return_value=(ScheduledRequests(), [], 0))
+        else:
+            stage.scheduler = Mock()
+            stage.scheduler.can_schedule.return_value = True
+            stage.scheduler.schedule_request.return_value = SimpleNamespace(
+                fitting_disagg_gen_init_requests=[], failed_requests=[]
+            )
+            stage.kv_cache_manager = None
+        stage._can_queue = Mock(return_value=(False, False))
+        stage._revert_unexecuted_alloc = Mock()
+        stage._finalize_adp_dummy_allocation = Mock()
+        stage._activate_completed_remote_tails = Mock()
+        stage._sweep_transfer_held_failures = Mock()
+        stage._finish_gen_requests_ended_by_first_token = Mock()
+        stage._pad_attention_dp_dummy_request = Mock()
+        stage._fail_scheduler_requests = Mock()
+        stage._process_close_out_iter_stats = Mock()
+        stage._maybe_emit_quiescent_stats = Mock()
+
+        request = _request(1, context=True)
+        request.state = LlmRequestState.CONTEXT_INIT
+        stage.active_requests = [request]
+        stages.append(stage)
+        requests.append(request)
+
+    def park_stage(rank: int) -> None:
+        stages[rank].disagg.prepare_context_schedulable([requests[rank]])
+
+    park_threads = [threading.Thread(target=park_stage, args=(rank,)) for rank in range(2)]
+    for thread in park_threads:
+        thread.start()
+    for thread in park_threads:
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+    for rank in range(2):
+        assert _require_v2_transceiver(stages[rank])._wait_reqs == {1: requests[rank]}
+        assert requests[rank].state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+
+    stages[0]._response_channel.result_wait_queues[1] = None
+    stages[0].executor_request_queue.enqueue_cancel_request(1)
+
+    raw_queue = stages[0].executor_request_queue.request_queue
+    original_get = raw_queue.get
+    blocking_reads = 0
+
+    def guarded_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        nonlocal blocking_reads
+        if not block:
+            return original_get(block=False, timeout=timeout)
+        blocking_reads += 1
+        assert requests[0].py_request_terminated, (
+            f"stage 0 request fetch blocked (timeout={timeout}) before stage 0 completed teardown"
+        )
+        assert stage_terminated[1].wait(timeout=1.0), (
+            "stage 1 did not complete PP teardown without another request arrival"
+        )
+        assert [req.py_request_terminated for req in requests] == [True, True]
+        assert 1 not in stages[0]._response_channel.result_wait_queues
+        return RequestQueueItem(SHUTDOWN_REQUEST_ID)
+
+    monkeypatch.setattr(raw_queue, "get", guarded_get)
+
+    errors: list[BaseException] = []
+
+    def run_stage(rank: int) -> None:
+        try:
+            stages[rank]._executor_loop_pp()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            aborted.set()
+            pp_barrier.abort()
+
+    loop_threads = [threading.Thread(target=run_stage, args=(rank,)) for rank in range(2)]
+    try:
+        for thread in loop_threads:
+            thread.start()
+        for thread in loop_threads:
+            thread.join(timeout=5.0)
+    finally:
+        pp_barrier.abort()
+        for thread in loop_threads:
+            thread.join(timeout=1.0)
+
+    if errors:
+        raise errors[0]
+    for thread in loop_threads:
+        assert not thread.is_alive()
+
+    assert blocking_reads == 1
+    (cancelled_response,) = stages[0]._response_channel.responses[1]
+    assert cancelled_response.error_msg is None
+    assert 1 not in stages[0]._response_channel.result_wait_queues
+    for stage, request in zip(stages, requests):
+        assert stage._event_loop_completed
+        assert _require_v2_transceiver(stage)._wait_reqs == {}
+        assert stage.active_requests == []
+        assert stage.canceled_req_ids == []
+        handler = stage._disagg_pp_termination_handler
+        assert isinstance(handler, DisaggPPTerminationHandler)
+        assert not handler.has_pending_terminations
+        assert request.is_finished_due_to_cancellation
+        assert request.py_request_pp_termination_agreed
+        assert request.py_request_terminated
+        stage.sampler.release_request.assert_called_once_with(request)
+        stage.resource_manager.free_resources.assert_called_once_with(request)
+        stage._release_multimodal_resources.assert_called_once_with(request)
+
+
+def test_adp_pp_pending_termination_keeps_idle_decision_consistent_across_tp_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attention-DP lanes agree on the idle path while one lane awaits PP termination.
+
+    Args:
+        monkeypatch: Fixture isolating environment and queue reads.
+    """
+    group = FakeDistGroup(world_size=2, tp_size=2, timeout_s=0.8)
+    engines: list[PyExecutor] = []
+    for rank in range(2):
+        engine = _make_executor(monkeypatch)
+        engine.dist = group.rank(rank)
+        engine.dist.cp_rank = 0
+        engine.dist.cp_config = {}
+        engine.dist.has_cp_helix = False
+        engine.enable_attention_dp = True
+        engine.is_benchmark_disagg = False
+        engine.is_warmup = False
+        engine._kv_connector_deadlines = {}
+        engine._disable_mpi = True
+        engine.control_requests = []
+        engine.request_accumulated = []
+        engine._kv_load_tracker = SimpleNamespace(enabled=False, begin_step=Mock(return_value=None))
+        engine._kv_cache_capacity = 0
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.num_fetch_requests = 0
+        engine.num_fetch_requests_cur_rank = 0
+        engine._enable_non_overlap_adp_forward_intent = False
+        engine._update_adp_dummy_role = Mock()
+        engine.should_exclude_last_generation_logits = False
+        engine.track_unique_tokens = False
+        engine._postlaunch_build = False
+        engine._postlaunch_items = []
+        engine._num_embeddings = 1234
+        engine.max_num_active_requests = 1
+        engine._get_request_admission_capacity = lambda: 2
+        engine._is_kv_manager_v2 = False
+        engine.hang_detector = MagicMock()
+        engine.executor_request_queue = ExecutorRequestQueue(
+            dist=engine.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=1000.0,
+        )
+        engine.request_broadcaster = RequestBroadcaster(
+            dist=engine.dist, hang_detector=engine.hang_detector
+        )
+        engine._disagg_pp_termination_handler = DisaggPPTerminationHandler(
+            engine.dist, engine._on_disagg_pp_termination
+        )
+        engines.append(engine)
+
+    # Only ADP lane 1 holds a retiring request; lane 0's dummy bypassed the PP handler.
+    retiring_request = _request(1, context=True)
+    handler_lane1 = engines[1]._disagg_pp_termination_handler
+    assert isinstance(handler_lane1, DisaggPPTerminationHandler)
+    handler_lane1.terminate(retiring_request)
+
+    raw_queue = engines[0].executor_request_queue.request_queue
+    original_get = raw_queue.get
+    get_blocks: list[bool] = []
+
+    def record_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        get_blocks.append(block)
+        if block:
+            raise queue.Empty
+        return original_get(block=False, timeout=timeout)
+
+    monkeypatch.setattr(raw_queue, "get", record_get)
+
+    # Both lanes must skip the idle tp_allreduce and perform a non-blocking fetch.
+    assert group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    ) == [[], []]
+    assert get_blocks == [False]
+
+    # Retiring PP requests must not consume an admission slot (capacity = 1 per lane = 2 total).
+    for req_id in (10, 11):
+        raw_queue.put_nowait(
+            RequestQueueItem(
+                req_id,
+                Request([1, 2, 3, 4], 4, type=RequestType.REQUEST_TYPE_CONTEXT_ONLY),
+            )
+        )
+    admitted = group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    )
+    assert [len(reqs) for reqs in admitted] == [1, 1]
+
+    for engine in engines:
+        engine.is_shutdown = True
+    assert [engine.should_stop_processing for engine in engines] == [False, False]
+
+    # Once PP termination completes, both lanes agree on the idle path and shutdown readiness.
+    handler_lane1._pending_termination.clear()
+    for engine in engines:
+        engine.is_shutdown = False
+    assert group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    ) == [[], []]
+    assert get_blocks[-1] is True
+
+    for engine in engines:
+        engine.is_shutdown = True
+    assert [engine.should_stop_processing for engine in engines] == [True, True]
 
 
 def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> None:

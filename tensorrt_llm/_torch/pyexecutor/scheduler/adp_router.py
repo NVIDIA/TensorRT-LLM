@@ -613,6 +613,7 @@ class ADPRouter(ABC):
         include_kv_cache_load: bool = False,
         num_pending_new_requests: int = 0,
         iter_stats_enabled: bool = False,
+        num_pp_terminations: int = 0,
     ) -> list[RankState]:
         """Build local RankState, allgather across DP ranks, return all states.
 
@@ -642,6 +643,8 @@ class ADPRouter(ABC):
             iter_stats_enabled: Whether iteration stats are collected. It must be
                 identical on every rank (config-derived, not "a payload is
                 pending"), because it picks the collective.
+            num_pp_terminations: Requests on this rank awaiting PP termination
+                consensus without holding an admission slot.
         """
         local_state = self._build_local_rank_state(
             active_requests,
@@ -651,6 +654,7 @@ class ADPRouter(ABC):
             forward_work,
             num_connector_transfers,
             connector_poll_failed,
+            num_pp_terminations,
         )
         serialized = local_state.serialize(include_kv_cache_load)
         if iter_stats_enabled:
@@ -705,6 +709,7 @@ class ADPRouter(ABC):
         forward_work: tuple[int, int] | None = None,
         num_connector_transfers: int = 0,
         connector_poll_failed: bool = False,
+        num_pp_terminations: int = 0,
     ) -> RankState:
         if self.exclude_retiring_requests:
             active_requests_for_overlap = build_active_requests_for_overlap(active_requests)
@@ -712,6 +717,7 @@ class ADPRouter(ABC):
         else:
             active_requests_for_overlap = active_requests
             num_retiring_requests = 0
+        num_retiring_requests += num_pp_terminations
         local_state = self.create_rank_state(active_requests_for_overlap, new_requests or [])
         local_state.num_retiring_requests = num_retiring_requests
         local_state.copy_iter_stats_from(iter_stats_payload)

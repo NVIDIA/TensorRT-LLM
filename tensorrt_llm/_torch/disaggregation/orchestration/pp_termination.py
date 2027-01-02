@@ -25,8 +25,18 @@ class DisaggPPTerminationHandler:
         self._send_handle = None
         self._comm_tag = PPCommTag.TERMINATION
 
-    def terminate(self, request: LlmRequest):
+    def terminate(self, request: LlmRequest) -> None:
         self._pending_termination[request.py_request_id] = request
+
+    @property
+    def has_pending_terminations(self) -> bool:
+        """Return whether any request awaits PP termination consensus."""
+        return bool(self._pending_termination)
+
+    @property
+    def num_pending_terminations(self) -> int:
+        """Return the number of requests that await PP termination consensus."""
+        return len(self._pending_termination)
 
     @nvtx_range("_disagg_pp_termination_handler_sync")
     def terminate_pending_requests(self):

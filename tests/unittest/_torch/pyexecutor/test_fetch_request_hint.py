@@ -68,6 +68,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub._has_pending_context_retirement = MethodType(
         PyExecutor._has_pending_context_retirement, stub
     )
+    stub._has_pending_pp_termination = MethodType(PyExecutor._has_pending_pp_termination, stub)
     stub._fetch_drain_cancellations = MethodType(PyExecutor._fetch_drain_cancellations, stub)
     stub._context_cancellation_targets = MethodType(PyExecutor._context_cancellation_targets, stub)
     stub.supports_logical_context_cancellation = MethodType(

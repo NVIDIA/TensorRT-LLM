@@ -1278,12 +1278,12 @@ def test_receiver_registration_timeout_is_retryable(
     local_ri, sender_ri = [
         make_rankinfo(
             instance_name=name,
-            tp_size=1,
+            tp_size=tp_size,
             tokens_per_block=2,
             dims_per_head=2,
             page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
         )
-        for name in ("receiver", "sender")
+        for name, tp_size in (("receiver", 1), ("sender", 2))
     ]
     sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
     registrar = _make_peer_registrar(local_ri)
@@ -1341,13 +1341,13 @@ def test_receiver_prefers_incompatible_reply_over_retryable_error(
     local_ri, sender_ri = [
         make_rankinfo(
             instance_name=name,
-            tp_size=1,
+            tp_size=tp_size,
             kv_heads_per_rank=2,
             tokens_per_block=2,
             dims_per_head=2,
             page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
         )
-        for name in ("receiver", "sender")
+        for name, tp_size in (("receiver", 1), ("sender", 2))
     ]
     sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
     receiver, messengers, messenger_factory = _make_receiver_for_view_validation(
@@ -1669,9 +1669,61 @@ def test_peer_registrar_unregister():
         page_table=make_page_table(),
     )
     reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg._peers
     reg.unregister(peer_ri.instance_name, peer_ri.instance_rank)
+    assert not reg._peers
     with pytest.raises(KeyError):
         reg.get_peer_rank_info("peer", 1)
+    with pytest.raises(KeyError):
+        reg.peer_extractor("peer", 1)
+
+
+def _registered_peer_pair() -> tuple[RankInfo, RankInfo]:
+    """Two valid RankInfos for peer "peer" rank 1: an original and a replacement."""
+    return (
+        make_rankinfo(
+            instance_name="peer",
+            instance_rank=1,
+            layer_num_per_pp=[2],
+            page_table=make_page_table(),
+        ),
+        make_rankinfo(
+            instance_name="peer",
+            instance_rank=1,
+            layer_num_per_pp=[2],
+            page_table=make_page_table(),
+        ),
+    )
+
+
+def test_reregister_replaces_record_and_ignores_superseded_mapper_writes() -> None:
+    """Re-registration swaps the peer record atomically and ignores stale RankInfo builds."""
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    original, replacement = _registered_peer_pair()
+    reg.register("peer", 1, original)
+    old_mapper = reg.get_kv_map(original, (0, 0), (0, 0))
+    assert reg._peers["peer1"].kv_maps == {((0, 0), (0, 0)): old_mapper}
+
+    reg.register("peer", 1, replacement)
+    assert reg.get_peer_rank_info("peer", 1) is replacement
+    assert reg._peers["peer1"].kv_maps == {}
+
+    # Building a mapper for the superseded RankInfo must not populate the new record.
+    reg.get_kv_map(original, (0, 0), (0, 0))
+    assert reg._peers["peer1"].kv_maps == {}
+
+
+def test_mixed_role_overlaps_do_not_evict_registered_peer() -> None:
+    """Receiver overlap lookups on a separate RankInfo copy keep the registered Sender overlap."""
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    sender_copy, receiver_copy = _registered_peer_pair()
+    reg.register("peer", 1, sender_copy)
+
+    sender_overlap = reg.get_peer_overlap(sender_copy, 0)
+    receiver_overlap = reg.get_peer_overlap(receiver_copy, 0)
+
+    assert reg.get_peer_overlap(sender_copy, 0) is sender_overlap
+    assert reg.get_peer_overlap(receiver_copy, 0) is receiver_overlap
 
 
 def test_peer_registrar_caches_and_invalidates_aux_transfer_layout():

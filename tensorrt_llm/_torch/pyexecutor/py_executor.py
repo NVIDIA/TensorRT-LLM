@@ -1279,6 +1279,8 @@ class PyExecutor:
     _packed_sync_enabled = False
     _stage_timing = False
     should_exclude_last_generation_logits = False
+    _disagg_pp_termination_handler: Optional[DisaggPPTerminationHandler] = None
+    _pp_termination_has_pending = False
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
@@ -5117,7 +5119,22 @@ class PyExecutor:
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers() and \
             not self._has_pending_native_sends() and \
             not self.disagg.has_retiring_gen_receives and \
-            not self._has_pending_context_retirement()
+            not self._has_pending_context_retirement() and \
+            not self._has_pending_pp_termination()
+
+    def _local_pending_pp_terminations(self) -> int:
+        """Return how many requests on this rank await PP termination."""
+        handler = getattr(self, "_disagg_pp_termination_handler", None)
+        return (handler.num_pending_terminations if isinstance(
+            handler, DisaggPPTerminationHandler) else 0)
+
+    def _has_pending_pp_termination(self) -> bool:
+        """Return a TP-group-consistent flag for pending PP terminations."""
+        if getattr(self,
+                   "enable_attention_dp", False) and PyExecutor._dist_size(
+                       getattr(self, "dist", None), "tp_size") > 1:
+            return getattr(self, "_pp_termination_has_pending", False)
+        return PyExecutor._local_pending_pp_terminations(self) > 0
 
     def _sync_context_intake(self, idle: bool) -> tuple[bool, Optional[int]]:
         """Agree on shutdown before rank zero can block on an empty queue.
@@ -6470,6 +6487,7 @@ class PyExecutor:
 
                 self._handle_control_request()
 
+                self._cancel_parked_context_requests()
                 self.disagg.prepare_context_schedulable(new_requests)
                 self.disagg.poll_gen_transfers()
                 self._activate_completed_remote_tails()
@@ -8298,6 +8316,7 @@ class PyExecutor:
         self.disagg.start_deferred_gen_receives()
         new_requests = self._progress_context_cancellations(new_requests)
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
+        self._cancel_parked_context_requests()
         self.disagg.prepare_context_schedulable(new_requests)
         self.disagg.poll_gen_transfers(batch_full=self._gen_transfer_batch_full
                                        if self._prefetch_in_headroom else None)
@@ -12488,7 +12507,8 @@ class PyExecutor:
         # Without a transceiver there is no vote to run: a stale ID then waits
         # for the next batch's post-sampler cleanup instead of busy-polling.
         pending_retirement = (self.disagg.has_retiring_gen_receives
-                              or self._has_pending_context_retirement())
+                              or self._has_pending_context_retirement()
+                              or self._has_pending_pp_termination())
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
@@ -13392,7 +13412,8 @@ class PyExecutor:
                     if remote_tail_adp else None,
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
-                    iter_stats_enabled=self.enable_iter_perf_stats)
+                    iter_stats_enabled=self.enable_iter_perf_stats,
+                    num_pp_terminations=self._local_pending_pp_terminations())
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -13404,6 +13425,10 @@ class PyExecutor:
                     for state in all_rank_states)
             self._kv_connector_has_pending = any(s.num_connector_transfers
                                                  for s in all_rank_states)
+            self._pp_termination_has_pending = (isinstance(
+                getattr(self, "_disagg_pp_termination_handler", None),
+                DisaggPPTerminationHandler) and any(s.num_retiring_requests
+                                                    for s in all_rank_states))
             # Reuse the routing exchange to skip deadline/control voting when
             # the fleet has no transfers. New work is checked by start_batch;
             # async saves enter this snapshot on the following iteration.
@@ -13433,8 +13458,9 @@ class PyExecutor:
                     (s.num_pending_new_requests
                      for s in all_rank_states if s.rank == 0), None)
         else:
-            total_num_live_requests = len(active_requests)
-            total_num_active_requests = total_num_live_requests
+            total_num_active_requests = len(active_requests)
+            total_num_live_requests = (total_num_active_requests +
+                                       self._local_pending_pp_terminations())
             if self.adp_router.exclude_retiring_requests:
                 # Retiring requests hold a seat from the overlap headroom, not
                 # one that admission hands out (see
@@ -17295,25 +17321,7 @@ class PyExecutor:
                 # block the coordinator's rank-synchronized error cleanup.
                 failed_ids.add(request.py_request_id)
                 continue
-            if (getattr(request, "py_kv_transfer_timed_out", False)
-                    or getattr(request, "py_kv_transfer_committed_cause",
-                               None) is not None):
-                # Count a committed transfer outcome; the client still sees a
-                # cancellation.
-                self.disagg.record_cancelled_transfer_outcome(request)
-            request.py_kv_transfer_timed_out = False
-            request.finish_by_reason(FinishReason.CANCELLED)
-            request.decoding_iter = request.py_decoding_iter
-            if self._kv_connector_moves_kv:
-                # A KV-moving connector may hold a save against the blocks this
-                # request has filled; give it the same finish handshake the
-                # post-batch cancellation path runs before pages are freed.
-                self._start_connector_async_save(request)
-            response = prepare_response(request, publish_metadata=True)
-            if response is not None:
-                self._pending_transfer_responses.append(
-                    (request.py_request_id, response))
-            self._pending_response_terminations.append(request)
+            self._finish_cancelled_disagg_request(request)
             retired_ids.add(request.py_request_id)
 
         if not cancel_queued:
@@ -17339,6 +17347,67 @@ class PyExecutor:
         ]
         return [
             req for req in new_requests if req.py_request_id not in retired_ids
+        ]
+
+    def _finish_cancelled_disagg_request(self, request: LlmRequest) -> None:
+        if (getattr(request, "py_kv_transfer_timed_out", False) or getattr(
+                request, "py_kv_transfer_committed_cause", None) is not None):
+            # Count a committed transfer outcome; the client still sees a
+            # cancellation.
+            self.disagg.record_cancelled_transfer_outcome(request)
+        request.py_kv_transfer_timed_out = False
+        request.finish_by_reason(FinishReason.CANCELLED)
+        request.decoding_iter = request.py_decoding_iter
+        if self._kv_connector_moves_kv:
+            # A KV-moving connector may hold a save against the blocks this
+            # request has filled; give it the same finish handshake the
+            # post-batch cancellation path runs before pages are freed.
+            self._start_connector_async_save(request)
+        response = prepare_response(request, publish_metadata=True)
+        if response is not None:
+            self._pending_transfer_responses.append(
+                (request.py_request_id, response))
+        self._pending_response_terminations.append(request)
+
+    def _cancel_parked_context_requests(self) -> None:
+        """Retire cancelled context requests parked in the scheduler wait state.
+
+        prepare_context_requests parks a context request in
+        DISAGG_CONTEXT_WAIT_SCHEDULER until its generation peer asks for the
+        KV. It owns no batch, transfer or send session meanwhile, so the
+        post-batch cancellation path never sees it on an idle worker; retire
+        it here before prepare_context_schedulable re-admits the
+        transceiver's wait set. The loop's per-pass response flush publishes
+        the buffered response and termination.
+        """
+        if self.kv_cache_transceiver is None or not self.canceled_req_ids:
+            return
+        cancelled_ids = set(self.canceled_req_ids)
+        retired_objects = set()
+        retired_cancel_ids = set()
+        for request in self.active_requests:
+            cancel_id = (request.parent_request_id
+                         if request.is_child else request.py_request_id)
+            if (cancel_id not in cancelled_ids or request.state
+                    != LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+                    or not self._try_cancel_request(request)):
+                continue
+            self._finish_cancelled_disagg_request(request)
+            retired_objects.add(id(request))
+            retired_cancel_ids.add(cancel_id)
+        if not retired_objects:
+            return
+        self.active_requests[:] = [
+            req for req in self.active_requests
+            if id(req) not in retired_objects
+        ]
+        active_cancel_ids = {
+            req.parent_request_id if req.is_child else req.py_request_id
+            for req in self.active_requests
+        }
+        self.canceled_req_ids[:] = [
+            rid for rid in self.canceled_req_ids
+            if rid not in retired_cancel_ids or rid in active_cancel_ids
         ]
 
     def _progress_context_cancellations(
@@ -17480,6 +17549,8 @@ class PyExecutor:
                 self.disagg.request_cancellation(request)
             return False
 
+        if request.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER:
+            return self.disagg.request_cancellation(request)
         if not self._is_request_in_transmission(request):
             if (request.state == LlmRequestState.DISAGG_GENERATION_INIT
                     and self.kv_cache_transceiver.

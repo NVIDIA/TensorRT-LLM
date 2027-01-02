@@ -750,6 +750,7 @@ def _fetch_stub(**overrides):
         kv_cache_transceiver=None,
         _has_pending_connector_transfers=lambda: False,
         _has_pending_context_retirement=lambda: False,
+        _has_pending_pp_termination=lambda: False,
         _idle_kv_transfer_poll_timeout=lambda: None,
         _stats_has_pending_work=False,
         _has_pending_iteration_stats_work=lambda: False,
@@ -775,6 +776,7 @@ def _fetch_stub(**overrides):
         "_plan_idle_heartbeat_wait",
         "_publish_rank_observations",
         "_has_pending_context_retirement",
+        "_has_pending_pp_termination",
     )
     return stub
 
