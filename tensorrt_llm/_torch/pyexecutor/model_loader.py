@@ -83,6 +83,7 @@ from .runtime_hooks import class_runtime_hooks
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
     "fp8_ds_mla": QuantAlgo.FP8.value,
+    "fp8_k_nvfp4_v": QuantAlgo.FP8.value,
     "nvfp4": QuantAlgo.NVFP4.value,
     "auto": "auto",
     # Mixed-precision KV: the first/last tokens and attention use the second
@@ -92,9 +93,7 @@ _KV_CACHE_MAP = {
     "mixed_nvfp4_float16": None,
     "mixed_nvfp4_bfloat16": None,
 }
-_VALID_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla", "nvfp4", "auto",
-                          "mixed_nvfp4_fp8", "mixed_nvfp4_float16",
-                          "mixed_nvfp4_bfloat16")
+_VALID_KV_CACHE_DTYPES = tuple(_KV_CACHE_MAP)
 _SHADOW_WEIGHT_LOAD_PLAN_ENV = "TRTLLM_SHADOW_WEIGHT_LOAD_PLAN"
 _WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 
@@ -346,6 +345,12 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
             "Overriding KV cache quantization with an invalid type "
             f'"llm_args.KvCacheConfig.dtype="{pyt_kv_cache_dtype}" '
             f'Accepted types are "{_VALID_KV_CACHE_DTYPES}".')
+
+    # The model dtype may have been "auto" at argument validation.
+    if pyt_kv_cache_dtype == "fp8_k_nvfp4_v" and model_config.torch_dtype != torch.bfloat16:
+        raise ValueError(
+            f"fp8_k_nvfp4_v requires BF16 output, got model dtype {model_config.torch_dtype}."
+        )
 
     # An unquantized mixed-precision high dtype has to be the model dtype; KVCacheManagerV2
     # would otherwise reject it after the weights are loaded.
