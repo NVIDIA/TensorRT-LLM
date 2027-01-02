@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
 Unit tests for time_breakdown module
@@ -18,8 +19,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tensorrt_llm.serve.scripts.benchmark_serving import (
-    _read_new_perf_metrics, _snapshot_perf_metrics)
 from tensorrt_llm.serve.scripts.time_breakdown import (RequestDataParser,
                                                        RequestTimeBreakdown,
                                                        TimingMetric,
@@ -416,8 +415,72 @@ class TestRequestTimeBreakdown(unittest.TestCase):
         finally:
             os.unlink(temp_file)
 
+    def test_single_worker_disagg_metrics(self) -> None:
+        """Count the available spans for each worker without a relay."""
+        ctx, gen = self.test_data
+        ctx['perf_metrics']['timing_metrics']['server_arrival_time'] = None
+        gen['perf_metrics']['timing_metrics'].update(
+            kv_cache_transfer_start=2.125, kv_cache_transfer_end=2.25)
+        records = [{
+            'gen_perf_metrics': gen,
+            'disagg_server_arrival_time': 1.9,
+            'disagg_server_first_token_time': 2.9
+        }, {
+            'ctx_perf_metrics': ctx,
+            'disagg_server_arrival_time': 0.9,
+            'disagg_server_first_token_time': None
+        }]
+
+        data = self.analyzer.parse_records(records)
+        stats = self.analyzer.compute_statistics(data)
+
+        self.assertEqual(stats['ctx_queue']['count'], 1)
+        self.assertAlmostEqual(stats['ctx_queue']['mean'], 100.0)
+        self.assertEqual(stats['gen_kv_transfer']['count'], 1)
+        self.assertAlmostEqual(stats['gen_kv_transfer']['mean'], 125.0)
+        self.assertNotIn('disagg_relay', stats)
+        self.assertTrue(all(row['is_disaggregated'] for row in data))
+        self.assertTrue(math.isnan(data[1]['ctx_server_arrival_time']))
+        self.assertEqual([row['request_index'] for row in data], [1, 0])
+
+    def test_single_worker_timeline(self) -> None:
+        """Keep the context and generation labels when only one worker reports."""
+        ctx, gen = self.test_data
+        gen['perf_metrics']['timing_metrics']['server_arrival_time'] = None
+        gen['time_breakdown_metrics'] = {
+            'step_metrics': [{
+                'forward_start_time': 2.4,
+                'forward_end_time': 2.5,
+                'sample_start_time': 2.55,
+                'sample_end_time': 2.6,
+                'token_time': 2.7,
+            }]
+        }
+        data = self.analyzer.parse_records([{
+            'ctx_perf_metrics': ctx,
+            'disagg_server_arrival_time': 0.9,
+        }, {
+            'gen_perf_metrics': gen,
+            'disagg_server_arrival_time': 1.9,
+        }])
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+                'plotly.graph_objects.Figure.to_html',
+                autospec=True,
+                return_value='') as to_html:
+            self.analyzer.create_timing_diagram(
+                data, os.path.join(tmpdir, 'timeline.html'))
+
+        figure = to_html.call_args.args[0]
+        traces = {trace.name: trace for trace in figure.data}
+        self.assertAlmostEqual(traces['Context Postprocessing'].x[0], 100.0)
+        self.assertEqual(traces['Forward(N)'].text[0], 'S1 Fwd')
+
     def test_read_new_disagg_metrics_for_benchmark(self):
         """Test reading only new combined records from a metrics directory."""
+        from tensorrt_llm.serve.scripts.benchmark_serving import (
+            _read_new_perf_metrics, _snapshot_perf_metrics)
+
         with tempfile.TemporaryDirectory() as output_dir:
             disagg_path = os.path.join(
                 output_dir, "perf_metrics-disagg-host-1-start.jsonl")
