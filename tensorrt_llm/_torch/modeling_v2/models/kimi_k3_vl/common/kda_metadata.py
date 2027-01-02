@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The KDA step metadata of the Kimi K3 targets (``mamba_metadata_cls``).
 
@@ -8,9 +8,7 @@ int64 offsets) with what the KDA layers read once per step instead of once per l
 * main's FlashInfer KDA prefill schedule (``kda_max_seqlen``, ``kda_seq_order``,
   ``kda_cu_chunks``) and the 16-byte aligned ``generation_state_indices``;
 * the CuTe DSL prefill's metadata: the FLA-style ``kda_chunk_indices`` (filled on the device),
-  ``kda_varlen_is_aligned`` / ``kda_single_sequence_length``, chunk alignment 64 for the warmup,
-  and the int64 ``state_indices_long`` mirror (packed into the step's input upload while the
-  engine packs them, ``pyexecutor.step_inputs``);
+  ``kda_varlen_is_aligned`` / ``kda_single_sequence_length``, and chunk alignment 64 for the warmup;
 * ``kda_snapshot``, the recurrent-state snapshots the prefill takes inside this step's chunk of a
   context request (:class:`KDASnapshotPlan`), from one of two producers of the cache manager:
 
@@ -47,7 +45,7 @@ from tensorrt_llm._torch.kda_prefill_schedule import (
 )
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
-from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed, upload
 
 __all__ = [
@@ -113,9 +111,6 @@ class K3MambaMetadata(Mamba2Metadata):
         )
         self.generation_state_indices: torch.Tensor | None = None
 
-        # An int64 mirror of the state indices, refreshed once per step.
-        self._state_indices_long = torch.zeros(max_batch_size, dtype=torch.long, device="cuda")
-        self.state_indices_long = self._state_indices_long[:0]
         # The CuTe DSL prefill's varlen chunk table ([num_chunks, 2]: sequence, chunk in it),
         # filled on the device once per step instead of in each KDA layer.
         self._kda_chunk_indices = torch.empty((0, 2), dtype=torch.long, device="cuda")
@@ -138,16 +133,6 @@ class K3MambaMetadata(Mamba2Metadata):
         batch_size = attn_metadata.seq_lens.shape[0]
         if device_copy.CHECK_MODE:
             expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
-        if step_inputs.is_open() and self._state_indices_aliased_ptr is None:
-            # ``Mamba2Metadata.prepare`` wrote the int32 indices from ``state_indices_cpu`` (it
-            # did not alias a cache manager buffer): the pack uploads the same values, widened on
-            # the host, at the graph replay.
-            step_inputs.copy_(
-                self._state_indices_long[:batch_size], self.state_indices_cpu[:batch_size]
-            )
-        else:
-            self._state_indices_long[:batch_size].copy_(self.state_indices[:batch_size])
-        self.state_indices_long = self._state_indices_long[:batch_size]
 
         generation_state_indices = self.state_indices[attn_metadata.num_contexts : batch_size]
         kv_cache_manager: Any = attn_metadata.kv_cache_manager
@@ -204,7 +189,7 @@ class K3MambaMetadata(Mamba2Metadata):
         plan = build_kda_snapshot_plan(
             get_snapshots(attn_metadata.request_ids[: len(context_lengths)]),
             context_lengths,
-            self._state_indices_long.device,
+            self.state_indices.device,
         )
         if plan is None:
             return
@@ -253,7 +238,7 @@ class K3MambaMetadata(Mamba2Metadata):
             stage_rows.append(entry.row)
         if not snapshots:
             return
-        device = self._state_indices_long.device
+        device = self.state_indices.device
         self.kda_snapshot = replace(
             build_kda_snapshot_plan(snapshots, context_lengths, device),
             stage_rows=upload(KdaCopySite.SNAPSHOT, stage_rows, dtype=torch.int64, device=device),

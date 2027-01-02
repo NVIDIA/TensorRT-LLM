@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Dict
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.models.modeling_minimaxm3 import (
     MiniMaxM3VLForConditionalGeneration,
     get_moe_layer_ids,
@@ -67,6 +68,13 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
     # Read from the class before any instance exists (the DFlash policy); each instance replaces it with its own, so
     # the step fold and the admission planner it binds belong to one engine.
     runtime_hooks = dep_runtime_hooks()
+    copy_plan = msa_copy_plan(
+        parallel_scatter=True,
+        in_graph=True,
+        early_copy=True,
+        changed_span=True,
+        merge_rng=True,
+    )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         mismatch = deployment_mismatch(

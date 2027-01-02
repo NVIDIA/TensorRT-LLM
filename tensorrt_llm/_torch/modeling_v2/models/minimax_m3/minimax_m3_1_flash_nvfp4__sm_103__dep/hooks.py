@@ -43,16 +43,7 @@ def dep_runtime_hooks() -> RuntimeHooks:
         loop_on_execution_stream=True,
         iteration_timing_one_event=True,
         sampler_d2h_side_stream=True,
-        # MV2-EXCEPTION(modelcore): the step-input pack is the legacy path that a CopyPlan (pyexecutor/device_copy.py)
-        # replaces; this ModelCore stays on it until its step inputs are declared as a CopyPlan.
-        pack_step_inputs=True,
-        pack_parallel_scatter=True,
-        pack_in_graph=True,
-        pack_early_copy=True,
-        skip_unchanged_h2d=True,
-        h2d_changed_span=True,
         kv_lens_update_once=True,
-        pack_spec_rng_uploads=True,
         spec_small_h2d=True,
         spec_step_fold=_spec.step_fold(),
         skip_unchanged_draft_block_offsets=True,

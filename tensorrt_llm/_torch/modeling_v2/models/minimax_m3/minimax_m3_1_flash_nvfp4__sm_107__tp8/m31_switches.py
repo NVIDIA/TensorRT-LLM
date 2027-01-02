@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Kill switches of this MiniMax-M3.1 target's default-on items (each target keeps its own copy: targets share
 only the catalog).
@@ -90,7 +90,7 @@ ITEMS: Dict[str, str] = {
     "PACK_EARLY_COPY": "the step prologue copying the pinned window itself",
     "PACK_IN_GRAPH": "the eager step-input upload and scatter between the graphs",
     "PACK_PSCATTER": "the serial one-CTA step-input scatter (and no in-graph pack)",
-    "PHILOX_PACK": "the stock separate Philox uploads",
+    "PHILOX_PACK": "upload Philox state, slot IDs and logprob divisors outside the copy pack",
     "REJ_MC": "the stock trtllm::chain_speculative_sampling",
     "REJ_SLOTS": "the sampler's gather of the draft distributions before the multi-CTA rejection",
     "ROUTER_TF32_48_ROWS": "the fp32 router for the 9..48-row steps",
@@ -100,7 +100,7 @@ ITEMS: Dict[str, str] = {
     "SHARED_SWIGLU_MXFP8": "the bf16 SwiGLU + quantize for the shared expert's down projection",
     "SHARED_SWIGLU_MXFP8_NATIVE": "the Triton producer of the shared expert's MXFP8 SwiGLU",
     "SILU_VEC": "the stock Triton silu_and_mul everywhere",
-    "SMALL_H2D": "the stock per-step uploads",
+    "SMALL_H2D": "upload the sampler slot IDs on every step",
     "SOFTMAX_MC": "the stock FlashInfer softmax",
     "STEP_GATHER_FUSED": "the engine's eager previous-batch input gathers at the step boundary",
     "STRICT_ACCEPT_FUSED": "the in-tree strict acceptance and next-step input tokens",

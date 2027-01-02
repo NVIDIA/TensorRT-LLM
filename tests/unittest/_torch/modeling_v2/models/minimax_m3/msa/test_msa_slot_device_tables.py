@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The family MSA metadata builds the slot mapping's device tables only when no H2D cache is active, unless the
 metadata subclass sets `msa_slot_device_tables` (CPU only).
@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa import msa_backend
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 
 pytestmark = pytest.mark.cpu_only
 
@@ -24,7 +25,7 @@ class _Stop(Exception):
     """Raised by the stand-in slot mapping once it has seen its arguments."""
 
 
-def _device_tables(monkeypatch, cls, h2d_active: bool) -> bool:
+def _device_tables(monkeypatch, cls, copier) -> bool:
     seen = {}
 
     def mapping(**kwargs):
@@ -32,7 +33,7 @@ def _device_tables(monkeypatch, cls, h2d_active: bool) -> bool:
         raise _Stop
 
     monkeypatch.setattr(msa_backend, "build_paged_kv_slot_mapping", mapping)
-    monkeypatch.setattr(msa_backend.h2d_cache, "enabled", lambda: h2d_active)
+    monkeypatch.setattr(msa_backend.device_copy, "current", lambda: copier)
     md = cls.__new__(cls)
     md._msa_buffers_ready = True
     md._msa_cache_device = None
@@ -49,12 +50,20 @@ def _device_tables(monkeypatch, cls, h2d_active: bool) -> bool:
 
 
 @pytest.mark.parametrize(
-    "cls, h2d_active, expected",
+    "cls, merge, cache, expected",
     [
-        (Meta, False, True),
-        (Meta, True, False),
-        (_NoTables, False, False),
+        (Meta, False, False, True),
+        (Meta, True, False, True),
+        (Meta, False, True, False),
+        (Meta, True, True, False),
+        (_NoTables, False, False, False),
     ],
 )
-def test_slot_mapping_device_tables(monkeypatch, cls, h2d_active, expected):
-    assert _device_tables(monkeypatch, cls, h2d_active) is expected
+def test_slot_mapping_device_tables(monkeypatch, cls, merge, cache, expected) -> None:
+    plan = msa_copy_plan(enabled=merge, cache_metadata=cache)
+    assert bool(plan.merge) == merge
+    assert plan.private_metadata_buffers == cache
+    assert bool(plan) == (merge or cache)
+    assert not msa_copy_plan(enabled=False)
+    copier = SimpleNamespace(metadata_copies={} if cache else None) if plan else None
+    assert _device_tables(monkeypatch, cls, copier) is expected

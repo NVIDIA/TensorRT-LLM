@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -322,9 +322,9 @@ def test_updates_go_through_the_buffer_site(monkeypatch) -> None:
 
     monkeypatch.setattr(device_copy, "copy", spy)
     buffer = DeviceCopyBuffer(torch.zeros(4, dtype=torch.int32), site=_Site.OTHER)
-    buffer.update(_host([1, 2]))
-    buffer.update(_host([1, 2]))
-    assert calls == [(_Site.OTHER, False), (_Site.OTHER, True)]
+    assert buffer.update(_host([1, 2]))
+    assert not buffer.update(_host([1, 2]))
+    assert calls == [(_Site.OTHER, False)]
 
 
 def test_a_buffer_needs_an_upload_site_or_none() -> None:
@@ -383,6 +383,16 @@ def test_an_eager_copy_is_snapshotted_unless_the_owner_opts_out(monkeypatch) -> 
     assert sources[-1] is not host and sources[-1].data_ptr() != host.data_ptr()
     DeviceCopyBuffer(torch.zeros(4, dtype=torch.int32), snapshot=False).update(host)
     assert sources[-1].data_ptr() == host.data_ptr()
+
+    cache = device_copy.SharedStorageCopyCache()
+    dst = torch.zeros_like(host)
+    assert cache.update(dst, _Site.UPLOAD, host, snapshot=False)
+    assert sources[-1].data_ptr() == host.data_ptr()
+    host.add_(1)
+    assert cache.update(dst, _Site.UPLOAD, host)
+    assert sources[-1].data_ptr() != host.data_ptr()
+    assert not cache.update(dst, _Site.UPLOAD, host, snapshot=False)
+    assert torch.equal(dst, host)
 
 
 def test_a_view_update_is_keyed_by_the_view() -> None:

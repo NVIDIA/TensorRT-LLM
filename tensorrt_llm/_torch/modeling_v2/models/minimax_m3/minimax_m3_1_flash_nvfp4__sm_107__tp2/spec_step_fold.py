@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The spec step fold of this target (``M3SpecStepFold``): the spec sampler's per-slot stores and the engine's
 next-step input gathers between two decode graphs of a one-model Eagle3 step."""
@@ -9,8 +9,7 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm.logger import logger
 
 from ..kernels import m3_fold_tail, m3_spec_tail
@@ -97,14 +96,8 @@ class M3SpecStepFold:
         staged = rows is not None and rows == self._staged_for
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
-        # Read only by this step's forward, so both uploads may wait for the step-input pack's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_h2d_if_changed(self._slots[: len(armed)], slots, pack=True)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_h2d_if_changed(self._ctrl, ctrl, pack=True)
+        # The forward reads these buffers after the final flush.
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 

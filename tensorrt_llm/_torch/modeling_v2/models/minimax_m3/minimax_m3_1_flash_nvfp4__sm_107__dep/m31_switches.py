@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Switches of the MiniMax-M3.1 DEP generation target. The local MegaMoE runner uses
 `local_plan.megamoe_local_requested` and its own kernel switches.
@@ -25,16 +25,16 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 
 #: The target's items: id -> what ``TRTLLM_M31_DISABLE_<id>=1`` restores.
 SWITCHES: Dict[str, str] = {
-    # Step-loop hooks (modeling.dep_runtime_hooks).
+    # Step-loop hooks and copy plan (modeling._dep_runtime).
     "DEP_HOOKS": "the built-in model's step-loop hooks (only the drafter pool's sizing / resize fixes stay on)",
     "DEP_STEP_HOOKS": "the engine's step loop: no step-loop group (ordering, timing and input path)",
     "DEP_STEP_INPUTS": "the engine's per-copy step inputs (no packed input path)",
     "HOSTTAIL": "the engine's host tail: no speculative input packing or side-stream sampler copy",
     "HOST_D2H_SIDE": "the sampler's host copy on the execution stream",
-    "SMALL_H2D": "the speculative sampler's small host-to-device copies one by one",
-    "PHILOX_PACK": "the Philox seed / offset uploads outside the input pack",
+    "SMALL_H2D": "upload the sampler slot IDs on every step",
+    "PHILOX_PACK": "upload Philox state, slot IDs and logprob divisors outside the copy pack",
     "KV_LENS_ONCE": "the MSA KV lengths derived at every use",
-    "PACK_PSCATTER": "the serial scatter of the step-input pack",
+    "PACK_PSCATTER": "the serial scatter for merged copies",
     "PACK_IN_GRAPH": "the step-input scatter outside the decode graph",
     "PACK_EARLY_COPY": "the step-input upload on the execution stream",
     "H2D_CHANGED_SPAN": "the whole packed table staged on a change",

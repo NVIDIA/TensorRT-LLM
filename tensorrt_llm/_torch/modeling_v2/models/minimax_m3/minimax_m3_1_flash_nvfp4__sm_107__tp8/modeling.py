@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3.1 (MXFP8 + packed NVFP4 experts) / sm_107 / tp8 -- self-contained modeling code.
 
@@ -120,8 +120,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
     _draft_moe_selection,
@@ -141,7 +143,6 @@ from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
@@ -155,7 +156,7 @@ from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
-from tensorrt_llm._utils import mpi_rank, prefer_pinned
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
@@ -192,7 +193,6 @@ from ..ops.spec.m3_draft_input import m3_draft_input
 from ..ops.spec.m3_shard_accept import m3_shard_accept
 from ..ops.spec.m31_capture_norm import m3_capture_norm
 from ..ops.spec.m31_chunk_norm import m3_chunk_norm
-from ..ops.step_hooks import cpp_step_pack
 from . import dspark as _dspark
 from . import weights as _weights
 from .kernels import m3_draft_step as m3_draft_step_kernel
@@ -4705,14 +4705,8 @@ class M3SpecStepFold:
         staged = rows is not None and rows == self._staged_for
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
-        # Read only by this step's forward, so both uploads may wait for the step-input pack's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_h2d_if_changed(self._slots[: len(armed)], slots, pack=True)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_h2d_if_changed(self._ctrl, ctrl, pack=True)
+        # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 
@@ -6497,20 +6491,20 @@ _HOSTTAIL_OFF = m31_disabled("HOSTTAIL")
 # * HOST_D2H_SIDE (RuntimeHooks.sampler_d2h_side_stream): the spec sampler's store copies to the host on a side
 #   stream. TRTLLM_M31_DISABLE_HOST_D2H_SIDE=1: the stock copies on the main stream (the spec fold's store_copies_done
 #   event is then never re-recorded, so its tail wait is satisfied, and stream order keeps the copies ahead of it).
-# * SMALL_H2D (spec_small_h2d): the sampler's slot ids stay in a device buffer re-uploaded only on change and the
-#   accepted counts ride in the step-input pack. TRTLLM_M31_DISABLE_SMALL_H2D=1: the stock per-step uploads.
-# * PHILOX_PACK (pack_spec_rng_uploads): sampled batches stage their Philox seed/offset uploads into the step-input
+# * SMALL_H2D (spec_small_h2d): reuse the sampler's slot IDs until they change.
+#   TRTLLM_M31_DISABLE_SMALL_H2D=1 restores per-step uploads.
+# * PHILOX_PACK (merge_rng): sampled batches stage their Philox seed/offset uploads into the merge
 #   pack. TRTLLM_M31_DISABLE_PHILOX_PACK=1: the stock separate uploads.
 # * KV_LENS_ONCE (kv_lens_update_once): a speculative overlap step re-derives the MSA KV-length metadata once, after the
 #   KV-length correction. TRTLLM_M31_DISABLE_KV_LENS_ONCE=1: both passes.
-# * PACK_PSCATTER (pack_parallel_scatter): the pack's non-overlapping copies scatter with a program per copy.
+# * PACK_PSCATTER (parallel_scatter): the pack's non-overlapping copies scatter with a program per copy.
 #   TRTLLM_M31_DISABLE_PACK_PSCATTER=1: the serial one-CTA scatter (and, as below, no in-graph pack).
-# * PACK_IN_GRAPH (pack_in_graph; needs PACK_PSCATTER): the decode graph's prologue issues the pack (and, with it, the
+# * PACK_IN_GRAPH (in_graph; needs PACK_PSCATTER): the decode graph's prologue issues the pack (and, with it, the
 #   step epoch). TRTLLM_M31_DISABLE_PACK_IN_GRAPH=1: the eager upload and scatter between the graphs.
-# * PACK_EARLY_COPY (pack_early_copy; needs PACK_IN_GRAPH): the prologue's window is uploaded on a side copy stream
+# * PACK_EARLY_COPY (early_copy; needs PACK_IN_GRAPH): the prologue's window is uploaded on a side copy stream
 #   while the previous graph runs, and the prologue is this target's one launch (m3_step_prologue).
 #   TRTLLM_M31_DISABLE_PACK_EARLY_COPY=1: the prologue copies the pinned window itself (scatter launches + fill).
-# * H2D_CHANGED_SPAN (h2d_changed_span): a changed packed 2-D upload stages only each row's changed column span.
+# * H2D_CHANGED_SPAN (changed_span): a changed packed 2-D upload stages only each row's changed column span.
 #   TRTLLM_M31_DISABLE_H2D_CHANGED_SPAN=1: the whole view.
 STEP_HOST_D2H_SIDE = not (_HOSTTAIL_OFF or m31_disabled("HOST_D2H_SIDE"))
 STEP_SMALL_H2D = not (_HOSTTAIL_OFF or m31_disabled("SMALL_H2D"))
@@ -6520,7 +6514,7 @@ STEP_PACK_PSCATTER = not m31_disabled("PACK_PSCATTER")
 STEP_PACK_IN_GRAPH = STEP_PACK_PSCATTER and not m31_disabled("PACK_IN_GRAPH")
 STEP_PACK_EARLY_COPY = STEP_PACK_IN_GRAPH and not m31_disabled("PACK_EARLY_COPY")
 STEP_H2D_CHANGED_SPAN = not m31_disabled("H2D_CHANGED_SPAN")
-# PACK_CPP_SCATTER (step_hooks.cpp_step_pack): the step-input pack never launches a Triton kernel. An eager flush (a
+# PACK_CPP_SCATTER (msa_copy_plan): the copy plan never launches a Triton kernel. An eager flush (a
 # pack that does not fit the graph window or is not order-free) takes the native one-launch scatter
 # (trtllm::step_inputs_scatter, the same bytes) instead of the Triton parallel scatter; the in-graph prologue stays this
 # target's C++ op (m3_step_prologue). TRTLLM_M31_DISABLE_PACK_CPP_SCATTER=1: the Triton parallel scatter on eager
@@ -6572,21 +6566,6 @@ def _log_tailbk(worker) -> None:
 def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     """The step-loop hooks this target opts into.
 
-    * ``pack_step_inputs``: a decode step's small input copies go out as one upload and one scatter at the graph
-      replay instead of a chain of copies the next graph waits on; the scatter is parallel (a program per copy), issued
-      by the decode graph's own prologue (this target's one-launch C++ op, ``m3_step_prologue``) from a window copied
-      on a side stream while the previous graph runs, so no operation is left between the step graphs and the replay
-      does not start with a host copy (a copy-engine -> compute turnaround). Sampled speculative
-      batches stage their Philox seed/offset uploads, and the accepted-draft counts, into the same pack; the sampler's
-      slot ids stay in a device buffer re-uploaded only when they change.
-    * ``pack_step_epoch``: the step epoch (step_inputs.step_epoch), one int64 device counter the decode graph's
-      prologue increments once per replay (program 0 of its first scatter launch, no extra kernel) and never resets.
-      The per-layer megakernel pieces tag their per-step device flags with it (contract v1: tag = epoch << 8 | layer).
-    * ``skip_unchanged_h2d``: steady decode re-uploads slot indices, query lengths and page tables that rarely change.
-    * ``h2d_changed_span``: a changed packed 2-D metadata upload stages only each row's changed column span. On a step
-      where a request crosses into a new page the MSA block table changed by one entry, but the whole padded table
-      (32 KB a request) was staged, overflowing the 16 KB in-graph window into an eager upload and scatter between the
-      step graphs.
     * ``kv_lens_update_once``: a speculative overlap step re-derives the MSA KV-length metadata once, after the
       forward's KV-length correction (the first pass is rewritten in full by the second).
     * ``spec_offsets_op``: the overlap scheduler's speculative step correction (position_ids += offsets, kv_lens +=
@@ -6608,10 +6587,10 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
       stream (the reported step times are the same).
     * ``spec_tail_bookkeep`` (``TAILBK``): the sampler tail's no-op bookkeeping launches dropped, bitwise.
     * Kill switches (the ``STEP_*`` constants above; ``HOSTTAIL`` turns off the first four together):
-      ``sampler_d2h_side_stream`` HOST_D2H_SIDE, ``spec_small_h2d`` SMALL_H2D, ``pack_spec_rng_uploads`` PHILOX_PACK,
-      ``kv_lens_update_once`` KV_LENS_ONCE, ``pack_parallel_scatter`` PACK_PSCATTER, ``pack_in_graph``
-      PACK_IN_GRAPH (with ``pack_step_epoch``), ``pack_early_copy`` PACK_EARLY_COPY (with ``pack_prologue_op``),
-      ``step_input_pack_factory`` (the pack without Triton launches) PACK_CPP_SCATTER, ``h2d_changed_span``
+      ``sampler_d2h_side_stream`` HOST_D2H_SIDE, ``spec_small_h2d`` SMALL_H2D, ``merge_rng`` PHILOX_PACK,
+      ``kv_lens_update_once`` KV_LENS_ONCE, ``parallel_scatter`` PACK_PSCATTER, ``in_graph``
+      PACK_IN_GRAPH (with ``step_epoch``), ``early_copy`` PACK_EARLY_COPY (with ``prologue_op``),
+      ``cpp_scatter`` (the pack without Triton launches) PACK_CPP_SCATTER, ``changed_span``
       H2D_CHANGED_SPAN.
     * MSA: identity selections for short sequences (and short/long graph families), the one-launch KV-length update,
       unchanged block-table copies skipped, pool views built once.
@@ -6627,30 +6606,12 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
         mxfp8_pinned_tactics=True,
         late_compile_detect=True,
-        pack_step_inputs=True,
-        pack_parallel_scatter=STEP_PACK_PSCATTER,
-        pack_in_graph=STEP_PACK_IN_GRAPH,
-        pack_early_copy=STEP_PACK_EARLY_COPY,
-        pack_step_epoch=True,
-        pack_prologue_op=m3_step_prologue,
-        step_input_pack_factory=cpp_step_pack(
-            parallel_scatter=STEP_PACK_PSCATTER,
-            in_graph=STEP_PACK_IN_GRAPH,
-            early_copy=STEP_PACK_EARLY_COPY,
-            step_epoch=True,
-            prologue_op=m3_step_prologue,
-        )
-        if STEP_PACK_CPP_SCATTER
-        else None,
-        skip_unchanged_h2d=True,
         kv_lens_update_once=STEP_KV_LENS_ONCE,
         spec_offsets_op=m3_spec_offsets,
-        h2d_changed_span=STEP_H2D_CHANGED_SPAN,
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         executor_events=M31ExecutorEvents(),
         skip_greedy_rng_upload=True,
-        pack_spec_rng_uploads=STEP_PHILOX_PACK,
         spec_small_h2d=STEP_SMALL_H2D,
         spec_step_fold=spec_fold,
         sampler_d2h_side_stream=STEP_HOST_D2H_SIDE,
@@ -6853,6 +6814,16 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
                 self._spec_fold = M3SpecStepFold()
             elif DSFOLD:
                 self._spec_fold = M3DSparkStepFold()
+        self.copy_plan = msa_copy_plan(
+            parallel_scatter=STEP_PACK_PSCATTER,
+            in_graph=STEP_PACK_IN_GRAPH,
+            early_copy=STEP_PACK_EARLY_COPY,
+            step_epoch=True,
+            prologue_op=m3_step_prologue,
+            cpp_scatter=STEP_PACK_CPP_SCATTER,
+            changed_span=STEP_H2D_CHANGED_SPAN,
+            merge_rng=STEP_PHILOX_PACK,
+        )
         self.runtime_hooks = _runtime_hooks(self._spec_fold)
         # The drafter's non-causal block merge as one CUDA launch (kill: TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1).
         _dflash_merge.install(self.draft_model)

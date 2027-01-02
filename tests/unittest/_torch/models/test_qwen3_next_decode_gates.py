@@ -524,7 +524,7 @@ def test_fast_path_runtime_hooks_are_declared_by_the_model() -> None:
 
     expected = RuntimeHooks(
         loop_on_execution_stream=True,
-        pack_spec_rng_uploads=True,
+        stage_mtp_rng=True,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
     )

@@ -21,6 +21,10 @@ _ENGRAM_EFFECT_HANDLES: List[object] = []
 
 def _register_fake():
 
+    @torch.library.register_fake("trtllm::step_inputs_scatter")
+    def _step_inputs_scatter_fake(stage: torch.Tensor) -> None:
+        return None
+
     @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
     def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
         return None

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A step's copies routed by a copy plan: merged into one upload and one scatter launch per barrier. Whether a copy is
 needed is the buffer owner's call (``unchanged``, ``DeviceCopyBuffer``)."""
@@ -163,6 +163,10 @@ def test_the_plan_routes_each_site():
         CopyPlan(merge={"attn.kv_lens"})
     model = torch.nn.Module()
     assert copy_plan_of(model) == CopyPlan() and not copy_plan_of(model)
+    model.copy_plan = CopyPlan(private_metadata_buffers=True)
+    assert copy_plan_of(model)
+    metadata_only = _new_copier(copy_plan_of(model))
+    assert metadata_only.metadata_copies is not None and not metadata_only.merges
     model.copy_plan = plan
     assert copy_plan_of(model) is plan
     model.copy_plan = {_Site.H2D}
@@ -405,6 +409,23 @@ def test_a_device_copy_reads_the_destination_of_an_earlier_device_copy(copier, t
     )
 
 
+@pytest.mark.parametrize("check, prefix", [(False, False), (True, False), (True, True)])
+def test_write_to_an_earlier_device_source_preserves_the_read(monkeypatch, check, prefix) -> None:
+    monkeypatch.setattr(device_copy, "CHECK_MODE", check)
+    a, b, c = _zeros(4), _zeros(4), _zeros(4)
+    a.fill_(3)
+    c.fill_(9)
+    with device_copy.active(_new_copier()):
+        device_copy.begin()
+        if prefix:
+            _copy(a[:1], _host([7]))
+        _copy(b, a)
+        _copy(a, c)
+        device_copy.flush()
+    assert b.tolist() == ([7, 3, 3, 3] if prefix else [3, 3, 3, 3])
+    assert a.tolist() == [9] * 4
+
+
 # ---------------------------------------------------------------------------
 # Staged tensors stay alive
 # ---------------------------------------------------------------------------
@@ -431,6 +452,49 @@ def test_a_temporary_device_source_outlives_its_copy(copier):
 
     assert torch.equal(dst.cpu(), expected)
     del after
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed_submission", "discard_checks"])
+def test_scatter_retains_cross_stream_operands(monkeypatch, outcome: str) -> None:
+    """The allocator must know the consuming stream even on partial submission or discarded checks."""
+    monkeypatch.setattr(device_copy, "CHECK_MODE", outcome == "discard_checks")
+    copier = _new_copier()
+    src, dst = _zeros(16), _zeros(16)
+    src.fill_(19)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    recorded = set()
+    record_stream = torch.Tensor.record_stream
+
+    def record(tensor, use_stream):
+        if use_stream == stream:
+            recorded.add(tensor.data_ptr())
+        record_stream(tensor, use_stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    with torch.cuda.stream(stream), device_copy.active(copier):
+        device_copy.begin()
+        _copy(dst, src)
+        if outcome == "discard_checks":
+            device_copy.discard()
+        elif outcome == "failed_submission":
+            scatter = torch.ops.trtllm.step_inputs_scatter
+
+            def submit_then_fail(segment):
+                scatter(segment)
+                raise RuntimeError("scatter submitted")
+
+            monkeypatch.setattr(torch.ops.trtllm, "step_inputs_scatter", submit_then_fail)
+            with pytest.raises(RuntimeError, match="scatter submitted"):
+                device_copy.flush()
+            assert copier._pack.events[copier._pack.slot] is not None
+            device_copy.discard()
+        else:
+            device_copy.flush()
+    stream.synchronize()
+    assert {dst.data_ptr(), src.data_ptr()} <= recorded
+    if outcome != "discard_checks":
+        assert torch.equal(dst, src)
 
 
 def test_a_temporary_destination_view_outlives_its_copy(copier):

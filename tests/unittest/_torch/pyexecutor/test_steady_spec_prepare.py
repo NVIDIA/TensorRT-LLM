@@ -230,7 +230,6 @@ def _rng_meta():
         seeds=None,
         offsets=None,
         temperatures=None,
-        pack_rng_uploads=False,
         _rng_state=_SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
         rng_accept_slot=3,
     )

@@ -108,6 +108,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
@@ -4161,9 +4162,6 @@ def _build_speculation(shell, model_config: ModelConfig):
 def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     """The step-loop hooks this target opts into, measured on GB300 AgentX decode (tp4 and tp8).
 
-    * ``pack_step_inputs``: a decode step's small input copies go out as one upload and one scatter at the graph
-      replay instead of a chain of copies the next graph waits on (~30 us of idle GPU at one request).
-    * ``skip_unchanged_h2d``: steady decode re-uploads slot indices, query lengths and page tables that rarely change.
     * ``loop_on_execution_stream``: the overlap loop's own stream work and the forward on one stream, so step N+1's
       inputs wait on graph N in program order rather than through two cross-stream event hops.
     * ``merge_tuned_tactics_across_ranks``: tensor-parallel peers capture the same GEMM tactics (rank-local profiling
@@ -4174,8 +4172,6 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
       unchanged block-table copies skipped, pool views built once.
     """
     return RuntimeHooks(
-        pack_step_inputs=True,
-        skip_unchanged_h2d=True,
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         skip_greedy_rng_upload=True,
@@ -4244,6 +4240,7 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp8(
                 self.use_separate_draft_kv_cache,
             ) = _build_speculation(self, model_config)
             spec_fold = M3SpecStepFold()
+        self.copy_plan = msa_copy_plan()
         self.runtime_hooks = _runtime_hooks(spec_fold)
         # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
         self.model_config.disable_mm_encoder = True

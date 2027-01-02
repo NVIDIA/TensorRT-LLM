@@ -25,7 +25,6 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import (  # no
     k3_ull_runtime as runtime,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
-from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS, RuntimeHooks
 
 pytestmark = pytest.mark.cpu_only
@@ -60,22 +59,12 @@ def test_make_runtime_hooks_and_copy_plan_declare_the_served_shell():
         CopySite.SPEC_BATCH_SLOT_IDS,
     ):
         assert site in plan.merge, site
-    # Legacy step-input pack hooks stay off so check_one_copy_path accepts the CopyPlan.
-    assert not hooks.pack_step_inputs
-    assert not hooks.pack_spec_rng_uploads
-    assert not hooks.skip_unchanged_h2d
-    assert hooks.step_input_pack_factory is None
+    assert not hooks.stage_mtp_rng
     assert hooks.spec_step_fold is None
-    check_one_copy_path(object(), plan, hooks)
     assert isinstance(hooks.executor_events, runtime.StepShellEvents)
     assert callable(getattr(hooks.executor_events, "on_iteration", None))
     assert hooks.skip_greedy_rng_upload is base.skip_greedy_rng_upload
-    for name in (
-        "pack_parallel_scatter",
-        "pack_in_graph",
-        "loop_on_execution_stream",
-    ):
-        assert getattr(hooks, name) == getattr(DEFAULT_RUNTIME_HOOKS, name), name
+    assert hooks.loop_on_execution_stream == DEFAULT_RUNTIME_HOOKS.loop_on_execution_stream
     assert runtime.GIL_SWITCH_US == 200
 
 

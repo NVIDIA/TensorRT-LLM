@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3 NVFP4 / sm_107 / tp4 -- self-contained modeling code.
 
@@ -134,6 +134,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.config import (
     _validate_runtime as _validate_runtime,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.activation.m3_silu_and_mul import (
     m3_silu_and_mul,
@@ -181,6 +182,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state impo
     _Mxfp8GemmState as _Mxfp8GemmState,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.m3_router_tc import m3_router_tc
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_draft_input import m3_draft_input
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_force_vec import m3_force_vec
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.prefill_ops import (
@@ -212,7 +214,6 @@ from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
-from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.speculative import SpecMetadata
@@ -226,7 +227,7 @@ from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache as should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
-from tensorrt_llm._utils import mpi_rank, prefer_pinned
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
@@ -1039,7 +1040,7 @@ STEP_PACK_IN_GRAPH = True
 # waits on that copy and scatters device to device, so the replay no longer starts with a host copy. Needs
 # STEP_PACK_IN_GRAPH.
 STEP_PACK_EARLY_COPY = True
-# The step epoch (step_inputs.step_epoch): one int64 device counter the decode graph's prologue increments once per
+# The step epoch (device_copy.step_epoch): one int64 device counter the decode graph's prologue increments once per
 # replay (program 0 of its first scatter launch, no extra kernel) and never resets. The per-layer megakernel pieces
 # tag their per-step device flags with it (contract v1: tag = epoch << 8 | layer). Needs STEP_PACK_IN_GRAPH.
 STEP_PACK_EPOCH = True
@@ -1073,11 +1074,10 @@ STEP_SPEC_OFFSETS_ONE_LAUNCH = True
 STEP_LOOP_ON_EXECUTION_STREAM = True
 STEP_MERGE_TUNED_TACTICS = True
 STEP_SKIP_GREEDY_RNG_UPLOAD = True
-# Sampled speculative batches stage their four per-step Philox seed/offset uploads into the step-input pack
+# Sampled speculative batches stage their four per-step Philox seed/offset uploads into the copy plan
 # (STEP_PACK_INPUTS) instead of issuing four copies between the step graphs.
 STEP_PACK_SPEC_RNG_UPLOADS = True
-# The spec step's small uploads: the accepted-draft counts ride the step-input pack, and the sampler's slot ids stay in
-# a device buffer re-uploaded only when they change (a pageable upload every step otherwise).
+# Keep the sampler's slot IDs on the device and update them only when they change.
 STEP_SPEC_SMALL_H2D = True
 STEP_SPEC_FOLD = True
 # The forward of a decode-only step stores its outputs into the spec sampler's store and stages the next step's inputs
@@ -4022,14 +4022,8 @@ class M3SpecStepFold:
         staged = rows is not None and rows == self._staged_for
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
-        # Read only by this step's forward, so both uploads may wait for the step-input pack's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_h2d_if_changed(self._slots[: len(armed)], slots, pack=True)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_h2d_if_changed(self._ctrl, ctrl, pack=True)
+        # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 
@@ -5555,19 +5549,16 @@ def _build_speculation(shell, model_config: ModelConfig):
 def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     """The step-loop hooks this target opts into (each behind its constant above).
 
-    * ``pack_step_inputs``: a decode step's small input copies go out as one upload and one scatter at the graph
-      replay instead of a chain of copies the next graph waits on (~30 us of idle GPU at one request).
-    * ``skip_unchanged_h2d``: steady decode re-uploads slot indices, query lengths and page tables that rarely change.
     * ``loop_on_execution_stream``: the overlap loop's own stream work and the forward on one stream, so step N+1's
       inputs wait on graph N in program order rather than through two cross-stream event hops.
     * ``merge_tuned_tactics_across_ranks``: tensor-parallel peers capture the same GEMM tactics (rank-local profiling
       noise otherwise splits them, and the slowest rank sets every step).
     * ``skip_greedy_rng_upload``: all-greedy speculative batches never read the Philox seeds.
     * ``spec_step_fold``: the spec sampler's slot stores and the engine's next-step input gathers in one launch each.
-    * ``pack_parallel_scatter`` / ``pack_in_graph`` / ``pack_early_copy``: the pack's copies scatter in parallel, issued
+    * ``parallel_scatter`` / ``in_graph`` / ``early_copy``: the pack's copies scatter in parallel, issued
       by the decode graph's own prologue from a window uploaded ahead of the replay on a side copy stream.
-    * ``pack_spec_rng_uploads`` / ``spec_small_h2d``: the spec step's seeds, accepted counts and slot ids ride the pack
-      or stay on the device.
+    * ``merge_rng`` stages Philox state and batch slot IDs. ``spec_small_h2d`` reuses the sampler's
+      device slot IDs until they change.
     * ``sampler_d2h_side_stream`` / ``iteration_timing_one_event``: the sampler's store copies and the iteration timing
       leave the main stream.
     * MSA: identity selections for short sequences (and short/long graph families), the one-launch KV-length update,
@@ -5577,20 +5568,11 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
         mxfp8_pinned_tactics=True,
         late_compile_detect=True,
-        pack_step_inputs=STEP_PACK_INPUTS,
-        pack_parallel_scatter=STEP_PACK_PARALLEL_SCATTER,
-        pack_in_graph=STEP_PACK_IN_GRAPH,
-        pack_early_copy=STEP_PACK_EARLY_COPY,
-        pack_step_epoch=STEP_PACK_EPOCH,
-        pack_prologue_op=m3_step_prologue if STEP_PACK_CPP_PROLOGUE else None,
-        skip_unchanged_h2d=STEP_SKIP_UNCHANGED_H2D,
-        h2d_changed_span=STEP_H2D_CHANGED_SPAN,
         kv_lens_update_once=STEP_KV_LENS_UPDATE_ONCE,
         spec_offsets_op=m3_spec_offsets if STEP_SPEC_OFFSETS_ONE_LAUNCH else None,
         loop_on_execution_stream=STEP_LOOP_ON_EXECUTION_STREAM,
         merge_tuned_tactics_across_ranks=STEP_MERGE_TUNED_TACTICS,
         skip_greedy_rng_upload=STEP_SKIP_GREEDY_RNG_UPLOAD,
-        pack_spec_rng_uploads=STEP_PACK_SPEC_RNG_UPLOADS,
         spec_small_h2d=STEP_SPEC_SMALL_H2D,
         spec_step_fold=spec_fold,
         sampler_d2h_side_stream=STEP_SAMPLER_D2H_SIDE_STREAM,
@@ -5668,6 +5650,17 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
                     cpp_tail=STEP_FOLD_TAIL_CPP,
                 )
         self._spec_fold = spec_fold
+        self.copy_plan = msa_copy_plan(
+            enabled=STEP_PACK_INPUTS,
+            parallel_scatter=STEP_PACK_PARALLEL_SCATTER,
+            in_graph=STEP_PACK_IN_GRAPH,
+            early_copy=STEP_PACK_EARLY_COPY,
+            step_epoch=STEP_PACK_EPOCH,
+            prologue_op=m3_step_prologue if STEP_PACK_CPP_PROLOGUE else None,
+            cache_metadata=STEP_SKIP_UNCHANGED_H2D,
+            changed_span=STEP_H2D_CHANGED_SPAN,
+            merge_rng=STEP_PACK_SPEC_RNG_UPLOADS,
+        )
         self.runtime_hooks = _runtime_hooks(spec_fold)
         # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
         self.model_config.disable_mm_encoder = True

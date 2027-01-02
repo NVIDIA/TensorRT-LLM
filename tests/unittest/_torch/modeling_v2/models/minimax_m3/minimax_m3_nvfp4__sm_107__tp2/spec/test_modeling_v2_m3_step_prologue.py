@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the m3_step_prologue entry (the decode graph's step-input prologue in one launch)."""
 
@@ -7,12 +7,12 @@ import zlib
 
 import pytest
 import torch
+from _torch.modeling_v2.models.minimax_m3._step_prologue import check_step_prologue
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops.spec.m3_step_prologue import (  # noqa: E501
     m3_step_prologue as op,
 )
-from tensorrt_llm._torch.pyexecutor import step_inputs
-from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
+from tensorrt_llm._torch.pyexecutor import device_copy
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402, F401
@@ -20,9 +20,9 @@ from _validating import certifying, validating  # noqa: E402, F401
 if not torch.cuda.is_available():
     pytest.skip("m3_step_prologue requires a CUDA device", allow_module_level=True)
 
-MAX_DESC = StepInputPack.MAX_DESC
-WINDOW = StepInputPack.GRAPH_WINDOW
-DATA_START = StepInputPack.HEADER_BYTES + StepInputPack.DESC_BYTES * MAX_DESC
+MAX_DESC = device_copy._Pack.MAX_DESC
+WINDOW = device_copy._Pack.GRAPH_WINDOW
+DATA_START = device_copy._Pack.HEADER_BYTES + device_copy._Pack.DESC_BYTES * MAX_DESC
 ARENA = 1 << 20
 
 
@@ -136,58 +136,5 @@ def test_graph_replays_scatter_each_new_window() -> None:
         assert int(epoch.item()) == int(ref_epoch.item()) == step + 2, step
 
 
-def _pack_case(prologue_op):
-    pack = StepInputPack(
-        torch.device("cuda", torch.cuda.current_device()),
-        parallel_scatter=True,
-        in_graph=True,
-        early_copy=True,
-        step_epoch=True,
-        prologue_op=prologue_op,
-    )
-    a, b, c = (torch.zeros(16, dtype=torch.int32, device="cuda") for _ in range(3))
-    out = torch.zeros(48, dtype=torch.int32, device="cuda")
-    graph = torch.cuda.CUDAGraph()
-    with step_inputs.active(pack):
-        torch.cuda.synchronize()
-        with torch.cuda.graph(graph):
-            assert step_inputs.capture_prologue() is pack
-            out.copy_(torch.cat([a, b, c]))
-    return pack, graph, (a, b, c), out
-
-
-def _pack_step(pack, graph, dsts, values, overlap=False, flush=True):
-    a, b, c = dsts
-
-    def host(v):
-        return torch.tensor(v, dtype=torch.int32).pin_memory()
-
-    with step_inputs.active(pack):
-        step_inputs.begin()
-        step_inputs.copy_(a, host(values[0]))
-        step_inputs.copy_(b, host(values[1]))
-        if overlap:
-            step_inputs.copy_(a[:4], host([-1, -2, -3, -4]))
-        step_inputs.copy_(c, a)  # a device copy reading a host copy's destination
-        if not flush:
-            step_inputs.discard()
-        step_inputs.flush(in_graph=True)
-    graph.replay()
-
-
 def test_pack_with_the_one_launch_prologue_matches_the_default() -> None:
-    """The same pack steps through the default prologue and the one-launch one: the same outputs and epochs, and the
-    one-launch prologue is engaged (the default's warm-up compile is not what bumped its epoch)."""
-    packs = [_pack_case(None), _pack_case(op)]
-    assert packs[0][0].prologue_op is None and packs[1][0].prologue_op is op
-    for step in range(6):
-        va = [step * 100 + i for i in range(16)]
-        vb = [step * 1000 - i for i in range(16)]
-        outs = []
-        for pack, graph, dsts, out in packs:
-            # A replay with a new pack, one with an eagerly issued pack, and one with nothing to scatter.
-            _pack_step(pack, graph, dsts, (va, vb), overlap=step == 2, flush=step != 3)
-            torch.cuda.synchronize()
-            outs.append((out.tolist(), int(pack.epoch.item())))
-        assert outs[0] == outs[1], step
-        assert outs[1][1] == step + 2, step  # one bump at warm-up, then one per replay
+    check_step_prologue(op)

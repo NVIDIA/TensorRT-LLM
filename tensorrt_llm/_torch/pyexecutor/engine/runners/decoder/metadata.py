@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Decoder attention and speculative metadata."""
@@ -281,7 +281,6 @@ class DecoderMetadata:
             self._config, self.model.config, spec_resource_manager, self.mapping
         )
         self.spec_metadata.skip_greedy_rng_upload = self.runtime_hooks.skip_greedy_rng_upload
-        self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
         self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
@@ -292,15 +291,8 @@ class DecoderMetadata:
             )
             if enable is not None:
                 enable()
-        if self.runtime_hooks.pack_spec_rng_uploads:
-            logger.info(
-                "Sampled-step Philox uploads: written by the steady MTP stager on its steps, "
-                "else staged into the step-input pack when one is open"
-            )
         if self.runtime_hooks.spec_small_h2d:
-            logger.info(
-                "[M3 host] spec step small uploads off the boundary (accepted counts packed, static slot ids)"
-            )
+            logger.info("[M3 host] reuse static sampler slot IDs until they change")
         return self.spec_metadata
 
     @property

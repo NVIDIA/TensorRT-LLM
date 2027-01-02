@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """``common.kda_metadata``: the KDA step metadata, with the mid-chunk snapshot plan.
 
@@ -51,7 +51,7 @@ class _Manager:
 
 def _bare_metadata(cls, device="cpu"):
     metadata = cls.__new__(cls)
-    metadata._state_indices_long = torch.zeros(8, dtype=torch.long, device=device)
+    metadata.state_indices = torch.zeros(8, dtype=torch.int32, device=device)
     metadata.kda_snapshot = None
     return metadata
 
@@ -196,9 +196,8 @@ def test_prepare(plans, monkeypatch):
         assert torch.equal(getattr(fam_md, field), getattr(main_md, field)), field
     assert fam_md.kda_max_seqlen == main_md.kda_max_seqlen == 300
     assert fam_md.kda_cu_chunks.tolist() == [0, 19, 28, 33]
-    # the CuTe DSL prefill's: the int64 slots and the 64-token chunk table
-    assert fam_md.state_indices_long.tolist() == [3, 1, 4, 0, 2]
-    assert fam_md.state_indices_long.dtype == torch.long
+    assert fam_md.state_indices[:5].tolist() == [3, 1, 4, 0, 2]
+    # The CuTe DSL prefill's 64-token chunk table.
     assert fam_md.kda_chunk_indices.tolist() == [
         [0, 0],
         [0, 1],

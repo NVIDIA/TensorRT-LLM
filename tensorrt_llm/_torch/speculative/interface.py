@@ -42,7 +42,7 @@ from ..distributed import AllReduceStrategy
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
-from ..pyexecutor import device_copy, step_inputs
+from ..pyexecutor import device_copy
 from ..pyexecutor.device_copy import CopySite
 from ..pyexecutor.resource_manager import (ResourceManagerType,
                                            SpeculativeAcceptance,
@@ -950,20 +950,17 @@ def one_model_sampling_mode(requests, spec_metadata: "SpecMetadata") -> int:
 
 def _upload_host_values(dst: torch.Tensor,
                         values: np.ndarray,
-                        pack: bool = False,
                         site: Optional[CopySite] = None) -> None:
-    """Copy ``values`` into the head of ``dst`` without blocking.
-
-    With ``site``, a model that declares a copy plan (an active copier) may merge the copy. Otherwise ``pack`` lets the
-    copy move to the open step-input pack's flush (a plain copy when no pack is open).
-    """
+    """Upload the host values. A copy plan can merge uploads with a named site."""
     src = maybe_pin_memory(torch.from_numpy(values))
-    if site is not None and device_copy.current() is not None:
+    if site is not None:
         device_copy.copy(site, dst[:len(values)], src)
-    elif pack:
-        step_inputs.copy_(dst[:len(values)], src)
     else:
         dst[:len(values)].copy_(src, non_blocking=True)
+
+
+# None means all zeros. After a discarded upload even a clear must be retried.
+_UNKNOWN_LOGPROB_DIVISORS = object()
 
 
 @dataclass
@@ -1139,9 +1136,6 @@ class SpecMetadata:
     # DecodingBaseConfig.rejection_sample_method): "standard" (token-level) or
     # "block" (block verification, see block_verification.py).
     rejection_sample_method: RejectionSampleMethod = "standard"
-    # Stage the per-step Philox seed/offset uploads into the engine's step-input
-    # pack (RuntimeHooks.pack_spec_rng_uploads) instead of copying each one.
-    pack_rng_uploads: bool = False
     # Drop the sampler tail's no-op bookkeeping launches, bitwise the same
     # outputs (RuntimeHooks.spec_tail_bookkeep; see tail_bookkeep_draft_len).
     tail_bookkeep: bool = False
@@ -1450,14 +1444,12 @@ class SpecMetadata:
                         row_in_request * _RNG_SLOT_SPAN)
 
         # The forward is the first reader of these buffers.
-        pack = self.pack_rng_uploads
-        _upload_host_values(self.request_seeds, request_seeds, pack,
+        _upload_host_values(self.request_seeds, request_seeds,
                             CopySite.SPEC_RNG_REQUEST_SEEDS)
-        _upload_host_values(self.request_offsets, request_offsets, pack,
+        _upload_host_values(self.request_offsets, request_offsets,
                             CopySite.SPEC_RNG_REQUEST_OFFSETS)
-        _upload_host_values(self.seeds, flat_seeds, pack,
-                            CopySite.SPEC_RNG_SEEDS)
-        _upload_host_values(self.offsets, flat_offsets, pack,
+        _upload_host_values(self.seeds, flat_seeds, CopySite.SPEC_RNG_SEEDS)
+        _upload_host_values(self.offsets, flat_offsets,
                             CopySite.SPEC_RNG_OFFSETS)
 
     def prepare_rejection_sampling_buffers(self):
@@ -1540,10 +1532,24 @@ class SpecMetadata:
         buffer = self.request_logprob_divisors
         if buffer is None or found is uploaded or found == uploaded:
             return
-        values = np.zeros(buffer.numel(), dtype=np.float32)
+        # A known upload left zeros past its live rows. Clear retired rows on a
+        # shrink, and refresh the entire buffer after a discard or on a clear.
+        count = buffer.numel()
+        if found is not None and uploaded is not _UNKNOWN_LOGPROB_DIVISORS:
+            count = max(len(found),
+                        len(uploaded) if uploaded is not None else 0)
+        values = np.zeros(count, dtype=np.float32)
         if found is not None:
             values[:len(found)] = found
-        _upload_host_values(buffer, values, site=CopySite.SPEC_LOGPROB_DIVISORS)
+
+        def invalidate() -> None:
+            self._logprob_state[0] = _UNKNOWN_LOGPROB_DIVISORS
+
+        invalidate()
+        device_copy.copy(CopySite.SPEC_LOGPROB_DIVISORS,
+                         buffer[:count],
+                         maybe_pin_memory(torch.from_numpy(values)),
+                         on_drop=invalidate)
         self._logprob_state[0] = found
 
     def prepare_penalty_buffers(self):

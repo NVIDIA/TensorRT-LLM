@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """How the engine reads the step-loop hooks a model declares (``runtime_hooks_of``).
 
@@ -92,24 +92,6 @@ def test_the_draft_block_offset_skip_asks_for_private_metadata_buffers(hooks, sk
     assert hooks.skips_unchanged_metadata_uploads is skips
 
 
-def test_pack_factory_preserves_the_positional_decode_prologue():
-    decode_prologue = Mock()
-    pack_factory = Mock()
-    hooks = RuntimeHooks(
-        False,
-        False,
-        False,
-        False,
-        False,
-        None,
-        decode_prologue,
-        step_input_pack_factory=pack_factory,
-    )
-
-    assert hooks.decode_prologue is decode_prologue
-    assert hooks.step_input_pack_factory is pack_factory
-
-
 def test_hooks_declared_as_none_mean_the_default():
     model = _PlainModel()
     model.runtime_hooks = None
@@ -150,7 +132,8 @@ def test_hooks_of_the_wrong_type_raise(declared):
         runtime_hooks_of(model)
 
 
-def test_hooks_are_immutable_once_declared():
+def test_hooks_are_keyword_only_and_immutable() -> None:
+    pytest.raises(TypeError, RuntimeHooks, False)
     hooks = RuntimeHooks()
 
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -924,51 +907,12 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         assert policy.retry_pending
 
 
-# -- a model's own step-input pack --------------------------------------------------------------
-
-
-class _RecordingPack:
-    """An open step-input pack without device buffers that records what it is asked to stage."""
-
-    def __init__(self) -> None:
-        self.open = True
-        self.staged_copies = []
-
-    def stage(self, dst: torch.Tensor, src: torch.Tensor) -> bool:
-        self.staged_copies.append((dst, src))
-        return True
-
-
-@pytest.fixture
-def not_capturing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-
-@pytest.mark.parametrize(
-    ("has_pack", "allow_pack"),
-    [(False, True), (True, True), (True, False)],
-    ids=["no_pack", "replay_pack", "packing_disabled_for_copy"],
-)
-def test_pool_shared_copy_without_skip_cache(
-    has_pack: bool, allow_pack: bool, not_capturing: None
-) -> None:
-    from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
-
-    dst, src = torch.zeros(3, dtype=torch.int32), torch.arange(1, 4, dtype=torch.int32)
-    pack = _RecordingPack() if has_pack else None
-    with h2d_cache.active(None), step_inputs.active(pack):
-        assert h2d_cache.copy_h2d_pool_shared(dst, src, pack=allow_pack)
-    if pack is not None:
-        assert pack.staged_copies == []
-    assert torch.equal(dst, src)
-
-
 class _M3PlainModel(torch.nn.Module):
     """A model that declares no hooks, like every model outside the opt-in."""
 
 
 class _M3ClassHooksModel(torch.nn.Module):
-    runtime_hooks = RuntimeHooks(pack_step_inputs=True, skip_unchanged_h2d=True)
+    runtime_hooks = RuntimeHooks(stage_mtp_rng=True)
 
 
 def test_m3_model_without_hooks_gets_the_all_off_default():
@@ -976,8 +920,7 @@ def test_m3_model_without_hooks_gets_the_all_off_default():
 
     assert hooks is DEFAULT_RUNTIME_HOOKS
     assert hooks == RuntimeHooks()
-    assert not hooks.pack_step_inputs
-    assert not hooks.skip_unchanged_h2d
+    assert not hooks.stage_mtp_rng
     assert not hooks.loop_on_execution_stream
     assert not hooks.merge_tuned_tactics_across_ranks
     assert not hooks.skip_greedy_rng_upload
@@ -1023,7 +966,7 @@ def test_m3_instance_attribute_overrides_class_attribute():
 
 @pytest.mark.parametrize(
     "declared",
-    [True, {"pack_step_inputs": True}, MsaRuntimePolicy(), "RuntimeHooks()"],
+    [True, {"stage_mtp_rng": True}, MsaRuntimePolicy(), "RuntimeHooks()"],
     ids=["bool", "dict", "msa_policy", "str"],
 )
 def test_m3_hooks_of_the_wrong_type_raise(declared):
@@ -1038,7 +981,7 @@ def test_m3_hooks_are_immutable_once_declared():
     hooks = RuntimeHooks()
 
     with pytest.raises(dataclasses.FrozenInstanceError):
-        hooks.pack_step_inputs = True
+        hooks.stage_mtp_rng = True
     with pytest.raises(dataclasses.FrozenInstanceError):
         hooks.msa.reuse_pool_views = True
 
@@ -1047,15 +990,13 @@ def test_m3_hooks_are_immutable_once_declared():
     "hooks, skips",
     [
         (RuntimeHooks(), False),
-        (RuntimeHooks(pack_step_inputs=True, skip_greedy_rng_upload=True), False),
-        (RuntimeHooks(skip_unchanged_h2d=True), True),
+        (RuntimeHooks(stage_mtp_rng=True, skip_greedy_rng_upload=True), False),
         (RuntimeHooks(msa=MsaRuntimePolicy(skip_unchanged_block_offsets=True)), True),
         (RuntimeHooks(qsa=QsaRuntimePolicy(steady_decode=True)), True),
     ],
     ids=[
         "default",
         "no_skip_of_metadata",
-        "h2d_skip",
         "msa_block_offset_skip",
         "qsa_steady_decode_skip",
     ],

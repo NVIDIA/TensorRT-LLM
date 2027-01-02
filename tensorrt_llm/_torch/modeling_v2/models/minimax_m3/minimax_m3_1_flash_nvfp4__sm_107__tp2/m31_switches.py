@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Kill switches of this MiniMax-M3.1 target's default-on items (each target keeps its own copy: targets share
 only the catalog).
@@ -114,7 +114,7 @@ ITEMS: Dict[str, str] = {
     "PACK_EARLY_COPY": "the step prologue copying the pinned window itself",
     "PACK_IN_GRAPH": "the eager step-input upload and scatter between the graphs",
     "PACK_PSCATTER": "the serial one-CTA step-input scatter (and no in-graph pack)",
-    "PHILOX_PACK": "the stock separate Philox uploads",
+    "PHILOX_PACK": "upload Philox state, slot IDs and logprob divisors outside the copy pack",
     "PREFILL_AR_MNNVL": "AllReduce(AUTO) at the prefill and mixed-step layer boundaries",
     "PREFILL_BRK": "no breakable prefill CUDA graph (the prefill target raises under one)",
     "PREFILL_OUT_CLONE": "the prefill hidden state returned without its copy on the current stream",
@@ -132,7 +132,7 @@ ITEMS: Dict[str, str] = {
     "SHARED_SWIGLU_MXFP8": "the bf16 SwiGLU + quantize for the shared expert's down projection",
     "SHARED_SWIGLU_MXFP8_NATIVE": "the Triton producer of the shared expert's MXFP8 SwiGLU",
     "SMALL_DECODE_MOE_ENGINE": "the original TP2 MoE engine at every row count",
-    "SMALL_H2D": "the stock per-step uploads",
+    "SMALL_H2D": "upload the sampler slot IDs on every step",
     "SOFTMAX_MC": "the stock FlashInfer softmax",
     "SOFTMAX_MC_128": "the multi-CTA softmax's 112-row workspace and dispatch bound",
     "SOFTMAX_MC_WIDE": "the multi-CTA softmax's narrow row bound",

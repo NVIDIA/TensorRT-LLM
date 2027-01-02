@@ -973,7 +973,7 @@ def _runtime_hooks() -> RuntimeHooks:
         loop_on_execution_stream=True,
         decode_prologue=SpecStepMetadataPrologue(),
         steady_decode_prepare=True,
-        pack_spec_rng_uploads=True,
+        stage_mtp_rng=True,
         kv_fabric_write=True,
         qsa=QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True),
     )
