@@ -422,6 +422,12 @@ bool getEnvDisaggEnableInflightCancel()
     return enabled;
 }
 
+bool getEnvNixlEnableRequestBoundCompletion()
+{
+    static bool const enabled = getBoolEnv("TRTLLM_NIXL_ENABLE_REQUEST_BOUND_COMPLETION");
+    return enabled;
+}
+
 bool getEnvForceDeterministic()
 {
     static bool const forceDeterministic = getBoolEnv("FORCE_DETERMINISTIC");
