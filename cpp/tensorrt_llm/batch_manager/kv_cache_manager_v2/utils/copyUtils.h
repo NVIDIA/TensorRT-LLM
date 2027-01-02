@@ -19,8 +19,12 @@
 
 #include "kv_cache_manager_v2/common.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <cuda.h>
 #include <memory>
+#include <mutex>
 #include <sys/types.h>
 #include <vector>
 
@@ -34,6 +38,76 @@ struct Task
     SrcAddr src;
 };
 
+//! Default process-wide cap on background (write-through) disk bytes in flight (1 GiB).
+inline constexpr size_t kDefaultMaxBackgroundDiskWriteBytes = size_t{1} << 30;
+
+//! Completion status of an asynchronous disk transfer.
+enum class DiskIoStatus : int
+{
+    kPending = 0,
+    kOk = 1,
+    kFailed = 2,
+};
+
+//! Cumulative and instantaneous disk I/O counters since the last getAndResetDiskIoPoolStats() call.
+struct DiskIoStats
+{
+    uint64_t readBytes = 0;
+    uint64_t writeBytes = 0;
+    uint64_t requiredWriteBytes = 0;
+    uint64_t backgroundWriteBytes = 0;
+    uint64_t readOps = 0;
+    uint64_t writeOps = 0;
+    uint64_t readErrors = 0;
+    uint64_t writeErrors = 0;
+    uint64_t busyTimeNs = 0;
+    uint64_t queueDepth = 0;
+    uint64_t pendingWriteBytes = 0;
+    uint64_t reserveEvictedPages = 0;
+    uint64_t reserveDeferredPages = 0;
+    uint64_t failedPages = 0;
+
+    [[nodiscard]] bool operator==(DiskIoStats const& other) const noexcept = default;
+};
+
+//! Thread-safe completion handle for one disk transfer batch.
+class DiskIoTicket
+{
+public:
+    DiskIoTicket() = default;
+    DiskIoTicket(DiskIoTicket const&) = delete;
+    DiskIoTicket& operator=(DiskIoTicket const&) = delete;
+
+    [[nodiscard]] DiskIoStatus query() const noexcept
+    {
+        return static_cast<DiskIoStatus>(mStatus.load(std::memory_order_acquire));
+    }
+
+    DiskIoStatus wait() const noexcept;
+
+    [[nodiscard]] int error() const noexcept
+    {
+        return mError.load(std::memory_order_acquire);
+    }
+
+    //! Sets the final status and notifies all waiters.
+    void complete(DiskIoStatus status, int err = 0) noexcept;
+
+    [[nodiscard]] static std::shared_ptr<DiskIoTicket> makeCompleted(
+        DiskIoStatus status = DiskIoStatus::kOk, int err = 0);
+
+private:
+    std::atomic<int> mStatus{static_cast<int>(DiskIoStatus::kPending)};
+    std::atomic<int> mError{0};
+    mutable std::mutex mMutex;
+    mutable std::condition_variable mCv;
+};
+
+//! Reads or writes \p size bytes at \p pos and retries on EINTR and short transfers.
+//! Returns 0 on success or a non-zero errno; unexpected EOF before \p size bytes returns EIO.
+[[nodiscard]] int diskReadAll(int fd, ssize_t pos, void* data, ssize_t size) noexcept;
+[[nodiscard]] int diskWriteAll(int fd, ssize_t pos, void const* data, ssize_t size) noexcept;
+
 //! Process-wide: run host <-> disk copies on a pool of \p numThreads threads. The first nonzero call sizes it.
 void configureAsyncDiskIo(size_t numThreads) noexcept;
 
@@ -44,6 +118,15 @@ void configureAsyncDiskIo(size_t numThreads) noexcept;
 //! Testing only: make the next \p count disk write pieces fail without writing.
 void injectDiskWriteFailuresForTesting(uint64_t count) noexcept;
 
+//! Testing only: make the next \p readFailures read pieces and \p writeFailures write pieces fail with EIO.
+void injectDiskIoFaultsForTesting(uint64_t readFailures, uint64_t writeFailures) noexcept;
+
+//! Testing only: make the next disk CUDA stream callback on this thread behave as if the stream errored.
+void injectDiskIoCallbackErrorForTesting() noexcept;
+
+//! Testing only: pause or resume dispatching new pieces on the async disk I/O pool.
+void setDiskIoPausedForTesting(bool paused) noexcept;
+
 //! Testing only: the async I/O pool starts a background write piece only once it has been queued for \p seconds (0:
 //! no delay). Promoted pieces are required writes and are not delayed.
 void delayBackgroundDiskWritesForTesting(double seconds) noexcept;
@@ -51,8 +134,14 @@ void delayBackgroundDiskWritesForTesting(double seconds) noexcept;
 //! Whether host <-> disk copies run on the async I/O pool (configureAsyncDiskIo started it).
 [[nodiscard]] bool asyncDiskIoEnabled() noexcept;
 
-//! Background writes issued in one BackgroundDiskWriteScope on the async I/O pool. It does not keep them alive: once a
-//! write has finished, it is gone from here.
+//! Returns and resets process-wide disk I/O pool counters; queueDepth and pendingWriteBytes report current values.
+[[nodiscard]] DiskIoStats getAndResetDiskIoPoolStats() noexcept;
+
+//! Bytes of disk write and disk-to-disk copy transfers submitted and not yet completed.
+[[nodiscard]] uint64_t pendingDiskWriteBytes() noexcept;
+
+//! Host-to-disk background writes issued in one BackgroundDiskWriteScope on the async I/O pool. It does not keep them
+//! alive: once a write has finished, it is gone from here.
 struct BackgroundDiskWrites;
 
 //! While an instance is alive, host-to-disk copies issued by this thread are background writes. The I/O pool serves
@@ -77,18 +166,45 @@ private:
 //! yet started as required writes instead of background ones.
 void promoteBackgroundDiskWrites(BackgroundDiskWrites const& writes) noexcept;
 
+//! Process-wide cap on background (write-through) disk bytes in flight (defaults to
+//! kDefaultMaxBackgroundDiskWriteBytes).
+[[nodiscard]] size_t maxBackgroundDiskWriteBytes() noexcept;
+
+//! Sets the process-wide background disk write budget in bytes and returns the previous limit.
+//! Keep the 1 GiB default while write-through batches remain fenced on pooled CUDA streams.
+size_t setMaxBackgroundDiskWriteBytes(size_t maxBytes) noexcept;
+
 //! Bytes of background writes that may still be issued: 0 without the async I/O pool, otherwise what is left under
-//! a process-wide cap on background bytes issued and not yet written.
+//! maxBackgroundDiskWriteBytes().
 [[nodiscard]] size_t backgroundDiskWriteBudget() noexcept;
 
-//! Call before closing a disk pool file: waits until the async I/O pool has no queued or running pieces, since a
-//! piece for the file may still use its descriptor (and a closed descriptor number can be reused for another file).
+//! Call before closing a disk pool file to wait for all queued, pending-activation, and running pieces.
 //! The pool is process-wide, so this also waits for other managers' pieces.
 void waitForDiskIo() noexcept;
 
+//! Fenced disk transfers where the stream waits on completion via cuStreamWaitValue64 or a stream callback.
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
+
+CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream,
+    std::shared_ptr<DiskIoTicket>* outTicket) noexcept;
+CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream,
+    std::shared_ptr<DiskIoTicket>* outTicket) noexcept;
+CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream,
+    std::shared_ptr<DiskIoTicket>* outTicket) noexcept;
+
+//! Unfenced disk transfers that report completion through a DiskIoTicket without stalling \p stream.
+//! With the async pool and a non-null \p stream, a cuStreamAddCallback activates work after prior stream ops complete.
+//! Without the async pool and with a non-null \p stream, the transfer runs synchronously in a stream callback.
+//! When \p stream is nullptr, the transfer runs directly without CUDA calls.
+[[nodiscard]] std::shared_ptr<DiskIoTicket> copyDiskToHostUnfenced(
+    std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream = nullptr);
+[[nodiscard]] std::shared_ptr<DiskIoTicket> copyHostToDiskUnfenced(std::vector<Task<DiskAddress, MemAddress>> tasks,
+    ssize_t numBytes, CUstream stream = nullptr, bool isBackground = false);
+[[nodiscard]] std::shared_ptr<DiskIoTicket> copyDiskToDiskUnfenced(std::vector<Task<DiskAddress, DiskAddress>> tasks,
+    ssize_t numBytes, CUstream stream = nullptr, bool isBackground = false);
+
 CUresult copyHostToHost(std::vector<Task<MemAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDevice(std::vector<Task<MemAddress, MemAddress>> const& tasks, ssize_t numBytes, CUstream stream);
 CUresult copyDeviceToHost(std::vector<Task<MemAddress, MemAddress>> const& tasks, ssize_t numBytes, CUstream stream);
