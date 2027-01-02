@@ -214,13 +214,34 @@ def test_hf_subclass_disk_loads_report_final_policy(
         assert "checkpoint_format='HF'" in fallback_reason
 
 
+class _HfWeightLoaderSubclass(HfWeightLoader):
+    """A weight loader that derives from the built-in HF weight loader."""
+
+
 @pytest.mark.parametrize("requested", ["auto", "prefetch", "read_ahead"])
-def test_explicit_mx_loader_disk_fallback_skips_local_collectives(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str
+@pytest.mark.parametrize(
+    ("weight_loader_cls", "weight_file", "registered"),
+    [
+        (HfWeightLoader, "model.safetensors", False),
+        (HfWeightLoader, "pytorch_model.bin", False),
+        (_HfWeightLoaderSubclass, "pytorch_model.bin", False),
+        (_HfWeightLoaderSubclass, "pytorch_model.bin", True),
+    ],
+    ids=["safetensors", "bin", "subclass-bin", "registered-subclass-bin"],
+)
+def test_mx_disk_fallback_skips_local_collectives(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str,
+    weight_loader_cls: type[HfWeightLoader],
+    weight_file: str,
+    registered: bool,
 ) -> None:
-    # An explicit MX loader leaves checkpoint_format unset. A rank that falls
-    # back to the disk must not start collectives of the local ranks, because
-    # its peers can receive the weights from MX and not join them.
+    # A rank of an MX load that falls back to the disk must not start
+    # collectives of the local ranks, because its peers can receive the
+    # weights from MX and not join them. This applies to an explicit MX loader,
+    # which leaves checkpoint_format unset, and to a subclass of the built-in
+    # weight loader, passed in or registered for MX.
     monkeypatch.setattr(weight_loader_module, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(weight_loader_module, "mpi_disabled", lambda: False)
     monkeypatch.setattr(
@@ -228,9 +249,27 @@ def test_explicit_mx_loader_disk_fallback_skips_local_collectives(
         "local_mpi_comm",
         MagicMock(side_effect=AssertionError("a disk fallback must not use MPI")),
     )
-    save_file({"model.weight": torch.ones(2)}, str(tmp_path / "model.safetensors"))
-    mx_loader = MXCheckpointLoader(mx_server_url="http://mx.invalid")
-    checkpoint_loader = construct_checkpoint_loader(mx_loader, None, checkpoint_io_policy=requested)
+    weights = {"model.weight": torch.ones(2)}
+    if weight_file.endswith(".safetensors"):
+        save_file(weights, str(tmp_path / weight_file))
+    else:
+        torch.save(weights, tmp_path / weight_file)
+    if registered:
+        monkeypatch.setattr(
+            modeling_utils, "get_checkpoint_weight_loader", lambda _format: weight_loader_cls
+        )
+        checkpoint_loader = construct_checkpoint_loader(None, "MX", checkpoint_io_policy=requested)
+    else:
+        mx_loader = MXCheckpointLoader(
+            weight_loader=weight_loader_cls(), mx_server_url="http://mx.invalid"
+        )
+        checkpoint_loader = construct_checkpoint_loader(
+            mx_loader, None, checkpoint_io_policy=requested
+        )
+        assert checkpoint_loader is mx_loader
+    assert isinstance(checkpoint_loader, MXCheckpointLoader)
+    weight_loader = checkpoint_loader.weight_loader
+    assert type(weight_loader) is weight_loader_cls
     call_load_weights = _record_weight_copies(monkeypatch, [])
 
     # The load gives no MX source identity, so the MX loader reads the disk.
@@ -245,18 +284,22 @@ def test_explicit_mx_loader_disk_fallback_skips_local_collectives(
         metrics={},
     )
 
-    assert checkpoint_loader is mx_loader
     assert "model.weight" in call_load_weights.call_args.args[1]
-    assert checkpoint_io_policy is not None
-    fallback_reason = checkpoint_io_policy["fallback_reason"]
-    assert checkpoint_io_policy == {
-        "requested": requested,
-        "selected": "native",
-        "activated": False,
-        "effective": "native",
-        "fallback_reason": fallback_reason,
-    }
-    assert "checkpoint_format='MX' reads with native I/O" in fallback_reason
+    status = weight_loader.last_checkpoint_io_status
+    assert status.requested == requested
+    assert status.selected == status.effective == "native"
+    assert "checkpoint_format='MX' reads with native I/O" in status.fallback_reason
+    # The policy record of a load covers only the built-in weight loader.
+    expected_record = None
+    if weight_loader_cls is HfWeightLoader:
+        expected_record = {
+            "requested": requested,
+            "selected": "native",
+            "activated": False,
+            "effective": "native",
+            "fallback_reason": status.fallback_reason,
+        }
+    assert checkpoint_io_policy == expected_record
 
 
 @pytest.mark.parametrize("loader_kind", ["unfinalized", "custom", "mx", "preloaded"])

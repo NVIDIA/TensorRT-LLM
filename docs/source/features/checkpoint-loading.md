@@ -461,7 +461,8 @@ options to speed up weight loading via efficient streaming from storage.
 GMS loads (`load_format='GMS'`) and MX loads (`checkpoint_format='MX'` or an
 explicit `MXCheckpointLoader`) use `native` for `auto`, `prefetch` and
 `read_ahead`. In these loads, some ranks do not read the checkpoint files, so
-they cannot join the collectives of `prefetch` and `read_ahead`.
+they cannot join the collectives of `prefetch` and `read_ahead`. A weight loader
+that derives from `HfWeightLoader` also uses `native` in these loads.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 `read_ahead`, the following must all be true:
@@ -625,7 +626,7 @@ separate draft checkpoint can reuse the loader. It preserves activation even
 when a subsequent advisory read failure makes the effective policy native.
 HF-derived formats such as Mistral also report observed `prefetch` or
 `native` disk loads; this does not enable rank-striped read-ahead for those formats.
-MX disk loads report `native`.
+MX disk loads, also with an explicit `MXCheckpointLoader`, report `native`.
 GMS writers using the built-in HF disk path capture the observed policy after
 target materialization, before draft loading; GMS readers remain unknown.
 Unsupported, preloaded, or unobserved paths report an explicit unknown (`null`),

@@ -696,6 +696,19 @@ def _disk_readers_differ_reason(
     return None
 
 
+def _takes_checkpoint_io_policy(weight_loader: object,
+                                disk_readers_differ: bool) -> bool:
+    """Return whether the load sets the checkpoint I/O policy of a weight loader.
+
+    The load sets the policy of the built-in ``HfWeightLoader``. A subclass
+    keeps its own policy, except in a load where some ranks skip the
+    checkpoint files. There, it also reads with native I/O, because those
+    ranks do not join the collectives of its prefetch.
+    """
+    return type(weight_loader) is HfWeightLoader or (
+        disk_readers_differ and isinstance(weight_loader, HfWeightLoader))
+
+
 def _log_checkpoint_io_fallback(requested_policy: CheckpointIOPolicy,
                                 selected_policy: CheckpointIOPolicy,
                                 reason: str) -> None:
@@ -780,12 +793,17 @@ def construct_checkpoint_loader(
             requested_checkpoint_io_policy,
             partial_model_loading,
         )
+    # _resolve_checkpoint_io_policy skips this check for a native request.
+    disk_readers_differ = _disk_readers_differ_reason(checkpoint_loader,
+                                                      checkpoint_format,
+                                                      load_format) is not None
     from tensorrt_llm._torch.models.modeling_utils import (
         get_checkpoint_weight_loader, get_config_loader)
 
     if checkpoint_loader is not None:
         checkpoint_weight_loader = checkpoint_loader.weight_loader
-        if type(checkpoint_weight_loader) is HfWeightLoader:
+        if _takes_checkpoint_io_policy(checkpoint_weight_loader,
+                                       disk_readers_differ):
             checkpoint_weight_loader._configure_checkpoint_io_policy(
                 checkpoint_io_policy,
                 requested_checkpoint_io_policy=requested_checkpoint_io_policy,
@@ -813,6 +831,13 @@ def construct_checkpoint_loader(
         )
     else:
         checkpoint_weight_loader = checkpoint_weight_loader_cls()
+        if _takes_checkpoint_io_policy(checkpoint_weight_loader,
+                                       disk_readers_differ):
+            checkpoint_weight_loader._configure_checkpoint_io_policy(
+                checkpoint_io_policy,
+                requested_checkpoint_io_policy=requested_checkpoint_io_policy,
+                selection_fallback_reason=selection_fallback_reason,
+            )
     config_loader = get_config_loader(checkpoint_format)()
 
     # Pass extra kwargs for format-specific loaders (e.g. MX).
