@@ -4154,8 +4154,19 @@ class OpenAIServer:
             return response
 
         async def create_streaming_generator(
-                promise: RequestOutput, postproc_params: PostprocParams,
+                promise: RequestOutput, args: ResponsesAPIPostprocArgs,
                 streaming_processor: ResponsesStreamingProcessor):
+
+            async def _step(step_res: RequestOutput) -> List[str]:
+                outputs = streaming_processor.process_single_output(step_res)
+                if step_res.finished:
+                    outputs.append(await streaming_processor.get_final_response(
+                        step_res,
+                        args.usage_num_prompt_tokens(),
+                        tokenizer=args.tokenizer,
+                    ))
+                return outputs
+
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
                 yield initial_response
@@ -4166,13 +4177,15 @@ class OpenAIServer:
             first_response = await anext(promise, promise)
             raw_request.state.server_first_token_time = (
                 self._adjusted_steady_clock.now())
-            pp_results = self._postproc.apply(first_response, postproc_params)
+            pp_results = await self._postproc.apply_async(
+                first_response, lambda: _step(first_response))
             for pp_res in pp_results:
                 yield pp_res
             # The loop below binds nothing when there is only one result.
             res = first_response
             async for res in promise:
-                pp_results = self._postproc.apply(res, postproc_params)
+                pp_results = await self._postproc.apply_async(
+                    res, lambda: _step(res))
                 for pp_res in pp_results:
                     yield pp_res
             await self._extract_metrics(res, raw_request)
@@ -4346,7 +4359,8 @@ class OpenAIServer:
                     request=request,
                     sampling_params=sampling_params,
                     model_name=self.model,
-                    conversation_store=self.conversation_store,
+                    conversation_store=self.conversation_store
+                    if self.enable_store else None,
                     enable_store=self.enable_store,
                     use_harmony=self.use_harmony,
                     reasoning_parser=self.generator.args.reasoning_parser,
@@ -4403,7 +4417,7 @@ class OpenAIServer:
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise, postproc_params,
+                            create_streaming_generator(promise, postproc_args,
                                                        streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
