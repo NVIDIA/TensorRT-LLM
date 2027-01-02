@@ -683,15 +683,15 @@ class HangDetector:
         if not self._extend_stack:
             self.checkpoint()
             return
-        base_budget = float(self.timeout)
-        base_deadline = time.monotonic() + base_budget
+        now = time.monotonic()
         best_deadline, best_budget = max(self._extend_stack, key=lambda item: item[0])
-        if best_deadline > base_deadline:
+        if best_deadline > now:
             self._active_budget = best_budget
             self._deadline = best_deadline
         else:
+            base_budget = float(self.timeout)
             self._active_budget = base_budget
-            self._deadline = base_deadline
+            self._deadline = now + base_budget
 
     @contextmanager
     def extend(self, seconds: float):

@@ -301,6 +301,11 @@ def test_nested_extend_restores_outer_or_fresh_timeout(monkeypatch: pytest.Monke
             # Inner exited before outer expiry: restore outer deadline and budget.
             assert hd._deadline == outer_deadline
             assert hd._active_budget == 60.0
+            # Even with less than timeout (5s < 10s) remaining, keep the live outer deadline.
+            with hd.extend(3600):
+                clock[0] += 50.0
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 60.0
             with hd.extend(3600):
                 clock[0] += 100.0
             # Outer already elapsed while inner was active: reset to fresh timeout.
@@ -370,6 +375,11 @@ def test_pause_inside_extend_restores_outer_deadline(monkeypatch: pytest.MonkeyP
                 clock[0] += 20.0
                 poll()
                 assert fired == []
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 3600.0
+            # With less than timeout (5s < 10s) remaining, pause exit still restores outer deadline.
+            with hd.pause():
+                clock[0] = outer_deadline - 5.0
             assert hd._deadline == outer_deadline
             assert hd._active_budget == 3600.0
             with hd.pause():
