@@ -354,6 +354,22 @@ class LoadBalancingMixin:
         if server not in self._servers:
             self._server_state.pop(server, None)
 
+    def _forget_requests_of_removed_servers(self,
+                                            new_servers: List[str]) -> None:
+        """Drop the routing entries of in-flight requests on removed servers.
+
+        A removed server's state is discarded, and a server that is added back
+        gets a new one. Finishing such a request must not decrement the load
+        of that new state, so it finds no routing entry instead.
+        """
+        live_servers = set(new_servers)
+        stale_keys = [
+            key for key, server in self._req_routing_table.items()
+            if server not in live_servers
+        ]
+        for key in stale_keys:
+            del self._req_routing_table[key]
+
     def _get_server_load(self, server: str) -> int:
         state = self._server_state[server]
         return state._num_active_tokens if self._use_tokens \
@@ -1581,6 +1597,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             new_state[server] = (self._server_state.get(server)
                                  or self._create_server_state(server))
         self._server_state = new_state
+        self._forget_requests_of_removed_servers(new_servers)
 
     async def get_next_server(self,
                               request: OpenAIRequest,
@@ -1914,6 +1931,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 asyncio.get_running_loop().create_task(self._redispatch())
             except RuntimeError:
                 pass
+
+    def _forget_requests_of_removed_servers(self,
+                                            new_servers: List[str]) -> None:
+        # Seats are released on the state they were taken from, which a
+        # leaving server keeps (see _on_servers_updated), so granted request
+        # ids stay routed until their release.
+        del new_servers
 
     async def _redispatch(self) -> None:
         async with self._lock:
@@ -2541,6 +2565,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         for server in new_servers:
             if server not in self._server_state:
                 self._server_state[server] = self._create_server_state(server)
+        self._forget_requests_of_removed_servers(new_servers)
 
 
 class _BlockHashTrie:
