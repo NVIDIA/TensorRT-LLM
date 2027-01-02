@@ -357,6 +357,10 @@ def map_request_proto(
         req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE or bool(req.mm.ListFields())
     ):
         raise ValueError("Multimodal Request.mm is not supported on direct rank-0 serving")
+    if req.HasField("prompt_embeds"):
+        raise ValueError("Request.prompt_embeds is not supported on direct rank-0 serving")
+    if req.HasField("encoder_handoff"):
+        raise ValueError("Request.encoder_handoff is not supported on direct rank-0 serving")
     # accepts_external_tensor_results is a v1.3 opt-in flag; direct rank-0 serving emits no
     # external tensor results, so leaving _accepts_external_tensor_results False is a no-op.
     if prompt_tokens_override is not None:

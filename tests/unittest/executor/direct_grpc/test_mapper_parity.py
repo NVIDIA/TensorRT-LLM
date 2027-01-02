@@ -256,6 +256,24 @@ def test_direct_mapper_rejects_unsupported_mm_disagg_and_external_tensors() -> N
     assert mapped_ext.meta.handle == 5
     assert mapped_ext.generation_request._accepts_external_tensor_results is False
 
+    req_pe = pb.request_pb2.Request(
+        handle=6,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    req_pe.prompt_embeds.hidden_size = 8
+    with pytest.raises(ValueError, match="prompt_embeds"):
+        direct_mapper.map_request_proto(req_pe)
+
+    req_eh = pb.request_pb2.Request(
+        handle=7,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    req_eh.encoder_handoff.handoff_bytes = b"enc"
+    with pytest.raises(ValueError, match="encoder_handoff"):
+        direct_mapper.map_request_proto(req_eh)
+
 
 def test_whisper_suppress_token_ids_parity_and_validation() -> None:
     """Direct mapper must match zmq_wire Whisper token suppression semantics and bounds checks."""

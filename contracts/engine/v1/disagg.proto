@@ -9,8 +9,8 @@
 // of the GENERATION_ONLY request -> the generation engine's host (verifies the signature per its
 // capabilities and parses). The KV cache itself never travels over this protocol.
 //
-// Numbering: KvHandoff fields 30-39 are reserved for disaggregated n > 1 and 40-49 for encoder
-// disaggregation.
+// Numbering: KvHandoff fields 30-39 are reserved for disaggregated n > 1 and 41-49 for future encoder
+// disaggregation additions (field 40 carries EncoderHandoff).
 
 syntax = "proto3";
 
@@ -34,6 +34,9 @@ message FirstTokenLogprob {
 message TopLogprob {
   sfixed32 token_id = 1;
   float logprob = 2;
+  // Rank in the full vocabulary (1-based; explicit presence distinguishes unset/None from 0 or
+  // non-contiguous ranks).
+  optional uint32 rank = 3;
 }
 
 // Multimodal layout for disaggregated prefill/decode. mRoPE tensors can only be inlined.
@@ -46,6 +49,53 @@ message MultimodalHandoff {
   InlineTensor mrope_position_ids = 3;
   // mRoPE position deltas.
   InlineTensor mrope_position_deltas = 4;
+}
+
+// Framework-owned portable encoded media reference for cross-engine / cross-host encoder
+// disaggregation (mirrors EncodedMediaRef(opaque_state: bytes)).
+message EncodedMediaRef {
+  // Opaque encoder-produced payload forwarded unchanged to the prefill leg.
+  bytes opaque_state = 1;
+}
+
+// Dual-track encoder-to-prefill handoff payload: carries v1.3 ExternalTensorHandle descriptors
+// (CUDA IPC / SHM / NIXL / local zero-copy) and/or portable EncodedMediaRef references.
+message EncoderHandoff {
+  // External tensor handles produced by the encoder.
+  repeated ExternalTensorHandle embedding_handles = 1;
+  // Per-item multimodal KV reuse hashes (each entry is 8 little-endian int32s = 32 B).
+  repeated bytes multimodal_hashes = 2;
+  // Optional mRoPE tensor handles produced by the encoder.
+  ExternalTensorHandle mrope_position_ids_handle = 3;
+  ExternalTensorHandle mrope_position_deltas_handle = 4;
+  // JSON-encoded MultimodalInputLayout preserving exact encoder prompt/multimodal layout.
+  optional string multimodal_input_layout = 5;
+  // Portable cross-engine encoded media references.
+  repeated EncodedMediaRef encoded_media_refs = 6;
+  // Distinguishes an explicit empty embedding_handles list from unset.
+  bool has_empty_embedding_handles = 7;
+  // Distinguishes an explicit empty multimodal_hashes list from unset.
+  bool has_empty_multimodal_hashes = 8;
+}
+
+// Row-free identity of a context request's PromptEmbeds (mirrors PromptEmbeds.identity_only()).
+// Carried inside KvHandoff so the generation leg keys transferred KV blocks without resending
+// dense embedding rows.
+message PromptEmbedsIdentity {
+  // Strictly increasing prompt positions replaced by embedding rows ([K]).
+  repeated uint64 positions = 1;
+  // Embedding hidden dimension (H).
+  uint32 hidden_size = 2;
+  // Element type of the original embedding rows (DTYPE_F16 / DTYPE_BF16 / DTYPE_F32).
+  DType dtype = 3;
+  // Concatenated 32-byte per-row SHA-256 digests (K * 32 bytes).
+  bytes row_digests = 4;
+  // Hex SHA-256 digest over identity_version, dtype, shape, positions, and row_digests.
+  string digest = 5;
+  // PromptEmbeds identity schema version (1 = PROMPT_EMBEDS_IDENTITY_VERSION).
+  uint32 identity_version = 6;
+  // Optional derived KV cache salt (prompt_embeds.v<ver>:<hash>) for cross-engine verification.
+  optional string derived_cache_salt = 7;
 }
 
 // Effective max_tokens of the context engine (equals PromptInfo.max_tokens of its first row).
@@ -159,12 +209,21 @@ message KvHandoff {
   // Ticket issued by the context host that the generation-first rendezvous subset must carry verbatim.
   // Forward only.
   RendezvousTicket rendezvous_ticket = 22;
+  // Row-free PromptEmbeds identity (PromptEmbeds.identity_only()) so the generation leg keys
+  // transferred KV blocks without resending dense embedding tensors. Forward only.
+  PromptEmbedsIdentity prompt_embeds_identity = 23;
 
-  // 30-39 are reserved for disaggregated n > 1 (for example one handoff per sequence with a seq_index);
-  // 40-49 for encoder disaggregation (encoder -> context handoff). To use them, remove the matching
-  // reserved line and define the fields.
+  // 30-39 are reserved for disaggregated n > 1 (for example one handoff per sequence with a seq_index).
   reserved 30 to 39;
-  reserved 40 to 49;
+
+  // Encoder-to-prefill handoff payload (40-49 encoder disaggregation slot). Forward only.
+  EncoderHandoff encoder = 40;
+  reserved 41 to 49;
+
+  // Disaggregated serving typed extension slot (control direction; ext_namespace = "disagg.*").
+  // Unregistered keys are rejected fail-closed; forwarders preserve SignedHandoff raw bytes unchanged.
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }
 
 // Signed envelope. handoff_bytes = the encoded KvHandoff, written once by the context host;
@@ -181,6 +240,25 @@ message KvHandoff {
 // the rendezvous_ticket.
 message SignedHandoff {
   // Encoded KvHandoff bytes (opaque to forwarders).
+  bytes handoff_bytes = 1;
+  // HMAC-SHA256, 32 B; empty when Capabilities.disagg.integrity.scheme is NONE.
+  bytes mac = 2;
+  // Signing key id.
+  string key_id = 3;
+}
+
+// Signed envelope around EncoderHandoff (E -> P / E -> PD), symmetric with SignedHandoff.
+// handoff_bytes = the encoded EncoderHandoff, written once by the encoder host;
+// mac = HMAC-SHA256(key[key_id],
+//         "trtllm.engine.v1.SignedEncoderHandoff\0" || u32_le(len(key_id)) || utf8(key_id)
+//         || handoff_bytes)
+// The distinct domain-separation prefix prevents cross-type replay between SignedHandoff (P -> D) and
+// SignedEncoderHandoff (E -> P / E -> PD). Consumers verify the MAC over raw handoff_bytes before
+// parsing; frontends and orchestrators forward the envelope unchanged. When
+// Capabilities.disagg.integrity uses HMAC_SHA256, a missing or invalid MAC is rejected with
+// ERROR_CODE_HANDOFF_INVALID.
+message SignedEncoderHandoff {
+  // Encoded EncoderHandoff bytes (opaque to forwarders).
   bytes handoff_bytes = 1;
   // HMAC-SHA256, 32 B; empty when Capabilities.disagg.integrity.scheme is NONE.
   bytes mac = 2;

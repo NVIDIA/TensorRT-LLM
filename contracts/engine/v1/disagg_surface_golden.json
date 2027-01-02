@@ -1,0 +1,2652 @@
+{
+  "contract": "trtllm.engine.v1",
+  "files": {
+    "engine/v1/capabilities.proto": {
+      "enums": {
+        "IntegrityScheme": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "INTEGRITY_SCHEME_NONE",
+              "number": 0
+            },
+            {
+              "name": "INTEGRITY_SCHEME_HMAC_SHA256",
+              "number": 1
+            }
+          ]
+        }
+      },
+      "messages": {
+        "Capabilities": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "disagg",
+              "number": 15,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.DisaggCapabilities"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ext",
+              "number": 20,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExtensionCapabilities"
+            }
+          ],
+          "reserved_ranges": [
+            [
+              22,
+              29
+            ]
+          ]
+        },
+        "DisaggCapabilities": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "instance_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "phases",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.Phase"
+            },
+            {
+              "label": "REPEATED",
+              "name": "schedule_styles",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.ScheduleStyle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "transfer_backend",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "rendezvous",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.RendezvousTicket"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_layout",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.KvLayoutFingerprint"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "handoff_ttl_ms",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_timeout_ms",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "gen_max_wait_ms",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "supports_release",
+              "number": 10,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "max_beam_width",
+              "number": 11,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "max_num_sequences",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "first_gen_logits",
+              "number": 13,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "remote_tail",
+              "number": 14,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "multimodal_pd",
+              "number": 15,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_disagg",
+              "number": 16,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "queue_age",
+              "number": 17,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "pipelined_transfer",
+              "number": 18,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "gen_first_first_token_logprobs",
+              "number": 19,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "routed_experts",
+              "number": 20,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "max_handoff_bytes",
+              "number": 21,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "REPEATED",
+              "name": "digest_versions",
+              "number": 22,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "uses_engine_state",
+              "number": 23,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_forces_single_token",
+              "number": 24,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "integrity",
+              "number": 25,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.IntegrityCapability"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "benchmark_gen_only",
+              "number": 26,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "min_prompt_tail_tokens",
+              "number": 27,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds_handoff",
+              "number": 28,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_only",
+              "number": 40,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_handoff_consumer",
+              "number": 41,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_external_tensor_handles",
+              "number": 42,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_encoded_media_ref",
+              "number": 43,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_handoff",
+              "number": 44,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": [
+            [
+              30,
+              39
+            ],
+            [
+              45,
+              49
+            ],
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "ExtensionCapabilities": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "namespaces",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExtensionNamespaceSpec"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "max_bytes",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT32"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ExtensionKeySpec": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "key",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kind",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.TypedValueKind"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ExtensionNamespaceSpec": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "ext_namespace",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "keys",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExtensionKeySpec"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "IntegrityCapability": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "scheme",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.IntegrityScheme"
+            },
+            {
+              "label": "REPEATED",
+              "name": "key_ids",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "KvLayoutFingerprint": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "layout_fingerprint",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BYTES"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ModelCapabilities": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds",
+              "number": 18,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ]
+        }
+      }
+    },
+    "engine/v1/common.proto": {
+      "enums": {
+        "CancelReason": {
+          "values": [
+            {
+              "name": "CANCEL_REASON_HANDOFF_RELEASED",
+              "number": 6
+            }
+          ]
+        },
+        "DType": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "DTYPE_UNSPECIFIED",
+              "number": 0
+            },
+            {
+              "name": "DTYPE_F32",
+              "number": 1
+            },
+            {
+              "name": "DTYPE_F16",
+              "number": 2
+            },
+            {
+              "name": "DTYPE_BF16",
+              "number": 3
+            },
+            {
+              "name": "DTYPE_FP8_E4M3",
+              "number": 4
+            },
+            {
+              "name": "DTYPE_I64",
+              "number": 5
+            },
+            {
+              "name": "DTYPE_I32",
+              "number": 6
+            },
+            {
+              "name": "DTYPE_I16",
+              "number": 7
+            },
+            {
+              "name": "DTYPE_I8",
+              "number": 8
+            },
+            {
+              "name": "DTYPE_U8",
+              "number": 9
+            },
+            {
+              "name": "DTYPE_BOOL",
+              "number": 10
+            },
+            {
+              "name": "DTYPE_F64",
+              "number": 11
+            }
+          ]
+        },
+        "ErrorCode": {
+          "reserved_ranges": [
+            [
+              150,
+              199
+            ]
+          ],
+          "values": [
+            {
+              "name": "ERROR_CODE_DISAGG_UNAVAILABLE",
+              "number": 100
+            },
+            {
+              "name": "ERROR_CODE_PHASE_NOT_SUPPORTED",
+              "number": 101
+            },
+            {
+              "name": "ERROR_CODE_HANDOFF_INVALID",
+              "number": 102
+            },
+            {
+              "name": "ERROR_CODE_UNSUPPORTED_IN_DISAGG",
+              "number": 103
+            },
+            {
+              "name": "ERROR_CODE_ALREADY_EXISTS",
+              "number": 104
+            },
+            {
+              "name": "ERROR_CODE_PEER_INCOMPATIBLE",
+              "number": 105
+            },
+            {
+              "name": "ERROR_CODE_HANDOFF_NOT_FOUND",
+              "number": 106
+            },
+            {
+              "name": "ERROR_CODE_PEER_UNREACHABLE",
+              "number": 107
+            },
+            {
+              "name": "ERROR_CODE_KV_TRANSFER_FAILED",
+              "number": 108
+            },
+            {
+              "name": "ERROR_CODE_KV_TRANSFER_TIMEOUT",
+              "number": 109
+            }
+          ]
+        },
+        "FinishReason": {
+          "values": [
+            {
+              "name": "FINISH_REASON_CONTEXT_DONE",
+              "number": 7
+            },
+            {
+              "name": "FINISH_REASON_ENCODER_DONE",
+              "number": 8
+            }
+          ]
+        },
+        "Phase": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "PHASE_AGGREGATED",
+              "number": 0
+            },
+            {
+              "name": "PHASE_CONTEXT_ONLY",
+              "number": 1
+            },
+            {
+              "name": "PHASE_GENERATION_ONLY",
+              "number": 2
+            },
+            {
+              "name": "PHASE_ENCODER_ONLY",
+              "number": 3
+            }
+          ]
+        },
+        "RetryScope": {
+          "values": [
+            {
+              "name": "RETRY_SCOPE_NEW_DISAGG_ID",
+              "number": 2
+            },
+            {
+              "name": "RETRY_SCOPE_FROM_PREFILL",
+              "number": 3
+            }
+          ]
+        },
+        "RowFlag": {
+          "values": [
+            {
+              "name": "ROW_FLAG_OMIT_FIRST_LOGPROB",
+              "number": 32
+            }
+          ]
+        },
+        "ScheduleStyle": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "SCHEDULE_STYLE_UNSPECIFIED",
+              "number": 0
+            },
+            {
+              "name": "SCHEDULE_STYLE_CONTEXT_FIRST",
+              "number": 1
+            },
+            {
+              "name": "SCHEDULE_STYLE_GENERATION_FIRST",
+              "number": 2
+            }
+          ]
+        },
+        "TypedValueKind": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "TYPED_VALUE_KIND_UNSPECIFIED",
+              "number": 0
+            },
+            {
+              "name": "TYPED_VALUE_KIND_BOOL",
+              "number": 1
+            },
+            {
+              "name": "TYPED_VALUE_KIND_I64",
+              "number": 2
+            },
+            {
+              "name": "TYPED_VALUE_KIND_F64",
+              "number": 3
+            },
+            {
+              "name": "TYPED_VALUE_KIND_STRING",
+              "number": 4
+            },
+            {
+              "name": "TYPED_VALUE_KIND_BYTES",
+              "number": 5
+            },
+            {
+              "name": "TYPED_VALUE_KIND_I64_LIST",
+              "number": 6
+            },
+            {
+              "name": "TYPED_VALUE_KIND_F64_LIST",
+              "number": 7
+            },
+            {
+              "name": "TYPED_VALUE_KIND_JSON",
+              "number": 8
+            }
+          ]
+        }
+      },
+      "messages": {
+        "BlobLocation": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "blob_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "size",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "digest",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "torch_shm",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TorchShmTensorHandle"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "CudaIpcTensorHandle": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "storage_handle",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "byte_offset",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "device_uuid",
+              "number": 3,
+              "proto3_optional": true,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "host_id",
+              "number": 4,
+              "proto3_optional": true,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "storage_device",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "storage_size_bytes",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "tensor_offset",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "requires_grad",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ref_counter_handle",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ref_counter_offset",
+              "number": 10,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "event_handle",
+              "number": 11,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "event_sync_required",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ExtensionEntry": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "key",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "value",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedValue"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ExternalTensorHandle": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "REPEATED",
+              "name": "shape",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "REPEATED",
+              "name": "strides",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "byte_size",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "expires_at_unix_ms",
+              "number": 5,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "inferred_host_id",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "metadata",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ModelInputProperties"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "request_export_index",
+              "number": 8,
+              "proto3_optional": true,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "cuda_ipc",
+              "number": 10,
+              "oneof": "transport",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.CudaIpcTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "shm_or_blob",
+              "number": 11,
+              "oneof": "transport",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.BlobLocation"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "nixl",
+              "number": 12,
+              "oneof": "transport",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.NixlTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "local",
+              "number": 13,
+              "oneof": "transport",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.LocalTensorHandle"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "F64List": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "values",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "DOUBLE"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "I64List": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "values",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "INT64"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "InlineTensor": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "REPEATED",
+              "name": "shape",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "data",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "BYTES"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "LocalTensorHandle": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "local_token",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "producer_pid",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "host_id",
+              "number": 3,
+              "proto3_optional": true,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ModelInputProperties": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "values",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ModelInputProperties.ValuesEntry"
+            }
+          ],
+          "nested_types": {
+            "ValuesEntry": {
+              "fields": [
+                {
+                  "label": "OPTIONAL",
+                  "name": "key",
+                  "number": 1,
+                  "proto3_optional": false,
+                  "type": "STRING"
+                },
+                {
+                  "label": "OPTIONAL",
+                  "name": "value",
+                  "number": 2,
+                  "proto3_optional": false,
+                  "type": "MESSAGE",
+                  "type_name": ".trtllm.engine.v1.ModelInputValue"
+                }
+              ],
+              "map_entry": true,
+              "reserved_names": [],
+              "reserved_ranges": []
+            }
+          },
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ModelInputValue": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "integer",
+              "number": 1,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "INT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "real",
+              "number": 2,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "DOUBLE"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "boolean",
+              "number": 3,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "text",
+              "number": 4,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "raw",
+              "number": 5,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "sequence",
+              "number": 6,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ModelInputValueList"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mapping",
+              "number": 7,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ModelInputProperties"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "null_value",
+              "number": 8,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ModelInputValueList": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "values",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ModelInputValue"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "is_tuple",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "NixlTensorHandle": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "agent_name",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "endpoint",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "xfer_descriptor",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "lease_id",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "PrefillUsage": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_tokens",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "cached_tokens",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT32"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "TokenSeq": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "tokens",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "SFIXED32"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "TorchShmTensorHandle": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "manager_handle",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "storage_handle",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "storage_size",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "tensor_storage_offset",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "host_id",
+              "number": 5,
+              "proto3_optional": true,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "TypedExtension": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "ext_namespace",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "entries",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExtensionEntry"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "TypedValue": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "bool_value",
+              "number": 1,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "i64_value",
+              "number": 2,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "INT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "f64_value",
+              "number": 3,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "DOUBLE"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "string_value",
+              "number": 4,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "bytes_value",
+              "number": 5,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "i64_list",
+              "number": 6,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.I64List"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "f64_list",
+              "number": 7,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.F64List"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "json",
+              "number": 8,
+              "oneof": "value",
+              "proto3_optional": false,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "U32List": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "values",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT32"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        }
+      }
+    },
+    "engine/v1/control.proto": {
+      "enums": {
+        "ReleaseHandoffStatus": {
+          "reserved_names": [],
+          "reserved_ranges": [],
+          "values": [
+            {
+              "name": "RELEASE_HANDOFF_STATUS_UNSPECIFIED",
+              "number": 0
+            },
+            {
+              "name": "RELEASE_HANDOFF_STATUS_RELEASED",
+              "number": 1
+            },
+            {
+              "name": "RELEASE_HANDOFF_STATUS_NOT_FOUND",
+              "number": 2
+            },
+            {
+              "name": "RELEASE_HANDOFF_STATUS_IN_TRANSFER",
+              "number": 3
+            },
+            {
+              "name": "RELEASE_HANDOFF_STATUS_PENDING_CANCELLED",
+              "number": 4
+            }
+          ]
+        },
+        "RuntimeMetadataKind": {
+          "values": [
+            {
+              "name": "RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS",
+              "number": 2
+            }
+          ]
+        }
+      },
+      "messages": {
+        "DisaggLoadInfo": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "accepted_aggregated",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "accepted_context_only",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "accepted_generation_only",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "context_done_emitted",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "active_handoffs",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "expired_handoffs",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "released_handoffs",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "released_undelivered_handoffs",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "pending_cancelled_handoffs",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "consumed_handoffs",
+              "number": 10,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "failed_handoffs",
+              "number": 11,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "gen_watchdog_fired",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": [
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "GetTransceiverStateRequest": {
+          "fields": [],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "GetTransceiverStateResponse": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "state",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "HealthResponse": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "active_handoffs",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT32"
+            }
+          ]
+        },
+        "LoadInfo": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "disagg",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.DisaggLoadInfo"
+            }
+          ]
+        },
+        "ReleaseHandoffResult": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "key",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.HandoffKey"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "status",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.ReleaseHandoffStatus"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ReleaseHandoffsRequest": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "items",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.HandoffKey"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "ReleaseHandoffsResponse": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "results",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ReleaseHandoffResult"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        }
+      },
+      "services": {
+        "ControlService": {
+          "methods": [
+            {
+              "client_streaming": false,
+              "input_type": ".trtllm.engine.v1.GetTransceiverStateRequest",
+              "name": "GetTransceiverState",
+              "output_type": ".trtllm.engine.v1.GetTransceiverStateResponse",
+              "server_streaming": false
+            },
+            {
+              "client_streaming": false,
+              "input_type": ".trtllm.engine.v1.ReleaseHandoffsRequest",
+              "name": "ReleaseHandoffs",
+              "output_type": ".trtllm.engine.v1.ReleaseHandoffsResponse",
+              "server_streaming": false
+            }
+          ]
+        }
+      }
+    },
+    "engine/v1/disagg.proto": {
+      "messages": {
+        "EffectiveMaxTokens": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "value",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "clamped",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "EncodedMediaRef": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "opaque_state",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "EncoderHandoff": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "embedding_handles",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "REPEATED",
+              "name": "multimodal_hashes",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_ids_handle",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_deltas_handle",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "multimodal_input_layout",
+              "number": 5,
+              "proto3_optional": true,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "encoded_media_refs",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.EncodedMediaRef"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "has_empty_embedding_handles",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "has_empty_multimodal_hashes",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "FirstTokenLogprob": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "token_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "SFIXED32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "logprob",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "FLOAT"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "rank",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "REPEATED",
+              "name": "topk",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TopLogprob"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "HandoffKey": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_instance_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "disagg_request_id",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "FIXED64"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "KvHandoff": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "disagg_request_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "FIXED64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_instance_id",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_engine_request_id",
+              "number": 3,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_dp_rank",
+              "number": 4,
+              "proto3_optional": true,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_endpoint",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "transfer_backend",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "opaque_state",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "schedule_style",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.ScheduleStyle"
+            },
+            {
+              "label": "REPEATED",
+              "name": "first_gen_tokens",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "SFIXED32"
+            },
+            {
+              "label": "REPEATED",
+              "name": "first_gen_logprobs",
+              "number": 10,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.FirstTokenLogprob"
+            },
+            {
+              "label": "REPEATED",
+              "name": "first_gen_logits",
+              "number": 11,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.InlineTensor"
+            },
+            {
+              "label": "REPEATED",
+              "name": "draft_tokens",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "SFIXED32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "remote_tail_start",
+              "number": 13,
+              "proto3_optional": true,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "multimodal",
+              "number": 14,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.MultimodalHandoff"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "request_digest",
+              "number": 15,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "engine_state",
+              "number": 16,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "expires_after_ms",
+              "number": 17,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "expanded_prompt_tokens",
+              "number": 18,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TokenSeq"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "effective_max_tokens",
+              "number": 20,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.EffectiveMaxTokens"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "digest_version",
+              "number": 21,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "rendezvous_ticket",
+              "number": 22,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.RendezvousTicket"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds_identity",
+              "number": 23,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PromptEmbedsIdentity"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder",
+              "number": 40,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.EncoderHandoff"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_names": [
+            "integrity"
+          ],
+          "reserved_ranges": [
+            [
+              19,
+              19
+            ],
+            [
+              30,
+              39
+            ],
+            [
+              41,
+              49
+            ],
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "MultimodalHandoff": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "positions",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "REPEATED",
+              "name": "lengths",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_ids",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.InlineTensor"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_deltas",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.InlineTensor"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "PromptEmbedsIdentity": {
+          "fields": [
+            {
+              "label": "REPEATED",
+              "name": "positions",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "hidden_size",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "row_digests",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "digest",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "identity_version",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "derived_cache_salt",
+              "number": 7,
+              "proto3_optional": true,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "RendezvousTicket": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "ctx_instance_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "transfer_backend",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "attention_dp_rank",
+              "number": 3,
+              "proto3_optional": true,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "endpoint",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "issued_at_unix_ms",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "ttl_ms",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "key_id",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mac",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "BYTES"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "SignedEncoderHandoff": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "handoff_bytes",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mac",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "key_id",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "SignedHandoff": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "handoff_bytes",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mac",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "key_id",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "STRING"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "TopLogprob": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "token_id",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "SFIXED32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "logprob",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "FLOAT"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "rank",
+              "number": 3,
+              "proto3_optional": true,
+              "type": "UINT32"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        }
+      }
+    },
+    "engine/v1/output.proto": {
+      "messages": {
+        "FinalInfo": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "prefill_usage",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PrefillUsage"
+            }
+          ]
+        },
+        "PromptInfo": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "prefill_usage",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PrefillUsage"
+            }
+          ]
+        },
+        "RequestTiming": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_start_us",
+              "number": 6,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_end_us",
+              "number": 7,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_bytes",
+              "number": 8,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_local_bytes",
+              "number": 13,
+              "proto3_optional": true,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_local_duration_s",
+              "number": 14,
+              "proto3_optional": true,
+              "type": "DOUBLE"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_ranges": [
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "RowExtra": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "handoff",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.SignedHandoff"
+            },
+            {
+              "label": "REPEATED",
+              "name": "mm_embedding_handles",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_ids_handle",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_deltas_handle",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "has_empty_mm_embedding_handles",
+              "number": 10,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_handoff",
+              "number": 11,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.SignedEncoderHandoff"
+            }
+          ]
+        }
+      }
+    },
+    "engine/v1/request.proto": {
+      "messages": {
+        "DisaggParams": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "request_id",
+              "number": 1,
+              "proto3_optional": true,
+              "type": "FIXED64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "schedule_style",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.ScheduleStyle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "handoff",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.SignedHandoff"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prefill_usage",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PrefillUsage"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_tail_omitted_tokens",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": [
+            [
+              10,
+              19
+            ],
+            [
+              20,
+              29
+            ],
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "MultimodalInput": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_ids",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "mrope_position_deltas",
+              "number": 13,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "multimodal_input_layout",
+              "number": 14,
+              "proto3_optional": true,
+              "type": "STRING"
+            },
+            {
+              "label": "REPEATED",
+              "name": "multimodal_hashes",
+              "number": 15,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "REPEATED",
+              "name": "disagg_embedding_handles",
+              "number": 16,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "disagg_prompt_offsets",
+              "number": 20,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.U32List"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "disagg_token_lengths",
+              "number": 21,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.U32List"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "has_empty_disagg_embedding_handles",
+              "number": 22,
+              "proto3_optional": false,
+              "type": "BOOL"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "has_empty_multimodal_hashes",
+              "number": 23,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ]
+        },
+        "PromptEmbedsInput": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "embeds",
+              "number": 1,
+              "oneof": "tensor",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TensorRef"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "external_embeds",
+              "number": 2,
+              "oneof": "tensor",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "REPEATED",
+              "name": "positions",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "hidden_size",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "row_digests",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "digest",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "identity_version",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prefillable",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
+        "Request": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "phase",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.Phase"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "disagg",
+              "number": 70,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.DisaggParams"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds",
+              "number": 72,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PromptEmbedsInput"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "encoder_handoff",
+              "number": 74,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.SignedEncoderHandoff"
+            }
+          ],
+          "reserved_ranges": [
+            [
+              75,
+              79
+            ]
+          ]
+        }
+      }
+    },
+    "engine/v1/stats.proto": {
+      "enums": {
+        "RequestStage": {
+          "values": [
+            {
+              "name": "REQUEST_STAGE_ENCODER_IN_PROGRESS",
+              "number": 2
+            }
+          ]
+        }
+      },
+      "messages": {
+        "DisServingRequestStats": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "kv_transfer_ms",
+              "number": 1,
+              "proto3_optional": false,
+              "type": "DOUBLE"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "kv_size_bytes",
+              "number": 2,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "extra",
+              "number": 99,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TypedExtension"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": [
+            [
+              90,
+              98
+            ]
+          ]
+        },
+        "InflightBatchingStats": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "num_queued_gen_requests",
+              "number": 12,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "num_queued_gen_kv_tokens",
+              "number": 13,
+              "proto3_optional": false,
+              "type": "UINT32"
+            }
+          ]
+        },
+        "RequestIterationStats": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "dis_serving",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.DisServingRequestStats"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "governance_note": "Disaggregated serving contract surface allowlist. Changes require regenerating via `python3 scripts/generate_contract_protos.py --update-disagg-surface`.",
+  "schema_version": 1
+}
