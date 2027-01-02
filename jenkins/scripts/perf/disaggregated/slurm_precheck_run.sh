@@ -15,7 +15,7 @@
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
 
-# CI (jenkins/L0_Test.groovy) exports resourcePathNode with the /tmp
+# CI (jenkins/L0_Test.groovy) exports resourcePathNode with the /opt/trtllm-fat
 # extraction layout; the local flow (jenkins/scripts/perf/local/submit.py)
 # exports llmSrcNode pointing at the repo directly and has no
 # resourcePathNode. Honor whichever layout is present.

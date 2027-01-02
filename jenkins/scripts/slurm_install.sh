@@ -119,6 +119,14 @@ _configure_git_auth() {
     set -x
 }
 
+_apt_install() {
+    # Keep host-injected conffiles (such as read-only /etc/ssh/ssh_config) non-interactively.
+    retry_command apt-get install -y \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold \
+        "$@"
+}
+
 _configure_ubuntu_apt_mirror() {
     if [ ! -f /etc/os-release ]; then
         return 0
@@ -132,7 +140,7 @@ _configure_ubuntu_apt_mirror() {
     arch=$(uname -m)
     if [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
         retry_command apt-get update
-        retry_command apt-get install -y ca-certificates
+        _apt_install ca-certificates
     fi
     if [ "$arch" = "x86_64" ]; then
         repo_url="https://artifactory.nvidia.com/artifactory/ubuntu-remote"
@@ -154,6 +162,58 @@ _sync_hf_cache() {
     if [ -d /scratch.trt_llm_data/llm-models/hugging-face-cache ] && command -v rsync >/dev/null 2>&1; then
         retry_command rsync -r /scratch.trt_llm_data/llm-models/hugging-face-cache/ "$HF_HOME/"
     fi
+}
+
+_install_cuda_compat_if_needed() {
+    local toolkit_pkg="${1:-}"
+    if [[ ! "$toolkit_pkg" =~ ^cuda-toolkit-([0-9]+)-([0-9]+)$ ]]; then
+        return 0
+    fi
+    local toolkit_major="${BASH_REMATCH[1]}"
+    local toolkit_minor="${BASH_REMATCH[2]}"
+    local compat_pkg="cuda-compat-${toolkit_major}-${toolkit_minor}"
+
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        return 0
+    fi
+    local smi_out driver_cuda driver_major
+    smi_out="$(nvidia-smi -q 2>/dev/null || true)"
+    driver_cuda="$(awk -F: '!found && /^[[:space:]]*CUDA Version[[:space:]]*:/ { gsub(/[[:space:]]/, "", $2); print $2; found=1 }' <<< "$smi_out")"
+    if [[ ! "$driver_cuda" =~ ^([0-9]+)\.[0-9]+$ ]]; then
+        echo "Could not determine host driver CUDA version; skipping ${compat_pkg}" >&2
+        return 0
+    fi
+    driver_major="${BASH_REMATCH[1]}"
+    # CUDA minor version compatibility covers same-major drivers; install compat only for older majors.
+    if (( 10#$driver_major >= 10#$toolkit_major )); then
+        echo "Host driver CUDA ${driver_cuda} supports ${toolkit_pkg}; skipping ${compat_pkg}"
+        return 0
+    fi
+
+    echo "Host driver CUDA ${driver_cuda} is older than ${toolkit_pkg}; installing ${compat_pkg}"
+    _apt_install "$compat_pkg"
+
+    local compat_base="${CUDA_COMPAT_BASE_DIR:-/usr/local}"
+    local compat_dir="" candidate
+    for candidate in \
+        "${compat_base}/cuda-${toolkit_major}.${toolkit_minor}/compat" \
+        "${compat_base}/cuda/compat"; do
+        if [ -d "$candidate" ]; then
+            compat_dir="$candidate"
+            break
+        fi
+    done
+    if [ -z "$compat_dir" ]; then
+        echo "ERROR: ${compat_pkg} installed but compat directory not found under ${compat_base}" >&2
+        return 1
+    fi
+
+    # The cuda-compat package does not ship an ld.so.conf.d entry; register it ahead of system libs.
+    local ld_conf_dir="${CUDA_COMPAT_LD_CONF_DIR:-/etc/ld.so.conf.d}"
+    mkdir -p "$ld_conf_dir"
+    printf '%s\n' "$compat_dir" > "${ld_conf_dir}/00-cuda-compat.conf"
+    ldconfig
+    ldconfig -p 2>/dev/null | grep 'libcuda\.so\.1' || true
 }
 
 _install_sanity_environment() {
@@ -185,7 +245,7 @@ _install_sanity_environment() {
         retry_command apt-get update
     fi
     # Word-splitting is intentional: apt_pkgs is a space-separated package list.
-    retry_command apt-get install -y $apt_pkgs
+    _apt_install $apt_pkgs
     git config --global --add safe.directory "*"
     _configure_git_auth
     if [[ "${SANITY_MODE}" == "package" ]]; then
@@ -198,7 +258,8 @@ _install_sanity_environment() {
             dpkg -i "$cuda_deb"
             rm -f "$cuda_deb"
             retry_command apt-get update
-            retry_command apt-get install -y "${SANITY_CUDA_TOOLKIT_PKG:?SANITY_CUDA_TOOLKIT_PKG is required}"
+            _apt_install "${SANITY_CUDA_TOOLKIT_PKG:?SANITY_CUDA_TOOLKIT_PKG is required}"
+            _install_cuda_compat_if_needed "${SANITY_CUDA_TOOLKIT_PKG}"
             if [ -d /usr/local/cuda/bin ]; then
                 export PATH="/usr/local/cuda/bin:$PATH"
             fi
@@ -214,12 +275,13 @@ _install_sanity_environment() {
     if [[ "${SANITY_MODE}" == "package" ]]; then
         retry_command 2 10 --timeout 1800 bash -c '
             set -euo pipefail
+            # Sanitize host UCX settings before unsetting SLURM_JOB_NUM_NODES. Preload system NVRTC.
+            source "$1/jenkins/scripts/slurm_env_setup.sh"
+            slurm_sanitize_ucx_env
+            slurm_preload_system_nvrtc
             for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
                 unset "$v"
             done
-            if [ "${UCX_TLS:-}" = "tcp" ]; then
-                unset UCX_TLS
-            fi
             export LLM_MODELS_ROOT=/scratch.trt_llm_data/llm-models
             export MODEL_CACHE_DIR=/scratch.trt_llm_data/llm-models
             export OMPI_ALLOW_RUN_AS_ROOT=1
@@ -227,9 +289,9 @@ _install_sanity_environment() {
             export PRTE_ALLOW_RUN_AS_ROOT=1
             export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
             export PMIX_HOSTNAME=mpi-node0
-            # Reuse the bare-Ubuntu NVRTC preload workaround during check_pip_install.py.
-            source "$1/jenkins/scripts/slurm_env_setup.sh"
-            slurm_preload_system_nvrtc
+            # Pin single-node OpenMPI TCP transports to loopback on multi-NIC hosts.
+            export OMPI_MCA_btl_tcp_if_include=lo
+            export OMPI_MCA_oob_tcp_if_include=lo
             cd "$1/tests/unittest"
             python3 check_pip_install.py --wheel_path "$2"
         ' _ "$llmSrcNode" "$sanityWheelFile"
@@ -265,13 +327,9 @@ slurm_install_setup() {
     : "${resourcePathNode:?resourcePathNode is required}"
     : "${stageName:?stageName is required}"
     : "${pytestCommand:?pytestCommand is required}"
-    # Both are recomputed after the install block below, because the fat sqsh path
-    # points resourcePathNode at the pre-baked tree. Setting them here as well keeps
-    # the lock file that the SLURM_LOCALID != 0 ranks wait on in one directory: the
-    # stale-lock cleanup runs before that block, so without this cd it would look in
-    # whatever directory slurm_run.sh happened to be in.
-    cd $resourcePathNode
-    llmSrcNode=$resourcePathNode/TensorRT-LLM/src
+    mkdir -p "$resourcePathNode"
+    cd "$resourcePathNode"
+    llmSrcNode="$resourcePathNode/TensorRT-LLM/src"
 
     # Use unique lock file for this job ID
     lock_file="install_lock_job_${SLURM_JOB_ID:-local}_node_${SLURM_NODEID:-0}.lock"
@@ -288,26 +346,17 @@ slurm_install_setup() {
         fi
 
         nvidia-smi && nvidia-smi -q && nvidia-smi topo -m
-        local _fat_root=""
-        local _fat_sqsh_dir="${FAT_SQSH_DIR:-/opt/trtllm-fat}"
         if [[ "${SKIP_INSTALL:-0}" == "1" ]]; then
-            if [ -f "$_fat_sqsh_dir/trtllm_installed.txt" ] && [ -d "$_fat_sqsh_dir/TensorRT-LLM/src" ]; then
-                _fat_root="$_fat_sqsh_dir"
-            elif [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
-                _fat_root="$resourcePathNode"
+            if [ -f "$resourcePathNode/trtllm_installed.txt" ] && [ -d "$resourcePathNode/TensorRT-LLM/src" ]; then
+                _fat_sqsh_hit=true
             else
-                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
+                echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $resourcePathNode; falling back to full install."
+                record_fat_sqsh_fallback "$stageName" "${slurmClusterName:-unknown}" "prebaked_tree_missing" "${enrootImagePath:-$resourcePathNode}"
             fi
         fi
-        if [[ -n "$_fat_root" ]]; then
+        if [[ "$_fat_sqsh_hit" == "true" ]]; then
             # Fat sqsh: source tree and packages are already in the container.
-            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${_fat_root}/TensorRT-LLM/"
-            _fat_sqsh_hit=true
-            resourcePathNode=/tmp
-            if [[ "$_fat_root" != "$resourcePathNode" ]]; then
-                rm -rf "$resourcePathNode/TensorRT-LLM"
-                ln -sfn "$_fat_root/TensorRT-LLM" "$resourcePathNode/TensorRT-LLM"
-            fi
+            echo "SKIP_INSTALL=1: using the source and wheel pre-baked in fat sqsh at ${resourcePathNode}/TensorRT-LLM/"
             download_cpp_tests
             remove_artifactory_netrc
         else
@@ -319,7 +368,7 @@ slurm_install_setup() {
                 export DEBIAN_FRONTEND=noninteractive
                 _configure_ubuntu_apt_mirror
                 retry_command apt-get update
-                retry_command apt-get install -y curl ca-certificates
+                _apt_install curl ca-certificates
                 _sanity_apt_ready=1
             fi
             # Download the artifact idempotently with retry: each attempt writes to the tmp path, and
@@ -334,13 +383,12 @@ slurm_install_setup() {
                 return 1
             fi
             tar -zxf "$archive_path"
-            llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             if [[ -n "${SANITY_MODE:-}" ]]; then
                 _install_sanity_environment
             else
                 which python3
                 python3 --version
-                retry_command apt-get install -y libffi-dev
+                _apt_install libffi-dev
                 if [[ "${pytestCommand:-}" == *--run-ray* ]]; then
                     retry_command --timeout 2700 pip3 install --retries 10 "ray[default]==2.55.1"
                 fi
@@ -354,11 +402,10 @@ slurm_install_setup() {
             # The wheel goes in with --no-deps, so its `mx` extra never applies.
             retry_command --timeout 2700 pip3 install --retries 10 "modelexpress==${MODEL_EXPRESS_VERSION}"
         fi
-        llmSrcNode=$resourcePathNode/TensorRT-LLM/src
         if [[ -n "${cppTestArchive:-}" ]]; then
             tar -zxf "$cppTestArchive" -C "$llmSrcNode"
         fi
-        cd $resourcePathNode
+        cd "$resourcePathNode"
         gpuUuids=$(nvidia-smi -q | grep "GPU UUID" | awk '{print $4}' | tr '\n' ',' || true)
         hostNodeName="${HOST_NODE_NAME:-$(hostname -f || hostname)}"
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"

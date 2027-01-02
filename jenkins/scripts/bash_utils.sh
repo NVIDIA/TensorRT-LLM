@@ -91,3 +91,17 @@ function retry_command() {
     echo "Command failed after $max_retries attempts."
     return $rc
 }
+
+# Record a fat sqsh fallback for the Groovy tracker to emit via infraLog.warn.
+function record_fat_sqsh_fallback() {
+    local stage_name="$1"
+    local cluster_name="${2:-unknown}"
+    local reason="$3"
+    local fat_sqsh_path="${4:-}"
+    if [ -n "${jobWorkspace:-}" ] && [ "${SLURM_PROCID:-0}" -eq 0 ]; then
+        mkdir -p "$jobWorkspace" 2>/dev/null || true
+        printf 'stage=%s cluster=%s reason=%s fat_sqsh=%s\n' \
+            "$stage_name" "$cluster_name" "$reason" "$fat_sqsh_path" \
+            > "${jobWorkspace}/fat_sqsh_fallback.txt" 2>/dev/null || true
+    fi
+}

@@ -889,6 +889,218 @@ bash "${args.prepareBodyPathNode}"
 """.stripIndent()
 }
 
+// Keep sbatch prologue and submit script builders @NonCPS so runLLMTestlistWithSbatch
+// stays below the JVM 64KB CPS method bytecode limit.
+@NonCPS
+def generateEnrootSrunPrologue(Map args) {
+    def fatSqshPath = args.fatSqshPath
+    def container = args.container
+    def containerDir = args.containerDir
+    def enrootConfigDirNode = args.enrootConfigDirNode
+    def fatSqshFallbackCmd = args.useFatBuilder
+        ? "\nsource \"${args.scriptBashUtilsPathNode}\" && record_fat_sqsh_fallback \"${args.stageName}\" \"${args.clusterName}\" \"fat_sqsh_not_ready\" \"${fatSqshPath}\""
+        : ""
+    return """
+    export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
+
+    # Fat sqsh: pre-built on CPU node; if present, skip all pip installs.
+    # Path pre-computed on Jenkins controller.
+    if [ -f "${fatSqshPath}" ]; then
+        echo "Reusing fat sqsh: ${fatSqshPath} (SKIP_INSTALL=1)"
+        export enrootImagePath="${fatSqshPath}"
+        export SKIP_INSTALL=1
+        touch "${fatSqshPath}" || true
+    else
+        # Fat sqsh not ready; use digest-cached base sqsh + full install.${fatSqshFallbackCmd}
+        export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
+        containerDir="$containerDir"
+        mkdir -p "\$containerDir"
+        # If the image URI already contains a manifest digest (@sha256:...) use
+        # it directly for content-addressed caching; otherwise hash the tag
+        # string, which is stable for per-build images but will not detect a
+        # re-pushed mutable tag while the cached .sqsh is kept.
+        if printf '%s' "$container" | grep -q '@sha256:'
+        then
+            imageDigest=\$(printf '%s' "$container" | grep -oP '(?<=@sha256:)[a-f0-9]+')
+        else
+            imageDigest=\$(printf '%s' "$container" | sha256sum | cut -d' ' -f1)
+        fi
+        export enrootImagePath="\$containerDir/container-\${imageDigest}.sqsh"
+
+        importContainerWithRetries() {
+            local docker_uri=\$1
+            local output_path=\$2
+            local max_attempts=\${3:-3}
+            local delay=\${4:-60}
+            local attempt=1
+            local tmp_path
+            local import_base
+            local import_tmp_dir
+
+            # Best-effort lock so racing jobs don't all import the same image.
+            exec 9>"\${output_path}.lock" || true
+            flock 9 || true
+
+            if [ -f "\$output_path" ]
+            then
+                echo "Reusing cached container image: \$output_path"
+                touch "\$output_path" || true
+                flock -u 9 || true
+                return 0
+            fi
+
+            tmp_path="\${output_path}.\${SLURM_JOB_ID}.tmp"
+            rm -f "\$tmp_path"
+
+            # enroot import unpacks the image layers under ENROOT_TEMP_PATH. On some MARS Slurm clusters (for example cs-oci-ord),
+            # the prolog of a new job can wrongly chown the directories in the default ENROOT_TEMP_PATH to another user, and an
+            # import running at that time then produces a broken .sqsh. See TRTLLMINF-548.
+            # As a workaround, point ENROOT_TEMP_PATH to a job-private directory under this user's enroot data directory, or under
+            # /tmp when enroot cannot report that directory.
+            import_base=\$(enroot info 2>/dev/null | sed -n 's/^[[:space:]]*ENROOT_DATA_PATH=//p' || true)
+            if [ -z "\$import_base" ] || [ ! -O "\$import_base" ] || [ ! -w "\$import_base" ]
+            then
+                echo "WARNING: no writable per-user ENROOT_DATA_PATH from 'enroot info' ('\$import_base'); importing in /tmp"
+                import_base=/tmp
+            fi
+            # Remove directories left behind by killed imports: ours, last changed more than one day ago (an import takes far less).
+            find "\$import_base" -mindepth 1 -maxdepth 1 -type d -name '.enroot-import.*' -user "\$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+            import_tmp_dir=\$(mktemp -d "\$import_base/.enroot-import.XXXXXX")
+            echo "Enroot import temp dir: \$import_tmp_dir"
+            df -hP "\$import_tmp_dir" || true
+
+            until ENROOT_TEMP_PATH="\$import_tmp_dir" enroot import -o "\$tmp_path" -- "docker://\$docker_uri"
+            do
+                if ((attempt >= max_attempts))
+                then
+                    echo "enroot import failed after \$max_attempts attempts"
+                    rm -f "\$tmp_path"
+                    rm -rf "\$import_tmp_dir"
+                    flock -u 9 || true
+                    return 1
+                fi
+
+                echo "enroot import failed (attempt \$attempt of \$max_attempts). Retrying in \${delay}s..."
+                rm -f "\$tmp_path"
+                sleep \$delay
+                attempt=\$((attempt + 1))
+            done
+
+            rm -rf "\$import_tmp_dir"
+            mv -f "\$tmp_path" "\$output_path"
+            flock -u 9 || true
+        }
+
+        importContainerWithRetries "$container" "\$enrootImagePath"
+    fi
+    """.replaceAll("(?m)^\\s*", "")
+}
+
+@NonCPS
+def generateSlurmSubmitScript(Map args) {
+    def jobWorkspace = args.jobWorkspace
+    def sbatchFailureMarker = args.sbatchFailureMarker
+    def slurmStateQueryFailureMarker = args.slurmStateQueryFailureMarker
+    def findKeepWhenRetryArgs = args.findKeepWhenRetryArgs
+    def slurmJobLogPath = args.slurmJobLogPath
+    def sbatchCmd = args.sbatchCmd
+    return """#!/bin/bash
+    set -xEeuo pipefail
+    trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
+
+    # Resume monitoring an existing job, including terminal results.
+    if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
+        previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
+        echo "Found previous Slurm job ID: \${previous_job_id}"
+        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' || true)
+        if [ -z "\${previous_state}" ]; then
+            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
+        fi
+        case "\${previous_state}" in
+            ""|UNKNOWN)
+                echo "${sbatchFailureMarker} ${slurmStateQueryFailureMarker} Cannot determine state for existing Slurm job \${previous_job_id}; refusing resubmission."
+                exit 1
+                ;;
+            *)
+                echo "Reusing existing Slurm job \${previous_job_id} in state \${previous_state}"
+                exit 0
+                ;;
+        esac
+    fi
+
+    # Clean up workspace: remove all files/dirs not in the keep list
+    find "${jobWorkspace}" -maxdepth 1 -mindepth 1 ${findKeepWhenRetryArgs} -exec rm -rf {} +
+
+    echo "=== [Run Pytest] Submitting GPU SLURM job: \$(date '+%Y-%m-%d %H:%M:%S') on \$(hostname) ==="
+    # Prepare Container stage has already completed; fat sqsh is ready on disk
+    # (or builder failed, in which case the GPU job falls back to base sqsh).
+    touch ${slurmJobLogPath}
+    # Control-plane failover backoff: during a slurmctld failover the
+    # backup controller rejects submissions with "Slurm backup
+    # controller in standby mode" until it promotes, which takes up to
+    # SlurmctldTimeout (upstream default 120s) plus takeover time. The
+    # rejection is instant and burns no partition walltime, so retrying
+    # it here -- every 30s, up to ~3min, inside this one stage attempt
+    # -- rides out a failover without touching the expensive
+    # stage-level SLURM retry budget. This window is sized to a
+    # failover only, NOT to a cluster-wide controller outage or
+    # maintenance: a standby condition that outlasts it falls through
+    # to the failure classifier, whose PATTERN_CATALOG marks
+    # "standby mode" PERSISTENT so the stage does not keep re-running
+    # against a down controller. Any other sbatch failure still fails
+    # immediately.
+    report_sbatch_failure() {
+        local reason="\$1"
+        local summary
+        summary=\$(printf '%s' "\${sbatch_output}" | tr '\\r\\n' '  ')
+        summary="\${summary:0:3000}"
+        set +x
+        printf '${sbatchFailureMarker} %s: %s\\n' "\${reason}" "\${summary}"
+        set -x
+    }
+
+    sbatch_max_attempts=6
+    sbatch_attempt=1
+    while true; do
+        # Silence xtrace around the capture and prints: it would re-echo the
+        # multi-line sbatch output in every traced command. Restore it only
+        # if it was on, so a caller that turned it off stays off.
+        case \$- in
+            *x*) xtrace_was_on=1 ;;
+            *)   xtrace_was_on=0 ;;
+        esac
+        { set +x; } 2>/dev/null
+        sbatch_rc=0
+        sbatch_output=\$(${sbatchCmd} 2>&1) || sbatch_rc=\$?
+        printf '%s\\n' "\${sbatch_output}" > "${jobWorkspace}/sbatch_output.txt"
+        if [ "\${xtrace_was_on}" -eq 1 ]; then
+            set -x
+        fi
+        if [ "\${sbatch_rc}" -eq 0 ]; then
+            break
+        fi
+        if [ "\${sbatch_attempt}" -lt "\${sbatch_max_attempts}" ] && printf '%s' "\${sbatch_output}" | grep -qi 'Slurm backup controller in standby mode'; then
+            echo "sbatch rejected by a standby controller (attempt \${sbatch_attempt} of \${sbatch_max_attempts}); retrying in 30s."
+            sbatch_attempt=\$((sbatch_attempt + 1))
+            sleep 30
+            continue
+        fi
+        report_sbatch_failure "exit code \${sbatch_rc}"
+        echo "Error: Slurm job submission failed with exit code \${sbatch_rc}."
+        exit "\${sbatch_rc}"
+    done
+    jobId=\$(printf '%s\\n' "\${sbatch_output}" | awk '/Submitted batch job/ {print \$4; exit}')
+    if [ -z "\$jobId" ]; then
+        report_sbatch_failure "no job ID returned"
+        echo "Error: Slurm job submission failed, no job ID returned."
+        exit 1
+    fi
+    echo "=== [Run Pytest] GPU SLURM job submitted: gpu_job_id=\$jobId time=\$(date '+%Y-%m-%d %H:%M:%S') ==="
+    # Save Slurm job ID for later steps to retrieve
+    echo "\$jobId" > "${jobWorkspace}/slurm_job_id.txt"
+    """.replaceAll("(?m)^\\s*", "").trim()
+}
+
 // Delivers the netrc with which the fat sqsh builder reads the packaged build. It is separate from
 // the GPU job's netrc, which slurm_install.sh deletes after its own download while a builder that
 // is still queued has yet to read the package. The builder deletes it once its download is done,
@@ -1427,6 +1639,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
     try {
         registerSlurmResource(stageName, [clusterName: partition.clusterName, nodeName: nodeName, usedSbatch: false])
         boolean enrootUploaded = false
+        boolean fatFallbackReported = false
         // Run ssh command to start node in desired cluster via SLURM.
         // Prepare Container runs first (inside the same SSH session) so that the fat sqsh
         // is on disk before the GPU agent job starts and slurm_install.sh checks for it.
@@ -1589,6 +1802,10 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         containerImageForAgent = fatCheckResult
                     } else {
                         echo "Fat sqsh not ready; falling back to base image."
+                        if (!fatFallbackReported) {
+                            infraLog.warn("FAT_SQSH_FALLBACK", "stage=${stageName} cluster=${partition.clusterName} reason=fat_sqsh_not_ready fat_sqsh=${fatSqshPath}")
+                            fatFallbackReported = true
+                        }
                     }
                 }
 
@@ -2576,6 +2793,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // closure below, so that the rerun does not send a netrc to a builder that already has one.
     def fatEarlySubmit = [result: null]
     boolean enrootUploaded = false
+    boolean fatFallbackReported = false
     // Track completed batches across frontend failovers. Replacing scripts on NFS can invalidate
     // file handles that active jobs still use.
     def uploadedBatches = [fatBuilder: false, job: false]
@@ -2596,7 +2814,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // Recheck the BOLT pin on each frontend. The upload can finish before sbatch runs.
             def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
-            def resourcePathNode = "/tmp"
+            def resourcePathNode = "/opt/trtllm-fat"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
             llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def scriptRunLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_run.sh"
@@ -2872,102 +3090,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // which srunPrologue sets to the fat sqsh (pre-built) or the digest-named
                     // base sqsh (fallback). Base sqsh is shared across jobs by image digest.
                     containerImageArg = "\${enrootImagePath}"
-                    def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
-
-                    srunPrologue = """
-                    export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
-
-                    # Fat sqsh: pre-built on CPU node; if present, skip all pip installs.
-                    # Path pre-computed on Jenkins controller.
-                    if [ -f "${fatSqshPath}" ]; then
-                        echo "Reusing fat sqsh: ${fatSqshPath} (SKIP_INSTALL=1)"
-                        export enrootImagePath="${fatSqshPath}"
-                        export SKIP_INSTALL=1
-                        touch "${fatSqshPath}" || true
-                    else
-                        # Fat sqsh not ready; use digest-cached base sqsh + full install.
-                        export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
-                        containerDir="$containerDir"
-                        mkdir -p "\$containerDir"
-                        # If the image URI already contains a manifest digest (@sha256:...) use
-                        # it directly for content-addressed caching; otherwise hash the tag
-                        # string, which is stable for per-build images but will not detect a
-                        # re-pushed mutable tag while the cached .sqsh is kept.
-                        if printf '%s' "$container" | grep -q '@sha256:'
-                        then
-                            imageDigest=\$(printf '%s' "$container" | grep -oP '(?<=@sha256:)[a-f0-9]+')
-                        else
-                            imageDigest=\$(printf '%s' "$container" | sha256sum | cut -d' ' -f1)
-                        fi
-                        export enrootImagePath="\$containerDir/container-\${imageDigest}.sqsh"
-
-                        importContainerWithRetries() {
-                            local docker_uri=\$1
-                            local output_path=\$2
-                            local max_attempts=\${3:-3}
-                            local delay=\${4:-60}
-                            local attempt=1
-                            local tmp_path
-                            local import_base
-                            local import_tmp_dir
-
-                            # Best-effort lock so racing jobs don't all import the same image.
-                            exec 9>"\${output_path}.lock" || true
-                            flock 9 || true
-
-                            if [ -f "\$output_path" ]
-                            then
-                                echo "Reusing cached container image: \$output_path"
-                                touch "\$output_path" || true
-                                flock -u 9 || true
-                                return 0
-                            fi
-
-                            tmp_path="\${output_path}.\${SLURM_JOB_ID}.tmp"
-                            rm -f "\$tmp_path"
-
-                            # enroot import unpacks the image layers under ENROOT_TEMP_PATH. On some MARS Slurm clusters (for example cs-oci-ord),
-                            # the prolog of a new job can wrongly chown the directories in the default ENROOT_TEMP_PATH to another user, and an
-                            # import running at that time then produces a broken .sqsh. See TRTLLMINF-548.
-                            # As a workaround, point ENROOT_TEMP_PATH to a job-private directory under this user's enroot data directory, or under
-                            # /tmp when enroot cannot report that directory.
-                            import_base=\$(enroot info 2>/dev/null | sed -n 's/^[[:space:]]*ENROOT_DATA_PATH=//p' || true)
-                            if [ -z "\$import_base" ] || [ ! -O "\$import_base" ] || [ ! -w "\$import_base" ]
-                            then
-                                echo "WARNING: no writable per-user ENROOT_DATA_PATH from 'enroot info' ('\$import_base'); importing in /tmp"
-                                import_base=/tmp
-                            fi
-                            # Remove directories left behind by killed imports: ours, last changed more than one day ago (an import takes far less).
-                            find "\$import_base" -mindepth 1 -maxdepth 1 -type d -name '.enroot-import.*' -user "\$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
-                            import_tmp_dir=\$(mktemp -d "\$import_base/.enroot-import.XXXXXX")
-                            echo "Enroot import temp dir: \$import_tmp_dir"
-                            df -hP "\$import_tmp_dir" || true
-
-                            until ENROOT_TEMP_PATH="\$import_tmp_dir" enroot import -o "\$tmp_path" -- "docker://\$docker_uri"
-                            do
-                                if ((attempt >= max_attempts))
-                                then
-                                    echo "enroot import failed after \$max_attempts attempts"
-                                    rm -f "\$tmp_path"
-                                    rm -rf "\$import_tmp_dir"
-                                    flock -u 9 || true
-                                    return 1
-                                fi
-
-                                echo "enroot import failed (attempt \$attempt of \$max_attempts). Retrying in \${delay}s..."
-                                rm -f "\$tmp_path"
-                                sleep \$delay
-                                attempt=\$((attempt + 1))
-                            done
-
-                            rm -rf "\$import_tmp_dir"
-                            mv -f "\$tmp_path" "\$output_path"
-                            flock -u 9 || true
-                        }
-
-                        importContainerWithRetries "$container" "\$enrootImagePath"
-                    fi
-                    """.replaceAll("(?m)^\\s*", "")
+                    srunPrologue = generateEnrootSrunPrologue(
+                        fatSqshPath: fatSqshPath,
+                        useFatBuilder: useFatBuilder,
+                        scriptBashUtilsPathNode: scriptBashUtilsPathNode,
+                        stageName: stageName,
+                        clusterName: partition.clusterName,
+                        enrootConfigDirNode: enrootConfigDirNode,
+                        containerDir: "${cluster.scratchPath}/users/svc_tensorrt/containers",
+                        container: container,
+                    )
                 }
 
                 // Define environment variables to export
@@ -3055,6 +3187,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export llmTarfile=$llmTarfile
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
+                    export slurmClusterName="${partition.clusterName}"
                     ${infraDryRun ? "export infraDryRun=true" : ""}
                     ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
                     export resourcePathNode=$resourcePathNode
@@ -3201,101 +3334,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     jobFiles += [[local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"]]
                 }
 
-                def scriptSubmit = """#!/bin/bash
-                    set -xEeuo pipefail
-                    trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
-
-                    # Resume monitoring an existing job, including terminal results.
-                    if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
-                        previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
-                        echo "Found previous Slurm job ID: \${previous_job_id}"
-                        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' || true)
-                        if [ -z "\${previous_state}" ]; then
-                            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
-                        fi
-                        case "\${previous_state}" in
-                            ""|UNKNOWN)
-                                echo "${sbatchFailureMarker} ${slurmStateQueryFailureMarker} Cannot determine state for existing Slurm job \${previous_job_id}; refusing resubmission."
-                                exit 1
-                                ;;
-                            *)
-                                echo "Reusing existing Slurm job \${previous_job_id} in state \${previous_state}"
-                                exit 0
-                                ;;
-                        esac
-                    fi
-
-                    # Clean up workspace: remove all files/dirs not in the keep list
-                    find "${jobWorkspace}" -maxdepth 1 -mindepth 1 ${findKeepWhenRetryArgs} -exec rm -rf {} +
-
-                    echo "=== [Run Pytest] Submitting GPU SLURM job: \$(date '+%Y-%m-%d %H:%M:%S') on \$(hostname) ==="
-                    # Prepare Container stage has already completed; fat sqsh is ready on disk
-                    # (or builder failed, in which case the GPU job falls back to base sqsh).
-                    touch ${slurmJobLogPath}
-                    # Control-plane failover backoff: during a slurmctld failover the
-                    # backup controller rejects submissions with "Slurm backup
-                    # controller in standby mode" until it promotes, which takes up to
-                    # SlurmctldTimeout (upstream default 120s) plus takeover time. The
-                    # rejection is instant and burns no partition walltime, so retrying
-                    # it here -- every 30s, up to ~3min, inside this one stage attempt
-                    # -- rides out a failover without touching the expensive
-                    # stage-level SLURM retry budget. This window is sized to a
-                    # failover only, NOT to a cluster-wide controller outage or
-                    # maintenance: a standby condition that outlasts it falls through
-                    # to the failure classifier, whose PATTERN_CATALOG marks
-                    # "standby mode" PERSISTENT so the stage does not keep re-running
-                    # against a down controller. Any other sbatch failure still fails
-                    # immediately.
-                    report_sbatch_failure() {
-                        local reason="\$1"
-                        local summary
-                        summary=\$(printf '%s' "\${sbatch_output}" | tr '\\r\\n' '  ')
-                        summary="\${summary:0:3000}"
-                        set +x
-                        printf '${sbatchFailureMarker} %s: %s\\n' "\${reason}" "\${summary}"
-                        set -x
-                    }
-
-                    sbatch_max_attempts=6
-                    sbatch_attempt=1
-                    while true; do
-                        # Silence xtrace around the capture and prints: it would re-echo the
-                        # multi-line sbatch output in every traced command. Restore it only
-                        # if it was on, so a caller that turned it off stays off.
-                        case \$- in
-                            *x*) xtrace_was_on=1 ;;
-                            *)   xtrace_was_on=0 ;;
-                        esac
-                        { set +x; } 2>/dev/null
-                        sbatch_rc=0
-                        sbatch_output=\$(${SlurmConfig.withGpuBudget(pipeline, partition.clusterName, "sbatch ${scriptLaunchPathNode}", gpuCount)} 2>&1) || sbatch_rc=\$?
-                        printf '%s\\n' "\${sbatch_output}" > "${jobWorkspace}/sbatch_output.txt"
-                        if [ "\${xtrace_was_on}" -eq 1 ]; then
-                            set -x
-                        fi
-                        if [ "\${sbatch_rc}" -eq 0 ]; then
-                            break
-                        fi
-                        if [ "\${sbatch_attempt}" -lt "\${sbatch_max_attempts}" ] && printf '%s' "\${sbatch_output}" | grep -qi 'Slurm backup controller in standby mode'; then
-                            echo "sbatch rejected by a standby controller (attempt \${sbatch_attempt} of \${sbatch_max_attempts}); retrying in 30s."
-                            sbatch_attempt=\$((sbatch_attempt + 1))
-                            sleep 30
-                            continue
-                        fi
-                        report_sbatch_failure "exit code \${sbatch_rc}"
-                        echo "Error: Slurm job submission failed with exit code \${sbatch_rc}."
-                        exit "\${sbatch_rc}"
-                    done
-                    jobId=\$(printf '%s\\n' "\${sbatch_output}" | awk '/Submitted batch job/ {print \$4; exit}')
-                    if [ -z "\$jobId" ]; then
-                        report_sbatch_failure "no job ID returned"
-                        echo "Error: Slurm job submission failed, no job ID returned."
-                        exit 1
-                    fi
-                    echo "=== [Run Pytest] GPU SLURM job submitted: gpu_job_id=\$jobId time=\$(date '+%Y-%m-%d %H:%M:%S') ==="
-                    # Save Slurm job ID for later steps to retrieve
-                    echo "\$jobId" > "${jobWorkspace}/slurm_job_id.txt"
-                """.replaceAll("(?m)^\\s*", "").trim()
+                def sbatchCmd = SlurmConfig.withGpuBudget(pipeline, partition.clusterName, "sbatch ${scriptLaunchPathNode}", gpuCount)
+                def scriptSubmit = generateSlurmSubmitScript(
+                    jobWorkspace: jobWorkspace,
+                    sbatchFailureMarker: sbatchFailureMarker,
+                    slurmStateQueryFailureMarker: slurmStateQueryFailureMarker,
+                    findKeepWhenRetryArgs: findKeepWhenRetryArgs,
+                    slurmJobLogPath: slurmJobLogPath,
+                    sbatchCmd: sbatchCmd,
+                )
 
                 pipeline.writeFile(file: scriptSubmitPathLocal, text: scriptSubmit)
                 jobFiles += [[local: scriptSubmitPathLocal, remote: scriptSubmitPathNode, mode: "755", label: "Script to submit the final Slurm job"]]
@@ -3709,6 +3756,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // Verdict: "<STATE>|<EXIT_CODE>"; success is COMPLETED + exit 0.
                 // STATE may contain spaces.
                 def jobResult = readSlurmWorkspaceFile(pipeline, remote, "${jobWorkspace}/slurm_job_result.txt", stageName, 3)
+                if (useFatBuilder && !fatFallbackReported) {
+                    def fatFallback = readSlurmWorkspaceFile(pipeline, remote, "${jobWorkspace}/fat_sqsh_fallback.txt", stageName)
+                    if (fatFallback) {
+                        infraLog.warn("FAT_SQSH_FALLBACK", fatFallback)
+                        fatFallbackReported = true
+                    }
+                }
                 def resultFields = jobResult ? jobResult.tokenize('|') : []
                 def jobState = resultFields ? resultFields[0]?.tokenize(' ')?.getAt(0) : null
                 def jobExit = resultFields.size() > 1 ? resultFields[1] : null
@@ -6418,18 +6472,17 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         sh "python3 --version"
 
         sh "rm -rf results-${stageName}.tar.gz ${stageName}/*"
-        // Inside a fat sqsh (SLURM agent) TRT-LLM is pre-extracted at /opt/trtllm-fat/TensorRT-LLM
-        // (or legacy /tmp/TensorRT-LLM); symlink it to skip the ~2-min download.
+        // A fat sqsh (SLURM agent) stores TRT-LLM at /opt/trtllm-fat/TensorRT-LLM.
+        // Symlink it to skip the package download.
         def tarName = BUILD_CONFIGS[config][TARNAME]
         // trtllm_installed.txt is written only by fat_build_inline.sh, distinguishing
         // a pre-baked fat sqsh from a base image that merely has a leftover tree.
-        def fatRoot = sh(
-            script: "if [ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]; then echo /opt/trtllm-fat; elif [ -f /tmp/trtllm_installed.txt ] && [ -d /tmp/TensorRT-LLM ]; then echo /tmp; fi",
-            returnStdout: true
-        ).trim()
-        def isFatSqsh = !fatRoot.isEmpty()
+        def isFatSqsh = sh(
+            script: "[ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]",
+            returnStatus: true
+        ) == 0
         if (isFatSqsh) {
-            sh "ln -sfn ${fatRoot}/TensorRT-LLM ${llmPath}/TensorRT-LLM"
+            sh "ln -sfn /opt/trtllm-fat/TensorRT-LLM ${llmPath}/TensorRT-LLM"
             // Resolve to real path so pytest --rootdir doesn't produce ../../../ node IDs.
             llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
         } else if (prefetchedPackage) {
@@ -7071,8 +7124,8 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
                 makoGpu: taskConfig ? taskConfig.gpu : values[0].tokenize('-')[0],
                 postTag: "-SubJob-RunTest",
                 sanityMode: "package",
-                // Bare Ubuntu needs tzdata to replace /etc/localtime; DLFW already has Python.
-                enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime"],
+                // Bare Ubuntu needs tzdata to replace /etc/localtime; nofail+silent tolerates symlink-only Enroot hooks.
+                enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime:nofail+silent"],
                 wheelSpec: [
                     wheelDir: wheelDir,
                     suffix: suffix,
@@ -8115,28 +8168,31 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Slots: [gpuType, cpuArch, isDlfw, pipInstallImage, extraPytorchInstall, platName, slurmPlatform?]
     x86SanityCheckConfigs = [
         "PY312-DLFW": [
-            "B200_PCIe",
+            "DGX_H100",
             X86_64_TRIPLE,
             true,
             DLFW_IMAGE,
             false,
             'manylinux_2_39_x86_64',
+            "auto:dgx-h100-x1",
         ],
         "PY312-UB2404": [
-            "A100X",
+            "DGX_H100",
             X86_64_TRIPLE,
             false,
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
+            "auto:dgx-h100-x1",
         ],
         "PY314-UB2604": [
-            "A10",
+            "DGX_B200",
             X86_64_TRIPLE,
             false,
             UBUNTU_26_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
+            "auto:dgx-b200-flex",
         ],
     ]
 
@@ -8437,11 +8493,13 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
             config: LINUX_AARCH64_CONFIG,
         ],
         "NGC Release Image amd64": [
-            name: "NGC-Release-Image-amd64-Sanity-Test-A10",
-            gpuType: "a10",
+            name: "NGC-Release-Image-amd64-Sanity-Test-DGX_H100",
+            gpuType: "dgx_h100",
             k8sArch: "amd64",
             wheelInstalled: true,
             config: VANILLA_CONFIG,
+            slurmPlatform: "auto:dgx-h100-x1",
+            slurmGpuCount: 1,
         ],
         "NGC Release Image arm64": [
             name: "NGC-Release-Image-arm64-Sanity-Test-GB200-4_GPUs",

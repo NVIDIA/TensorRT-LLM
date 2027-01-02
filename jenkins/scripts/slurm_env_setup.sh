@@ -58,23 +58,7 @@ slurm_preload_system_nvrtc() {
     fi
 }
 
-slurm_setup_runtime_env() {
-    # Prepend the installed tensorrt_llm wheel's libs to LD_LIBRARY_PATH.
-    local containerPipLLMLibPath
-    containerPipLLMLibPath=$(pip3 show tensorrt_llm | grep "Location" | awk -F ":" '{ gsub(/ /, "", $2); print $2"/tensorrt_llm/libs"}')
-    containerPipLLMLibPath=$(echo "$containerPipLLMLibPath" | sed 's/[[:space:]]+/_/g')
-    local containerLDLibPath="${LD_LIBRARY_PATH:-}"
-    containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
-    if [[ ":$containerLDLibPath:" != *":$containerPipLLMLibPath:"* ]]; then
-        containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
-        containerLDLibPath="${containerLDLibPath%:}"
-    fi
-    if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
-        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
-        containerLDLibPath="${containerLDLibPath%:}"
-    fi
-    export LD_LIBRARY_PATH=$containerLDLibPath
-
+slurm_sanitize_ucx_env() {
     # Slurm ENROOT/pyxis may inject UCX_TLS=tcp from the host MPI stack
     # (intended for host-only MPI jobs). That disables CUDA transports and
     # breaks NIXL GPU memory registration. Unset it so UCX can auto-select.
@@ -93,6 +77,26 @@ slurm_setup_runtime_env() {
         unset UCX_IB_TRAFFIC_CLASS UCX_IB_ROCE_LOCAL_SUBNET UCX_IB_NUM_PATHS UCX_MAX_EAGER_RAILS UCX_MAX_RNDV_RAILS
         echo "Overrode single-node IB UCX config to local transports (UCX_TLS=$UCX_TLS, UCX_NET_DEVICES=$UCX_NET_DEVICES)"
     fi
+}
+
+slurm_setup_runtime_env() {
+    # Prepend the installed tensorrt_llm wheel's libs to LD_LIBRARY_PATH.
+    local containerPipLLMLibPath
+    containerPipLLMLibPath=$(pip3 show tensorrt_llm | grep "Location" | awk -F ":" '{ gsub(/ /, "", $2); print $2"/tensorrt_llm/libs"}')
+    containerPipLLMLibPath=$(echo "$containerPipLLMLibPath" | sed 's/[[:space:]]+/_/g')
+    local containerLDLibPath="${LD_LIBRARY_PATH:-}"
+    containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
+    if [[ ":$containerLDLibPath:" != *":$containerPipLLMLibPath:"* ]]; then
+        containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
+    fi
+    if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
+        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
+    fi
+    export LD_LIBRARY_PATH=$containerLDLibPath
+
+    slurm_sanitize_ucx_env
 
     # Force PMIx to use the in-memory hash GDS instead of ds12/ds21
     # shared-memory. Under `srun --mpi=pmix` with the DLFW 26.04 OpenMPI

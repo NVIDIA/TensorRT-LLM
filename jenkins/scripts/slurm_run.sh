@@ -41,8 +41,9 @@ _emit_run_phase_line() {
 
 _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"script_start\",\"ts_ms\":$(_run_phase_now_ms)}"
 
-cd $resourcePathNode
-llmSrcNode=$resourcePathNode/TensorRT-LLM/src
+mkdir -p "$resourcePathNode"
+cd "$resourcePathNode"
+llmSrcNode="$resourcePathNode/TensorRT-LLM/src"
 
 # Only the first process will set the git config
 if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
@@ -58,15 +59,6 @@ if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_run\.sh/slurm_install.sh/')"
     source "$installScriptPath"
     slurm_install_setup
-fi
-
-# Canonicalize llmSrcNode so pytest's --rootdir and working dir agree when
-# fat_sqsh links /tmp/TensorRT-LLM -> /opt/trtllm-fat/TensorRT-LLM; otherwise
-# pytest emits ../../../ node IDs that break --test-list matching.
-realLlmSrcNode="$(realpath "$llmSrcNode")"
-if [ "$realLlmSrcNode" != "$llmSrcNode" ]; then
-    pytestCommand="${pytestCommand//$llmSrcNode/$realLlmSrcNode}"
-    llmSrcNode="$realLlmSrcNode"
 fi
 
 if [[ "$stageName" == *GB200* ]]; then
@@ -123,7 +115,8 @@ echo "Full Command: $pytestCommand"
 # single-node srun environment.
 # TODO: check if we can take advantage of --export=None arg when execute srun instead
 # of unset them in the script
-if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
+_slurm_num_nodes="${SLURM_JOB_NUM_NODES:-1}"
+if [ "$_slurm_num_nodes" -eq 1 ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then
     for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
@@ -139,9 +132,14 @@ if [[ -n "${SANITY_MODE:-}" ]]; then
     export PRTE_ALLOW_RUN_AS_ROOT=1
     export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
     export PMIX_HOSTNAME=mpi-node0
+    if [ "$_slurm_num_nodes" -eq 1 ]; then
+        # Pin single-node OpenMPI TCP transports to loopback on multi-NIC hosts.
+        export OMPI_MCA_btl_tcp_if_include=lo
+        export OMPI_MCA_oob_tcp_if_include=lo
+    fi
 fi
 
-# The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it
+# The install lock in slurm_install.sh lives under $resourcePathNode (/opt/trtllm-fat), so it
 # is node-local: its wait loop only fences $SLURM_LOCALID peers on the same node,
 # and a node can never observe another node's lock. Nothing else stops one node
 # from reaching `eval $pytestCommand` below while another is still installing, and

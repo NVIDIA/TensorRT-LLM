@@ -10,6 +10,7 @@ l0_sanity_check:
     wildcards:
       gpu:
         - '*b100*'
+        - '*b200*'
         - '*h100*'
         - '*h200*'
         - '*l40s*'
@@ -41,6 +42,7 @@ l0_sanity_check:
     wildcards:
       gpu:
         - '*b100*'
+        - '*b200*'
         - '*h100*'
         - '*h200*'
         - '*l40s*'
