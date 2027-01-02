@@ -11127,6 +11127,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         input: torch.Tensor,
         weight: torch.Tensor,
         output: torch.Tensor,
+        use_m64_fallback: bool = False,
     ) -> None:
         if not is_sm_100f():
             raise ValueError(
@@ -11136,11 +11137,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         tuner = AutoTuner.get()
         runner = CuteDSLBf16BlackwellBmmFp8OutRunner()
         inputs = [input, weight, output]
+        fallback = (False, (64, 128), (1, 1)) if use_m64_fallback else None
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_bf16_bmm_fp8out_blackwell::gemm",
             [runner],
             runner.__class__.tuning_config,
             inputs,
+            fallback_tactic=fallback,
         )
         runner(inputs, tactic=best_tactic)
 
@@ -11149,6 +11152,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         mat_a: torch.Tensor,
         mat_b: torch.Tensor,
         output: torch.Tensor,
+        use_m64_fallback: bool = False,
     ) -> None:
         batch_size, m, k = mat_a.shape[0], mat_a.shape[1], mat_a.shape[2]
         n = mat_b.shape[1]
