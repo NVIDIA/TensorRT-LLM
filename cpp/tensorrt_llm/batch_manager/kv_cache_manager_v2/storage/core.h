@@ -491,6 +491,28 @@ public:
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
+
+    //! Base address and committed backing size of the host pool, for registration fences.
+    [[nodiscard]] MemAddress baseAddress() const noexcept
+    {
+        return mHostMem.address();
+    }
+
+    [[nodiscard]] size_t backingBytes() const noexcept
+    {
+        return mHostMem.size();
+    }
+
+    //! True iff [baseAddress, baseAddress + sizeBytes) is non-empty, overflow-free, and lies
+    //! within the current active logical extent [baseAddress, baseAddress + activeSlots * slotSize).
+    [[nodiscard]] bool containsRegistrationRange(
+        MemAddress baseAddress, size_t sizeBytes, SlotCount activeSlots) const noexcept;
+
+    //! Registration-only readiness fence for a range inside this pool's current active extent.
+    //! Rounds the range end up to the commit granularity so the whole committed tail covering
+    //! [baseAddress, baseAddress + sizeBytes) is physically backed before returning.
+    void waitRegistrationRangeUsable(MemAddress baseAddress, size_t sizeBytes, SlotCount activeSlots) const;
+
     SlotCount safeLiveShrinkSlots(SlotCount minNumSlots) override;
     void shrinkLive(SlotCount newNumSlots) override;
     void tryGrowSync(SlotCount newNumSlots) override;
@@ -821,6 +843,11 @@ public:
     // Each domain's backing is rounded up on its own, so the sum must be too or a quota
     // round trip through totalQuota() loses slots.
     [[nodiscard]] size_t roundedNumBytes(CacheTier medium) const override;
+
+    //! If [baseAddress, baseAddress + sizeBytes) lies inside one of this group's current hot-level
+    //! single-domain sparse HostSlotPools, waits until its backing memory is usable and returns true.
+    //! Returns false when this group is destroyed, localized, or has no matching sparse host pool.
+    [[nodiscard]] bool tryWaitSparseRegistrationRange(MemAddress baseAddress, size_t sizeBytes) const;
 
     [[nodiscard]] std::vector<HalfOpenRange<size_t>> mappedRanges(PoolIndex poolIdx) const
     {

@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -842,6 +843,95 @@ static std::optional<std::uint64_t> castOptionalIntAttr(nb::handle obj, char con
         return std::nullopt;
     }
     return nb::cast<std::uint64_t>(attr);
+}
+
+static size_t castPositiveRegistrationUint(nb::handle obj, char const* fieldName)
+{
+    if (PyBool_Check(obj.ptr()))
+    {
+        throw std::invalid_argument(
+            std::string("wait_for_sparse_registration: ") + fieldName + " must be a positive integer, not bool");
+    }
+    nb::object idx = nb::steal(PyNumber_Index(obj.ptr()));
+    if (!idx)
+    {
+        PyErr_Clear();
+        throw std::invalid_argument(
+            std::string("wait_for_sparse_registration: ") + fieldName + " must be a positive integer");
+    }
+    int overflow = 0;
+    long long const signedVal = PyLong_AsLongLongAndOverflow(idx.ptr(), &overflow);
+    if (overflow == -1 || (overflow == 0 && !PyErr_Occurred() && signedVal <= 0))
+    {
+        throw std::invalid_argument(std::string("wait_for_sparse_registration: ") + fieldName + " must be positive");
+    }
+    if (PyErr_Occurred())
+    {
+        PyErr_Clear();
+    }
+    unsigned long long const value = PyLong_AsUnsignedLongLong(idx.ptr());
+    if (PyErr_Occurred())
+    {
+        PyErr_Clear();
+        throw std::invalid_argument(
+            std::string("wait_for_sparse_registration: ") + fieldName + " exceeds uint64_t range");
+    }
+    if (value == 0 || value > std::numeric_limits<size_t>::max())
+    {
+        throw std::invalid_argument(std::string("wait_for_sparse_registration: ") + fieldName + " out of range");
+    }
+    return static_cast<size_t>(value);
+}
+
+static std::vector<std::pair<kv::MemAddress, size_t>> castSparseRegistrationRanges(nb::handle rangesObj)
+{
+    if (PyBytes_Check(rangesObj.ptr()) || PyByteArray_Check(rangesObj.ptr()) || PyMemoryView_Check(rangesObj.ptr())
+        || PyUnicode_Check(rangesObj.ptr()))
+    {
+        throw std::invalid_argument("wait_for_sparse_registration: ranges must be an iterable of (base, size) pairs");
+    }
+    nb::object iter = nb::steal(PyObject_GetIter(rangesObj.ptr()));
+    if (!iter)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError))
+        {
+            PyErr_Clear();
+            throw std::invalid_argument(
+                "wait_for_sparse_registration: ranges must be an iterable of (base, size) pairs");
+        }
+        throw nb::python_error();
+    }
+    std::vector<std::pair<kv::MemAddress, size_t>> ranges;
+    while (nb::object item = nb::steal(PyIter_Next(iter.ptr())))
+    {
+        PyObject* const itemPtr = item.ptr();
+        if (PyBytes_Check(itemPtr) || PyByteArray_Check(itemPtr) || PyMemoryView_Check(itemPtr)
+            || PyUnicode_Check(itemPtr) || !(PyTuple_Check(itemPtr) || PyList_Check(itemPtr)))
+        {
+            throw std::invalid_argument("wait_for_sparse_registration: each range must be a (base, size) pair");
+        }
+        Py_ssize_t const itemLen = PyTuple_Check(itemPtr) ? PyTuple_GET_SIZE(itemPtr) : PyList_GET_SIZE(itemPtr);
+        if (itemLen != 2)
+        {
+            throw std::invalid_argument("wait_for_sparse_registration: each range must contain exactly 2 elements");
+        }
+        nb::object const baseObj = nb::borrow<nb::object>(
+            PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 0) : PyList_GET_ITEM(itemPtr, 0));
+        nb::object const sizeObj = nb::borrow<nb::object>(
+            PyTuple_Check(itemPtr) ? PyTuple_GET_ITEM(itemPtr, 1) : PyList_GET_ITEM(itemPtr, 1));
+        auto const base = static_cast<kv::MemAddress>(castPositiveRegistrationUint(baseObj, "base_address"));
+        size_t const size = castPositiveRegistrationUint(sizeObj, "size_bytes");
+        if (size > std::numeric_limits<kv::MemAddress>::max() - base)
+        {
+            throw std::invalid_argument("wait_for_sparse_registration: base_address + size_bytes overflows address");
+        }
+        ranges.emplace_back(base, size);
+    }
+    if (PyErr_Occurred())
+    {
+        throw nb::python_error();
+    }
+    return ranges;
 }
 
 static kv::ReuseScope castReuseScope(nb::object reuseScope)
@@ -1903,6 +1993,95 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "The most entries one selection's cache may hold for its resolve to fit the current device's "
         "shared memory with the given probe width, and at most the entries the probe can name; 0 when no "
         "cache fits beside the row. Asks the device, so a CUDA context must be current.");
+    m.def("merge_verify_selections_smem_bytes", &kv::mergeVerifySelectionsSmemBytes, nb::arg("width"),
+        "Return dynamic shared memory bytes per CTA for mergeVerifySelectionsKernel.");
+    m.def("merge_verify_selections_smem_limit_bytes", &kv::mergeVerifySelectionsSmemLimitBytes,
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Return the current CUDA context's dynamic shared memory limit for mergeVerifySelectionsKernel.");
+    m.def(
+        "merge_verify_selections_cuda",
+        [](uintptr_t topkPtr, uintptr_t lengthsPtr, uintptr_t selectedPtr, uintptr_t unitsPtr, uintptr_t remapPtr,
+            int32_t batch, int32_t qLen, int32_t topkWidth, int32_t unitTokens, int64_t strideB, int64_t strideQ,
+            int64_t strideK, int64_t strideL, int64_t strideSB, int64_t strideSK, int64_t strideU, int64_t strideRB,
+            int64_t strideRQ, int64_t strideRK, uintptr_t streamPtr)
+        {
+            kv::MergeVerifySelectionsArgs args;
+            args.topk = reinterpret_cast<int32_t const*>(topkPtr);
+            args.lengths = reinterpret_cast<int32_t const*>(lengthsPtr);
+            args.selected = reinterpret_cast<int32_t*>(selectedPtr);
+            args.units = reinterpret_cast<int32_t*>(unitsPtr);
+            args.remap = reinterpret_cast<int32_t*>(remapPtr);
+            args.batch = batch;
+            args.qLen = qLen;
+            args.topkWidth = topkWidth;
+            args.unitTokens = unitTokens;
+            args.strideB = strideB;
+            args.strideQ = strideQ;
+            args.strideK = strideK;
+            args.strideL = strideL;
+            args.strideSB = strideSB;
+            args.strideSK = strideSK;
+            args.strideU = strideU;
+            args.strideRB = strideRB;
+            args.strideRQ = strideRQ;
+            args.strideRK = strideRK;
+            nb::gil_scoped_release release;
+            kv::launchMergeVerifySelections(args, reinterpret_cast<CUstream>(streamPtr));
+        },
+        nb::arg("topk_ptr"), nb::arg("lengths_ptr"), nb::arg("selected_ptr"), nb::arg("units_ptr"),
+        nb::arg("remap_ptr"), nb::arg("batch"), nb::arg("q_len"), nb::arg("topk_width"), nb::arg("unit_tokens"),
+        nb::arg("stride_b"), nb::arg("stride_q"), nb::arg("stride_k"), nb::arg("stride_l"), nb::arg("stride_sb"),
+        nb::arg("stride_sk"), nb::arg("stride_u"), nb::arg("stride_rb"), nb::arg("stride_rq"), nb::arg("stride_rk"),
+        nb::arg("stream") = 0, "Deduplicate speculative verify selections with shared-memory open addressing.");
+    m.def("merge_and_select_verify_history_smem_limit_bytes", &kv::mergeAndSelectVerifyHistorySmemLimitBytes,
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Return the current CUDA context's dynamic shared memory limit for mergeAndSelectVerifyHistoryKernel.");
+    m.def(
+        "merge_and_select_verify_history_cuda",
+        [](uintptr_t topkPtr, uintptr_t lengthsPtr, uintptr_t batchRowsPtr, uintptr_t activeCountPtr,
+            uintptr_t historyLengthsPtr, uintptr_t selectedHistoryPtr, uintptr_t unitsPtr, uintptr_t remapPtr,
+            int32_t batch, int32_t numRows, int32_t qLen, int32_t topkWidth, int32_t selectedWidth, int32_t unitTokens,
+            int64_t strideB, int64_t strideQ, int64_t strideK, int64_t strideL, int64_t strideBR, int64_t strideH,
+            int64_t strideSB, int64_t strideSK, int64_t strideU, int64_t strideRB, int64_t strideRQ, int64_t strideRK,
+            uintptr_t streamPtr)
+        {
+            kv::MergeAndSelectVerifyHistoryArgs args;
+            args.topk = reinterpret_cast<int32_t const*>(topkPtr);
+            args.lengths = reinterpret_cast<int32_t const*>(lengthsPtr);
+            args.batchRows = reinterpret_cast<int32_t const*>(batchRowsPtr);
+            args.activeCount = reinterpret_cast<int32_t const*>(activeCountPtr);
+            args.historyLengths = reinterpret_cast<int32_t const*>(historyLengthsPtr);
+            args.selectedHistory = reinterpret_cast<int32_t*>(selectedHistoryPtr);
+            args.units = reinterpret_cast<int32_t*>(unitsPtr);
+            args.remap = reinterpret_cast<int32_t*>(remapPtr);
+            args.batch = batch;
+            args.numRows = numRows;
+            args.qLen = qLen;
+            args.topkWidth = topkWidth;
+            args.selectedWidth = selectedWidth;
+            args.unitTokens = unitTokens;
+            args.strideB = strideB;
+            args.strideQ = strideQ;
+            args.strideK = strideK;
+            args.strideL = strideL;
+            args.strideBR = strideBR;
+            args.strideH = strideH;
+            args.strideSB = strideSB;
+            args.strideSK = strideSK;
+            args.strideU = strideU;
+            args.strideRB = strideRB;
+            args.strideRQ = strideRQ;
+            args.strideRK = strideRK;
+            nb::gil_scoped_release release;
+            kv::launchMergeAndSelectVerifyHistory(args, reinterpret_cast<CUstream>(streamPtr));
+        },
+        nb::arg("topk_ptr"), nb::arg("lengths_ptr"), nb::arg("batch_rows_ptr"), nb::arg("active_count_ptr"),
+        nb::arg("history_lengths_ptr"), nb::arg("selected_history_ptr"), nb::arg("units_ptr"), nb::arg("remap_ptr"),
+        nb::arg("batch"), nb::arg("num_rows"), nb::arg("q_len"), nb::arg("topk_width"), nb::arg("selected_width"),
+        nb::arg("unit_tokens"), nb::arg("stride_b"), nb::arg("stride_q"), nb::arg("stride_k"), nb::arg("stride_l"),
+        nb::arg("stride_br"), nb::arg("stride_h"), nb::arg("stride_sb"), nb::arg("stride_sk"), nb::arg("stride_u"),
+        nb::arg("stride_rb"), nb::arg("stride_rq"), nb::arg("stride_rk"), nb::arg("stream") = 0,
+        "Deduplicate verify selections and scatter history-masked unions into Batch rows.");
 
     nb::class_<kv::BufferConfig>(m, "BufferConfig")
         .def(nb::init<kv::DataRole, size_t, std::optional<int>, bool, int, int, std::optional<kv::ReusePolicy>, int>(),
@@ -3663,13 +3842,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "fetch_resolved_pages",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
-                DeviceArray3D const& out, nb::object stream)
+                DeviceArray3D const& out, nb::object stream, bool writeOutIndices)
             {
                 if (selected.shape(0) != out.shape(0))
                 {
                     throw std::invalid_argument("fetch_resolved_pages: selected and out must agree on the batch size");
                 }
-                if (static_cast<int>(selected.shape(0)) != self.maxBatchSize())
+                if (selected.shape(0) != static_cast<size_t>(self.maxBatchSize()) || selected.shape(1) > INT32_MAX)
                 {
                     throw std::invalid_argument(
                         "fetch_resolved_pages: selected must carry one row per batch row, not one per "
@@ -3690,13 +3869,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 auto* outPtr = out.data();
                 auto const width = static_cast<int>(selected.shape(1));
                 nb::gil_scoped_release rel;
-                self.fetchResolvedPages(buffers, selectedPtr, width, outPtr, handle);
+                self.fetchResolvedPages(buffers, selectedPtr, width, outPtr, handle, writeOutIndices);
             },
             nb::arg("buffers"), nb::arg("selected"), nb::arg("out").noconvert(), nb::arg("stream") = nb::none(),
-            "Copy one layer's share of a resolved selection into its cells, and write its indices.\n\n"
+            nb::arg("write_out_indices") = true,
+            "Copy one layer's share of a resolved selection into its cells, and optionally write its indices.\n\n"
             "The second half of fetch_sparse_pages. selected must be the array the matching "
             "resolve_sparse_selection read, since the indices written are those units'; out is as "
-            "fetch_sparse_pages describes it, for this layer's buffers alone.")
+            "fetch_sparse_pages describes it, for this layer's buffers alone. Pass "
+            "write_out_indices=False to copy cells without launching sparseOutIndexKernel.")
         .def(
             "flushed_history", [](kv::Batch const& self, int row) { return self.flushedHistory(kv::BatchRow{row}); },
             nb::arg("row"),
@@ -4295,6 +4476,19 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release release;
                 return self.poolGroupDescs().raw();
             })
+        .def(
+            "wait_for_sparse_registration",
+            [](kv::KvCacheManager const& self, nb::object rangesObj)
+            {
+                auto const ranges = castSparseRegistrationRanges(rangesObj);
+                nb::gil_scoped_release release;
+                self.waitForSparseRegistration(ranges);
+            },
+            nb::arg("ranges"),
+            "Wait until each hot-level sparse host (base_address, size_bytes) extent is committed and usable.\n\n"
+            "Releases the GIL, acquires the shared API lock, validates active single-domain state and "
+            "overflow-safe ownership in current hot-level sparse HostSlotPools, waits through the "
+            "commit-unit-rounded tail, and propagates fill exceptions verbatim.")
         .def(
             "host_drop_ring",
             [](kv::KvCacheManager& self, size_t ringBytes)

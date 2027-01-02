@@ -666,7 +666,9 @@ that set none of its own — silence is never shared.
 
 The call then splits in two. `resolveSparseSelection()` runs **once** per selection, and
 `fetchResolvedPages()` runs **per layer**, each copying the same misses into its own cells
-and writing its own index list. `fetchSparsePages()` remains as the fused form and serves a
+and writing its own index list (or skipping the index scatter with `writeOutIndices = false`
+when a follower layer derives its indices from the group leader by constant arena displacement).
+`fetchSparsePages()` remains as the fused form and serves a
 layer whose selection is its own; it rejects a shared one rather than mis-serving it, since
 a second resolve would count the first's admissions as hits, issue no copies, and leave the
 second layer's cells unfilled.

@@ -276,6 +276,13 @@ public:
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
 
+    //! Wait until each hot-level sparse host registration range is committed and usable.
+    //!
+    //! Checks that every `(base_address, size_bytes)` range lies inside an active hot-level
+    //! single-domain sparse HostSlotPool, waits through the commit-unit-rounded tail, and
+    //! propagates fill exceptions verbatim.
+    void waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const;
+
     // ---- Cold-page codec for external storage --------------------------------
     //
     // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as

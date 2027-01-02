@@ -1346,6 +1346,18 @@ TypedVec<PoolGroupIndex, PoolGroupDesc> KvCacheManager::poolGroupDescs() const
     return mStorage->poolGroupDescs();
 }
 
+void KvCacheManager::waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const
+{
+    auto const apiLock = lockShared();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown, "wait_for_sparse_registration: KV cache manager is shut down");
+    TLLM_CHECK_WITH_INFO(
+        mMemoryState == MemoryState::kActive, "wait_for_sparse_registration: cache memory is not active");
+    TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1,
+        "wait_for_sparse_registration requires a single locality domain (got %d)", numLocalityDomains());
+    mStorage->waitForSparseRegistration(ranges);
+}
+
 // ---- Cold-page codec for external storage ----------------------------------
 
 IKvCacheColdPageCodec& KvCacheManager::coldPageCodec() noexcept

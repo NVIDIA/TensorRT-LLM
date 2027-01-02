@@ -395,6 +395,13 @@ public:
     // addresses. Used to configure the cold-page codec and exposed through KvCacheManager.
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
 
+    //! Registration-only readiness fence for hot-level single-domain sparse HostSlotPools.
+    //!
+    //! Checks that each (base_address, size_bytes) range lies inside a current hot-level sparse
+    //! HostSlotPool extent (overflow-safe, Release-checked) and waits until the backing HostMem
+    //! is usable through the commit-unit-rounded tail, propagating fill exceptions verbatim.
+    void waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const;
+
     // Return the byte size of each pool in a pool group.
     // Precomputed at construction and returned by reference: slot sizes derive from the
     // immutable slot descriptors, so this needs no invalidation and allocates nothing. It is

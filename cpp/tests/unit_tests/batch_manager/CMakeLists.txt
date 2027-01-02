@@ -187,6 +187,30 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2SparseRegistrationTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2SparseRegistrationTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
+  kvCacheManagerV2SparseOffloadTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2SparseOffloadTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
   kvCacheManagerV2StagingBufferTest
   OWNER
   batch-manager

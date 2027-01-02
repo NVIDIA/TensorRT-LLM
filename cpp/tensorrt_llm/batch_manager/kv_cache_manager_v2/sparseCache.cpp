@@ -113,6 +113,11 @@ SparseCellArena::SparseCellArena(SparseCacheInit const& shape, int maxLeases)
         TLLM_CHECK_WITH_INFO((cellBytes == 0) == (buffers == 0),
             "SparseCellArena: a pool needs both a cell size and buffers drawing on it, or neither");
         TLLM_CHECK_WITH_INFO(buffers >= 0, "SparseCellArena: a pool cannot have a negative buffer count");
+        // Compact indices are int32 and span all leases and buffers in a pool.
+        // The over-read tail is never an addressable cache slot.
+        TLLM_CHECK_WITH_INFO(buffers <= INT32_MAX / maxLeases / shape.entriesPerSelection,
+            "SparseCellArena: expanded pool indices exceed int32");
+        TLLM_CHECK_WITH_INFO(cellBytes <= UINT32_MAX, "SparseCellArena: cell size exceeds the copy descriptor");
         TLLM_CHECK_WITH_INFO(
             cellBytes % unitsPerCell == 0, "SparseCellArena: a selection unit must contain a whole number of bytes");
     }

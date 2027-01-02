@@ -615,9 +615,111 @@ struct SparseHistoryPublishArgs
 //! Launch the history publish. One thread per row.
 void launchSparseHistoryPublish(SparseHistoryPublishArgs const& args, CUstream stream);
 
+//! Precomputed launch parameters for sparseResolveKernel on one life cycle shape.
+struct SparseResolveLaunchPlan
+{
+    int32_t tableSize = 0;
+    size_t sharedBytes = 0;
+    int threads = 0;
+};
+
+//! Validate a resolve shape, opt the current CUDA context into dynamic shared memory,
+//! and precompute the launch parameters for repeated launches on this context.
+[[nodiscard]] SparseResolveLaunchPlan prepareSparseResolveLaunch(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
+
 //! Launch the resolve. One CTA per row; enqueues and returns.
 //!
 //! Rejects shapes that are inconsistent or need more shared memory than the device allows.
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream);
+
+//! Launch a resolve with launch parameters prepared in the owning CUDA context during setup.
+void launchPreparedSparseResolve(SparseResolveArgs const& args, SparseResolveLaunchPlan const& plan, CUstream stream);
+
+//! Parameters for open-addressed shared-memory deduplication of speculative verify selections.
+//!
+//! Deduplicates `[batch, qLen, topkWidth]` into `[batch, qLen * topkWidth]` by keeping each
+//! valid unit ordinal at its earliest flat index and setting duplicates and invalid entries to -1.
+//! Writes the canonical flat index of each valid entry into `remap [batch, qLen, topkWidth]`.
+struct MergeVerifySelectionsArgs
+{
+    int32_t const* topk = nullptr;
+    int32_t const* lengths = nullptr;
+    int32_t* selected = nullptr;
+    int32_t* units = nullptr;
+    int32_t* remap = nullptr;
+
+    int32_t batch = 0;
+    int32_t qLen = 0;
+    int32_t topkWidth = 0;
+    int32_t unitTokens = 1;
+
+    int64_t strideB = 0;
+    int64_t strideQ = 0;
+    int64_t strideK = 0;
+    int64_t strideL = 1;
+    int64_t strideSB = 0;
+    int64_t strideSK = 0;
+    int64_t strideU = 1;
+    int64_t strideRB = 0;
+    int64_t strideRQ = 0;
+    int64_t strideRK = 0;
+};
+
+//! Return dynamic shared memory bytes per CTA for mergeVerifySelectionsKernel at `width = qLen * topkWidth`.
+[[nodiscard]] size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept;
+
+//! Return the current context's dynamic shared-memory limit for mergeVerifySelectionsKernel.
+[[nodiscard]] size_t mergeVerifySelectionsSmemLimitBytes();
+
+//! Launch mergeVerifySelectionsKernel with one CTA per request and PDL enabled.
+//! Call mergeVerifySelectionsSmemLimitBytes() or run outside graph capture first when the shape
+//! needs more than 48 KiB of dynamic shared memory during CUDA graph capture.
+void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream);
+
+//! Parameters for fused verify deduplication and Batch-row history-unit scatter.
+//!
+//! Deduplicates `[batch, qLen, topkWidth]` into `remap [batch, qLen, topkWidth]`, writes each
+//! live request's history-masked union (`0 <= val < min(maxUnits, historyUnits)`) into
+//! `selectedHistory[batchRow, :selectedWidth]`, and fills inactive rows and trailing slots with -1.
+struct MergeAndSelectVerifyHistoryArgs
+{
+    int32_t const* topk = nullptr;
+    int32_t const* lengths = nullptr;
+    int32_t const* batchRows = nullptr;
+    int32_t const* activeCount = nullptr;
+    int32_t const* historyLengths = nullptr;
+    int32_t* selectedHistory = nullptr;
+    int32_t* units = nullptr;
+    int32_t* remap = nullptr;
+
+    int32_t batch = 0;
+    int32_t numRows = 0;
+    int32_t qLen = 0;
+    int32_t topkWidth = 0;
+    int32_t selectedWidth = 0;
+    int32_t unitTokens = 1;
+
+    int64_t strideB = 0;
+    int64_t strideQ = 0;
+    int64_t strideK = 0;
+    int64_t strideL = 1;
+    int64_t strideBR = 1;
+    int64_t strideH = 1;
+    int64_t strideSB = 0;
+    int64_t strideSK = 0;
+    int64_t strideU = 1;
+    int64_t strideRB = 0;
+    int64_t strideRQ = 0;
+    int64_t strideRK = 0;
+};
+
+//! Return the current context's dynamic shared-memory limit for mergeAndSelectVerifyHistoryKernel.
+[[nodiscard]] size_t mergeAndSelectVerifyHistorySmemLimitBytes();
+
+//! Launch mergeAndSelectVerifyHistoryKernel with one CTA per Batch row and PDL enabled.
+//! Call mergeAndSelectVerifyHistorySmemLimitBytes() or run outside graph capture first when the
+//! shape needs more than 48 KiB of dynamic shared memory during CUDA graph capture.
+void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& args, CUstream stream);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

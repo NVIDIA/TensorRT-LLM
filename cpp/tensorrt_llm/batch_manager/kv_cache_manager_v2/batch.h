@@ -149,6 +149,10 @@ struct SparseStepScratch
     //! chunks reach kSparseCtaCopyMinChunkBytes calls for. Set with the descriptors; sizes
     //! the grids of the fetch and of the partial-prefix restore.
     bool fetchCopiesByCta = false;
+
+    //! Precomputed launch parameters for selection resolves and multi-unit write preparation.
+    SparseResolveLaunchPlan resolvePlan;
+    SparseResolveLaunchPlan writeResolvePlan;
 };
 
 //! Per-row watermarks, in tokens. Everything a step needs about how far a request has got
@@ -571,13 +575,14 @@ public:
     void resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 
-    //! Copy one layer's share of a resolved selection into its cells, and write its indices.
+    //! Copy one layer's share of a resolved selection into its cells, and optionally write its indices.
     //!
     //! The second half of fetchSparsePages. `selected` must be the array the matching
     //! resolveSparseSelection() read, since the indices written are those units'; `out` is
-    //! as fetchSparsePages describes it, for this layer's buffers alone.
+    //! as fetchSparsePages describes it, for this layer's buffers alone. Pass
+    //! `writeOutIndices = false` to copy cells without launching sparseOutIndexKernel.
     void fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-        int32_t* out, std::optional<CUstream> stream = std::nullopt);
+        int32_t* out, std::optional<CUstream> stream = std::nullopt, bool writeOutIndices = true);
 
     //! Give every in-flight unit of each request a cell, and report where to write it.
     //!

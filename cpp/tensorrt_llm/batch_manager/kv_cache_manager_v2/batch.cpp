@@ -39,6 +39,9 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+static_assert(sizeof(IndexTableDesc) == 64 && sizeof(SparseCopyDesc) == 64 && sizeof(SparseHitMiss) == 24,
+    "Device descriptor and counter sizes changed; update memory estimator constants");
+
 namespace
 {
 
@@ -204,6 +207,15 @@ void Batch::_allocateCopyDesc()
         scratch.numBuffers = static_cast<int32_t>(plan.size());
         offset[static_cast<size_t>(lcId.value())] = host.size();
 
+        auto const entries = _sparseArena(lcId).shape().entriesPerSelection;
+        bool const wideProbe = mManager->_sparseCacheShape(lcId).wideProbe;
+        scratch.resolvePlan
+            = prepareSparseResolveLaunch(entries, scratch.selectionWidth, scratch.maxInFlightUnits, wideProbe);
+        if (scratch.maxInFlightUnits > 1)
+        {
+            scratch.writeResolvePlan = prepareSparseResolveLaunch(entries, 0, scratch.maxInFlightUnits, wideProbe);
+        }
+
         for (auto const& run : runs)
         {
             // A fetch copies such a pool's units a CTA each, so its grid needs a CTA for
@@ -339,7 +351,10 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     // budget can carry across a watermark. The fetch's is the life cycle's, not the
     // selection's: every layer of the selection just resolved reads it, and the next
     // resolve of any selection here overwrites it.
-    scratch.fetchWork.capacity = static_cast<int32_t>(rows) * width;
+    int64_t const fetchCap = static_cast<int64_t>(mMaxBatchSize) * width;
+    TLLM_CHECK_WITH_INFO(
+        fetchCap > 0 && fetchCap <= INT32_MAX, "Batch sparse fetch work list capacity exceeds int32 range");
+    scratch.fetchWork.capacity = static_cast<int32_t>(fetchCap);
     scratch.fetchWork.numLists = 1;
     scratch.restoreWork.capacity = mManager->sparseCacheIncludesPartialUnits(lcId) ? mMaxBatchSize : 0;
     scratch.restoreWork.numLists = 1;
@@ -2165,7 +2180,14 @@ void Batch::prepareSparseWriteIndices(
     {
         resolve.work = scratch.restoreWork;
     }
-    launchSparseResolve(resolve, stream);
+    if (scratch.maxInFlightUnits > 1)
+    {
+        launchPreparedSparseResolve(resolve, scratch.writeResolvePlan, stream);
+    }
+    else
+    {
+        launchSparseResolve(resolve, stream);
+    }
 
     if (resolve.includePartialUnits)
     {
@@ -2383,7 +2405,7 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.hitMiss = scratch.hitMiss;
     resolve.peakUse = scratch.peakUse;
     _clearRepeatedFetchCount(lcId, span.selectionSlot, stream);
-    launchSparseResolve(resolve, stream);
+    launchPreparedSparseResolve(resolve, scratch.resolvePlan, stream);
 }
 
 void Batch::_clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlot, CUstream stream)
@@ -2420,12 +2442,12 @@ void Batch::_clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlo
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-    int32_t* out, std::optional<CUstream> streamOpt)
+    int32_t* out, std::optional<CUstream> streamOpt, bool writeOutIndices)
 {
     TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     CUstream const stream = streamOpt.value_or(cudaStream());
-    TLLM_CHECK_WITH_INFO(
-        selected != nullptr && out != nullptr, "fetchResolvedPages: selected and out must be device pointers");
+    TLLM_CHECK_WITH_INFO(selected != nullptr && (!writeOutIndices || out != nullptr),
+        "fetchResolvedPages: selected must be a device pointer, and out must be provided when writeOutIndices is true");
 
     auto const span = mManager->_sparseLayerSpan(buffers, "fetchResolvedPages");
     LifeCycleId const lcId = span.lifeCycle;
@@ -2464,6 +2486,11 @@ void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t con
     copy.work = layerWork;
     copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount(), scratch.fetchCopiesByCta);
     launchSparseUnitCopy(copy, stream);
+
+    if (!writeOutIndices)
+    {
+        return;
+    }
 
     // The index table the attention kernel reads is derived from the resolve's slots alone:
     // it neither reads a cell nor waits for one to be filled. The copy releases its launch
