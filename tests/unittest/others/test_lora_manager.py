@@ -31,7 +31,11 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
-from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader, get_all_hf_lora_weights
+from tensorrt_llm._torch.peft.lora.loaders import (
+    HfLoraLoader,
+    get_all_hf_lora_weights,
+    get_hf_lora_alphas,
+)
 from tensorrt_llm._torch.peft.lora.manager import (
     LoraManager,
     load_torch_hf_lora,
@@ -146,6 +150,47 @@ def _create_dummy_hf_moe_lora_adapter(
         )
 
     save_file(weights, str(adapter_dir / "adapter_model.safetensors"))
+
+
+def _update_adapter_config(adapter_dir: Path, **updates) -> None:
+    config_path = adapter_dir / "adapter_config.json"
+    config = json.loads(config_path.read_text())
+    config.update(updates)
+    config_path.write_text(json.dumps(config))
+
+
+def _load_output_scales(
+    adapter_dir: Path,
+    model_config: MockModelConfig,
+    native_fp8: bool = False,
+    num_experts: int = 1,
+) -> dict[tuple[int, str], list[float]]:
+    """Load an adapter of all-ones weights on CPU and return the scales of each output matrix."""
+    manager = LoraManager(
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        model_config=model_config,
+        cpp_peft_cache_manager=MagicMock(),
+    )
+    with (
+        patch.object(torch.Tensor, "cuda", lambda tensor: tensor),
+        patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+        patch(
+            "tensorrt_llm._torch.peft.lora.manager.supports_native_fp8_lora",
+            return_value=native_fp8,
+        ),
+    ):
+        manager.load_from_hf([str(adapter_dir)], model_config, uids=["adapter"])
+
+    module_names = {module_id: name for name, module_id in manager.LORA_MODULE_IDS.items()}
+    scales = {}
+    for (module_id, layer_idx, rank, _), weights in zip(
+        manager.cpp_lora_config["adapter"].tolist(), manager.cpp_lora_weights["adapter"]
+    ):
+        outputs = weights[num_experts * rank * model_config.hidden_size :].float()
+        scales[layer_idx, module_names[module_id]] = [
+            expert_outputs.unique().item() for expert_outputs in outputs.chunk(num_experts)
+        ]
+    return scales
 
 
 @pytest.mark.cpu_only
@@ -278,6 +323,71 @@ def test_dora_rejection_preserves_earlier_adapters(tmp_path: Path, use_dora: boo
     assert not manager.lora_weights
     if not use_dora:
         assert manager.uid_to_low_ranks("good") == {0: {"attn_q": 8, "attn_k": 8, "attn_v": 8}}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_rslora", [False, True], ids=["lora", "rslora"])
+def test_alpha_pattern_overrides_lora_alpha(tmp_path: Path, use_rslora: bool) -> None:
+    """The first matching pattern sets the alpha; other modules use lora_alpha."""
+    rank = 4
+    _create_dummy_hf_lora_adapter(tmp_path, rank=rank, lora_alpha=8, weight_value=1.0)
+    _update_adapter_config(
+        tmp_path,
+        use_rslora=use_rslora,
+        alpha_pattern={r"^model\.layers\.1\.self_attn\.q_proj": 4, "q_proj": 16},
+    )
+
+    scales = _load_output_scales(tmp_path, MockModelConfig())
+
+    expected_alphas = {
+        (0, "attn_q"): 16,
+        (0, "attn_k"): 8,
+        (0, "attn_v"): 8,
+        (1, "attn_q"): 4,
+        (1, "attn_k"): 8,
+        (1, "attn_v"): 8,
+    }
+    divisor = rank**0.5 if use_rslora else rank
+    assert scales == {key: [alpha / divisor] for key, alpha in expected_alphas.items()}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "alpha_pattern,expected_alpha",
+    [
+        pytest.param({"self_attn.q_proj": 4, "q_proj": 16}, 4, id="specific-first"),
+        pytest.param({"q_proj": 16, "self_attn.q_proj": 4}, 16, id="general-first"),
+    ],
+)
+def test_alpha_pattern_order_sets_precedence(
+    alpha_pattern: dict[str, int], expected_alpha: int
+) -> None:
+    """The first matching pattern applies, also when a later pattern is more specific."""
+    key = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"
+    adapter_config = {"lora_alpha": 8, "alpha_pattern": alpha_pattern}
+    assert get_hf_lora_alphas(adapter_config, [key]) == {key: expected_alpha}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn], ids=["fp16", "fp8"])
+def test_alpha_pattern_applies_per_expert(tmp_path: Path, dtype: torch.dtype) -> None:
+    """Experts of one stacked MoE module can have different alphas."""
+    _create_dummy_hf_moe_lora_adapter(tmp_path, dtype=dtype)
+    weights_path = tmp_path / "adapter_model.safetensors"
+    weights = {key: torch.ones_like(w) for key, w in load_file(str(weights_path)).items()}
+    save_file(weights, str(weights_path))
+    _update_adapter_config(tmp_path, alpha_pattern={r"experts\.1\.gate_proj": 32})
+    model_config = MockModelConfig(
+        lora_target_modules=["moe_h_to_4h"],
+        trtllm_modules_to_hf_modules={"moe_h_to_4h": "mlp.experts.gate_proj"},
+    )
+
+    scales = _load_output_scales(
+        tmp_path, model_config, native_fp8=dtype == torch.float8_e4m3fn, num_experts=2
+    )
+
+    # The adapter has lora_alpha == r == 16.
+    assert scales == {(0, "moe_h_to_4h"): [1.0, 2.0]}
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

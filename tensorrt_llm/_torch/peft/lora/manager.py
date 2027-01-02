@@ -43,7 +43,9 @@ from .loaders import (
     find_nemo_files,
     get_all_hf_lora_weights,
     get_all_nemo_lora_weights,
+    get_hf_lora_alphas,
     invert_module_mapping,
+    iterate_hf_lora,
     unpack_nemo_weights,
 )
 from .ownership import DecoderLoraOwner
@@ -688,11 +690,21 @@ class LoraManager(object):
             if lora_model is None:
                 raise ValueError(f"Failed to load adapter_model from {model_dir}")
             lora_model = preprocess_lora_weights(lora_model, model_config)
+            owner = getattr(model_config, "owner", DecoderLoraOwner())
             all_weights = get_all_hf_lora_weights(
                 lora_model,
                 hf_modules,
                 component,
-                owner=getattr(model_config, "owner", DecoderLoraOwner()),
+                owner=owner,
+                hf_modules_to_trtllm_modules=hf_modules_to_trtllm_modules,
+            )
+            # The alphas have the same nested layout as all_weights.
+            all_alphas = iterate_hf_lora(
+                lambda *_: None,
+                get_hf_lora_alphas(hf_config, lora_model),
+                hf_modules,
+                component,
+                owner=owner,
                 hf_modules_to_trtllm_modules=hf_modules_to_trtllm_modules,
             )
             rank = int(hf_config["r"])
@@ -825,10 +837,16 @@ class LoraManager(object):
                     t_in = t_in.cuda().contiguous()
                     t_out = t_out.cuda().contiguous()
 
-                    if rs_lora:
-                        scale = float(hf_config["lora_alpha"]) / np.sqrt(effective_rank)
+                    module_alphas = all_alphas[layer_idx][hf_module]
+                    if has_expert_indices:
+                        # One alpha for each expert, broadcast over the stacked output matrices.
+                        alpha = torch.tensor(
+                            [module_alphas[expert_idx]["out"] for expert_idx in expert_indices],
+                            device=t_out.device,
+                        ).view(-1, 1, 1)
                     else:
-                        scale = float(hf_config["lora_alpha"]) / effective_rank
+                        alpha = module_alphas["out"]
+                    scale = alpha / (np.sqrt(effective_rank) if rs_lora else effective_rank)
 
                     if use_fp8_kernel:
                         # Keep weights in FP8 for the native SM90/SM100 kernel.
@@ -836,6 +854,7 @@ class LoraManager(object):
                         fp8_max = torch.finfo(t_out.dtype).max
                         t_out = (
                             (t_out.to(torch.bfloat16) * scale)
+                            .to(torch.bfloat16)
                             .clamp(-fp8_max, fp8_max)
                             .to(t_out.dtype)
                         )
@@ -843,7 +862,7 @@ class LoraManager(object):
                         # Other architectures require the model compute dtype.
                         t_in = t_in.to(model_dtype)
                         t_out = t_out.to(model_dtype)
-                        t_out = t_out * scale
+                        t_out = (t_out * scale).to(model_dtype)
 
                     uid_to_low_ranks[layer_idx][lora_module] = effective_rank
                     if self._retain_device_tensors:
