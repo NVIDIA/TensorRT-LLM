@@ -11,7 +11,9 @@ import importlib
 import importlib.util
 import inspect
 import re
+import shlex
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
@@ -28,23 +30,7 @@ _MODELS_REL = _V2_REL / "models"
 _UNIT_ROOT_REL = Path("tests/unittest/_torch/visual_gen/modeling_v2")
 _UNIT_MODELS_REL = _UNIT_ROOT_REL / "models"
 _TEST_DB_REL = Path("tests/integration/test_lists/test-db")
-_GPU_TEST_SUBDIRS = frozenset({"ops", "kernels", "multi_gpu"})
-_GPU_SKIP_TOKENS = (
-    "cuda",
-    "gpu",
-    "get_sm_version",
-    "device_capability",
-    "device_count",
-    "sm100",
-    "sm103",
-    "sm107",
-    "sm120",
-    "blackwell",
-    "hopper",
-)
-_CERTIFIED_CELLS_RE = re.compile(
-    r"certified_cells\(\s*[\w.]+,\s*\w*(?:TARGET_CELLS|target_cells)\s*\)"
-)
+_OP_WRAPPER_BASES = frozenset({"OpWrapper", "AttentionOpWrapper"})
 
 _VG_PACKAGE = "tensorrt_llm._torch.visual_gen"
 _V2_PACKAGE = f"{_VG_PACKAGE}.modeling_v2"
@@ -620,23 +606,240 @@ def test_routed_targets_have_mirrored_unit_test_directories() -> None:
     assert not missing, "\n".join(missing)
 
 
+@dataclass(frozen=True)
+class _UnitTestNode:
+    node_id: str
+    marks: frozenset[str]
+    keywords: frozenset[str]
+    dynamic_id_patterns: tuple[re.Pattern[str], ...]
+
+
 def _at_or_under(path: str, where: str) -> bool:
     where = where.rstrip("/")
     return path == where or path.startswith(where + "/")
 
 
-def _test_db_runs(entry: str, path: str) -> bool:
-    where, *options = entry.split()
-    if not _at_or_under(path, where.split("::")[0]):
-        return False
-    for token in options:
-        if token.startswith("--ignore=") and _at_or_under(path, token[len("--ignore=") :]):
-            return False
-        if token.startswith("--ignore-glob=") and fnmatch.fnmatch(
-            path, token[len("--ignore-glob=") :]
+def _extract_pytest_marks(node: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute):
+            owner = sub.value
+            if (isinstance(owner, ast.Attribute) and owner.attr == "mark") or (
+                isinstance(owner, ast.Name) and owner.id == "mark"
+            ):
+                found.add(sub.attr)
+    return found
+
+
+def _extract_param_keywords(decorators: list[ast.expr]) -> tuple[set[str], list[re.Pattern[str]]]:
+    kws: set[str] = set()
+    patterns: list[re.Pattern[str]] = []
+    for dec in decorators:
+        if not isinstance(dec, ast.Call):
+            continue
+        func = dec.func
+        is_param = isinstance(func, ast.Attribute) and func.attr == "parametrize"
+        if not is_param:
+            continue
+        argvalues = dec.args[1] if len(dec.args) >= 2 else None
+        for kw in dec.keywords:
+            if kw.arg == "argvalues":
+                argvalues = kw.value
+            elif kw.arg == "ids":
+                for sub in ast.walk(kw.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, (str, int)):
+                        kws.add(str(sub.value).lower())
+                    elif isinstance(sub, ast.JoinedStr):
+                        parts: list[str] = []
+                        for val in sub.values:
+                            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                                parts.append(re.escape(val.value))
+                                if val.value:
+                                    kws.add(val.value.lower())
+                            else:
+                                parts.append(r"[A-Za-z0-9_.]+")
+                        if parts:
+                            joined = "".join(parts)
+                            patterns.append(re.compile(joined, re.IGNORECASE))
+                            for seg in joined.split(re.escape("-")):
+                                if seg and seg != r"[A-Za-z0-9_.]+":
+                                    patterns.append(re.compile(seg, re.IGNORECASE))
+        if argvalues is not None:
+            for sub in ast.walk(argvalues):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, (str, int, bool)):
+                    kws.add(str(sub.value).lower())
+    return kws, patterns
+
+
+def _collect_unit_test_nodes(path: Path, rel: str) -> list[_UnitTestNode]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    mod_marks: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "pytestmark":
+                    mod_marks |= _extract_pytest_marks(node.value)
+    base_kws = {rel.lower(), path.stem.lower()}
+    nodes: list[_UnitTestNode] = []
+
+    def add_fn(
+        node_id: str, extra_kws: set[str], decorators: list[ast.expr], inherited_marks: set[str]
+    ) -> None:
+        marks = set(inherited_marks)
+        for dec in decorators:
+            marks |= _extract_pytest_marks(dec)
+        param_kws, patterns = _extract_param_keywords(decorators)
+        kws = base_kws | extra_kws | {m.lower() for m in marks} | param_kws
+        nodes.append(_UnitTestNode(node_id, frozenset(marks), frozenset(kws), tuple(patterns)))
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+            "test_"
         ):
+            add_fn(node.name, {node.name.lower()}, node.decorator_list, mod_marks)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            cls_marks = set(mod_marks)
+            for dec in node.decorator_list:
+                cls_marks |= _extract_pytest_marks(dec)
+            for item in node.body:
+                if isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and item.name.startswith("test_"):
+                    nid = f"{node.name}::{item.name}"
+                    add_fn(
+                        nid,
+                        {node.name.lower(), item.name.lower(), nid.lower()},
+                        [*node.decorator_list, *item.decorator_list],
+                        cls_marks,
+                    )
+    return nodes
+
+
+def _eval_pytest_expr(expr: str, match_token) -> bool:
+    tokens = re.findall(r"\(|\)|[^\s()]+", expr)
+    if not tokens:
+        return True
+    pos = 0
+
+    def parse_or() -> bool:
+        nonlocal pos
+        val = parse_and()
+        while pos < len(tokens) and tokens[pos] == "or":
+            pos += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal pos
+        val = parse_not()
+        while pos < len(tokens) and tokens[pos] == "and":
+            pos += 1
+            rhs = parse_not()
+            val = val and rhs
+        return val
+
+    def parse_not() -> bool:
+        nonlocal pos
+        if pos < len(tokens) and tokens[pos] == "not":
+            pos += 1
+            return not parse_not()
+        if pos < len(tokens) and tokens[pos] == "(":
+            pos += 1
+            val = parse_or()
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            return val
+        if pos < len(tokens):
+            tok = tokens[pos]
+            pos += 1
+            return match_token(tok)
+        return False
+
+    return parse_or()
+
+
+def _k_token_matches(tok: str, node: _UnitTestNode) -> bool:
+    low = tok.lower()
+    if "[" in low and low.endswith("]"):
+        prefix, bracket = low.split("[", 1)
+        bracket_parts = [p for p in bracket[:-1].split("-") if p]
+        if prefix and not any(prefix in kw for kw in node.keywords):
             return False
-    return True
+        return all(
+            any(part in kw for kw in node.keywords)
+            or any(pat.fullmatch(part) for pat in node.dynamic_id_patterns)
+            for part in bracket_parts
+        )
+    if any(low in kw for kw in node.keywords):
+        return True
+    return any(pat.fullmatch(tok) for pat in node.dynamic_id_patterns)
+
+
+def _selected_test_nodes(
+    entry: str, rel: str, nodes: list[_UnitTestNode], *, stage_is_cpu: bool
+) -> set[str]:
+    first = entry.split(None, 1)
+    if not first or not _at_or_under(rel, first[0].split("::", 1)[0]):
+        return set()
+    parts = shlex.split(entry)
+    target_path, *sel_parts = parts[0].split("::")
+    if sel_parts:
+        if rel != target_path:
+            return set()
+    elif not _at_or_under(rel, target_path):
+        return set()
+
+    k_exprs: list[str] = []
+    m_exprs: list[str] = []
+    idx = 1
+    while idx < len(parts):
+        tok = parts[idx]
+        if tok.startswith("--ignore="):
+            if _at_or_under(rel, tok[len("--ignore=") :]):
+                return set()
+        elif tok == "--ignore" and idx + 1 < len(parts):
+            idx += 1
+            if _at_or_under(rel, parts[idx]):
+                return set()
+        elif tok.startswith("--ignore-glob="):
+            if fnmatch.fnmatch(rel, tok[len("--ignore-glob=") :]):
+                return set()
+        elif tok == "--ignore-glob" and idx + 1 < len(parts):
+            idx += 1
+            if fnmatch.fnmatch(rel, parts[idx]):
+                return set()
+        elif tok == "-k" and idx + 1 < len(parts):
+            idx += 1
+            k_exprs.append(parts[idx])
+        elif tok.startswith("-k="):
+            k_exprs.append(tok[3:])
+        elif tok == "-m" and idx + 1 < len(parts):
+            idx += 1
+            m_exprs.append(parts[idx])
+        elif tok.startswith("-m="):
+            m_exprs.append(tok[3:])
+        idx += 1
+
+    sel_node = "::".join(sel_parts) if sel_parts else None
+    base_sel = sel_node.split("[", 1)[0] if sel_node else None
+    selected: set[str] = set()
+    for node in nodes:
+        if base_sel is not None:
+            if node.node_id != base_sel and not node.node_id.startswith(base_sel + "::"):
+                continue
+        if stage_is_cpu and "cpu_only" not in node.marks:
+            continue
+        if not stage_is_cpu and "cpu_only" in node.marks:
+            continue
+        if any(not _eval_pytest_expr(m, lambda t, ms=node.marks: t in ms) for m in m_exprs):
+            continue
+        if any(
+            not _eval_pytest_expr(k, lambda t, nd=node: _k_token_matches(t, nd)) for k in k_exprs
+        ):
+            continue
+        selected.add(node.node_id)
+    return selected
 
 
 def _load_test_db_entries(test_db_dir: Path) -> tuple[list[str], list[str]]:
@@ -644,29 +847,10 @@ def _load_test_db_entries(test_db_dir: Path) -> tuple[list[str], list[str]]:
     gpu_entries: list[str] = []
     for yml in sorted(test_db_dir.glob("*.yml")):
         target = cpu_entries if "cpu" in yml.stem else gpu_entries
-        for blocks in (yaml.safe_load(yml.read_text()) or {}).values():
+        for blocks in (yaml.safe_load(yml.read_text(encoding="utf-8")) or {}).values():
             if isinstance(blocks, list):
                 target.extend(test for block in blocks for test in (block.get("tests") or []))
     return cpu_entries, gpu_entries
-
-
-def _is_gpu_unit_test(path: Path, unit_root: Path) -> bool:
-    rel = path.relative_to(unit_root)
-    if any(part in _GPU_TEST_SUBDIRS for part in rel.parts):
-        return True
-    tree = ast.parse(path.read_text(), filename=str(path))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        attr = (
-            fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
-        )
-        if attr in ("skipif", "skip"):
-            call_text = ast.unparse(node).lower()
-            if any(tok in call_text for tok in _GPU_SKIP_TOKENS):
-                return True
-    return False
 
 
 def _find_test_db_registration_gaps(repo: Path = _REPO) -> list[str]:
@@ -676,31 +860,204 @@ def _find_test_db_registration_gaps(repo: Path = _REPO) -> list[str]:
     violations: list[str] = []
     for test_file in sorted(unit_root.rglob("test_*.py")):
         rel = str(test_file.relative_to(tests_root))
-        in_cpu = any(_test_db_runs(entry, rel) for entry in cpu_entries)
-        in_gpu = any(_test_db_runs(entry, rel) for entry in gpu_entries)
-        if not (in_cpu or in_gpu):
-            violations.append(f"{rel}: missing from tests/integration/test_lists/test-db/*.yml")
-        elif _is_gpu_unit_test(test_file, unit_root) and not in_gpu:
-            violations.append(
-                f"{rel}: GPU unit test is registered only in CPU test lists; add it to a GPU test-db"
-            )
+        nodes = _collect_unit_test_nodes(test_file, rel)
+        cpu_selected = set().union(
+            *(_selected_test_nodes(entry, rel, nodes, stage_is_cpu=True) for entry in cpu_entries)
+        )
+        gpu_selected = set().union(
+            *(_selected_test_nodes(entry, rel, nodes, stage_is_cpu=False) for entry in gpu_entries)
+        )
+        for node in nodes:
+            if "cpu_only" in node.marks and node.node_id not in cpu_selected:
+                violations.append(
+                    f"{rel}::{node.node_id}: cpu_only test is not selected by any CPU test-db entry"
+                )
+            elif "cpu_only" not in node.marks and node.node_id not in gpu_selected:
+                violations.append(
+                    f"{rel}::{node.node_id}: non-cpu_only test is not selected by any GPU test-db entry"
+                )
     return violations
 
 
-def _source_drives_cells(src: str) -> bool:
-    if _CERTIFIED_CELLS_RE.search(src):
-        return True
-    if ".CELLS" not in src:
-        return False
-    tree = ast.parse(src)
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+def _resolve_entry_aliases(tree: ast.Module, full_mod: str, stem: str) -> tuple[set[str], set[str]]:
+    mod_aliases: set[str] = set()
+    direct_aliases: set[str] = set()
+    parent_mod = full_mod.rsplit(".", 1)[0] if "." in full_mod else ""
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "CELLS":
-            cur: ast.AST = node
-            while cur in parents and not isinstance(cur, ast.stmt):
-                cur = parents[cur]
-            if not isinstance(cur, ast.Assert):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in (full_mod, stem):
+                    mod_aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod in (full_mod, stem):
+                for alias in node.names:
+                    if alias.name != "*":
+                        direct_aliases.add(alias.asname or alias.name)
+            elif mod and mod == parent_mod:
+                for alias in node.names:
+                    if alias.name == stem:
+                        mod_aliases.add(alias.asname or alias.name)
+    return mod_aliases, direct_aliases
+
+
+def _expr_matches_entry(expr: ast.AST, mod_aliases: set[str], direct_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in direct_aliases
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in mod_aliases
+    )
+
+
+def _expand_local_aliases(
+    scope: ast.AST, mod_aliases: set[str], base_aliases: set[str]
+) -> set[str]:
+    aliases = set(base_aliases)
+    for node in ast.walk(scope):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and any(_expr_matches_entry(sub, mod_aliases, aliases) for sub in ast.walk(node.value))
+        ):
+            aliases.add(node.targets[0].id)
+    return aliases
+
+
+def _tree_drives_entry_cells(tree: ast.Module, full_mod: str, stem: str) -> bool:
+    mod_aliases, direct_aliases = _resolve_entry_aliases(tree, full_mod, stem)
+    if not mod_aliases and not direct_aliases:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            fn_name = (
+                fn.attr
+                if isinstance(fn, ast.Attribute)
+                else fn.id
+                if isinstance(fn, ast.Name)
+                else ""
+            )
+            if (
+                fn_name == "certified_cells"
+                and node.args
+                and _expr_matches_entry(node.args[0], mod_aliases, direct_aliases)
+            ):
                 return True
+
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    test_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                test_fns.append(node)
+            else:
+                helpers[node.name] = node
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            for item in node.body:
+                if isinstance(
+                    item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and item.name.startswith("test_"):
+                    test_fns.append(item)
+
+    cells_helpers = {
+        name
+        for name, fn in helpers.items()
+        if any(
+            isinstance(sub, ast.Attribute)
+            and sub.attr == "CELLS"
+            and _expr_matches_entry(sub.value, mod_aliases, direct_aliases)
+            for sub in ast.walk(fn)
+        )
+    }
+
+    def drives_cells(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for dec in fn.decorator_list:
+            for sub in ast.walk(dec):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and sub.attr == "CELLS"
+                    and _expr_matches_entry(sub.value, mod_aliases, direct_aliases)
+                ):
+                    return True
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id in cells_helpers
+                ):
+                    return True
+        visited: set[str] = set()
+        stack: list[ast.AST] = [fn]
+        while stack:
+            cur = stack.pop()
+            for sub in ast.walk(cur):
+                if isinstance(sub, (ast.For, ast.comprehension)):
+                    if any(
+                        isinstance(it, ast.Attribute)
+                        and it.attr == "CELLS"
+                        and _expr_matches_entry(it.value, mod_aliases, direct_aliases)
+                        for it in ast.walk(sub.iter)
+                    ):
+                        return True
+                if isinstance(sub, ast.Call):
+                    for ref in (sub.func, *sub.args):
+                        if (
+                            isinstance(ref, ast.Name)
+                            and ref.id in helpers
+                            and ref.id not in visited
+                        ):
+                            visited.add(ref.id)
+                            stack.append(helpers[ref.id])
+        return False
+
+    def calls_op_and_reference(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+        visited: set[str] = set()
+        queue: list[tuple[ast.AST, set[str]]] = [(fn, direct_aliases)]
+        called_op = False
+        called_ref = False
+        while queue:
+            scope, seed_aliases = queue.pop()
+            aliases = _expand_local_aliases(scope, mod_aliases, seed_aliases)
+            for sub in ast.walk(scope):
+                if not isinstance(sub, ast.Call):
+                    continue
+                if _expr_matches_entry(sub.func, mod_aliases, aliases):
+                    called_op = True
+                if isinstance(sub.func, ast.Attribute) and sub.func.attr == "reference":
+                    if _expr_matches_entry(sub.func.value, mod_aliases, aliases):
+                        called_ref = True
+                for ref in (sub.func, *sub.args, *(kw.value for kw in sub.keywords)):
+                    if isinstance(ref, ast.Name) and ref.id in helpers and ref.id not in visited:
+                        visited.add(ref.id)
+                        callee = helpers[ref.id]
+                        extra: set[str] = set()
+                        param_names = [a.arg for a in callee.args.args]
+                        for arg_idx, arg in enumerate(sub.args):
+                            if arg_idx < len(param_names) and _expr_matches_entry(
+                                arg, mod_aliases, aliases
+                            ):
+                                extra.add(param_names[arg_idx])
+                        queue.append((callee, direct_aliases | extra))
+        return called_op, called_ref
+
+    file_aliases = _expand_local_aliases(tree, mod_aliases, direct_aliases)
+    file_calls_reference = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "reference"
+        and _expr_matches_entry(node.func.value, mod_aliases, file_aliases)
+        for node in ast.walk(tree)
+    )
+
+    for fn in test_fns:
+        if not drives_cells(fn):
+            continue
+        called_op, called_ref = calls_op_and_reference(fn)
+        if called_op and (called_ref or file_calls_reference):
+            return True
     return False
 
 
@@ -718,35 +1075,34 @@ def _owning_unit_test_files(entry: Path, v2_root: Path, unit_root: Path) -> list
 def _find_undriven_cells_entries(repo: Path = _REPO) -> list[str]:
     v2_root = repo / _V2_REL
     unit_root = repo / _UNIT_ROOT_REL
-    test_src_cache: dict[Path, tuple[str, bool]] = {}
+    test_tree_cache: dict[Path, ast.Module] = {}
     undriven: list[str] = []
     for entry in sorted(v2_root.rglob("*.py")):
         if entry.name == "__init__.py" or "__pycache__" in entry.parts:
             continue
-        src = entry.read_text()
+        src = entry.read_text(encoding="utf-8")
         if "OpWrapper" not in src or "Cell(" not in src:
             continue
         tree = ast.parse(src, filename=str(entry))
         has_op_wrapper = any(
             isinstance(node, ast.ClassDef)
             and any(
-                (isinstance(base, ast.Name) and base.id == "OpWrapper")
-                or (isinstance(base, ast.Attribute) and base.attr == "OpWrapper")
+                (isinstance(base, ast.Name) and base.id in _OP_WRAPPER_BASES)
+                or (isinstance(base, ast.Attribute) and base.attr in _OP_WRAPPER_BASES)
                 for base in node.bases
             )
             for node in tree.body
         )
         if not has_op_wrapper:
             continue
+        full_mod = f"{_V2_PACKAGE}." + ".".join(entry.relative_to(v2_root).with_suffix("").parts)
         driven = False
         for tf in _owning_unit_test_files(entry, v2_root, unit_root):
-            cached = test_src_cache.get(tf)
-            if cached is None:
-                tf_src = tf.read_text()
-                cached = (tf_src, _source_drives_cells(tf_src))
-                test_src_cache[tf] = cached
-            tf_src, drives = cached
-            if entry.stem in tf_src and drives:
+            tf_tree = test_tree_cache.get(tf)
+            if tf_tree is None:
+                tf_tree = ast.parse(tf.read_text(encoding="utf-8"), filename=str(tf))
+                test_tree_cache[tf] = tf_tree
+            if _tree_drives_entry_cells(tf_tree, full_mod, entry.stem):
                 driven = True
                 break
         if not driven:
@@ -762,8 +1118,8 @@ def test_visual_gen_unit_tests_are_registered_in_test_db() -> None:
 def test_visual_gen_cells_entries_are_driven_by_tests() -> None:
     undriven = _find_undriven_cells_entries()
     assert not undriven, (
-        "OpWrapper modules with CELLS must have a test that drives .CELLS outside assert: "
-        + ", ".join(undriven)
+        "OpWrapper modules with CELLS must have a test that drives .CELLS and runs the op "
+        "against .reference(...): " + ", ".join(undriven)
     )
 
 
@@ -1164,54 +1520,117 @@ def test_override_incompatibility_cases(
         assert reason is None, f"unexpected incompatibility: {reason}"
 
 
-def test_test_db_registration_check_catches_unlisted_and_cpu_only_gpu_tests(tmp_path: Path) -> None:
+def test_test_db_registration_check_enforces_selectors_ignores_and_stage_markers(
+    tmp_path: Path,
+) -> None:
     unit_dir = tmp_path / _UNIT_ROOT_REL / "models" / "fam" / "target"
     (unit_dir / "ops").mkdir(parents=True)
-    (unit_dir / "test_cpu.py").write_text("def test_ok():\n    assert True\n")
-    (unit_dir / "test_unlisted.py").write_text("def test_missing():\n    assert True\n")
-    (unit_dir / "ops" / "test_gpu_op.py").write_text(
-        "import pytest\n"
-        "@pytest.mark.skipif(True, reason='Requires SM100 CUDA')\n"
-        "def test_op():\n"
-        "    pass\n"
+    (unit_dir / "test_cpu_marked.py").write_text(
+        "import pytest\npytestmark = pytest.mark.cpu_only\ndef test_ok():\n    assert True\n"
     )
+    (unit_dir / "test_unmarked_in_cpu.py").write_text("def test_wrong_stage():\n    assert True\n")
+    (unit_dir / "test_cpu_in_gpu.py").write_text(
+        "import pytest\npytestmark = pytest.mark.cpu_only\ndef test_wrong_stage():\n    assert True\n"
+    )
+    (unit_dir / "ops" / "test_gpu_op.py").write_text(
+        "def test_smoke():\n    assert True\n\ndef test_cells():\n    assert True\n"
+    )
+    (unit_dir / "ops" / "test_ignored_space.py").write_text(
+        "def test_ignored():\n    assert True\n"
+    )
+    (unit_dir / "ops" / "test_k_miss.py").write_text("def test_actual():\n    assert True\n")
+    (unit_dir / "ops" / "test_m_miss.py").write_text("def test_unmarked():\n    assert True\n")
+    (unit_dir / "ops" / "test_stale_sel.py").write_text("def test_real():\n    assert True\n")
+
     test_db = tmp_path / _TEST_DB_REL
     test_db.mkdir(parents=True)
+    prefix = "unittest/_torch/visual_gen/modeling_v2/models/fam/target"
     (test_db / "l0_cpu.yml").write_text(
         "suite:\n"
         "  - tests:\n"
-        "      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/test_cpu.py\n"
-        "      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/ops/test_gpu_op.py\n"
+        f"      - {prefix}/test_cpu_marked.py\n"
+        f"      - {prefix}/test_unmarked_in_cpu.py\n"
+    )
+    (test_db / "l0_b200.yml").write_text(
+        "suite:\n"
+        "  - tests:\n"
+        f"      - {prefix}/test_cpu_in_gpu.py\n"
+        f"      - {prefix}/ops/test_gpu_op.py::test_smoke\n"
+        f"      - {prefix}/ops/test_stale_sel.py::test_nonexistent\n"
+        f'      - {prefix}/ops/test_k_miss.py -k "does_not_match"\n'
+        f'      - {prefix}/ops/test_m_miss.py -m "gpu4"\n'
+        f"      - {prefix}/ops --ignore {prefix}/ops/test_ignored_space.py"
+        f" --ignore={prefix}/ops/test_gpu_op.py"
+        f" --ignore={prefix}/ops/test_k_miss.py"
+        f" --ignore={prefix}/ops/test_m_miss.py"
+        f" --ignore={prefix}/ops/test_stale_sel.py\n"
     )
     violations = _find_test_db_registration_gaps(tmp_path)
-    assert any("test_unlisted.py" in v and "missing from" in v for v in violations)
-    assert any("test_gpu_op.py" in v and "GPU test-db" in v for v in violations)
-    assert not any("test_cpu.py" in v for v in violations)
+    assert not any("test_cpu_marked.py" in v for v in violations), violations
+    assert not any("test_gpu_op.py::test_smoke" in v for v in violations), violations
+    assert any("test_unmarked_in_cpu.py::test_wrong_stage" in v for v in violations), violations
+    assert any("test_cpu_in_gpu.py::test_wrong_stage" in v for v in violations), violations
+    assert any("test_gpu_op.py::test_cells" in v for v in violations), violations
+    assert any("test_ignored_space.py::test_ignored" in v for v in violations), violations
+    assert any("test_k_miss.py::test_actual" in v for v in violations), violations
+    assert any("test_m_miss.py::test_unmarked" in v for v in violations), violations
+    assert any("test_stale_sel.py::test_real" in v for v in violations), violations
 
-    (test_db / "l0_b200.yml").write_text(
-        "suite:\n  - tests:\n      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/ops\n"
+    (test_db / "l0_cpu.yml").write_text(
+        "suite:\n"
+        "  - tests:\n"
+        f"      - {prefix}/test_cpu_marked.py\n"
+        f"      - {prefix}/test_cpu_in_gpu.py\n"
     )
-    violations_after = _find_test_db_registration_gaps(tmp_path)
-    assert not any("test_gpu_op.py" in v for v in violations_after)
+    (test_db / "l0_b200.yml").write_text(
+        f"suite:\n  - tests:\n      - {prefix}/test_unmarked_in_cpu.py\n      - {prefix}/ops\n"
+    )
+    assert _find_test_db_registration_gaps(tmp_path) == []
 
 
-def test_cells_drive_check_rejects_bare_assert_and_accepts_parametrize(tmp_path: Path) -> None:
+def test_cells_drive_check_requires_entry_execution_against_reference(tmp_path: Path) -> None:
     op_dir = tmp_path / _V2_REL / "models" / "fam" / "target" / "ops"
     op_dir.mkdir(parents=True)
-    (op_dir / "my_op.py").write_text(
-        "class MyOp(OpWrapper):\n    CELLS = (Cell(why='a', spec={}),)\n"
+    (op_dir / "fast_op.py").write_text(
+        "class FastOp(OpWrapper):\n    CELLS = (Cell(why='a', spec={}),)\n"
     )
+    (op_dir / "slow_op.py").write_text(
+        "class SlowOp(OpWrapper):\n    CELLS = (Cell(why='b', spec={}),)\n"
+    )
+    fast_rel = str((op_dir / "fast_op.py").relative_to(tmp_path))
+    slow_rel = str((op_dir / "slow_op.py").relative_to(tmp_path))
     test_dir = tmp_path / _UNIT_ROOT_REL / "models" / "fam" / "target"
     test_dir.mkdir(parents=True)
-    test_file = test_dir / "test_my_op.py"
-    test_file.write_text("import my_op\ndef test_shell():\n    assert my_op.op.CELLS\n")
-    assert _find_undriven_cells_entries(tmp_path) == [
-        str((op_dir / "my_op.py").relative_to(tmp_path))
-    ]
+    test_file = test_dir / "test_ops.py"
+
     test_file.write_text(
-        "import pytest, my_op\n"
-        "@pytest.mark.parametrize('cell', my_op.op.CELLS)\n"
-        "def test_driven(cell):\n"
+        "import fast_op, slow_op\ndef test_shell():\n    assert fast_op.op.CELLS\n"
+    )
+    assert _find_undriven_cells_entries(tmp_path) == [fast_rel, slow_rel]
+
+    test_file.write_text(
+        "import pytest, fast_op, slow_op\n"
+        "@pytest.mark.parametrize('cell', fast_op.op.CELLS)\n"
+        "def test_meta_only(cell):\n"
         "    assert cell\n"
+    )
+    assert _find_undriven_cells_entries(tmp_path) == [fast_rel, slow_rel]
+
+    test_file.write_text(
+        "import pytest, fast_op, slow_op\n"
+        "@pytest.mark.parametrize('cell', fast_op.op.CELLS)\n"
+        "def test_fast(cell):\n"
+        "    assert fast_op.op(cell) == fast_op.op.reference(cell)\n"
+    )
+    assert _find_undriven_cells_entries(tmp_path) == [slow_rel]
+
+    test_file.write_text(
+        "import pytest, fast_op, slow_op\n"
+        "@pytest.mark.parametrize('cell', fast_op.op.CELLS)\n"
+        "def test_fast(cell):\n"
+        "    assert fast_op.op(cell) == fast_op.op.reference(cell)\n"
+        "@pytest.mark.parametrize('cell', slow_op.op.CELLS)\n"
+        "def test_slow(cell):\n"
+        "    assert slow_op.op(cell) == slow_op.op.reference(cell)\n"
     )
     assert _find_undriven_cells_entries(tmp_path) == []
