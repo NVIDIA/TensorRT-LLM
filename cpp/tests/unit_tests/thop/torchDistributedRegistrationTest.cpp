@@ -49,6 +49,18 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::allgather", c10::Dispa
     {"trtllm::begin_nccl_window_tensor_scope", c10::DispatchKey::CUDA, true, true, "tracked"},
     {"trtllm::clear_allreduce_tactic_cache", c10::DispatchKey::CompositeExplicitAutograd, true},
     {"trtllm::configure_allreduce_tuning_buckets", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::create_nccl_graph_comm_owner", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::push_nccl_graph_warmup", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::push_nccl_graph_capture", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::pop_nccl_graph_comm_owner", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::release_nccl_graph_comm_owner", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::lease_nccl_graph_communicators", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::configure_nccl_graph_default", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::nccl_graph_local_transport_allowed", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::nccl_graph_transition_sync_enabled", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::nccl_graph_comm_isolation_enabled", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::push_nccl_graph_profiling", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::pop_nccl_graph_profiling", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::create_userbuffers_tensor", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::dwdp_fabric_gather", c10::DispatchKey::CUDA, true},
     {"trtllm::end_nccl_window_tensor_scope", c10::DispatchKey::CUDA, true},
@@ -108,7 +120,7 @@ TEST(TorchDistributedRegistration, ExcludesUnrelatedOperators)
 
 TEST(TorchDistributedRegistration, CustomClasses)
 {
-    for (auto const* name : {"NcclCommunicatorOp", "SendHandle", "Fp4GemmAllreduceRunner"})
+    for (auto const* name : {"NcclCommunicatorOp", "NcclGraphLease", "SendHandle", "Fp4GemmAllreduceRunner"})
     {
         EXPECT_NE(torch::getCustomClass(std::string("__torch__.torch.classes.trtllm.") + name), nullptr) << name;
     }

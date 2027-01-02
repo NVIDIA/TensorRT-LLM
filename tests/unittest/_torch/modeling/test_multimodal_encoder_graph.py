@@ -25,6 +25,7 @@ from tensorrt_llm._torch.models.multimodal_encoder_graph import (
     MultimodalEncoderGraphRunner,
     _CapturedGraph,
 )
+from tensorrt_llm._torch.nccl_utils import NcclGraphCommunicators
 from tensorrt_llm._torch.utils import is_torch_compiling, torch_compiling
 from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 
@@ -151,6 +152,7 @@ def _make_batched_frames_runner(
     device: torch.device, *, automatic: bool = False
 ) -> MultimodalEncoderGraphRunner[_ToyMetadata]:
     return MultimodalEncoderGraphRunner(
+        world_size=1,
         encoder_fn=_batched_frames_encoder,
         metadata_provider=_ToyMetadataProvider(device),
         io_adapter=_BatchedFramesIOAdapter(),
@@ -230,6 +232,7 @@ def _make_logic_runner(
         enable_replay_stats=enable_replay_stats,
     )
     return MultimodalEncoderGraphRunner(
+        world_size=1,
         encoder_fn=encoder_fn,
         metadata_provider=_NoopMetadataProvider(),
         input_specs={"x": EncoderGraphTensorSpec(shape=(4,), dtype=torch.float32)},
@@ -378,6 +381,7 @@ def test_empty_buckets_rejected():
     )
     with pytest.raises(ValueError, match="buckets is empty"):
         MultimodalEncoderGraphRunner(
+            world_size=1,
             encoder_fn=_NeverInvokedEncoder(),
             metadata_provider=_NoopMetadataProvider(),
             input_specs={"x": EncoderGraphTensorSpec(shape=(4,), dtype=torch.float32)},
@@ -430,6 +434,7 @@ def test_automatic_buckets_use_encoder_adapter_shape_rules() -> None:
             return [EncoderGraphKey(8, 2)]
 
     runner = MultimodalEncoderGraphRunner(
+        world_size=1,
         encoder_fn=_batched_frames_encoder,
         metadata_provider=_ToyMetadataProvider(torch.device("cpu")),
         io_adapter=AlignedAdapter(),
@@ -531,6 +536,7 @@ def test_encoder_graph_tensor_spec_materialize(token_dim, expected_shape):
 
 def test_clear_resets_graphs_before_releasing_pool_owner():
     runner = MultimodalEncoderGraphRunner.__new__(MultimodalEncoderGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     events = []
     first_graph = mock.Mock()
     second_graph = mock.Mock()
@@ -560,6 +566,7 @@ def test_clear_resets_graphs_before_releasing_pool_owner():
 
 def test_uncoordinated_clear_does_not_release_pool_owner():
     runner = MultimodalEncoderGraphRunner.__new__(MultimodalEncoderGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     graph = mock.Mock()
     runner._captured = {EncoderGraphKey(total_tokens=8, num_contexts=1): mock.Mock(graph=graph)}
     runner._memory_pool = (12345, 67890)
@@ -731,6 +738,7 @@ def make_cuda_runner(cuda_device):
             enable_padding=enable_padding,
         )
         return MultimodalEncoderGraphRunner(
+            world_size=1,
             encoder_fn=encoder_fn or _make_toy_encoder_fn(SCALE),
             metadata_provider=_ToyMetadataProvider(cuda_device),
             input_specs={
@@ -798,6 +806,7 @@ class TestNoPaddingSkewedPlanRunReplay:
             enable_padding=False,
         )
         runner = MultimodalEncoderGraphRunner(
+            world_size=1,
             encoder_fn=self._encoder_fn,
             metadata_provider=_PlanRunMetadataProvider(cuda_device),
             input_specs={
@@ -968,6 +977,7 @@ def test_runner_rejects_provider_that_reallocates_metadata_tensor(cuda_device):
         enable_padding=True,
     )
     runner = MultimodalEncoderGraphRunner(
+        world_size=1,
         encoder_fn=_make_toy_encoder_fn(SCALE),
         metadata_provider=_ReallocatingProvider(cuda_device),
         input_specs={

@@ -17,6 +17,7 @@
 #include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
@@ -333,6 +334,91 @@ protected:
     std::shared_ptr<ncclComm_t> mComm;
 };
 
+TEST_F(NcclCommResourceManagerTest, GraphChildrenKeepTunedParentIdentity)
+{
+    if (tensorrt_llm::common::getEnvNcclGraphPolicy() != tensorrt_llm::common::NcclGraphPolicy::kSplit)
+    {
+        GTEST_SKIP() << "Requires TRTLLM_NCCL_GRAPH_POLICY=split";
+    }
+    std::set<int> group;
+    for (int rank = 0; rank < mWorldSize; ++rank)
+    {
+        group.insert(rank);
+    }
+    constexpr int kTunedCtas = 64;
+    auto tunedParent = getComm(group, kTunedCtas);
+    auto const owner = nccl_util::createNcclGraphCommOwner();
+    nccl_util::pushNcclGraphWarmup(owner);
+    auto const ordinaryChild = *nccl_util::getExecutionComm(mComm, group, nullptr);
+    auto const tunedChild = *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas);
+    EXPECT_NE(ordinaryChild, *mComm);
+    EXPECT_NE(tunedChild, *tunedParent);
+    EXPECT_NE(ordinaryChild, tunedChild);
+    EXPECT_EQ(ordinaryChild, *nccl_util::getExecutionComm(mComm, group, nullptr));
+    EXPECT_EQ(tunedChild, *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas));
+    nccl_util::popNcclGraphCommOwner();
+    EXPECT_EQ(*mComm, *nccl_util::getExecutionComm(mComm, group, nullptr));
+    EXPECT_EQ(*tunedParent, *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas));
+    EXPECT_TRUE(nccl_util::releaseNcclGraphCommOwner(owner));
+}
+
+TEST_F(NcclCommResourceManagerTest, UnownedCaptureRequiresBoundedProfiling)
+{
+    if (tensorrt_llm::common::getEnvNcclGraphPolicy() != tensorrt_llm::common::NcclGraphPolicy::kSplit)
+    {
+        GTEST_SKIP() << "Requires TRTLLM_NCCL_GRAPH_POLICY=split";
+    }
+    std::set<int> group;
+    for (int rank = 0; rank < mWorldSize; ++rank)
+    {
+        group.insert(rank);
+    }
+    auto const captureStream = at::cuda::getStreamFromPool();
+    auto const stream = captureStream.stream();
+    TLLM_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    EXPECT_THROW(nccl_util::getExecutionComm(mComm, group, stream), std::exception);
+    nccl_util::pushNcclGraphProfiling();
+    nccl_util::pushNcclGraphProfiling();
+    EXPECT_EQ(*mComm, *nccl_util::getExecutionComm(mComm, group, stream));
+    nccl_util::popNcclGraphProfiling();
+    EXPECT_EQ(*mComm, *nccl_util::getExecutionComm(mComm, group, stream));
+    nccl_util::popNcclGraphProfiling();
+    EXPECT_THROW(nccl_util::getExecutionComm(mComm, group, stream), std::exception);
+    cudaGraph_t graph;
+    TLLM_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    TLLM_CUDA_CHECK(cudaGraphDestroy(graph));
+    EXPECT_EQ(*mComm, *nccl_util::getExecutionComm(mComm, group, stream));
+    EXPECT_THROW(nccl_util::popNcclGraphProfiling(), std::exception);
+}
+
+TEST_F(NcclCommResourceManagerTest, PreparedOwnerRequiresCaptureScope)
+{
+    if (tensorrt_llm::common::getEnvNcclGraphPolicy() != tensorrt_llm::common::NcclGraphPolicy::kSplit)
+    {
+        GTEST_SKIP() << "Requires TRTLLM_NCCL_GRAPH_POLICY=split";
+    }
+    std::set<int> group;
+    for (int rank = 0; rank < mWorldSize; ++rank)
+    {
+        group.insert(rank);
+    }
+    auto const captureStream = at::cuda::getStreamFromPool();
+    auto const stream = captureStream.stream();
+    auto const owner = nccl_util::createNcclGraphCommOwner();
+    nccl_util::pushNcclGraphWarmup(owner);
+    auto const child = *nccl_util::getExecutionComm(mComm, group, stream);
+    TLLM_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    EXPECT_THROW(nccl_util::getExecutionComm(mComm, group, stream), std::exception);
+    nccl_util::pushNcclGraphCapture(owner);
+    EXPECT_EQ(child, *nccl_util::getExecutionComm(mComm, group, stream));
+    nccl_util::popNcclGraphCommOwner();
+    cudaGraph_t graph;
+    TLLM_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    TLLM_CUDA_CHECK(cudaGraphDestroy(graph));
+    nccl_util::popNcclGraphCommOwner();
+    EXPECT_TRUE(nccl_util::releaseNcclGraphCommOwner(owner));
+}
+
 TEST_F(NcclCommResourceManagerTest, ResourceRegistration)
 {
     auto& manager = nccl_util::NcclCommResourceManager::getInstance();
@@ -505,7 +591,7 @@ TEST_F(NCCLWindowAllocatorTest, BasicAllocation)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 1024 * 1024; // 1MB
+    size_t const bufferSize = 1024 * 1024; // 1MB
     auto buffer = allocator.requestBuffer(*mComm, bufferSize);
 
     EXPECT_TRUE(buffer.isValid());
@@ -643,7 +729,7 @@ TEST_F(NCCLWindowAllocatorTest, BufferReuse)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 512 * 1024; // 512KB
+    size_t const bufferSize = 512 * 1024; // 512KB
 
     // Allocate first buffer
     auto buffer1 = allocator.requestBuffer(*mComm, bufferSize);
@@ -935,7 +1021,7 @@ TEST_F(NCCLWindowAllocatorTest, MultipleBuffers)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 256 * 1024;
+    size_t const bufferSize = 256 * 1024;
     std::vector<void*> ptrs;
 
     // Allocate multiple buffers
@@ -963,7 +1049,7 @@ TEST_F(NCCLWindowAllocatorTest, SearchBuffer)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 128 * 1024;
+    size_t const bufferSize = 128 * 1024;
     auto buffer = allocator.requestBuffer(*mComm, bufferSize);
 
     // Test searchBuffer
@@ -1007,7 +1093,7 @@ TEST_F(NCCLWindowAllocatorTest, GetWindowAndSize)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 64 * 1024;
+    size_t const bufferSize = 64 * 1024;
     auto buffer = allocator.requestBuffer(*mComm, bufferSize);
 
     // Test getWindow
@@ -1032,7 +1118,7 @@ TEST_F(NCCLWindowAllocatorTest, GetBufferInfo)
 {
     auto& allocator = nccl_util::NCCLWindowAllocator::getInstance();
 
-    const size_t bufferSize = 32 * 1024;
+    size_t const bufferSize = 32 * 1024;
     auto buffer = allocator.requestBuffer(*mComm, bufferSize);
 
     auto info = allocator.getBufferInfo(*mComm, buffer.ptr);
@@ -1047,7 +1133,7 @@ TEST_F(NCCLWindowAllocatorTest, GetBufferInfo)
 
 TEST_F(NCCLWindowAllocatorTest, ScopedBuffer)
 {
-    const size_t bufferSize = 16 * 1024;
+    size_t const bufferSize = 16 * 1024;
 
     {
         nccl_util::ScopedNCCLWindowBuffer scopedBuffer(mComm, bufferSize);
@@ -1079,7 +1165,7 @@ TEST_F(NCCLWindowAllocatorTest, CleanupOnCommDestroy)
     ncclComm_t rawComm = *testComm;
 
     // Allocate some buffers
-    const size_t bufferSize = 8 * 1024;
+    size_t const bufferSize = 8 * 1024;
     auto buffer1 = allocator.requestBuffer(*testComm, bufferSize);
     auto buffer2 = allocator.requestBuffer(*testComm, bufferSize * 2);
 
@@ -1133,7 +1219,7 @@ TEST_F(NCCLWindowAllocatorTest, MultipleComms)
     auto comm1 = createWindowComm(*mComm, 0, mRank);
     auto comm2 = createWindowComm(*mComm, 1, mRank);
 
-    const size_t bufferSize = 4 * 1024;
+    size_t const bufferSize = 4 * 1024;
 
     // Allocate buffers from both comms
     auto buffer1 = allocator.requestBuffer(*comm1, bufferSize);

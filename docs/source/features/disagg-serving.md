@@ -995,9 +995,11 @@ A. Yes, TRT-LLM supports using GPU direct RDMA for inter-node KV cache transfer.
 
 *Q. How do I debug a suspected hang from overlapping NCCL graph operations?*
 
-A. Common NCCL communicators allow graph mixing by default (`NCCL_GRAPH_MIXING_SUPPORT` unset or
-`1`). If `NCCL_GRAPH_MIXING_SUPPORT=0` is set in your environment, unset it or set
-`NCCL_GRAPH_MIXING_SUPPORT=1` to check whether disabling graph mixing caused the hang
+A. Remove `NCCL_GRAPH_MIXING_SUPPORT` overrides from the environment and NCCL configuration
+files so that `TRTLLM_NCCL_GRAPH_POLICY` controls communicator behavior. To test NCCL-managed
+graph mixing, select `TRTLLM_NCCL_GRAPH_POLICY=auto`; an explicit
+`NCCL_GRAPH_MIXING_SUPPORT=1` is accepted only with `auto`. Disabling mixing with
+`NCCL_GRAPH_MIXING_SUPPORT=0` is incompatible with this policy interface
 (generation-only serving does not by itself guarantee nonoverlapping graph and non-graph
 launches).
 

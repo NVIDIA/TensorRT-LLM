@@ -99,6 +99,12 @@ set_target_properties(tllm_common_native_memory
 add_library(tllm_common_environment STATIC envUtils.cpp)
 add_library(tllm::common_environment ALIAS tllm_common_environment)
 target_link_libraries(tllm_common_environment PUBLIC tllm::common_cuda)
+target_compile_definitions(
+  tllm_common_environment
+  PRIVATE ENABLE_MULTI_DEVICE=$<BOOL:${ENABLE_MULTI_DEVICE}>)
+if(ENABLE_MULTI_DEVICE)
+  target_link_libraries(tllm_common_environment PRIVATE ${NCCL_LIB})
+endif()
 set_target_properties(tllm_common_environment
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -133,7 +139,7 @@ target_link_libraries(
   tllm_common_nccl_comm
   PUBLIC tllm::common_nccl
   PRIVATE tllm::runtime_distributed tllm::runtime_ipc_nvls
-          tllm::common_native_memory)
+          tllm::common_native_memory tllm::common_environment)
 if(ENABLE_MULTI_DEVICE)
   target_link_libraries(tllm_common_nccl_comm PRIVATE pg_utils)
 endif()

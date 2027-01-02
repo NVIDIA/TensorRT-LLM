@@ -911,12 +911,14 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
                                    token_dim=0),
         }
         output_specs = {"x": 0}
+        mapping = self.model_config.mapping
         return MultimodalEncoderGraphRunner(
             encoder_fn=self._encoder_graph_fn,
             metadata_provider=_VisionEncoderMetadataProvider(self),
             input_specs=input_specs,
             output_specs=output_specs,
             config=config,
+            world_size=1 if mapping.enable_attention_dp else mapping.tp_size,
         )
 
     # This is what gets passed to the `MultimodalEncoderGraphRunner`.

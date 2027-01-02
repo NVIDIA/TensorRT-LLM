@@ -116,6 +116,7 @@ def _run_empty_adp_rank(world_size: int) -> int:
         enable_inductor=False,
         is_first_runner=True,
         is_last_runner=True,
+        world_size=mapping.world_size,
     )
     previous_prefill_flag = get_per_request_prefill_cuda_graph_flag()
     try:

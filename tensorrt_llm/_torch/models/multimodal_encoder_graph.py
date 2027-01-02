@@ -44,6 +44,7 @@ import torch
 
 from ...logger import logger
 from ..memory_buffer_utils import retire_memory_buffers_for_pool
+from ..nccl_utils import NcclGraphCommunicators
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
     nccl_window_graph_capture,
@@ -333,6 +334,8 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
             `MultimodalEncoderCudaGraphConfig`.
         io_adapter: Encoder-specific layout, padding, input copying, and output collection. Supply
             either this adapter or the packed ``input_specs``/``output_specs`` pair.
+        world_size: Number of ranks participating in this encoder's tensor-parallel collectives.
+            Replicated encoders use one, including towers local to an attention-DP rank.
     """
 
     def __init__(
@@ -344,8 +347,10 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         input_specs: Mapping[str, EncoderGraphTensorSpec] | None = None,
         output_specs: Mapping[str, int] | None = None,
         io_adapter: EncoderGraphIOAdapter | None = None,
+        world_size: int,
     ) -> None:
         self._encoder_fn = encoder_fn
+        self._nccl_graph_comms = NcclGraphCommunicators(enabled=world_size > 1)
         self._metadata_provider = metadata_provider
         if io_adapter is None:
             if input_specs is None or output_specs is None:
@@ -471,7 +476,7 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         with torch.inference_mode():
             self._metadata_provider.refresh_in_place(captured.metadata, padded_seq_lengths)
         self._assert_metadata_buffers_stable(captured.metadata, captured.metadata_tensor_ptrs)
-        captured.graph.replay()
+        self._replay(captured.graph)
         if self._replay_stats_enabled:
             logger.info(
                 "Multimodal encoder CUDA graph bucket hit: "
@@ -480,10 +485,14 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
             )
         return self._io_adapter.collect_outputs(captured.outputs, seq_lengths)
 
+    def _replay(self, graph: torch.cuda.CUDAGraph) -> None:
+        graph.replay()
+
     def clear(self, *, release_nccl_window_owners: bool = True) -> None:
         """Reset captures, releasing their pool owner only at coordinated teardown."""
+        self._nccl_graph_comms.synchronize()
         for captured in self._captured.values():
-            captured.graph.reset()
+            self._nccl_graph_comms.reset(captured.graph)
         self._captured.clear()
         if self._memory_pool is not None:
             if release_nccl_window_owners:
@@ -491,6 +500,8 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
             else:
                 retire_memory_buffers_for_pool(self._memory_pool)
             self._memory_pool = None
+        if release_nccl_window_owners:
+            self._nccl_graph_comms.release()
 
     # ------------------------------------------------------------------
     # Bucket selection / padding
@@ -574,17 +585,18 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         # only an engine forward binds.
         # Capture can run from `load_weights`, outside any engine forward or `ModelCaller` scope, so
         # NCCL-window tensors produced by a TP-sharded tower need a local lease scope here.
-        with torch.inference_mode(), torch_compiling(False):
+        with self._nccl_graph_comms.prepare(), torch.inference_mode(), torch_compiling(False):
             for _ in range(self._config.warmup_steps):
                 with discard_nccl_window_tensor_outputs(static_inputs):
                     self._encoder_fn(static_inputs, metadata)
             torch.cuda.synchronize()
 
-            with nccl_window_graph_capture(graph, graph_pool):
+            with self._nccl_graph_comms.capturing(), nccl_window_graph_capture(graph, graph_pool):
                 with discard_nccl_window_tensor_outputs(static_inputs):
                     outputs = self._encoder_fn(static_inputs, metadata)
 
         try:
+            self._nccl_graph_comms.retain(graph)
             captured_outputs = {name: make_weak_ref(tensor) for name, tensor in outputs.items()}
             self._captured[key] = _CapturedGraph(
                 graph=graph,
@@ -599,7 +611,7 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
             # memory.
             self._memory_pool = graph_pool
         except BaseException:
-            graph.reset()
+            self._nccl_graph_comms.reset(graph)
             if created_pool and self._memory_pool is None:
                 abandon_nccl_window_graph_owner(graph_pool)
             raise
