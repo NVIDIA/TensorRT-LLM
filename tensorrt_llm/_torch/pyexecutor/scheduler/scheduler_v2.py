@@ -352,6 +352,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
         srpt_aging: Optional[bool] = None,
+        srpt_max_wait_s: Optional[float] = None,
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
@@ -813,11 +814,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Shortest-uncached-first aging, off by default; the constructor argument (a model's
         # RuntimeHooks.ctx_srpt_aging) turns it on, and TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it
         # either way (0 disables). A context request that has waited that many scheduling passes
-        # since it first waited in the context state, or 120 s where each rank schedules its own
-        # requests (a clock is read per rank), is aged until its prefill completes: the oldest
-        # aged request goes ahead of the shortest-first order, so a long cold prompt cannot be
-        # crowded out indefinitely, and the rest follow it in arrival order. Aging also keeps
-        # unstarted requests from preempting started ones (see preempt_for_pages).
+        # since it first waited in the context state, or srpt_max_wait_s (default 120 s) where
+        # each rank schedules its own requests (a clock is read per rank), is aged until its
+        # prefill completes: the oldest aged request goes ahead of the shortest-first order, so
+        # a long cold prompt cannot be crowded out indefinitely, and the rest follow it in
+        # arrival order. Aging also keeps unstarted requests from preempting started ones (see
+        # preempt_for_pages).
         max_wait_passes = os.environ.get("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "").strip()
         self._ctx_srpt_max_wait_passes = (
             max(int(max_wait_passes) if max_wait_passes else (600 if srpt_aging else 0), 0)
@@ -829,10 +831,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Pass at which each waiting context request started waiting.
         self._ctx_srpt_waiting_since: dict[int, int] = {}
         self._ctx_srpt_max_wait_s = (
-            120.0
+            (120.0 if srpt_max_wait_s is None else float(srpt_max_wait_s))
             if ctx_srpt_aging and self._ranks_schedule_independently(kv_cache_manager)
             else 0.0
         )
+        if srpt_max_wait_s is not None and self._ctx_srpt_max_wait_s <= 0:
+            logger.warning(
+                "scheduler_config.context_srpt_max_wait_s is ignored: it needs "
+                "shortest-uncached-first aging (a model opt-in or "
+                "TLLM_CTX_SRPT_MAX_WAIT_PASSES > 0) on ranks that schedule their own requests"
+            )
         self._ctx_srpt_arrival_s: dict[int, float] = {}
         self._ctx_srpt_now = 0.0
         self._ctx_srpt_hold_start_s: Optional[float] = None
@@ -3499,14 +3507,32 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _preempt_for_resume(
         self, req: LlmRequest, preempt_for_pages: Callable[[LlmRequest], bool]
     ) -> bool:
-        """Free GPU pages for a suspended mid-prefill request that could not resume.
+        """Free GPU pages for a context request whose prepare_context failed.
 
         Under helix, bringing a suspended request's pages back can fail once
         newer requests have taken the GPU pages, for example after its pages
         moved to a tier below GPU. Like a failed resize, give up a newer
         started request so the older one is not left waiting behind it.
+
+        Where context-only preemption applies, a context-only request whose
+        prepare fails, first chunk or not, preempts too. Otherwise every slot
+        can wait in prepare while the started requests keep their pages.
         """
+        if self._prepare_failure_preempts(req):
+            return preempt_for_pages(req)
         return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
+
+    def _prepare_failure_preempts(self, req: LlmRequest) -> bool:
+        """Whether a failed prepare_context of *req* preempts on a context worker.
+
+        Not under GUARANTEED_NO_EVICT: nothing is given up there, and a prepare can fail
+        before the completion ledger has admitted the request.
+        """
+        return (
+            self._ctx_only_preempt
+            and not self._guarantees_completion
+            and getattr(req, "is_context_only_request", False) is True
+        )
 
     def _try_schedule_context_chunked(
         self,
@@ -3553,8 +3579,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             failed_chunk, failed_pos = self._consume_preflight_failure()
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
-            # A first chunk never preempts here (_preempt_for_resume needs a started
-            # request), so the retry gate replays this failure as a plain SKIP.
+            # The retry gate replays this failure; a replay preempts as this attempt
+            # would have (see _oop_gate_check).
             # Chunk-dependent preflight rejections retain their attempted chunk size
             # and position so smaller-chunk retries are never suppressed.
             self._oop_gate_fail_kind = "prepare"
@@ -5436,9 +5462,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "guard"
         if reason is not None:
             return None
-        if kind_rec == "alloc" and preempt_for_pages(req):
-            # An attempt reaches the out-of-pages branch and preempts the same victim; it ends
-            # the pass and the next pass attempts for real.
+        replays_prepare = (
+            kind_rec == "prepare"
+            and self._prepare_failure_preempts(req)
+            and not self.kv_cache_manager.completion_admission_blocked(req)
+        )
+        if (kind_rec == "alloc" or replays_prepare) and preempt_for_pages(req):
+            # An attempt reaches the out-of-pages branch (or, on a context worker, the failed
+            # prepare unless completion admission holds it back) and preempts the same victim;
+            # it ends the pass and the next pass attempts for real.
             self._oop_gate_sig_cache = None
             del self._oop_gate_fail[rid]
             return ScheduleAction.STOP

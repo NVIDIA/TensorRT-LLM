@@ -11466,8 +11466,10 @@ class KVCacheManagerV2(BaseResourceManager):
         step reserves its own input tokens, drafts included, like every step
         after it, and only that step's unused slots are given back. Returns True on
         success, False if preparation or resize failed (cache is suspended
-        on resize failure), or if the completion bound does not fit beside
-        the admitted requests (cache is freed, not suspended).
+        on resize failure, or freed and the request rewound where no tier
+        below GPU can take it; see `_release_failed_disagg_init`), or if the
+        completion bound does not fit beside the admitted requests (cache is
+        freed, not suspended).
 
         With sparse KV cache offload and no cache tier below the GPU, the
         request is admitted only if the host history pool holds every page its
@@ -11659,29 +11661,30 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _release_failed_disagg_init(self, req: LlmRequest) -> bool:
-        """Free a failed disagg generation init's pages under a completion ledger.
+        """Free a failed disagg generation init's pages.
 
         Without a cache tier below GPU a suspended cache cannot leave the GPU, so
         a generation-init request whose admission failed after matching a reused
         prefix (or after a partial resize) keeps those pages while it waits, out
         of every completion bound. Admitted generation requests then cannot grow
         and the V2 scheduler declares a deadlock. Freeing them lets the next
-        attempt match again. Under the disaggregated completion reservation the
-        request is also rewound, since `_settle_context_cursor` moved its cursor
-        onto the prefix this frees. Under GUARANTEED_NO_EVICT, whose ledger
-        counted those pages as free, the request also holds newer arrivals behind
-        it, as a bound that does not fit does.
+        attempt match again. Outside GUARANTEED_NO_EVICT the request is also
+        rewound, since `_settle_context_cursor` moved its cursor onto the prefix
+        this frees. Under GUARANTEED_NO_EVICT, whose ledger counted those pages
+        as free, the request also holds newer arrivals behind it, as a bound
+        that does not fit does.
 
         Returns:
-            True when a ledger applies: the cache was released, or the ledger
-            holds the request back.
+            True when the cache was released or a ledger holds the request
+            back; False when a tier below GPU can take the suspended pages, or
+            for a draft manager.
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
                 self.free_resources(req)
             self._wait_for_completion_headroom(req)
             return True
-        if not self._reserves_disagg_completion:
+        if not self._reserves_disagg_completion and (self.can_evict or self.is_draft):
             return False
         if req.py_request_id in self.kv_cache_map:
             self.drop_context_allocation(req)

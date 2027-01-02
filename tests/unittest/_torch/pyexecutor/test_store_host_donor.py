@@ -1758,6 +1758,32 @@ def _creator():
     return py_executor_creator
 
 
+def test_late_registration_waits_for_traffic_only_on_a_disaggregated_context_server(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    for backend, role, measured, waits in (
+        ("NIXL", "context", object(), True),
+        ("NIXL", None, object(), True),  # a context server without a role hint
+        ("NIXL", "generation", object(), False),
+        (None, "context", object(), False),
+        ("NIXL", "context", None, None),  # a fixed or AUTO donor: no gate
+    ):
+        donor = SimpleNamespace(
+            measured=measured, wait_startup=lambda: None, late_delay_seconds=5.0
+        )
+        llm_args = SimpleNamespace(
+            cache_transceiver_config=SimpleNamespace(backend=backend),
+            env_overrides={"TRTLLM_DISAGG_ROLE": role},
+        )
+        executor = SimpleNamespace(llm_args=llm_args, num_fetch_requests=0)
+        _creator()._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+        if waits is None:
+            assert not hasattr(donor, "wait_traffic") and not hasattr(donor, "traffic_probe")
+            continue
+        assert donor.wait_traffic is waits and donor.traffic_probe() is False
+        executor.num_fetch_requests = 1
+        assert donor.traffic_probe() is True
+
+
 def _construction_creator(monkeypatch):
     """The creator module with the GPU memory monitor stubbed out.
 
@@ -1842,6 +1868,18 @@ def test_fleet_vote_and_late_phase():
 
     creator._share_egm_stop(follower, FollowerDist())
     assert scopes == ["first"]
+
+    # A measured donor also shares an unmeasured stop, which it publishes alike.
+    class UnmeasuredDist:
+        def allgather(self, obj):
+            return [(platform.node(), "egm_unmeasured", "first"), obj]
+
+    stopped.clear()
+    creator._share_egm_stop(follower, UnmeasuredDist())
+    assert stopped == []
+    follower.measured = object()
+    creator._share_egm_stop(follower, UnmeasuredDist())
+    assert stopped == ["egm_uncharged"]
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)

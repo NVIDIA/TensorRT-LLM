@@ -1,0 +1,47 @@
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index dcf9b6b3..ba4a31de 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -1115,6 +1115,13 @@ tl::expected<void, ErrorCode> FileStorage::DrainLocalDiskSegment(
+ 
+ namespace {
+ 
++// A write that failed this way may still be copying into its destination
++// replica: the master's reaper reclaims that replica after its release
++// timeout instead of the failure notice freeing it for reuse at once.
++inline bool PromotionWriteMayBeRunning(ErrorCode err) {
++    return err == ErrorCode::TRANSFER_FAIL || err == ErrorCode::INTERNAL_ERROR;
++}
++
+ // RAII guard for master-side promotion state: unless dismissed, the
+ // destructor notifies the master that promotion failed so the staged
+ // PROCESSING replica and the in-flight slot are released eagerly instead of
+@@ -1227,6 +1234,7 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+         LOG(WARNING) << "Promotion: TransferWrite failed for key=" << key
+                      << ", error=" << write_err;
+         ParkPromotionSource(source.holder);
++        if (PromotionWriteMayBeRunning(write_err)) guard.Dismiss();
+         return tl::make_unexpected(write_err);
+     }
+ 
+@@ -1453,6 +1461,7 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+                 LOG(WARNING) << "Promotion: TransferWrite failed for key="
+                              << st.task->key << ", error=" << write_err;
+                 ParkPromotionSource(src.holder);
++                if (PromotionWriteMayBeRunning(write_err)) st.guard->Dismiss();
+                 return;
+             }
+             auto notify_res =
+diff --git a/mooncake-store/tests/file_storage_promotion_test.cpp b/mooncake-store/tests/file_storage_promotion_test.cpp
+index 2f9630cb..2ac39b50 100644
+--- a/mooncake-store/tests/file_storage_promotion_test.cpp
++++ b/mooncake-store/tests/file_storage_promotion_test.cpp
+@@ -434,6 +434,8 @@ TEST_F(FileStoragePromotionTest, FailedWriteKeepsItsStaging) {
+     EXPECT_EQ(fake->write_calls.load(), 1);  // s2 found no free staging
+     EXPECT_FALSE(StagingHasRoomFor(3 << 20));
+     EXPECT_TRUE(StagingHasRoomFor(512 << 10));
++    // s1's replica stays with the master's reaper; only s2 is released.
++    EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"s2"}));
+ }
+ 
+ TEST_F(FileStoragePromotionTest, PrefetchKeysForwardsTenantToPromotion) {
