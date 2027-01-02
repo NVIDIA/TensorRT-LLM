@@ -792,8 +792,12 @@ class HarmonyAdapter:
                     if content:
                         dev_instructions.append(content.strip())
                 elif role == "assistant":
-                    # Track tool calls for later mapping
+                    # Track tool calls for later mapping; materialize non-sequence
+                    # iterables (e.g. generators/iterators) so the second pass still sees them.
                     tool_calls = msg.get("tool_calls", [])
+                    if tool_calls and not isinstance(tool_calls, (list, tuple)):
+                        tool_calls = list(tool_calls)
+                        msg = {**msg, "tool_calls": tool_calls}
                     for tool_call in tool_calls:
                         tool_call_id = tool_call.get("id")
                         func_name = tool_call.get("function", {}).get("name")
