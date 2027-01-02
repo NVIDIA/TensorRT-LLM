@@ -86,6 +86,7 @@ from tensorrt_llm.serve.render.fingerprint import fingerprint_summary
 from tensorrt_llm.serve.router import (
     ROUTING_CONTENT_REQUIRED,
     ContextCancellationCapabilityError,
+    ConversationRouter,
     CoordinatorDelegatingRouter,
     KeyedRouter,
     KvCacheAwareRouter,
@@ -418,26 +419,36 @@ class DisaggCoordinatorService(DisaggCoordinator):
     ) -> Tuple[Optional[str], dict, Optional[int]]:
         """Select through a non-pooled router under the reservation lock, and reserve the server."""
         async with self._reservation_lock(reservation_key):
-            if self._disarm_reservation(
-                reservation_key,
-                wake_if_empty=reservation_key[0] == "context"
-                and self._context_cancellation_enabled,
-            ):
-                await router.finish_request_by_id(req_id, False)
+            protected_context = reservation_key[0] == "context" and self._context_cancellation_enabled
             if (
-                reservation_key[0] == "context"
-                and self._context_cancellation_enabled
-                and not router.has_prepared_server
+                isinstance(router, ConversationRouter)
+                and reservation_key in self._reservation_deadlines
+                and (not protected_context or router.has_prepared_server)
             ):
-                raise ServerPreparationPending("No admitted CTX worker is available")
-            server, info, request_id = await router.get_next_server_by_key(
-                routing_key, req_id=req_id, exclude_server=exclude_server
-            )
+                # Validate the new key under the placement lock before dropping
+                # either the old lease or its pending load.
+                def retire_lease():
+                    self._disarm_reservation(reservation_key, wake_if_empty=protected_context)
+
+                server, info, request_id = await router.get_next_server_by_key(
+                    routing_key,
+                    req_id=req_id,
+                    exclude_server=exclude_server,
+                    retire_lease=retire_lease,
+                )
+            else:
+                if self._disarm_reservation(reservation_key, wake_if_empty=protected_context):
+                    await router.finish_request_by_id(req_id, False)
+                if protected_context and not router.has_prepared_server:
+                    raise ServerPreparationPending("No admitted CTX worker is available")
+                server, info, request_id = await router.get_next_server_by_key(
+                    routing_key, req_id=req_id, exclude_server=exclude_server
+                )
             # A router that placed nothing asks for more routing input; the
             # worker repeats the select with it, so nothing is reserved.
             if server is not None:
                 admission = None
-                if reservation_key[0] == "context" and self._context_cancellation_enabled:
+                if protected_context:
                     # Use the metadata captured by the grant, not another lookup by URL.
                     admission = info.get("server_info", {}).get("_ctx_admission")
                     if not admission:
