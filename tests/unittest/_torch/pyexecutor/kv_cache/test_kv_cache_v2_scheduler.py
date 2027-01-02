@@ -1504,6 +1504,22 @@ class TestInflightPrefixWait:
         self.run_chunk(owner)
         return owner
 
+    def test_remote_tail_retry_counts_only_final_prefix_waits(self):
+        mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 3)
+        sched = make_scheduler(mgr, max_batch_size=1, max_num_tokens=100000)
+        owner = self._owner_in_flight(sched)
+        source = self.make_request(3, shared=False)
+        source.py_csa2_remote_tail_mode = "source"
+        other = self.make_request(4, shared=False)
+        reqs = [owner, source, self.make_request(1), other, self.make_request(2)]
+
+        # The source cannot get pages. On retry, 1 waits for the owner and
+        # 4 fills the only slot before the scheduler reaches waiter 2.
+        mgr.count_prefix_waits.reset_mock()
+        out = sched.schedule_request(reqs, {owner.request_id})
+        assert ids(out.context_requests) == [4]
+        mgr.count_prefix_waits.assert_called_once_with(1)
+
     @pytest.mark.parametrize("tail", [-1, PROMPT_LEN - TOKENS_PER_BLOCK])
     def test_request_does_not_wait_for_a_prefix_its_recompute_tail_cannot_claim(self, tail):
         """The spec recompute tail caps the claim, so the request would gain
