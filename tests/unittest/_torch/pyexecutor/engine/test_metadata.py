@@ -18,6 +18,9 @@ from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinea
 from tensorrt_llm._torch.attention.metadata.draft.dflash import DFlashDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import LinearDraftLengthsMetadata
+from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import (
+    ReadOnlyDraftLengthsMetadata,
+)
 from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
     SharedKVCacheDenseLinearDraftMetadata,
 )
@@ -608,6 +611,12 @@ def test_build_attention_metadata_v2_minimax_m3_eagle3(
             False,
             SharedKVCacheLinearDraftMetadata,
         ),
+        (
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            "read_only",
+            False,
+            SharedKVCacheLinearDraftMetadata,
+        ),
         (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, "separate", False, LinearDraftMetadata),
         (
             SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
@@ -636,7 +645,7 @@ def test_build_attention_metadata_v2_selects_draft(
     monkeypatch: pytest.MonkeyPatch,
     call_builder: partial,
     mode: SpeculativeDecodingMode,
-    cache: Literal["absent", "identical", "separate"],
+    cache: Literal["absent", "identical", "separate", "read_only"],
     embedded: bool,
     expected: type[DraftMetadata] | None,
 ) -> None:
@@ -645,7 +654,12 @@ def test_build_attention_metadata_v2_selects_draft(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.base.build_metadata", build)
     target = SimpleNamespace()
-    draft = {"absent": None, "identical": target, "separate": SimpleNamespace()}[cache]
+    draft = {
+        "absent": None,
+        "identical": target,
+        "separate": SimpleNamespace(),
+        "read_only": None,
+    }[cache]
     call_builder(
         kv_cache_manager=target,
         draft_kv_cache_manager=draft,
@@ -654,6 +668,7 @@ def test_build_attention_metadata_v2_selects_draft(
             is_linear_tree=True,
             max_draft_len=3,
             draft_is_embedded_in_target=embedded,
+            _use_shared_kv_cache=cache == "read_only",
         ),
     )
     build.assert_called_once()
@@ -663,7 +678,9 @@ def test_build_attention_metadata_v2_selects_draft(
         SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
         SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
     ):
-        expected_types.add(LinearDraftLengthsMetadata)
+        expected_types.add(
+            ReadOnlyDraftLengthsMetadata if cache == "read_only" else LinearDraftLengthsMetadata
+        )
     assert {cls for cls in metadata_types if issubclass(cls, DraftMetadata)} == expected_types
     assert inputs.draft_kv_cache_manager is draft
     assert inputs.max_draft_tokens == 3

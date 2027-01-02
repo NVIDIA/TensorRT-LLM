@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1706,7 +1706,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         assert attrs["attention_metadata"]() is core
 
     assert next_draft_tokens.shape == (batch_size, runtime_draft_len)
-    assert hook_events == [
+    expected_events = [
         ("begin_draft_loop", ),
         ("begin_draft_step", "0"),
         ("end_draft_step", "0"),
@@ -1716,6 +1716,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         ("end_draft_step", "2"),
         ("end_draft_loop", ),
     ]
+    assert hook_events == expected_events
     expected_snapshots = []
     for step, kv_lens in enumerate(expected_kv_lens):
         contexts = num_contexts if step == 0 else 0
@@ -1787,6 +1788,90 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     assert next_draft_tokens_retry.shape == (batch_size, runtime_draft_len)
     assert step_snapshots == expected_snapshots
     assert hook_events[-1] == ("end_draft_loop", )
+
+    if shared_kv_cache:
+        from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import \
+            ReadOnlyDraftLengthsMetadata
+        from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import \
+            SharedKVCacheLinearDraftMetadata
+
+        class _ReadOnlyHooks(_HookRecorder):
+            requires = (ReadOnlyDraftLengthsMetadata, )
+
+        # Run the same verification batch with an assistant that reads a frozen prefix.
+        target = build_metadata(
+            [
+                TrtllmCoreMetadata, SharedKVCacheLinearDraftMetadata,
+                ReadOnlyDraftLengthsMetadata, _ReadOnlyHooks
+            ],
+            cfg,
+        )
+        hooks = target.get_metadata(DraftMetadata)
+        assert hooks is not None
+        target.prepare_all(step_inputs)
+        view = hooks.draft_metadata
+        view.prepare_all(step_inputs)
+        if disagg_gen:
+            target.prepare_all(core.inputs)
+        target_totals = [0, 250] if disagg_gen else [5, 38]
+        assert target.host_total_kv_lens.tolist() == target_totals
+        hooks.begin_draft_loop_all(num_accepted)
+        for step in range(runtime_draft_len):
+            hooks.begin_draft_step_all(step)
+            assert view.num_contexts == 0
+            assert view.seq_lens_cuda.tolist() == [1] * batch_size
+            assert view.kv_lens_cuda_runtime.tolist() == (
+                [128, 115] if disagg_gen else [5, 12, 23])
+            hooks.end_draft_step_all(step)
+        hooks.end_draft_loop_all()
+        assert torch.equal(target.kv_lens_cuda, target_kv_lens_cuda_before)
+        assert torch.equal(target.seq_lens_cuda, target_seq_lens_cuda_before)
+
+        assert view.kv_cache_block_offsets is target.kv_cache_block_offsets
+        assert view.kv_lens_cuda.data_ptr() != target.kv_lens_cuda.data_ptr()
+        hook_events.clear()
+        attrs = {"attention_metadata": weakref.ref(target)}
+        calls = []
+
+        def assistant_step(*, attn_metadata, input_ids, recurrent_hidden_states,
+                           **kwargs):
+            assert get_model_extra_attrs()["attention_metadata"](
+            ) is attn_metadata is view
+            assert hook_events[-1] == ("begin_draft_step", str(len(calls)))
+            assert view.num_contexts == 0
+            assert view.seq_lens_cuda.tolist() == [1] * batch_size
+            assert view.kv_lens_cuda_runtime.tolist() == (
+                [128, 115] if disagg_gen else [5, 12, 23])
+            assert view.host_total_kv_lens.tolist() == [0, sum(target_totals)]
+            assert target.host_total_kv_lens.tolist() == target_totals
+            calls.append(input_ids)
+            return recurrent_hidden_states, recurrent_hidden_states
+
+        draft_model.forward_draft_step = assistant_step
+        worker._prepare_shared_kv_draft_inputs = (
+            Eagle3OneModelWorker._prepare_shared_kv_draft_inputs.__get__(worker)
+        )
+        spec_metadata.context_prompt_lookahead_tokens = torch.full(
+            (batch_size, ), -1, dtype=torch.int32)
+        inputs = make_inputs()
+        with model_extra_attrs(attrs):
+            Eagle3OneModelWorker._forward_external_shared_target_kv_draft_loop(
+                worker,
+                position_ids=inputs["position_ids"],
+                hidden_states=inputs["hidden_states"],
+                attn_metadata=target,
+                spec_metadata=spec_metadata,
+                draft_model=draft_model,
+                accepted_tokens=torch.zeros((batch_size, runtime_draft_len + 1),
+                                            dtype=torch.int32),
+                num_accepted_tokens=num_accepted,
+                num_contexts=num_contexts,
+                batch_size=batch_size)
+            assert attrs["attention_metadata"]() is target
+        assert len(calls) == runtime_draft_len
+        assert hook_events == expected_events
+        assert torch.equal(target.kv_lens_cuda, target_kv_lens_cuda_before)
+        assert torch.equal(target.seq_lens_cuda, target_seq_lens_cuda_before)
 
 
 if __name__ == "__main__":

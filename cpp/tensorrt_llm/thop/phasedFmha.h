@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -155,14 +156,20 @@ public:
 private:
     template <typename T>
     void runGenerationImpl(AttentionVariant const& op, FmhaParams const& p, cudaStream_t stream);
-    void launchContext(kernels::MHARunnerParams const& runnerParams, int headDimPerStageKv);
-    void launchGeneration(FmhaParams const& p, kernels::TllmGenFmhaRunnerParams& runnerParams);
+    [[nodiscard]] kernels::TllmGenFmhaRunnerParams makeContextParams(
+        kernels::MHARunnerParams const& runnerParams) const;
+    [[nodiscard]] kernels::TllmGenFmhaRunnerParams preparedContextParams(
+        FmhaParams const& p, cudaStream_t stream) const requires std::is_same_v<AttentionVariant, MHA>;
+    void launchGeneration(
+        FmhaParams const& p, kernels::TllmGenFmhaRunnerParams& runnerParams, kernels::TllmGenFmhaRunner& runner);
 
     kernels::MHARunnerFixedParams mContextParams{};
     std::unique_ptr<kernels::TllmGenFmhaRunner> mContextRunner;
-    /// Q is FP8 over FP8 and NVFP4 caches, the activation type otherwise.
+    /// The preprocessing kernel emits FP8 queries for FP8 and NVFP4 caches.
     kernels::Data_type mGenerationQDataType{};
     std::unique_ptr<kernels::TllmGenFmhaRunner> mGenerationRunner;
+    /// Prepared BF16 queries can use the FP8 cache without quantizing the query.
+    std::unique_ptr<kernels::TllmGenFmhaRunner> mBf16QueryFp8KvRunner;
 };
 
 /// fmha_v2 kernels: the context FMHA, and the MLA generation kernels over the paged latent cache.

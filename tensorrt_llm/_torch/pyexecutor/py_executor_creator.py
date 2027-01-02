@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import copy
@@ -380,7 +380,7 @@ def _flashinfer_one_engine_spec_supported(attn_backend: str,
     Other speculative modes are admitted when they do not need a separate
     draft KV cache manager. The overlap scheduler has an independent guard.
     """
-    if spec_config is None or attn_backend != "FLASHINFER":
+    if spec_config is None or attn_backend.upper() != "FLASHINFER":
         return True
     if spec_config.spec_dec_mode.is_dflash():
         return False

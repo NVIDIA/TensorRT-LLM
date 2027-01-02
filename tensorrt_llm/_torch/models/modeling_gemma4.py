@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,7 +50,7 @@ from ..attention.backends.interface import (
     PredefinedAttentionMask,
     RopeParams,
 )
-from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.backends.trtllm import TrtllmAttention, trtllm_supports_swa_scratch_reuse
 from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
@@ -454,6 +454,12 @@ class Gemma4Attention(QKNormRoPEAttention):
 
         self.use_k_eq_v = use_k_eq_v
 
+        # The external assistant queries the next position with only the accepted prefix cached.
+        # Fused RoPE derives the last cached position instead.
+        assistant_query = is_kv_shared and model_config.is_speculative_draft
+        fuse_sliding_rope = (
+            is_sliding and not assistant_query and not self._use_trtllm_fused_qkv_prep
+        )
         super().__init__(
             hidden_size=config.hidden_size,
             num_attention_heads=layer_num_q_heads,
@@ -473,7 +479,7 @@ class Gemma4Attention(QKNormRoPEAttention):
             # module layer because fused preprocessing cannot represent that
             # pairing with only the logical rotary dimension. Sliding layers
             # let the backend decide whether it can fuse RoPE.
-            rope_fusion=None if is_sliding and not self._use_trtllm_fused_qkv_prep else False,
+            rope_fusion=None if fuse_sliding_rope else False,
         )
 
         # Fix proportional RoPE for full-attention layers.
@@ -519,12 +525,6 @@ class Gemma4Attention(QKNormRoPEAttention):
             # the rotate split, matching HF's rotate_half(head_dim//2) pairing.
             self.rotary_emb.head_dim = layer_head_dim
 
-        # With FlashInfer, use trtllm-gen only on datacenter Blackwell and FA2
-        # elsewhere. The TRTLLM backend selects phased FMHA directly and does
-        # not expose this FlashInfer option.
-        if hasattr(self.attn, "flashinfer_backend"):
-            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
-
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.
         if cache_layer_idx is not None and cache_layer_idx != layer_idx:
@@ -569,7 +569,6 @@ class Gemma4Attention(QKNormRoPEAttention):
         # backend's quantization state is finalized after __init__. The
         # unfused path below stays as the reference / fallback.
         self._fused_qkv_prep: Optional[bool] = None
-        self._fused_qkv_prep_out_fp8 = False
         self._fused_qkv_prep_kv_fp8 = False
         self._fused_prep_blocked = False
 
@@ -577,16 +576,11 @@ class Gemma4Attention(QKNormRoPEAttention):
         if self._fused_qkv_prep is None:
             rot = self.rotary_emb
             has_fp8_kv = getattr(self.attn, "has_fp8_kv_cache", False)
-            use_flashinfer_fp8 = (
-                getattr(self.attn, "flashinfer_backend", None) == "trtllm-gen" and has_fp8_kv
-            )
             self._fused_qkv_prep = (
                 not self.fuse_qk_norm_rope
                 and not self.skip_rope
-                # KV-shared layers rope only Q, which every backend takes as
-                # BF16. Otherwise: FlashInfer consumes separate Q/K/V (FP8 on
-                # trtllm-gen with an FP8 cache, BF16 elsewhere), and native
-                # TRTLLM consumes the kernel's packed BF16 output.
+                # Shared layers use BF16 Q. FlashInfer takes separate Q/K/V.
+                # TRTLLM takes packed BF16 QKV.
                 and (
                     self.is_kv_shared
                     or self.attn_backend == "FLASHINFER"
@@ -609,8 +603,7 @@ class Gemma4Attention(QKNormRoPEAttention):
                 and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
                 and self.q_norm.variance_epsilon == self.v_norm.variance_epsilon
             )
-            self._fused_qkv_prep_out_fp8 = use_flashinfer_fp8 and not self.is_kv_shared
-            # Other FlashInfer kernels (FA2, XQA) take BF16 Q over an FP8 cache: emit FP8 K/V only.
+            # FA2 and XQA take BF16 Q with FP8 K/V for an FP8 cache.
             self._fused_qkv_prep_kv_fp8 = (
                 has_fp8_kv and self.attn_backend == "FLASHINFER" and not self.is_kv_shared
             )
@@ -649,7 +642,6 @@ class Gemma4Attention(QKNormRoPEAttention):
                         self.num_heads,
                         0,
                         self.head_dim,
-                        out_fp8=False,
                     )
                     return q, None, None
                 q_raw = self.q_norm(q.reshape(-1, self.head_dim)).reshape(-1, self.q_size)
@@ -660,15 +652,13 @@ class Gemma4Attention(QKNormRoPEAttention):
                     # falls through to the reference rotate_half
                     # implementation — correct regardless of head_dim.
                     [q_raw] = self.rotary_emb(position_ids, [q_raw])
-                # Return None for k/v so FlashInfer skips cache append.
+                # Shared layers read the cache of the source layer.
                 return q_raw, None, None
 
             # Fused path: one Triton kernel reads the packed QKV GEMM output
             # (strided per-head views), applies q/k/v RMSNorm + RoPE, and
             # emits Q/K/V directly — replacing the reshape copies, three
-            # norms, and the rope launch. With an FP8 cache on FlashInfer it
-            # also emits FP8 K/V (and FP8 Q on trtllm-gen) instead of
-            # launching backend casts.
+            # norms, and the rope launch. With an FP8 cache, FlashInfer takes FP8 K/V.
             if k is None and v is None and self._fused_qkv_prep_applicable(q, position_ids):
                 return gemma4_fused_qkv_norm_rope_quant(
                     q,
@@ -680,7 +670,6 @@ class Gemma4Attention(QKNormRoPEAttention):
                     self.num_heads,
                     self.num_key_value_heads,
                     self.head_dim,
-                    out_fp8=self._fused_qkv_prep_out_fp8,
                     packed_output=self._use_trtllm_fused_qkv_prep,
                     kv_out_fp8=self._fused_qkv_prep_kv_fp8,
                 )
@@ -1669,15 +1658,14 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         FA2 because the TRTLLM backend's non-trtllm-gen fallback (MMHA) supports
         head sizes only up to 256, while Gemma4 full-attention layers use 512;
         their bidirectional multimodal masks use the existing Triton custom-mask
-        context path. External shared-KV MTP also requires FlashInfer attention
-        metadata.
+        context path.
         """
         speculative_config = getattr(llm_args, "speculative_config", None)
         spec_dec_mode = getattr(speculative_config, "spec_dec_mode", None)
         uses_external_shared_kv = (
             spec_dec_mode is not None and spec_dec_mode.is_mtp_eagle_one_model()
         )
-        default_backend = "FLASHINFER" if uses_external_shared_kv or not is_sm_100f() else "TRTLLM"
+        default_backend = "TRTLLM" if is_sm_100f() else "FLASHINFER"
         effective_backend = default_backend
         if "attn_backend" in getattr(llm_args, "model_fields_set", set()):
             effective_backend = llm_args.attn_backend
@@ -1687,6 +1675,11 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             and trtllm_supports_swa_scratch_reuse()
         )
         kv_cache_config = llm_args.kv_cache_config
+        if uses_external_shared_kv and kv_cache_config.enable_swa_scratch_reuse:
+            raise ValueError(
+                "Gemma 4 external shared-KV MTP does not support SWA scratch reuse. "
+                "Set kv_cache_config.enable_swa_scratch_reuse=False."
+            )
         if enable_scratch and kv_cache_config.enable_block_reuse:
             enable_scratch = False
         return {
@@ -2127,6 +2120,19 @@ class Gemma4AssistantForCausalLM(DecoderModelForCausalLM[Gemma4TextModel, Gemma4
         # embeddings have the backbone width and are shared separately.
         self.target_input_embeddings = None
 
+    @staticmethod
+    def _kv_format(attention: Gemma4Attention) -> str:
+        if not isinstance(attention.attn, TrtllmAttention):
+            raise ValueError("A native Gemma 4 assistant requires a TRTLLM target KV source.")
+        mode = attention.attn.quant_mode
+        if mode.has_fp8_kv_cache():
+            return "FP8"
+        if mode.has_fp4_kv_cache():
+            return "NVFP4"
+        if mode.has_int8_kv_cache():
+            return "INT8"
+        return str(attention.q_norm.weight.dtype)
+
     def load_weights_from_target_model(
         self,
         target_model: "Gemma4ForCausalLM | Gemma4ForConditionalGeneration",
@@ -2139,13 +2145,22 @@ class Gemma4AssistantForCausalLM(DecoderModelForCausalLM[Gemma4TextModel, Gemma4
         target_config = target_llm.config
         num_source_layers = target_config.num_hidden_layers - target_config.num_kv_shared_layers
         source_layer_types = target_config.layer_types[:num_source_layers]
-        for layer in self.model.layers:
+        for assistant_idx, layer in enumerate(self.model.layers):
             layer_type = "sliding_attention" if layer.is_sliding else "full_attention"
             if layer_type not in source_layer_types:
                 raise ValueError(f"Target Gemma4 model has no KV source for {layer_type}")
             source_layer_idx = (
                 len(source_layer_types) - 1 - source_layer_types[::-1].index(layer_type)
             )
+            if layer.self_attn.attn_backend.upper() == "TRTLLM":
+                source = target_llm.model.layers[source_layer_idx].self_attn
+                source_format = self._kv_format(source)
+                assistant_format = self._kv_format(layer.self_attn)
+                if assistant_format != source_format:
+                    raise ValueError(
+                        f"Gemma 4 assistant layer {assistant_idx} expects {assistant_format} KV, "
+                        f"but target layer {source_layer_idx} stores {source_format} KV."
+                    )
             layer.self_attn.attn.layer_idx = source_layer_idx
 
     @staticmethod

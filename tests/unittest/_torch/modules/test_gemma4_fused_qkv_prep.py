@@ -16,7 +16,7 @@
 
 The reference reproduces the exact serving-path math it replaces:
 split_qkv strided views -> RMSNorm (fp32 accum, bf16 round) -> neox RoPE from
-the fp32 cos/sin table (bf16 round) -> .to(float8_e4m3fn).
+the fp32 cos/sin table (bf16 round) -> optional FP8 conversion for K/V.
 """
 
 import pytest
@@ -47,7 +47,7 @@ def _make_cos_sin(max_pos: int, head_dim: int, rotary_frac: float, theta: float)
     return torch.stack([sinusoid.cos(), sinusoid.sin()], dim=1).cuda().contiguous()
 
 
-def _ref_chain(qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8):
+def _ref_chain(qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, kv_out_fp8):
     q_size, kv_size = nq * hd, nk * hd
     q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
@@ -76,9 +76,9 @@ def _ref_chain(qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8):
         return torch.cat([o1, o2], dim=-1).to(torch.bfloat16).reshape(x.shape[0], -1)
 
     qr, kr = rope(qn), rope(kn)
-    if out_fp8:
+    if kv_out_fp8:
         f8 = torch.float8_e4m3fn
-        return qr.to(f8), kr.to(f8), vn.to(f8)
+        return qr, kr.to(f8), vn.to(f8)
     return qr, kr, vn
 
 
@@ -113,11 +113,11 @@ def test_fused_qkv_prep_parity_fp8(nq, nk, hd, rotary_frac, theta, n_tokens):
     eps = 1e-6
 
     fq, fk, fv = gemma4_fused_qkv_norm_rope_quant(
-        qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8=True
+        qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, kv_out_fp8=True
     )
-    rq, rk, rv = _ref_chain(qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8=True)
+    rq, rk, rv = _ref_chain(qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, kv_out_fp8=True)
 
-    _assert_close_fp8(fq, rq, "q")
+    torch.testing.assert_close(fq, rq, atol=0.02, rtol=0.02)
     _assert_close_fp8(fk, rk, "k")
     _assert_close_fp8(fv, rv, "v")
 
@@ -137,10 +137,10 @@ def test_fused_qkv_prep_parity_bf16_and_strided():
     eps = 1e-6
 
     fq, fk, fv = gemma4_fused_qkv_norm_rope_quant(
-        qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8=False
+        qkv, position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd
     )
     rq, rk, rv = _ref_chain(
-        qkv.contiguous(), position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, out_fp8=False
+        qkv.contiguous(), position_ids, cos_sin, q_w, k_w, eps, nq, nk, hd, kv_out_fp8=False
     )
 
     for f, r, name in ((fq, rq, "q"), (fk, rk, "k"), (fv, rv, "v")):
@@ -180,7 +180,6 @@ def test_fused_qkv_prep_packed_bf16(nq, nk, hd, rotary_frac, theta, n_tokens):
         nq,
         nk,
         hd,
-        out_fp8=False,
         packed_output=True,
     )
 
@@ -201,7 +200,7 @@ def test_fused_qkv_prep_packed_bf16(nq, nk, hd, rotary_frac, theta, n_tokens):
         nq,
         nk,
         hd,
-        out_fp8=False,
+        kv_out_fp8=False,
     )
     ref = torch.cat([rq, rk, rv], dim=-1)
     assert torch.allclose(packed.float(), ref.float(), atol=0.02, rtol=0.02), (
@@ -225,7 +224,7 @@ def test_fused_qkv_prep_rejects_packed_fp8():
             1,
             1,
             128,
-            out_fp8=True,
+            kv_out_fp8=True,
             packed_output=True,
         )
 

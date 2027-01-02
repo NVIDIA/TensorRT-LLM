@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Set
 
@@ -18,10 +17,10 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..attention.backends import AttentionMetadata
-from ..attention.backends.flashinfer import FlashInferAttentionMetadata
+from ..attention.backends.interface import (AttentionMetadata,
+                                            bind_attention_metadata)
 from ..attention.backends.sparse.params import MTPIndexShareMetadata
-from ..attention.metadata.core import TrtllmCoreMetadata
+from ..attention.metadata.base import Metadata as AttentionMetadataV2
 from ..attention.metadata.draft.base import DraftMetadata
 from ..model_config import ModelConfig
 from ..modules.bf16_draft_head import is_plain_mtp_shared_head
@@ -31,7 +30,6 @@ from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
                                            SpeculativeAcceptance)
 from ..pyexecutor.scheduler import ScheduledRequests
-from ..utils import get_model_extra_attrs
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
@@ -465,6 +463,23 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
                 break
 
 
+def _begin_draft_loop(scope: contextlib.ExitStack, hooks: DraftMetadata,
+                      num_accepted_tokens: torch.Tensor):
+    """Prepare the first draft step and restore the target binding on exit."""
+    hooks.begin_draft_loop_all(num_accepted_tokens)
+    scope.callback(hooks.end_draft_loop_all)
+    hooks.begin_draft_step_all(0)
+    draft = hooks.draft_metadata
+    scope.enter_context(bind_attention_metadata(draft))
+    return draft
+
+
+def _end_draft_step(hooks: DraftMetadata, step: int, num_steps: int) -> None:
+    hooks.end_draft_step_all(step)
+    if step + 1 < num_steps:
+        hooks.begin_draft_step_all(step + 1)
+
+
 class Eagle3OneModelWorker(SpecWorkerBase):
     """Unified one-model worker for Eagle3 and MTP Eagle speculative decoding.
 
@@ -764,6 +779,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     max_draft_len=runtime_draft_len,
                 )
 
+            uses_metadata_v2 = isinstance(attn_metadata, AttentionMetadataV2)
             if self._uses_external_shared_target_kv:
                 next_new_tokens = None
                 next_draft_tokens = (
@@ -781,9 +797,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             else:
                 # The step-0 sequence lengths, before the draft loop rewrites them.
                 pre_draft_seq_lens = attn_metadata._seq_lens_cuda
-                # Metadata v2 gives the draft loop its own metadata.
-                uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
-                # Save the target metadata for restoration after the draft loop.
+                # Only metadata v1 modifies the target during the draft loop.
                 if not uses_metadata_v2:
                     self._prepare_attn_metadata_for_spec_dec(attn_metadata)
 
@@ -834,7 +848,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.batch_indices_cuda, batch_size,
                 num_accepted_tokens)
 
-        if not isinstance(attn_metadata, TrtllmCoreMetadata):
+        if not uses_metadata_v2:
             attn_metadata.use_spec_decoding = True
 
         # The state kept beside the declared one is committed only once draft
@@ -863,11 +877,6 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         batch_size,
     ):
         """Draft with an external Q-only assistant over accepted target KV."""
-        if not isinstance(attn_metadata, FlashInferAttentionMetadata):
-            raise TypeError(
-                "External shared-target-KV MTP requires FlashInfer attention "
-                "metadata.")
-
         (
             draft_input_ids,
             recurrent_hidden_states,
@@ -884,44 +893,54 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.context_prompt_lookahead_tokens),
         )
 
-        draft_metadata = attn_metadata.get_draft_metadata()
-        draft_metadata.update_shared_kv_draft_lengths(attn_metadata,
-                                                      num_accepted_tokens,
-                                                      num_contexts)
-        draft_metadata.use_spec_decoding = False
-        draft_metadata.padded_num_tokens = None
-        draft_metadata.all_rank_num_tokens = (
-            spec_metadata.subseq_all_rank_num_tokens)
-
         next_draft_tokens = []
-        for draft_step in range(spec_metadata.runtime_draft_len):
-            if self.guided_decoder is not None:
-                self.guided_decoder.add_draft_batch(
-                    draft_input_ids,
-                    num_accepted_tokens,
-                    draft_step=draft_step,
-                )
+        runtime_draft_len = spec_metadata.runtime_draft_len
+        with contextlib.ExitStack() as draft_scope:
+            if isinstance(attn_metadata, AttentionMetadataV2):
+                draft_hooks = attn_metadata.get_metadata(DraftMetadata)
+                assert draft_hooks is not None
+                draft_metadata = _begin_draft_loop(draft_scope, draft_hooks,
+                                                   num_accepted_tokens)
+            else:
+                draft_hooks = None
+                draft_metadata = attn_metadata.shared_kv_draft_view(
+                    num_accepted_tokens)
+                draft_scope.enter_context(
+                    bind_attention_metadata(draft_metadata))
+            draft_metadata.use_spec_decoding = False
+            draft_metadata.padded_num_tokens = None
+            draft_metadata.all_rank_num_tokens = spec_metadata.subseq_all_rank_num_tokens
 
-            draft_logits, recurrent_hidden_states = (
-                draft_model.forward_draft_step(
-                    input_ids=draft_input_ids,
-                    position_ids=draft_position_ids,
-                    recurrent_hidden_states=recurrent_hidden_states,
-                    attn_metadata=draft_metadata,
-                    spec_metadata=spec_metadata,
-                ))
-            if self.guided_decoder is not None:
-                self.guided_decoder.execute_draft_batch(
+            for draft_step in range(runtime_draft_len):
+                if self.guided_decoder is not None:
+                    self.guided_decoder.add_draft_batch(
+                        draft_input_ids,
+                        num_accepted_tokens,
+                        draft_step=draft_step,
+                    )
+
+                draft_logits, recurrent_hidden_states = (
+                    draft_model.forward_draft_step(
+                        input_ids=draft_input_ids,
+                        position_ids=draft_position_ids,
+                        recurrent_hidden_states=recurrent_hidden_states,
+                        attn_metadata=draft_metadata,
+                        spec_metadata=spec_metadata,
+                    ))
+                if self.guided_decoder is not None:
+                    self.guided_decoder.execute_draft_batch(
+                        draft_logits,
+                        draft_step=draft_step,
+                    )
+                draft_input_ids = self.sample_draft_tokens(
                     draft_logits,
+                    spec_metadata,
+                    batch_size,
                     draft_step=draft_step,
                 )
-            draft_input_ids = self.sample_draft_tokens(
-                draft_logits,
-                spec_metadata,
-                batch_size,
-                draft_step=draft_step,
-            )
-            next_draft_tokens.append(draft_input_ids)
+                next_draft_tokens.append(draft_input_ids)
+                if draft_hooks is not None:
+                    _end_draft_step(draft_hooks, draft_step, runtime_draft_len)
 
         next_draft_tokens = torch.stack(next_draft_tokens, dim=1)
         if self.sa_enhancer is not None:
@@ -1012,8 +1031,6 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                    accepted_tokens=None,
                                    pre_draft_seq_lens=None):
         """Linear draft loop, unified for Eagle3 and MTP Eagle."""
-        from ..attention.backends.sparse.dsa import is_dsa_cache_manager
-
         runtime_draft_len = spec_metadata.runtime_draft_len
         num_gens = batch_size - num_contexts
         next_draft_tokens = []
@@ -1022,7 +1039,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # reads the pre-loop sequence lengths, since it writes the live ones.
         # V1 updates the target metadata in place. V2 uses separate draft metadata.
         draft_hooks = (attn_metadata.get_metadata(DraftMetadata) if isinstance(
-            attn_metadata, TrtllmCoreMetadata) else None)
+            attn_metadata, AttentionMetadataV2) else None)
         use_epilogue = (pre_draft_seq_lens is not None and self.is_mtp_eagle
                         and self.spec_decode_fast_paths
                         and self.guided_decoder is None and draft_hooks is None
@@ -1055,44 +1072,23 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 attn_metadata.set_in_mtp_draft_loop(True)
                 # Accepted counts let the indexer stash each gen's last-accepted row.
                 attn_metadata.set_mtp_num_accepted(num_accepted_tokens)
-                # The metadata outlives this call, so clear the state even when a
-                # draft step raises: a stale draft-loop flag would make the next
-                # target forward reuse these selections. The loop writes
-                # set_skip_topk on the metadata yielded below, which is this same
-                # object: draft_kv_cache_context swaps buffers in place for every
-                # TrtllmAttentionMetadata, and sparse metadata all derive from it.
+                # Clear the flags on failure so the next target step cannot reuse draft selections.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
             if draft_hooks is not None:
-                draft_hooks.begin_draft_loop_all(num_accepted_tokens)
-                draft_scope.callback(draft_hooks.end_draft_loop_all)
-                draft_hooks.begin_draft_step_all(0)
-                draft_attn_metadata = draft_hooks.draft_metadata
-                # The attention custom ops resolve the metadata from the
-                # model's extra attributes, not from their arguments.
-                extra_attrs = get_model_extra_attrs()
-                if extra_attrs is not None:
-                    target_metadata_ref = extra_attrs.get("attention_metadata")
-                    extra_attrs["attention_metadata"] = weakref.ref(
-                        draft_attn_metadata)
-                    draft_scope.callback(extra_attrs.__setitem__,
-                                         "attention_metadata",
-                                         target_metadata_ref)
+                draft_attn_metadata = _begin_draft_loop(draft_scope,
+                                                        draft_hooks,
+                                                        num_accepted_tokens)
             else:
                 draft_attn_metadata = draft_scope.enter_context(
                     self.draft_kv_cache_context(
                         attn_metadata,
                         draft_kv_cache_manager,
                         enable_draft_locality_domain_forkjoin=True))
+                if self.is_mtp_eagle and draft_kv_cache_manager is not None:
+                    draft_attn_metadata.on_mtp_draft_cache_bound(
+                        draft_kv_cache_manager)
             attn_metadata = draft_attn_metadata
             inputs["attn_metadata"] = draft_attn_metadata
-            if (draft_hooks is None and self.is_mtp_eagle
-                    and is_dsa_cache_manager(draft_kv_cache_manager)):
-                # Overlap scheduling corrects kv_lens_cuda from the runtime
-                # accepted-token counts inside the captured graph. The target
-                # forward refreshes target slot mappings during that correction;
-                # refresh once more after rebinding so the first draft forward
-                # writes the separate DSA indexer cache at the same positions.
-                attn_metadata.on_update_kv_lens()
             for i in range(runtime_draft_len):
                 if uses_mtp_index_share:
                     attn_metadata.set_skip_topk(i > 0)
@@ -1394,9 +1390,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
                 # Update attn_metadata for the next iteration.
                 if draft_hooks is not None:
-                    draft_hooks.end_draft_step_all(i)
-                    if i + 1 < runtime_draft_len:
-                        draft_hooks.begin_draft_step_all(i + 1)
+                    _end_draft_step(draft_hooks, i, runtime_draft_len)
                 elif i == 0:
                     attn_metadata._seq_lens[:batch_size].fill_(1)
                     if step0 is None:  # else: done by the step-0 epilogue

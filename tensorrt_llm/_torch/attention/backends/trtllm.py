@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import contextlib
+import copy
 import functools
 import math
 import os
@@ -27,6 +28,8 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import \
+    set_shared_kv_draft_lengths
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
@@ -274,6 +277,15 @@ class TokenMajorGenView:
     # Static row ceiling, not this step's row count. The attention op caches
     # workspace by max_num_requests, so a per-step value would thrash it.
     max_num_rows: int
+
+
+@dataclass
+class _SharedKvDraftBuffers:
+    query_lengths: torch.Tensor
+    query_lengths_cuda: torch.Tensor
+    kv_lengths_cuda: torch.Tensor
+    request_types: torch.Tensor
+    host_totals: torch.Tensor
 
 
 @dataclass(kw_only=True)
@@ -697,6 +709,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         # CUDA-graph metadata is a shallow copy that re-runs this method; give it
         # its own plan caches so each captured batch size plans its own wrappers.
         self.fmha_plan_caches = {}
+        self._shared_kv_draft_buffers: Optional[_SharedKvDraftBuffers] = None
         self.beam_shared_prefix_enabled = is_fmha_lib_enabled(
             "beam_shared_prefix")
         self.fmha_step_caches = {}
@@ -1436,6 +1449,50 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                         non_blocking=True)
             packed_block_offsets.append(block_offsets)
         return packed_block_offsets
+
+    def shared_kv_draft_view(
+            self,
+            num_accepted_tokens: torch.Tensor) -> "TrtllmAttentionMetadata":
+        """Give a read-only assistant one generation row per target request."""
+        n = self.num_seqs
+        buffers = self._shared_kv_draft_buffers
+        if buffers is None:
+            capacity = n if self.is_cuda_graph else self.max_num_sequences
+            buffers = _SharedKvDraftBuffers(
+                self.seq_lens.new_ones((capacity, )),
+                self.seq_lens_cuda.new_ones((capacity, )),
+                self.kv_lens_cuda_runtime.new_empty((capacity, )),
+                self.host_request_types_runtime.new_ones((capacity, )),
+                torch.empty_like(self.host_total_kv_lens),
+            )
+            if not self.is_cuda_graph:
+                self._shared_kv_draft_buffers = buffers
+        draft = copy.copy(self)
+        draft._seq_lens = buffers.query_lengths[:n]
+        draft._seq_lens_cuda = buffers.query_lengths_cuda[:n]
+        draft._seq_lens_kv = draft._seq_lens_kv_cuda = None
+        draft.num_contexts = 0
+        draft.ragged_verify_lens = None
+        draft.is_spec_decoding_enabled = False
+        draft.locality_domain_enabled = False
+        draft.fmha_step_caches = {}
+        # Share the page tables. Only the assistant's device lengths change
+        # after verification. The target's host lengths remain upper bounds.
+        draft.kv_lens_cuda = buffers.kv_lengths_cuda[:n]
+        draft.host_request_types = buffers.request_types[:n]
+        draft.host_total_kv_lens = buffers.host_totals
+        draft.host_total_kv_lens[0] = 0
+        draft.host_total_kv_lens[1] = self.kv_lens_runtime.sum()
+        draft._bind_runtime_views(
+            kv_lens_cuda=draft.kv_lens_cuda,
+            kv_lens=self.kv_lens_runtime,
+            prompt_lens_cuda=self.prompt_lens_cuda_runtime,
+            prompt_lens_cpu=self.prompt_lens_cpu_runtime,
+            host_request_types=draft.host_request_types,
+        )
+        set_shared_kv_draft_lengths(self, draft, num_accepted_tokens)
+        draft._bind_read_only_kv(self, draft.kv_lens_cuda_runtime)
+        return draft
 
     def _bind_runtime_views(
         self,
@@ -2621,7 +2678,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             with super().mixed_precision_kv_staging(layer_idx):
                 yield
             return
-        if not self._layer_takes_mixed_precision(layer_idx):
+        if self._read_only_kv or not self._layer_takes_mixed_precision(
+                layer_idx):
             yield
             return
         yield

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +25,7 @@ from ..chunked_prefill import ChunkedPrefillMetadata
 from ..core import TrtllmCoreMetadata
 from ..mla_context import MlaContextMetadata
 from .base import DraftMetadata
+from .read_only_lengths import ReadOnlyDraftLengthsMetadata
 
 if TYPE_CHECKING:
     from ..batch_inputs import MetadataConfig
@@ -54,11 +55,17 @@ def build_linear_draft_metadata(
         elif not dense:
             draft_types.append(cls)
 
+    core = mode.get_metadata(TrtllmCoreMetadata)
+    assert core is not None
+    read_only = mode.get_metadata(ReadOnlyDraftLengthsMetadata) is not None
     draft_config = dataclasses.replace(
         config,
         kv_cache_manager=config.kv_cache_manager if shared_kv_cache else manager,
         draft_kv_cache_manager=None,
         buffer_name_prefix="draft_",
+        read_only_block_offsets=core.kv_cache_block_offsets
+        if read_only and shared_kv_cache
+        else None,
     )
     if dense:
         features = config.runtime_features
@@ -83,8 +90,6 @@ def build_linear_draft_metadata(
     if draft is None:
         raise ValueError(f"{type(mode).__name__} requires TrtllmCoreMetadata on the draft")
     # The target and draft kernels run sequentially in the same workspace.
-    core = mode.get_metadata(TrtllmCoreMetadata)
-    assert core is not None
     draft.workspace = core.workspace
     draft.cuda_graph_workspace = core.cuda_graph_workspace
     if shared_kv_cache and not dense:

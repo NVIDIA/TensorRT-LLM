@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """SM103 reference cells for Ergo's packed queries, paged KV and causal attention."""
 
@@ -313,24 +313,22 @@ def _prefill(cell: Cell, rng: torch.Generator) -> None:
     cols = torch.arange(4 * ((width + 3) // 4), device="cuda")
     last = (_i32(kvs) - 1) // 32
     table = table.gather(1, torch.minimum(cols, last[:, None]))
-    k, v = torch.randn(2, count, h, 32, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    capacity = count + 3
+    kv = torch.randn(2, capacity, h, 32, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    table = torch.stack((table, table + capacity), dim=1)
     if qs == (1,):
-        _probe(q, k[0], v[0])
+        _probe(q, kv[0, 0], kv[1, 0])
     _check_attention(
         ergo_paged_prefill,
         q,
-        k,
-        v,
+        kv,
         table,
         _i32(kvs),
         _i32(tuple(accumulate(qs, initial=0))),
         _i32(tuple(accumulate(kvs, initial=0))),
         torch.empty(q.shape, dtype=BF16, device="cuda"),
-        torch.zeros(128 << 20, dtype=torch.uint8, device="cuda"),
-        torch.zeros(1 << 20, dtype=torch.uint8, device="cuda"),
         max_q=max(qs),
         max_kv=max(kvs),
-        enable_pdl=False,
     )
 
 

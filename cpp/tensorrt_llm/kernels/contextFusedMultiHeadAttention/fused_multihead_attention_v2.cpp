@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -179,16 +179,10 @@ TFusedMHAKernelList const* TFusedMHAKernelFactory<TFusedMHAKernelList>::getXMMAK
 template <typename TFusedMHAKernelList>
 TFusedMHAKernelFactory<TFusedMHAKernelList>& TFusedMHAKernelFactory<TFusedMHAKernelList>::Get()
 {
-    static std::unique_ptr<TFusedMHAKernelFactory<TFusedMHAKernelList>> s_factory[32] = {nullptr};
+    static TFusedMHAKernelFactory<TFusedMHAKernelList> s_factory[32];
     int const device_id = tensorrt_llm::common::getDevice();
-    TLLM_CHECK_WITH_INFO(device_id < 32, "Invalid device_id %d (must be < 32)", device_id);
-    if (s_factory[device_id] == nullptr)
-    {
-        s_factory[device_id] = std::make_unique<TFusedMHAKernelFactory<TFusedMHAKernelList>>(
-            TFusedMHAKernelFactory<TFusedMHAKernelList>());
-    }
-
-    return *(s_factory[device_id]);
+    TLLM_CHECK_WITH_INFO(device_id >= 0 && device_id < 32, "Invalid device ID %d (expected 0 through 31)", device_id);
+    return s_factory[device_id];
 }
 
 template <typename TFusedMHAKernelList>

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
@@ -7,9 +7,9 @@ import weakref
 from collections import namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, List,
-                    Literal, NamedTuple, Optional, Protocol, Sequence, Tuple,
-                    Type, TypeVar, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
+                    Iterator, List, Literal, NamedTuple, Optional, Protocol,
+                    Sequence, Tuple, Type, TypeVar, Union)
 
 import torch
 from transformers import configuration_utils
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ...speculative.interface import SpecMetadata
     from ...speculative.spec_tree_manager import SpecTreeManager
     from ..kernels.sage_quant import SageQuantized
+    from ..metadata.base import Metadata as AttentionMetadataV2
     from .fmha.gqa_decode import KvAppendPlan
 
 from tensorrt_llm._utils import get_hf_rope_theta, maybe_pin_memory
@@ -262,6 +263,7 @@ class AttentionMetadata:
     # first prepare() on a manager with mixed-precision layers.
     mixed_precision_staging: Optional["MixedPrecisionKVStaging"] = field(
         init=False, default=None, repr=False, compare=False)
+    _read_only_kv: bool = field(init=False, default=False, repr=False)
     # The same for the MTP layers of a separate draft manager; swapped in for draft forwards.
     draft_mixed_precision_staging: "MixedPrecisionKVStaging | None" = field(
         init=False, default=None, repr=False, compare=False)
@@ -275,6 +277,30 @@ class AttentionMetadata:
         assert self.cross is None or type(self) is type(
             self.cross
         ), "Top level and cross attention sub metadata type mismatched"
+
+    def shared_kv_draft_view(
+            self, num_accepted_tokens: torch.Tensor) -> "AttentionMetadata":
+        """Return one query row per request over the accepted target prefix.
+
+        The assistant reads the same prefix throughout the draft loop.
+        The device tensor contains one accepted token count per request.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support shared-KV drafting.")
+
+    def _bind_read_only_kv(self, target: "AttentionMetadata",
+                           accepted_ends: torch.Tensor) -> None:
+        """Gather the accepted prefix without scattering assistant rows back to either pool."""
+        self._read_only_kv = True
+        self.mixed_precision_staging = None
+        if target.mixed_precision_staging is not None:
+            view = copy.copy(target.mixed_precision_staging)
+            # The gather reads [0, start). The assistant's write interval is empty.
+            view.lengths = accepted_ends.unsqueeze(0).expand(2, -1)
+            self.mixed_precision_staging = view
+
+    def on_mtp_draft_cache_bound(self, draft_kv_cache_manager) -> None:
+        """Refresh state that depends on the active MTP draft cache."""
 
     def on_update_kv_lens(self):
         pass
@@ -516,7 +542,8 @@ class AttentionMetadata:
             yield
         finally:
             self._restore_mixed_precision_kv(saved)
-        view.convert(layer_idx, writeback=True)
+        if not self._read_only_kv:
+            view.convert(layer_idx, writeback=True)
 
     def _swap_mixed_precision_kv(self,
                                  view: "MixedPrecisionKVStaging") -> tuple:
@@ -894,6 +921,23 @@ class AttentionMetadata:
             cache_name=cache_name,
             capture_graph=capture_graph,
         )
+
+
+@contextlib.contextmanager
+def bind_attention_metadata(
+    metadata: Union[AttentionMetadata,
+                    "AttentionMetadataV2"]) -> Iterator[None]:
+    """Let attention custom ops read this metadata until the sub-forward ends."""
+    attrs = get_model_extra_attrs()
+    if attrs is None:
+        yield
+        return
+    previous = attrs.get("attention_metadata")
+    attrs["attention_metadata"] = weakref.ref(metadata)
+    try:
+        yield
+    finally:
+        attrs["attention_metadata"] = previous
 
 
 class PositionalEmbedder(Protocol):

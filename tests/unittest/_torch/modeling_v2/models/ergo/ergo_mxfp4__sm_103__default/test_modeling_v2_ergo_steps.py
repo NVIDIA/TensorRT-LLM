@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the host-side steps of the Ergo ModelCore.
 
@@ -26,6 +26,12 @@ import tensorrt_llm._torch.speculative as speculative
 from tensorrt_llm._torch.configs import ErgoConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.ergo import core as modeling
+from tensorrt_llm._torch.modeling_v2.models.ergo.context_plan import Limits, plan_context
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.context_scratch import (
+    PreparedScratchGroup,
+    plan_groups,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.mixed_kv_append import ContextRows
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -37,6 +43,36 @@ _TEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1)
 _DEP4 = dict(_TEP4, enable_attention_dp=True)
 _DEP8 = dict(_TEP8, enable_attention_dp=True)
 _DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, moe_tp_size=1, enable_attention_dp=True)
+
+
+def test_context_page_tables_use_allocated_capacity():
+    """Both planners pack two calls into six live pages of an eight-page scratch plane."""
+    limits = Limits(
+        query_heads=16,
+        sms=32,
+        scratch_pages=8,
+        max_sequence=70,
+        max_requests=3,
+        max_query_tokens=15,
+    )
+    rows = (ContextRows(0, 5, 70), ContextRows(5, 9, 15), ContextRows(14, 1, 33))
+    plan = plan_context(limits, [r.count for r in rows], [r.kv_length for r in rows])
+    arena = torch.empty(plan.table_words, dtype=torch.int32)
+    tables = plan.pack_tables(arena, torch.arange(limits.scratch_pages, dtype=torch.int32))
+    (group,) = plan_groups(rows, frozenset(), limits.scratch_pages, limits.sms)
+    scratch = PreparedScratchGroup.prepare(group, torch.device("cpu"))
+    expected = [
+        [[[0, 1, 2, 2], [8, 9, 10, 10]], [[3, 3, 3, 3], [11, 11, 11, 11]]],
+        [[[4, 5, 5, 5], [12, 13, 13, 13]]],
+    ]
+    for table, call, ids in zip(tables, scratch.calls, expected, strict=True):
+        assert table.tolist() == call.table.tolist() == ids
+        assert table.untyped_storage().data_ptr() == arena.data_ptr()
+        assert call.table.untyped_storage().data_ptr() == scratch.gather.data_ptr()
+
+    (oversized,) = plan_groups(rows, frozenset(), 2**31 - 2, limits.sms)
+    with pytest.raises(ValueError, match="int32"):
+        PreparedScratchGroup.prepare(oversized, torch.device("cpu"))
 
 
 def _config() -> ErgoConfig:

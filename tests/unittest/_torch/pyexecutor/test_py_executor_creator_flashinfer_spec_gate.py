@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """FlashInfer qualification is independent of DFlash cache ownership.
 
@@ -66,6 +66,7 @@ def test_one_engine_drafters_with_a_draft_model_are_refused_on_flashinfer():
     config = MTPDecodingConfig(num_nextn_predict_layers=1)
     assert config.spec_dec_mode.use_one_engine()
     assert not _flashinfer_one_engine_spec_supported("FLASHINFER", config)
+    assert not _flashinfer_one_engine_spec_supported("flashinfer", config)
 
 
 def test_shared_kv_cache_is_admitted_on_flashinfer():

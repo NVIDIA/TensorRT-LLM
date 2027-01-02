@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Attention Developer Guide
@@ -515,6 +515,11 @@ class per feature and returns `TrtllmCoreMetadata` to the decoder.
   They call the `begin_*` hooks in dependency order and the `end_*` hooks
   in reverse order.
 
+For an external Q-only assistant, the builder pairs `SharedKVCacheLinearDraftMetadata`
+with `ReadOnlyDraftLengthsMetadata`. The assistant reads the same accepted target
+prefix at every step. Other linear drafts use `LinearDraftLengthsMetadata`
+to advance KV lengths as they append tokens.
+
 The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
 MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
 DFlash, DSpark and suffix automata. The builder raises
@@ -774,8 +779,16 @@ a full BF16 `output`; callers that set them must read the result accordingly:
 for the layer's FP8 paged causal context attention with a BF16 output, and only
 when that kernel is precompiled: otherwise the native context runs the kernel it
 selects without the stage, so no step compiles with NVRTC.
-`trtllm::fmha_paged_context_fp8` runs the same staged kernels standalone and
-returns `False` without launching when the selected config has no cubin.
+`trtllm_gen_paged_context` calls `TrtllmGenFmha.run_context` with prepared queries
+and cached K/V. For a fixed FP8 stage, `allow_nvrtc=False` returns `False`
+without launching when the selected configuration has no cubin.
+
+To migrate from the removed `torch.ops.trtllm.fmha_paged_context_fp8`, import
+`trtllm_gen_paged_context` from `backends.fmha.trtllm_gen_prepared_decode`.
+Keep the first six tensors in order. Pass `max_q_len`, `max_kv_len`, then `out`.
+Set `causal=True` and pass `head_dim_per_stage_kv` by name.
+Use `bmm1_scale=scale_bmm1` and `bmm2_scale=scale_out`.
+Pass `allow_nvrtc=False` to retain the old default. The native wrapper permits NVRTC by default.
 
 `Fmha` owns both entry points. Libraries declare shared capabilities through
 class attributes, such as `supports_skip_correction`, `supports_block_sparse_inputs`,

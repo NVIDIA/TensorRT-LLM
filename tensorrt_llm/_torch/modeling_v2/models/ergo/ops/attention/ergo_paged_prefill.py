@@ -1,15 +1,17 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Causal context attention on BF16 pages staged from a unit-scale E4M3 cache."""
 
-import flashinfer
 import torch
 
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+    trtllm_gen_paged_context,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 class ErgoPagedPrefill(OpWrapper):
-    """BF16 query rows and HND scratch pages; one shared K/V page-index row per query segment."""
+    """Read BF16 scratch with one page-index row per query segment and contiguous K and V planes."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -35,76 +37,52 @@ class ErgoPagedPrefill(OpWrapper):
     def __call__(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        kv: torch.Tensor,
         table: torch.Tensor,
         lengths: torch.Tensor,
         cu_q: torch.Tensor,
         cu_kv: torch.Tensor,
         out: torch.Tensor,
-        workspace: torch.Tensor,
-        counter: torch.Tensor,
         *,
         max_q: int,
         max_kv: int,
-        enable_pdl: bool,
     ) -> torch.Tensor:
-        flashinfer.prefill.trtllm_batch_context_with_kv_cache(
-            query=q,
-            kv_cache=(k, v),
-            workspace_buffer=workspace,
-            block_tables=table,
-            seq_lens=lengths,
-            max_q_len=max_q,
-            max_kv_len=max_kv,
-            bmm1_scale=q.size(-1) ** -0.5,
-            bmm2_scale=1.0,
-            batch_size=lengths.numel(),
-            cum_seq_lens_q=cu_q,
-            cum_seq_lens_kv=cu_kv,
-            window_left=-1,
-            out=out,
-            kv_layout="HND",
-            enable_pdl=enable_pdl,
+        trtllm_gen_paged_context(
+            q,
+            kv.flatten(0, 1),
+            table,
+            lengths,
+            cu_q,
+            cu_kv,
+            max_q,
+            max_kv,
+            out,
             causal=True,
-            multi_ctas_kv_counter_buffer=counter,
         )
         return out
 
     def is_valid(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        kv: torch.Tensor,
         table: torch.Tensor,
         lengths: torch.Tensor,
         cu_q: torch.Tensor,
         cu_kv: torch.Tensor,
         out: torch.Tensor,
-        workspace: torch.Tensor,
-        counter: torch.Tensor,
         *,
         max_q: int,
         max_kv: int,
-        enable_pdl: bool,
     ) -> None:
         assert q.is_cuda and all(
-            t.device == q.device
-            for t in (k, v, table, lengths, cu_q, cu_kv, out, workspace, counter)
+            t.device == q.device for t in (kv, table, lengths, cu_q, cu_kv, out)
         )
-        assert q.dtype == k.dtype == v.dtype == out.dtype == torch.bfloat16
-        assert (
-            k.shape == v.shape
-            and k.ndim == 4
-            and k.size(1) in (1, 2, 8)
-            and k.shape[2:] == (32, 128)
-            and k.is_contiguous()
-            and v.is_contiguous()
-        )
+        assert q.dtype == kv.dtype == out.dtype == torch.bfloat16
+        assert kv.ndim == 5 and kv.size(0) == 2 and kv.shape[3:] == (32, 128) and kv.is_contiguous()
         assert (
             q.ndim == 3
             and q.shape[2] == 128
-            and (k.size(1), q.size(1)) in ((1, 4), (1, 8), (2, 16), (8, 64))
+            and (kv.size(2), q.size(1)) in ((1, 4), (1, 8), (2, 16), (8, 64))
             and out.shape == q.shape
             and out.is_contiguous()
         )
@@ -112,43 +90,38 @@ class ErgoPagedPrefill(OpWrapper):
         assert all(
             t.dtype == torch.int32 and t.is_contiguous() for t in (table, lengths, cu_q, cu_kv)
         )
-        assert table.ndim == 2 and table.size(0) == lengths.numel() > 0 and lengths.ndim == 1
+        assert table.ndim == 3 and table.shape[:2] == (lengths.numel(), 2) and lengths.ndim == 1
+        assert lengths.numel() > 0
         assert cu_q.shape == cu_kv.shape == (1 + lengths.numel(),)
         assert 0 < max_q <= max_kv
-        assert table.size(1) == 4 * ((max_kv + 127) // 128)
-        assert ((table >= 0) & (table < k.size(0))).all()
-        for row, length in zip(table.unbind(), lengths.tolist(), strict=True):
+        assert table.size(2) == 4 * ((max_kv + 127) // 128)
+        keys, values = table.unbind(1)
+        assert ((keys >= 0) & (keys < kv.size(1))).all()
+        assert torch.equal(values, keys + kv.size(1))
+        for row, length in zip(keys.unbind(), lengths.tolist(), strict=True):
             assert 0 < length <= max_kv
-            last = (length - 1) // k.size(2)
+            last = (length - 1) // kv.size(3)
             assert (row[last:] == row[last]).all()
-        assert (
-            workspace.dtype == counter.dtype == torch.uint8
-            and workspace.is_contiguous()
-            and counter.is_contiguous()
-        )
 
     def reference(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        kv: torch.Tensor,
         table: torch.Tensor,
         lengths: torch.Tensor,
         cu_q: torch.Tensor,
         cu_kv: torch.Tensor,
         out: torch.Tensor,
-        workspace: torch.Tensor,
-        counter: torch.Tensor,
         *,
         max_q: int,
         max_kv: int,
-        enable_pdl: bool,
     ) -> torch.Tensor:
+        k, v = kv.unbind()
         offsets = cu_q.tolist()
         pieces = []
         for i, length in enumerate(lengths.tolist()):
             begin, end = offsets[i : i + 2]
-            indices = table[i, : (length + k.size(2) - 1) // k.size(2)].long()
+            indices = table[i, 0, : (length + k.size(2) - 1) // k.size(2)].long()
             keys, values = (
                 x[indices].transpose(1, 2).reshape(-1, k.size(1), 128)[:length].double()
                 for x in (k, v)

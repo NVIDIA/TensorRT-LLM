@@ -14,9 +14,7 @@
 # limitations under the License.
 """Triton prefill attention with custom mask support and paged KV cache.
 
-Used for FlashInfer fa2/fa3 variable-window prefill and as a fallback when trtllm-gen cannot handle custom
-(non-causal) attention masks, e.g. for Gemma4 multimodal bidirectional attention
-on full attention layers with head_dim=512.
+FlashInfer FA2 and FA3 use this kernel for prefill with per-token windows.
 
 Ported from sglang's extend_attention kernel with modifications:
 - Stage 1 (prefix KV) adapted for FlashInfer's HND paged KV cache layout
@@ -608,9 +606,6 @@ def triton_prefill_with_custom_mask(
     """Triton prefill attention with optional custom mask and paged KV cache.
 
     Handles fa2/fa3 prefill with per-token bounds.
-    Replaces FlashInfer prefill for layers where trtllm-gen cannot handle:
-    - Custom (bidirectional) masks for head_dim>256 multimodal layers.
-    - Mixed Q/KV dtypes during prefill (FP8 KV cache with NVFP4 models).
     When neither dense masks nor variable bounds are supplied, uses causal attention.
 
     Two-stage attention:

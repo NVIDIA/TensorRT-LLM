@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Exercise mixed-precision cache routing and optimized Attention backends."""
 
@@ -29,7 +29,7 @@ from tensorrt_llm.runtime import kv_cache_manager_v2 as kv
 
 
 @pytest.mark.parametrize(
-    "backend,high_dtype,compute_dtype,width,query_heads,heads,kv_layout,fp8_input,block",
+    "backend,high_dtype,compute_dtype,width,query_heads,heads,kv_layout,fp8_kv_input,block",
     [
         (TrtllmAttention, DataType.BF16, torch.bfloat16, 128, 4, 2, "NHD", False, 128),
         (TrtllmAttention, DataType.BF16, torch.bfloat16, 128, 4, 2, "HND", False, 32),
@@ -45,7 +45,7 @@ def test_optimized_two_pool_prefill_and_decode(
     query_heads,
     heads,
     kv_layout,
-    fp8_input,
+    fp8_kv_input,
     block,
 ):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
@@ -92,7 +92,7 @@ def test_optimized_two_pool_prefill_and_decode(
     ]
     if high_dtype == DataType.FP8:
         query = query.to(torch.float8_e4m3fn).to(compute_dtype)
-    if fp8_input:
+    if fp8_kv_input:
         key, value = [tensor.to(torch.float8_e4m3fn).to(compute_dtype) for tensor in (key, value)]
     quant_config = QuantConfig(kv_cache_quant_algo="FP8" if high_dtype == DataType.FP8 else None)
     original_config = quant_config.model_dump()
@@ -103,7 +103,6 @@ def test_optimized_two_pool_prefill_and_decode(
             head_dim=width,
             num_kv_heads=heads,
             quant_config=quant_config,
-            **({"flashinfer_backend": "trtllm-gen"} if fp8_input else {}),
         )
         for layer_idx in ((0, 2, 1) if native_interleave else (0, 1))
     ]
@@ -146,16 +145,16 @@ def test_optimized_two_pool_prefill_and_decode(
         q, k, v = [
             tensor[:, begin:end].reshape(-1, tensor.shape[-1]) for tensor in (query, key, value)
         ]
-        input_dtype = torch.float8_e4m3fn if fp8_input else compute_dtype
+        input_dtype = torch.float8_e4m3fn if fp8_kv_input else compute_dtype
         inputs = (
             (torch.cat((q, k, v), dim=-1), None, None)
             if backend is TrtllmAttention
-            else tuple(tensor.to(input_dtype, copy=True) for tensor in (q, k, v))
+            else (q.clone(), k.to(input_dtype, copy=True), v.to(input_dtype, copy=True))
         )
         other_inputs = (
             (torch.cat((q, k, -v), dim=-1), None, None)
             if backend is TrtllmAttention
-            else tuple(tensor.to(input_dtype, copy=True) for tensor in (q, k, -v))
+            else (q.clone(), k.to(input_dtype, copy=True), (-v).to(input_dtype, copy=True))
         )
         layer_outputs = None
 
@@ -883,6 +882,49 @@ def test_staging_lengths_follow_corrected_kv_lens(backend):
         assert view.lengths.tolist() == [[cached - 2], [cached + block - 2]]
         metadata.kv_cache_manager = manager
         assert metadata.get_mixed_precision_kv_view(0) is view
+
+        shared = _small_metadata(backend, manager, mapping, block, cached)
+        shared.prepare()
+        accepted = torch.ones(1, device="cuda", dtype=torch.int32)
+        assistant = shared.shared_kv_draft_view(accepted)
+        staging = assistant.get_mixed_precision_kv_view(0)
+        assert staging.lengths.tolist() == [[cached + block]] * 2
+        with patch.object(staging, "convert") as convert:
+            with assistant.mixed_precision_kv_staging(0):
+                assert assistant.kv_cache_manager is staging
+            convert.assert_called_once_with(0)
+        assert shared.mixed_precision_staging.lengths.tolist() == [[cached], [cached + block]]
+
+        shared.num_contexts = 0
+        shared.seq_lens = torch.tensor([4], dtype=torch.int32)
+        shared.prepare()
+        assistant = shared.shared_kv_draft_view(accepted.fill_(2))
+        assert assistant.get_mixed_precision_kv_view(0).lengths.tolist() == [[cached + 2]] * 2
+        assert shared.mixed_precision_staging.lengths.tolist() == [[cached], [cached + 4]]
+
+        if backend is TrtllmAttention:
+            target = shared.create_cuda_graph_metadata(1, max_draft_tokens=3, buffers=Buffers())
+            target.prepare()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = target.shared_kv_draft_view(accepted)
+            staged = captured.get_mixed_precision_kv_view(0)
+            assert staged is not None
+            assert (
+                captured.kv_lens_cuda_runtime.data_ptr()
+                != assistant.kv_lens_cuda_runtime.data_ptr()
+            )
+            for end, count in ((cached + 4, 1), (cached + 3, 3)):
+                accepted.fill_(count)
+                shared.kv_lens_cuda_runtime.fill_(end)
+                target.kv_lens_cuda_runtime.fill_(end)
+                eager = shared.shared_kv_draft_view(accepted)
+                graph.replay()
+                torch.testing.assert_close(
+                    captured.kv_lens_cuda_runtime, eager.kv_lens_cuda_runtime
+                )
+                assert staged.lengths.tolist() == [[end - 4 + count]] * 2
+                assert target.kv_lens_cuda_runtime.tolist() == [end]
     finally:
         manager.shutdown()
         draft.shutdown()
@@ -1052,6 +1094,7 @@ def test_cold_page_copy_back_runs_only_for_layers_with_a_high_layer():
     layer of the same model) runs the staging context untouched."""
     metadata = Mock(spec=TrtllmAttentionMetadata)
     # A Mock attribute would be truthy on its own; set the property's value explicitly.
+    metadata._read_only_kv = False
     metadata.redirects_mixed_precision_block_offsets = True
     metadata.kv_cache_manager = Mock(layer_offsets={0: 0, 1: 1}, mixed_precision_high_layers={0: 2})
     metadata._layer_takes_mixed_precision = partial(
@@ -1065,6 +1108,9 @@ def test_cold_page_copy_back_runs_only_for_layers_with_a_high_layer():
         store.assert_called_once_with(metadata, 0)
         store.reset_mock()
         with TrtllmAttentionMetadata.mixed_precision_kv_staging(metadata, 1):
+            pass
+        metadata._read_only_kv = True
+        with TrtllmAttentionMetadata.mixed_precision_kv_staging(metadata, 0):
             pass
         store.assert_not_called()
 

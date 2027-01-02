@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,7 +16,12 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.hf.gemma3_weight_mapper import Gemma3HfWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.gemma4_weight_mapper import Gemma4HfWeightMapper
 from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
-from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+from tensorrt_llm._torch.models.modeling_gemma4 import (
+    Gemma4AssistantForCausalLM,
+    Gemma4Attention,
+    Gemma4ForCausalLM,
+)
+from tensorrt_llm._torch.models.modeling_utils import apply_layerwise_quant_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm.bindings import DataType
@@ -370,3 +376,59 @@ def test_text_decoder_scratch_preserves_cached_prefix(
     actual = _run_reused_prefix(model, config, True)
     for observed, expected in zip(actual, reference, strict=True):
         torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_gemma4_assistant_shared_sliding_layer():
+    """A Q-only assistant must read the source format and rotate one position past its KV."""
+    config = deepcopy(GEMMA4_SMALL_CONFIG)
+    config.update(
+        hidden_size=256,
+        num_attention_heads=2,
+        head_dim=256,
+        num_key_value_heads=1,
+        num_hidden_layers=2,
+        num_kv_shared_layers=0,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=128,
+        max_position_embeddings=256,
+    )
+    target_config = transformers.Gemma4TextConfig(**config)
+    fp8 = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
+    model_config = ModelConfig(
+        pretrained_config=target_config,
+        attn_backend="TRTLLM",
+        quant_config=fp8,
+        is_speculative_draft=True,
+    )
+    layer = Gemma4Attention(model_config, layer_idx=0, is_sliding=True, is_kv_shared=True).cuda()
+    layer.q_norm.weight.fill_(1)
+    q = torch.randn((1, layer.q_size), dtype=torch.bfloat16, device="cuda")
+    pos = torch.tensor([5], dtype=torch.int32, device="cuda")
+    actual, _, _ = layer.apply_rope(q.clone(), None, None, pos)
+    normalized = layer.q_norm(q.reshape(-1, layer.head_dim)).reshape(1, -1)
+    expected = layer.rotary_emb(pos, [normalized.clone()])[0]
+    previous = layer.rotary_emb(pos - 1, [normalized.clone()])[0]
+    torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.025)
+    assert not torch.allclose(actual, previous, atol=0.035, rtol=0.025)
+
+    source = Gemma4Attention(model_config, layer_idx=0, is_sliding=True)
+    target = SimpleNamespace(
+        llm=SimpleNamespace(
+            config=target_config,
+            model=SimpleNamespace(layers=[SimpleNamespace(self_attn=source)], embed_tokens=None),
+        )
+    )
+    assistant = object.__new__(Gemma4AssistantForCausalLM)
+    torch.nn.Module.__init__(assistant)
+    assistant.model = SimpleNamespace(layers=[SimpleNamespace(is_sliding=True, self_attn=layer)])
+
+    def bind(quant_config):
+        model_config.quant_config_dict = {"self_attn.q_proj": quant_config}
+        apply_layerwise_quant_config(model_config, iter([("self_attn", layer)]))
+        layer.attn.update_quant_config(layer.quant_config)
+        assistant.load_weights_from_target_model(target)
+
+    bind(fp8)
+    with pytest.raises(ValueError, match="assistant layer 0 expects .*target layer 0 stores FP8"):
+        bind(QuantConfig())

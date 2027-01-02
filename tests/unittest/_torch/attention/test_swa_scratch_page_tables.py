@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
@@ -10,6 +10,9 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+    trtllm_gen_paged_context,
+)
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.bindings import DataType
@@ -98,7 +101,6 @@ def _copy(manager: KVCacheManagerV2, ids: list[int], num_contexts: int) -> torch
 def test_trtllm_gen_reads_final_slot_from_per_layer_extent() -> None:
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("The trtllm-gen context kernel requires SM100-family GPUs.")
-    import flashinfer
 
     # Two slots with three K/V layer pairs: the final layer reads pages 10 and 11.
     manager = object.__new__(KVCacheManagerV2)
@@ -113,27 +115,36 @@ def test_trtllm_gen_reads_final_slot_from_per_layer_extent() -> None:
     query = torch.zeros((32, 4, 128), device="cuda", dtype=torch.bfloat16)
     output = torch.empty_like(query)
     view = pool[: _extent(manager, 2)]
-    flashinfer.prefill.trtllm_batch_context_with_kv_cache(
-        query=query,
-        kv_cache=(view, view),
-        workspace_buffer=torch.empty(128 << 20, device="cuda", dtype=torch.uint8),
-        block_tables=torch.tensor([[[10], [11]]], device="cuda", dtype=torch.int32),
-        seq_lens=torch.tensor([32], device="cuda", dtype=torch.int32),
+    cu = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
+    trtllm_gen_paged_context(
+        query,
+        view,
+        torch.tensor([[[10], [11]]], device="cuda", dtype=torch.int32),
+        cu[1:],
+        cu,
+        cu,
         max_q_len=32,
         max_kv_len=32,
-        bmm1_scale=128**-0.5,
-        bmm2_scale=1.0,
-        batch_size=1,
-        cum_seq_lens_q=torch.tensor([0, 32], device="cuda", dtype=torch.int32),
-        cum_seq_lens_kv=torch.tensor([0, 32], device="cuda", dtype=torch.int32),
-        window_left=-1,
         out=output,
-        kv_layout="HND",
-        enable_pdl=False,
-        uses_shared_paged_kv_idx=False,
         causal=True,
     )
     torch.testing.assert_close(output, torch.ones_like(output), atol=0, rtol=0)
+    # A new pool at the same shape must replace the old host pointer.
+    replacement = view.clone()
+    replacement[11].fill_(2)
+    trtllm_gen_paged_context(
+        query,
+        replacement,
+        torch.tensor([[[10], [11]]], device="cuda", dtype=torch.int32),
+        cu[1:],
+        cu,
+        cu,
+        32,
+        32,
+        output,
+        causal=True,
+    )
+    torch.testing.assert_close(output, torch.full_like(output, 2), atol=0, rtol=0)
 
 
 def test_scratch_reserves_speculative_rewind_tail(make_manager) -> None:

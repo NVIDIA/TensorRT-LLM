@@ -214,6 +214,9 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import (
         LinearDraftLengthsMetadata,
     )
+    from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import (
+        ReadOnlyDraftLengthsMetadata,
+    )
     from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
         SharedKVCacheDenseLinearDraftMetadata,
     )
@@ -332,15 +335,20 @@ def build_attention_metadata_v2(
         if spec_dec_mode.is_mtp_eagle_one_model():
             if is_csa2:
                 raise UnsupportedMetadataConfiguration("CSA2 with MTP-Eagle")
-            metadata_types.append(
-                LinearDraftMetadata
-                if has_separate_draft_cache
-                else SharedKVCacheLinearDraftMetadata
-            )
-            # Refresh the draft lengths and backend state at each step.
-            metadata_types.append(LinearDraftLengthsMetadata)
-            if is_deepseek_v4:
-                metadata_types.append(DeepseekV4DraftMetadata)
+            if getattr(spec_config, "_use_shared_kv_cache", False):
+                # The external assistant reads the accepted prefix without appending draft tokens.
+                metadata_types.extend(
+                    (SharedKVCacheLinearDraftMetadata, ReadOnlyDraftLengthsMetadata)
+                )
+            else:
+                metadata_types.append(
+                    LinearDraftMetadata
+                    if has_separate_draft_cache
+                    else SharedKVCacheLinearDraftMetadata
+                )
+                metadata_types.append(LinearDraftLengthsMetadata)
+                if is_deepseek_v4:
+                    metadata_types.append(DeepseekV4DraftMetadata)
         elif spec_dec_mode.is_eagle3_one_model():
             # The Eagle3 drafter is a dense model of its own.
             metadata_types.append(

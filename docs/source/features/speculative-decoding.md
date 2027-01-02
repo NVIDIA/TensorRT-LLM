@@ -110,6 +110,11 @@ llm = LLM("/path/to/target_model", speculative_config=speculative_config, disabl
 
 ### MTP
 
+On SM10x GPUs, the Gemma 4 external MTP assistant uses native `TRTLLM` attention by default.
+Set `attn_backend="FLASHINFER"` explicitly to select FlashInfer FA2 and XQA.
+For offline use, set `FLASHINFER_CUBIN_DIR` to the local FlashInfer cubin directory when you select FlashInfer.
+The assistant reads the target KV cache. Disable sliding-window scratch reuse with `enable_swa_scratch_reuse=False`.
+
 MTP is supported by DeepSeek models and other architectures that ship native MTP modules, including Qwen3.8 MoE, Qwen3.5 MoE, and Step-3.x. MTP can be tuned with the following configuration options:
 
 * `max_draft_len`: Maximum draft candidate length.

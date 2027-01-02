@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Host plan for bottom-right causal attention over BF16 pages staged from global FP8 KV."""
 
@@ -209,6 +209,27 @@ class Call:
         return 4 * ceildiv(max(p.visible_keys for p in self.pieces), 4 * PAGE_TOKENS)
 
     @property
+    def table_words(self) -> int:
+        return 2 * len(self.pieces) * self.width
+
+    def pack_table(
+        self, arena: torch.Tensor, ordinals: torch.Tensor, scratch_pages: int
+    ) -> torch.Tensor:
+        """Fill both page planes in the CPU descriptor buffer before its single upload."""
+        table = arena.view(len(self.pieces), 2, -1)
+        keys, values = table.unbind(1)
+        for row, piece in zip(keys.unbind(), self.pieces, strict=True):
+            count = ceildiv(piece.visible_keys, PAGE_TOKENS)
+            last = piece.first_page + count - 1
+            if last >= scratch_pages or last + scratch_pages > INT32_MAX:
+                raise ValueError("Context page index exceeds scratch capacity or int32 range")
+            torch.add(ordinals[:count], piece.first_page, out=row[:count])
+            # Masked lanes can still fetch a page. Repeat the last visible page in both planes.
+            row[count:].fill_(last)
+        torch.add(keys, scratch_pages, out=values)
+        return table
+
+    @property
     def query_offsets(self) -> tuple[int, ...]:
         return tuple(accumulate((p.rows for p in self.pieces), initial=0))
 
@@ -324,10 +345,11 @@ class Stage:
 @dataclass(frozen=True)
 class ContextPlan:
     stages: tuple[Stage, ...]
+    scratch_pages: int
 
     @property
     def table_words(self) -> int:
-        return sum(len(c.pieces) * c.width for stage in self.stages for c in stage.calls)
+        return sum(c.table_words for stage in self.stages for c in stage.calls)
 
     def pack_tables(self, arena: torch.Tensor, ordinals: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Write disjoint dense tables into caller-owned CPU storage; ordinals is arange(max_pages)."""
@@ -356,15 +378,8 @@ class ContextPlan:
         tables = []
         start = 0
         for c in calls:
-            w = c.width
-            end = start + w * len(c.pieces)
-            t = arena[start:end].view(len(c.pieces), w)
-            for row, p in zip(t.unbind(0), c.pieces, strict=True):
-                n = ceildiv(p.visible_keys, PAGE_TOKENS)
-                torch.add(ordinals[:n], p.first_page, out=row[:n])
-                # Masked columns still name a page belonging to this piece.
-                row[n:].fill_(p.first_page + n - 1)
-            tables.append(t)
+            end = start + c.table_words
+            tables.append(c.pack_table(arena[start:end], ordinals, self.scratch_pages))
             start = end
         return tuple(tables)
 
@@ -446,4 +461,4 @@ def plan_context(
         if split_pieces:
             split_calls.append(_split_call(split_pieces, limits))
         stages.append(Stage(reqs, counts, first, tuple(calls), tuple(split_calls), ragged))
-    return ContextPlan(tuple(stages))
+    return ContextPlan(tuple(stages), limits.scratch_pages)

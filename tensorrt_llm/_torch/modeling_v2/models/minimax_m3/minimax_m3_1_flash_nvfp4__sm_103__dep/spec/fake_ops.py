@@ -15,4 +15,3 @@ def _returns_none(*args, **kwargs):
 torch.library.register_fake(f"{_NS}::minimax_m31_dep_block_residual")(_returns_none)
 torch.library.register_fake(f"{_NS}::minimax_m31_dep_block_emit")(_returns_none)
 torch.library.register_fake(f"{_NS}::minimax_m31_dep_block_assemble")(_returns_none)
-torch.library.register_fake(f"{_NS}::minimax_m31_dep_draft_decode_stats")(_returns_none)

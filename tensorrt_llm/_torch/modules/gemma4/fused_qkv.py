@@ -12,27 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused QKV prep for Gemma4: per-head RMSNorm + RoPE in one kernel.
+"""Fused per-head RMSNorm and RoPE for Gemma4.
 
-Replaces the unfused QKV preparation executed per layer per step. On the
-FlashInfer FP8-KV path, that chain is:
+The kernel reads the packed QKV projection and applies per-head RMSNorm.
+It applies Neox RoPE to Q and K with the model's FP32 cosine and sine table.
+It rounds to BF16 after normalization and again after RoPE.
 
-    split_qkv (strided views) -> reshape copies (3x direct_copy)
-    -> q_norm / k_norm / v_norm (3x rmsnorm)
-    -> flashinfer rope in-place on q, k (1 kernel)
-    -> q/k/v .to(float8_e4m3fn) in the backend (3x float8_copy)
-
-with a single Triton kernel that reads the packed QKV GEMM output directly
-(per-head strided access, no contiguous intermediate), normalizes each head,
-applies neox-style RoPE to Q/K heads from the module's fp32 cos/sin table,
-and writes separate FP8 Q/K/V or packed BF16 QKV. FlashInfer consumes the
-FP8 outputs directly; native TRTLLM consumes the packed BF16 output before
-its existing KV-cache quantization and append preprocessing.
-
-Numerics deliberately replicate the unfused path: fp32 accumulation with a
-round to bf16 after the norm and again after RoPE, so the final FP8 values
-match the reference chain (see tests/unittest/_torch/modules/
-test_gemma4_fused_qkv_prep.py).
+FlashInfer consumes separate BF16 queries and either BF16 or FP8 keys and values.
+TRTLLM consumes packed BF16 QKV and quantizes K/V when it updates the cache.
 
 The kernel processes BLOCK_N tokens per program (2D [BLOCK_N, HALF] tiles)
 so each thread issues wide vectorized loads/stores instead of one scalar
@@ -76,7 +63,7 @@ def _store_head(out, o1, o2, rmask, HALF: tl.constexpr, FP8: tl.constexpr):
 @triton.jit
 def _gemma4_qkv_norm_rope_quant_kernel(
     qkv_ptr,  # [N, W] bf16, row stride SW; heads packed [q | k | v], head h at col h*HD
-    q_out_ptr,  # [N, NQ*HD] fp8/bf16, possibly a view of packed QKV
+    q_out_ptr,  # [N, NQ*HD] bf16, possibly a view of packed QKV
     k_out_ptr,  # [N, NK*HD], possibly a view of packed QKV
     v_out_ptr,  # [N, NK*HD], possibly a view of packed QKV
     pos_ptr,  # [N] int positions
@@ -93,7 +80,6 @@ def _gemma4_qkv_norm_rope_quant_kernel(
     N,  # num tokens (rows)
     HD: tl.constexpr,  # head dim
     HALF: tl.constexpr,  # HD // 2 (power of two)
-    Q_FP8: tl.constexpr,  # Q stored as fp8 (else bf16)
     KV_FP8: tl.constexpr,  # K/V stored as fp8 (else bf16)
     BLOCK_N: tl.constexpr,  # tokens per program (power of two)
     PDL: tl.constexpr,
@@ -134,7 +120,7 @@ def _gemma4_qkv_norm_rope_quant_kernel(
                 o2,
                 rmask,
                 HALF,
-                Q_FP8,
+                False,
             )
         else:
             _store_head(
@@ -165,9 +151,9 @@ def gemma4_fused_qkv_norm_rope_quant(
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
-    out_fp8: bool,
+    *,
     packed_output: bool = False,
-    kv_out_fp8: Optional[bool] = None,
+    kv_out_fp8: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Run the fused per-head norm + rope + quant over a packed QKV tensor.
 
@@ -180,25 +166,16 @@ def gemma4_fused_qkv_norm_rope_quant(
             (RotaryEmbedding.rotary_cos_sin layout).
         q_weight/k_weight: [head_dim] q_norm/k_norm weights.
         eps: shared RMSNorm epsilon.
-        out_fp8: emit float8_e4m3fn outputs (KV-cache dtype) when True,
-            bf16 otherwise.
-        kv_out_fp8: K/V output dtype, overriding ``out_fp8`` for K/V only
-            (e.g. BF16 Q with FP8 K/V for an FP8 cache whose attention kernel
-            takes BF16 Q). Defaults to ``out_fp8``.
+        kv_out_fp8: Emit FP8 K/V for an FP8 cache. Q stays in BF16.
         packed_output: emit one contiguous BF16 packed-QKV tensor instead of
             separate Q/K/V tensors. Packed FP8 is not supported because the
             native TRTLLM preprocessing contract consumes BF16 packed QKV.
 
     Returns:
-        Separate mode returns contiguous ``(q, k, v)`` tensors in the
-        requested output dtype; Q-only input (num_kv_heads=0) returns
-        ``(q, None, None)``. Packed mode returns ``(qkv, None, None)``
-        with contiguous BF16 QKV. In both modes q/k are roped and v is
-        norm-only.
+        Separate mode returns contiguous ``(q, k, v)`` or ``(q, None, None)`` for Q-only input.
+        Packed mode returns ``(qkv, None, None)`` with contiguous BF16 QKV.
     """
-    if kv_out_fp8 is None:
-        kv_out_fp8 = out_fp8
-    if packed_output and (out_fp8 or kv_out_fp8):
+    if packed_output and kv_out_fp8:
         raise ValueError("packed_output requires BF16 output")
     q_only = num_kv_heads == 0
     if q_only and packed_output:
@@ -214,13 +191,12 @@ def gemma4_fused_qkv_norm_rope_quant(
     assert qkv.shape[-1] == q_size + 2 * kv_size
 
     n = qkv.shape[0]
-    out_dtype = torch.float8_e4m3fn if out_fp8 else torch.bfloat16
     kv_dtype = torch.float8_e4m3fn if kv_out_fp8 else torch.bfloat16
     packed_qkv = None
     if packed_output:
         packed_qkv = torch.empty(
             (n, q_size + 2 * kv_size),
-            dtype=out_dtype,
+            dtype=torch.bfloat16,
             device=qkv.device,
         )
         q_out, k_out, v_out = packed_qkv.split(
@@ -228,7 +204,7 @@ def gemma4_fused_qkv_norm_rope_quant(
             dim=-1,
         )
     else:
-        q_out = torch.empty((n, q_size), dtype=out_dtype, device=qkv.device)
+        q_out = torch.empty((n, q_size), dtype=torch.bfloat16, device=qkv.device)
         k_out = torch.empty((n, kv_size), dtype=kv_dtype, device=qkv.device)
         v_out = torch.empty((n, kv_size), dtype=kv_dtype, device=qkv.device)
     if n == 0:
@@ -262,7 +238,6 @@ def gemma4_fused_qkv_norm_rope_quant(
         n,
         HD=head_dim,
         HALF=half,
-        Q_FP8=out_fp8,
         KV_FP8=kv_out_fp8,
         BLOCK_N=block_n,
         PDL=pdl,

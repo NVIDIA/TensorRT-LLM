@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -216,6 +216,9 @@ struct FmhaParams
     // per call.
     std::int64_t total_kv_len = 0;
 
+    /// Return the first unsupported prepared-context option, or nullptr for a supported call.
+    [[nodiscard]] char const* preparedContextError() const;
+
     /// The op key, preprocessing layout and dispatch use the unquantized activation type.
     [[nodiscard]] at::ScalarType getActivationType() const
     {
@@ -233,7 +236,7 @@ struct FmhaParams
         return tensorrt_llm::runtime::TorchUtils::dataType(getActivationType());
     }
 
-    /// The query-bearing input: packed QKV, or the separate query for MLA or prepared decode.
+    /// Use packed QKV or the separate query for MLA or prepared attention.
     [[nodiscard]] torch::Tensor const& getQueryInput() const
     {
         return qkv_input.has_value() ? qkv_input.value() : query_input.value();
@@ -516,6 +519,10 @@ struct FmhaParams
             return false;
         }
         auto const& q = getQueryInput();
+        if (is_prepared_query)
+        {
+            return q.dim() == 3 && q.size(1) == attn.num_heads && q.size(2) == attn.head_dim;
+        }
         return q.dim() == 2 && q.size(-1) == attn.num_heads * attn.head_dim;
     }
 

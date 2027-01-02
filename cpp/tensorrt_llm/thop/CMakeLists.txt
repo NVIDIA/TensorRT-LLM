@@ -90,7 +90,6 @@ add_th_common_family(
   dsv3RopeOp.cpp
   convertReqIndexToGlobalOp.cpp
   nvfp4MlaKvCacheGatherOp.cpp
-  pagedFp8ContextFmhaOp.cpp
   trtllmGenQKVProcessOp.cpp
   csa2SparseContextOp.cpp
   csa2SparseDecodeOp.cpp

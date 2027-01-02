@@ -111,6 +111,8 @@ _float_workspace: "weakref.WeakKeyDictionary[Any, torch.Tensor]" = weakref.WeakK
 def _backend_from_env() -> str:
     """The backend the environment selects (the default when unset)."""
     value = os.environ.get(BACKEND_ENV, "").strip()
+    if value == "trtllm-gen":
+        raise ValueError(f"{BACKEND_ENV} does not support trtllm-gen. Use fa2, fa3, auto or fa4.")
     return value or DEFAULT_BACKEND
 
 

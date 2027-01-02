@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -153,12 +153,15 @@ class TrtllmCoreMetadata(Metadata):
         self._mla_ctx_cu_seqlens_valid = False
 
         manager = self.kv_cache_manager
-        num_pools = getattr(manager, "num_attention_op_pools", manager.num_pools)
-        self.kv_cache_block_offsets = self.get_buffer(
-            (num_pools, num_rows, 2, manager.max_blocks_per_seq),
-            torch.int32,
-            "kv_cache_block_offsets",
-        )
+        if config.read_only_block_offsets is not None:
+            self.kv_cache_block_offsets = config.read_only_block_offsets
+        else:
+            num_pools = getattr(manager, "num_attention_op_pools", manager.num_pools)
+            self.kv_cache_block_offsets = self.get_buffer(
+                (num_pools, num_rows, 2, manager.max_blocks_per_seq),
+                torch.int32,
+                "kv_cache_block_offsets",
+            )
         self.host_kv_cache_block_offsets = manager.host_kv_cache_block_offsets
         # Lengths as the host staged them. Every device derivation recomputes
         # seq_lens_cuda and kv_lens_cuda from these, so nothing accumulates.
@@ -365,6 +368,11 @@ class TrtllmCoreMetadata(Metadata):
         self.host_total_kv_lens[0] = kv_lens[:num_contexts].sum().item()
         self.host_total_kv_lens[1] = kv_lens[num_contexts:num_seqs].sum().item()
 
+        # Only the target prepares and uploads shared page offsets.
+        self.kv_lens_runtime = kv_lens[:num_seqs]
+        if self.config.read_only_block_offsets is not None:
+            return
+
         manager = self.kv_cache_manager
         # A manager with per-layer sliding-window tables derives its block
         # offsets from them, so it computes them for this batch first.
@@ -393,8 +401,6 @@ class TrtllmCoreMetadata(Metadata):
             num_seqs,
             max_blocks=max_blocks,
         )
-        # The host KV lengths the FMHA kernels read exclude the extra draft tokens.
-        self.kv_lens_runtime = kv_lens[:num_seqs]
 
     def _derive_lengths(self, inputs: "BatchInputs") -> None:
         """Derive this step's device lengths from the staged ones."""

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,31 +12,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Direct prepared-query GQA and MLA decode entry points backed by native TrtllmGenFmha."""
+"""Native TRTLLM-Gen context and decode for queries with K/V already in the cache."""
 
 from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
-    MLAParams,
+    PredefinedAttentionMask,
+    RopeParams,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.quantization.mode import QuantMode
 
 from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
 from .utils import pdl_wait_barrier
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 _LOG2E = math.log2(math.e)
 _POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
@@ -72,7 +71,7 @@ def _sync_resized_workspace(workspace_buffer: torch.Tensor, workspace: torch.Ten
 
 def _device_index(device: torch.device) -> int:
     if device.type != "cuda":
-        raise ValueError("Prepared decode requires a CUDA query.")
+        raise ValueError("Prepared attention requires a CUDA query.")
     return torch.cuda.current_device() if device.index is None else int(device.index)
 
 
@@ -117,7 +116,7 @@ def _fp8_bmm2_scale_tensor(scale: Union[float, torch.Tensor], device_index: int)
 
 @dataclass
 class _PreparedMeta:
-    """Minimal AttentionMetadata stand-in consumed by native prepared-query generation."""
+    """Metadata for native attention with prepared queries."""
 
     max_num_requests: int
     max_seq_len: int
@@ -151,6 +150,50 @@ class _PreparedMeta:
             self.max_num_sequences = self.max_num_requests
 
 
+@dataclass(frozen=True)
+class _PreparedLayer:
+    """Layer fields that native FmhaParams reads for a prepared launch.
+
+    These calls select TRTLLM-Gen directly. They need no attention manager,
+    preprocessor weights, position tables or process-wide planner registration.
+    """
+
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    v_head_dim: int
+    q_scaling: float
+    quant_mode: QuantMode
+    context_fmha_head_dim_per_stage_kv: int = 0
+    kv_lora_rank: int | None = None
+    qk_nope_head_dim: int | None = None
+    qk_rope_head_dim: int | None = None
+    rope_params: RopeParams = field(default_factory=RopeParams)
+    layer_idx: int = 0
+    context_last_rows_only: bool = False
+    predicted_tokens_per_seq: int = 1
+    skip_correction_threshold: float = 0.0
+    uses_spcompress: bool = False
+    q_lora_rank: int | None = None
+    rope_append: bool = True
+    rotary_inv_freq: torch.Tensor | None = None
+    rotary_cos_sin: torch.Tensor | None = None
+    position_embedding_type: PositionEmbeddingType = PositionEmbeddingType.learned_absolute
+    skip_softmax_stat: torch.Tensor | None = None
+    use_fp8_ds_mla: bool = False
+    attention_chunk_size: int | None = None
+    uses_dsa_sparse_mla: bool = False
+
+    @property
+    def is_mla_enable(self) -> bool:
+        return self.kv_lora_rank is not None
+
+    def out_head_size(self, is_gen_only: bool) -> int:
+        if is_gen_only and self.kv_lora_rank is not None:
+            return self.kv_lora_rank
+        return self.v_head_dim
+
+
 @functools.lru_cache(maxsize=64)
 def _gqa_attention(
     device_index: int,
@@ -159,19 +202,19 @@ def _gqa_attention(
     head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+    head_dim_per_stage_kv: int = 0,
+) -> Tuple[_PreparedLayer, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
-    attn = TrtllmAttention(
-        layer_idx=0,
+    if head_dim_per_stage_kv and head_dim % head_dim_per_stage_kv:
+        raise ValueError("The K/V stage size must divide the head dimension.")
+    attn = _PreparedLayer(
         num_heads=num_heads,
         head_dim=head_dim,
+        v_head_dim=head_dim,
         num_kv_heads=num_kv_heads,
-        quant_config=quant_config,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
         q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
+        context_fmha_head_dim_per_stage_kv=head_dim_per_stage_kv,
     )
     return attn, TrtllmGenFmha(attn)
 
@@ -185,41 +228,45 @@ def _mla_attention(
     qk_rope_head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+) -> Tuple[_PreparedLayer, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
-    mla_params = MLAParams(
+    attn = _PreparedLayer(
+        num_heads=num_heads,
+        head_dim=kv_lora_rank + qk_rope_head_dim,
+        num_kv_heads=1,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
+        q_scaling=q_scaling,
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         qk_nope_head_dim=qk_nope_head_dim,
         v_head_dim=kv_lora_rank,
-        rope_append=True,
-        predicted_tokens_per_seq=1,
-    )
-    attn = TrtllmAttention(
-        layer_idx=0,
-        num_heads=num_heads,
-        head_dim=kv_lora_rank + qk_rope_head_dim,
-        num_kv_heads=1,
-        quant_config=quant_config,
-        q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
-        mla_params=mla_params,
+        q_lora_rank=0,
     )
     return attn, TrtllmGenFmha(attn)
 
 
-def _validate_kv_cache(query: torch.Tensor, cache: torch.Tensor) -> None:
+@functools.lru_cache(maxsize=64)
+def _pool_pointer_descriptor(pool_ptr: int) -> torch.Tensor:
+    """Cache the exact layer address. The descriptor never owns the device storage."""
+    return torch.tensor([[pool_ptr, 0]], dtype=torch.int64, device="cpu")
+
+
+def _validate_kv_cache(
+    query: torch.Tensor, cache: torch.Tensor, *, allow_bf16_q_fp8_kv: bool = False
+) -> None:
     if cache.shape[-1] != query.shape[-1]:
         raise ValueError("The KV cache head dimension must match the query head dimension.")
-    if cache.dtype != query.dtype or cache.dtype not in (
+    mixed = (
+        allow_bf16_q_fp8_kv and query.dtype == torch.bfloat16 and cache.dtype == torch.float8_e4m3fn
+    )
+    if (cache.dtype != query.dtype and not mixed) or cache.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float8_e4m3fn,
     ):
-        raise ValueError("The KV cache and query must have the same FP16, BF16, or FP8 E4M3 dtype.")
+        raise ValueError(
+            f"Incompatible KV cache and query dtypes: {cache.dtype} and {query.dtype}."
+        )
     if cache.device != query.device:
         raise ValueError("The KV cache must be on the query device.")
 
@@ -227,6 +274,8 @@ def _validate_kv_cache(query: torch.Tensor, cache: torch.Tensor) -> None:
 def _gqa_pool_layout(
     query: torch.Tensor,
     kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    *,
+    allow_bf16_q_fp8_kv: bool = False,
 ) -> Tuple[int, int, int, torch.dtype, int, int]:
     """Return ``(base_ptr, num_kv_heads, tokens_per_block, dtype, page_mult, v_offset)`` for an HND pool.
 
@@ -245,8 +294,10 @@ def _gqa_pool_layout(
         raise ValueError(
             f"Expected matching nonempty 4-D HND K/V views, got {k_pool.shape} and {v_pool.shape}."
         )
-    _validate_kv_cache(query, k_pool)
-    _validate_kv_cache(query, v_pool)
+    if k_pool.dtype != v_pool.dtype:
+        raise ValueError("K and V cache dtypes must match.")
+    _validate_kv_cache(query, k_pool, allow_bf16_q_fp8_kv=allow_bf16_q_fp8_kv)
+    _validate_kv_cache(query, v_pool, allow_bf16_q_fp8_kv=allow_bf16_q_fp8_kv)
     sub = k_pool[0].numel()
     mult, rem = divmod(int(k_pool.stride(0)), sub)
     v_off, rem_v = divmod((v_pool.data_ptr() - k_pool.data_ptr()) // k_pool.element_size(), sub)
@@ -261,7 +312,7 @@ def _gqa_pool_layout(
         or not v_pool[0].is_contiguous()
     ):
         raise ValueError(
-            "trtllm_gen_gqa_decode needs K and V page views of one pool with whole-page strides."
+            "Prepared GQA needs K and V page views of one pool with whole-page strides."
         )
     return (
         k_pool.data_ptr(),
@@ -297,6 +348,129 @@ def _expand_shared_gqa_block_table(
     return torch.stack((k_pages, k_pages + v_offset), dim=1).contiguous()
 
 
+def trtllm_gen_paged_context(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    out: torch.Tensor,
+    *,
+    causal: bool,
+    shared_page_ids: bool = False,
+    head_dim_per_stage_kv: int | None = None,
+    allow_nvrtc: bool = True,
+    bmm1_scale: torch.Tensor | None = None,
+    bmm2_scale: torch.Tensor | None = None,
+) -> bool:
+    """Run native paged context on prepared queries, without RoPE or cache writes.
+
+    Shared IDs address K/V pairs in a 5-D HND cache. Separate plane IDs can
+    also address a flat 4-D pool. A fixed FP8 stage can require a precompiled
+    kernel. Return False without writing output when that probe fails.
+    """
+    if head_dim_per_stage_kv is not None and head_dim_per_stage_kv <= 0:
+        raise ValueError("head_dim_per_stage_kv must be > 0")
+    if not allow_nvrtc:
+        if head_dim_per_stage_kv is None:
+            raise ValueError("A precompiled-only query needs a fixed K/V stage.")
+        if torch._subclasses.fake_tensor.is_fake(query):
+            return False
+    if query.ndim != 3 or query.numel() == 0 or not 0 < max_q_len <= max_kv_len <= 2**31 - 1:
+        raise ValueError("Expected nonempty packed queries and valid maximum lengths.")
+    tokens, heads, dim = query.shape
+    if kv_cache.ndim == 4:
+        if shared_page_ids or not kv_cache.is_contiguous():
+            raise ValueError("A flat HND pool needs contiguous pages and separate K/V indices.")
+        _validate_kv_cache(query, kv_cache)
+        planes, kv_heads, page_size, _ = kv_cache.shape
+        pool_ptr = kv_cache.data_ptr()
+    else:
+        pool_ptr, kv_heads, page_size, _, stride, v_offset = _gqa_pool_layout(query, kv_cache)
+        planes = (kv_cache.size(0) - 1) * stride + v_offset + 1
+        if shared_page_ids:
+            block_tables = _expand_shared_gqa_block_table(block_tables, stride, v_offset)
+    if kv_heads == 0 or heads % kv_heads or not page_size or not planes:
+        raise ValueError(
+            "Expected nonempty KV pages and a positive KV head count dividing the query heads."
+        )
+    if block_tables.ndim != 3 or block_tables.size(1) != 2 or block_tables.numel() == 0:
+        raise ValueError("Expected nonempty K/V tables with shape [batch, 2, pages].")
+    batch = block_tables.size(0)
+    if seq_lens.ndim != 1 or seq_lens.numel() < batch:
+        raise ValueError("Expected at least one KV length per request.")
+    if any(cu.ndim != 1 or cu.numel() < batch + 1 for cu in (cu_q, cu_kv)):
+        raise ValueError("Cumulative Q and KV lengths need at least batch + 1 entries.")
+    fp8 = query.dtype == torch.float8_e4m3fn
+    if fp8:
+        for scale, count in ((bmm1_scale, 2), (bmm2_scale, 1)):
+            if (
+                scale is None
+                or scale.device != query.device
+                or scale.dtype != torch.float32
+                or not scale.is_contiguous()
+                or scale.numel() < count
+            ):
+                raise ValueError("FP8 context requires device FP32 BMM1 and BMM2 scales.")
+    elif head_dim_per_stage_kv is not None or bmm1_scale is not None or bmm2_scale is not None:
+        raise ValueError("Explicit K/V stages and BMM scales require FP8 context.")
+    if out.dtype != (torch.bfloat16 if fp8 else query.dtype):
+        raise ValueError("Expected BF16 output for FP8 context or the query dtype otherwise.")
+    attn, fmha = _gqa_attention(
+        _device_index(query.device), heads, kv_heads, dim, fp8, 1.0, head_dim_per_stage_kv or 0
+    )
+    meta = _PreparedMeta(
+        max_num_requests=batch,
+        max_seq_len=max_kv_len,
+        max_context_length=max_q_len,
+        kv_cache_block_offsets=block_tables.contiguous(),
+        host_kv_cache_pool_pointers=_pool_pointer_descriptor(pool_ptr),
+        use_paged_context_fmha=True,
+    )
+    params = FmhaParams(
+        attn=attn,
+        meta=meta,
+        fwd=AttentionForwardArgs(
+            output=out,
+            attention_input_type=AttentionInputType.context_only,
+            attention_mask=PredefinedAttentionMask.CAUSAL
+            if causal
+            else PredefinedAttentionMask.FULL,
+            is_fused_qkv=False,
+            update_kv_cache=False,
+            cu_q_seqlens=cu_q,
+            cu_kv_seqlens=cu_kv,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+        ),
+        workspace=query.new_empty((0,), dtype=torch.uint8),
+        query_input=query,
+        is_prepared_query=True,
+        output=out,
+        sequence_lengths=seq_lens,
+        context_lengths=seq_lens,
+        input_seq_length=max_q_len,
+        max_past_kv_length=max_kv_len,
+        max_attention_window_size=max_kv_len,
+        cyclic_attention_window_size=max_kv_len,
+        num_tokens=tokens,
+        tokens_per_block=page_size,
+        total_num_blocks=planes,
+        kv_factor=2,
+        batch_size=batch,
+        num_requests=batch,
+    )
+    if not allow_nvrtc and not fmha.is_phase_supported(params, is_gen=False):
+        return False
+    if shared_page_ids or not block_tables.is_contiguous():
+        pdl_wait_barrier(meta.kv_cache_block_offsets)
+    fmha.run_context(params)
+    return True
+
+
 def trtllm_gen_gqa_decode(
     query: torch.Tensor,
     kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -311,6 +485,7 @@ def trtllm_gen_gqa_decode(
     out: Optional[torch.Tensor] = None,
     q_len_per_req: int = 1,
     return_lse: bool = False,
+    return_softmax_stats: bool = False,
     lse: Optional[torch.Tensor] = None,
     multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
     uses_shared_paged_kv_idx: bool = True,
@@ -320,9 +495,13 @@ def trtllm_gen_gqa_decode(
     Supports both single-token (including folded-head) and multi-token causal/windowed decode,
     returning base-2 LSE when ``return_lse`` is True. Caller-provided ``out`` must be contiguous.
     An optional ``lse`` buffer must be contiguous FP32 [num_tokens, num_heads] on the query device.
+    An FP8 cache accepts either FP8 or BF16 queries. The BF16 path preserves the query precision.
+    With ``return_softmax_stats``, return raw FP32 (max, sum) pairs for a fused reduction.
     """
+    if return_softmax_stats and (return_lse or lse is not None):
+        raise ValueError("Choose either compact LSE or raw softmax stats.")
     kv_pool_ptr, num_kv_heads, tokens_per_block, kv_dtype, page_mult, v_offset = _gqa_pool_layout(
-        query, kv_cache
+        query, kv_cache, allow_bf16_q_fp8_kv=True
     )
 
     batch = int(seq_lens.shape[0])
@@ -389,7 +568,13 @@ def trtllm_gen_gqa_decode(
 
     if return_lse and lse is None:
         lse = torch.empty((num_tokens, num_heads_q), dtype=torch.float32, device=q_3d.device)
-    lse_buf = lse if return_lse else None
+    stats = lse if return_lse else None
+    if return_softmax_stats:
+        # The last tile may write past the live rows. Match the native LSE workspace guard.
+        rows = num_tokens * num_heads_q
+        guard_pairs = (1 << 20) // 8  # One MiB of float2 pairs.
+        storage = torch.empty((rows + guard_pairs, 2), dtype=torch.float32, device=q_3d.device)
+        stats = storage[:rows].view(num_tokens, num_heads_q, 2)
 
     counter = (
         multi_ctas_kv_counter_buffer.view(torch.int32)
@@ -418,8 +603,8 @@ def trtllm_gen_gqa_decode(
                 is_fused_qkv=False,
                 bmm1_scale=bmm1_scale_tensor,
                 bmm2_scale=bmm2_scale_tensor,
-                softmax_stats_tensor=lse_buf,
-                softmax_stats_is_lse=lse_buf is not None,
+                softmax_stats_tensor=stats,
+                softmax_stats_is_lse=return_lse,
             ),
             workspace=workspace,
             query_input=q_3d,
@@ -445,9 +630,8 @@ def trtllm_gen_gqa_decode(
     _sync_resized_workspace(workspace_buffer, workspace)
     if not fp8_kv and float(bmm2_scale) != 1.0:
         out_3d.mul_(float(bmm2_scale))
-    if return_lse:
-        assert lse_buf is not None
-        return out, lse_buf
+    if stats is not None:
+        return out, stats
     return out
 
 
@@ -737,4 +921,5 @@ __all__ = [
     "trtllm_gen_batch_decode_with_kv_cache_mla",
     "trtllm_gen_gqa_decode",
     "trtllm_gen_mla_decode",
+    "trtllm_gen_paged_context",
 ]

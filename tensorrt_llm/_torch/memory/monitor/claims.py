@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -127,6 +127,7 @@ _ATTENTION_WORKSPACE_ATTRS = (
     "workspace",
     "cuda_graph_workspace",
     "workspace_buffer",
+    "xqa_workspace",
 )
 _ATTENTION_WORKSPACE_LIST_ATTRS = (
     "locality_domain_workspaces",
@@ -307,13 +308,6 @@ def _collect_process_backend_workspaces(
     device_index: int | None,
 ) -> None:
     """Collect process-wide backend workspace caches when already imported."""
-    fi_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.flashinfer")
-    xqa_workspaces = getattr(fi_mod, "_xqa_workspaces", None) if fi_mod is not None else None
-    if isinstance(xqa_workspaces, dict):
-        for val in list(xqa_workspaces.values()):
-            if isinstance(val, torch.Tensor):
-                _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
-
     csa2_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.csa2.module")
     oa_workspaces = (
         getattr(csa2_mod, "_O_A_INPUT_WORKSPACES", None) if csa2_mod is not None else None

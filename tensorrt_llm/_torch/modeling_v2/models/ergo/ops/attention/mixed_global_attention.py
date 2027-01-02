@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Prepare worker-local global attention against the serving manager's live pages."""
 
@@ -60,7 +60,7 @@ class MixedGlobalAttention:
         generation = GenerationReadPlan.prepare(context, enable_pdl=enable_pdl)
         return cls(
             context,
-            ScratchContextReader.prepare(device, scratch_pages, enable_pdl=enable_pdl),
+            ScratchContextReader.prepare(device, scratch_pages),
             torch.cuda.get_device_properties(device).multi_processor_count,
             generation.bind,
             max_batch=max_batch,
@@ -115,7 +115,7 @@ class MixedGlobalAttention:
             if self.context is not None and _use_paged_context(row.count, row.kv_length, self.sms)
         )
         groups = plan_groups(
-            append.contexts, selected, self.scratch.keys.size(0), self.sms, kv_heads=self.kv_heads
+            append.contexts, selected, self.scratch.kv.size(1), self.sms, kv_heads=self.kv_heads
         )
         scratch = tuple(PreparedScratchGroup.prepare(group, dev) for group in groups)
         paged = tuple(
@@ -201,7 +201,7 @@ def prepare_worker_paths(
 
     mixed = MixedGlobalAttention(
         None,
-        ScratchContextReader.prepare(device, scratch_pages, kv_heads=1, enable_pdl=enable_pdl),
+        ScratchContextReader.prepare(device, scratch_pages, kv_heads=1),
         torch.cuda.get_device_properties(device).multi_processor_count,
         bind_suffix,
         kv_heads=1,
