@@ -214,6 +214,7 @@ class KimiK2ToolParser(BaseToolParser):
                     tool_index=self.current_tool_id,
                     name=function_name,
                     parameters="",
+                    id_index=int(m.group("index")),
                 )
             )
             self.current_tool_name_sent = True
