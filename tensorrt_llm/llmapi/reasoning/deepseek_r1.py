@@ -23,6 +23,7 @@ from .resolvers import (DEEPSEEK_R1_ONLY_MODEL_TYPES, _r1_in_model_path,
 
 @register_reasoning_parser("deepseek-r1",
                            reasoning_at_start=True,
+                           prefilled_reasoning_start=True,
                            model_types=DEEPSEEK_R1_ONLY_MODEL_TYPES,
                            resolver=_r1_in_model_path)
 @register_reasoning_parser("qwen3",
@@ -33,7 +34,9 @@ from .resolvers import (DEEPSEEK_R1_ONLY_MODEL_TYPES, _r1_in_model_path,
                            reasoning_at_start=True,
                            prefilled_reasoning_start=True,
                            model_types=("minimax_m2", ))
-@register_reasoning_parser("minimax_m2_append_think", reasoning_at_start=True)
+@register_reasoning_parser("minimax_m2_append_think",
+                           reasoning_at_start=True,
+                           prefilled_reasoning_start=True)
 class DeepSeekR1Parser(BaseReasoningParser):
     """
     Reasoning parser for DeepSeek-R1. Reasoning format: <think>(.*)</think>.
@@ -59,7 +62,8 @@ class DeepSeekR1Parser(BaseReasoningParser):
         self, content: dict[str, Any],
         chat_template_kwargs: Optional[dict[str,
                                             Any]]) -> Optional[dict[str, Any]]:
-        if self.prefilled_reasoning_start:
+        # The template opened the block, so the grammar must not open it again.
+        if self.prefilled_reasoning_start and self.reasoning_at_start:
             return self._reasoning_sequence(content, prefilled=True)
         return super().structured_output_format(content, chat_template_kwargs)
 

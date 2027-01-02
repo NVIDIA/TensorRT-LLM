@@ -68,6 +68,20 @@ class GlmReasoningParser(BaseReasoningParser):
         self._state = "reasoning" if reasoning_at_start else "start"
         self._buffer = ""
 
+    def structured_output_format(
+        self, content: dict[str, Any],
+        chat_template_kwargs: Optional[dict[str,
+                                            Any]]) -> Optional[dict[str, Any]]:
+        """Omit the opener when `enable_thinking` says the prompt opened it.
+
+        The server sets `enable_thinking` from the rendered prompt when it can.
+        """
+        kwargs = chat_template_kwargs if isinstance(chat_template_kwargs,
+                                                    dict) else {}
+        if self.reasoning_at_start and kwargs.get("enable_thinking") is True:
+            return self._reasoning_sequence(content, prefilled=True)
+        return super().structured_output_format(content, chat_template_kwargs)
+
     def parse(self, text: str) -> ReasoningParserResult:
         # The whole text as one delta to a fresh parser, so both paths agree.
         parser = GlmReasoningParser(reasoning_at_start=self.reasoning_at_start)
