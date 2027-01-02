@@ -31,10 +31,150 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.fixture(autouse=True)
 def _isolate_diagnostic_sink(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    diagnostics.install_qualification_observers(None)
     diagnostics._reset_diagnostic_sink_for_tests()
     monkeypatch.delenv("TRTLLM_DISAGG_TRANSFER_DIAGNOSTICS_RUN_ID", raising=False)
     yield
+    diagnostics.install_qualification_observers(None)
     diagnostics._reset_diagnostic_sink_for_tests()
+
+
+def test_qualification_capture_mirrors_the_stdout_writer_and_keeps_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    records = []
+    diagnostics.install_qualification_observers(records.append)
+    with closing(diagnostics._get_sink(os.getpid())) as sink:
+        # Exercise the report produced after real queue loss, not a fabricated event.
+        sink._record_dropped(1)
+        diagnostics.emit_event("qualification_checkpoint", side="gen", request_id=17, rank=0)
+        sink.flush()
+    stdout = [
+        json.loads(line.removeprefix(diagnostics.DIAGNOSTICS_LOG_PREFIX))
+        for line in capfd.readouterr().out.splitlines()
+    ]
+    assert [record["event"] for record in records] == [
+        "diagnostics_events_dropped",
+        "qualification_checkpoint",
+    ]
+    assert [record["capture_sequence"] for record in records] == [1, 2]
+    for captured, logged in zip(records, stdout, strict=True):
+        assert captured["capture_errors"] == 0
+        assert {key: captured[key] for key in logged} == logged
+
+
+def test_qualification_checkpoint_latches_unreported_stdout_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    records = []
+    diagnostics.install_qualification_observers(records.append)
+    write = MagicMock(
+        side_effect=[OSError("event lost"), OSError("drop notice lost"), None, None, None]
+    )
+    monkeypatch.setattr(diagnostics._AsyncDiagnosticSink, "_write", staticmethod(write))
+    with closing(diagnostics._get_sink(os.getpid())) as sink:
+        diagnostics.emit_event("logical_cancellation_accepted", side="ctx", request_id=17)
+        for _ in range(2):
+            diagnostics.emit_event("qualification_checkpoint", side="ctx", request_id=None)
+        sink.flush()
+
+    assert [call.args[0]["event"] for call in write.call_args_list] == [
+        "logical_cancellation_accepted",
+        "diagnostics_events_dropped",
+        "qualification_checkpoint",
+        "diagnostics_events_dropped",
+        "qualification_checkpoint",
+    ]
+    first, retried_notice, later = records
+    assert first["event"] == later["event"] == "qualification_checkpoint"
+    assert first["capture_sequence"] == 1
+    assert first["capture_errors"] == 1
+    assert retried_notice["dropped_events"] == 1
+    assert later["capture_errors"] == first["capture_errors"]
+
+
+@pytest.mark.parametrize("failure", ["write", "prepare", "submitted"])
+def test_qualification_latches_errors_without_changing_request_progress(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    records = []
+
+    def capture(record: diagnostics.DiagnosticRecord) -> None:
+        if failure == "write" and record["event"] == "discarded":
+            raise OSError("test output failed")
+        records.append(record)
+
+    def submitted(*_args: object) -> None:
+        raise RuntimeError("test observer failed")
+
+    diagnostics.install_qualification_observers(capture, submitted)
+    if failure == "write":
+        diagnostics.emit_event("discarded", side="ctx", request_id=17)
+    elif failure == "prepare":
+        with diagnostics.suppress_diagnostic_errors():
+            raise ValueError("test field preparation failed")
+    else:
+        diagnostics.observe_backend_submitted(17, 0, 1, 2)
+    diagnostics.emit_event("qualification_checkpoint", side="ctx", request_id=None)
+    diagnostics._reset_diagnostic_sink_for_tests()
+    assert len(records) == 1
+    assert records[0]["capture_errors"] == 1
+    assert " at " in records[0]["capture_first_error"]
+    assert records[0]["capture_sequence"] == (2 if failure == "write" else 1)
+
+
+def test_submitted_hold_does_not_block_other_threads_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    entered, release = threading.Event(), threading.Event()
+    observed, records = [], []
+
+    def submitted(*identity: object) -> None:
+        observed.append(identity)
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("observer test did not release")
+
+    diagnostics.install_qualification_observers(records.append, submitted)
+    thread = threading.Thread(target=lambda: diagnostics.observe_backend_submitted(17, 0, 3, 2))
+    thread.start()
+    try:
+        assert entered.wait(1)
+        diagnostics.emit_event("logical_cancellation_accepted", side="gen", request_id=17)
+        diagnostics._reset_diagnostic_sink_for_tests()
+        assert len(records) == 1
+        assert observed == [(17, 0, 3, 2)]
+    finally:
+        release.set()
+        thread.join(timeout=1)
+    assert not thread.is_alive()
+    assert records[0]["capture_errors"] == 0
+    diagnostics.install_qualification_observers(None)
+    assert not diagnostics.qualification_capture_enabled()
+
+
+def test_qualification_capture_requires_explicit_enabled_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", False)
+    with pytest.raises(ValueError, match="enabled diagnostics"):
+        diagnostics.install_qualification_observers(lambda _record: None)
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    submitted = MagicMock()
+    with pytest.raises(ValueError, match="requires reliable diagnostic capture"):
+        diagnostics.install_qualification_observers(None, submitted)
+    records = []
+    diagnostics.install_qualification_observers(records.append, submitted)
+    diagnostics.observe_backend_submitted(None, 0, 0, None)
+    diagnostics.emit_event("qualification_checkpoint", side="ctx", request_id=None)
+    diagnostics._reset_diagnostic_sink_for_tests()
+    submitted.assert_not_called()
+    assert records[0]["capture_errors"] == 1
 
 
 def test_suppress_diagnostic_errors_does_not_interrupt_request_progress() -> None:
@@ -46,6 +186,28 @@ def test_suppress_diagnostic_errors_does_not_interrupt_request_progress() -> Non
 
     progress.append("request_progressed")
     assert progress == ["diagnostic_started", "request_progressed"]
+
+
+@pytest.mark.parametrize(
+    ("request_type", "side"),
+    [
+        ("context_only", "ctx"),
+        ("generation_only", "gen"),
+        ("context_and_generation", None),
+        (None, None),
+    ],
+)
+def test_request_side_requires_a_disaggregated_leg(
+    request_type: str | None, side: str | None
+) -> None:
+    request = SimpleNamespace(
+        py_disaggregated_params=SimpleNamespace(request_type=request_type)
+        if request_type
+        else None,
+        is_context_only_request=request_type == "context_only",
+        is_generation_only_request=request_type == "generation_only",
+    )
+    assert diagnostics.get_request_side(request) == side
 
 
 def test_disabled_emit_event_does_no_diagnostic_work(monkeypatch: pytest.MonkeyPatch) -> None:

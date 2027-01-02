@@ -16034,6 +16034,9 @@ class PyExecutor:
         )
         def forward(scheduled_requests, resource_manager, new_tensors_device,
                     cache_indirection_buffer):
+            if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+                with disagg_diagnostics.suppress_diagnostic_errors():
+                    self._emit_model_dispatch_diagnostics(scheduled_requests)
             return self.model_engine.forward(
                 scheduled_requests,
                 resource_manager,
@@ -16188,6 +16191,28 @@ class PyExecutor:
             if chunks:
                 self._on_context_chunk_end(chunks)
         return outputs
+
+    def _emit_model_dispatch_diagnostics(
+            self, scheduled_requests: ScheduledRequests) -> None:
+        capture_all = disagg_diagnostics.qualification_capture_enabled()
+        for request in scheduled_requests.all_requests():
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                side = disagg_diagnostics.get_request_side(request)
+                if side is None:
+                    continue
+                # Qualification needs every dispatch, including an erroneous
+                # repeat after cancellation. Bound the ordinary sink to one
+                # event per Python request without retaining the request or ID.
+                if not capture_all:
+                    if getattr(request, "_disagg_diagnostics_dispatched",
+                               False) is True:
+                        continue
+                    request._disagg_diagnostics_dispatched = True
+                disagg_diagnostics.emit_request_event("request_model_dispatch",
+                                                      request,
+                                                      side=side,
+                                                      rank=self.global_rank,
+                                                      dist=self.dist)
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):
@@ -16886,12 +16911,31 @@ class PyExecutor:
             if not for_recompute and route_capture is not None:
                 route_capture.free(request.py_request_id)
             return
+        diagnostic_side = None
+        kv_map_entry_before_release = None
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
                 and connector.has_pending_transfers(request.request_id)):
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                diagnostic_side = disagg_diagnostics.get_request_side(request)
+                if diagnostic_side is not None:
+                    if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+                        kv_map_entry_before_release = (
+                            request.py_request_id
+                            in self.kv_cache_manager.kv_cache_map)
+                    transceiver = self.kv_cache_transceiver
+                    disagg_diagnostics.emit_request_event(
+                        "request_resource_release_started",
+                        request,
+                        side=diagnostic_side,
+                        rank=self.global_rank,
+                        dist=self.dist,
+                        transceiver_inflight=transceiver.has_inflight_transfer(
+                            request) if transceiver is not None else None)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -16920,6 +16964,26 @@ class PyExecutor:
             else:
                 route_capture.free(request.py_request_id)
         request.py_request_resources_released = True
+
+        if diagnostic_side is not None:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                manager = self.kv_cache_manager
+                transfers = self.async_transfer_manager
+                disagg_diagnostics.emit_request_event(
+                    "request_resources_released",
+                    request,
+                    side=diagnostic_side,
+                    rank=self.global_rank,
+                    dist=self.dist,
+                    kv_map_entry_before_release=kv_map_entry_before_release,
+                    kv_map_entry_after_release=(
+                        request.py_request_id in manager.kv_cache_map
+                        if isinstance(manager, KVCacheManagerV2) else None),
+                    transfer_owned=(request.py_request_id
+                                    in transfers.requests_in_transfer()
+                                    if transfers is not None else None),
+                    transfer_timed_out=request.py_kv_transfer_timed_out,
+                    state=request.state.name)
 
     def _do_terminate_request(self,
                               request: LlmRequest,
@@ -17597,14 +17661,52 @@ class PyExecutor:
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
-        if merged is None:
-            self._gather_and_publish_responses(responses)
-            return
-        # A merged transfer flush: its responses go first in the gather and its
-        # requests terminate after the gather has published them.
-        self._gather_and_publish_responses(merged[0] + list(responses))
-        for request in merged[1]:
-            self._terminate_request(request)
+        if merged is not None:
+            responses = merged[0] + list(responses)
+        summaries: Sequence[tuple[int, bool, str]] = ()
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            if not isinstance(responses, list):
+                responses = list(responses)
+            summaries = self._terminal_response_summaries(responses)
+        self._gather_and_publish_responses(responses)
+        for request_id, has_error, finish_reasons in summaries:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                disagg_diagnostics.emit_event("request_response_enqueued",
+                                              side="executor",
+                                              request_id=None,
+                                              local_request_id=request_id,
+                                              rank=self.global_rank,
+                                              has_error=has_error,
+                                              terminal=True,
+                                              finish_reasons=finish_reasons)
+        if merged is not None:
+            for request in merged[1]:
+                self._terminate_request(request)
+
+    @staticmethod
+    def _terminal_response_summaries(
+        responses: Iterable[tuple[int, LlmResponse]],
+    ) -> list[tuple[int, bool, str]]:
+        """Copy terminal metadata before a consumer can deserialize the shared result."""
+        summaries = []
+        for item in responses:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                request_id, response = item
+                if response is None:
+                    continue
+                if response.has_error():
+                    summaries.append((request_id, True, ""))
+                    continue
+                result = response.result
+                if result is None:
+                    raise ValueError("response has neither error nor result")
+                if not result.is_final:
+                    continue
+                reasons = "|".join(
+                    reason.name
+                    for reason in result.get_result().finish_reasons)
+                summaries.append((request_id, False, reasons))
+        return summaries
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
