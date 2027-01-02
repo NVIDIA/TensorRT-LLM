@@ -27,6 +27,7 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse, Response
 
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.logger import logger
@@ -86,8 +87,10 @@ class ResourceGovernor:
         chat_template: Optional[str] = None,
         input_processor=None,
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
+        _media_policy: _MediaPolicy = _MediaPolicy(),
     ):
         self.resource_governor_queue = resource_governor_queue
+        self._media_policy = _media_policy
         # Carries the server's embeddings limit for the truncate routes.
         self.multimodal_server_config = multimodal_server_config
         self.tokenizer = tokenizer
@@ -176,6 +179,7 @@ class ResourceGovernor:
             self.model_config,
             self.multimodal_server_config,
             processor=self.input_processor,
+            _media_policy=self._media_policy,
         )
         rendered, _ = await render_conversation_with_media(
             self._render_resources(),

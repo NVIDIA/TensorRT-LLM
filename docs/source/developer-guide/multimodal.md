@@ -278,8 +278,45 @@ its `output_embedding_lengths` entry as the first dimension, all items must
 have one width, and the prompt must have one embedding slot per embedding
 vector.
 `trtllm-serve` also limits the serialized embeddings of one request to
-`TRTLLM_MM_EMBEDS_MAX_BYTES` (256 MiB by default). The LLM API accepts larger
-in-process tensors.
+`TRTLLM_MM_EMBEDS_MAX_BYTES` (256 MiB by default). Each archive counts as at least
+64 KiB. The request byte limit also applies. The LLM API accepts larger in-process tensors.
+
+## Media preparation limits
+
+HTTP chat, Responses, the HTTP encoder, cache truncation and OpenEngine share these fixed request limits.
+
+- Each request can load 64 raw images, videos and audio clips in total.
+  Repeated items and earlier messages count.
+- Each request can retain 4 GiB of decoded media. The peak allowance is 8 GiB,
+  including temporary buffers. Count RGB pixels, decoded audio samples, and audio
+  extracted from videos. An RGB image uses three bytes per pixel.
+
+HTTP starts raw media loads concurrently. Each load reserves bytes before decode.
+The thread count
+(`--num_media_load_workers`) limits worker concurrency. HTTP has no limit on
+decoded bytes across requests. Each concurrent request can use its full allowance.
+
+Cache truncation renders the retained conversation first and the full conversation second.
+Each render has its own limits. Only token IDs pass between renders.
+
+OpenEngine allows eight concurrent loads per request. It downloads media before
+waiting for a preparation slot. Workers unpack and decode inline media in the slot.
+`TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT` allows four concurrent preparations
+by default. Text requests bypass the queue. Cancellation during decoding
+holds the slot until pending workers finish.
+
+The limits exclude encoded requests and downloads, codec state, allocator
+overhead, processor output and engine memory.
+
+An excessive request returns HTTP 400 or gRPC `INVALID_ARGUMENT` before
+submission. Reduce the number of items, image resolution or video frame count.
+For example, 690 full HD RGB frames fit in 4 GiB without other media.
+The `video.max_decoded_frame_bytes` value in `--media_io_kwargs` limits the
+peak for each clip. An HTTP chat request can lower that limit with its own
+`media_io_kwargs`. With separate OpenEngine prefill and decode servers, prefill
+rejects per-request video options and decode ignores them. Set the same video
+options on both servers. `mm_embedding_serve` has no `--media_io_kwargs` option.
+The request peak still applies.
 
 ## Reuse tokenized media prompts
 
@@ -339,7 +376,7 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. NumPy scalars give the clip a private scope that prevents KV block and encoder output reuse, while Python numbers allow sharing. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
 
 With a byte limit (`max_decoded_frame_bytes`), the loader rejects
-selections above 32,768 frames. OpenEngine always sets a byte limit.
+selections above 32,768 frames. HTTP chat, Responses and OpenEngine always set a byte limit.
 
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds

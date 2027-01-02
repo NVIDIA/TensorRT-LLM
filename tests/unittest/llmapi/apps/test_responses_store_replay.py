@@ -219,7 +219,9 @@ def _fake_rendering(
     """
     import tensorrt_llm.serve.responses_utils as ru
 
-    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
+    def fake_parse(
+        messages, model_config, multimodal_server_config=None, *, processor=None, _media_policy=None
+    ):
         on_render(list(messages))
 
         async def mm():

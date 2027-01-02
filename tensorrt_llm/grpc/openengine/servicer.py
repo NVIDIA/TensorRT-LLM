@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from concurrent.futures import Executor
 from contextlib import aclosing
 from contextvars import copy_context
+from dataclasses import replace
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,6 +18,7 @@ import grpc
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.executor.utils import is_request_rejection
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.logger import logger
@@ -122,9 +124,13 @@ class _PreparationLease:
 
     def __init__(self, admission: asyncio.Semaphore) -> None:
         self._admission = admission
+        self._acquired = False
         self._pending = 0
         self._closed = False
-        self._released = False
+
+    async def acquire(self) -> None:
+        await self._admission.acquire()
+        self._acquired = True
 
     def track(self, future: asyncio.Future) -> None:
         self._pending += 1
@@ -141,8 +147,8 @@ class _PreparationLease:
         self._release_if_idle()
 
     def _release_if_idle(self) -> None:
-        if self._closed and not self._released and self._pending == 0:
-            self._released = True
+        if self._closed and self._acquired and self._pending == 0:
+            self._acquired = False
             self._admission.release()
 
     async def run(self, executor: Executor | None, fn: Callable, *args: Any) -> Any:
@@ -331,16 +337,18 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         metrics: OpenEngineMetrics | None = None,
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
-        max_media_preparations: int = 4,
+        max_media_preparations: int | None = None,
         media_io_kwargs: dict[str, Any] | None = None,
+        _media_policy: _MediaPolicy = _MediaPolicy(),
     ) -> None:
-        if type(max_media_preparations) is not int or max_media_preparations < 1:
-            raise ValueError("max_media_preparations must be a positive integer")
+        if max_media_preparations is not None:
+            _media_policy = replace(_media_policy, max_media_preparations=max_media_preparations)
+        self._media_policy = _media_policy
         self._frontend = frontend
         self._input_executor = input_executor
         self._media_executor = media_executor
         self._media_defaults = _media_options(media_io_kwargs, from_server=True)
-        self._media_admission = asyncio.Semaphore(max_media_preparations)
+        self._media_admission = _media_policy.admission()
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
         self._encoder_cache: EncoderCache | encoder_nixl.NixlEncoderCache | None = None
@@ -370,7 +378,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_ENDPOINT", ""),
                 os.environ.get("TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION", ""),
                 request_transfer=request_transfer,
-                agent_pool_capacity=min(max_media_preparations, 8),
+                agent_pool_capacity=min(_media_policy.max_media_preparations, 8),
             )
             self._encoder_cache = native_cache
         elif cache_directory:
@@ -580,7 +588,11 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             encoder_action = validate_encoder(request, self.encoder_role)
             prepared_input = _prepare_input_from_request(
-                request, self._llm, self._media_capabilities, self._media_defaults
+                request,
+                self._llm,
+                self._media_capabilities,
+                self._media_defaults,
+                self._media_policy,
             )
             facts = resolve_engine_facts(self._llm)
             sampling_params = sampling_params_from_request(
@@ -745,10 +757,10 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     return work.run(
                         partial(self._llm.preprocess, inputs, sampling_params, disaggregated_params)
                     )
-                await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
                 try:
                     if encoder_action == "consume":
+                        await lease.acquire()
                         cache = self._encoder_cache
                         assert cache is not None
                         work = local_request.preprocessing = _PreprocessingWork()
@@ -797,7 +809,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                         self._llm,
                     )
                     with BaseMediaIO.use_executor(self._media_executor, on_submit=lease.track):
-                        inputs = await _load_prepared_input(prepared_input, self._llm)
+                        inputs = await _load_prepared_input(
+                            prepared_input, self._llm, lease.acquire
+                        )
                     if (
                         validated_ids is not None
                         and isinstance(prepared_input.inputs, str)

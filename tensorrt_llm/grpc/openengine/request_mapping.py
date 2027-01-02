@@ -3,11 +3,9 @@
 
 """Translate an OpenEngine GenerateRequest into TensorRT-LLM request inputs."""
 
-import asyncio
 import importlib
 import json
 import math
-import threading
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,21 +15,22 @@ from urllib.parse import urlparse
 import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
+from tensorrt_llm.inputs.media_budget import _DecodedMediaBudget, _MediaPolicy
 from tensorrt_llm.inputs.media_io import (
     AudioMediaIO,
     BaseMediaIO,
     ImageMediaIO,
     MediaFetchError,
     VideoMediaIO,
-    _decoded_video_bytes,
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (
     INPUT_PROCESSOR_REGISTRY,
     BaseMultimodalInputProcessor,
     _identifies_media_items,
 )
+from tensorrt_llm.inputs.utils import _load_media
 from tensorrt_llm.llmapi.llm import _processor_option_errors
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -49,124 +48,12 @@ from .errors import MediaUnavailableError, UnsupportedFeatureError
 # output index and a scan of every generated token, so an unbounded list lets a
 # single request tax the event loop for the whole stream.
 _MAX_STOP_CONDITIONS = 64
-# Bound per-request decode work and retained decoded media.
-_MAX_MEDIA_ITEMS = 64
-_MAX_CONCURRENT_MEDIA_LOADS = 8
-# Images are charged after decoding. Video decoders reserve retained bytes and
-# counted peak buffers separately before allocating frames.
-# Encoded inputs have separate gRPC and remote-loader caps.
-_MAX_TOTAL_DECODED_MEDIA_BYTES = 512 * 1024 * 1024
 _CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 _DETOKENIZE_EXTRA_KEY = "detokenize"
 
 
-_MediaLoader = Callable[[generation_pb2.MediaItem, int], Awaitable[Any]]
+_MediaLoader = Callable[[generation_pb2.MediaItem, int], Awaitable[Callable[[], Awaitable[Any]]]]
 _MediaValidator = Callable[[generation_pb2.MediaItem, int], None]
-
-
-class _DecodedMediaReservation:
-    def __init__(self, budget: "_DecodedMediaBudget", peak_bytes: int, retained_bytes: int) -> None:
-        self._budget = budget
-        self._peak_bytes = peak_bytes
-        self._retained_bytes = retained_bytes
-        self._active = True
-
-    def check_cancelled(self) -> None:
-        with self._budget._condition:
-            if self._budget._cancelled:
-                raise ValueError("decoded media loading was cancelled")
-
-    def shrink(self, retained_bytes: int) -> None:
-        if not self._active or not 0 <= retained_bytes <= self._retained_bytes:
-            raise ValueError("invalid decoded-media reservation shrink")
-        self._budget._shrink(self._peak_bytes, self._retained_bytes, retained_bytes)
-        self._peak_bytes = self._retained_bytes = retained_bytes
-
-    def commit(self, retained_bytes: int) -> None:
-        if not self._active:
-            raise RuntimeError("decoded-media reservation is no longer active")
-        try:
-            self._budget._settle(self._peak_bytes, self._retained_bytes, retained_bytes)
-        finally:
-            self._active = False
-
-    def release(self) -> None:
-        if self._active:
-            self._budget._settle(self._peak_bytes, self._retained_bytes, 0)
-            self._active = False
-
-
-class _DecodedMediaBudget:
-    """Thread-safe shared budget for all decoded media in one request."""
-
-    def __init__(self, limit: int, peak_limit: int | None = None) -> None:
-        self._limit = limit
-        # Conversion buffers have a separate allowance from retained output.
-        self._peak_limit = peak_limit if peak_limit is not None else 2 * limit
-        self._retained = 0
-        self._reserved_retained = 0
-        self._used = 0
-        self._condition = threading.Condition()
-        self._cancelled = False
-
-    def _limit_error(self) -> ValueError:
-        return ValueError(f"decoded media exceeds the per-request limit of {self._limit} bytes")
-
-    def charge(self, retained_bytes: int) -> None:
-        if retained_bytes < 0:
-            raise ValueError("decoded media size cannot be negative")
-        with self._condition:
-            if self._retained + self._reserved_retained + retained_bytes > self._limit:
-                raise self._limit_error()
-            self._retained += retained_bytes
-            self._used += retained_bytes
-
-    def reserve(self, peak_bytes: int, retained_bytes: int) -> _DecodedMediaReservation:
-        if not 0 <= retained_bytes <= peak_bytes:
-            raise ValueError("decoded media sizes must satisfy 0 <= retained <= peak")
-        with self._condition:
-            while True:
-                if self._cancelled:
-                    raise ValueError("decoded media loading was cancelled")
-                if self._retained + self._reserved_retained + retained_bytes > self._limit:
-                    raise self._limit_error()
-                if self._retained + peak_bytes > self._peak_limit:
-                    raise ValueError(
-                        f"decoded media exceeds the peak buffer limit of {self._peak_limit} bytes"
-                    )
-                if self._used + peak_bytes <= self._peak_limit:
-                    break
-                self._condition.wait()
-            self._used += peak_bytes
-            self._reserved_retained += retained_bytes
-        return _DecodedMediaReservation(self, peak_bytes, retained_bytes)
-
-    def _shrink(self, peak_bytes: int, reserved_retained: int, retained_bytes: int) -> None:
-        with self._condition:
-            self._used -= peak_bytes - retained_bytes
-            self._reserved_retained -= reserved_retained - retained_bytes
-            self._condition.notify_all()
-
-    def _settle(self, peak_bytes: int, reserved_retained: int, retained_bytes: int) -> None:
-        with self._condition:
-            self._used -= peak_bytes
-            self._reserved_retained -= reserved_retained
-            try:
-                if retained_bytes < 0:
-                    raise ValueError("decoded media size cannot be negative")
-                if self._retained + self._reserved_retained + retained_bytes > self._limit:
-                    raise self._limit_error()
-                if self._used + retained_bytes > self._peak_limit:
-                    raise self._limit_error()
-                self._used += retained_bytes
-                self._retained += retained_bytes
-            finally:
-                self._condition.notify_all()
-
-    def cancel(self) -> None:
-        with self._condition:
-            self._cancelled = True
-            self._condition.notify_all()
 
 
 def _always_available() -> bool:
@@ -178,9 +65,7 @@ class _MediaHandler:
     name: str
     validate: _MediaValidator
     loader_factory: Callable[[Any, _DecodedMediaBudget, "_PreparedInput"], _MediaLoader]
-    decoded_bytes: Callable[[Any], int]
     runtime_available: Callable[[], bool] = _always_available
-    reserves_decoded_bytes: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,6 +76,7 @@ class _PreparedInput:
     media_defaults: dict[str, dict[str, Any]] | None = None
     media_kwargs: dict[str, dict[str, Any]] | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
+    policy: _MediaPolicy = _MediaPolicy()
 
 
 def conversation_affinity_enabled(llm: Any) -> bool:
@@ -579,39 +465,41 @@ def _validate_video_item(item: generation_pb2.MediaItem, index: int) -> None:
     _validate_media_item(item, index, "video")
 
 
-async def _load_media_item(
-    item: generation_pb2.MediaItem, media_io: Any, index: int, modality: str
-) -> Any:
+async def _fetch_media_item(
+    item: generation_pb2.MediaItem, media_io: BaseMediaIO, index: int
+) -> Callable[[], Awaitable[Any]]:
     source = item.WhichOneof("source")
-    if source == "raw_bytes":
-        try:
-            return await media_io.async_load_bytes(bytes(item.raw_bytes))
-        except Exception as error:
-            raise ValueError(f"media[{index}].raw_bytes could not be decoded: {error}") from error
-
-    value = item.url if source == "url" else item.data_uri
-    loader = media_io.with_base64_limit() if isinstance(media_io, BaseMediaIO) else media_io
+    label = f"media[{index}].{source}"
     try:
-        return await loader.async_load(value)
+        data = await media_io._fetch_request_bytes(item.url) if source == "url" else None
     except MediaFetchError as error:
-        raise MediaUnavailableError(
-            f"media[{index}].{source} is temporarily unavailable: {error}"
-        ) from error
+        raise MediaUnavailableError(f"{label} is temporarily unavailable: {error}") from error
     except Exception as error:
-        raise ValueError(f"media[{index}].{source} could not be loaded: {error}") from error
+        raise ValueError(f"{label} could not be loaded: {error}") from error
+
+    async def decode() -> Any:
+        try:
+            if source == "data_uri":
+                return await media_io.with_base64_limit().async_load(item.data_uri)
+            return await media_io.async_load_bytes(item.raw_bytes if data is None else data)
+        except Exception as error:
+            action = "decoded" if source == "raw_bytes" else "loaded"
+            raise ValueError(f"{label} could not be {action}: {error}") from error
+
+    return decode
 
 
 def _image_loader_factory(
-    llm: Any, _budget: _DecodedMediaBudget, prepared: _PreparedInput
+    llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
     if (prepared.media_defaults or {}).get("image") or (prepared.media_kwargs or {}).get("image"):
         raise ValueError("media_io_kwargs.image has no supported options for image input")
-    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
+    image_io = _media_io_for_model(llm, "image", ImageMediaIO, budget.loader_options("image", None))
     if _identifies_media_items(getattr(llm, "input_processor", None)):
         image_io = image_io.sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
-        return await _load_media_item(item, image_io, index, "image")
+        return await _fetch_media_item(item, image_io, index)
 
     return load
 
@@ -619,12 +507,7 @@ def _image_loader_factory(
 def _video_loader_factory(
     llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
-    # The NumPy loader counts twice the retained RGB bytes at peak.
-    options = dict((prepared.media_kwargs or {}).get("video", {}))
-    options["max_decoded_frame_bytes"] = min(
-        budget._peak_limit, options.get("max_decoded_frame_bytes", budget._peak_limit)
-    )
-    options["decoded_memory_reserver"] = budget.reserve
+    options = budget.loader_options("video", (prepared.media_kwargs or {}).get("video"))
     defaults = (prepared.media_defaults or {}).get("video")
     # Share the default loader. Options can give each clip its own video_metadata record.
     loaders = {}
@@ -641,7 +524,7 @@ def _video_loader_factory(
         loaders[index] = video_io
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
-        return await _load_media_item(item, loaders[index], index, "video")
+        return await _fetch_media_item(item, loaders[index], index)
 
     return load
 
@@ -649,8 +532,7 @@ def _video_loader_factory(
 def _audio_loader_factory(
     llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
-    options = dict((prepared.media_kwargs or {}).get("audio", {}))
-    options["decoded_memory_reserver"] = budget.reserve
+    options = budget.loader_options("audio", (prepared.media_kwargs or {}).get("audio"))
     audio_io = _media_io_for_model(
         llm, "audio", AudioMediaIO, options, (prepared.media_defaults or {}).get("audio")
     )
@@ -658,45 +540,9 @@ def _audio_loader_factory(
         audio_io = audio_io.sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
-        return await _load_media_item(item, audio_io, index, "audio")
+        return await _fetch_media_item(item, audio_io, index)
 
     return load
-
-
-def _decoded_image_bytes(image: Any) -> int:
-    import numpy as np
-    import torch
-    from PIL import Image
-
-    if isinstance(image, ImageData):
-        # The loader's record: charge the decoded image inside it.
-        image = image.image
-    if isinstance(image, torch.Tensor):
-        return image.numel() * image.element_size()
-    if isinstance(image, np.ndarray):
-        return image.nbytes
-    if isinstance(image, Image.Image):
-        return image.width * image.height * len(image.getbands())
-    raise TypeError(f"unsupported decoded image type: {type(image).__name__}")
-
-
-def _decoded_audio_data_bytes(audio: AudioData) -> int:
-    import numpy as np
-    import torch
-
-    if isinstance(audio.samples, torch.Tensor):
-        return audio.samples.numel() * audio.samples.element_size()
-    if isinstance(audio.samples, np.ndarray):
-        return audio.samples.nbytes
-    raise TypeError(f"unsupported decoded audio type: {type(audio.samples).__name__}")
-
-
-def _decoded_audio_bytes(audio: Any) -> int:
-    if isinstance(audio, AudioData):
-        return _decoded_audio_data_bytes(audio)
-    if not isinstance(audio, tuple) or len(audio) != 2:
-        raise TypeError(f"unsupported decoded audio type: {type(audio).__name__}")
-    return _decoded_audio_data_bytes(AudioData(samples=audio[0], sample_rate=audio[1]))
 
 
 def _video_runtime_available() -> bool:
@@ -709,22 +555,18 @@ def _video_runtime_available() -> bool:
 
 _MEDIA_HANDLERS: dict[int, _MediaHandler] = {
     generation_pb2.MODALITY_IMAGE: _MediaHandler(
-        "image", _validate_image_item, _image_loader_factory, _decoded_image_bytes
+        "image", _validate_image_item, _image_loader_factory
     ),
     generation_pb2.MODALITY_VIDEO: _MediaHandler(
         "video",
         _validate_video_item,
         _video_loader_factory,
-        _decoded_video_bytes,
         _video_runtime_available,
-        reserves_decoded_bytes=True,
     ),
     generation_pb2.MODALITY_AUDIO: _MediaHandler(
         "audio",
         _validate_audio_item,
         _audio_loader_factory,
-        _decoded_audio_bytes,
-        reserves_decoded_bytes=True,
     ),
 }
 
@@ -749,6 +591,7 @@ def _prepare_input_from_request(
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
     media_defaults: dict[str, dict[str, Any]] | None = None,
+    policy: _MediaPolicy = _MediaPolicy(),
 ) -> _PreparedInput:
     """Parse request options and validate media before fetching or decoding it."""
     media_kwargs = None
@@ -767,11 +610,7 @@ def _prepare_input_from_request(
     if not modalities:
         raise UnsupportedFeatureError("media input is not supported by the loaded model")
 
-    if len(request.media) > _MAX_MEDIA_ITEMS:
-        raise ValueError(
-            f"at most {_MAX_MEDIA_ITEMS} media items are supported per request, "
-            f"got {len(request.media)}"
-        )
+    policy.check_items(len(request.media))
 
     resolved_handlers: list[_MediaHandler] = []
     for index, item in enumerate(request.media):
@@ -792,7 +631,7 @@ def _prepare_input_from_request(
         handler.validate(item, index)
 
     return _PreparedInput(
-        inputs, media, capabilities, media_defaults, media_kwargs, mm_processor_kwargs
+        inputs, media, capabilities, media_defaults, media_kwargs, mm_processor_kwargs, policy
     )
 
 
@@ -899,7 +738,9 @@ def _validate_media_placeholders(
     return prompt_ids
 
 
-async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict[str, Any]:
+async def _load_prepared_input(
+    prepared: _PreparedInput, llm: Any, acquire: Callable[[], Awaitable[None]] | None = None
+) -> str | dict[str, Any]:
     """Attach processor options and load media from the validated request plan."""
     if not prepared.media and not prepared.mm_processor_kwargs:
         return prepared.inputs
@@ -915,35 +756,22 @@ async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict
     if capabilities is None:
         raise RuntimeError("media input plan is missing capabilities")
 
-    budget = _DecodedMediaBudget(_MAX_TOTAL_DECODED_MEDIA_BYTES)
+    budget = _DecodedMediaBudget(prepared.policy.max_decoded_media_bytes)
     loaders: dict[str, _MediaLoader] = {}
     for _, handler in prepared.media:
         if handler.name not in loaders:
             loaders[handler.name] = handler.loader_factory(llm, budget, prepared)
-    semaphore = asyncio.Semaphore(_MAX_CONCURRENT_MEDIA_LOADS)
-
-    async def load_bounded(
-        item: generation_pb2.MediaItem, index: int, handler: _MediaHandler
-    ) -> Any:
-        async with semaphore:
-            decoded = await loaders[handler.name](item, index)
-            if not handler.reserves_decoded_bytes:
-                budget.charge(handler.decoded_bytes(decoded))
-            return decoded
-
-    tasks = [
-        asyncio.create_task(load_bounded(item, index, handler))
-        for index, (item, handler) in enumerate(prepared.media)
-    ]
+    decoders = await _load_media(
+        budget,
+        [loaders[h.name](item, i) for i, (item, h) in enumerate(prepared.media)],
+    )
     try:
-        decoded_media = await asyncio.gather(*tasks)
-    except (Exception, asyncio.CancelledError):
-        # gather leaves siblings running after the first failure.
-        budget.cancel()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+        if acquire is not None:
+            await acquire()
+        decoded_media = await _load_media(budget, [decode() for decode in decoders])
+    finally:
+        # A cancelled wait can keep this frame alive through its traceback.
+        decoders.clear()
     grouped_media: dict[str, list[Any]] = {}
     grouped_uuids: dict[str, list[str | None]] = {}
     item_order: list[dict[str, Any]] = []
@@ -971,9 +799,10 @@ async def _input_from_request(
     request: generation_pb2.GenerateRequest,
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
+    policy: _MediaPolicy = _MediaPolicy(),
 ) -> str | dict[str, Any]:
     """Build LLM API inputs without blocking the event loop on media."""
-    prepared = _prepare_input_from_request(request, llm, media_capabilities)
+    prepared = _prepare_input_from_request(request, llm, media_capabilities, policy=policy)
     return await _load_prepared_input(prepared, llm)
 
 

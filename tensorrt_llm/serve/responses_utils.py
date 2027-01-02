@@ -58,6 +58,7 @@ from tensorrt_llm.executor import (EngineDeadError, GenerationResult,
 from tensorrt_llm.inputs import PromptInputs, prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
@@ -1556,6 +1557,7 @@ async def _render_input_tokens(
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
     media_processor: Any = None,
+    _media_policy: _MediaPolicy = _MediaPolicy(),
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     conversation = await _create_input_messages(
@@ -1584,7 +1586,8 @@ async def _render_input_tokens(
         messages,
         model_config,
         multimodal_server_config,
-        processor=media_processor)
+        processor=media_processor,
+        _media_policy=_media_policy)
     reject_mixed_media(conversation, mm_coroutines)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
@@ -1706,6 +1709,7 @@ async def request_preprocess(
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
     media_processor: Any = None,
+    _media_policy: _MediaPolicy = _MediaPolicy(),
 ) -> tuple[PromptInputs, SamplingParams]:
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
@@ -1779,6 +1783,7 @@ async def request_preprocess(
             model_config=model_config,
             processor=processor,
             media_processor=media_processor,
+            _media_policy=_media_policy,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
             input_processor=input_processor,

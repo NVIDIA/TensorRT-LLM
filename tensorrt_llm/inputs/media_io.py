@@ -57,6 +57,11 @@ from PIL import Image
 from requests.adapters import HTTPAdapter
 from typing_extensions import Self
 
+from tensorrt_llm.inputs.media_budget import (
+    _decoded_audio_data_bytes,
+    _decoded_image_bytes,
+    _DecodedMediaReservation,
+)
 from tensorrt_llm.inputs.multimodal_data import (
     AudioData,
     ImageData,
@@ -99,6 +104,19 @@ _DecodedMemoryReserver = Callable[[int, int], _DecodedMemoryReservation]
 VideoFrameSelector = Callable[[int, float, int], list[int]]
 
 
+def _cancel_decode(reservation: _DecodedMemoryReservation | None) -> None:
+    # The traceback may keep buffers alive. Stop sibling allocations before
+    # returning the reservation, even if the event loop has not seen the error.
+    if isinstance(reservation, _DecodedMediaReservation):
+        reservation.cancel()
+
+
+def _abort_decode(reservation: _DecodedMemoryReservation | None) -> None:
+    _cancel_decode(reservation)
+    if reservation is not None:
+        reservation.release()
+
+
 def _decoded_video_bytes(video: Any) -> int:
     """Return bytes retained by decoded video frames and optional audio."""
     if not isinstance(video, VideoData):
@@ -121,13 +139,7 @@ def _decoded_video_bytes(video: Any) -> int:
         raise TypeError(f"unsupported decoded video frames type: {type(video.frames).__name__}")
 
     if video.audio is not None:
-        samples = video.audio.samples
-        if isinstance(samples, torch.Tensor):
-            total += samples.numel() * samples.element_size()
-        elif isinstance(samples, np.ndarray):
-            total += samples.nbytes
-        else:
-            raise TypeError(f"unsupported decoded audio type: {type(samples).__name__}")
+        total += _decoded_audio_data_bytes(video.audio)
     return total
 
 
@@ -143,7 +155,7 @@ def rgba_to_rgb(
     if image.mode != "RGBA":
         raise ValueError(f"Expected image mode to be 'RGBA', but got '{image.mode}'")
     converted = Image.new("RGB", image.size, background_color)
-    converted.paste(image, mask=image.split()[3])  # 3 is the alpha channel
+    converted.paste(image, mask=image.getchannel("A"))
     return converted
 
 
@@ -541,10 +553,35 @@ async def _safe_aiohttp_get(
     raise RuntimeError("Too many redirects")
 
 
-def _load_and_convert_image(image):
+def _load_and_convert_image(image, reserver: _DecodedMemoryReserver | None = None):
     image = Image.open(image)
-    image.load()
-    return convert_image_mode(image, "RGB")
+    if reserver is None:
+        image.load()
+        return convert_image_mode(image, "RGB")
+
+    pixels = image.width * image.height
+    rgb_bytes = pixels * 3
+    peak_bytes = 2 * rgb_bytes
+    if image.mode in ("RGBA", "F"):
+        # A four-byte source, the RGB result and an alpha mask or grayscale intermediate.
+        peak_bytes = 8 * pixels
+    elif image.mode == "I" or (image.mode != "RGB" and len(image.getbands()) == 4):
+        peak_bytes = 7 * pixels
+    reservation = reserver(peak_bytes, rgb_bytes)
+    try:
+        image.load()
+        reservation.check_cancelled()
+        actual = image.width * image.height * 3
+        if actual > rgb_bytes:
+            raise ValueError(
+                f"Decoded RGB image requires {actual} bytes, exceeding the header allocation of {rgb_bytes} bytes"
+            )
+        result = convert_image_mode(image, "RGB")
+        reservation.commit(actual if result is image else _decoded_image_bytes(result))
+        return result
+    except BaseException:
+        _abort_decode(reservation)
+        raise
 
 
 def _jpeg_frame_header(data: bytes) -> Optional[Tuple[int, int, int, int]]:
@@ -737,6 +774,10 @@ def extract_audio_from_video(
             reservation.commit(retained_bytes)
 
         return audio, target_sr
+    except BaseException:
+        if reservations:
+            _cancel_decode(reservations[-1][0])
+        raise
     finally:
         chunks.clear()
         if concatenation_reservation is not None:
@@ -1361,7 +1402,8 @@ def _check_video_frame_bytes(peak_bytes: int, limit: int | None) -> None:
     if limit is not None and peak_bytes > limit:
         raise ValueError(
             f"Decoded video frame buffers require {peak_bytes} bytes, "
-            f"exceeding the limit of {limit} bytes."
+            f"exceeding the limit of {limit} bytes. Check the per-clip limit in "
+            "--media_io_kwargs (video.max_decoded_frame_bytes) and the fixed request peak."
         )
 
 
@@ -1397,7 +1439,8 @@ def _select_video_frame_indices(
 
     if bounded and count > _MAX_VIDEO_FRAME_INDICES:
         raise ValueError(
-            f"Video frame count {count} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
+            f"Video frame count {count} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES} "
+            "frames. Reduce video.num_frames or video.fps."
         )
     _check_video_frame_bytes(count * peak_bytes_per_frame, max_decoded_frame_bytes)
     return indices if indices is not None else uniform_video_frame_indices(frame_count, count)
@@ -1688,8 +1731,7 @@ def _load_video_by_cv2(
             "frames_indices": valid_indices,
         }
     except BaseException:
-        if decoded_memory_reservation is not None:
-            decoded_memory_reservation.release()
+        _abort_decode(decoded_memory_reservation)
         raise
     finally:
         # Release the OpenCV handle before any downstream re-open (e.g. PyAV
@@ -1732,8 +1774,7 @@ def _load_video_by_cv2(
         if decoded_memory_reservation is not None:
             decoded_memory_reservation.commit(frame_bytes)
     except BaseException:
-        if decoded_memory_reservation is not None:
-            decoded_memory_reservation.release()
+        _abort_decode(decoded_memory_reservation)
         raise
     return video_data
 
@@ -2231,6 +2272,20 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         """Read and decode a local file URL or bare path."""
         return self.load_bytes(_safe_read_local_file(url))
 
+    async def _download(self, url: str) -> bytes:
+        session = await _get_aiohttp_session()
+        with _time_input_processing("download", self._modality):
+            return await _safe_aiohttp_get(url, session=session)
+
+    async def _fetch_request_bytes(self, url: str) -> bytes:
+        """Fetch encoded media under the serving size and path policies."""
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https"):
+            return await self._download(url)
+        if is_local_media_url(url):
+            return await self._run_in_executor(read_allowed_local_media, url)
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+
     async def async_load(self, url: str) -> _MediaT:
         """Fetch and decode media from a URL.
 
@@ -2241,9 +2296,7 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         """
         parsed = urlparse(url)
         if parsed.scheme in ("http", "https"):
-            session = await _get_aiohttp_session()
-            with _time_input_processing("download", self._modality):
-                data = await _safe_aiohttp_get(url, session=session)
+            data = await self._download(url)
             return await self._run_in_executor(self.load_bytes, data)
         elif parsed.scheme == "data":
             media_type, b64_data = _parse_data_uri(parsed.path, self._data_uri_mime_prefix)
@@ -2316,7 +2369,13 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
     _data_uri_mime_prefix: ClassVar[Optional[str]] = "image/"
     _modality = "image"
 
-    def __init__(self, format: str = "pil", device: str = "cpu") -> None:
+    def __init__(
+        self,
+        format: str = "pil",
+        device: str = "cpu",
+        decoded_memory_reserver: _DecodedMemoryReserver | None = None,
+    ) -> None:
+        self._decoded_memory_reserver = decoded_memory_reserver
         if format not in _SUPPORTED_IMAGE_FORMATS:
             raise ValueError(f"format must be one of {_SUPPORTED_IMAGE_FORMATS}, got {format!r}")
         self._format = format
@@ -2364,7 +2423,7 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
                 image = self._postprocess_decoded(decoded)
         if image is None:
             try:
-                pil_image = _load_and_convert_image(BytesIO(data))
+                pil_image = _load_and_convert_image(BytesIO(data), self._decoded_memory_reserver)
             except OSError:
                 raise ValueError("Invalid image data") from None
             image = self._postprocess(pil_image)
@@ -2422,7 +2481,7 @@ class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
                 if frames * channels > _MAX_AUDIO_SAMPLES:
                     raise ValueError(
                         f"Audio input decodes to more than {_MAX_AUDIO_SAMPLES} samples "
-                        f"(frames x channels), the maximum allowed."
+                        f"(frames x channels), the maximum allowed. Got {frames * channels} samples."
                     )
                 decoded_bytes = frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = self._decoded_memory_reserver(decoded_bytes, decoded_bytes)
@@ -2438,6 +2497,9 @@ class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
                 sample_rate = audio.samplerate
             reservation.commit(samples.nbytes)
             return samples, sample_rate
+        except BaseException:
+            _cancel_decode(reservation)
+            raise
         finally:
             samples = decoded = None
             if reservation is not None:
@@ -2469,7 +2531,9 @@ class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
                 decoded = audio.read(frames=chunk_frames, out=samples)
                 read_frames = len(decoded)
                 if total_frames + read_frames > max_frames:
-                    raise ValueError(too_many_samples)
+                    raise ValueError(
+                        f"{too_many_samples} Read {(total_frames + read_frames) * channels} samples."
+                    )
                 if read_frames != chunk_frames:
                     decoded = None
                     samples.resize((read_frames,) if channels == 1 else (read_frames, channels))
@@ -2494,6 +2558,10 @@ class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
             for reservation, size in reservations:
                 reservation.commit(size)
             return result, audio.samplerate
+        except BaseException:
+            if reservations:
+                _cancel_decode(reservations[-1][0])
+            raise
         finally:
             chunks.clear()
             if concatenation_reservation is not None:

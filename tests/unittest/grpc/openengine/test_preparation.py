@@ -47,8 +47,8 @@ def test_server_rejects_invalid_media_admission_environment(monkeypatch, value):
 @pytest.mark.parametrize("fails", [False, True])
 async def test_cancelled_worker_retains_admission_until_thread_finishes(decode, fails):
     admission = asyncio.Semaphore(1)
-    await admission.acquire()
     lease = _PreparationLease(admission)
+    await lease.acquire()
     started = threading.Event()
     release = threading.Event()
 

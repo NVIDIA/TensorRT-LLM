@@ -153,6 +153,17 @@ number of requests admitted before decoding (default: 4, per frontend process).
 Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
+OpenEngine and the HTTP chat and Responses routes use the same fixed request
+limits on raw items and decoded bytes. OpenEngine can load eight of the 64 raw items
+at once. All items share 4 GiB of retained decoded data and an 8 GiB peak
+including temporary buffers. This includes audio extracted from video.
+The loader reserves RGB bytes from the image header before decoding pixels.
+A lower `video.max_decoded_frame_bytes` value in `--media_io_kwargs` limits
+each clip separately. OpenEngine rejects excessive requests with
+`INVALID_ARGUMENT` before submission. OpenEngine downloads media before
+waiting for a preparation slot. Workers unpack and decode inline media in one call
+inside the slot. Text requests skip admission.
+
 For aggregated requests, set `extra["mm_processor_kwargs"]` on
 `Inference.Generate` to a JSON object encoded as a string.
 JSON text preserves the distinction between `1` and `1.0` for processor

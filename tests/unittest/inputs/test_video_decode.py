@@ -1086,3 +1086,53 @@ def test_oversized_base64_video_is_rejected(
 def test_base64_video_helper_accepts_input_at_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", 4)
     assert load_base64_video("data:video/mp4;base64,eHh4eA==") == b"xxxx"
+
+
+def test_image_peak_includes_rgba_alpha_mask() -> None:
+    from tensorrt_llm.inputs.media_budget import _DecodedMediaBudget
+
+    def load(mode: str) -> Image.Image:
+        buf = BytesIO()
+        Image.new(mode, (1, 1)).save(buf, "PNG")
+        budget = _DecodedMediaBudget(limit=3, peak_limit=7)
+        return media_io._load_and_convert_image(buf, budget.reserve)
+
+    assert load("RGB").mode == "RGB"
+    with pytest.raises(ValueError, match="peak buffer limit"):
+        load("RGBA")
+
+
+@pytest.mark.asyncio
+async def test_video_tracks_and_image_use_one_request_budget(sample_video_path: str) -> None:
+    from transformers import AutoConfig
+
+    from tensorrt_llm.inputs.media_budget import _MediaPolicy
+    from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+    def track(source, *, decoded_memory_reserver):
+        decoded_memory_reserver(4, 4).commit(4)
+        return np.zeros(1, np.float32), 16000
+
+    encoded = base64.b64encode(Path(sample_video_path).read_bytes()).decode()
+    video = {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}
+    buf = BytesIO()
+    Image.new("RGB", (1, 1)).save(buf, "PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    image = {"type": "image_url", "image_url": {"url": url}}
+
+    async def resolve(limit):
+        policy = _MediaPolicy(max_decoded_media_bytes=limit)
+        _, media, _, _ = parse_chat_messages_coroutines(
+            [{"role": "user", "content": [video, image, video]}],
+            AutoConfig.for_model("gemma4"),
+            request_media_io_kwargs={"video": {"num_frames": 1, "extract_audio": True}},
+            _media_policy=policy,
+        )
+        return await media
+
+    total = 2 * (64 * 64 * 3 + 4) + 3
+    with patch.object(media_io, "extract_audio_from_video", track):
+        data, _ = await resolve(total)
+        assert len(data["video"]) == 2 and len(data["image"]) == 1
+        with pytest.raises(ValueError, match=f"limit of {total - 1} bytes"):
+            await resolve(total - 1)
