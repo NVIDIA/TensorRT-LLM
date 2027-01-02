@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for unittest artifacts, culprit attribution, parallel config, phases, and stage selection."""
+"""Tests for unittest artifacts, culprit attribution, phases, and stage selection."""
 
 import importlib.util
 import sys
@@ -29,6 +29,7 @@ pytestmark = pytest.mark.cpu_only
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MODULE_PATH = _REPO_ROOT / "tests/integration/defs/test_unittests.py"
+_WORKERS_MODULE_PATH = _REPO_ROOT / "tests/integration/defs/unittest_workers.py"
 
 
 def _load_test_unittests_module() -> types.ModuleType:
@@ -41,25 +42,31 @@ def _load_test_unittests_module() -> types.ModuleType:
         return str(_REPO_ROOT / "tests")
 
     conftest_module.tests_path = tests_path
+    workers_spec = importlib.util.spec_from_file_location(
+        "defs.unittest_workers", _WORKERS_MODULE_PATH
+    )
+    assert workers_spec is not None and workers_spec.loader is not None
+    workers_module = importlib.util.module_from_spec(workers_spec)
 
-    previous_defs = sys.modules.get("defs")
-    previous_conftest = sys.modules.get("defs.conftest")
-    sys.modules["defs"] = defs_module
-    sys.modules["defs.conftest"] = conftest_module
+    stubs = {
+        "defs": defs_module,
+        "defs.conftest": conftest_module,
+        "defs.unittest_workers": workers_module,
+    }
+    previous = {name: sys.modules.get(name) for name in stubs}
+    sys.modules.update(stubs)
     try:
+        workers_spec.loader.exec_module(workers_module)
         spec = importlib.util.spec_from_file_location("_test_unittests_under_test", _MODULE_PATH)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
-        if previous_defs is None:
-            sys.modules.pop("defs", None)
-        else:
-            sys.modules["defs"] = previous_defs
-        if previous_conftest is None:
-            sys.modules.pop("defs.conftest", None)
-        else:
-            sys.modules["defs.conftest"] = previous_conftest
+        for name, previous_module in previous.items():
+            if previous_module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous_module
     return module
 
 
@@ -67,7 +74,6 @@ _TEST_UNITTESTS = _load_test_unittests_module()
 _junit_all_tests_skipped = _TEST_UNITTESTS._junit_all_tests_skipped
 _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
-_parallel_config_key = _TEST_UNITTESTS._parallel_config_key
 _read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
@@ -321,29 +327,6 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
     assert message.endswith("(+3 more)")
 
 
-@pytest.mark.parametrize(
-    ("case", "expected"),
-    [
-        ("unittest/_torch/attention", "unittest/_torch/attention"),
-        (
-            "unittest/_torch/attention --ignore=unittest/_torch/attention/sparse/test_a.py"
-            " --ignore=unittest/_torch/attention/sparse/msa/test_b.py",
-            "unittest/_torch/attention",
-        ),
-        (
-            "unittest/_torch/modeling_v2 --ignore=unittest/_torch/modeling_v2/comm -k gpu",
-            "unittest/_torch/modeling_v2 -k gpu",
-        ),
-        (
-            'unittest/trt/attention/test_gpt_attention.py -k "partition0"',
-            'unittest/trt/attention/test_gpt_attention.py -k "partition0"',
-        ),
-    ],
-)
-def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: str) -> None:
-    assert _parallel_config_key(case) == expected
-
-
 def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
     listed = tmp_path / "no-xdist-tests.txt"
     listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
@@ -453,14 +436,20 @@ def _run_wrapper(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     venv: _ScriptedVenv,
-    workers: int = 2,
+    workers: int | None = 2,
     *,
     case: str = _FAKE_CASE,
     test_prefix: str | None = None,
     markexpr: str | None = None,
 ) -> Path:
-    """Run the wrapper on a fake case and return its final report."""
-    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
+    """Run the wrapper on a fake case and return its final report.
+
+    ``workers=None`` leaves the worker count to the worker file.
+    """
+    if workers is None:
+        monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
+    else:
+        monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
     options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
     request = SimpleNamespace(
@@ -505,6 +494,44 @@ def test_wrapper_uses_explicit_marker_filters_with_a_reporting_prefix(
     assert [args[i + 1] for i, arg in enumerate(args) if arg == "-m"] == (
         [] if expected is None else [expected]
     )
+
+
+def test_worker_file_row_sets_the_workers_without_an_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = SimpleNamespace(case=f"{_FAKE_CASE}/**", gpu="CPU", workers=4, line=2, subtree=_FAKE_CASE)
+    monkeypatch.setattr(_TEST_UNITTESTS, "read_rows", lambda path: [row])
+    venv = _ScriptedVenv([{"serial_list": [], "tests": {"test_example": "passed"}}])
+
+    _run_wrapper(tmp_path, monkeypatch, venv, workers=None)
+
+    (command,) = venv.commands
+    assert command[command.index("-n") + 1] == "4"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("agg_unit_mem_df.csv:2: parallel_factor 'four' is not an integer"),
+        FileNotFoundError("agg_unit_mem_df.csv"),
+    ],
+)
+def test_unreadable_worker_file_runs_the_entry_serially(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def unreadable(path: str):
+        raise error
+
+    monkeypatch.setattr(_TEST_UNITTESTS, "read_rows", unreadable)
+    venv = _ScriptedVenv([{"tests": {"test_example": "passed"}}])
+
+    with pytest.warns(UserWarning, match="Cannot read agg_unit_mem_df.csv"):
+        report = _run_wrapper(tmp_path, monkeypatch, venv, workers=None)
+
+    (command,) = venv.commands
+    assert "no:xdist" in command
+    assert "-n" not in command
+    assert _report_outcomes(report) == {"test_example": "passed"}
 
 
 def test_worker_run_without_no_xdist_tests_is_one_phase(

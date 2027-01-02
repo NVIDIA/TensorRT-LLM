@@ -43,6 +43,7 @@ All the perf tests will be excluded since they are generated dynamically.
 import argparse
 import ast
 import glob
+import json
 import os
 import re
 import subprocess
@@ -66,6 +67,37 @@ _UNITTEST_WRAPPER_FUNC = "test_unittests_v2"
 _COLLECTION_TRACEBACK_DELAY_SECONDS = 15 * 60
 # Paths whose tests are generated dynamically — skip AST validation
 _EXCLUDED_PATH_PREFIXES = ("perf/", )
+# The module that test_unittests_v2 uses to find the xdist workers of an entry.
+_UNITTEST_WORKERS_MODULE = (Path(__file__).resolve().parent.parent /
+                            _DEFAULT_TEST_BASE_DIR / "unittest_workers.py")
+# The GPU name that test_unittests_v2 reads from NVML on the stages of each
+# test-db file ("CPU" on stages without a GPU). To add a file, copy the name from
+# the "GPU name from NVML (index 0)" line in the log of one of its unittest entries.
+_UNITTEST_GPU_NAMES = {
+    "l0_a100.yml": "NVIDIA A100-SXM4-80GB",
+    "l0_b200.yml": "NVIDIA B200",
+    "l0_dgx_b200.yml": "NVIDIA B200",
+    "l0_b300.yml": "NVIDIA B300 SXM6 AC",
+    "l0_dgx_b300.yml": "NVIDIA B300 SXM6 AC",
+    "l0_cpu.yml": "CPU",
+    "l0_gb300.yml": "NVIDIA GB300",
+    "l0_gb300_multi_gpus.yml": "NVIDIA GB300",
+    "l0_gr100.yml": "NVIDIA Graphics Device",
+    "l0_h100.yml": "NVIDIA H100 80GB HBM3",
+    "l0_dgx_h100.yml": "NVIDIA H100 80GB HBM3",
+    "l0_model_express.yml": "NVIDIA H100 80GB HBM3",
+    "l0_rtx_pro_6000.yml": "NVIDIA RTX 6000D",
+}
+# A test-db block starts with "- condition:". Its system_gpu_count range gives the
+# GPU counts of its stages.
+_TEST_DB_BLOCK_START = re.compile(r"^-\s+condition:")
+_TEST_DB_GPU_COUNT = re.compile(r"^(\s+)system_gpu_count:\s*$")
+_TEST_DB_GPU_COUNT_BOUND = re.compile(r"^(\s+)(gte|lte):\s*(\d+)\s*$")
+_TEST_DB_LIST_ITEM = re.compile(r"^\s*-\s+(\S.*?)\s*$")
+_YAML_COMMENT = re.compile(r"\s+#.*$")
+# Directives after a test-db entry that are not part of it. The pattern is the
+# same as in jenkins/scripts/ci_test_runner/durations.py.
+_TEST_DB_DIRECTIVES = re.compile(r"(?:\s+(?:TIMEOUT\s*\(\d+\)|ISOLATION))+\s*$")
 
 # A parsed test-list entry: (rel_path, class_name|None, func_name, param_id|None).
 _EntryTuple = tuple[str, str | None, str, str | None]
@@ -198,6 +230,178 @@ def _validate_unittest_wrapper_source(test_base_dir: str) -> list[str]:
         f"({_UNITTEST_WRAPPER_FUNC}); put unit tests under tests/unittest/ "
         "and register them with 'unittest/...' entries instead."
     ]
+
+
+def _load_unittest_workers_module():
+    """Load unittest_workers.py by path: importing the defs package imports torch."""
+    import importlib.util
+
+    name = "_check_test_list_unittest_workers"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name,
+                                                      _UNITTEST_WORKERS_MODULE)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+def _test_db_list_value(item: str) -> str | None:
+    """Return the string value of a one-line YAML list item, or None.
+
+    The item is a plain scalar with an optional comment, or a single-quoted or
+    double-quoted scalar. None means that the item is not a one-line string.
+    """
+    if item.startswith("'"):
+        value, i = [], 1
+        while i < len(item):
+            if item[i] == "'" and item[i + 1:i + 2] == "'":
+                value.append("'")
+                i += 2
+            elif item[i] == "'":
+                break
+            else:
+                value.append(item[i])
+                i += 1
+        else:
+            return None
+        rest = item[i + 1:].strip()
+        return "".join(value) if not rest or rest.startswith("#") else None
+    if item.startswith('"'):
+        i = 1
+        while i < len(item) and item[i] != '"':
+            i += 2 if item[i] == "\\" else 1
+        if i >= len(item):
+            return None
+        try:
+            value = json.loads(item[:i + 1])
+        except ValueError:
+            return None
+        rest = item[i + 1:].strip()
+        return value if not rest or rest.startswith("#") else None
+    return _YAML_COMMENT.sub("", item)
+
+
+def _test_db_unittest_entries(
+        test_db_dir: str) -> dict[str, list[tuple[str, tuple[bool, ...]]]]:
+    """Return the unittest/ entries of each test-db file and the kinds of their stages.
+
+    Each entry is the text that test_unittests_v2 gets. Its kinds are the values
+    of the single_gpu_stage argument of unittest_workers.find_row on the stages
+    of its block: True if the block allows one GPU or none, and False if it
+    allows several. The lines are read without YAML, so the check runs without
+    PyYAML.
+    """
+    entries = {}
+    for path in sorted(glob.glob(os.path.join(test_db_dir, "*.yml"))):
+        file_entries = []
+        bounds, bounds_indent = {}, None
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if _TEST_DB_BLOCK_START.match(line):
+                    bounds, bounds_indent = {}, None
+                    continue
+                gpu_count = _TEST_DB_GPU_COUNT.match(line)
+                if gpu_count:
+                    bounds_indent = len(gpu_count.group(1))
+                    continue
+                bound = _TEST_DB_GPU_COUNT_BOUND.match(line)
+                if (bound and bounds_indent is not None
+                        and len(bound.group(1)) > bounds_indent):
+                    bounds[bound.group(2)] = int(bound.group(3))
+                    continue
+                match = _TEST_DB_LIST_ITEM.match(line)
+                value = match and _test_db_list_value(match.group(1))
+                if value and value.startswith("unittest/"):
+                    stage_kinds = tuple(single_gpu_stage
+                                        for single_gpu_stage, possible in (
+                                            (True, bounds.get("gte", 0) <= 1),
+                                            (False, bounds.get("lte", 2) >= 2))
+                                        if possible)
+                    file_entries.append(
+                        (_TEST_DB_DIRECTIVES.sub("",
+                                                 value).strip(), stage_kinds))
+        entries[os.path.basename(path)] = file_entries
+    return entries
+
+
+def _validate_unittest_worker_rows(test_lists_dir: str,
+                                   test_base_dir: str) -> list[str]:
+    """Ensure that a unittest/ entry of its GPU selects each agg_unit_mem_df.csv row."""
+    workers = _load_unittest_workers_module()
+    csv_path = os.path.join(test_base_dir, workers.CSV_FILE_NAME)
+    if not os.path.isfile(csv_path):
+        return []
+    try:
+        rows = workers.read_rows(csv_path)
+    except ValueError as e:
+        return [f"INVALID UNITTEST WORKER FILE: {e}"]
+
+    files_by_gpu = defaultdict(list)
+    used_rows = set()
+    for file_name, entries in _test_db_unittest_entries(
+            os.path.join(test_lists_dir, "test-db")).items():
+        gpu = _UNITTEST_GPU_NAMES.get(file_name)
+        if gpu is None:
+            continue
+        files_by_gpu[gpu].append(file_name)
+        for entry, stage_kinds in entries:
+            for single_gpu_stage in stage_kinds:
+                row = workers.find_row(rows, gpu, entry, single_gpu_stage)
+                if row is not None:
+                    used_rows.add(row.line)
+
+    errors = []
+    first_rows = {}
+    entry_rows = {}
+    subtree_rows = {}
+    for row in rows:
+        where = f"{csv_path}:{row.line}: {row.case!r} on {row.gpu!r}"
+        directory = row.subtree
+        if directory is None:
+            key = (row.gpu, workers.config_key(row.case))
+            entry_rows.setdefault((row.gpu, key[1].rstrip("/")), row)
+        else:
+            key = (row.gpu, row.case)
+            subtree_rows.setdefault((row.gpu, directory), row)
+        if key in first_rows:
+            errors.append(f"DUPLICATE UNITTEST WORKER ROW: {where}\n"
+                          f"  Line {first_rows[key].line} has the same case "
+                          "and GPU. Delete one of the rows.")
+            continue
+        first_rows[key] = row
+        if row.workers < 1:
+            errors.append(f"INVALID UNITTEST WORKER ROW: {where}\n"
+                          "  parallel_factor must be 1 or more.")
+        if row.gpu not in files_by_gpu:
+            errors.append(
+                f"UNKNOWN UNITTEST WORKER GPU: {where}\n"
+                "  No test-db file has this GPU name in _UNITTEST_GPU_NAMES "
+                "(scripts/check_test_list.py). Add the test-db file of the "
+                "stage, with the name from its 'GPU name from NVML' log line.")
+        elif row.line not in used_rows:
+            files = ", ".join(files_by_gpu[row.gpu])
+            if directory is None:
+                reason = ("has this text after its --ignore= arguments are "
+                          "removed. Change the row to the entry text, or "
+                          "delete the row.")
+            else:
+                reason = (f"takes its workers from this row. An entry below "
+                          f"{directory} uses the row only on a single-GPU "
+                          "stage and only without a row of its own. Delete "
+                          "the row.")
+            errors.append(f"UNUSED UNITTEST WORKER ROW: {where}\n"
+                          f"  No unittest/ entry in {files} {reason}")
+    for gpu_and_directory, row in subtree_rows.items():
+        entry_row = entry_rows.get(gpu_and_directory)
+        if entry_row is not None:
+            errors.append(
+                f"AMBIGUOUS UNITTEST WORKER ROWS: {csv_path}:{row.line}: "
+                f"{row.case!r} on {row.gpu!r}\n"
+                f"  Line {entry_row.line} has an entry row for the same "
+                "directory. Keep only one of the rows.")
+    return errors
 
 
 def _is_parametrize_call(node) -> bool:
@@ -736,6 +940,7 @@ def validate_test_lists(
     ast_cache = {}
     errors = _validate_unittest_wrapper_source(test_base_dir)
     errors.extend(_collect_unparsed_unittest_wrapper_errors(test_lists_dir))
+    errors.extend(_validate_unittest_worker_rows(test_lists_dir, test_base_dir))
     # Active entries whose parametrize ID cannot be checked statically (runtime-
     # computed argvalues/ids). Collected for reporting/sweeping, not fatal by
     # default. Each item: (rel_path, class_name, func_name, param_id, reason,
@@ -1521,6 +1726,10 @@ def main():
     if (args.l0 or args.qa or args.waive) and not args.validate:
         wrapper_errors = _validate_unittest_wrapper_source(
             os.path.join(llm_src, _DEFAULT_TEST_BASE_DIR))
+        wrapper_errors.extend(
+            _validate_unittest_worker_rows(
+                os.path.join(llm_src, _DEFAULT_TEST_LISTS_DIR),
+                os.path.join(llm_src, _DEFAULT_TEST_BASE_DIR)))
         if wrapper_errors:
             for err in wrapper_errors:
                 print(err, file=sys.stderr)
