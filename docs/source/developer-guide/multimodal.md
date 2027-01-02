@@ -264,10 +264,9 @@ per item in `output_embedding_lengths`. The wrapper keys each item by the conten
 of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
 which sets the item's positions), its processing settings, and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
-requests fail for a processor that returns no record. Llama 4 is an exception
-for reuse because its forward keeps cached embeddings. A request
-that reuses the blocks of an identical attached image fails in
-`fuse_input_embeds` with a token-count mismatch.
+requests fail for a processor that returns no record. For both raw images
+and attached embeddings, Llama 4 selects only the image embeddings needed
+by the current prefill chunk, skipping any covered by the cached prefix.
 
 The processor accepts dense FP16, BF16 and FP32 embeddings whose logical size
 in bytes fits in their backing storage. Calling `expand()` on a smaller tensor

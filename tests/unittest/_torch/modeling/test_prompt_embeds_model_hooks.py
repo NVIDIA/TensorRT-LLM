@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
     get_registered_model_class,
     prompt_embeds_unsupported_reason,
 )
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -119,7 +120,7 @@ def test_llama4_image_rows_over_prompt_embeds(
                 None,
                 None,
                 inputs_embeds,
-                multimodal_params=[object()],
+                multimodal_params=[MultimodalParams(multimodal_data={"image": {}})],
                 mm_token_indices=mm_token_indices,
             )
 
