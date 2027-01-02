@@ -1146,8 +1146,8 @@ def _kernel_type():
             None,
             [Int32(addr).ir_value(loc=loc, ip=ip), Int32(tx).ir_value(loc=loc, ip=ip)],
             "mbarrier.init.shared::cta.b64 [$0], 1;\n\t"
-            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;\n\t"
-            "fence.mbarrier_init.release.cluster;",
+            "fence.mbarrier_init.release.cluster;\n\t"
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
             "r,r,~{memory}",
             loc=loc,
             ip=ip,
@@ -1298,8 +1298,8 @@ def _kernel_type():
             None,
             [Int32(mbar).ir_value(loc=loc, ip=ip)],
             "mbarrier.init.shared::cta.b64 [$0], 1;\n\t"
-            f"mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], {tx_bytes};\n\t"
-            "fence.mbarrier_init.release.cluster;",
+            "fence.mbarrier_init.release.cluster;\n\t"
+            f"mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], {tx_bytes};",
             "r,~{memory}",
             loc=loc,
             ip=ip,
