@@ -145,8 +145,9 @@ __global__ void loraGroupGEMMParamFillRowReorderFusionKernel(
     break;
     case LDD_INDEX:
     {
-        int64_t max_lora_rank_64[1] = {static_cast<int64_t>(max_lora_rank)};
-        BlockStore64().Store(ldd, max_lora_rank_64, max_lora_count * MODULE_COUNT);
+        // The split-K reduction reads the partial results as packed rows, so the row stride is the rank.
+        int64_t rank = slot_ranks[lora_id];
+        BlockStore64().Store(ldd, as_singleton_array(rank), max_lora_count * MODULE_COUNT);
     }
     break;
     case LDB_PRIME_INDEX:
