@@ -123,7 +123,10 @@ def cpu_decoder_runner(
     buffers = SimpleNamespace(
         input_ids_cuda=input_ids,
         draft_tokens_cuda=None,
+        gather_ids_cuda=torch.zeros(2, dtype=torch.int32),
+        position_ids_cuda=torch.zeros(2, dtype=torch.int32),
         previous_pos_id_offsets_cuda=None,
+        previous_kv_lens_offsets_cuda=None,
     )
     with (
         patch.object(DecoderInputBuffers, "for_config", return_value=buffers),
