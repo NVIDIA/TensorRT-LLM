@@ -237,7 +237,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_rw("progress_thread_delay_us", &kvc::BaseAgentConfig::progressThreadDelayUs)
         .def_rw("num_workers", &kvc::BaseAgentConfig::numWorkers)
         .def_rw("enable_numa_affinity", &kvc::BaseAgentConfig::enableNumaAffinity)
-        .def_rw("numa_node", &kvc::BaseAgentConfig::numaNode);
+        .def_rw("numa_node", &kvc::BaseAgentConfig::numaNode)
+        .def_rw("enable_kv_sleep", &kvc::BaseAgentConfig::enableKvSleep);
 
     // BaseTransferAgent class (abstract base)
     // All transfer-engine operations release the GIL: they may block on NIXL /

@@ -152,6 +152,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         num_workers: int | str | None = None,
         enable_numa_affinity: bool = False,
         numa_node: int | None = None,
+        enable_kv_sleep: bool = False,
         **kwargs,
     ):
         """Initialize a C++ NIXL transfer agent via nanobind bindings.
@@ -246,6 +247,8 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             enable_numa_affinity=enable_numa_affinity,
             numa_node=numa_node,
         )
+        if enable_kv_sleep:
+            config.enable_kv_sleep = True
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
         logger.info(
@@ -255,7 +258,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
             f"progress_thread_delay_us={progress_thread_delay_us} "
-            f"num_workers={resolved_num_workers or 'default'} "
+            f"num_workers={self.num_workers} "
             f"enable_numa_affinity={enable_numa_affinity} "
             f"numa_node={self.numa_node} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "

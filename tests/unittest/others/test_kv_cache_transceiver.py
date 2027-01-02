@@ -382,6 +382,10 @@ def test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes():
 
 def _run_cpp_nixl_sync_transfer_stress():
     """Exercise repeated empty-to-nonempty sender transitions in a child."""
+    from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+    os.environ["TRTLLM_KVCACHE_TRANSFER_USE_SYNC_BUFFER"] = "1"
     request_count = 64
     prompt_len = 16
     mapping = Mapping(world_size=1, rank=0)
@@ -403,10 +407,13 @@ def _run_cpp_nixl_sync_transfer_stress():
                                                   kv_cache_manager_ctx,
                                                   AttentionTypeCpp.DEFAULT,
                                                   cache_transceiver_config)
-    transceiver_gen = create_kv_cache_transceiver(mapping, dist,
-                                                  kv_cache_manager_gen,
-                                                  AttentionTypeCpp.DEFAULT,
-                                                  cache_transceiver_config)
+    tag = str(ExecutorMemoryType.EXTRA_RESOURCES)
+    with virtual_memory.scope(tag, virtual_memory.RestoreMode.MEMSET) as _pool:
+        sentinel = torch.ones(1, dtype=torch.uint8, device="cuda")
+        transceiver_gen = create_kv_cache_transceiver(mapping, dist,
+                                                      kv_cache_manager_gen,
+                                                      AttentionTypeCpp.DEFAULT,
+                                                      cache_transceiver_config)
 
     try:
         sampling_config = tensorrt_llm.bindings.SamplingConfig(
@@ -469,6 +476,12 @@ def _run_cpp_nixl_sync_transfer_stress():
             wait_for_transfer_completion(poll_context_transfers,
                                          lambda request_id=expected_ctx_id:
                                          request_id in completed_ctx_ids)
+            if request_index == 0:
+                # Only the sentinel may follow executor_extra across the remap.
+                assert sentinel.item() == 1
+                assert virtual_memory.release_with_tag(tag) == 1
+                assert virtual_memory.materialize_with_tag(tag) == 1
+                assert sentinel.item() == 0
     finally:
         shutdown_transceivers(transceiver_gen, transceiver_ctx)
 

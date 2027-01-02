@@ -354,15 +354,22 @@ def test_context_first_cancel_settles_published_destination_without_sender_sessi
     task.expected_transfers = 1
     assert rx.try_begin_transfer(task.slice_id, {"ctx"}, writer_cohort={0})
     request_dealer = Mock()
-    request_dealer.send.side_effect = sender._handle_cancel_session
+    request_dealer.try_send.side_effect = lambda frames, **kwargs: (
+        sender._handle_cancel_session(frames) or True
+    )
     receiver._get_or_connect_dealer = Mock(return_value=request_dealer)
+
+    def deliver_ack(frames: list[bytes]) -> bool:
+        receiver._process_session_quiesced(frames)
+        return True
+
     result_dealer = Mock()
-    result_dealer.send.side_effect = receiver._process_session_quiesced
+    result_dealer.try_send.side_effect = deliver_ack
     sender._get_or_connect_thread_dealer = Mock(return_value=result_dealer)
 
     assert rx.cancel()
-    request_dealer.send.assert_called_once_with(
-        [transfer_mod.MessageType.CANCEL_SESSION, b"401", b"worker", b"0"]
+    request_dealer.try_send.assert_called_once_with(
+        [transfer_mod.MessageType.CANCEL_SESSION, b"401", b"worker", b"0"], wait_for_lock=True
     )
     assert not sender._sessions
     assert not rx.resources_drained()

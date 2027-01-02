@@ -287,16 +287,23 @@ def _encoder_parallel_launch_rules() -> list[dict]:
 
 
 def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+    """Top-level launch rules for parallelism, KV sleep, sparse offload and deferred release.
 
-    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
-    ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
-    parallelism). As there, values the YAML does not set are left to runtime validation.
+    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, ``TorchLlmArgs.validate_kv_sleep()``,
+    sparse attention constraints and ``TorchLlmArgs.validate_defer_generation_only_release()``.
+    Values the YAML does not set are left to runtime validation.
     """
     defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
+        {
+            "if": _is_set_to(
+                "cache_transceiver_config", _required_property("enable_kv_sleep", {"const": True})
+            ),
+            # An enclosing server block may supply a missing sleep config.
+            "then": {"properties": {"sleep_config": {"type": "object"}}},
+        },
         {
             "if": _is_set_to(
                 "sparse_attention_config",
@@ -398,6 +405,23 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
+    # CacheTransceiverConfig.validate_kv_sleep_transport
+    definitions["CacheTransceiverConfig"].setdefault("allOf", []).append(
+        when(
+            _is_set_to("enable_kv_sleep", {"const": True}),
+            {
+                "properties": {
+                    "transceiver_runtime": {"not": {"const": "CPP"}},
+                    "backend": {"enum": [None, "DEFAULT", "NIXL"]},
+                    "kv_transfer_timeout_ms": {"type": "integer"},
+                },
+                **when(
+                    _is_set_to("transceiver_runtime", {"type": "null"}),
+                    _is_set_to("enable_pipelined_transfer", {"const": True}),
+                ),
+            },
+        )
+    )
     # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},

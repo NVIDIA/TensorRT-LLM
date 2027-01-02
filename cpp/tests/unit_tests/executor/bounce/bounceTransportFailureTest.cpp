@@ -2502,7 +2502,8 @@ TEST(BounceTransportFailure, ForgetPeerFailsInflightRequest)
     auto fut = t->tx->submit(bufs.srcDescs, bufs.dstDescs, "gonePeer");                   // stuck: never granted
     EXPECT_EQ(fut.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout); // still pending
     t->tx->forgetPeer("gonePeer");
-    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready) << "forgetPeer left request hanging";
+    // A refresh can register the same peer and submit again as soon as forgetPeer returns.
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(0)), std::future_status::ready);
     EXPECT_EQ(fut.get().state, kvc::TransferState::kFAILURE);
     EXPECT_EQ(fut.get().reason, b::BounceFailReason::kPeerDropped);
 
@@ -2532,7 +2533,7 @@ TEST(BounceTransportFailure, ForgetPeerInFlightRecovers)
     auto bufs = bounce_test::makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/1);
     bounce_test::registerDst(*B->agent, bufs);
     auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, "fpB");
-    A->tx->forgetPeer("fpB"); // drop the peer (queued; applied on A's IO thread)
+    A->tx->forgetPeer("fpB");
     ASSERT_EQ(fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "request hung after forgetPeer";
     auto const res = fut.get();
     EXPECT_TRUE(res.state == kvc::TransferState::kSUCCESS || res.state == kvc::TransferState::kFAILURE)
@@ -2543,9 +2544,7 @@ TEST(BounceTransportFailure, ForgetPeerInFlightRecovers)
     }
     bounce_test::freeXferBufs(bufs);
 
-    // forgetPeer is a one-shot event whose reclaim was drained by the time fut resolved, so these new flows
-    // are not reclaimed. It also unregistered fpB (route and receive token) before returning, so register its
-    // handshake again; NIXL metadata persists, so no loadRemoteAgent is needed.
+    // Register the same peer again. The NIXL metadata persists across the bounce handshake refresh.
     ASSERT_TRUE(A->tx->registerPeerHandshake("fpB", B->tx->localHandshakeBlob()));
     for (int k = 0; k < 5; ++k)
     {
@@ -2588,7 +2587,7 @@ TEST(BounceTransportFailure, ForgetPeerFreesOrphanedRegionsToOtherPeersOnly)
     HandDrivenSender gone("fgGone", *receiver);
     HandDrivenSender other("fgOther", *receiver);
     // A zero-size WANT is NACKed inline by dispatch(); on the same DEALER it proves every earlier
-    // message was processed, and the tick that dispatched it runs drainForgets() before recv()ing again.
+    // message was processed.
     auto syncReactor = [&](std::uint64_t rid)
     {
         gone.want(rid, {0});

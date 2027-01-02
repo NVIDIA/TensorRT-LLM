@@ -87,7 +87,8 @@ def _atexit_shutdown_executor(
     global _EXECUTOR_ATEXIT_RUNNING
     _EXECUTOR_ATEXIT_RUNNING = True
     obj = ref()
-    if obj is not None:
+    # Only an explicit shutdown may retry a refused KV drain.
+    if obj is not None and not getattr(obj, "_retry_engine_shutdown", False):
         finalizer(obj)
 
 

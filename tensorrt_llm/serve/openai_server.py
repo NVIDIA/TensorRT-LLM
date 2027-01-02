@@ -49,7 +49,7 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_request_rejection)
+                                         EngineDeadError, is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
@@ -2467,7 +2467,7 @@ class OpenAIServer:
             # Shielded so a scrape that goes away leaves the read running
             # until its thread finishes, and its stats for the next scrape.
             stats = await asyncio.shield(read)
-        except RPCError as e:
+        except (RPCError, EngineDeadError) as e:
             # The executor is unreachable, e.g. while it shuts down.
             logger.debug(f"Failed to fetch iteration stats: {e}")
             stats = []
@@ -4765,7 +4765,7 @@ class OpenAIServer:
             try:
                 content["supports_logical_context_cancellation"] = (
                     await asyncio.to_thread(capability) is True)
-            except RPCError:
+            except (RPCError, EngineDeadError):
                 # Unavailable is retryable; only a completed probe can reject support.
                 content["supports_logical_context_cancellation"] = None
                 logger.warning("Context cancellation capability is unavailable")

@@ -2476,38 +2476,37 @@ bool BounceTransport::hasPeerHandshake(std::string const& peer) const
 
 void BounceTransport::forgetPeer(std::string const& peer)
 {
-    // Drop the registration and the control-channel DEALER to this peer SYNCHRONOUSLY here. Doing it
-    // on the caller thread — rather than on the IO thread in drainForgets — gives a deterministic
-    // happens-before for any registration the caller issues after forgetPeer() returns (e.g.
-    // re-establishing a peer that came back): the dealer is already gone, so that registration
-    // rebuilds it instead of racing an async removal that would otherwise erase the fresh dealer.
-    // From here on nothing carrying the peer's receive token is sent (even over a route a later WANT
-    // bootstraps) until a fresh loadRemoteAgent re-validates its handshake; the in-flight requests
-    // degrade to a FAILURE — never corruption.
     mCtx.unregisterPeer(peer);
-    // The scheduler / request-table reclaim still runs on the IO thread (drainForgets) so that state
-    // stays owned by a single thread. Safe to call from invalidateRemoteAgent.
-    std::lock_guard<std::mutex> lk(mForgetMu);
-    mForgetPeers.push_back(peer);
+    // The agent serializes invalidation with reload and submit. Finish both name-based cleanups
+    // on the IO thread before the caller can reuse the peer name.
+    std::packaged_task<void()> forget(
+        [this, peer]
+        {
+            mReceiver.forget(peer);
+            mSender.forget(peer);
+        });
+    auto done = forget.get_future();
+    {
+        std::lock_guard<std::mutex> lk(mForgetMu);
+        if (mCtx.stop.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        mForgets.push_back(std::move(forget));
+    }
+    done.get();
 }
 
 void BounceTransport::drainForgets()
 {
-    std::vector<std::string> peers;
+    std::vector<std::packaged_task<void()>> pending;
     {
         std::lock_guard<std::mutex> lk(mForgetMu);
-        if (mForgetPeers.empty())
-        {
-            return;
-        }
-        peers.swap(mForgetPeers);
+        pending.swap(mForgets);
     }
-    for (auto const& peer : peers)
+    for (auto& forget : pending)
     {
-        mReceiver.forget(peer); // reclaim receiver-side credits/jobs of the gone peer
-        mSender.forget(peer);   // fail in-flight sender requests to the gone peer
-        // NOTE: the control-channel DEALER for this peer was already dropped synchronously in
-        // forgetPeer() (see there); we only reclaim scheduler/request state on this (IO) thread.
+        forget();
     }
 }
 
@@ -2528,6 +2527,8 @@ void BounceTransport::ioLoop()
         // resolve via checkTimeouts, never a hang (R5).
         try
         {
+            // A persistent receive error must not prevent peer cleanup.
+            drainForgets();
             tick(peer, blob);
         }
         catch (std::exception const& e)
@@ -2536,6 +2537,8 @@ void BounceTransport::ioLoop()
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    // Complete requests queued before shutdown closed admission.
+    drainForgets();
 }
 
 void BounceTransport::tick(std::string& peer, std::string& blob)
@@ -2560,7 +2563,6 @@ void BounceTransport::tick(std::string& peer, std::string& blob)
     work |= mReceiver.drainScatterDone();
     work |= mSender.drainOrphanLocal();  // recycle failed-but-in-flight write regions once their write ends
     work |= mSender.drainOrphanGather(); // recycle failed-but-still-gathering regions once their exec stream is idle
-    drainForgets();
     mSender.drainPendingPosts();         // retry credits parked when the arena was full (onAck freed regions)
     mSender.checkTimeouts();
     mReceiver.checkTimeouts();           // expire grant leases of silent senders + free post-quarantine regions

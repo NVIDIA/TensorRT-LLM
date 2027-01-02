@@ -161,6 +161,7 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  enable_kv_sleep: <bool>
   nixl_progress_thread_delay_us: <int>
   nixl_num_workers: <int>
   enable_nixl_numa_affinity: <bool>
@@ -171,6 +172,20 @@ cache_transceiver_config:
 `max_tokens_in_buffer` is best left unset. It bounds how many KV transfers a generation worker admits concurrently, and the built-in default is derived from the model's maximum sequence length, so a small hand-written value only throttles the transfer path.
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
+
+The Python transceiver applies these rules even with KV sleep off.
+
+- Context workers retain unclaimed publications for at least 120 seconds or their local transfer timeout, whichever is longer.
+- The original context worker retains time-based cancellation and replay records for at least 600 seconds or twice its local timeout, whichever is longer.
+- If a generation worker advertises a longer timeout, the original context worker extends that worker’s publications and protects replay for twice the advertised timeout from publication.
+- A replacement context worker has no deadline for the old request. Its separate cache holds up to 4,096 refusal replies keyed by the exact KV result token. It can evict the oldest reply before 600 seconds.
+- With generation-first scheduling and attention DP, even context ranks that do not serve the request retain its block IDs. Longer timeouts increase host memory use on those ranks.
+
+Above 120,000 ms, generation workers advertise their timeout in a field that older context workers reject. Older generation workers send a cancellation only once. If the retry queue fills or delivery times out, a lost reply can pin KV pages until restart.
+
+Drain traffic before upgrading. Upgrade context workers first. Then restart generation workers on the same release before resuming traffic.
+
+`enable_kv_sleep` defaults to `false`. To release KV pools, follow the [disaggregated KV sleep setup](sleep-wakeup.md#disaggregated-kv-sleep). All peers need the C++ NIXL agent over UCX with handle retirement, PACT off and `TRTLLM_NIXL_NUM_THREADS=0` for KV sleep. The agent pins outgoing writes to UCX worker 1 on workers that enable KV sleep. On workers that release KV, leave `UCX_RCACHE_ENABLE` unset or set it to `n`.
 
 Native multimodal encoder outputs can be published and consumed independently of
 serving protocols. The current path is validated for single-rank Qwen3-VL
@@ -200,6 +215,8 @@ Experimental in-flight cancellation (`TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1`) s
 
 The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) requires `use_kv_cache_manager_v2: true` in `kv_cache_config` and the NIXL backend. Using it with KV cache manager V1 raises an error during initialization. To use KV cache manager V1, set `use_kv_cache_manager_v2: false` and select `transceiver_runtime: CPP` for a model that supports V1.
 
+Generation workers use the same outbound queue for transfer requests and cancellation retries to each context rank. If the queue fills, the Python transceiver fails the affected request with a transfer error. This also applies when a bounce-enabled worker falls back to standard NIXL. A partial publication requires replies from the writers that could have received the request. For other failed direct receives without physical ownership, the wait for missing replies can expire after twice the transfer timeout.
+
 `kv_cache_bounce_size_mb` (default `0`) sets the size, in MiB, of the KV-cache bounce buffer; `0` turns it off. Without the buffer, each KV fragment is a separate descriptor in the NIXL write. With it, the sender gathers an eligible write's fragments into the buffer and sends them in chunks, and the receiver scatters them into its KV cache. This helps when a write consists of many small fragments, which is typical when context and generation split attention heads differently (for example, context TP != generation TP, or attention DP).
 
 - The buffer lives in the C++ NIXL agent: one buffer per rank, shared by send and receive. It uses fabric (MNNVL) memory where available and `cudaMalloc` otherwise. Use a power of two such as `256`, `512` or `1024`; for other values only the largest power of two that fits is used.
@@ -225,7 +242,7 @@ Security notes:
 The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
 
 - `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
-- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`. With `enable_kv_sleep=True`, the agent uses at least two shared UCX workers. All outgoing writes use worker 1, including bounce writes. Increasing the worker count does not distribute writes and may leave split-transfer throughput below the default configuration.
 - `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
 
 #### KV transfer lifecycle enforcement (PACT)
@@ -276,7 +293,7 @@ echo -e "cache_transceiver_config:\n  backend: NIXL" > gen_config.yml
 CUDA_VISIBLE_DEVICES=2 trtllm-serve TinyLlama/TinyLlama-1.1B-Chat-v1.0 --host localhost --port 8003 --backend pytorch --config ./gen_config.yml &> log_gen_0 &
 ```
 
-Both workers must carry the same `cache_transceiver_config`; confirm each one brought the transceiver up with `grep "Using KvCacheTransceiverV2" log_ctx_0 log_gen_0`.
+Use compatible transceivers on both workers. Set `enable_kv_sleep=True` with `sleep_config` only on workers that release KV. Check that both workers started the Python transceiver with `grep "Using KvCacheTransceiverV2" log_ctx_0 log_gen_0`.
 
 Once the context and generation servers are launched, you can launch the disaggregated
 server, which will accept requests from clients and do the orchestration between context

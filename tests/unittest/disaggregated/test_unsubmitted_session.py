@@ -52,6 +52,7 @@ def _params() -> DisaggregatedParams:
 def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     """Use real session/admission logic without network or backend endpoints."""
     sender = object.__new__(transfer_mod.Sender)
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._enforce_physical_ownership = ownership
     sender._sessions_lock, sender._sessions = threading.Lock(), {}
     sender._pre_cancelled_rids = {}
@@ -65,7 +66,8 @@ def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     sender._num_threads = 1
     sender._send_task_queues = [queue.Queue()]
     sender._pending_settlements = [{}]
-    sender._pending_session_quiescence = {}
+    sender._pending_session_quiescence = set()
+    sender._expired_bounce_requests = {}
     sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = threading.Lock()
@@ -116,8 +118,10 @@ def _assert_session_ack(sender: transfer_mod.Sender) -> None:
     assert sender._send_session_quiesced(marker)
     sender._get_or_connect_thread_dealer.assert_called_with("tcp://gen:1234")
     dealer = sender._get_or_connect_thread_dealer.return_value
-    dealer.send.assert_called_once_with([transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"])
-    dealer.send.reset_mock()
+    dealer.try_send.assert_called_once_with(
+        [transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"]
+    )
+    dealer.try_send.reset_mock()
     sender._agent.submit_transfer_requests.assert_not_called()
 
 
@@ -126,7 +130,7 @@ def _assert_no_session_ack(sender: transfer_mod.Sender) -> None:
     assert isinstance(marker, transfer_mod._SessionQuiescence)
     assert not sender._send_session_quiesced(marker)
     sender._send_task_queues[0].put(marker)
-    sender._get_or_connect_thread_dealer.return_value.send.assert_not_called()
+    sender._get_or_connect_thread_dealer.return_value.try_send.assert_not_called()
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
@@ -184,19 +188,21 @@ def test_worker_orders_session_ack_after_piece_reports(
     acknowledgement = [transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"]
     sent, errors = [], queue.Queue()
     ack_attempts = 0
+    pending_at_failure = set()
     acknowledged = threading.Event()
 
-    def send(message: list[bytes]) -> None:
+    def send(message: list[bytes]) -> bool:
         nonlocal ack_attempts
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
-                assert (401, 0) in sender._pending_session_quiescence
-                raise RuntimeError("ACK delivery failed")
+                pending_at_failure.update(sender._pending_session_quiescence)
+                return False
         sent.append(message)
         if message == acknowledgement:
             acknowledged.set()
             work_queue.put(None)
+        return True
 
     def run_worker() -> None:
         try:
@@ -205,6 +211,7 @@ def test_worker_orders_session_ack_after_piece_reports(
             errors.put(error)
 
     sender._get_or_connect_thread_dealer.return_value.send.side_effect = send
+    sender._get_or_connect_thread_dealer.return_value.try_send.side_effect = send
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
     monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
@@ -266,6 +273,8 @@ def test_worker_orders_session_ack_after_piece_reports(
         raise errors.get_nowait()
     assert sent == expected
     assert ack_attempts == (2 if ack_fails_once else 1)
+    if ack_fails_once:
+        assert pending_at_failure == {transfer_mod._SessionQuiescence(401, 0, "tcp://gen:1234")}
     assert not sender._pending_session_quiescence
     assert not sender._pending_settlements[0]
     if session is not None:
@@ -621,8 +630,8 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
     transceiver = _gen_transceiver(session)
     for _ in range(2):
         assert transceiver.check_gen_transfer_status(0) == ([], [], [])
-    session._receiver._get_or_connect_dealer.return_value.send.assert_called_once_with(
-        _cancel(routing=True)
+    session._receiver._get_or_connect_dealer.return_value.try_send.assert_called_once_with(
+        _cancel(routing=True), wait_for_lock=True
     )
     assert transceiver._recv_sessions == {401: session}
     assert not session.resources_drained()
@@ -639,7 +648,7 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
 @pytest.mark.parametrize("delivery", ["all", "backpressured", "no_bounce"])
 @pytest.mark.parametrize("trigger", ["schedule", "digest"])
 def test_refused_adp_bounce_receive_cancels_the_unselected_group(
-    trigger: str, delivery: str, progress: str
+    trigger: str, delivery: str, progress: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two context attention-DP groups, legacy bounce: the selected group refuses."""
     gen_digest, ctx_digest = (b"b" * 32, b"a" * 32) if trigger == "digest" else (None, None)
@@ -659,6 +668,7 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
     task = session._kv_tasks[0]
     # Without bounce, rank 1 stands for a silent writer of the selected group.
     task.expected_transfers = 1 if bounce else 2
+    task._writer_routes = list(endpoints.values())
     task._kv_result_report_tokens = dict.fromkeys(endpoints, _KV_RESULT_REPORT_TOKEN)
     assert session.mark_transferring(0)
     session._sender_endpoints.update(endpoints.values())
@@ -718,13 +728,22 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
             assert not poll() and not poll()
             assert cancels == []
             return
-        # Writers answer a cancel late: a poll before their answer sends nothing new.
+        start = now = int(transfer_mod.time.monotonic()) + 1.0
+        monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
         assert not poll(deliver_cancels=False) and not poll()
         if delivery == "backpressured":
-            assert not poll()
-            assert cancels == [{endpoints[0]}, set(), set()]
+            # One immediate retry, then leave the full socket alone until the backoff ends.
+            assert cancels == [{endpoints[0]}, set()]
+            now = start + 0.001
+            assert not poll() and len(cancels) == 2
+            # Poll late for request 401's 2 ms slot. The doubled window puts the next one at 22 ms.
+            now = start + 0.007
+            assert not poll() and len(cancels) == 3
             full.clear()
-            assert not poll()
+            now = start + 0.021
+            assert not poll() and len(cancels) == 3
+            now = start + 0.022
+            assert not poll() and cancels[-1] == {endpoints[1]}
         assert set().union(*cancels) == set(endpoints.values())
         assert poll()
         assert len(cancels) == (4 if delivery == "backpressured" else 1)

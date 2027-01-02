@@ -1208,12 +1208,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
         try:
+            # A worker may have exited after READY but before its client was installed.
+            if self._engine_dead:
+                raise EngineDeadError(self._fatal_error)
             if self._control_addr is not None:
                 self._connect_control(self._control_addr, self.hmac_key)
+                if self._engine_dead:
+                    raise EngineDeadError(self._fatal_error)
             _validate_serve_engine_prompt_tail(prompt_tail,
                                                self._serve_engine_wire_mode,
                                                self.peer_protocol_minor)
-        except (StrictProtoWireError, ValueError):
+        except (StrictProtoWireError, ValueError, EngineDeadError):
             try:
                 self.shutdown()
             except Exception as exc:  # noqa: BLE001 - preserve the negotiation error
@@ -1606,6 +1611,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         pre_direct_retire: list = []
         try:
             dead_error = EngineDeadError(error)
+            for name in ("rpc_client", "_proto_admin_client",
+                         "_proto_control_client"):
+                on_error = getattr(getattr(self, name, None),
+                                   "_on_worker_error", None)
+                if on_error is not None:
+                    on_error(lambda: EngineDeadError(error))
             admission_lock = self._get_admission_lock()
             acquire_fn = getattr(admission_lock, "acquire", None)
             release_fn = getattr(admission_lock, "release", None)
@@ -5513,6 +5524,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 ``wakeup``), or if ``unique_reply_rank`` or ``target_ranks``
                 are provided.
         """
+        if getattr(self, "_engine_dead", False):
+            raise EngineDeadError(getattr(self, "_fatal_error", None))
         if self._proto_admin_client is not None and method in ("sleep",
                                                                "wakeup"):
             _check_collective_rpc_guard(self.model_world_size,
@@ -5660,7 +5673,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ControlMethod.GET_KV_CAPACITY,
                     control_pb2.GetKvCapacityRequest(),
                     timeout=1.0)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (EngineDeadError, ZmqControlError, TimeoutError,
+                    zmq.ZMQError) as exc:
                 logger.debug(
                     f"Error fetching KV capacity via control RPC: {exc}")
                 return {}
@@ -5689,7 +5703,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(capacity, str):
                 capacity = json.loads(capacity)
             return capacity if isinstance(capacity, dict) else {}
-        except (RPCError, json.JSONDecodeError) as e:
+        except (EngineDeadError, RPCError, json.JSONDecodeError) as e:
             logger.debug(f"Error fetching kv cache capacity via RPC: {e}")
             return {}
 
@@ -5729,8 +5743,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 if self._serve_engine_wire_mode != "auto":
                     return None
-            except (DecodeError, ValueError, FrameFormatError,
-                    RequestError) as exc:
+            except (DecodeError, ValueError, FrameFormatError, RequestError,
+                    EngineDeadError) as exc:
                 logger.debug(
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 return None
@@ -5751,7 +5765,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(row, str):
                 row = json.loads(row)
             return row if isinstance(row, dict) else None
-        except (RPCError, ValueError) as exc:
+        except (RPCError, ValueError, EngineDeadError) as exc:
             logger.debug(f"Error fetching {legacy_method} via RPC: {exc}")
             return None
 
@@ -5776,7 +5790,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ControlMethod.GET_LOAD,
                     control_pb2.GetLoadRequest(),
                     timeout=1.0)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (EngineDeadError, ZmqControlError, TimeoutError,
+                    zmq.ZMQError) as exc:
                 logger.debug(f"Error fetching KV load via control RPC: {exc}")
                 return {}
             assert isinstance(load, control_pb2.LoadInfo)
@@ -5821,7 +5836,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(load, str):
                 load = json.loads(load)
             return load if isinstance(load, dict) else {}
-        except (RPCError, json.JSONDecodeError) as e:
+        except (EngineDeadError, RPCError, json.JSONDecodeError) as e:
             logger.debug(f"Error fetching kv cache load via RPC: {e}")
             return {}
 
@@ -5920,7 +5935,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             try:
                 return self._poll_control_stats(timeout, kv_events=True)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (ZmqControlError, TimeoutError, zmq.ZMQError,
+                    EngineDeadError) as exc:
                 logger.error(f"Error fetching KV events via control RPC: {exc}")
                 return []
 
