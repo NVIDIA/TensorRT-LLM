@@ -4,6 +4,7 @@
 
 import zlib
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from functools import lru_cache
 
 import pytest
@@ -12,8 +13,12 @@ import torch
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
+    Fp4BlockScaleMoeRunner,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     fp4_block_scale_moe_runner as moe,
 )
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 
 __extra_import_path__ = ["..", "~/tests/unittest/_torch/modeling_v2"]
 from _cells import certified_cells  # noqa: E402 — needs the path declared above
@@ -2304,3 +2309,175 @@ def test_wide_calls_match_their_chunks(window, num_tokens):
     if num_tokens <= 16384:
         exp = _ref_moe(x, ids, wts, win_ref, g2, offset=off, num_local=num_local)
         _assert_moe_close(wide, exp.to(torch.bfloat16))
+
+
+def test_weight_bundle_and_layout_mismatch_guard() -> None:
+    num_experts, hidden, inter, top_k = 8, 256, 128, 2
+    args, ref = _build(num_experts, hidden, inter, seed=909)
+    gen = ref["gen"]
+    g1 = 97.0
+    data, sf, x = _rand_activation(8, hidden, g1, gen)
+    ids, wts = _routing(8, num_experts, top_k, gen)
+    g2 = _calibrate_g2(x, ids, ref)
+    s1, sg, s2 = _scalars(num_experts, g1, g2)
+    layout = Fp4BlockScaleMoeRunner.weight_layout(hidden, inter)
+    bundle = TrtllmGenNvfp4Weights(
+        fc1_weight=args["gemm1_weights"],
+        fc1_weight_scale=args["gemm1_weights_scale"],
+        fc2_weight=args["gemm2_weights"],
+        fc2_weight_scale=args["gemm2_weights_scale"],
+        fc1_alpha=sg,
+        fc1_scale_c=s1,
+        fc2_alpha=s2,
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        layout=layout,
+    )
+    loose = moe(
+        None,
+        None,
+        data,
+        sf.view(torch.float8_e4m3fn),
+        args["gemm1_weights"],
+        args["gemm1_weights_scale"],
+        None,
+        None,
+        None,
+        None,
+        args["gemm2_weights"],
+        args["gemm2_weights_scale"],
+        None,
+        s1,
+        sg,
+        s2,
+        num_experts,
+        top_k,
+        None,
+        None,
+        inter,
+        0,
+        num_experts,
+        None,
+        1,
+        True,
+        0,
+        topk_weights=wts,
+        topk_ids=ids,
+    )[0]
+    with validating(moe):
+        bundled = moe(
+            None,
+            None,
+            data,
+            sf.view(torch.float8_e4m3fn),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            num_experts,
+            top_k,
+            None,
+            None,
+            inter,
+            0,
+            num_experts,
+            None,
+            1,
+            True,
+            0,
+            topk_weights=wts,
+            topk_ids=ids,
+            weights=bundle,
+        )[0]
+    assert torch.equal(bundled, loose)
+    # Silu (act_type=2) is non-gated (inter rows, not 2*inter): must validate against non-gated layout.
+    silu_layout = Fp4BlockScaleMoeRunner.weight_layout(hidden, inter, act_type=2)
+    silu_bundle = TrtllmGenNvfp4Weights(
+        fc1_weight=torch.zeros((num_experts, inter, hidden // 2), dtype=torch.uint8, device=DEV),
+        fc1_weight_scale=torch.zeros(
+            (num_experts, inter, hidden // 16), dtype=torch.float8_e4m3fn, device=DEV
+        ),
+        fc2_weight=args["gemm2_weights"],
+        fc2_weight_scale=args["gemm2_weights_scale"],
+        fc1_alpha=sg,
+        fc1_scale_c=s1,
+        fc2_alpha=s2,
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        layout=silu_layout,
+    )
+    moe.is_valid(
+        None,
+        None,
+        data,
+        sf.view(torch.float8_e4m3fn),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        num_experts,
+        top_k,
+        None,
+        None,
+        inter,
+        0,
+        num_experts,
+        None,
+        1,
+        True,
+        2,
+        topk_weights=wts,
+        topk_ids=ids,
+        weights=silu_bundle,
+    )
+    bad_bundle = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="TRTLLM-Gen NVFP4 weight layout mismatch"):
+        with validating(moe):
+            moe(
+                None,
+                None,
+                data,
+                sf.view(torch.float8_e4m3fn),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                num_experts,
+                top_k,
+                None,
+                None,
+                inter,
+                0,
+                num_experts,
+                None,
+                1,
+                True,
+                0,
+                topk_weights=wts,
+                topk_ids=ids,
+                weights=bad_bundle,
+            )

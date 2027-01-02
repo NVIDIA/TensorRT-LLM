@@ -4,6 +4,7 @@
 
 import math
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.moe.mxe4m3_mxe2m1_block_scale_moe_runner import (
     Mxe4m3Mxe2m1BlockScaleMoeRunner,
+    TrtllmGenMxfp4MoEWeights,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.moe.mxe4m3_mxe2m1_block_scale_moe_runner import (  # noqa: E501
     mxe4m3_mxe2m1_block_scale_moe_runner as moe,
@@ -1998,3 +2000,142 @@ def _check_situ_cell(cell):
     ):
         with pytest.raises(AssertionError, match="SiTU"):
             _call(data, sf, args, num_experts, top_k, **situ, **bad)
+
+
+def test_weight_bundle_and_layout_mismatch_guard() -> None:
+    num_experts, hidden, inter, top_k = 8, 2880, 2880, 2
+    args, ref = _build(num_experts, hidden, inter, seed=707)
+    gen = torch.Generator(device=DEV).manual_seed(708)
+    data, sf, _ = _rand_mxfp8(4, hidden, ref["h1_pad"], gen)
+    ids, wts = _routing(4, num_experts, top_k, gen)
+    alpha, beta, limit = _swiglu_params(num_experts)
+    layout = Mxe4m3Mxe2m1BlockScaleMoeRunner.weight_layout(
+        hidden, inter, with_bias=True, num_local_experts=num_experts
+    )
+    bundle = TrtllmGenMxfp4MoEWeights(
+        fc1_weight=args["gemm1_weights"],
+        fc1_weight_scale=args["gemm1_weights_scale"],
+        fc2_weight=args["gemm2_weights"],
+        fc2_weight_scale=args["gemm2_weights_scale"],
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        fc1_bias=args["gemm1_bias"],
+        fc2_bias=args["gemm2_bias"],
+        fc1_alpha=alpha,
+        fc1_beta=beta,
+        fc1_clamp_limit=limit,
+        layout=layout,
+    )
+    loose = _call(
+        data,
+        sf,
+        args,
+        num_experts,
+        top_k,
+        topk_ids=ids,
+        topk_weights=wts,
+        gemm1_alpha=alpha,
+        gemm1_beta=beta,
+        gemm1_clamp_limit=limit,
+    )
+    with validating(moe):
+        bundled = moe(
+            None,
+            None,
+            data,
+            sf,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            num_experts,
+            top_k,
+            None,
+            None,
+            args["intermediate_size"],
+            hidden,
+            inter,
+            0,
+            num_experts,
+            None,
+            1,
+            0,
+            topk_weights=wts,
+            topk_ids=ids,
+            weights=bundle,
+        )
+    assert torch.equal(bundled, loose)
+    bad_bundle = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="TRTLLM-Gen MXFP4 MoE weight layout mismatch"):
+        with validating(moe):
+            moe(
+                None,
+                None,
+                data,
+                sf,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                num_experts,
+                top_k,
+                None,
+                None,
+                args["intermediate_size"],
+                hidden,
+                inter,
+                0,
+                num_experts,
+                None,
+                1,
+                0,
+                topk_weights=wts,
+                topk_ids=ids,
+                weights=bad_bundle,
+            )
+    for bad_scale in (
+        args["gemm2_weights_scale"][..., :-1].contiguous(),
+        args["gemm2_weights_scale"].to(torch.float16),
+    ):
+        with pytest.raises(AssertionError, match="fc2_weight_scale must be"):
+            with validating(moe):
+                moe(
+                    None,
+                    None,
+                    data,
+                    sf,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    num_experts,
+                    top_k,
+                    None,
+                    None,
+                    args["intermediate_size"],
+                    hidden,
+                    inter,
+                    0,
+                    num_experts,
+                    None,
+                    1,
+                    0,
+                    topk_weights=wts,
+                    topk_ids=ids,
+                    weights=replace(bundle, fc2_weight_scale=bad_scale),
+                )

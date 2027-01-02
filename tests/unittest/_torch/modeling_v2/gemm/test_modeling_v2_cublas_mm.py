@@ -3,12 +3,15 @@
 """GPU test for the cublas_mm catalog entry."""
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import CublasMm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm as op
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = [".."]
 from _cells import certified_cells  # noqa: E402 — needs the path declared above
@@ -281,3 +284,22 @@ def test_guard_refuses_a_bias_on_fp32_inputs() -> None:
     with pytest.raises(AssertionError, match="silently ignored"):
         with validating(op):
             op(a, b, bias)
+
+
+def test_weight_bundle_and_layout_mismatch_guard() -> None:
+    a, b = _ok()
+    bias = torch.randn(32, dtype=torch.bfloat16, device="cuda")
+    layout = CublasMm.weight_layout(dtype=torch.bfloat16, bias_dtype=torch.bfloat16)
+    bundle = GemmWeights(weight=b, bias=bias, hidden_size=64, out_features=32, layout=layout)
+    with validating(op):
+        out = op(a, weights=bundle)
+    _compare(out, op.reference(a, weights=bundle))
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="row_major"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(a, weights=bad_bundle)
+    # Explicit bias paired with bundle(bias=None, layout=None) must pass validation and match reference.
+    no_bias_bundle = GemmWeights(weight=b, bias=None, hidden_size=64, out_features=32, layout=None)
+    with validating(op):
+        out_eb = op(a, None, bias, weights=no_bias_bundle)
+    _compare(out_eb, out)

@@ -12,6 +12,16 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+    build_trtllm_gen_nvfp4_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
+    TrtllmGenNvfp4Weights,
+    validate_trtllm_gen_nvfp4_packed_layout,
+)
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 #: NVFP4 block size: one e4m3 scale per 16 elements along K.
 SF_VEC_SIZE = 16
@@ -693,24 +703,42 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     TP4 and TP8 graph batches stop at 16. The MoE TP2 x EP2 cells run eager.
     """
 
+    @staticmethod
+    def weight_layout(
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        act_type: int = 0,
+        with_fc1_bias: bool = False,
+        with_fc2_bias: bool = False,
+    ) -> MoEWeightLayout:
+        """Expected ``MoEWeightLayout`` (``trtllm_gen_nvfp4`` launch layout)."""
+        return build_trtllm_gen_nvfp4_launch_layout(
+            hidden_size,
+            intermediate_size,
+            act_type=ActType_TrtllmGen(act_type),
+            with_fc1_bias=with_fc1_bias,
+            with_fc2_bias=with_fc2_bias,
+        )
+
     def __call__(
         self,
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
         gemm1_bias: Optional[torch.Tensor],
         gemm1_alpha: Optional[torch.Tensor],
         gemm1_beta: Optional[torch.Tensor],
         gemm1_clamp_limit: Optional[torch.Tensor],
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         gemm2_bias: Optional[torch.Tensor],
-        output1_scale_scalar: torch.Tensor,
-        output1_scale_gate_scalar: torch.Tensor,
-        output2_scale_scalar: torch.Tensor,
+        output1_scale_scalar: Optional[torch.Tensor],
+        output1_scale_gate_scalar: Optional[torch.Tensor],
+        output2_scale_scalar: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         n_group: Optional[int],
@@ -727,7 +755,30 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[TrtllmGenNvfp4Weights] = None,
     ) -> list[torch.Tensor]:
+        if weights is not None:
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            if gemm1_bias is None:
+                gemm1_bias = weights.fc1_bias
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+            if gemm2_bias is None:
+                gemm2_bias = weights.fc2_bias
+            output1_scale_scalar = weights.fc1_scale_c
+            output1_scale_gate_scalar = weights.fc1_alpha
+            output2_scale_scalar = weights.fc2_alpha
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+            and output1_scale_scalar is not None
+            and output1_scale_gate_scalar is not None
+            and output2_scale_scalar is not None
+        ), "NVFP4 MoE weight tensors/scales (or TrtllmGenNvfp4Weights bundle) are required"
         return torch.ops.trtllm.fp4_block_scale_moe_runner(
             routing_logits,
             routing_bias,
@@ -827,18 +878,18 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
         gemm1_bias: Optional[torch.Tensor],
         gemm1_alpha: Optional[torch.Tensor],
         gemm1_beta: Optional[torch.Tensor],
         gemm1_clamp_limit: Optional[torch.Tensor],
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         gemm2_bias: Optional[torch.Tensor],
-        output1_scale_scalar: torch.Tensor,
-        output1_scale_gate_scalar: torch.Tensor,
-        output2_scale_scalar: torch.Tensor,
+        output1_scale_scalar: Optional[torch.Tensor],
+        output1_scale_gate_scalar: Optional[torch.Tensor],
+        output2_scale_scalar: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         n_group: Optional[int],
@@ -855,19 +906,42 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[TrtllmGenNvfp4Weights] = None,
     ) -> None:
-        """The two ways this op takes an input and answers it wrongly.
-
-        Everything else a caller can get wrong here the op rejects loudly: a
-        mismatched `intermediate_size`, a `top_k` outside `(0, num_experts)`, a
-        hidden width that disagrees between the two weight operands. Those are
-        not restated -- swapping their errors for ours would only make them
-        worse.
-        """
-        # The kernel takes raw data pointers and assumes a dense row-major
-        # layout for every tensor. A strided view is accepted without complaint
-        # and silently reads -- or writes -- the wrong elements. Observed on
-        # this machine for hidden_states, topk_weights and the weight operands.
+        del (
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            local_expert_offset,
+            routed_scaling_factor,
+            routing_method_type,
+            do_finalize,
+            tune_max_num_tokens,
+            use_dp,
+        )
+        if weights is not None:
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            if gemm1_bias is None:
+                gemm1_bias = weights.fc1_bias
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+            if gemm2_bias is None:
+                gemm2_bias = weights.fc2_bias
+            output1_scale_scalar = weights.fc1_scale_c
+            output1_scale_gate_scalar = weights.fc1_alpha
+            output2_scale_scalar = weights.fc2_alpha
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+            and output1_scale_scalar is not None
+            and output1_scale_gate_scalar is not None
+            and output2_scale_scalar is not None
+        ), "NVFP4 MoE weight tensors/scales (or TrtllmGenNvfp4Weights bundle) are required"
         for name, tensor in (
             ("routing_logits", routing_logits),
             ("routing_bias", routing_bias),
@@ -903,6 +977,23 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
             "hidden size (gemm1_weights.shape[-1] * 2) must be a multiple of 256; "
             "the prepared block-scale layout is silently misread otherwise"
         )
+
+        if weights is not None:
+            is_gated = act_type in (
+                ActType_TrtllmGen.SwiGlu.value,
+                ActType_TrtllmGen.SiTu.value,
+            )
+            validate_trtllm_gen_nvfp4_packed_layout(weights, is_gated=is_gated)
+            assert weights.local_num_experts == local_num_experts
+            assert weights.intermediate_size_per_partition == intermediate_size
+            expected_layout = Fp4BlockScaleMoeRunner.weight_layout(
+                weights.fc1_weight.shape[-1] * 2,
+                intermediate_size,
+                act_type=act_type,
+                with_fc1_bias=weights.fc1_bias is not None,
+                with_fc2_bias=weights.fc2_bias is not None,
+            )
+            assert_trtllm_gen_nvfp4_weights_match_layout(weights, expected_layout)
 
 
 fp4_block_scale_moe_runner = Fp4BlockScaleMoeRunner()
