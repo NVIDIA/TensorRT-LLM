@@ -469,9 +469,13 @@ class PrimsTSFmha(PhasedFmha):
         *,
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
-        favorable, reason = self._is_perf_favorable(forward_args)
-        if not favorable:
-            logger.debug(f"PrimTS FMHA is not performance-favorable: {reason}")
+        # Other paths require explicit enablement because a cold JIT can take minutes.
+        if not self._explicitly_enabled and not (
+            self.attn.is_mla_enable
+            and forward_args.attention_input_type == AttentionInputType.generation_only
+            and get_sm_version() == 107
+        ):
+            logger.debug("This PrimTS path requires TLLM_FMHA_LIBS=+prims_ts.")
             return False
         supported, reason = self._is_supported_with_reason(
             q,
@@ -485,25 +489,6 @@ class PrimsTSFmha(PhasedFmha):
         if not supported:
             logger.debug(f"PrimTS FMHA does not support request: {reason}")
         return supported
-
-    def _is_perf_favorable(self, forward_args: AttentionForwardArgs) -> tuple[bool, str]:
-        """Honor explicit selection; otherwise use the measured MLA generation path."""
-        if self._explicitly_enabled:
-            return True, ""
-        if not self.attn.is_mla_enable:
-            return False, "standard attention is not enabled by the performance policy."
-        if forward_args.attention_input_type != AttentionInputType.generation_only:
-            return False, "only MLA generation is enabled by the performance policy."
-        # On SM100 and SM103, MLA generation is opt-in (TLLM_FMHA_LIBS=+prims_ts):
-        # its decode kernels compile at startup for every new configuration,
-        # which costs minutes on a cold cache (TRTLLM-18200).
-        if get_sm_version() != 107:
-            return (
-                False,
-                "MLA generation is enabled by the performance policy only on SM107; "
-                "set TLLM_FMHA_LIBS=+prims_ts to select it on SM100/SM103.",
-            )
-        return True, ""
 
     def _is_supported_with_reason(
         self,

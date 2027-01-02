@@ -30,8 +30,8 @@ The page table is derived on the device from the attention op's block offsets on
 shared by the layers of a forward (``fmha_step_caches``), and every
 launch reads only fixed-address tensors, so the layer can be captured in a CUDA graph.
 Draft layers (they run on a draft KV-cache manager) are served too unless ``TLLM_FLASH_ATTN4_GENERATION_DRAFT=0``.
-In a mixed context+generation batch the library serves the generation rows while the regular op serves
-the context phase (``CombinedFmha``), so continuous request arrival keeps the generation rows on FA4.
+In a mixed batch, ``CombinedFmha`` can pair FA4 generation with the first preferred context library.
+FA4 is a backup for the entire generation phase when its mean KV length falls below the threshold.
 The kernels are in ``flash_attn4_kernels``, shared with the shared-prefix libraries.
 
 Opt in with ``TLLM_FMHA_LIBS=+flash_attn4_generation``.
@@ -102,14 +102,23 @@ SPLIT_TABLE_CACHE_KEY = f"{LIB_NAME}.split_tables"
 
 MIXED_MIN_KV_ENV = "TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV"
 """Mixed context+generation steps run eagerly, where each FA4 layer call issues several launches
-(RoPE and KV write, page table, FA4) against a single attention-op call. The generation rows of a
-mixed step go to FA4 only when their mean KV length reaches this many tokens (default 2048), so that
-the kernel time FA4 saves outweighs that host cost; 0 always uses FA4."""
+(RoPE and KV write, page table, FA4). FA4 is a backup below this mean generation KV length
+(default 2048 tokens). Set the threshold to 0 to prefer FA4 regardless of length."""
 
 
 @functools.lru_cache(maxsize=4)
 def _mixed_min_kv(value: Optional[str]) -> int:
     return int(value) if value else 2048
+
+
+def _prefer_fa4_generation(metadata: TrtllmAttentionMetadata) -> bool:
+    if metadata.num_contexts == 0 or metadata.num_generations == 0:
+        return True
+    min_kv = _mixed_min_kv(os.environ.get(MIXED_MIN_KV_ENV))
+    if min_kv <= 0:
+        return True
+    total_kv = getattr(metadata, "host_total_kv_lens", None)
+    return total_kv is not None and int(total_kv[1]) >= min_kv * metadata.num_generations
 
 
 def _draft_enabled() -> bool:
@@ -214,9 +223,6 @@ def _split_workspace(
 class FlashAttn4GenerationFmha(PhasedFmha):
     """Generation-phase library on FlashAttention-4; see the module docstring."""
 
-    # Mixed context+generation batches: the thop op serves the context requests through a
-    # context-only call and this library the generation rows (``CombinedFmha``).
-    pairs_with_whole_batch_context = True
     requires_uniform_generation_rows = True
 
     def __init__(self, attn: "TrtllmAttention"):
@@ -334,14 +340,23 @@ class FlashAttn4GenerationFmha(PhasedFmha):
                 return False
         return True
 
-    def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        min_kv = _mixed_min_kv(os.environ.get(MIXED_MIN_KV_ENV))
-        if min_kv <= 0:
+    @classmethod
+    def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> bool:
+        return _prefer_fa4_generation(metadata)
+
+    def _is_perf_favorable(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        if forward_args.attention_input_type != AttentionInputType.mixed:
             return True
-        total_kv = getattr(metadata, "host_total_kv_lens", None)
-        if total_kv is None or metadata.num_generations <= 0:
-            return False
-        return int(total_kv[1]) >= min_kv * metadata.num_generations
+        return _prefer_fa4_generation(metadata)
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         manager = metadata.kv_cache_manager

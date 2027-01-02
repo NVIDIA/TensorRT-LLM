@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +21,7 @@ import bisect
 import functools
 import inspect
 import os
+from collections.abc import Iterator
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple, Sequence
@@ -39,7 +40,7 @@ from tensorrt_llm.logger import logger
 from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase
-from .phased import PhasedFmha
+from .phased import PhasedFmha, active_phases
 from .registry import get_enabled_fmha_lib_classes
 
 if TYPE_CHECKING:
@@ -125,17 +126,6 @@ _FMHA_CACHE_SEQ_LEN_Q_GRID: tuple[int, ...] = _make_fmha_cache_grid(
 _FMHA_CACHE_SANITY_CHECK_ENV = "TRTLLM_FMHA_CACHE_SANITY_CHECK"
 
 
-def _has_both_phases(metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs) -> bool:
-    return (
-        forward_args.attention_input_type == AttentionInputType.mixed
-        and metadata.num_contexts > 0
-        and metadata.num_generations > 0
-    )
-
-
-_MixedGenerationChoices = tuple[tuple[PhasedFmha, bool], ...]
-
-
 class _ReadOnlyKVCacheInputs(NamedTuple):
     """Input layout and cache availability of a read-only attention request."""
 
@@ -183,12 +173,8 @@ class _FmhaCacheKey(NamedTuple):
     output_sf_dtype: torch.dtype | None
     # The query is the raw projection of a deferred prologue (Fmha.supports_deferred_prologue).
     deferred_prologue: bool
-    # Per-step plan state of the libraries that plan steps (Fmha.selection_cache_key):
-    # such a library supports a batch only as its plan says.
-    library_plans: tuple
-    # Per-step choice of each generation library paired with a whole-batch context library
-    # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
-    mixed_generation_rows: tuple
+    # Library-specific inputs to support and performance decisions.
+    library_keys: tuple
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -377,6 +363,37 @@ def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
     )
 
 
+class _MixedCandidate(NamedTuple):
+    library: Fmha
+    # True means preferred, False means backup, and None excludes this phase from pairs.
+    context: bool | None
+    generation: bool | None
+    whole_score: int | None
+
+
+def _mixed_backups(candidates: list[_MixedCandidate]) -> Iterator[tuple[int, Fmha, Fmha]]:
+    """Yield valid selections in priority order, with the number of preferred phases."""
+    for index, current in enumerate(candidates):
+        # Earlier partners take priority over the current library serving the whole batch.
+        for i in range(index):
+            earlier = candidates[i]
+            if earlier.library is current.library:
+                continue
+            if earlier.context is not None and current.generation is not None:
+                yield earlier.context + current.generation, earlier.library, current.library
+            if current.context is not None and earlier.generation is not None:
+                yield current.context + earlier.generation, current.library, earlier.library
+        if current.whole_score is not None:
+            yield current.whole_score, current.library, current.library
+
+
+def _combine(attn: TrtllmAttention, context: Fmha, generation: Fmha) -> CombinedFmha:
+    assert isinstance(context, PhasedFmha) and isinstance(generation, PhasedFmha)
+    combined = CombinedFmha(attn)
+    combined.set_fmha_impls(context, generation)
+    return combined
+
+
 class FmhaManager:
     """Own the FMHA libraries, dispatch policy, and selection cache for one attention layer."""
 
@@ -410,14 +427,10 @@ class FmhaManager:
         for fmha_cls in candidates:
             if fmha_cls.is_available(attn):
                 self.fmha_libs.append(fmha_cls(attn))
-        # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
-        # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
-        self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
-        self._request_key_libs_src: list[Fmha] | None = None
+        self._key_libs_src: list[Fmha] | None = None
+        self._key_libs: tuple[type[Fmha], ...] = ()
         self._request_key_libs: tuple[Fmha, ...] = ()
-        self._paired_mixed_libs_src: list[Fmha] | None = None
-        self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
@@ -523,9 +536,15 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
-        # Models can replace the library list during setup.
-        if self._request_key_libs_src is not self.fmha_libs:
-            self._request_key_libs_src = self.fmha_libs
+        # Models can replace the library list during setup. Refresh both the classes
+        # that supply step keys and the instances that supply request keys.
+        if self._key_libs_src is not self.fmha_libs:
+            self._key_libs_src = self.fmha_libs
+            self._key_libs = tuple(
+                type(fmha)
+                for fmha in self.fmha_libs
+                if type(fmha).selection_cache_key.__func__ is not Fmha.selection_cache_key.__func__
+            )
             self._request_key_libs = tuple(
                 lib
                 for lib in self.fmha_libs
@@ -555,16 +574,9 @@ class FmhaManager:
             deferred_prologue=(
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
-            library_plans=(
-                tuple(fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs)
-                if self._planning_libs
-                else ()
-            ),
-            mixed_generation_rows=(
-                tuple(
-                    serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
-                )
-                if self._get_paired_mixed_libs()
+            library_keys=(
+                tuple(cls.selection_cache_key(metadata) for cls in self._key_libs)
+                if self._key_libs
                 else ()
             ),
         )
@@ -631,36 +643,38 @@ class FmhaManager:
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> Fmha | None:
-        if attn.is_mla_enable:
-            return self._select_mla(q, k, v, metadata, forward_args)
-        declined = tuple(
-            fmha
-            for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
-            if not serves
-        )
-        return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
+        input_type = forward_args.attention_input_type
+        if attn.is_mla_enable and input_type == AttentionInputType.mixed:
+            return None
+        has_context, has_generation = active_phases(metadata, input_type)
+        if has_context and has_generation:
+            return self._select_mixed(attn, q, k, v, metadata, forward_args)
+        if not has_context and not has_generation:
+            return None
 
-    def _get_paired_mixed_libs(self) -> tuple[PhasedFmha, ...]:
-        if self._paired_mixed_libs_src is not self.fmha_libs:
-            self._paired_mixed_libs_src = self.fmha_libs
-            self._paired_mixed_libs = tuple(
-                fmha
-                for fmha in self.fmha_libs
-                if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
-            )
-        return self._paired_mixed_libs
+        phase = FmhaPhase.CONTEXT if has_context else FmhaPhase.GENERATION
+        backup = None
+        for fmha in self.fmha_libs:
+            requested = phase if isinstance(fmha, PhasedFmha) else None
+            # MLA supplies a compacted phase. Other calls can also use the whole-request interface.
+            if attn.is_mla_enable:
+                supported = fmha.is_supported(q, k, v, metadata, forward_args, phase=requested)
+            else:
+                supported = fmha.is_supported(q, k, v, metadata, forward_args)
+                if not supported and requested is not None:
+                    supported = fmha.is_supported(q, k, v, metadata, forward_args, phase=requested)
+            if not supported:
+                continue
+            if fmha.is_perf_favorable(q, k, v, metadata, forward_args, phase=requested):
+                return fmha
+            if backup is None:
+                backup = fmha
+                logger.debug(f"Keeping {type(fmha).__name__} as the {phase.value} backup.")
+        if backup is not None:
+            logger.debug(f"Selected {type(backup).__name__} as the {phase.value} backup.")
+        return backup
 
-    def _mixed_generation_choices(
-        self, metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs
-    ) -> _MixedGenerationChoices:
-        """Each library paired with a whole-batch context library and whether it serves the
-        generation rows of this batch with both phases (``serves_mixed_generation_rows``)."""
-        paired = self._get_paired_mixed_libs()
-        if not paired or not _has_both_phases(metadata, forward_args):
-            return ()
-        return tuple((fmha, fmha.serves_mixed_generation_rows(metadata)) for fmha in paired)
-
-    def _select_non_mla(
+    def _select_mixed(
         self,
         attn: TrtllmAttention,
         q: torch.Tensor,
@@ -668,126 +682,86 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        declined_generation: tuple[PhasedFmha, ...] = (),
     ) -> Fmha | None:
-        has_context = metadata.num_contexts > 0
-        has_generation = metadata.num_generations > 0
-        if not has_context and not has_generation:
-            return None
+        """Return the first fully preferred selection. Compare backups only if none exists."""
+        preferred_context: _MixedCandidate | None = None
+        preferred_generation: _MixedCandidate | None = None
+        candidates: list[_MixedCandidate] = []
 
-        context_fmha = None
-        generation_fmha = None
-        # A library declining this step's generation rows serves them only if no other one does.
-        declined_fmha = None
-        for fmha in self.fmha_libs:
-            if fmha.is_supported(q, k, v, metadata, forward_args):
-                # A higher-priority phased library that opted in already took the
-                # generation rows of this mixed batch: let this library serve only the
-                # context requests rather than the whole batch.
-                if (
-                    context_fmha is None
-                    and generation_fmha is not None
-                    and generation_fmha.pairs_with_whole_batch_context
-                    and forward_args.attention_input_type == AttentionInputType.mixed
-                    and generation_fmha is not fmha
-                    and self._serves_context_phase(fmha, q, k, v, metadata, forward_args)
-                ):
-                    combined_fmha = CombinedFmha(attn)
-                    combined_fmha.set_fmha_impls(fmha, generation_fmha)
-                    return combined_fmha
-                return fmha
+        # Score each phase once per library. Check standalone support separately.
+        preferences: dict[FmhaPhase, bool] = {}
 
-            if not isinstance(fmha, PhasedFmha):
-                continue
-
-            if has_context and context_fmha is None:
-                if fmha.is_supported(
-                    q,
-                    k,
-                    v,
-                    metadata,
-                    forward_args,
-                    phase=FmhaPhase.CONTEXT,
-                ):
-                    context_fmha = fmha
-            if has_generation and generation_fmha is None:
-                if fmha.is_supported(
-                    q,
-                    k,
-                    v,
-                    metadata,
-                    forward_args,
-                    phase=FmhaPhase.GENERATION,
-                ):
-                    if fmha not in declined_generation:
-                        generation_fmha = fmha
-                    elif declined_fmha is None:
-                        declined_fmha = fmha
-
-            if has_context and context_fmha is None:
-                continue
-            if has_generation and generation_fmha is None:
-                continue
-            if context_fmha is None:
-                return generation_fmha
-            if generation_fmha is None:
-                return context_fmha
-            if context_fmha is generation_fmha:
-                continue
-
-            combined_fmha = CombinedFmha(attn)
-            combined_fmha.set_fmha_impls(context_fmha, generation_fmha)
-            return combined_fmha
-        if context_fmha is not None and declined_fmha is not None:
-            combined_fmha = CombinedFmha(attn)
-            combined_fmha.set_fmha_impls(context_fmha, declined_fmha)
-            return combined_fmha
-        return None
-
-    @staticmethod
-    def _serves_context_phase(
-        fmha: Fmha,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> bool:
-        """Whether ``fmha``, which supports a whole mixed batch, can serve its context phase alone."""
-        return isinstance(fmha, PhasedFmha) and fmha.is_supported(
-            q, k, v, metadata, forward_args, phase=FmhaPhase.CONTEXT
-        )
-
-    def _select_mla(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> Fmha | None:
-        if forward_args.attention_input_type == AttentionInputType.context_only:
-            phase = FmhaPhase.CONTEXT
-        elif forward_args.attention_input_type == AttentionInputType.generation_only:
-            phase = FmhaPhase.GENERATION
-        else:
-            return None
-
-        for fmha in self.fmha_libs:
-            if isinstance(fmha, PhasedFmha):
-                supported = fmha.is_supported(
-                    q,
-                    k,
-                    v,
-                    metadata,
-                    forward_args,
-                    phase=phase,
+        def preference(lib: PhasedFmha, phase: FmhaPhase) -> bool:
+            if phase not in preferences:
+                preferences[phase] = lib.is_perf_favorable(
+                    q, k, v, metadata, forward_args, phase=phase
                 )
-            else:
-                supported = fmha.is_supported(q, k, v, metadata, forward_args)
-            if supported:
-                return fmha
-        return None
+            return preferences[phase]
+
+        def standalone_preference(lib: PhasedFmha, phase: FmhaPhase) -> bool | None:
+            if not lib.is_supported(q, k, v, metadata, forward_args, phase=phase):
+                return None
+            preferred = preference(lib, phase)
+            if not preferred:
+                logger.debug(f"{type(lib).__name__} is a backup for mixed-batch {phase.value}.")
+            return preferred
+
+        for fmha in self.fmha_libs:
+            preferences.clear()
+            # Try to pair with an earlier preferred provider before checking the whole batch.
+            context = generation = None
+            if isinstance(fmha, PhasedFmha):
+                if preferred_context is not None:
+                    generation = standalone_preference(fmha, FmhaPhase.GENERATION)
+                    if generation and preferred_context.library is not fmha:
+                        return _combine(attn, preferred_context.library, fmha)
+                if preferred_generation is not None:
+                    context = standalone_preference(fmha, FmhaPhase.CONTEXT)
+                    if context and preferred_generation.library is not fmha:
+                        return _combine(attn, fmha, preferred_generation.library)
+
+            whole_score = None
+            if fmha.is_supported(q, k, v, metadata, forward_args):
+                if isinstance(fmha, PhasedFmha):
+                    whole_score = preference(fmha, FmhaPhase.CONTEXT) + preference(
+                        fmha, FmhaPhase.GENERATION
+                    )
+                else:
+                    whole_score = (
+                        2 if fmha.is_perf_favorable(q, k, v, metadata, forward_args) else 0
+                    )
+                if whole_score == 2:
+                    return fmha
+
+            if isinstance(fmha, PhasedFmha):
+                # We only need another provider for a preferred phase if the first
+                # provider can also serve the opposite phase in a pair.
+                if preferred_generation is None and (
+                    preferred_context is None or preferred_context.generation is not None
+                ):
+                    context = standalone_preference(fmha, FmhaPhase.CONTEXT)
+                if preferred_context is None and (
+                    preferred_generation is None or preferred_generation.context is not None
+                ):
+                    generation = standalone_preference(fmha, FmhaPhase.GENERATION)
+
+            if context is None and generation is None and whole_score is None:
+                continue
+            candidate = _MixedCandidate(fmha, context, generation, whole_score)
+            candidates.append(candidate)
+            if context and preferred_context is None:
+                preferred_context = candidate
+            if generation and preferred_generation is None:
+                preferred_generation = candidate
+
+        best = max(_mixed_backups(candidates), key=lambda choice: choice[0], default=None)
+        if best is None:
+            return None
+        _, ctx, gen = best
+        backup = ctx if ctx is gen else _combine(attn, ctx, gen)
+        if logger.is_debug_enabled():
+            logger.debug(f"Selected mixed-batch backup {_describe_fmha_cache_value(backup)}.")
+        return backup
 
 
 __all__ = ["FmhaManager", "generation_selection_cell"]

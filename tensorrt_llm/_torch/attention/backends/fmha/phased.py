@@ -240,26 +240,25 @@ def _kv_rows(t: torch.Tensor, num_ctx_tokens: int, kv_row_total: int | None) -> 
     return _leading_rows(t, num_ctx_tokens)
 
 
+def active_phases(
+    metadata: "TrtllmAttentionMetadata", input_type: AttentionInputType
+) -> tuple[bool, bool]:
+    """Return the context and generation phases present in the input tensor."""
+    return (
+        metadata.num_contexts > 0 and input_type != AttentionInputType.generation_only,
+        metadata.num_generations > 0 and input_type != AttentionInputType.context_only,
+    )
+
+
 class PhasedFmha(Fmha):
     """FMHA helper for paged-KV libraries that split work by request phase."""
 
     REQUIRES_PAGED_KV = True
     # Required by backends that construct tensor views over the KV pool.
     NEEDS_BLOCK_EXTENT = True
-    # Whether the manager may serve the generation rows of a mixed batch with this
-    # library while a phased library that supports the whole batch (e.g. the thop op)
-    # serves the context requests; see ``FmhaManager._select_non_mla``. Opt-in per
-    # library so that the selection of every other library is unchanged.
-    pairs_with_whole_batch_context: ClassVar[bool] = False
-    # Whether the library serves only generation rows that all carry the same number of query
-    # tokens; FmhaManager then keys its selection cache on that (``generation_rows_uniform``).
+    # Set this flag when generation requires the same query length for each row.
+    # The manager then includes row uniformity in the selection cache key.
     requires_uniform_generation_rows: ClassVar[bool] = False
-
-    def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        """Per-step choice of a library paired with a whole-batch context library: whether it
-        should serve this mixed batch's generation rows. FmhaManager selects and keys its cache
-        on it; host-side only, called on every layer of a mixed step."""
-        return True
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
@@ -608,13 +607,8 @@ class PhasedFmha(Fmha):
         attention_input_type = forward_args.attention_input_type
         is_gen_only = attention_input_type == AttentionInputType.generation_only
 
-        num_contexts = metadata.num_contexts
         num_ctx_tokens = metadata.num_ctx_tokens
-        num_generations = metadata.num_generations
-        has_context = num_contexts > 0 and not is_gen_only
-        has_generation = (
-            num_generations > 0 and attention_input_type != AttentionInputType.context_only
-        )
+        has_context, has_generation = active_phases(metadata, attention_input_type)
         fused_epilogue = forward_args.enable_dsv4_epilogue_fusion
         if fused_epilogue and has_context and has_generation:
             raise ValueError("DSv4 fused epilogue requires separate context and generation calls.")

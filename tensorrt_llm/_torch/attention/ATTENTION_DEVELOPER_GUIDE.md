@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Attention Developer Guide
@@ -714,8 +714,8 @@ the six native libraries in their default relative order in both
 `fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
 six members.
 
-The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
-default performance policy considers only supported MLA generation on SM107.
+The default candidate list places dense PrimTS ahead of CuTe DSL MLA.
+By default, dense PrimTS accepts only supported MLA generation on SM107.
 
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
 because compiling decode kernels for a new configuration can take minutes on a
@@ -731,9 +731,16 @@ cache arena (§3.2.5).
 
 ##### 3.2.2.2 Library contract
 
-Each FMHA library exposes `is_available()`
-for module/static environment checks and `is_supported()` for per-forward
-request checks. Create a new `AttentionForwardArgs` for each backend call.
+Each FMHA library exposes three checks.
+
+- `is_available()` checks the layer and its static environment.
+- `is_supported()` checks whether the library can run this request or phase.
+  Keep correctness requirements and mandatory opt-ins here.
+- `is_perf_favorable()` sets the preference for a supported request or phase.
+  The manager keeps the first supported library as a backup until it finds
+  a preferred library. A library that fails the support check cannot serve as a backup.
+
+Create a new `AttentionForwardArgs` for each backend call.
 Its default factory creates a separate `SparseRuntimeParams` for that call.
 If you supply `sparse_runtime_params`, give each call its own instance.
 The backend can update both objects in place, even if the call fails.
@@ -777,24 +784,23 @@ selects without the stage, so no step compiles with NVRTC.
 `trtllm::fmha_paged_context_fp8` runs the same staged kernels standalone and
 returns `False` without launching when the selected config has no cubin.
 
-`Fmha` owns both entry points. Libraries declare shared capabilities through
-class attributes, such as `supports_skip_correction`, `supports_block_sparse_inputs`,
-`supports_fp4_mla` and `supports_deferred_prologue`, and override only
-`_is_available()` and `_is_supported()` for implementation-specific checks.
-`is_available()` rejects unsupported static capabilities before calling
-`_is_available()`. `is_supported()` provides the same boundary for shared
-request capability checks and delegates all inputs, including `phase`, to
-`_is_supported()`. Both hooks default to `True` when no additional restriction
-is needed. Parent-hook delegation must use `super()._is_available()` or
-`super()._is_supported()` to avoid re-entering the public wrapper.
+Libraries declare shared capabilities through class attributes such as
+`supports_skip_correction`, `supports_block_sparse_inputs`, `supports_fp4_mla`
+and `supports_deferred_prologue`. The public wrappers in `Fmha` apply common
+checks and call the corresponding hooks. Override `_is_available()`,
+`_is_supported()` and `_is_perf_favorable()` for library-specific decisions.
+All three hooks default to `True`. To reuse a parent hook, call it through
+`super()` to avoid re-entering the public wrapper.
 
-Availability requirements must be finalized before manager construction and
-remain invariant for its lifetime. Request-varying capability requirements
-must be represented in `FmhaManager._make_cache_key`, because a cache hit
-reuses the selected library without rechecking support.
-Override `Fmha.request_selection_key(q, k, v, metadata, forward_args)` for
-request properties that the shared key and per-step plan do not cover.
-The manager collects keys only from candidate libraries that override the hook.
+Availability must remain constant throughout the lifetime of the manager.
+The selection cache key must distinguish all changes to support or preference.
+Size-based checks must give the same result throughout each cache grid cell.
+Add a grid boundary wherever a support or preference decision changes.
+On a cache hit, the manager reuses the selected library without repeating either check.
+
+Use the class method `selection_cache_key(metadata)` for extra step state.
+Override the instance method `request_selection_key(q, k, v, metadata, forward_args)`
+for additional request properties. The manager calls only the hooks that a library overrides.
 Return immutable host values. Do not retain tensors or synchronize the device.
 Keep the key next to the support checks. Separate requests that can select
 different fallback libraries, even if your library declines both.
@@ -815,23 +821,29 @@ paged-context kernel serves the call instead of corrupting the cached prefix.
 
 ##### 3.2.2.3 Mixed batches and phased libraries
 
-For mixed non-MLA batches, the manager checks each active phase
-independently with `is_supported(..., phase=...)`; a phased library accepts only
-phases backed by its corresponding `run_*()` entry point.
+For mixed non-MLA batches, the manager checks libraries in priority order.
+A valid selection uses one library that supports the whole batch or two
+distinct libraries that each support their assigned phase.
+`CombinedFmha` runs the second kind of selection.
 
-A phased generation library may serve the generation rows of a mixed batch
-while a phased library that supports the whole batch (a native library such
-as `trtllm_gen`) serves its context phase. The generation library opts in with
-`pairs_with_whole_batch_context`; the manager then pairs the two in a
-`CombinedFmha`. In a batch with both phases, the manager selects such a library
-for the generation phase only on the steps `serves_mixed_generation_rows(metadata)`
-accepts, and keys its selection cache on that choice. On other steps a library
-that supports the whole batch, or another library serving the generation phase,
-takes the generation rows; the paired library keeps them only when none does. A
-library that serves only
-generation rows with the same number of query tokens sets
-`requires_uniform_generation_rows`; the manager then keys selection on
-`generation_rows_uniform`.
+The manager prefers the selection with the fewest phases that need a backup.
+It stops as soon as both phases have preferred providers.
+If a library accepts each phase but rejects the whole batch, it can still
+pair with a different library in either order.
+
+For equal preferences, the first complete selection in priority order wins.
+If one library completes several selections, the manager prefers the earliest
+partner. A whole-batch library that cannot serve the remaining phase alone
+can still run both phases.
+
+Use `_is_perf_favorable()` to express a performance preference for a phase.
+For example, FlashAttention-4 can serve uniform generation rows in a mixed
+batch. Its hook returns `False` below the configured mean KV length.
+The manager then keeps FlashAttention-4 as a backup for the entire generation phase.
+
+Libraries that require equal query lengths for all generation rows set
+`requires_uniform_generation_rows`. The manager then includes
+`generation_rows_uniform` in the cache key.
 
 Use `PhasedFmha` for libraries that implement one or more phase-specific entry
 points. Use `Fmha` directly for libraries that already own the full request
@@ -851,9 +863,9 @@ class hooks of `Fmha` instead of adding calls to the backend or the executor:
   tensors that several layers of one forward share (page tables) belong in
   `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
   library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
-- `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
-  the manager adds it to the selection cache key of the layers that have the
-  library.
+- `selection_cache_key(metadata)` returns any extra step state that affects
+  support or preference. A library can supply this key without implementing
+  `plan_step()`. For example, FlashAttention-4 includes its KV threshold decision.
 - `step_stats(kv_cache_manager)`, `reset_step_stats(kv_cache_manager)` and
   `step_stats_field` let a library keep cumulative per-step counters: the
   executor resets them after warm-up and reports them in the iteration-stats
@@ -906,15 +918,13 @@ The FMHA package is split by role:
   16-byte `assumed_align` for the page table and the KV lengths; slices of
   `kv_cache_block_offsets` or `sequence_lengths` that start past the context
   requests or in a non-first pool can break it, so such slices are copied
-  (`_aligned_kernel_input`) while aligned ones launch in place. It serves
-  mixed context/generation batches, and skips its batch-size performance
-  gate, only on the FP4 MLA 128-token KV pages when no other MLA
-  generation library reads them (`_page_size_exclusive_to_cute_dsl`): the
-  `trtllm_gen` ships TRTLLM-Gen MLA generation cubins for 32-token pages only
-  and serves 128-token pages only when the KV cache manager lists them in
-  `trtllm_gen_extra_tokens_per_block`. Earlier candidates, including PrimTS,
-  have already declined the request when default selection reaches CuTe DSL
-  MLA. Every other page size keeps the default routing.
+  (`_aligned_kernel_input`) while aligned ones launch in place. The kernel must pass
+  `can_implement()` for every selection. Its batch and head-count thresholds
+  express performance preferences. In mixed batches, CuTe DSL normally serves
+  generation as a backup. The manager prefers it for certain Helix configurations
+  and for 128-token FP4 MLA pages that `_page_size_exclusive_to_cute_dsl()`
+  identifies as exclusive. Native `trtllm_gen` ships precompiled MLA generation
+  kernels for 32-token pages. It can also generate kernels through NVRTC.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
   PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
   it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`

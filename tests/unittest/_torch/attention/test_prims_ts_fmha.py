@@ -890,7 +890,7 @@ def test_phase_support_check_preserves_whole_request_semantics(phase: FmhaPhase)
         ("prims_ts,fallback", 107, True, AttentionInputType.generation_only, False, False),
     ],
 )
-def test_is_supported_applies_perf_policy_and_forwards_phase(
+def test_is_supported_requires_opt_in_and_forwards_phase(
     monkeypatch: pytest.MonkeyPatch,
     selection: str | None,
     sm: int,

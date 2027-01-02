@@ -111,8 +111,7 @@ class Fmha(ABC):
 
     @classmethod
     def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> Hashable:
-        """Per-step plan state ``is_supported`` depends on beyond the batch shape; part of the
-        FMHA selection cache key of a layer that has the library (``FmhaManager``)."""
+        """Return step state that changes support or preference beyond the shared cache key."""
         return None
 
     def request_selection_key(
@@ -232,6 +231,42 @@ class Fmha(ABC):
         Delegate to ``super()._is_supported(...)`` to reuse a parent hook;
         calling ``is_supported`` here would re-enter the shared wrapper.
         """
+        return True
+
+    @final
+    def is_perf_favorable(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        """Return whether to prefer this library for a supported request or phase.
+
+        A False result keeps this library as a backup. When a phased library
+        supports a whole mixed batch, the manager scores both phases of that
+        batch. The library need not support either phase alone. To pair two
+        libraries, the manager checks standalone support for each assigned phase.
+        The selection cache key must cover all inputs that can change this decision.
+        A size-based preference must stay constant within each cache grid cell.
+        Add a grid boundary wherever the preference changes.
+        """
+        return self._is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
+
+    def _is_perf_favorable(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        """Return False to keep this supported library as a backup."""
         return True
 
     @abstractmethod
