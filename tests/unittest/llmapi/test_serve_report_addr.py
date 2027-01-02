@@ -183,7 +183,7 @@ def test_launch_server_rejects_multiple_frontends(port: int, report_addr: Option
 def test_launch_server_requires_a_way_to_learn_the_port() -> None:
     """Port 0 with neither service discovery nor --report_addr is unusable."""
     llm_args = {"backend": "pytorch", "model": "dummy"}
-    with pytest.raises(AssertionError, match="Port must be specified"):
+    with pytest.raises(ValueError, match="Port must be a positive integer"):
         launch_server("localhost", 0, llm_args)
 
 
