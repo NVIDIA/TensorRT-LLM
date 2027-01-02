@@ -1490,7 +1490,9 @@ def test_metadata_v2_indexer_caches_follow_owner_plans(monkeypatch: pytest.Monke
 
     def schedule() -> torch.Tensor:
         group = owner.csa2_indexer_groups[0][0]
-        result = indexer._packed_group_schedule(root, 0, group, visible, starts, visible, 32)
+        result = indexer._packed_group_schedule(
+            root, 0, group, visible, starts, visible, 32, tile_start=group.lo
+        )
         assert result is not None
         return result
 
@@ -1608,6 +1610,95 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
             expected = run()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    # Each local scoring tile needs its own row bounds. Reuse both schedules across layers.
+    group = metadata.csa2_indexer_groups[0][0]
+    group.fallback_rows = 320
+    metadata._csa2_packed_group_schedules = None
+    built.clear()
+    with monkeypatch.context() as context:
+        context.setattr(csa2_indexer, "get_mqa_logits_metadata", counted)
+        tiled = run()
+        again = run()
+    assert built == [(group.keys, 32)] * 2
+    torch.testing.assert_close(tiled, grid_stride, atol=0, rtol=0)
+    torch.testing.assert_close(again, grid_stride, atol=0, rtol=0)
+
+    # Score mixed-width requests with explicit wide and narrow score_tiles.
+    mixed_lengths, mixed_prefixes = [4, 60], [40_000, 1_000]
+    mixed_pages = [
+        -(-(prefix + length) // (page * ratio))
+        for prefix, length in zip(mixed_prefixes, mixed_lengths)
+    ]
+    mixed_firsts = [sum(mixed_pages[:i]) for i in range(len(mixed_pages))]
+    mixed_total = sum(mixed_lengths)
+    mixed_metadata = CSA2TrtllmMetadata(max_num_requests=2, max_num_tokens=mixed_total)
+    mixed_metadata.kv_cache_manager = manager
+    mixed_metadata.mapping = Mapping()
+    mixed_metadata.csa2_kv_sources = {0: 0}
+    mixed_metadata.csa2_num_context_requests = 2
+    mixed_ends = torch.tensor(mixed_lengths).cumsum(0).tolist()
+    mixed_metadata.csa2_request_query_ranges = list(zip([0, *mixed_ends[:-1]], mixed_ends))
+    mixed_metadata.csa2_request_start_positions = mixed_prefixes
+    mixed_metadata.csa2_request_lengths = mixed_lengths
+    mixed_metadata.csa2_global_max_positions = {0: max(mixed_pages) * page}
+    mixed_metadata.csa2_global_page_sizes = {0: page}
+    mixed_table = torch.full((2, max(mixed_pages)), -1, device="cuda", dtype=torch.int32)
+    for request, (first, count) in enumerate(zip(mixed_firsts, mixed_pages)):
+        mixed_table[request, :count] = torch.arange(first, first + count, device="cuda")
+    mixed_metadata.csa2_global_page_tables = {0: mixed_table}
+    mixed_requests = torch.repeat_interleave(
+        torch.arange(2, device="cuda"), torch.tensor(mixed_lengths, device="cuda")
+    )
+    mixed_offsets = torch.cat([torch.arange(n, device="cuda") for n in mixed_lengths])
+    mixed_metadata.csa2_visible_lengths = {
+        0: (torch.tensor(mixed_prefixes, device="cuda")[mixed_requests] + mixed_offsets + 1)
+        // ratio
+    }
+    mixed_metadata.csa2_token_requests = mixed_requests
+    mixed_metadata.indexer_max_chunk_size = 32768
+    mixed_metadata.indexer_q_split_threshold = -1
+    _plan_indexer(mixed_metadata)
+    assert len(mixed_metadata.csa2_indexer_groups[0]) == 1
+    mixed_state = CSA2ForwardState(
+        metadata=mixed_metadata,
+        swa_kv=torch.zeros(mixed_total, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q[:mixed_total],
+        index_weights=weights[:mixed_total],
+    )
+
+    def run_mixed():
+        mixed_metadata.csa2_indices = {}
+        mixed_metadata.csa2_candidates = {}
+        mixed_metadata.csa2_candidate_blocks = {}
+        mixed_metadata.csa2_candidate_counts = {}
+        return indexer(mixed_state, 0, mixed_total).clone()
+
+    untiled = run_mixed()
+    wide_width = (mixed_prefixes[0] + mixed_lengths[0]) // ratio
+    narrow_width = (mixed_prefixes[1] + mixed_lengths[1]) // ratio
+    mixed_group = mixed_metadata.csa2_indexer_groups[0][0]
+    assert mixed_group.width == wide_width
+    mixed_group.score_tiles = [(0, 8, wide_width), (8, mixed_total, narrow_width)]
+    mixed_metadata._csa2_packed_group_schedules = None
+    seen_widths = []
+    call_mqa = CSA2Indexer._call_mqa_logits
+
+    def record_mqa(self, *args, **kwargs):
+        seen_widths.append(kwargs["max_seqlen_k"])
+        return call_mqa(self, *args, **kwargs)
+
+    built.clear()
+    with monkeypatch.context() as context:
+        context.setattr(csa2_indexer, "get_mqa_logits_metadata", counted)
+        context.setattr(CSA2Indexer, "_call_mqa_logits", record_mqa)
+        score_tiled = run_mixed()
+        score_tiled_again = run_mixed()
+    expected_widths = [-(-wide_width // 8) * 8, -(-narrow_width // 8) * 8]
+    assert seen_widths == expected_widths * 2
+    assert built == [(mixed_group.keys, 32)] * 2
+    torch.testing.assert_close(score_tiled, untiled, atol=0, rtol=0)
+    torch.testing.assert_close(score_tiled_again, untiled, atol=0, rtol=0)
+
 
 def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
@@ -1662,6 +1753,65 @@ def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
         index_weights=torch.full((1, heads), 1.0 / heads, device="cuda"),
     )
     return layout, manager, metadata, state
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_packed_prefill_direct_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the two contributions to an equal TP gather and check the output slice."""
+    from types import SimpleNamespace
+
+    if not _sparse_kernels_available():
+        pytest.skip("Packed FP4 prefill MQA requires SM100-family DeepGEMM")
+    torch.manual_seed(4311)
+    # Exceed Top-K so the all-visible shortcut cannot bypass the gather.
+    count, prefix = 4, 180
+    layout, _, metadata, state = _single_request_state(heads=32, max_num_tokens=count)
+    keys = torch.randn(512, 128, device="cuda", dtype=torch.bfloat16)
+    metadata.kv_cache_manager = _StridedOwner(layout, pack_rows(keys, "index"))
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_query_ranges = [(0, count)]
+    metadata.csa2_request_start_positions = [prefix]
+    metadata.csa2_request_lengths = [count]
+    metadata.csa2_visible_lengths = {
+        0: (torch.arange(1, count + 1, device="cuda", dtype=torch.int32) + prefix) // 2
+    }
+    metadata.csa2_token_requests = torch.zeros(count, device="cuda", dtype=torch.int64)
+    state.swa_kv = state.swa_kv.expand(count, -1).contiguous()
+    state.index_q, _, state.index_weights = _projected(count)
+    indexer = CSA2Indexer(layout, 0, 32, 128)
+    _plan_indexer(metadata)
+    expected = indexer(state, 0, count).clone()
+    metadata.indexer_q_split_threshold = 0
+    destinations = []
+
+    def gather(
+        source: torch.Tensor, destination: torch.Tensor, group: list[int], name: str | None
+    ) -> None:
+        assert source.shape == (2, 32)
+        assert destination.shape == expected.shape
+        assert source.data_ptr() != destination[2 * rank :].data_ptr()
+        assert group == [0, 1]
+        destinations.append(destination.data_ptr())
+        destination.copy_(expected)
+        destination[2 * rank : 2 * rank + 2].copy_(source)
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_into_tensor", gather)
+    for rank in range(2):
+        metadata.mapping = SimpleNamespace(
+            tp_size=2,
+            tp_rank=rank,
+            cp_size=1,
+            enable_attention_dp=False,
+            tp_group=[0, 1],
+            tp_group_name="tp",
+        )
+        metadata.csa2_indices = {}
+        _plan_indexer(metadata)
+        actual = indexer(state, 0, count)
+        assert destinations == [actual.data_ptr()]
+        destinations.clear()
+        torch.testing.assert_close(_canonical(actual), _canonical(expected), atol=0, rtol=0)
 
 
 def _assert_state_selection(output, state, owner):
