@@ -111,26 +111,37 @@ class SADraftEnhancer:
             # slice + .contiguous() below compacts memory so the stride
             # matches the kernel expectation.
             gen_accepted = accepted_tokens[num_contexts:, : max_draft_len + 1].contiguous()
+            gen_num_accepted = num_accepted_tokens[num_contexts:]
 
             self._ensure_stream()
             main_stream = torch.cuda.current_stream()
             self._sa_stream.wait_stream(main_stream)
+
+            # The allocator must not reuse the input storage while SA reads it.
+            for tensor in (gen_accepted, gen_num_accepted):
+                if tensor.is_cuda:
+                    tensor.record_stream(self._sa_stream)
 
             with torch.cuda.stream(self._sa_stream):
                 if sa_manager.enable_global_pool:
                     match_len, draft_tokens_sa = sa_manager.extend_global(
                         gen_request_ids,
                         gen_accepted,
-                        num_accepted_tokens[num_contexts:],
+                        gen_num_accepted,
                         max_draft_len,
                     )
                 else:
                     match_len, draft_tokens_sa = sa_manager.extend(
                         gen_request_ids,
                         gen_accepted,
-                        num_accepted_tokens[num_contexts:],
+                        gen_num_accepted,
                         max_draft_len,
                     )
+
+                # Buffer growth can release either side of these asynchronous copies.
+                for tensor in (match_len, draft_tokens_sa, self.sa_match_len, self.sa_draft_tokens):
+                    if tensor.is_cuda:
+                        tensor.record_stream(self._sa_stream)
                 self.sa_match_len[:num_gens].copy_(match_len)
                 self.sa_draft_tokens[:num_gens, :max_draft_len].copy_(draft_tokens_sa)
 
