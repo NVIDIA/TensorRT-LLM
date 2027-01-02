@@ -516,7 +516,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    def size(skip_est: bool):
+    def size(skip_est: bool, *, cache_transceiver_config=None, tokens_per_block: int = 128):
         model_engine = Mock()
         model_engine.model.model_config.attn_backend = "TRTLLM"
         model_engine.model.model_config.is_encoder_decoder = False
@@ -532,17 +532,20 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 kv_connector_manager=None,
                 max_num_tokens=256,
                 max_beam_width=1,
-                tokens_per_block=128,
+                tokens_per_block=tokens_per_block,
                 max_seq_len=4096,
                 max_batch_size=8,
                 kv_cache_config=KvCacheConfig(
                     free_gpu_memory_fraction=0.75, max_gpu_total_bytes=100
                 ),
-                llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=False),
+                llm_args=Mock(
+                    cache_transceiver_config=cache_transceiver_config,
+                    enable_chunked_prefill=False,
+                ),
                 speculative_config=None,
                 sparse_attention_config=None,
                 profiling_stage_data=None,
-                is_disagg=False,
+                is_disagg=cache_transceiver_config is not None,
             )
         creator._skip_est = skip_est
         creator._sparse_attention_config = SimpleNamespace(algorithm="deepseek_v4")
@@ -606,6 +609,867 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     # Without a profiled forward pass the "peak" is only current usage: no plan.
     size(skip_est=True)
     assert startup.render_plan_lines(startup.memory_plan(), device_used=624, kv_capacity=100) == []
+
+    # Profiled sizing already includes the temporary transceiver's bounce arena in
+    # extra_cost, so skip_est=False must NOT double-deduct bounce_reserve.
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    bounce_cfg = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=1,
+    )
+    startup.clear()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+        return_value=23,
+    ) as mock_bounce:
+        size(skip_est=False, cache_transceiver_config=bounce_cfg)
+    mock_bounce.assert_not_called()
+    bounce_plan = startup.memory_plan()
+    assert bounce_plan is not None and bounce_plan.budget is not None
+    assert bounce_plan.budget.before_fraction == detail.before_fraction
+
+    # Unprofiled sizing (skip_est=True) runs before create_kv_cache_transceiver(),
+    # so it must add the bounce reserve to peak_memory passed to _cal_max_memory.
+    seen_peaks: list[int] = []
+    orig_cal_max_memory = KvCacheCreator._cal_max_memory
+
+    def _spy_cal_max_memory(self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes):
+        seen_peaks.append(peak_memory)
+        return orig_cal_max_memory(
+            self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes
+        )
+
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_cal_max_memory),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=0,
+        ),
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg, tokens_per_block=1)
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_cal_max_memory),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=23,
+        ) as mock_unprofiled_bounce,
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg, tokens_per_block=1)
+    mock_unprofiled_bounce.assert_called_once_with(bounce_cfg)
+    assert len(seen_peaks) == 2 and seen_peaks[1] - seen_peaks[0] == 23
+
+    # An optional bounce reserve that would exhaust remaining memory on an unprofiled V2 worker
+    # must be skipped rather than writing max_gpu_total_bytes <= 0 (V2's "unset" sentinel, which
+    # would let a larger max_tokens quota bypass the explicit max_gpu_total_bytes cap).
+    exhaust_peaks: list[int] = []
+
+    def _spy_exhaust_peak(self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes):
+        exhaust_peaks.append(peak_memory)
+        return orig_cal_max_memory(
+            self_creator, peak_memory, total_gpu_memory, fraction, allocated_bytes
+        )
+
+    with (
+        patch.object(KvCacheCreator, "_cal_max_memory", _spy_exhaust_peak),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+            return_value=400,
+        ),
+    ):
+        size(skip_est=True, cache_transceiver_config=bounce_cfg, tokens_per_block=1)
+    assert exhaust_peaks == [seen_peaks[0]]
+
+    # Verify the full V2 quota resolution keeps the explicit 1 GiB cap when an unprofiled dense
+    # worker has 2 GiB free, a 2 GiB bounce request, fraction=0.9, and max_tokens pricing to 4 GiB.
+    gib = 1 << 30
+    v2_cfg = KvCacheConfig(
+        free_gpu_memory_fraction=0.9,
+        max_gpu_total_bytes=1 * gib,
+        max_tokens=4096,
+    )
+    model_engine = Mock()
+    model_engine.model.model_config.attn_backend = "TRTLLM"
+    model_engine.model.model_config.is_encoder_decoder = False
+    model_engine.mm_encoder_output_budget_bytes = None
+    model_engine.mm_encoder_cache = None
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dense_creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=v2_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=2048,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dense_creator._skip_est = True
+    util = "tensorrt_llm._torch.pyexecutor._util"
+    with (
+        patch.object(dense_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=17)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(2 * gib, 4 * gib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dense_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dense_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dense_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=2 * gib),
+    ):
+        dense_creator.configure_kv_cache_capacity(None)
+    assert 0 < v2_cfg.max_gpu_total_bytes <= 1 * gib
+    v2_mgr = object.__new__(KVCacheManagerV2)
+    v2_mgr._gpu_quota_for_max_tokens = lambda _tokens, _util: 4 * gib
+    v2_mgr._sync_gpu_quota_across_ranks = lambda quota, _util: quota
+    assert v2_mgr._resolve_gpu_quota_from_config(v2_cfg) <= 1 * gib
+
+    # An optional bounce reserve must never displace the mandatory DeepSeek-V4 indexer workspace:
+    # with 12 GiB free, fraction=0.9, 6 GiB explicit KV cap, max_num_tokens=8192, max_seq_len=131072
+    # (4 GiB real indexer workspace), bounce sizes of 0, 8 GiB, and 12 GiB must all reach a usable
+    # quota within the 6 GiB cap rather than raising ResourceError on the 8 GiB middle case.
+    for bounce_gib in (0, 8, 12):
+        ds_cfg = KvCacheConfig(
+            free_gpu_memory_fraction=0.9,
+            max_gpu_total_bytes=6 * gib,
+        )
+        with patch.object(
+            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+        ):
+            ds_creator = KvCacheCreator(
+                model_engine=model_engine,
+                mapping=Mapping(),
+                net_max_seq_len=131072,
+                kv_connector_manager=None,
+                max_num_tokens=8192,
+                max_beam_width=1,
+                tokens_per_block=64,
+                max_seq_len=131072,
+                max_batch_size=8,
+                kv_cache_config=ds_cfg,
+                llm_args=Mock(
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend="NIXL",
+                        transceiver_runtime="PYTHON",
+                        kv_cache_bounce_size_mb=bounce_gib * 1024,
+                    ),
+                    enable_chunked_prefill=False,
+                    cuda_graph_config=None,
+                ),
+                speculative_config=None,
+                sparse_attention_config=SimpleNamespace(
+                    algorithm="deepseek_v4", get_kv_cache_offload_config=lambda: None
+                ),
+                profiling_stage_data=None,
+                is_disagg=True,
+            )
+        ds_creator._skip_est = True
+        with (
+            patch.object(
+                ds_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=61 * 1152)
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(12 * gib, 16 * gib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(ds_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(ds_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(ds_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=bounce_gib * gib),
+        ):
+            ds_creator.configure_kv_cache_capacity(None)
+        assert ds_cfg.max_gpu_total_bytes == 6 * gib
+
+    # An optional bounce reserve must never push a sparse-offload GEN worker below its
+    # mandatory sparse arena + batch buffer charge: MiniMax-M3 MSA FP8 TP2/PP1 (60 layers:
+    # 3 dense + 57 sparse, 2 local KV heads, 128-token pages, 8 rows, gpu_cache_factor=6)
+    # needs ~5.38 GiB for sparse arenas alone, so bounce=8 GiB (leaving 3.6 GiB out of 12 GiB
+    # at fraction 0.9) must skip bounce and keep the viable 10.8 GiB budget.
+    from tensorrt_llm.llmapi.llm_args import (
+        MiniMaxM3SparseAttentionConfig,
+        SparseKvCacheOffloadConfig,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+
+    m3_sparse_cfg = MiniMaxM3SparseAttentionConfig(
+        implementation="msa",
+        enable_kv_cache_offload=True,
+        kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=6),
+    )
+    m3_engine = Mock()
+    m3_engine.model.model_config.attn_backend = "TRTLLM"
+    m3_engine.model.model_config.is_encoder_decoder = False
+    m3_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=60,
+        num_key_value_heads=4,
+        num_attention_heads=32,
+        hidden_size=4096,
+        head_dim=128,
+        sparse_attention_config={
+            "use_sparse_attention": True,
+            "sparse_attention_freq": [0, 0, 0] + [1] * 57,
+        },
+    )
+    m3_engine.model.model_config.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
+    m3_engine.mm_encoder_output_budget_bytes = None
+    m3_engine.mm_encoder_cache = None
+    m3_mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1)
+    for bounce_gib in (0, 8, 12):
+        m3_cfg = KvCacheConfig(free_gpu_memory_fraction=0.9)
+        with patch.object(
+            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+        ):
+            m3_creator = KvCacheCreator(
+                model_engine=m3_engine,
+                mapping=m3_mapping,
+                net_max_seq_len=8192,
+                kv_connector_manager=None,
+                max_num_tokens=256,
+                max_beam_width=1,
+                tokens_per_block=128,
+                max_seq_len=8192,
+                max_batch_size=8,
+                kv_cache_config=m3_cfg,
+                llm_args=Mock(
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend="NIXL",
+                        transceiver_runtime="PYTHON",
+                        kv_cache_bounce_size_mb=bounce_gib * 1024,
+                    ),
+                    enable_chunked_prefill=False,
+                    cuda_graph_config=None,
+                ),
+                speculative_config=None,
+                sparse_attention_config=m3_sparse_cfg,
+                profiling_stage_data=None,
+                is_disagg=True,
+            )
+        m3_creator._skip_est = True
+        with (
+            patch.object(
+                m3_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=60 * 512)
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(12 * gib, 16 * gib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(m3_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(m3_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(m3_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=bounce_gib * gib),
+        ):
+            m3_creator.configure_kv_cache_capacity(None)
+        assert m3_cfg.max_gpu_total_bytes == int(12 * gib * 0.9)
+
+    # An optional bounce reserve must also respect a separate V2 draft manager's mandatory
+    # one-request allocator quota floor (e.g. standalone DFlash with avg_seq_len and
+    # pool_ratio=None): when no-bounce gives 528 MiB and bounce would leave 16 MiB (< 36 MiB
+    # draft quota), bounce is skipped and the target/draft GPU split succeeds.
+    mib = 1 << 20
+    dflash_cfg = KvCacheConfig(free_gpu_memory_fraction=1.0, avg_seq_len=2048, pool_ratio=None)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dflash_creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=64,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=dflash_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=512,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dflash_creator._skip_est = True
+    target_cost = CacheCost(slope=4096, intercept=0, bytes_per_request=64 * mib)
+    draft_cost = CacheCost(
+        slope=1024,
+        intercept=0,
+        bytes_per_request=16 * mib,
+        quota_per_request=36 * mib,
+    )
+    with (
+        patch.object(dflash_creator, "_should_create_separate_draft_kv_cache", return_value=True),
+        patch.object(
+            dflash_creator,
+            "_get_target_and_draft_cache_costs",
+            return_value=(target_cost, draft_cost),
+        ),
+        patch.object(dflash_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=5120)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(528 * mib, 1024 * mib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dflash_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dflash_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dflash_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+    ):
+        dflash_creator.configure_kv_cache_capacity(None)
+        assert dflash_cfg.max_gpu_total_bytes == 528 * mib
+        self_cfg, draft_cfg = dflash_creator._split_kv_cache_budget_for_draft(
+            "max_gpu_total_bytes", dflash_cfg, None
+        )
+        assert draft_cfg is not None and draft_cfg.max_gpu_total_bytes >= 36 * mib
+        assert self_cfg.max_gpu_total_bytes > 0
+
+    # Residual-enabled NVFP4 DSA sparse offload (61 full indexer layers, 512+64 latent + 64
+    # residual = 320B data + 40B scale per token, 8 batch rows, 128-token pages, top-k 2048,
+    # gpu_cache_factor=2, max_util_for_resume=0.95) needs >718 MiB for sparse arenas + buffers
+    # + dequant scratch, so 2718 MiB free with a 2 GiB bounce (670 MiB remaining) must skip
+    # bounce and keep the 2718 MiB budget.
+    from tensorrt_llm.llmapi.llm_args import (
+        DeepSeekSparseAttentionConfig,
+        DeepSeekV4SparseAttentionConfig,
+    )
+
+    dsa_sparse_cfg = DeepSeekSparseAttentionConfig(
+        index_topk=2048,
+        index_head_dim=128,
+        enable_kv_cache_offload=True,
+        kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=2),
+    )
+    dsa_engine = Mock()
+    dsa_engine.model.model_config.attn_backend = "TRTLLM"
+    dsa_engine.model.model_config.is_encoder_decoder = False
+    dsa_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=61,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    dsa_engine.model.model_config.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    dsa_engine.mm_encoder_output_budget_bytes = None
+    dsa_engine.mm_encoder_cache = None
+    dsa_cfg = KvCacheConfig(free_gpu_memory_fraction=1.0, max_util_for_resume=0.95)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dsa_creator = KvCacheCreator(
+            model_engine=dsa_engine,
+            mapping=Mapping(),
+            net_max_seq_len=8192,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=8192,
+            max_batch_size=8,
+            kv_cache_config=dsa_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=2048,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=dsa_sparse_cfg,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dsa_creator._skip_est = True
+    with patch.dict("os.environ", {"TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION": "1"}):
+        dsa_reserved = dsa_creator._estimate_sparse_offload_reserved_device_bytes()
+        assert dsa_reserved > 718 * mib
+        with (
+            patch.object(
+                dsa_creator,
+                "_get_kv_size_per_token",
+                return_value=CacheCost(slope=61 * (128 + 4)),
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(2718 * mib, 4096 * mib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(dsa_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(dsa_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(dsa_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=2048 * mib),
+        ):
+            dsa_creator.configure_kv_cache_capacity(None)
+    assert dsa_cfg.max_gpu_total_bytes == 2718 * mib
+
+    # Batch page-table width must include generation capacity headroom (+1 token with spec off),
+    # which crosses the 4-page rounding boundary at max_seq_len=4096, tokens_per_block=64 (64 -> 68):
+    # 7 NVFP4 DSA layers (4 full indexers), top-k 64, factor 2, 1024 batch rows need 581,357,636 B
+    # for mandatory offload buffers (including flush ranges), so a 512 MiB bounce leaving
+    # 581,330,534 B must be skipped.
+    dsa_hdr_engine = Mock()
+    dsa_hdr_engine.model.model_config.attn_backend = "TRTLLM"
+    dsa_hdr_engine.model.model_config.is_encoder_decoder = False
+    dsa_hdr_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=7,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    dsa_hdr_engine.model.model_config.quant_config = QuantConfig(
+        kv_cache_quant_algo=QuantAlgo.NVFP4
+    )
+    dsa_hdr_engine.mm_encoder_output_budget_bytes = None
+    dsa_hdr_engine.mm_encoder_cache = None
+    dsa_hdr_cfg = KvCacheConfig(free_gpu_memory_fraction=0.9, max_util_for_resume=0.95)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dsa_hdr_creator = KvCacheCreator(
+            model_engine=dsa_hdr_engine,
+            mapping=Mapping(),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=1024,
+            max_beam_width=1,
+            tokens_per_block=64,
+            max_seq_len=4096,
+            max_batch_size=1024,
+            kv_cache_config=dsa_hdr_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=512,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=DeepSeekSparseAttentionConfig(
+                index_topk=64,
+                index_head_dim=128,
+                enable_kv_cache_offload=True,
+                kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=2),
+            ),
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dsa_hdr_creator._skip_est = True
+    with (
+        patch.dict("os.environ", {"TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION": "1"}),
+        patch(
+            "tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager."
+            "derive_indexer_k_cache_layer_mask",
+            return_value=[True, False, True, False, True, False, True],
+        ),
+        patch.object(dsa_hdr_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=528)),
+        patch.object(torch.cuda, "mem_get_info", return_value=(1128 * mib, 2048 * mib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(dsa_hdr_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(dsa_hdr_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(dsa_hdr_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+    ):
+        assert dsa_hdr_creator._estimate_sparse_offload_reserved_device_bytes() == 581357636
+        dsa_hdr_creator.configure_kv_cache_capacity(None)
+    assert dsa_hdr_cfg.max_gpu_total_bytes == int(1128 * mib * 0.9)
+
+    # Dense V2 GEN worker with disaggregated completion reservation enabled:
+    # 32 layers, 8 KV heads, head_dim=128, BF16, 32-token pages -> 4 MiB/block.
+    # With 522 MiB free, fraction=0.5, bounce=512 MiB (5 MiB remaining = 1 block):
+    # - enable_block_reuse=True requires >= 2 blocks so (cap_blocks - 1) * 32 - 1 > 0 -> skips bounce.
+    # - enable_block_reuse=False requires 1 block (32 - 1 = 31 > 0) -> accepts bounce (5 MiB).
+    dense_engine = Mock()
+    dense_engine.model.runtime_hooks = None
+    dense_engine.model.model_config.attn_backend = "TRTLLM"
+    dense_engine.model.model_config.is_encoder_decoder = False
+    dense_engine.model.model_config.pretrained_config = SimpleNamespace(num_hidden_layers=32)
+    dense_engine.model.model_config.quant_config = QuantConfig()
+    dense_engine.mm_encoder_output_budget_bytes = None
+    dense_engine.mm_encoder_cache = None
+    slope_4mib_page = 32 * 2 * 8 * 128 * 2
+    for enable_reuse, expected_bytes in ((True, int(522 * mib * 0.5)), (False, 5 * mib)):
+        dense_cfg = KvCacheConfig(
+            free_gpu_memory_fraction=0.5,
+            max_util_for_resume=0.95,
+            enable_block_reuse=enable_reuse,
+            host_cache_size=0,
+            pool_ratio=[1.0],
+        )
+        with patch.object(
+            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+        ):
+            dense_creator = KvCacheCreator(
+                model_engine=dense_engine,
+                mapping=Mapping(),
+                net_max_seq_len=4096,
+                kv_connector_manager=None,
+                max_num_tokens=256,
+                max_beam_width=1,
+                tokens_per_block=32,
+                max_seq_len=4096,
+                max_batch_size=8,
+                kv_cache_config=dense_cfg,
+                llm_args=Mock(
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend="NIXL",
+                        transceiver_runtime="PYTHON",
+                        kv_cache_bounce_size_mb=512,
+                    ),
+                    enable_chunked_prefill=False,
+                    cuda_graph_config=None,
+                ),
+                speculative_config=None,
+                sparse_attention_config=None,
+                profiling_stage_data=None,
+                is_disagg=True,
+            )
+        dense_creator._skip_est = True
+        with (
+            patch.dict("os.environ", {"TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION": "1"}),
+            patch.object(
+                dense_creator,
+                "_get_kv_size_per_token",
+                return_value=CacheCost(slope=slope_4mib_page),
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(522 * mib, 1024 * mib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(dense_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(dense_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(dense_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+        ):
+            dense_creator.configure_kv_cache_capacity(None)
+        assert dense_cfg.max_gpu_total_bytes == expected_bytes
+        # Verify the resulting cap satisfies _clamp_max_seq_len_to_completion_pool (> 0 tokens).
+        cap_blocks = dense_cfg.max_gpu_total_bytes // (slope_4mib_page * 32)
+        max_end = (cap_blocks - int(enable_reuse)) * 32 - 1
+        assert max_end > 0
+
+    # Even when the unreserved budget (8 MiB = 2 blocks at 128 MiB * 1/16) is below the
+    # resume-scaled 2-block estimate (8,830,114 B), the guard must NOT fall back to 1 byte and
+    # accept a 4 MiB (1-block) cap that makes (1 - 1) * 32 - 1 <= 0 under completion clamp.
+    tight_clamp_cfg = KvCacheConfig(
+        free_gpu_memory_fraction=1.0 / 16.0,
+        max_util_for_resume=0.95,
+        enable_block_reuse=True,
+        host_cache_size=0,
+        pool_ratio=[1.0],
+    )
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        tight_clamp_creator = KvCacheCreator(
+            model_engine=dense_engine,
+            mapping=Mapping(),
+            net_max_seq_len=4096,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=32,
+            max_seq_len=4096,
+            max_batch_size=8,
+            kv_cache_config=tight_clamp_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=64,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    tight_clamp_creator._skip_est = True
+    with (
+        patch.dict("os.environ", {"TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION": "1"}),
+        patch.object(
+            tight_clamp_creator,
+            "_get_kv_size_per_token",
+            return_value=CacheCost(slope=slope_4mib_page),
+        ),
+        patch.object(torch.cuda, "mem_get_info", return_value=(128 * mib, 1024 * mib)),
+        patch.object(torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}),
+        patch.object(tight_clamp_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+        patch.object(tight_clamp_creator, "_get_penalty_workspace_reserve", return_value=0),
+        patch.object(tight_clamp_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+        patch.object(torch.cuda, "empty_cache"),
+        patch.object(torch.cuda, "reset_peak_memory_stats"),
+        patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+        patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+        patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=64 * mib),
+    ):
+        tight_clamp_creator.configure_kv_cache_capacity(None)
+    assert tight_clamp_cfg.max_gpu_total_bytes == 8 * mib
+    tight_cap_blocks = tight_clamp_cfg.max_gpu_total_bytes // (slope_4mib_page * 32)
+    assert (tight_cap_blocks - 1) * 32 - 1 == 31
+
+    # Explicitly configured GUARANTEED_NO_EVICT applies max_util_for_resume to whole physical slots
+    # (floor(float32(resume_util) * slots) >= 1):
+    # - With resume_util=0.95 and 522 MiB free / fraction 0.5 / 512 MiB bounce, 5 MiB yields 1 slot
+    #   whose ledger capacity is floor(0.95 * 1) = 0 -> must skip bounce (keep 261 MiB -> 61 blocks).
+    # - With resume_util=1.0, 1 slot yields floor(1.0 * 1) = 1 -> accepts bounce (5 MiB -> 1 block).
+    import math
+
+    import numpy as np
+
+    from tensorrt_llm.llmapi.llm_args import (
+        CapacitySchedulerPolicy,
+        NGramDecodingConfig,
+        SchedulerConfig,
+    )
+
+    gne_sched = SchedulerConfig(
+        capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+    )
+    ngram_spec = NGramDecodingConfig(max_draft_len=16, max_matching_ngram_size=2)
+    for enable_adp, spec_cfg, free_mib, bounce_mib, resume_util, expected_bytes in (
+        (False, None, 522, 512, 0.95, int(522 * mib * 0.5)),
+        (False, None, 522, 512, 1.0, 5 * mib),
+        # With attention DP (TP2) and 530 MiB free / fraction 0.5 / 512 MiB bounce, 9 MiB yields
+        # 2 slots -> floor(0.95 * 2) - 1 ADP dummy block = 0 user blocks -> must skip bounce.
+        (True, None, 530, 512, 0.95, int(530 * mib * 0.5)),
+        # Without attention DP or speculation on 530 MiB, 2 slots -> floor(0.95 * 2) = 1 user block.
+        (False, None, 530, 512, 0.95, 9 * mib),
+        # With linear NGram max_draft_len=16 (overlap off) on 530 MiB, 1 prompt + 2 output + 17
+        # step + 16 GEN draft placeholders = 36 tokens -> 2 blocks, so 9 MiB (1 admissible block)
+        # must skip bounce and preserve 265 MiB (62 admissible blocks); with bounce=0 it also fits.
+        (False, ngram_spec, 530, 512, 0.95, int(530 * mib * 0.5)),
+        (False, ngram_spec, 530, 0, 0.95, int(530 * mib * 0.5)),
+    ):
+        gne_cfg = KvCacheConfig(
+            free_gpu_memory_fraction=0.5,
+            max_util_for_resume=resume_util,
+            enable_block_reuse=False,
+            host_cache_size=0,
+            pool_ratio=[1.0],
+        )
+        gne_mapping = (
+            Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=True)
+            if enable_adp
+            else Mapping()
+        )
+        with patch.object(
+            KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+        ):
+            gne_creator = KvCacheCreator(
+                model_engine=dense_engine,
+                mapping=gne_mapping,
+                net_max_seq_len=4096,
+                kv_connector_manager=None,
+                max_num_tokens=256,
+                max_beam_width=1,
+                tokens_per_block=32,
+                max_seq_len=4096,
+                max_batch_size=8,
+                kv_cache_config=gne_cfg,
+                llm_args=Mock(
+                    cache_transceiver_config=CacheTransceiverConfig(
+                        backend="NIXL",
+                        transceiver_runtime="PYTHON",
+                        kv_cache_bounce_size_mb=bounce_mib,
+                    ),
+                    scheduler_config=gne_sched,
+                    disable_overlap_scheduler=True,
+                    enable_chunked_prefill=False,
+                    cuda_graph_config=None,
+                ),
+                speculative_config=spec_cfg,
+                sparse_attention_config=None,
+                profiling_stage_data=None,
+                is_disagg=True,
+            )
+        gne_creator._skip_est = True
+        with (
+            patch.object(
+                gne_creator,
+                "_get_kv_size_per_token",
+                return_value=CacheCost(slope=slope_4mib_page),
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(free_mib * mib, 1024 * mib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(gne_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(gne_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(gne_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=bounce_mib * mib),
+        ):
+            gne_creator.configure_kv_cache_capacity(None)
+        assert gne_cfg.max_gpu_total_bytes == expected_bytes
+
+        # Feed the chosen byte cap through KVCacheManagerV2.validate_completion_capacity for the
+        # minimum real decoding request (prompt=1, output=2 under NGram; prompt=16, output=1 plain).
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+            _get_generation_kv_capacity,
+        )
+
+        slots = gne_cfg.max_gpu_total_bytes // (slope_4mib_page * 32)
+        admissible_blocks = math.floor(float(np.float32(resume_util)) * slots)
+        _, gen_headroom = _get_generation_kv_capacity(spec_cfg, is_draft=False)
+        v2_gne = object.__new__(KVCacheManagerV2)
+        v2_gne._reserves_completion = True
+        v2_gne._reserves_disagg_completion = False
+        v2_gne._completion_capacity = admissible_blocks
+        v2_gne._completion_dummy_ids = set()
+        v2_gne._completion_dummy_limits = {}
+        v2_gne.kv_cache_map = {}
+        v2_gne._ledger_tokens_per_block = 32
+        v2_gne._engine_max_seq_len = 4096
+        v2_gne._generation_kv_capacity_headroom = gen_headroom
+        v2_gne.num_extra_kv_tokens = 0
+        v2_gne._shared_draft_block_width = 0
+        v2_gne._disable_overlap_scheduler = True
+        v2_gne._has_cp_helix = False
+        v2_gne.max_total_draft_tokens = spec_cfg.max_total_draft_tokens if spec_cfg else 0
+        v2_gne._completion_adp_dummy_blocks = (
+            v2_gne._adp_dummy_completion_blocks() if enable_adp else 0
+        )
+        req_prompt = 1 if spec_cfg is not None else 16
+        req_out = 2 if spec_cfg is not None else 1
+        min_real_req = SimpleNamespace(
+            is_dummy=False,
+            is_context_only_request=False,
+            is_generation_only_request=True,
+            prompt_len=req_prompt,
+            orig_prompt_len=req_prompt,
+            max_new_tokens=req_out,
+            request_id=1,
+        )
+        v2_gne.validate_completion_capacity(min_real_req)
+
+    # DeepSeek-V4 NVFP4 sparse offload includes residual dim (64) + dequant scratch buffers.
+    dsv4_sparse_cfg = DeepSeekV4SparseAttentionConfig(
+        index_topk=2048,
+        index_head_dim=128,
+        compress_ratios=[4] * 16,
+        enable_kv_cache_offload=True,
+        kv_cache_offload_config=SparseKvCacheOffloadConfig(gpu_cache_factor=2),
+    )
+    dsv4_engine = Mock()
+    dsv4_engine.model.model_config.attn_backend = "TRTLLM"
+    dsv4_engine.model.model_config.is_encoder_decoder = False
+    dsv4_engine.model.model_config.pretrained_config = SimpleNamespace(
+        num_hidden_layers=16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    dsv4_engine.model.model_config.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    dsv4_engine.mm_encoder_output_budget_bytes = None
+    dsv4_engine.mm_encoder_cache = None
+    dsv4_cfg = KvCacheConfig(free_gpu_memory_fraction=1.0, max_util_for_resume=0.95)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2
+    ):
+        dsv4_creator = KvCacheCreator(
+            model_engine=dsv4_engine,
+            mapping=Mapping(),
+            net_max_seq_len=8192,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=128,
+            max_seq_len=8192,
+            max_batch_size=8,
+            kv_cache_config=dsv4_cfg,
+            llm_args=Mock(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL",
+                    transceiver_runtime="PYTHON",
+                    kv_cache_bounce_size_mb=512,
+                ),
+                enable_chunked_prefill=False,
+                cuda_graph_config=None,
+            ),
+            speculative_config=None,
+            sparse_attention_config=dsv4_sparse_cfg,
+            profiling_stage_data=None,
+            is_disagg=True,
+        )
+    dsv4_creator._skip_est = True
+    with patch.dict("os.environ", {"TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION": "1"}):
+        dsv4_reserved = dsv4_creator._estimate_sparse_offload_reserved_device_bytes()
+        # Two NVFP4 dequant scratch copies alone are 2 * (8 * 2048 + 32) * 576 B (~18 MiB) on top of
+        # the residual-aware arenas; a budget whose post-indexer/post-bounce remainder sits 1 MiB
+        # below dsv4_reserved must skip the 512 MiB bounce and deduct only the mandatory 8 MiB
+        # indexer workspace (256 * 8192 * 4 B).
+        indexer_ws = 256 * 8192 * 4
+        dsv4_free = dsv4_reserved + indexer_ws + 512 * mib - mib
+        with (
+            patch.object(
+                dsv4_creator, "_get_kv_size_per_token", return_value=CacheCost(slope=16 * 32)
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(dsv4_free, dsv4_free + gib)),
+            patch.object(
+                torch.cuda, "memory_stats", return_value={"allocated_bytes.all.current": 0}
+            ),
+            patch.object(dsv4_creator, "_get_multimodal_encoder_memory_reserve", return_value=0),
+            patch.object(dsv4_creator, "_get_penalty_workspace_reserve", return_value=0),
+            patch.object(dsv4_creator, "_get_context_kv_only_drafter_reserve", return_value=0),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "reset_peak_memory_stats"),
+            patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
+            patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+        ):
+            dsv4_creator.configure_kv_cache_capacity(None)
+    assert dsv4_cfg.max_gpu_total_bytes == dsv4_free - indexer_ws
 
 
 @pytest.mark.cpu_only

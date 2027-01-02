@@ -41,6 +41,7 @@ TEST(BounceArena, BaseAndOffsetMapping)
     b::BounceArena arena(kBytes, 0, /*allowFabric=*/false);
     EXPECT_NE(arena.base(), nullptr);
     EXPECT_EQ(arena.bytes(), kBytes);
+    EXPECT_EQ(arena.allocatedBytes(), kBytes);
     EXPECT_EQ(arena.baseAddr(), reinterpret_cast<std::uint64_t>(arena.base()));
     EXPECT_FALSE(arena.isFabric()); // forced off
     // at(offset) is exactly base + offset (what Grant.addr == baseAddr + offset relies on).

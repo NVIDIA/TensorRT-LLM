@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import math
 import os
+import sys
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
@@ -335,6 +336,37 @@ def _validate_recurrent_transfer(manager_cls: type | None, backend: str | None,
     validate = getattr(manager_cls, "validate_recurrent_transfer", None)
     if validate is not None:
         validate(backend, runtime)
+
+
+def get_kv_cache_bounce_reserve_bytes(
+        cache_transceiver_config: Optional[CacheTransceiverConfig]) -> int:
+    """Device bytes to reserve for the C++ NIXL transfer-agent bounce buffer.
+
+    On sizing paths without a profiling run (unprofiled ``configure_kv_cache_capacity``
+    and disaggregated Helix), ``create_kv_cache_transceiver`` allocates the C++
+    ``BounceArena`` and ``ExecPool`` device scratch after KV cache sizing completes,
+    so reserving their footprint keeps ``kv_cache_bounce_size_mb`` from
+    oversubscribing GPU memory. Returns 0 when disagg is disabled, bounce is off,
+    backend/runtime is not ``("NIXL", "PYTHON")``, or the pure-Python transfer agent
+    is selected.
+    """
+    if not is_disagg_enabled(cache_transceiver_config):
+        return 0
+    bounce_mb = cache_transceiver_config.kv_cache_bounce_size_mb
+    if bounce_mb <= 0:
+        return 0
+    backend, runtime = _resolve_disagg_transceiver_route(
+        cache_transceiver_config)
+    if (backend, runtime) != ("NIXL", "PYTHON"):
+        return 0
+    from ..disaggregation.base.agent import use_pure_python_transfer_agent
+
+    if use_pure_python_transfer_agent():
+        return 0
+    from ..disaggregation.nixl.bounce_knobs import estimate_bounce_device_bytes
+
+    return estimate_bounce_device_bytes(
+        bounce_mb, cache_transceiver_config.agent_bounce_params)
 
 
 def _require_python_nixl(model: str,
@@ -1360,6 +1392,7 @@ class KvCacheCreator:
     # Paired-reuse protocol flag. ``build_managers`` resolves it once and hands
     # it to both constructors; the managers must not re-derive it.
     _joint_kv_cache_reuse = False
+    _cache_transceiver_config: Optional[CacheTransceiverConfig] = None
     _gen_preemption_headroom: int = 0
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
@@ -2439,6 +2472,652 @@ class KvCacheCreator:
                 self._kv_cache_config.max_tokens = max_tokens
         return estimating_kv_cache
 
+    def _estimate_sparse_offload_reserved_device_bytes(self) -> int:
+        """Estimate the device bytes sparse KV cache offload reserves before pool sizing.
+
+        Mirrors ``KVCacheManagerV2``'s mandatory sparse-arena and batch-buffer
+        deductions (``_get_sparse_arena_bytes`` + ``_get_sparse_batch_buffer_bytes``)
+        so optional sizing deductions such as the NIXL bounce reserve never push
+        a viable offload worker below the constructor's mandatory floor.
+        """
+        sparse_cfg = getattr(self, "_sparse_attention_config", None)
+        get_offload = getattr(sparse_cfg, "get_kv_cache_offload_config", None)
+        offload_cfg = get_offload() if callable(get_offload) else None
+        if offload_cfg is None or getattr(self, "_model_engine", None) is None:
+            return 0
+        try:
+            model_config = self._model_engine.model.model_config
+            pretrained_config = model_config.pretrained_config
+            text_config = getattr(pretrained_config, "text_config",
+                                  None) or pretrained_config
+            num_hidden_layers = int(text_config.num_hidden_layers)
+            local_layers = (list(self._mapping.pp_layers(num_hidden_layers))
+                            if self._mapping.pp_size > 1 else list(
+                                range(num_hidden_layers)))
+            if not local_layers:
+                return 0
+            tokens_per_block = int(self._tokens_per_block)
+            max_batch_size = int(self._max_batch_size)
+            max_seq_len = int(self._max_seq_len)
+            quant_config = getattr(model_config, "quant_config", None)
+            has_fp8 = bool(quant_config is not None
+                           and quant_config.quant_mode.has_fp8_kv_cache())
+            has_fp4 = bool(quant_config is not None
+                           and quant_config.quant_mode.has_fp4_kv_cache())
+            from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+                AttentionLayerConfig, BufferConfig, DataRole,
+                GpuCacheTierConfig, KVCacheManagerConfig, LayerId,
+                sparse_max_in_flight_units, sparse_resolve_max_cache_entries)
+
+            from .kv_cache.kv_cache_manager_v2 import \
+                _get_generation_kv_capacity
+            from .kv_cache.sparse_offload_memory import (sparse_arena_bytes,
+                                                         sparse_batch_shape,
+                                                         sparse_cache_config)
+
+            algorithm = getattr(sparse_cfg, "algorithm", None)
+            layers: list[AttentionLayerConfig] = []
+            scratch_bytes = 0
+            spec_config = getattr(self, "_speculative_config", None)
+            _, gen_headroom = _get_generation_kv_capacity(
+                spec_config,
+                is_draft=False,
+            )
+            max_blocks_per_seq = (
+                (ceil_div(max_seq_len + gen_headroom, tokens_per_block) + 3) //
+                4 * 4)
+            disable_overlap = bool(
+                getattr(self._llm_args, "disable_overlap_scheduler", False))
+            sparse_max_in_flight_tokens = 1
+            if spec_config is not None:
+                sparse_max_in_flight_tokens = gen_headroom
+                if not disable_overlap:
+                    sparse_max_in_flight_tokens += int(
+                        spec_config.tokens_per_gen_step)
+            sparse_queries_per_request = (1 if spec_config is None else int(
+                spec_config.tokens_per_gen_step))
+            state_copies = (2
+                            if getattr(self, "_enable_cuda_graph", True) else 1)
+
+            if algorithm == "minimax_m3":
+                from ..attention.backends.sparse.minimax_m3.cache_manager import \
+                    default_sparse_layer_ids
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
+
+                sparse_ids = set(
+                    default_sparse_layer_ids(pretrained_config,
+                                             num_hidden_layers))
+                tp = (1 if self._mapping.enable_attention_dp else
+                      self._mapping.tp_size)
+                local_heads = max(1, int(text_config.num_key_value_heads) // tp)
+                head_dim = int(
+                    getattr(
+                        text_config, "head_dim", text_config.hidden_size //
+                        text_config.num_attention_heads))
+                topk_blocks = int(getattr(sparse_cfg, "sparse_topk_blocks", 16))
+                offload_topk = topk_blocks * local_heads
+                sc = sparse_cache_config(
+                    num_selected_units=offload_topk,
+                    unit_tokens=tokens_per_block,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                    max_in_flight_tokens=sparse_max_in_flight_tokens,
+                    include_partial_units=True,
+                )
+                index_dim = int(
+                    getattr(sparse_cfg, "sparse_index_dim", None) or 128)
+                index_elem = (1 if str(
+                    getattr(sparse_cfg, "indexer_kv_dtype", "bf16")) == "fp8"
+                              else 2)
+                index_page = index_dim * index_elem * tokens_per_block
+                elem = 1 if has_fp8 else 2
+                for local_idx, global_layer in enumerate(local_layers):
+                    if global_layer in sparse_ids:
+                        if has_fp4:
+                            data_page = (local_heads * (head_dim // 2) *
+                                         tokens_per_block)
+                            scale_page = (local_heads * (head_dim // 16) *
+                                          tokens_per_block)
+                            bufs = [
+                                BufferConfig(role=DataRole("key"),
+                                             size=data_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("value"),
+                                             size=data_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("key_block_scale"),
+                                             size=scale_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("value_block_scale"),
+                                             size=scale_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("index_key"),
+                                             size=index_page,
+                                             is_sparse=False),
+                            ]
+                        else:
+                            kv_page = (local_heads * head_dim * elem *
+                                       tokens_per_block)
+                            bufs = [
+                                BufferConfig(role=DataRole("key"),
+                                             size=kv_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("value"),
+                                             size=kv_page,
+                                             is_sparse=True,
+                                             sparse_unit_chunks=local_heads),
+                                BufferConfig(role=DataRole("index_key"),
+                                             size=index_page,
+                                             is_sparse=False),
+                            ]
+                        layers.append(
+                            AttentionLayerConfig(
+                                layer_id=LayerId(local_idx),
+                                buffers=bufs,
+                                sliding_window_size=None,
+                                num_sink_tokens=None,
+                                sparse_cache=sc,
+                            ))
+                    else:
+                        dense_elem = 1 if (has_fp8 or has_fp4) else 2
+                        kv_page = (local_heads * head_dim * dense_elem *
+                                   tokens_per_block)
+                        layers.append(
+                            AttentionLayerConfig(
+                                layer_id=LayerId(local_idx),
+                                buffers=[
+                                    BufferConfig(role=DataRole("key"),
+                                                 size=kv_page),
+                                    BufferConfig(role=DataRole("value"),
+                                                 size=kv_page),
+                                ],
+                                sliding_window_size=None,
+                                num_sink_tokens=None,
+                            ))
+                sparse_buf_counts = {4 if has_fp4 else 2}
+                max_in_flight_units = sparse_max_in_flight_units(
+                    sparse_max_in_flight_tokens, tokens_per_block)
+                scratch_bytes = (state_copies * SparseOffloadState.device_bytes(
+                    max_batch_size=max_batch_size,
+                    topk=offload_topk,
+                    max_in_flight_units=max_in_flight_units,
+                    buffer_counts=sparse_buf_counts,
+                    nvfp4_head_dim=None,
+                    queries_per_request=sparse_queries_per_request,
+                    unit_masks=True,
+                ) + state_copies * max_batch_size *
+                                 (offload_topk + 3 + max_blocks_per_seq) *
+                                 torch.int32.itemsize)
+            elif algorithm == "dsa":
+                from ..attention.backends.sparse.dsa.cache_manager import (
+                    DSA_SPARSE_UNIT_TOKENS, NVFP4_MLA_RESIDUAL_LAYOUT,
+                    derive_indexer_k_cache_layer_mask,
+                    get_nvfp4_mla_kv_cache_storage_extra_dim)
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
+
+                rope_head_dim = int(getattr(text_config, "qk_rope_head_dim", 0))
+                head_dim = int(text_config.kv_lora_rank) + rope_head_dim
+                storage_head_dim = head_dim + (
+                    get_nvfp4_mla_kv_cache_storage_extra_dim(
+                        rope_head_dim, NVFP4_MLA_RESIDUAL_LAYOUT)
+                    if has_fp4 else 0)
+                index_topk = int(
+                    getattr(sparse_cfg, "index_topk", 2048) or 2048)
+                index_head_dim = int(
+                    getattr(sparse_cfg, "index_head_dim", 128) or 128)
+                total_dsa_layers = num_hidden_layers
+                dsa_local_layers = list(local_layers)
+                if spec_config is not None and not should_use_separate_draft_kv_cache(
+                        spec_config):
+                    num_spec_layers = int(get_num_spec_layers(spec_config) or 0)
+                    if num_spec_layers > 0:
+                        total_dsa_layers += num_spec_layers
+                        if self._mapping.is_last_pp_rank():
+                            dsa_local_layers.extend(
+                                range(num_hidden_layers, total_dsa_layers))
+                index_mask = derive_indexer_k_cache_layer_mask(
+                    sparse_cfg, pretrained_config, total_dsa_layers)
+                leader = dsa_local_layers[0]
+                leader_of: dict[int, int] = {}
+                for local_idx, layer in enumerate(dsa_local_layers):
+                    if index_mask[layer] or local_idx == 0:
+                        leader = layer
+                    leader_of[layer] = leader
+                counts: dict[int, int] = {}
+                for leader_layer in leader_of.values():
+                    counts[leader_layer] = counts.get(leader_layer, 0) + 1
+                elem = 1 if has_fp8 else 2
+                index_page = ((index_head_dim + 4) * tokens_per_block)
+                for local_idx, layer in enumerate(dsa_local_layers):
+                    ld = leader_of[layer]
+                    sel_id = -(ld + 1) if counts[ld] > 1 else None
+                    sc = sparse_cache_config(
+                        num_selected_units=index_topk,
+                        unit_tokens=DSA_SPARSE_UNIT_TOKENS,
+                        tokens_per_block=tokens_per_block,
+                        max_seq_len=max_seq_len,
+                        gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                        max_in_flight_tokens=sparse_max_in_flight_tokens,
+                        selection_id=sel_id,
+                        queries_per_request=sparse_queries_per_request,
+                        max_resolvable_entries=sparse_resolve_max_cache_entries,
+                    )
+                    if has_fp4:
+                        bufs = [
+                            BufferConfig(role=DataRole("key"),
+                                         size=(storage_head_dim // 2) *
+                                         tokens_per_block,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("key_block_scale"),
+                                         size=(storage_head_dim // 16) *
+                                         tokens_per_block,
+                                         is_sparse=True),
+                        ]
+                    else:
+                        bufs = [
+                            BufferConfig(role=DataRole("key"),
+                                         size=head_dim * elem *
+                                         tokens_per_block,
+                                         is_sparse=True),
+                        ]
+                    if index_mask[layer]:
+                        bufs.append(
+                            BufferConfig(role=DataRole("index_key"),
+                                         size=index_page,
+                                         is_sparse=False))
+                    layers.append(
+                        AttentionLayerConfig(
+                            layer_id=LayerId(local_idx),
+                            buffers=bufs,
+                            sliding_window_size=None,
+                            num_sink_tokens=None,
+                            sparse_cache=sc,
+                        ))
+                sparse_buf_counts = {2 if has_fp4 else 1}
+                max_in_flight_units = sparse_max_in_flight_units(
+                    sparse_max_in_flight_tokens, DSA_SPARSE_UNIT_TOKENS)
+                query_rows = max_batch_size * sparse_queries_per_request
+                scratch_bytes = (state_copies * SparseOffloadState.device_bytes(
+                    max_batch_size=max_batch_size,
+                    topk=index_topk,
+                    max_in_flight_units=max_in_flight_units,
+                    buffer_counts=sparse_buf_counts,
+                    nvfp4_head_dim=(head_dim if has_fp4 else None),
+                    queries_per_request=sparse_queries_per_request,
+                    unit_masks=False,
+                ) + state_copies * query_rows *
+                                 (3 + index_topk) * torch.int32.itemsize)
+            elif algorithm == "deepseek_v4":
+                from ..attention.backends.sparse.deepseek_v4.cache_manager import (
+                    DEEPSEEK_V4_SPARSE_RATIO, KV_CACHE_COPY_ALIGNMENT,
+                    get_nvfp4_compress_residual_dim)
+                from ..attention.backends.sparse.deepseek_v4.params import \
+                    is_overlap_compressor
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
+
+                head_dim = int(text_config.kv_lora_rank) + int(
+                    text_config.qk_rope_head_dim)
+                residual_dim = (get_nvfp4_compress_residual_dim()
+                                if has_fp4 else 0)
+                storage_head_dim = head_dim + residual_dim
+                index_topk = int(
+                    getattr(sparse_cfg, "index_topk", 2048) or 2048)
+                compress_ratios = list(
+                    getattr(sparse_cfg, "compress_ratios", ()))
+                max_draft_len = (int(spec_config.max_draft_len)
+                                 if spec_config is not None else 0)
+                swa_window = int(getattr(sparse_cfg, "window_size", 0) or 0)
+                v4_local_layers = list(local_layers)
+                if max_draft_len > 0 and compress_ratios:
+                    compress_ratios = compress_ratios + [compress_ratios[-1]
+                                                         ] * (max_draft_len - 1)
+                if spec_config is not None and not should_use_separate_draft_kv_cache(
+                        spec_config):
+                    num_spec_layers = int(get_num_spec_layers(spec_config) or 0)
+                    if num_spec_layers > 0 and self._mapping.is_last_pp_rank():
+                        v4_local_layers.extend(
+                            range(num_hidden_layers,
+                                  num_hidden_layers + num_spec_layers))
+                sc = sparse_cache_config(
+                    num_selected_units=index_topk,
+                    unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
+                    tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
+                    gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                    max_in_flight_tokens=sparse_max_in_flight_tokens,
+                    queries_per_request=sparse_queries_per_request,
+                    max_resolvable_entries=sparse_resolve_max_cache_entries,
+                )
+                compressed_tokens = tokens_per_block // DEEPSEEK_V4_SPARSE_RATIO
+                elem = 1 if has_fp8 else 2
+                index_dim = int(
+                    getattr(sparse_cfg, "index_head_dim", 128) or 128)
+                index_page = index_dim * compressed_tokens
+                sparse_local_layers = [
+                    layer for layer in v4_local_layers
+                    if (layer < len(compress_ratios)
+                        and compress_ratios[layer] == DEEPSEEK_V4_SPARSE_RATIO)
+                ]
+                nvfp4_padding_pages = 0
+                if has_fp4 and sparse_local_layers:
+                    scale_page_size = compressed_tokens * (storage_head_dim //
+                                                           16)
+                    page_count_alignment = KV_CACHE_COPY_ALIGNMENT // math.gcd(
+                        scale_page_size, KV_CACHE_COPY_ALIGNMENT)
+                    nvfp4_padding_pages = ((-len(sparse_local_layers)) %
+                                           page_count_alignment)
+                next_layer_id = 0
+                for idx_in_sparse, layer in enumerate(sparse_local_layers):
+                    if has_fp4:
+                        data_page = (storage_head_dim // 2) * compressed_tokens
+                        scale_page = (storage_head_dim //
+                                      16) * compressed_tokens
+                        bufs = [
+                            BufferConfig(role=DataRole("compress"),
+                                         size=data_page,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("compress_scale"),
+                                         size=scale_page,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("indexer_compress"),
+                                         size=index_page,
+                                         is_sparse=False),
+                        ]
+                        if (nvfp4_padding_pages and idx_in_sparse
+                                == len(sparse_local_layers) - 1):
+                            for pad_idx in range(nvfp4_padding_pages):
+                                bufs.extend([
+                                    BufferConfig(role=DataRole(
+                                        f"compress_padding_{pad_idx}"),
+                                                 size=data_page,
+                                                 is_sparse=True),
+                                    BufferConfig(role=DataRole(
+                                        f"compress_scale_padding_{pad_idx}"),
+                                                 size=scale_page,
+                                                 is_sparse=True),
+                                ])
+                    else:
+                        bufs = [
+                            BufferConfig(role=DataRole("compress"),
+                                         size=head_dim * elem *
+                                         compressed_tokens,
+                                         is_sparse=True),
+                            BufferConfig(role=DataRole("indexer_compress"),
+                                         size=index_page,
+                                         is_sparse=False),
+                        ]
+                    layers.append(
+                        AttentionLayerConfig(
+                            layer_id=LayerId(next_layer_id),
+                            buffers=bufs,
+                            sliding_window_size=None,
+                            num_sink_tokens=None,
+                            sparse_cache=sc,
+                        ))
+                    next_layer_id += 1
+                if layers:
+                    sparse_buf_counts = {
+                        sum(b.is_sparse for b in layer.buffers)
+                        for layer in layers
+                    }
+                    # Include non-sparse windowed lifecycles (SWA and compressor
+                    # state) so SparseBatchShape counts all Batch page tables
+                    # and flush ranges that the serving manager allocates.
+                    non_sparse_windows: set[int] = set()
+                    for layer in v4_local_layers:
+                        if layer >= len(compress_ratios):
+                            continue
+                        ratio = compress_ratios[layer]
+                        if swa_window > 0:
+                            non_sparse_windows.add(swa_window + max_draft_len)
+                        if ratio == DEEPSEEK_V4_SPARSE_RATIO:
+                            state_factor = (2 if is_overlap_compressor(ratio)
+                                            else 1)
+                            non_sparse_windows.add(state_factor * ratio +
+                                                   max_draft_len)
+                    for window in sorted(non_sparse_windows):
+                        layers.append(
+                            AttentionLayerConfig(
+                                layer_id=LayerId(next_layer_id),
+                                buffers=[
+                                    BufferConfig(role=DataRole("swa"),
+                                                 size=tokens_per_block,
+                                                 is_sparse=False),
+                                ],
+                                sliding_window_size=window,
+                                num_sink_tokens=None,
+                            ))
+                        next_layer_id += 1
+                    max_in_flight_units = sparse_max_in_flight_units(
+                        sparse_max_in_flight_tokens, DEEPSEEK_V4_SPARSE_RATIO)
+                    scratch_bytes = (
+                        state_copies * SparseOffloadState.device_bytes(
+                            max_batch_size=max_batch_size,
+                            topk=index_topk,
+                            max_in_flight_units=max_in_flight_units,
+                            buffer_counts=sparse_buf_counts,
+                            nvfp4_head_dim=(head_dim if has_fp4 else None),
+                            queries_per_request=sparse_queries_per_request,
+                            unit_masks=False,
+                        ))
+            if not layers:
+                return 0
+            provisional = KVCacheManagerConfig(
+                tokens_per_block=tokens_per_block,
+                layers=layers,
+                cache_tiers=[GpuCacheTierConfig(quota=sys.maxsize)],
+            )
+            arena = sparse_arena_bytes(provisional, max_batch_size)
+            batch = sparse_batch_shape(
+                provisional.layers,
+                tokens_per_block=tokens_per_block,
+                max_batch_size=max_batch_size,
+                max_blocks_per_seq=max_blocks_per_seq,
+                max_in_flight_tokens=sparse_max_in_flight_tokens,
+                queries_per_request=sparse_queries_per_request,
+            )
+            return arena + batch.device_bytes + scratch_bytes
+        except Exception:
+            return 0
+
+    def _min_usable_kv_budget_bytes(
+            self, kv_cache_config: Optional[KvCacheConfig] = None) -> int:
+        """Minimum rank-local byte budget that still satisfies downstream KV managers.
+
+        Accounts for:
+        1. Minimum usable physical KV pages (``intercept + min_blocks * page_bytes``,
+           scaled by ``1 / max_util_for_resume``) so V2's cross-rank token-sync
+           never rounds down to a zero-byte quota and the disaggregated completion
+           reservation startup clamp (when enabled) keeps room for at least one
+           admissible request (including block reuse and generation headroom).
+        2. Mandatory sparse KV cache offload arenas and batch buffers deducted
+           before pool sizing in ``KVCacheManagerV2``.
+        3. Mandatory separate-draft GPU split floors (combined fixed intercepts
+           plus ``draft_kv.quota_per_request`` and one target page) when
+           ``_needs_gpu_kv_cache_budget_split`` applies.
+
+        Falls back to 1 byte on lightweight test doubles without a model engine.
+        """
+        if getattr(self, "_model_engine", None) is None:
+            return 1
+        cfg = (kv_cache_config
+               if kv_cache_config is not None else self._kv_cache_config)
+        try:
+            kv_cost = (self._get_kv_size_per_token()
+                       if cfg is self._kv_cache_config else
+                       self._get_kv_size_per_token(cfg))
+        except Exception:
+            return 1
+        tokens_per_block = max(int(getattr(self, "_tokens_per_block", 1) or 1),
+                               1)
+        min_blocks = 1
+        # When disaggregated completion reservation clamps max_seq_len at
+        # startup, _clamp_max_seq_len_to_completion_pool requires
+        # (cap_blocks - int(enable_block_reuse)) * tokens_per_block - headroom > 0.
+        # Under explicit GUARANTEED_NO_EVICT, the completion ledger applies the
+        # resume watermark to whole physical slots: floor(float32(resume_util) * slots) >= 1.
+        guaranteed_no_evict = False
+        try:
+            sched_cfg = getattr(getattr(self, "_llm_args", None),
+                                "scheduler_config", None)
+            if isinstance(sched_cfg, SchedulerConfig):
+                guaranteed_no_evict = _honours_guaranteed_no_evict(sched_cfg)
+        except Exception:
+            guaranteed_no_evict = False
+
+        resume_util = getattr(cfg, "max_util_for_resume", None)
+        if guaranteed_no_evict:
+            # Mirror KVCacheManagerV2's completion ledger requirements:
+            # 1. A minimum real request (prompt_len >= 1, max_new_tokens >= 1;
+            #    >= 2 output tokens when speculative decoding runs a decode step
+            #    on a disaggregated generation worker) plus its generation lead
+            #    (_completion_lead: gen_headroom, +tokens_per_step with overlap,
+            #    +max_total_draft_tokens for generation-only requests).
+            # 2. With attention DP, reserve _adp_dummy_completion_blocks before
+            #    admitting any user request.
+            # 3. Apply max_util_for_resume to whole physical slots so
+            #    floor(float32(resume_util) * slots) - adp_dummy_blocks >= min_req_blocks.
+            min_req_blocks = 1
+            adp_dummy_blocks = 0
+            mapping = getattr(self, "_mapping", None)
+            try:
+                from .kv_cache.kv_cache_manager_v2 import (
+                    _get_generation_kv_capacity, _get_kv_alloc_extra_tokens)
+
+                spec_cfg = getattr(self, "_speculative_config", None)
+                _, gen_headroom = _get_generation_kv_capacity(spec_cfg,
+                                                              is_draft=False)
+                extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg, None)
+                tokens_per_step = gen_headroom - extra_tokens
+                draft_tokens = tokens_per_step - 1
+                has_helix = bool(
+                    getattr(mapping, "has_cp_helix", lambda: False)())
+                cp_size = max(int(getattr(mapping, "cp_size", 1) or 1), 1)
+                ledger_tpb = (tokens_per_block *
+                              cp_size if has_helix else tokens_per_block)
+
+                lead = gen_headroom
+                if tokens_per_step > 1:
+                    if not getattr(self, "_disable_overlap_scheduler", False):
+                        lead += tokens_per_step
+                    if getattr(self, "_is_disagg", False):
+                        max_draft = int(
+                            getattr(spec_cfg, "max_total_draft_tokens", 0) or 0)
+                        lead += max_draft
+                # Smallest decoding request that executes a generation step:
+                # 1 prompt token + 2 output tokens (1 transferred + 1 decoded
+                # on disagg GEN, or 1 prompt + 1 output without speculation).
+                min_end = 3 if (getattr(self, "_is_disagg", False)
+                                and tokens_per_step > 1) else 2
+                min_req_blocks = max(1, ceil_div(min_end + lead, ledger_tpb))
+
+                if getattr(mapping, "enable_attention_dp", False):
+                    prompt_tokens = max(1 + draft_tokens, 2 if has_helix else 0)
+                    dummy_tokens = (prompt_tokens + extra_tokens +
+                                    draft_tokens + 1 + draft_tokens)
+                    adp_dummy_blocks = ceil_div(dummy_tokens, ledger_tpb)
+            except Exception:
+                if getattr(mapping, "enable_attention_dp", False):
+                    adp_dummy_blocks = 1
+
+            needed_admissible = min_req_blocks + adp_dummy_blocks
+            if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
+                resume_util_f32 = float(np.float32(resume_util))
+                while math.floor(resume_util_f32 *
+                                 min_blocks) < needed_admissible:
+                    min_blocks += 1
+            else:
+                min_blocks = max(min_blocks, needed_admissible)
+
+        try:
+            if (not guaranteed_no_evict and getattr(self, "_is_disagg", False)
+                    and getattr(self, "_max_beam_width", 1) == 1 and getattr(
+                        getattr(self, "_mapping", None), "pp_size", 1) == 1
+                    and getattr(cfg, "host_cache_size", None) in (None, 0)
+                    and not (getattr(cfg, "disk_cache_size", None) or 0)):
+                from .kv_cache.kv_cache_manager_v2 import (
+                    _get_generation_kv_capacity,
+                    gen_completion_reservation_default)
+
+                model = getattr(self._model_engine, "model", None)
+                try:
+                    model_opt_in = bool(
+                        runtime_hooks_of(model).
+                        disagg_gen_completion_reservation
+                        if model is not None else False)
+                except TypeError:
+                    model_opt_in = False
+                if gen_completion_reservation_default(model_opt_in):
+                    _, gen_headroom = _get_generation_kv_capacity(
+                        getattr(self, "_speculative_config", None),
+                        is_draft=False,
+                    )
+                    reuse_extra = int(
+                        bool(getattr(cfg, "enable_block_reuse", True)))
+                    min_blocks = max(
+                        min_blocks,
+                        reuse_extra +
+                        ceil_div(gen_headroom + 1, tokens_per_block),
+                    )
+        except Exception:
+            pass
+
+        page_bytes = kv_cost.slope * tokens_per_block
+        target_usable = (kv_cost.intercept + min_blocks * page_bytes
+                         if page_bytes > 0 else max(1, kv_cost.intercept + 1))
+        if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
+            min_bytes = int(math.ceil(target_usable / resume_util))
+            while int(min_bytes * resume_util) < target_usable:
+                min_bytes += 1
+        else:
+            min_bytes = target_usable
+
+        offload_reserved = self._estimate_sparse_offload_reserved_device_bytes()
+        if offload_reserved > 0:
+            min_bytes += offload_reserved
+
+        # When build_managers will split max_gpu_total_bytes between separate
+        # target and draft managers (e.g. standalone DFlash with avg_seq_len),
+        # ensure the optional bounce reserve never pushes the budget below what
+        # _compute_draft_budget_shares requires.
+        try:
+            if (self._should_create_separate_draft_kv_cache()
+                    and self._needs_gpu_kv_cache_budget_split(
+                        self._max_seq_len, cfg)):
+                costs = self._get_target_and_draft_cache_costs(
+                    cfg, include_request_cost=True)
+                if costs is not None:
+                    target_kv, draft_kv = costs
+                    draft_min_slope = (draft_kv.quota_per_request
+                                       if draft_kv.quota_per_request is not None
+                                       else 0)
+                    split_floor = (target_kv.intercept + draft_kv.intercept +
+                                   max(draft_min_slope, 1))
+                    # Ensure target also keeps at least one page if target has slope.
+                    if target_kv.slope > 0:
+                        target_page = target_kv.slope * tokens_per_block
+                        if isinstance(resume_util,
+                                      (int, float)) and 0 < resume_util <= 1:
+                            target_page = int(
+                                math.ceil(target_page / resume_util))
+                        split_floor = max(
+                            split_floor, target_kv.intercept +
+                            draft_kv.intercept + draft_min_slope + target_page)
+                    min_bytes = max(min_bytes, split_floor + offload_reserved)
+        except Exception:
+            pass
+
+        return max(1, min_bytes)
+
     def _configure_helix_kv_cache_capacity(self) -> None:
         """Set the helix KV quota without profiling, for disaggregated helix and for
         aggregated helix when KV cache estimation is skipped.
@@ -2470,15 +3149,35 @@ class KvCacheCreator:
                 "activations. Set kv_cache_config.max_tokens or "
                 "max_gpu_total_bytes to override.")
         free_mem, _total = torch.cuda.mem_get_info()
-        budget_bytes = int(free_mem * fraction)
+        bounce_reserve = get_kv_cache_bounce_reserve_bytes(
+            self._cache_transceiver_config)
+        effective_bounce_reserve = 0
+        if bounce_reserve > 0:
+            min_usable_bytes = self._min_usable_kv_budget_bytes()
+            budget_with_bounce = int((free_mem - bounce_reserve) * fraction)
+            if bounce_reserve < free_mem and budget_with_bounce >= min_usable_bytes:
+                effective_bounce_reserve = bounce_reserve
+                logger.info(
+                    f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for "
+                    "the NIXL transfer-agent bounce buffer.")
+            else:
+                logger.warning(
+                    "Helix CP: skipping optional NIXL bounce reserve "
+                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
+                    f"insufficient KV cache budget ({budget_with_bounce} B < "
+                    f"{min_usable_bytes} B, free_mem={free_mem / GB:.2f} GiB); "
+                    "the transfer agent falls back to standard per-descriptor "
+                    "NIXL when the bounce arena does not fit.")
+        budget_bytes = int((free_mem - effective_bounce_reserve) * fraction)
         if budget_bytes <= 0:
             raise ValueError(
                 "Helix CP: fraction-based KV sizing found no usable free "
-                "memory; set kv_cache_config.max_tokens or "
-                "max_gpu_total_bytes.")
+                f"memory (free_mem={free_mem} B); set "
+                "kv_cache_config.max_tokens or max_gpu_total_bytes.")
         logger.warning(
             "Helix CP: sizing the KV cache without profiling as fraction "
-            f"{fraction} of free memory -> "
+            f"{fraction} of (free_mem={free_mem} B - "
+            f"bounce_reserve={effective_bounce_reserve} B) -> "
             f"max_gpu_total_bytes={budget_bytes} (rank-local byte cap; the "
             "manager min-syncs across ranks and converts to global tokens). "
             "Set kv_cache_config.max_tokens or max_gpu_total_bytes to "
@@ -2543,6 +3242,7 @@ class KvCacheCreator:
             f"Device memory outside torch allocations before KV sizing: {max(total_used_bytes - model_bytes, 0) / GB:.2f} GiB"
         )
 
+        bounce_reserve = 0
         if profiled:
             if self._profile_sparse_decode:
                 # The profiling executor has already autotuned and captured the decode
@@ -2639,6 +3339,14 @@ class KvCacheCreator:
             peak_memory = total_used_bytes
             allocated_bytes = 0
             activation_bytes = 0
+            # No profiling run: create_kv_cache_transceiver() allocates the
+            # bounce buffer after KV cache sizing (on the profiled path the
+            # sizing executor's transceiver already holds the bounce arena
+            # during mem_get_info(), so extra_cost includes it). Deferred below
+            # until mandatory reserves are added so the optional bounce reserve
+            # never drives the budget non-positive.
+            bounce_reserve = get_kv_cache_bounce_reserve_bytes(
+                self._cache_transceiver_config)
 
         multimodal_encoder_memory_reserve = (
             self._get_multimodal_encoder_memory_reserve(
@@ -2684,44 +3392,11 @@ class KvCacheCreator:
                 "workspace of the overlap-headroom seats, which is allocated on "
                 "the first penalized request.")
 
-        # calculate max memory from peak memory and free gpu memory fraction
-        before_fraction, fraction_budget = self._cal_max_memory(
-            peak_memory, total_gpu_memory, fraction, allocated_bytes)
-        kv_cache_max_memory = fraction_budget
         drafter_reserve = self._get_context_kv_only_drafter_reserve(fraction)
-        if drafter_reserve > 0:
-            budget_before = kv_cache_max_memory
-            kv_cache_max_memory = int(budget_before - drafter_reserve)
-            logger.info(
-                f"Reserving {drafter_reserve / GB:.2f} GiB of PyTorch headroom for the "
-                f"context-KV-only drafter's resident tensors: KV cache budget "
-                f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
-            )
-
-        # Estimation uses inferred pool sizing; the final manager uses the
-        # user-provided configuration.
-        self._kv_cache_config.pool_ratio = self._pool_ratio_in
-        self._kv_cache_config.avg_seq_len = self._avg_seq_len_in
-
-        # Memory taken out of the KV cache budget for workspaces the
-        # profiling run does not allocate.
-        indexer_reserve = 0
-        if getattr(self._sparse_attention_config, "algorithm",
-                   None) == "deepseek_v4":
-            workspace_memory = get_indexer_mqa_logits_workspace_bytes(
-                self._max_num_tokens, reserve_max_seq_len)
-            budget_before = kv_cache_max_memory
-            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                budget_before, workspace_memory)
-            if workspace_reserve > 0:
-                kv_cache_max_memory = int(budget_before - workspace_reserve)
-                indexer_reserve = workspace_reserve
-                logger.info(
-                    f"Reserving {workspace_reserve / (GB):.2f} GiB for the DeepSeek-V4 Indexer MQA "
-                    f"logits workspace (workspace cap {workspace_memory / (GB):.2f} GiB): KV cache "
-                    f"budget {budget_before / (GB):.2f} -> {kv_cache_max_memory / (GB):.2f} GiB."
-                )
-
+        indexer_workspace_memory = (get_indexer_mqa_logits_workspace_bytes(
+            self._max_num_tokens, reserve_max_seq_len) if getattr(
+                self._sparse_attention_config, "algorithm", None)
+                                    == "deepseek_v4" else 0)
         profiled_forward = py_executor is not None and not self._skip_est
         # Chunk-aware profiling already prices the backend's complete cached-KV staging peak.
         profiled_mla_chunks = (profiled_forward
@@ -2751,6 +3426,107 @@ class KvCacheCreator:
             require_chunked_workspace_profile=(
                 w_bytes_per_token > 0 and self._llm_args.enable_chunked_prefill
                 and get_sm_version() >= 100))
+        # Estimation uses inferred pool sizing; the final manager uses the
+        # user-provided configuration. Restore before sizing the downstream
+        # manager floor so get_cache_quota_per_request sees the user's
+        # pool_ratio / avg_seq_len.
+        self._kv_cache_config.pool_ratio = self._pool_ratio_in
+        self._kv_cache_config.avg_seq_len = self._avg_seq_len_in
+
+        ctx_mla_floor = 0
+        kv_cost_for_floor: Optional[CacheCost] = None
+        min_ws_tokens = 0
+        if not profiled and bounce_reserve > 0 and w_bytes_per_token > 0 and kv_len_cap:
+            kv_cost_for_floor = self._get_kv_size_per_token()
+            model_config = self._model_engine.model.model_config
+            min_ws_tokens = get_attention_workspace_min_tokens(
+                model_config,
+                self._mapping,
+                max_num_tokens=self._max_num_tokens,
+                runtime_features=self._model_engine.attn_runtime_features)
+            ctx_mla_floor = (kv_cost_for_floor.intercept +
+                             w_bytes_per_token * max(0, min_ws_tokens))
+
+        if not profiled and bounce_reserve > 0:
+            # The bounce arena is optional (maybeInitBounce falls back to
+            # standard per-descriptor NIXL on allocation failure). Only apply
+            # the reserve when it still leaves room for mandatory post-fraction
+            # workspaces (drafter, DeepSeek-V4 indexer, context-MLA floor) plus
+            # the downstream KV manager's mandatory floors (usable KV page,
+            # sparse-offload arenas/buffers, separate-draft quota split), so it
+            # never displaces mandatory memory or blocks an otherwise viable
+            # worker.
+            remaining_without_bounce = (total_gpu_memory - peak_memory +
+                                        allocated_bytes)
+            remaining_with_bounce = remaining_without_bounce - bounce_reserve
+            budget_after_mandatory = (int(remaining_with_bounce * fraction) -
+                                      drafter_reserve -
+                                      indexer_workspace_memory)
+            min_usable_bytes = self._min_usable_kv_budget_bytes(
+                self._kv_cache_config)
+            mla_reserve_with_bounce = 0.0
+            mla_fits = budget_after_mandatory > ctx_mla_floor
+            if mla_fits and kv_cost_for_floor is not None and w_bytes_per_token > 0 and kv_len_cap:
+                try:
+                    mla_reserve_with_bounce, _ = (
+                        get_mla_context_workspace_reserve(
+                            budget_after_mandatory,
+                            kv_cost_for_floor.slope,
+                            w_bytes_per_token,
+                            kv_len_cap,
+                            fixed_bytes=kv_cost_for_floor.intercept,
+                            min_workspace_tokens=min_ws_tokens,
+                            profiled_workspace_tokens=0,
+                        ))
+                except ResourceError:
+                    mla_fits = False
+            post_mla_budget = int(budget_after_mandatory -
+                                  mla_reserve_with_bounce)
+            if mla_fits and post_mla_budget >= min_usable_bytes:
+                peak_memory += bounce_reserve
+                logger.info(
+                    f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
+                    "transfer-agent bounce buffer allocated after KV cache sizing."
+                )
+            else:
+                logger.warning(
+                    "Skipping optional NIXL bounce reserve "
+                    f"({bounce_reserve / GB:.2f} GiB) because it would leave "
+                    "insufficient KV cache budget after mandatory reserves "
+                    f"({max(remaining_without_bounce, 0) / GB:.2f} GiB "
+                    "available before fraction); the transfer agent falls back "
+                    "to standard per-descriptor NIXL when the bounce arena does "
+                    "not fit.")
+
+        # calculate max memory from peak memory and free gpu memory fraction
+        before_fraction, fraction_budget = self._cal_max_memory(
+            peak_memory, total_gpu_memory, fraction, allocated_bytes)
+        kv_cache_max_memory = fraction_budget
+        if drafter_reserve > 0:
+            budget_before = kv_cache_max_memory
+            kv_cache_max_memory = int(budget_before - drafter_reserve)
+            logger.info(
+                f"Reserving {drafter_reserve / GB:.2f} GiB of PyTorch headroom for the "
+                f"context-KV-only drafter's resident tensors: KV cache budget "
+                f"{budget_before / GB:.2f} -> {kv_cache_max_memory / GB:.2f} GiB."
+            )
+
+        # Memory taken out of the KV cache budget for workspaces the
+        # profiling run does not allocate.
+        indexer_reserve = 0
+        if indexer_workspace_memory > 0:
+            budget_before = kv_cache_max_memory
+            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                budget_before, indexer_workspace_memory)
+            if workspace_reserve > 0:
+                kv_cache_max_memory = int(budget_before - workspace_reserve)
+                indexer_reserve = workspace_reserve
+                logger.info(
+                    f"Reserving {workspace_reserve / (GB):.2f} GiB for the DeepSeek-V4 Indexer MQA "
+                    f"logits workspace (workspace cap {indexer_workspace_memory / (GB):.2f} GiB): KV cache "
+                    f"budget {budget_before / (GB):.2f} -> {kv_cache_max_memory / (GB):.2f} GiB."
+                )
+
         floor_error = None
         budget_before = kv_cache_max_memory
         workspace_reserve = 0
@@ -6755,8 +7531,9 @@ def create_py_executor_resources(
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
-    # Disaggregated serving's KV transfer buffers are allocated in C++ with
-    # no size exposed to Python; the memory monitor names them by measuring.
+    # Disaggregated serving's KV transfer buffers are allocated in C++ (C++ NIXL
+    # bounce buffers also register their sizes directly with NixlBounceProvider);
+    # the startup region names any remaining non-torch delta by measuring.
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
                                 per_executor=True):
         kv_cache_transceiver = create_kv_cache_transceiver(

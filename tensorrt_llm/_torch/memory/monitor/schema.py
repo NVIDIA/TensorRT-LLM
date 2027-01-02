@@ -97,6 +97,9 @@ class Category(StrEnum):
     #: CUDA IPC buffers shared with peer ranks, such as the custom allreduce
     #: workspace.
     COMM_IPC = "comm.ipc"
+    #: NIXL disaggregated-serving buffers allocated outside PyTorch (KV bounce
+    #: arena / ExecPool scratch and native encoder CUDA staging buffers).
+    COMM_NIXL = "comm.nixl"
     COMM_ULYSSES = "comm.ulysses"
     NATIVE_WORKSPACE = "native.workspace"
     EPLB = "eplb"
@@ -253,6 +256,7 @@ GROUP_OF: dict[Category, Group | None] = {
     Category.COMM_NCCL_WINDOW: Group.COMMUNICATION,
     Category.COMM_NCCL: Group.COMMUNICATION,
     Category.COMM_IPC: Group.COMMUNICATION,
+    Category.COMM_NIXL: Group.COMMUNICATION,
     Category.COMM_ULYSSES: Group.COMMUNICATION,
     Category.NATIVE_WORKSPACE: Group.WORKSPACE,
     # Expert weight slots the load balancer moved out of PyTorch.

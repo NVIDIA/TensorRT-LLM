@@ -62,6 +62,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
     compute_max_num_sequences,
     create_torch_sampler_args,
+    get_kv_cache_bounce_reserve_bytes,
     get_overlap_headroom_penalty_workspace_bytes,
     get_penalty_store,
     is_disagg_enabled,
@@ -1024,6 +1025,179 @@ def test_reseated_request_reseeds_its_mrope_delta():
 
     assert paused.py_seq_slot == other.py_seq_slot
     assert CUDAGraphRunner._needs_mrope_delta_cache_update(paused)
+
+
+def test_kv_cache_bounce_reserve_matches_route_and_exec_pool_knobs(monkeypatch):
+    from tensorrt_llm._torch.disaggregation.base import agent as base_agent
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    for env_var in (
+        "TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS",
+        "TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES",
+        "TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(base_agent, "use_pure_python_transfer_agent", lambda: False)
+
+    assert get_kv_cache_bounce_reserve_bytes(None) == 0
+    assert (
+        get_kv_cache_bounce_reserve_bytes(
+            CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=0
+            )
+        )
+        == 0
+    )
+    # C++ transceiver ignores kv_cache_bounce_size_mb, so it must reserve 0.
+    assert (
+        get_kv_cache_bounce_reserve_bytes(
+            CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="CPP", kv_cache_bounce_size_mb=512
+            )
+        )
+        == 0
+    )
+    # Python NIXL with C++ transfer agent and default zero-copy arguments reserves the arena bytes.
+    cfg_py_nixl = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=512
+    )
+    assert get_kv_cache_bounce_reserve_bytes(cfg_py_nixl) == (512 << 20)
+
+    # Pure-Python transfer agent ignores kv_cache_bounce_size_mb and allocates no bounce arena.
+    monkeypatch.setattr(base_agent, "use_pure_python_transfer_agent", lambda: True)
+    assert get_kv_cache_bounce_reserve_bytes(cfg_py_nixl) == 0
+    monkeypatch.setattr(base_agent, "use_pure_python_transfer_agent", lambda: False)
+
+    # Disabling zero-copy arguments adds copy_stream_count * max(1024, max_chunk // 256) * 20.
+    cfg_scratch = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=256,
+        agent_bounce_params={
+            "use_zero_copy_arguments": "0",
+            "max_chunk_size": "16MB",
+            "copy_stream_count": "4",
+        },
+    )
+    expected_scratch = 4 * ((16 << 20) // 256) * 20
+    assert get_kv_cache_bounce_reserve_bytes(cfg_scratch) == (256 << 20) + expected_scratch
+
+    # Env vars apply when not overridden by agent_bounce_params, and max_chunk clamps to arena.
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS", "false")
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES", "64MB")
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT", "2")
+    cfg_clamped = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=16,
+    )
+    expected_clamped = 2 * ((16 << 20) // 256) * 20
+    assert get_kv_cache_bounce_reserve_bytes(cfg_clamped) == (16 << 20) + expected_clamped
+
+    # Valid agent_bounce_params values override valid TRTLLM_NIXL_BOUNCE_* env vars.
+    cfg_override = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=64,
+        agent_bounce_params={"max_chunk_size": "8MB", "copy_stream_count": "4"},
+    )
+    assert (
+        get_kv_cache_bounce_reserve_bytes(cfg_override) == (64 << 20) + 4 * ((8 << 20) // 256) * 20
+    )
+    cfg_zero_copy = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=64,
+        agent_bounce_params={"use_zero_copy_arguments": "1"},
+    )
+    assert get_kv_cache_bounce_reserve_bytes(cfg_zero_copy) == (64 << 20)
+
+    # Padded values are rejected to match native BounceConfig parsers and keep fallback values.
+    cfg_padded = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=64,
+        agent_bounce_params={
+            "use_zero_copy_arguments": " true ",
+            "max_chunk_size": " 8MB ",
+            "copy_stream_count": " 4 ",
+        },
+    )
+    expected_padded_fallback = 2 * ((64 << 20) // 256) * 20
+    assert get_kv_cache_bounce_reserve_bytes(cfg_padded) == (64 << 20) + expected_padded_fallback
+
+
+def test_helix_kv_cache_sizing_deducts_nixl_bounce_reserve(monkeypatch):
+    from tensorrt_llm._torch.disaggregation.base import agent as base_agent
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    monkeypatch.delenv("TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS", raising=False)
+    monkeypatch.setattr(base_agent, "use_pure_python_transfer_agent", lambda: False)
+
+    creator = object.__new__(KvCacheCreator)
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    creator._is_disagg = True
+    creator._cache_transceiver_config = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=1024,
+    )
+    free_mem = 10 << 30
+    monkeypatch.setattr(util_module.torch.cuda, "mem_get_info", lambda: (free_mem, 20 << 30))
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int((free_mem - (1024 << 20)) * 0.5)
+
+    # When the optional bounce arena would exhaust free memory on an otherwise viable worker,
+    # skip the reserve so startup keeps positive KV capacity and falls back to direct NIXL.
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    tight_free_mem = 1024 << 20
+    monkeypatch.setattr(util_module.torch.cuda, "mem_get_info", lambda: (tight_free_mem, 20 << 30))
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int(tight_free_mem * 0.5)
+
+    # Even when (free_mem - bounce_reserve) * fraction > 0, skipping is required if the remaining
+    # local cap rounds down to zero whole physical pages after V2's cross-rank token sync.
+    # Reproduce TP1/CP2, PP1, 61 layers * 1152 B/token/layer, 32-token pages (2,248,704 B/page),
+    # 1 GiB + 2 MiB free, 1 GiB bounce arena, fraction=0.5.
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as v2_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.mapping import CpType
+
+    page_slope = 61 * 1152
+    tokens_per_block = 32
+    creator._model_engine = SimpleNamespace()
+    creator._tokens_per_block = tokens_per_block
+    creator._get_kv_size_per_token = lambda: CacheCost(slope=page_slope)
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    almost_tight_free_mem = (1024 << 20) + (2 << 20)
+    monkeypatch.setattr(
+        util_module.torch.cuda, "mem_get_info", lambda: (almost_tight_free_mem, 20 << 30)
+    )
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int(almost_tight_free_mem * 0.5)
+
+    # Verify V2's post-sync allocatable quota is strictly positive (never 0) for this Helix config.
+    v2_mgr = object.__new__(KVCacheManagerV2)
+    v2_mgr.mapping = Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+    v2_mgr.tokens_per_block = tokens_per_block
+    v2_mgr._ledger_tokens_per_block = tokens_per_block * 2
+    v2_mgr.max_batch_size = 1
+    v2_mgr.gen_preemption_headroom = 0
+    v2_mgr.max_num_tokens = 128
+    v2_mgr.enable_swa_scratch_reuse = False
+    v2_mgr._generation_kv_capacity_headroom = 0
+    v2_mgr.layer_specs = None
+    v2_mgr._fixed_region_quota = lambda: 0
+    v2_mgr._get_runtime_cache_size_layer_components = lambda: ([1152] * 61, [None] * 61)
+    v2_mgr._get_runtime_cache_size_scratch_group_keys = lambda: None
+    monkeypatch.setattr(
+        v2_mod.Distributed,
+        "get",
+        lambda _mapping: SimpleNamespace(allreduce=lambda val, op=None: val),
+    )
+    synced_quota = v2_mgr._resolve_gpu_quota_from_config(creator._kv_cache_config)
+    assert synced_quota >= page_slope * tokens_per_block
 
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
