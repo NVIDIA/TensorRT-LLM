@@ -2072,3 +2072,120 @@ def test_shutdown_owned_executor_invokes_wait_true_once() -> None:
         for t in join_threads:
             t.join(timeout=5)
     assert calls == [False]
+
+
+@pytest.mark.cpu_only
+def test_mpi_session_destructors_survive_cleared_globals(monkeypatch) -> None:
+    """Destructors and shutdown_abort must not raise when module globals are cleared."""
+    import types
+
+    from tensorrt_llm.executor import mpi_session
+
+    pool_shutdown_calls = []
+    pool_session = mpi_session.MpiPoolSession.__new__(
+        mpi_session.MpiPoolSession)
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = False
+    pool_session.mpi_pool = types.SimpleNamespace(
+        shutdown=lambda wait=True: pool_shutdown_calls.append(wait))
+
+    comm_shutdown_calls = []
+    comm_session = mpi_session.MpiCommSession.__new__(
+        mpi_session.MpiCommSession)
+    comm_session.n_workers = 2
+    comm_session.owns_mpi_pool = True
+    comm_session._rank0_dispatcher = None
+    comm_session.mpi_pool = types.SimpleNamespace(
+        shutdown=lambda wait=True: comm_shutdown_calls.append(wait))
+
+    monkeypatch.setattr(mpi_session, "sys", None)
+    monkeypatch.setattr(mpi_session, "logger", None)
+
+    pool_session.__del__()
+    comm_session.__del__()
+
+    assert pool_shutdown_calls == [False]
+    assert pool_session.mpi_pool is None
+    assert comm_shutdown_calls == [False]
+    assert comm_session.mpi_pool is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("session_cls_name",
+                         ["MpiPoolSession", "MpiCommSession"])
+def test_mpi_session_del_suppresses_errors_only_during_finalization(
+        monkeypatch, session_cls_name) -> None:
+    """__del__ suppresses teardown errors during finalization, but propagates them normally."""
+    import types
+
+    from tensorrt_llm.executor import mpi_session
+
+    session_cls = getattr(mpi_session, session_cls_name)
+    session = session_cls.__new__(session_cls)
+    calls = []
+
+    def fail_shutdown():
+        calls.append(True)
+        raise RuntimeError("boom")
+
+    # A real shutdown failure is cached and prevents subsequent attempts.
+    # Inject at the boundary to exercise each finalization state independently.
+    session.shutdown_abort = fail_shutdown
+    try:
+        monkeypatch.setattr(mpi_session, "sys", None)
+        session.__del__()
+        monkeypatch.setattr(mpi_session, "sys",
+                            types.SimpleNamespace(is_finalizing=lambda: True))
+        session.__del__()
+        monkeypatch.setattr(mpi_session, "sys",
+                            types.SimpleNamespace(is_finalizing=lambda: False))
+        with pytest.raises(RuntimeError, match="boom"):
+            session.__del__()
+        assert len(calls) == 3
+    finally:
+        session.shutdown_abort = lambda: None
+
+
+_EXIT_SCRIPT = """\
+import threading
+
+from tensorrt_llm.executor.ipc import FusedIpcQueue
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
+
+
+class Owner:
+
+    def __init__(self):
+        self.session = MpiPoolSession(n_workers=1)
+        self.queue = FusedIpcQueue(is_server=True)
+
+    def pre_shutdown(self):
+        pass
+
+
+owner = Owner()
+# GenerationExecutorProxy registers pre_shutdown the same way. CPython keeps the
+# callback until it clears the threading module. It clears that module after the
+# tensorrt_llm modules, so the destructors run with module globals set to None.
+threading._register_atexit(owner.pre_shutdown)
+owner.queue.close()
+owner.session.shutdown()
+del owner
+print("SCRIPT_DONE", flush=True)
+"""
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
+def test_destructors_silent_after_module_teardown_at_exit() -> None:
+    """A shut-down MpiPoolSession and FusedIpcQueue freed at exit write no traceback."""
+    result = subprocess.run(  # nosec B603
+        [sys.executable, "-c", _EXIT_SCRIPT],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "SCRIPT_DONE" in result.stdout, result.stdout
+    assert "Exception ignored" not in result.stderr, result.stderr
