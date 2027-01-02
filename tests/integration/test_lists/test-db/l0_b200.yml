@@ -611,7 +611,6 @@ l0_b200:
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1-cuda-graph] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1-multiple-outputs] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux2] TIMEOUT (15)
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-cuda-graph] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-50-steps] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-compile-50-steps] TIMEOUT (30)
