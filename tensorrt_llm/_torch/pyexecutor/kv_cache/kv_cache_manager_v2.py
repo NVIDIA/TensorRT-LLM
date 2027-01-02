@@ -3231,6 +3231,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # The lender sharing.attach_lender installs, one per manager for its life; None without one.
     # On the class so it exists without running __init__.
     _sharing = None
+    # TRTLLM_KV_FRESH_PAGE_FILL's value, None when the fill is off; on the class so it exists
+    # without running __init__.
+    _fresh_page_fill = None
     # Branch snapshots (block_reuse_config.enable_branch_snapshot); declared on
     # the class for instances built without running __init__.
     _commit_branch_snapshots = False
@@ -11730,46 +11733,58 @@ class KVCacheManagerV2(BaseResourceManager):
         The delta is computed from ``_allocated_draft_lens`` (recorded by
         ``try_allocate_generation``) vs the current draft length (post-padding).
         """
+        if not self.try_extend_capacity_for_tokens(request):
+            request_id = request.py_request_id
+            delta = get_draft_token_length(request) - self._allocated_draft_lens[request_id]
+            raise ValueError(
+                f"Failed to extend capacity of KV cache for request "
+                f"{request_id} by {delta} tokens "
+                f"(capacity {self.kv_cache_map[request_id].capacity})"
+            )
+
+    def try_extend_capacity_for_tokens(self, request: LlmRequest) -> bool:
+        """Extend like ``extend_capacity_for_tokens``, returning False if the pool is full.
+
+        A failed extension leaves the request's capacity and draft widths unchanged.
+        """
         request_id = request.py_request_id
         allocated = self._allocated_draft_lens.get(request_id)
         if allocated is None:
-            return
+            return True
         current_draft_len = get_draft_token_length(request)
         delta = current_draft_len - allocated
         if delta <= 0:
-            return
+            return True
         kv_cache = self.kv_cache_map[request_id]
         if request_id in self._logical_cap:
             new_logical = self._logical_cap[request_id] + delta
             if new_logical > self._cpp_cap[request_id]:
                 target_cpp = self._round_up_lazy_cap(new_logical)
                 if not self._resize_lazy_cap(request_id, kv_cache, target_cpp):
-                    raise ValueError(
-                        f"Failed to extend capacity of KV cache for request "
-                        f"{request_id} by {delta} tokens (target capacity {target_cpp})"
-                    )
+                    return False
             self._logical_cap[request_id] = new_logical
         else:
             if self._disagg_prealloc_credit:
                 used, rem_delta = self._split_growth_by_credit(request_id, delta)
             else:
                 used, rem_delta = 0, delta
-            if rem_delta > 0:
-                new_capacity = kv_cache.capacity + rem_delta
-                if not KVCacheManagerV2._resize_with_prealloc_reclaim(
-                    self, request_id, kv_cache, new_capacity
-                ):
-                    raise ValueError(
-                        f"Failed to extend capacity of KV cache for request "
-                        f"{request_id} by {delta} tokens (target capacity {new_capacity})"
-                    )
+            if rem_delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
+                self, request_id, kv_cache, kv_cache.capacity + rem_delta
+            ):
+                return False
             if used > 0:
                 self._commit_disagg_credit_usage(request_id, used, append_step=False)
+        self._fill_fresh_kv_pages(request_id)
         self._allocated_draft_lens[request_id] = current_draft_len
         # The padding widens the newest in-flight allocation.
         inflight = self._inflight_draft_lens.get(request_id)
         if inflight:
             inflight[-1] = current_draft_len
+        return True
+
+    def allocated_draft_slots(self, request: LlmRequest) -> Optional[int]:
+        """Draft slots of the request's newest generation allocation, or None without one."""
+        return self._allocated_draft_lens.get(request.py_request_id)
 
     def suspend_request(self, req: LlmRequest) -> None:
         """Suspend a request's KV cache, allowing pages to migrate to a secondary tier."""
