@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """GEN preemption policy, startup prerequisites, and resident-state regressions."""
 
 import math
@@ -556,7 +556,7 @@ def executor_for_preemption(p, reqs, scheduler):
         _held_transfer_failures=lambda: {},
         kv_cache_manager=Mock(spec=["prepare_expect_snapshot_points"]),
         kv_cache_transceiver=None,
-        _cancelled_disagg_model_request_ids=lambda: set(),
+        _context_first_harvest_ids=lambda: set(),
         ctx_decoder_batcher=None,
         adp_prefill_sync=None,
         is_encoder_decoder=False,
