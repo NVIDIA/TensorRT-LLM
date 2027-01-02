@@ -32,8 +32,9 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
-                                 str_dtype_to_binding, torch_dtype_to_str)
+                                 is_device_integrated, is_sm_100f,
+                                 prefer_pinned, str_dtype_to_binding,
+                                 torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -107,7 +108,8 @@ from .engine.multimodal import (_mm_dummy_data, _mm_max_call_tokens,
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
-from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
+from .kv_cache.kv_cache_manager_v2 import (AUTO_HOST_MEMORY_SHARE,
+                                           DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
                                            _resolve_v2_max_attention_window_vec,
@@ -1350,6 +1352,10 @@ def _mm_encoder_profile_capacity(
 
 class KvCacheCreator:
     """Groups together logic related to KV cache construction."""
+
+    # Peak bytes PyTorch held during KV cache estimation. Only set on
+    # integrated GPUs, where the host tier takes device memory.
+    min_torch_bytes: Optional[int] = None
 
     # Byte budgets that back an offload tier reserved in full at manager
     # construction: the host tier is prefaulted and page-locked, the disk tier
@@ -2917,6 +2923,18 @@ class KvCacheCreator:
         )
         # set max_gpu_total_bytes
         self._kv_cache_config.max_gpu_total_bytes = kv_cache_max_memory
+        if profiled and is_device_integrated():
+            # The host tier shares device memory, so size it from what is left
+            # beside the profiled peak, the reserves above and the KV cache.
+            self.min_torch_bytes = torch_peak_memory
+            self._kv_cache_config._auto_host_tier_device_ratio = (
+                _get_auto_host_tier_device_ratio(
+                    unreserved_bytes=before_fraction -
+                    (fraction_budget - before_limits),
+                    device_quota=kv_cache_max_memory,
+                    safety_margin=runtime_hooks_of(
+                        self._model_engine.model).torch_mem_safety_margin,
+                ))
         if profiled:
             budget = monitor_startup.KvSizingBudget(
                 device_total=total_gpu_memory,
@@ -7127,13 +7145,40 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
 
 
+def _get_auto_host_tier_device_ratio(
+        unreserved_bytes: int,
+        device_quota: int,
+        safety_margin: Optional[int] = None) -> float:
+    """Host tier bytes an integrated GPU can spare per byte of device KV cache.
+
+    The tier gets half of the spare memory. The other half absorbs changes in
+    the memory that is used outside PyTorch after profiling.
+
+    Args:
+        unreserved_bytes: Device memory left beside the profiled peak and the
+            workspace reserves, before the KV cache is taken out.
+        device_quota: Device KV cache budget in bytes, over all managers.
+        safety_margin: Bytes kept outside the PyTorch cap; None uses 1 GiB.
+    """
+    if device_quota <= 0:
+        return 0.0
+    if safety_margin is None:
+        safety_margin = _DEFAULT_TORCH_MEM_SAFETY_MARGIN
+    spare_bytes = max(0, unreserved_bytes - device_quota - safety_margin)
+    return spare_bytes * AUTO_HOST_MEMORY_SHARE / device_quota
+
+
 def _adjust_torch_mem_fraction(
-        safety_margin: Optional[int] = None) -> Optional[float]:
+        safety_margin: Optional[int] = None,
+        min_torch_bytes: Optional[int] = None) -> Optional[float]:
     """Cap PyTorch at the memory free at setup plus its reserve, minus a safety margin.
 
     ``safety_margin`` is the model's declared margin in bytes
     (``RuntimeHooks.torch_mem_safety_margin``); None uses 1 GiB. Either is
     clamped to the memory free at this point.
+
+    ``min_torch_bytes`` is the profiled PyTorch peak. The cap can use the
+    margin, but no more, to cover this peak. None keeps the full margin.
     """
     # If true, adjust PyTorch CUDA memory fraction to correspond to the
     # total GPU memory minus the statically allocated engine memory.
@@ -7179,6 +7224,14 @@ def _adjust_torch_mem_fraction(
         safety_margin = _DEFAULT_TORCH_MEM_SAFETY_MARGIN
     safety_margin = min(safety_margin, mem_free)
     mem_torch_max = mem_free + mem_reserved - safety_margin
+    if min_torch_bytes is not None and mem_torch_max < min_torch_bytes:
+        mem_torch_max = min(min_torch_bytes, mem_free + mem_reserved)
+        logger.warning(
+            f"PyTorch reached {min_torch_bytes / GB:.2f} GiB during memory profiling, but only "
+            f"{(mem_free + mem_reserved) / GB:.2f} GiB is left for it, including the "
+            f"{safety_margin / GB:.2f} GiB safety margin. Requests may run out of memory. Lower "
+            "kv_cache_config.free_gpu_memory_fraction or kv_cache_config.host_cache_size."
+        )
     mem_torch_fraction = mem_torch_max / mem_total
     logger.info(
         f"Setting PyTorch memory fraction to {mem_torch_fraction} ({mem_torch_max / 1024**3} GiB)"

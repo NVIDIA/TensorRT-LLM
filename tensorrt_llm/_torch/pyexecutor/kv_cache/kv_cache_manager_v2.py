@@ -1242,6 +1242,7 @@ def _compute_auto_host_tier_quota(
     memlock_limit: float,
     shares_device_memory: bool = False,
     pins_offloaded_history: bool = False,
+    device_ratio: float | None = None,
 ) -> int:
     """Compute the auto-provisioned host cache tier quota for a single rank.
 
@@ -1255,6 +1256,10 @@ def _compute_auto_host_tier_quota(
     about to consume. Charging the device quota against the budget keeps the
     two tiers from double-counting; when nothing is left the tier is dropped
     rather than falling back to the device quota.
+
+    ``mem_available`` includes reclaimable page cache, which CUDA does not
+    report as free. It also does not reserve the profiled PyTorch peak.
+    ``device_ratio`` limits the tier to the memory that profiling found spare.
 
     Args:
         quota: Device (GPU) KV cache quota in bytes; must be positive.
@@ -1270,6 +1275,9 @@ def _compute_auto_host_tier_quota(
             connector pins host memory beside the tier. ``mem_available`` and ``memlock_limit``
             already exclude it, so falling back to the device quota could pin
             past them; allows a zero result instead.
+        device_ratio: Most host bytes to take per byte of ``quota``. Only
+            applies with ``shares_device_memory``; ``None`` when the device
+            memory was not profiled.
 
     Returns:
         Host cache tier quota in bytes. Positive, except on integrated GPUs or
@@ -1283,6 +1291,8 @@ def _compute_auto_host_tier_quota(
         candidates.append(int(mem_available / local_ranks * AUTO_HOST_MEMORY_SHARE))
     if memlock_limit != float("inf"):
         candidates.append(int(memlock_limit * AUTO_HOST_MEMLOCK_SHARE))
+    if shares_device_memory and device_ratio is not None:
+        candidates.append(int(quota * device_ratio))
     host_quota = min(candidates)
     if host_quota <= 0:
         if shares_device_memory:
@@ -4319,6 +4329,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 pins_offloaded_history=(
                     self._sparse_kv_offload is not None or connector_pinned_bytes > 0
                 ),
+                device_ratio=kv_cache_config._auto_host_tier_device_ratio,
             )
             history_sized_automatically = (
                 self._sparse_kv_offload is not None
@@ -6778,14 +6789,22 @@ class KVCacheManagerV2(BaseResourceManager):
                     memlock_limit,
                     shares_device_memory=shares_device,
                     pins_offloaded_history=False,
+                    device_ratio=kv_cache_config._auto_host_tier_device_ratio,
                 )
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
             # On integrated GPUs a 0 target means no headroom remains beyond the
-            # GPU quota; keep the existing minimal estimation host tier since
-            # resize() cannot remove an already-created tier. Note: every rank
-            # with a host tier participates in the status allreduce even when
-            # its local current_host_quota already equals target_host_quota
-            # (native quotas can differ slightly across PP ranks).
+            # GPU quota. resize() cannot remove an already-created tier, and the
+            # estimation host tier can be several GiB, so rebuild without one.
+            # The synced target is the same on every rank.
+            if target_host_quota <= 0:
+                self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+                logger.info(
+                    "KVCacheManagerV2: no memory is left for a host tier; rebuilding without one."
+                )
+                return False
+            # Note: every rank with a host tier participates in the status
+            # allreduce even when its local current_host_quota already equals
+            # target_host_quota (native quotas can differ slightly across PP ranks).
             if target_host_quota > 0:
                 needs_host_resize = target_host_quota != current_host_quota
                 local_host_resized = (

@@ -227,6 +227,7 @@ def _create(
             return kv_cache == "estimated"
 
         return SimpleNamespace(
+            min_torch_bytes=None,
             try_prepare_estimation=_try_prepare_estimation,
             release_encoder_profile_output=lambda: None,
             # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.

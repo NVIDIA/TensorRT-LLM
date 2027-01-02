@@ -13,7 +13,9 @@ GiB = 1024**3
 MiB = 1024**2
 
 
-def _torch_cap(monkeypatch, *, mem_free, mem_reserved, mem_total=80 * GiB, margin=None):
+def _torch_cap(
+    monkeypatch, *, mem_free, mem_reserved, mem_total=80 * GiB, margin=None, min_bytes=None
+):
     fractions = []
     monkeypatch.setattr(_util.torch.cuda, "set_per_process_memory_fraction", fractions.append)
     monkeypatch.setattr(_util.torch.cuda, "get_allocator_backend", lambda: "native")
@@ -21,7 +23,7 @@ def _torch_cap(monkeypatch, *, mem_free, mem_reserved, mem_total=80 * GiB, margi
     monkeypatch.setattr(_util.torch.cuda, "mem_get_info", lambda: (mem_free, mem_total))
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
-    returned = _util._adjust_torch_mem_fraction(margin)
+    returned = _util._adjust_torch_mem_fraction(margin, min_bytes)
 
     assert fractions[0] == 1.0
     assert returned == pytest.approx(fractions[-1])
@@ -43,6 +45,20 @@ def test_torch_cap_never_drops_below_reserved_memory(monkeypatch, mem_free, mem_
     cap = _torch_cap(monkeypatch, mem_free=mem_free, mem_reserved=mem_reserved)
 
     assert cap == pytest.approx(mem_reserved)
+
+
+@pytest.mark.parametrize(
+    "min_bytes, expected",
+    [
+        pytest.param(10 * GiB, 11 * GiB, id="covered"),
+        pytest.param(11 * GiB + 512 * MiB, 11 * GiB + 512 * MiB, id="uses_the_margin"),
+        pytest.param(14 * GiB, 12 * GiB, id="stops_at_free_memory"),
+    ],
+)
+def test_torch_cap_covers_the_profiled_peak(monkeypatch, min_bytes, expected):
+    cap = _torch_cap(monkeypatch, mem_free=2 * GiB, mem_reserved=10 * GiB, min_bytes=min_bytes)
+
+    assert cap == pytest.approx(expected)
 
 
 class _DeclaresMargin:

@@ -2210,7 +2210,8 @@ def _create_py_executor(
     from .py_executor import _TORCH_MEM_FRACTION_LOCK
     with _TORCH_MEM_FRACTION_LOCK:
         torch_mem_fraction = _adjust_torch_mem_fraction(
-            runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+            runtime_hooks_of(model_engine.model).torch_mem_safety_margin,
+            min_torch_bytes=kv_cache_creator.min_torch_bytes)
         if torch_mem_fraction is not None and isinstance(
                 py_executor, PyExecutor):
             py_executor.register_torch_mem_fraction(torch_mem_fraction)
