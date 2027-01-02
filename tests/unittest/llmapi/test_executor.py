@@ -352,9 +352,38 @@ def test_preprocess_rejects_prepared_text() -> None:
 def test_explicit_null_token_ids_take_precedence_over_text() -> None:
     llm = _decode_llm()
     llm.input_processor = Mock(return_value=([7], None))
+    llm._prepare_sampling_params.return_value.truncate_prompt_tokens = 1
     prepared = llm.preprocess({"prompt": "text", "prompt_token_ids": None})
     assert prepared.prompt_token_ids is None
     llm.input_processor.assert_not_called()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_truncation_validates_discarded_ids(remote: bool) -> None:
+    llm = _decode_llm()
+    llm._is_remote_engine_frontend = remote
+    llm._prepare_sampling_params.return_value.truncate_prompt_tokens = 2
+    with pytest.raises(ValueError if remote else TypeError):
+        llm.preprocess({"prompt_token_ids": ["bad", 10, 20]})
+
+
+def test_aggregate_truncates_before_admission_unless_positions_are_fixed(
+) -> None:
+    llm = _decode_llm()
+    llm._prepare_sampling_params.return_value.truncate_prompt_tokens = 2
+    phase = DisaggregatedParams(request_type="context_and_generation")
+    ids = [10, 20, 30, 40]
+    with patch.object(RequestOutput, "_from_generation_result"):
+        llm.generate_async(ids, disaggregated_params=phase)
+    assert llm._check_arguments.call_args.args[0] == 2
+    assert llm._executor.generate_async.call_args.args[0] == [30, 40]
+    assert llm._executor.generate_async.call_args.kwargs[
+        "disaggregated_params"] is phase
+
+    phase.multimodal_positions = [0]
+    phase.multimodal_lengths = [1]
+    assert llm.preprocess(ids,
+                          disaggregated_params=phase).prompt_token_ids == ids
 
 
 def test_prepared_context_keeps_array_and_checks_layout() -> None:

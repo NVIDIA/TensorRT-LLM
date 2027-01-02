@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -91,9 +91,17 @@ def validate_profile_prefix(prefix: str | None) -> str | None:
 
 @dataclass(kw_only=True)
 class PostprocArgs:
+    """Per-request state shared by response formatters.
+
+    ``num_prompt_tokens`` counts submitted IDs. ``num_truncated_prompt_tokens``
+    counts the IDs dropped on the left that still occupy text echo positions.
+    ``num_prompt_tokens_offset`` adjusts usage only.
+    """
+
     first_iteration: bool = True
     num_prompt_tokens: Optional[int] = None
-    # Subtracted from num_prompt_tokens when reporting usage. Lets servers
+    num_truncated_prompt_tokens: int = 0
+    # Deduct at most the submitted length from usage. Lets servers
     # exclude generation-prompt stub tokens the vendor accounting treats as
     # pending output (e.g. Kimi K3's 3-token channel opener) without changing
     # what the model sees. num_prompt_tokens itself is overwritten by the
@@ -110,6 +118,15 @@ class PostprocArgs:
     # by batch size. Sizes the emitted acceptance histogram so its length is a
     # function of configuration rather than of what a request happened to hit.
     spec_decode_num_spec_tokens: Optional[int] = None
+
+    def usage_num_prompt_tokens(self) -> Optional[int]:
+        """Return the reported prompt length, or None until it is recorded.
+
+        After left truncation only part of the generation opener may remain.
+        """
+        if self.num_prompt_tokens is None:
+            return None
+        return max(0, self.num_prompt_tokens - self.num_prompt_tokens_offset)
 
 
 @dataclass(kw_only=True)

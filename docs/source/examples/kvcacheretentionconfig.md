@@ -67,6 +67,8 @@ if __name__ == '__main__':
 
 This example uses a single ```kv_cache_retention_config``` object for all the prompts. You can also provide a list that must have the same length as the list of prompts.
 
+Retention ranges start at the first token submitted to the engine. If left truncation keeps the last 64 of 128 tokens, `[0, 64)` covers original positions 64 through 127. To target original positions, intersect the range with the retained suffix and subtract the dropped length. Omit a range if all its tokens were dropped.
+
 ## KV Cache Manager V2
 
 KV cache manager V2 accepts the same `KvCacheRetentionConfig`, so the examples above work unchanged. For `transfer_mode`, V2 supports only the default `DRAM` and rejects requests that set `GDS` or `POSIX_DEBUG_FALLBACK`. V2's host and disk offload tiers are configured manager-wide when the manager is created and are independent of these per-request transfer modes.

@@ -865,6 +865,24 @@ class TestOpenAIChatIntegration:
             "max_tokens": 64,
         }
 
+    @pytest.mark.parametrize("remote", [False, True])
+    def test_thinking_uses_the_executed_id_tail(self, required_chat_client, remote: bool) -> None:
+        client, server, _ = required_chat_client
+        server.generator._executor = SimpleNamespace(is_external_grpc_engine=remote)
+        server.tokenizer.decode = lambda ids, **kw: "</think>\n" if 10 in ids else "\n"
+        body = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "prompt_token_ids": [10, 20],
+            "truncate_prompt_tokens": 1,
+        }
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        args = server._create_chat_response.call_args.args[1].postproc_args
+        assert (args.chat_template_kwargs or {}).get("enable_thinking") is (
+            False if remote else None
+        )
+
     def test_required_template_mode_uses_kimi_extension(self, chat_client, monkeypatch):
         from tensorrt_llm.serve import chat_utils
 

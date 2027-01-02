@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
@@ -2402,7 +2402,7 @@ def _create_usage(
     if num_prompt_tokens is None:
         # Unadjusted: counts the whole rendered prompt, ignoring
         # num_prompt_tokens_offset. Callers that want chat parity pass
-        # ResponsesAPIPostprocArgs.usage_num_prompt_tokens().
+        # PostprocArgs.usage_num_prompt_tokens().
         prompt_token_ids = getattr(final_res, "prompt_token_ids", None)
         if prompt_token_ids is None:
             return None

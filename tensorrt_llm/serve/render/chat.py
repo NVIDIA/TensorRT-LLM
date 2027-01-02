@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 import numpy as np
 from pydantic import ValidationError
 
-from tensorrt_llm.inputs.tokenization import tokenize_prompt
+from tensorrt_llm.inputs.tokenization import prompt_id_limit, tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
@@ -514,6 +514,19 @@ def _without_media(messages: Any) -> List[Any]:
     return result
 
 
+def rendered_prompt_ids(request: Any, res: RenderResources, ids: List[int]) -> List[int]:
+    """Keep the decoder suffix for plain ID prompts. The original request goes to the worker."""
+    limit = prompt_id_limit(request.truncate_prompt_tokens, request.disaggregated_params)
+    if (
+        limit is not None
+        and len(ids) > limit
+        and not getattr(res.hf_config, "is_encoder_decoder", False)
+        and not _has_media(getattr(request, "messages", None))
+    ):
+        return list(ids[-limit:])
+    return list(ids)
+
+
 def render_chat(
     request: "ChatCompletionRequest",
     res: RenderResources,
@@ -526,7 +539,7 @@ def render_chat(
 
     The whole pipeline for a caller that has only a request. ``prompt_embeds``
     parts raise :class:`UnsupportedRenderError`; otherwise a request that
-    already carries ``prompt_token_ids`` renders to exactly those. Multimodal
+    already carries ``prompt_token_ids`` uses the same limit as the decoder. Multimodal
     input raises :class:`UnsupportedRenderError` rather than returning ids that
     ignore the media, and so do messages the request model rejects unless the
     caller passes the raw body's ``raw_messages`` (see :func:`_parse_text_conversation`).
@@ -535,7 +548,7 @@ def render_chat(
         # The parts' rows replace their marker text only on the chat route.
         raise UnsupportedRenderError("prompt_embeds parts are not supported by prompt rendering.")
     if request.prompt_token_ids is not None:
-        return RenderedPrompt(token_ids=list(request.prompt_token_ids))
+        return RenderedPrompt(token_ids=rendered_prompt_ids(request, res, request.prompt_token_ids))
     prepared = prepare_chat_request(request, res)
 
     if res.use_harmony:
@@ -548,7 +561,7 @@ def render_chat(
             )
         token_ids = res.extension.render_prompt(request, res)
         if token_ids is not None:
-            return RenderedPrompt(token_ids=list(token_ids))
+            return RenderedPrompt(token_ids=rendered_prompt_ids(request, res, token_ids))
 
     if _has_media(request.messages):
         raise UnsupportedRenderError("Multimodal input is not supported by prompt rendering.")

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -310,7 +310,14 @@ class SamplingParams:
         ignore_eos (bool): Whether to ignore the EOS token and continue generating tokens after the EOS token is generated. Defaults to False.
         detokenize (bool): Whether to detokenize the output. Defaults to True.
         add_special_tokens (bool): Whether to add special tokens to the prompt. Defaults to True.
-        truncate_prompt_tokens (int, optional): If set to an integer k, will use only the last k tokens from the prompt (i.e., left truncation). Defaults to None.
+        truncate_prompt_tokens (int, optional): Keep the last k prompt tokens for a
+            positive integer k. Defaults to None. If a text processor does not apply
+            the limit, the final ID slice drops any leading BOS token outside
+            the retained suffix. Python callers must supply final
+            IDs for raw encoder inputs and prompts with positioned embedding rows.
+            In chat, truncating a template's trailing reasoning marker can
+            change whether output appears in reasoning or content.
+            The HTTP completions endpoint rejects this option with ``prompt_embeds``.
         skip_special_tokens (bool): Whether to skip special tokens in the output. Defaults to True.
         spaces_between_special_tokens (bool): Whether to add spaces between special tokens in the output. Defaults to True.
     """  # noqa: E501
@@ -501,6 +508,11 @@ class SamplingParams:
 
         self.logprobs_mode = LogprobMode(self.logprobs_mode)
 
+        if self.truncate_prompt_tokens is not None and (
+            isinstance(self.truncate_prompt_tokens, bool)
+            or not isinstance(self.truncate_prompt_tokens, int)
+        ):
+            raise ValueError("truncate_prompt_tokens must be an integer")
         if self.truncate_prompt_tokens is not None and self.truncate_prompt_tokens < 1:
             raise ValueError(
                 f"truncate_prompt_tokens must be >= 1, got {self.truncate_prompt_tokens}"

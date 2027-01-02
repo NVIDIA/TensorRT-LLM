@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,7 @@ import json
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
                     Tuple, Union)
 
@@ -516,11 +517,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
     res: List[str] = []
     ranks_stable = _has_stable_output_ranks(rsp)
     finish_reason_sent = args.finish_reason_sent if ranks_stable else {}
-    # num_prompt_tokens stays None until a prompt length is recorded, and only
-    # the usage branches below consume it, so offset it only once it exists.
-    prompt_tokens = args.num_prompt_tokens
-    if prompt_tokens is not None:
-        prompt_tokens -= args.num_prompt_tokens_offset
+    prompt_tokens = args.usage_num_prompt_tokens()
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     stream_response_id, stream_created = _ensure_stream_metadata(
         args, rsp, "chatcmpl")
@@ -911,7 +908,8 @@ def chat_response_post_processor(
             full_message = args.last_message_content + choice.message.content
             choice.message.content = full_message
 
-    num_prompt_tokens = args.num_prompt_tokens - args.num_prompt_tokens_offset
+    num_prompt_tokens = args.usage_num_prompt_tokens()
+    assert num_prompt_tokens is not None
     num_generated_tokens = sum(len(output.token_ids) for output in rsp.outputs)
     usage = UsageInfo(
         prompt_tokens=num_prompt_tokens,
@@ -971,10 +969,12 @@ class CompletionPostprocArgs(PostprocArgs):
         )
 
 
-def create_completion_logprobs(token_ids: List[int],
-                               tokenizer: TransformersTokenizer,
-                               logprobs: List[float] | TokenLogprobs,
-                               initial_offset: int = 0) -> CompletionLogProbs:
+def create_completion_logprobs(
+        token_ids: List[int],
+        tokenizer: TransformersTokenizer,
+        logprobs: List[float] | TokenLogprobs,
+        initial_offset: int = 0,
+        first_token: Optional[str] = None) -> CompletionLogProbs:
     assert len(token_ids) == len(logprobs), \
             "token_ids and logprobs have different lengths"
     text_offset = []
@@ -984,17 +984,18 @@ def create_completion_logprobs(token_ids: List[int],
     # A token's offset is where it starts: the length of the text before it.
     offset = initial_offset
     for token_id, logprob in zip(token_ids, logprobs):
+        token = first_token if not tokens and first_token is not None else tokenizer.decode(
+            token_id)
         if isinstance(logprob, dict):
             token_logprobs.append(max(logprob[token_id].logprob, -9999.0))
             top_logprobs_list.append({
-                tokenizer.decode(tid):
+                (token if tid == token_id else tokenizer.decode(tid)):
                 max(lp.logprob, -9999.0)
                 for tid, lp in logprob.items()
             })
         else:
             token_logprobs.append(max(logprob, -9999.0))
 
-        token = tokenizer.decode(token_id)
         text_offset.append(offset)
         offset += len(token)
         tokens.append(token)
@@ -1004,33 +1005,65 @@ def create_completion_logprobs(token_ids: List[int],
                               top_logprobs=top_logprobs_list)
 
 
-def create_echo_prompt_logprobs(
-        prompt_token_ids: List[int], tokenizer: TransformersTokenizer,
-        prompt_logprobs: List[float] | TokenLogprobs) -> CompletionLogProbs:
-    """Logprobs of an echoed prompt, one entry per prompt token.
+_ECHO_DECODE_WINDOW = 1024
 
-    The first prompt token has no context, so its logprob is None, as in the
-    OpenAI completions API. Entry ``t`` of ``prompt_logprobs`` scores prompt
-    token ``t + 1``; an entry past the prompt scores the first generated token,
-    which the generated logprobs report.
+
+def create_echo_prompt_logprobs(
+        prompt_token_ids: List[int],
+        tokenizer: TransformersTokenizer,
+        prompt_logprobs: List[float] | TokenLogprobs,
+        *,
+        num_truncated_tokens: int = 0) -> CompletionLogProbs:
+    """Keep one entry per echoed token, including any left-truncated prefix.
+
+    The model never saw the prefix and the first retained token has no
+    context. Their scores are None. The first score belongs to the second
+    retained token. Generated logprobs cover the first generated token.
     """
     if not prompt_token_ids:
         raise ValueError("prompt_token_ids must be non-empty")
-    first_token = tokenizer.decode(prompt_token_ids[0])
-    scored_ids = prompt_token_ids[1:]
+    if not 0 <= num_truncated_tokens < len(prompt_token_ids):
+        raise ValueError("truncation must leave at least one prompt token")
+    unscored = num_truncated_tokens + 1
+    scored_ids = prompt_token_ids[unscored:]
     if len(prompt_logprobs) < len(scored_ids):
         raise ValueError(
             f"prompt_logprobs length ({len(prompt_logprobs)}) is shorter than "
             f"scored prompt tokens ({len(scored_ids)})")
+    tokens = []
+    offsets = []
+    offset = 0
+    decode = tokenizer.decode
+    if num_truncated_tokens:
+        # Avoid cache misses on high-diversity prefixes. Limit both the
+        # duplicate check and the per-prompt cache to one window.
+        sample = prompt_token_ids[:min(unscored, _ECHO_DECODE_WINDOW)]
+        if len(set(sample)) < len(sample):
+            decode = lru_cache(maxsize=_ECHO_DECODE_WINDOW)(decode)
+    for i in range(unscored):
+        token = decode(prompt_token_ids[i])
+        tokens.append(token)
+        offsets.append(offset)
+        offset += len(token)
+    has_top = bool(prompt_logprobs) and isinstance(prompt_logprobs[0], dict)
+    if not scored_ids:
+        top_logprobs = [None] * unscored if has_top else []
+        return CompletionLogProbs(text_offset=offsets,
+                                  token_logprobs=[None] * unscored,
+                                  tokens=tokens,
+                                  top_logprobs=top_logprobs)
+    boundary_id = prompt_token_ids[unscored - 1]
+    first_token = tokens[-1] if scored_ids[0] == boundary_id else None
     scored = create_completion_logprobs(scored_ids,
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
-                                        initial_offset=len(first_token))
-    top_logprobs = ([None] + scored.top_logprobs if prompt_logprobs
-                    and isinstance(prompt_logprobs[0], dict) else [])
-    return CompletionLogProbs(text_offset=[0] + scored.text_offset,
-                              token_logprobs=[None] + scored.token_logprobs,
-                              tokens=[first_token] + scored.tokens,
+                                        initial_offset=offset,
+                                        first_token=first_token)
+    top_logprobs = ([None] * unscored + scored.top_logprobs if has_top else [])
+    return CompletionLogProbs(text_offset=offsets + scored.text_offset,
+                              token_logprobs=[None] * unscored +
+                              scored.token_logprobs,
+                              tokens=tokens + scored.tokens,
                               top_logprobs=top_logprobs)
 
 
@@ -1051,8 +1084,11 @@ def _echo_prompt_logprobs(
          for other in outputs if other.prompt_logprobs), None)
     if not prompt_logprobs:
         return None
-    return create_echo_prompt_logprobs(args.prompt_token_ids, args.tokenizer,
-                                       prompt_logprobs)
+    return create_echo_prompt_logprobs(
+        args.prompt_token_ids,
+        args.tokenizer,
+        prompt_logprobs,
+        num_truncated_tokens=args.num_truncated_prompt_tokens)
 
 
 def _token_text_length(logprobs: CompletionLogProbs) -> int:
@@ -1330,16 +1366,6 @@ class ResponsesAPIPostprocArgs(PostprocArgs):
     reasoning_parser: Optional[str] = None
     tool_parser: Optional[str] = None
     streaming_processor: Optional[ResponsesStreamingProcessor] = None
-
-    def usage_num_prompt_tokens(self) -> Optional[int]:
-        """The prompt length usage reports, counted as on the chat route.
-
-        The recorded prompt length less ``num_prompt_tokens_offset``, or
-        ``None`` while no length is recorded.
-        """
-        if self.num_prompt_tokens is None:
-            return None
-        return self.num_prompt_tokens - self.num_prompt_tokens_offset
 
 
 @nvtx_range_debug("responses_api_post_processor")

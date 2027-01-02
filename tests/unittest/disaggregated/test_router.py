@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -2083,10 +2083,13 @@ async def test_conversation_router_prefix_and_token_id_paths():
     # Text prefix matching: multi-turn without conversation_id
     router = ConversationRouter(server_role=None, servers=servers)
     req1 = _make_request(prompt=base)
+    req1.truncate_prompt_tokens = 128
     s1, _ = await router.get_next_server(req1)
+    assert router._get_content_load(s1) > 0
     await router.finish_request(req1)
     for ext in ["y" * 50, "y" * 50 + "z" * 50]:
         req = _make_request(prompt=base + ext)
+        req.truncate_prompt_tokens = 128
         s, _ = await router.get_next_server(req)
         assert s == s1, "Extended prompt should prefix-match turn 1"
         await router.finish_request(req)
@@ -2185,6 +2188,24 @@ def _count_hashing(router):
 
     router._conversation_content_hashes = counting
     return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow", ["specific", "always"])
+async def test_conversation_router_truncated_prefix(follow: str) -> None:
+    """Only discount a prefix if the worker can reuse it."""
+    router = ConversationRouter(server_role=None,
+                                servers=["server1", "server2"],
+                                new_conversation_follow=follow,
+                                **_NEW_CONV_ARGS)
+    first = _conv_token_request("a", _SHARED_PREFIX + [1] * 40)
+    second = _conv_token_request("b", _SHARED_PREFIX + [2] * 40)
+    second.truncate_prompt_tokens = 128
+    a, _ = await router.get_next_server(first)
+    b, _ = await router.get_next_server(second)
+    assert (a == b) == (follow == "specific")
+    await router.finish_request(first)
+    await router.finish_request(second)
 
 
 @pytest.mark.asyncio

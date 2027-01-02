@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -187,12 +187,14 @@ def test_chat_ids_are_the_servers_and_are_forwarded(router, same_server):
     assert request.prompt_token_ids == expected
 
 
-def test_a_truncated_chat_forwards_its_last_ids(router, same_server):
-    """The router forwards the ids the server would keep under truncate_prompt_tokens."""
-    expected = _servers_chat_ids(router, _MESSAGES)
+def test_a_truncated_chat_keeps_text_for_the_worker(router, same_server) -> None:
+    """Route by load when a suffix could change the worker's rendering decisions."""
     request = ChatCompletionRequest(model="m", messages=_MESSAGES, truncate_prompt_tokens=2)
-    assert router._routing_key_sync(request)["num_tokens"] == 2
-    assert request.prompt_token_ids == expected[-2:]
+    key = router._routing_key_sync(request)
+    assert key["num_tokens"] == 2
+    assert not key["block_hashes_by_algo"]
+    assert key["conv_key"] is None
+    assert request.prompt_token_ids is None
 
 
 def test_a_generation_router_leaves_the_relayed_context_ids_to_the_worker(router, same_server):

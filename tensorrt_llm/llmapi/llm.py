@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -72,6 +72,7 @@ from ..inputs.multimodal import (MultimodalParams, _conflicting_mm_field,
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
+from ..inputs.tokenization import prompt_id_limit
 from ..logger import logger
 from ..mapping import CpType
 from ..sampling_params import SamplingParams
@@ -1192,7 +1193,12 @@ class BaseLLM:
             else:
                 (prompt_token_ids, prompt, multimodal_params,
                  encoder_input_token_ids) = self._preprocess(
-                     inputs, sampling_params, disaggregated_params)
+                     inputs,
+                     sampling_params,
+                     disaggregated_params,
+                     prompt_embeds,
+                     _postproc_params,
+                 )
 
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
@@ -1376,6 +1382,8 @@ class BaseLLM:
         inputs: Optional[Union[PromptInputs, PreprocessedInputs]],
         sampling_params: SamplingParams,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        prompt_embeds: Optional[PromptEmbeds] = None,
+        postproc_params: Optional[PostprocParams] = None,
     ) -> Tuple[List[int], Optional[str], Optional[MultimodalParams],
                Optional[List[int]]]:
         """Preprocess raw prompts into token IDs and multimodal params.
@@ -1663,6 +1671,34 @@ class BaseLLM:
                     "Multimodal handoff differs from the processed prompt or item runs"
                 )
 
+        # A processor can return plain IDs after it checks media placeholders.
+        # Prepared inputs, handoffs and positioned rows keep their original layout.
+        limit = prompt_id_limit(sampling_params.truncate_prompt_tokens,
+                                disaggregated_params)
+        if (limit is not None and prompt_token_ids is not None
+                and len(prompt_token_ids) > limit and prepared is None
+                and prompt_embeds is None and multimodal_params is None
+                and not inputs.get("multi_modal_data")
+                and inputs.get("multi_modal_embeddings") is None
+                and not has_mm_handoff and not self._is_encoder_decoder_model()
+                and (disaggregated_params is None
+                     or disaggregated_params.prompt_embeds is None)):
+            dropped = len(prompt_token_ids) - limit
+            # Validate the full prompt, including the IDs the executor will never see.
+            if getattr(self, "_is_remote_engine_frontend", False) is True:
+                from .engine_client.grpc.request_mapper import \
+                    apply_prompt_truncation
+                prompt_token_ids = apply_prompt_truncation(
+                    prompt_token_ids, sampling_params)
+            else:
+                if isinstance(
+                        prompt_token_ids, list
+                ) and not BaseLLM._is_token_id_list(prompt_token_ids):
+                    raise TypeError("prompt_token_ids must contain integers")
+                prompt_token_ids = prompt_token_ids[-limit:]
+            if postproc_params and postproc_params.postproc_args:
+                postproc_params.postproc_args.num_truncated_prompt_tokens = dropped
+
         if export_handles:
             assert multimodal_params is not None
             # Convert to shared tensor handle to reduce IPC overhead
@@ -1760,6 +1796,7 @@ class BaseLLM:
                  inputs,
                  sampling_params,
                  disaggregated_params,
+                 prompt_embeds,
              )
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,

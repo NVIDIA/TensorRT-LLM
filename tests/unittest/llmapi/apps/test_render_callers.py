@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
@@ -190,16 +191,106 @@ class TestRouterWriteBack:
         fingerprint = _Router.worker_fingerprint(tokenizer)
         router._server_info = {name: {"render_fingerprint": fingerprint} for name in servers}
 
+    @pytest.mark.parametrize("limit", [None, 32768])
     def test_ids_are_forwarded_when_every_worker_reports_a_matching_fingerprint(
-        self, router, tokenizer
+        self, router, tokenizer, limit: int | None
     ) -> None:
         self._trust(router, tokenizer)
-        request = chat_request()
+        request = chat_request(truncate_prompt_tokens=limit)
+        expected = self._expected_ids(tokenizer, request)
 
-        ids = router._tokenize(request)[0]
+        key = router._routing_key_sync(request)
 
-        assert ids == self._expected_ids(tokenizer, request)
-        assert request.prompt_token_ids == ids
+        assert request.prompt_token_ids == expected
+        assert key["block_hashes_by_algo"]
+        assert key["conv_key"] is not None
+
+    @pytest.mark.parametrize(
+        "trusted, kwargs",
+        [(True, {}), (True, {"echo": True}), (True, {"add_special_tokens": False}), (False, {})],
+    )
+    def test_limited_completion_reuses_only_equivalent_ids(
+        self, router, tokenizer, trusted, kwargs
+    ) -> None:
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        if trusted:
+            self._trust(router, tokenizer)
+        prompt = "hello world"
+        request = CompletionRequest(
+            model="m", prompt=prompt, truncate_prompt_tokens=32768, **kwargs
+        )
+        router._routing_key_sync(request)
+        assert request.prompt == (
+            tokenizer(prompt)["input_ids"] if trusted and not kwargs else prompt
+        )
+
+    def test_limited_relay_uses_worker_ids_without_fingerprints(self, router) -> None:
+        request = chat_request(
+            prompt_token_ids_b64=base64.b64encode(b"\x01\x00\x00\x00" * 65).decode(),
+            truncate_prompt_tokens=4096,
+        )
+        key = router._routing_key_sync(request)
+        assert key["block_hashes_by_algo"][KV_CACHE_HASH_ALGO_DEFAULT][0]
+        assert key["num_tokens"] == 65
+
+    def test_unrenderable_limited_chat_has_no_affinity(self, router, tokenizer) -> None:
+        from tensorrt_llm.serve.render import UnrenderableMessagesError
+
+        self._trust(router, tokenizer)
+        with mock.patch(
+            "tensorrt_llm.serve.router_utils.render_chat",
+            side_effect=UnrenderableMessagesError("bad"),
+        ):
+            key = router._routing_key_sync(chat_request(truncate_prompt_tokens=32768))
+        assert not key["block_hashes_by_algo"]
+        assert key["conv_key"] is None
+
+    def test_binding_limit_keeps_text_for_the_worker(self, router, tokenizer) -> None:
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        self._trust(router, tokenizer)
+        text = CompletionRequest(model="m", prompt="hello world", truncate_prompt_tokens=1)
+        chat = chat_request(truncate_prompt_tokens=1)
+        for request in (text, chat):
+            key = router._routing_key_sync(request)
+            assert not key["block_hashes_by_algo"]
+            assert key["num_tokens"] > 0
+        assert text.prompt == "hello world"
+        assert chat.prompt_token_ids is None
+
+    def test_harmony_limits_only_plain_ids(self) -> None:
+        res = resources(None, use_harmony=True)
+        request = chat_request(truncate_prompt_tokens=1)
+        with mock.patch.object(res.extension, "render_prompt", return_value=[10, 20]):
+            assert render_chat(request, res).token_ids == [20]
+        media = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.com/img"}}],
+            }
+        ]
+        request = chat_request(messages=media, prompt_token_ids=[10, 20], truncate_prompt_tokens=1)
+        assert render_chat(request, res).token_ids == [10, 20]
+
+    def test_binding_limit_skips_prefix_routing_but_keeps_load(self) -> None:
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        router, patcher = _Router.build(None, ["server1"])
+        ids = list(range(96))
+        chat = chat_request(prompt_token_ids=ids, truncate_prompt_tokens=2)
+        try:
+            for request in (
+                CompletionRequest(model="m", prompt=ids, truncate_prompt_tokens=2),
+                chat,
+            ):
+                key = router._routing_key_sync(request)
+                assert not key["block_hashes_by_algo"]
+                assert key["conv_key"] is None
+                assert key["num_tokens"] == len(ids)
+            assert chat.prompt_token_ids == ids
+        finally:
+            patcher.stop()
 
     def test_ids_are_not_forwarded_when_a_worker_reports_no_fingerprint(
         self, router, tokenizer
@@ -217,6 +308,11 @@ class TestRouterWriteBack:
         # Routing still uses the router's own ids.
         assert ids == self._expected_ids(tokenizer, request)
         assert router._render_fallbacks == 1
+
+        request.truncate_prompt_tokens = 32768
+        key = router._routing_key_sync(request)
+        assert not key["block_hashes_by_algo"]
+        assert key["conv_key"] is None
 
     def test_ids_are_not_forwarded_when_a_worker_has_no_server_info(
         self, router, tokenizer
@@ -250,6 +346,11 @@ class TestRouterWriteBack:
 
         assert request.prompt_token_ids is None
         assert "server2 (renders differently" in logger.warning.call_args.args[0]
+
+        request.truncate_prompt_tokens = 32768
+        key = router._routing_key_sync(request)
+        assert not key["block_hashes_by_algo"]
+        assert key["conv_key"] is None
 
     def test_the_fallback_is_reported_again_only_when_its_cause_changes(
         self, router, tokenizer
@@ -337,20 +438,21 @@ class TestRouterWriteBack:
         }
         return built, patcher
 
-    @pytest.mark.parametrize("parser", ["poolside_v1", "laguna"])
+    @pytest.mark.parametrize("parser", ["poolside_v1", "laguna", "glm"])
+    @pytest.mark.parametrize("limit", [None, 32768])
     def test_ids_are_not_forwarded_to_a_worker_whose_parser_reads_the_mode_off_the_prompt(
-        self, parser
+        self, parser, limit
     ) -> None:
         # A forwarded request is an ordinary chat request carrying prompt_token_ids: the
         # worker never sees the rendered text, so a reasoning mode read off the prompt (here a
         # template that prefills "<think>") would be lost. The worker must render it itself.
         built, patcher = self._thinking_router(parser)
         try:
-            request = chat_request()
-
-            ids = built._tokenize(request)[0]
-
-            assert ids  # still used for routing
+            request = chat_request(truncate_prompt_tokens=limit)
+            key = built._routing_key_sync(request)
+            assert key["num_tokens"] > 0
+            assert key["block_hashes_by_algo"]
+            assert key["conv_key"] is not None
             assert request.prompt_token_ids is None
         finally:
             patcher.stop()
@@ -458,6 +560,11 @@ class TestRouterWriteBack:
         assert ids  # still used for routing
         assert request.prompt_token_ids is None
 
+        request.truncate_prompt_tokens = 32768
+        key = router._routing_key_sync(request)
+        assert not key["block_hashes_by_algo"]
+        assert key["conv_key"] is None
+
     def test_media_is_routed_on_an_estimate_and_never_forwarded(self, router, tokenizer) -> None:
         self._trust(router, tokenizer)
         request = chat_request(
@@ -476,6 +583,11 @@ class TestRouterWriteBack:
 
         assert ids
         assert request.prompt_token_ids is None
+
+        request.truncate_prompt_tokens = 32768
+        key = router._routing_key_sync(request)
+        assert not key["block_hashes_by_algo"]
+        assert key["conv_key"] is None
 
     def test_a_request_the_router_rendered_but_did_not_write_back_keeps_its_tool_calls(
         self, router
