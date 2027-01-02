@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Generic conformance checks for all VisualGen Modeling V2 families and targets."""
@@ -13,6 +13,7 @@ import inspect
 import re
 import shlex
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -20,6 +21,7 @@ from types import ModuleType
 import pytest
 import torch
 import yaml
+from _pytest.mark.expression import Expression
 
 pytestmark = pytest.mark.cpu_only
 
@@ -715,48 +717,10 @@ def _collect_unit_test_nodes(path: Path, rel: str) -> list[_UnitTestNode]:
     return nodes
 
 
-def _eval_pytest_expr(expr: str, match_token) -> bool:
-    tokens = re.findall(r"\(|\)|[^\s()]+", expr)
-    if not tokens:
+def _eval_pytest_expr(expr: str, match_token: Callable[[str], bool]) -> bool:
+    if not expr.strip():
         return True
-    pos = 0
-
-    def parse_or() -> bool:
-        nonlocal pos
-        val = parse_and()
-        while pos < len(tokens) and tokens[pos] == "or":
-            pos += 1
-            rhs = parse_and()
-            val = val or rhs
-        return val
-
-    def parse_and() -> bool:
-        nonlocal pos
-        val = parse_not()
-        while pos < len(tokens) and tokens[pos] == "and":
-            pos += 1
-            rhs = parse_not()
-            val = val and rhs
-        return val
-
-    def parse_not() -> bool:
-        nonlocal pos
-        if pos < len(tokens) and tokens[pos] == "not":
-            pos += 1
-            return not parse_not()
-        if pos < len(tokens) and tokens[pos] == "(":
-            pos += 1
-            val = parse_or()
-            if pos < len(tokens) and tokens[pos] == ")":
-                pos += 1
-            return val
-        if pos < len(tokens):
-            tok = tokens[pos]
-            pos += 1
-            return match_token(tok)
-        return False
-
-    return parse_or()
+    return Expression.compile(expr).evaluate(match_token)
 
 
 def _k_token_matches(tok: str, node: _UnitTestNode) -> bool:
@@ -779,15 +743,20 @@ def _k_token_matches(tok: str, node: _UnitTestNode) -> bool:
 def _selected_test_nodes(
     entry: str, rel: str, nodes: list[_UnitTestNode], *, stage_is_cpu: bool
 ) -> set[str]:
+    """Return node IDs in `rel` statically selected by one test-db entry.
+
+    Models path matching, `::` node selectors, `--ignore` / `--ignore-glob`,
+    `-k` / `-m` expressions, and the CPU (`cpu_only`) vs GPU (`not cpu_only`)
+    stage marker split from `unittestMarkExpr` in `jenkins/L0_Test.groovy`.
+    Intentionally leaves out block conditions, `post_merge` filtering, waives,
+    QA test lists, and per-case `[id]` filtering.
+    """
     first = entry.split(None, 1)
     if not first or not _at_or_under(rel, first[0].split("::", 1)[0]):
         return set()
     parts = shlex.split(entry)
     target_path, *sel_parts = parts[0].split("::")
-    if sel_parts:
-        if rel != target_path:
-            return set()
-    elif not _at_or_under(rel, target_path):
+    if sel_parts and rel != target_path:
         return set()
 
     k_exprs: list[str] = []
@@ -879,8 +848,16 @@ def _find_test_db_registration_gaps(repo: Path = _REPO) -> list[str]:
     return violations
 
 
-def _op_wrapper_symbols_with_cells(tree: ast.Module) -> tuple[list[str], bool]:
-    op_classes: set[str] = set()
+@dataclass(frozen=True)
+class _OpCellsEntry:
+    label: str
+    instance_names: frozenset[str]
+    class_name: str
+    any_attr: bool
+
+
+def _op_wrapper_entries_with_cells(tree: ast.Module) -> list[_OpCellsEntry]:
+    op_classes: list[str] = []
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
             continue
@@ -904,32 +881,53 @@ def _op_wrapper_symbols_with_cells(tree: ast.Module) -> tuple[list[str], bool]:
             for stmt in node.body
         )
         if has_cells:
-            op_classes.add(node.name)
+            op_classes.append(node.name)
     if not op_classes:
-        return [], False
+        return []
 
-    instances: list[str] = []
+    instances_by_cls: dict[str, list[str]] = {cls_name: [] for cls_name in op_classes}
     for node in tree.body:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            fn = node.value.func
+            callee_expr = node.value.func
             fn_name = (
-                fn.id
-                if isinstance(fn, ast.Name)
-                else fn.attr
-                if isinstance(fn, ast.Attribute)
+                callee_expr.id
+                if isinstance(callee_expr, ast.Name)
+                else callee_expr.attr
+                if isinstance(callee_expr, ast.Attribute)
                 else ""
             )
-            if fn_name in op_classes:
+            if fn_name in instances_by_cls:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
-                        instances.append(tgt.id)
-    if instances:
-        return instances, False
-    return sorted(op_classes), True
+                        instances_by_cls[fn_name].append(tgt.id)
+
+    entries: list[_OpCellsEntry] = []
+    for cls_name in op_classes:
+        insts = instances_by_cls[cls_name]
+        if insts:
+            for inst_name in insts:
+                entries.append(
+                    _OpCellsEntry(
+                        label=inst_name,
+                        instance_names=frozenset({inst_name}),
+                        class_name=cls_name,
+                        any_attr=False,
+                    )
+                )
+        else:
+            entries.append(
+                _OpCellsEntry(
+                    label=cls_name,
+                    instance_names=frozenset(),
+                    class_name=cls_name,
+                    any_attr=len(op_classes) == 1,
+                )
+            )
+    return entries
 
 
-def _resolve_symbol_aliases(
-    tree: ast.Module, full_mod: str, stem: str, symbol: str
+def _resolve_names_aliases(
+    tree: ast.Module, full_mod: str, stem: str, names: frozenset[str]
 ) -> tuple[set[str], set[str]]:
     mod_aliases: set[str] = set()
     direct_aliases: set[str] = set()
@@ -943,10 +941,10 @@ def _resolve_symbol_aliases(
             mod = node.module or ""
             if mod in (full_mod, stem):
                 for alias in node.names:
-                    if alias.name in (symbol, "*"):
-                        direct_aliases.add(
-                            alias.asname or (symbol if alias.name == "*" else alias.name)
-                        )
+                    if alias.name in names:
+                        direct_aliases.add(alias.asname or alias.name)
+                    elif alias.name == "*":
+                        direct_aliases.update(names)
             elif mod and mod == parent_mod:
                 for alias in node.names:
                     if alias.name == stem:
@@ -954,11 +952,11 @@ def _resolve_symbol_aliases(
     return mod_aliases, direct_aliases
 
 
-def _expr_matches_symbol(
+def _expr_matches_names(
     expr: ast.AST,
     mod_aliases: set[str],
     direct_aliases: set[str],
-    symbol: str,
+    names: frozenset[str],
     *,
     any_attr: bool,
 ) -> bool:
@@ -968,39 +966,49 @@ def _expr_matches_symbol(
         isinstance(expr, ast.Attribute)
         and isinstance(expr.value, ast.Name)
         and expr.value.id in mod_aliases
-        and (any_attr or expr.attr == symbol)
+        and (any_attr or expr.attr in names)
     )
 
 
-def _expand_local_aliases(
-    scope: ast.AST,
+def _is_class_construction(
+    expr: ast.AST,
     mod_aliases: set[str],
-    base_aliases: set[str],
-    symbol: str,
+    class_aliases: set[str],
+    class_names: frozenset[str],
+) -> bool:
+    return isinstance(expr, ast.Call) and _expr_matches_names(
+        expr.func, mod_aliases, class_aliases, class_names, any_attr=False
+    )
+
+
+def _expand_instance_aliases(
+    nodes: list[ast.AST],
+    mod_aliases: set[str],
+    base_inst_aliases: set[str],
+    inst_names: frozenset[str],
+    class_aliases: set[str],
+    class_names: frozenset[str],
     *,
     any_attr: bool,
 ) -> set[str]:
-    aliases = set(base_aliases)
-    for node in ast.walk(scope):
+    aliases = set(base_inst_aliases)
+    for node in nodes:
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            and any(
-                _expr_matches_symbol(sub, mod_aliases, aliases, symbol, any_attr=any_attr)
+        ):
+            if _is_class_construction(node.value, mod_aliases, class_aliases, class_names) or any(
+                _expr_matches_names(sub, mod_aliases, aliases, inst_names, any_attr=any_attr)
                 for sub in ast.walk(node.value)
-            )
-        ):
-            aliases.add(node.targets[0].id)
-        elif (
-            isinstance(node, ast.For)
-            and isinstance(node.target, ast.Name)
-            and any(
-                _expr_matches_symbol(sub, mod_aliases, aliases, symbol, any_attr=any_attr)
+            ):
+                aliases.add(node.targets[0].id)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            if any(
+                _expr_matches_names(sub, mod_aliases, aliases, inst_names, any_attr=any_attr)
                 for sub in ast.walk(node.iter)
-            )
-        ):
-            aliases.add(node.target.id)
+            ):
+                aliases.add(node.target.id)
     return aliases
 
 
@@ -1008,35 +1016,57 @@ def _tree_drives_symbol_cells(
     tree: ast.Module,
     full_mod: str,
     stem: str,
-    symbol: str,
-    all_symbols: set[str],
-    *,
-    any_attr: bool,
+    entry: _OpCellsEntry,
+    all_symbols: frozenset[str],
 ) -> bool:
-    mod_aliases, direct_aliases = _resolve_symbol_aliases(tree, full_mod, stem, symbol)
-    if not mod_aliases and not direct_aliases:
+    """Return whether `tree` drives `.CELLS` and exercises `entry` against `.reference`.
+
+    Static AST check: recognizes direct or module-qualified imports of an
+    exported singleton or its `OpWrapper` class, module-level and local aliases,
+    same-file helper delegation (positional and keyword arguments), and
+    `certified_cells(...)`. Intentionally does not execute test code or chase
+    cross-file helper modules.
+    """
+    class_names = frozenset({entry.class_name})
+    mod_aliases, inst_aliases = _resolve_names_aliases(tree, full_mod, stem, entry.instance_names)
+    cls_mod_aliases, class_aliases = _resolve_names_aliases(tree, full_mod, stem, class_names)
+    mod_aliases |= cls_mod_aliases
+    if not mod_aliases and not inst_aliases and not class_aliases:
         return False
 
-    sibling_aliases = set(direct_aliases)
-    for sib in all_symbols:
-        _, sib_direct = _resolve_symbol_aliases(tree, full_mod, stem, sib)
-        sibling_aliases |= sib_direct
+    _, sibling_aliases = _resolve_names_aliases(tree, full_mod, stem, all_symbols)
+    sibling_aliases |= inst_aliases | class_aliases
+    module_inst_aliases = _expand_instance_aliases(
+        tree.body,
+        mod_aliases,
+        inst_aliases,
+        entry.instance_names,
+        class_aliases,
+        class_names,
+        any_attr=entry.any_attr,
+    )
+    sibling_aliases |= module_inst_aliases
 
+    all_entry_names = entry.instance_names | class_names
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            fn = node.func
+            callee_expr = node.func
             fn_name = (
-                fn.attr
-                if isinstance(fn, ast.Attribute)
-                else fn.id
-                if isinstance(fn, ast.Name)
+                callee_expr.attr
+                if isinstance(callee_expr, ast.Attribute)
+                else callee_expr.id
+                if isinstance(callee_expr, ast.Name)
                 else ""
             )
             if (
                 fn_name == "certified_cells"
                 and node.args
-                and _expr_matches_symbol(
-                    node.args[0], mod_aliases, direct_aliases, symbol, any_attr=any_attr
+                and _expr_matches_names(
+                    node.args[0],
+                    mod_aliases,
+                    module_inst_aliases | class_aliases,
+                    all_entry_names,
+                    any_attr=entry.any_attr,
                 )
             ):
                 return True
@@ -1062,21 +1092,25 @@ def _tree_drives_symbol_cells(
         owner = attr.value
         if isinstance(owner, ast.Name):
             return owner.id in sibling_aliases
+        if _is_class_construction(owner, mod_aliases, class_aliases, class_names):
+            return True
         return (
             isinstance(owner, ast.Attribute)
             and isinstance(owner.value, ast.Name)
             and owner.value.id in mod_aliases
-            and (any_attr or owner.attr in all_symbols)
+            and (entry.any_attr or owner.attr in all_symbols)
         )
 
     cells_helpers = {
         name
-        for name, fn in helpers.items()
-        if any(isinstance(sub, ast.Attribute) and is_entry_cells(sub) for sub in ast.walk(fn))
+        for name, helper_fn in helpers.items()
+        if any(
+            isinstance(sub, ast.Attribute) and is_entry_cells(sub) for sub in ast.walk(helper_fn)
+        )
     }
 
-    def drives_cells(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        for dec in fn.decorator_list:
+    def drives_cells(target_fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for dec in target_fn.decorator_list:
             for sub in ast.walk(dec):
                 if isinstance(sub, ast.Attribute) and is_entry_cells(sub):
                     return True
@@ -1087,7 +1121,7 @@ def _tree_drives_symbol_cells(
                 ):
                     return True
         visited: set[str] = set()
-        stack: list[ast.AST] = [fn]
+        stack: list[ast.AST] = [target_fn]
         while stack:
             cur = stack.pop()
             for sub in ast.walk(cur):
@@ -1108,32 +1142,43 @@ def _tree_drives_symbol_cells(
                             stack.append(helpers[ref.id])
         return False
 
-    def calls_op_and_reference(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+    def matches_instance_expr(expr: ast.AST, aliases: set[str]) -> bool:
+        return _expr_matches_names(
+            expr, mod_aliases, aliases, entry.instance_names, any_attr=entry.any_attr
+        ) or _is_class_construction(expr, mod_aliases, class_aliases, class_names)
+
+    def calls_op_and_reference(
+        target_fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> tuple[bool, bool]:
         visited: set[str] = set()
-        queue: list[tuple[ast.AST, set[str]]] = [(fn, direct_aliases)]
+        queue: list[tuple[ast.AST, set[str]]] = [(target_fn, module_inst_aliases)]
         called_op = False
         called_ref = False
         while queue:
             scope, seed_aliases = queue.pop()
-            aliases = _expand_local_aliases(
-                scope, mod_aliases, seed_aliases, symbol, any_attr=any_attr
+            aliases = _expand_instance_aliases(
+                list(ast.walk(scope)),
+                mod_aliases,
+                seed_aliases,
+                entry.instance_names,
+                class_aliases,
+                class_names,
+                any_attr=entry.any_attr,
             )
             for sub in ast.walk(scope):
                 if not isinstance(sub, ast.Call):
                     continue
-                if _expr_matches_symbol(sub.func, mod_aliases, aliases, symbol, any_attr=any_attr):
+                if matches_instance_expr(sub.func, aliases):
                     called_op = True
                 elif (
                     isinstance(sub.func, ast.Call)
                     and sub.func.args
-                    and _expr_matches_symbol(
-                        sub.func.args[0], mod_aliases, aliases, symbol, any_attr=any_attr
-                    )
+                    and matches_instance_expr(sub.func.args[0], aliases)
                 ):
                     called_op = True
                 if isinstance(sub.func, ast.Attribute) and sub.func.attr == "reference":
-                    if _expr_matches_symbol(
-                        sub.func.value, mod_aliases, aliases, symbol, any_attr=any_attr
+                    if matches_instance_expr(sub.func.value, aliases) or _expr_matches_names(
+                        sub.func.value, mod_aliases, class_aliases, class_names, any_attr=False
                     ):
                         called_ref = True
                 if isinstance(sub.func, ast.Attribute) and sub.func.attr in (
@@ -1146,32 +1191,43 @@ def _tree_drives_symbol_cells(
                         visited.add(ref.id)
                         callee = helpers[ref.id]
                         extra: set[str] = set()
-                        param_names = [a.arg for a in callee.args.args]
+                        pos_params = [a.arg for a in callee.args.posonlyargs + callee.args.args]
+                        kw_params = {a.arg for a in callee.args.args + callee.args.kwonlyargs}
                         for arg_idx, arg in enumerate(sub.args):
-                            if arg_idx < len(param_names) and _expr_matches_symbol(
-                                arg, mod_aliases, aliases, symbol, any_attr=any_attr
-                            ):
-                                extra.add(param_names[arg_idx])
-                        queue.append((callee, direct_aliases | extra))
+                            if arg_idx < len(pos_params) and matches_instance_expr(arg, aliases):
+                                extra.add(pos_params[arg_idx])
+                        for kw in sub.keywords:
+                            if kw.arg in kw_params and matches_instance_expr(kw.value, aliases):
+                                extra.add(kw.arg)
+                        queue.append((callee, module_inst_aliases | extra))
         return called_op, called_ref
 
-    file_aliases = _expand_local_aliases(
-        tree, mod_aliases, direct_aliases, symbol, any_attr=any_attr
+    file_aliases = _expand_instance_aliases(
+        list(ast.walk(tree)),
+        mod_aliases,
+        module_inst_aliases,
+        entry.instance_names,
+        class_aliases,
+        class_names,
+        any_attr=entry.any_attr,
     )
     file_calls_reference = any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "reference"
-        and _expr_matches_symbol(
-            node.func.value, mod_aliases, file_aliases, symbol, any_attr=any_attr
+        and (
+            matches_instance_expr(node.func.value, file_aliases)
+            or _expr_matches_names(
+                node.func.value, mod_aliases, class_aliases, class_names, any_attr=False
+            )
         )
         for node in ast.walk(tree)
     )
 
-    for fn in test_fns:
-        if not drives_cells(fn):
+    for test_fn in test_fns:
+        if not drives_cells(test_fn):
             continue
-        called_op, called_ref = calls_op_and_reference(fn)
+        called_op, called_ref = calls_op_and_reference(test_fn)
         if called_op and (called_ref or file_calls_reference):
             return True
     return False
@@ -1204,27 +1260,27 @@ def _find_undriven_cells_entries(repo: Path = _REPO) -> list[str]:
         if "OpWrapper" not in src or "Cell(" not in src:
             continue
         tree = ast.parse(src, filename=str(entry))
-        symbols, any_attr = _op_wrapper_symbols_with_cells(tree)
-        if not symbols:
+        op_entries = _op_wrapper_entries_with_cells(tree)
+        if not op_entries:
             continue
         full_mod = f"{_V2_PACKAGE}." + ".".join(entry.relative_to(v2_root).with_suffix("").parts)
-        all_symbols = set(symbols)
+        all_symbols = frozenset(
+            name for item in op_entries for name in (item.class_name, *item.instance_names)
+        )
         test_files = _owning_unit_test_files(entry, v2_root, unit_root)
-        for symbol in symbols:
+        for op_entry in op_entries:
             driven = False
             for tf in test_files:
                 tf_tree = test_tree_cache.get(tf)
                 if tf_tree is None:
                     tf_tree = ast.parse(tf.read_text(encoding="utf-8"), filename=str(tf))
                     test_tree_cache[tf] = tf_tree
-                if _tree_drives_symbol_cells(
-                    tf_tree, full_mod, entry.stem, symbol, all_symbols, any_attr=any_attr
-                ):
+                if _tree_drives_symbol_cells(tf_tree, full_mod, entry.stem, op_entry, all_symbols):
                     driven = True
                     break
             if not driven:
                 rel = str(entry.relative_to(repo))
-                undriven.append(rel if any_attr else f"{rel}::{symbol}")
+                undriven.append(rel if op_entry.any_attr else f"{rel}::{op_entry.label}")
     return undriven
 
 
@@ -1236,8 +1292,10 @@ def test_visual_gen_unit_tests_are_registered_in_test_db() -> None:
 def test_visual_gen_cells_entries_are_driven_by_tests() -> None:
     undriven = _find_undriven_cells_entries()
     assert not undriven, (
-        "OpWrapper modules with CELLS must have a test that drives .CELLS and runs the op "
-        "against .reference(...): " + ", ".join(undriven)
+        "OpWrapper entries with CELLS must have a test in "
+        "catalog/<category>/[multi_gpu/]test_<entry>.py (for catalog ops) or "
+        "<family_or_target>/test_*.py (for family/target ops) that drives .CELLS and runs the "
+        "op against .reference(...): " + ", ".join(undriven)
     )
 
 
@@ -1656,6 +1714,8 @@ def test_test_db_registration_check_enforces_selectors_ignores_and_stage_markers
     (unit_dir / "ops" / "test_ignored_space.py").write_text(
         "def test_ignored():\n    assert True\n"
     )
+    (unit_dir / "ops" / "test_glob_eq.py").write_text("def test_glob_eq():\n    assert True\n")
+    (unit_dir / "ops" / "test_glob_sp.py").write_text("def test_glob_sp():\n    assert True\n")
     (unit_dir / "ops" / "test_k_miss.py").write_text("def test_actual():\n    assert True\n")
     (unit_dir / "ops" / "test_m_miss.py").write_text("def test_unmarked():\n    assert True\n")
     (unit_dir / "ops" / "test_stale_sel.py").write_text("def test_real():\n    assert True\n")
@@ -1679,20 +1739,24 @@ def test_test_db_registration_check_enforces_selectors_ignores_and_stage_markers
         f'      - {prefix}/ops/test_m_miss.py -m "gpu4"\n'
         f"      - {prefix}/ops --ignore {prefix}/ops/test_ignored_space.py"
         f" --ignore={prefix}/ops/test_gpu_op.py"
+        f" --ignore-glob=*test_glob_eq.py"
+        f" --ignore-glob *test_glob_sp.py"
         f" --ignore={prefix}/ops/test_k_miss.py"
         f" --ignore={prefix}/ops/test_m_miss.py"
         f" --ignore={prefix}/ops/test_stale_sel.py\n"
     )
-    violations = _find_test_db_registration_gaps(tmp_path)
-    assert not any("test_cpu_marked.py" in v for v in violations), violations
-    assert not any("test_gpu_op.py::test_smoke" in v for v in violations), violations
-    assert any("test_unmarked_in_cpu.py::test_wrong_stage" in v for v in violations), violations
-    assert any("test_cpu_in_gpu.py::test_wrong_stage" in v for v in violations), violations
-    assert any("test_gpu_op.py::test_cells" in v for v in violations), violations
-    assert any("test_ignored_space.py::test_ignored" in v for v in violations), violations
-    assert any("test_k_miss.py::test_actual" in v for v in violations), violations
-    assert any("test_m_miss.py::test_unmarked" in v for v in violations), violations
-    assert any("test_stale_sel.py::test_real" in v for v in violations), violations
+    assert _find_test_db_registration_gaps(tmp_path) == [
+        f"{prefix}/ops/test_glob_eq.py::test_glob_eq: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_glob_sp.py::test_glob_sp: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_gpu_op.py::test_cells: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_ignored_space.py::test_ignored: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_k_miss.py::test_actual: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_m_miss.py::test_unmarked: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/ops/test_stale_sel.py::test_real: non-cpu_only test is not selected by any GPU test-db entry",
+        f"{prefix}/test_cpu_in_gpu.py::test_wrong_stage: cpu_only test is not selected by any CPU test-db entry",
+        f"{prefix}/test_unmarked_in_cpu.py::test_wrong_stage: "
+        "non-cpu_only test is not selected by any GPU test-db entry",
+    ]
 
     (test_db / "l0_cpu.yml").write_text(
         "suite:\n"
@@ -1737,19 +1801,22 @@ def test_cells_drive_check_requires_entry_execution_against_reference(tmp_path: 
     test_file.write_text(
         "import pytest, fast_op, slow_op\n"
         "@pytest.mark.parametrize('cell', fast_op.op.CELLS)\n"
-        "def test_fast(cell):\n"
-        "    assert fast_op.op(cell) == fast_op.op.reference(cell)\n"
+        "def test_op_only(cell):\n"
+        "    assert fast_op.op(cell) is not None\n"
     )
-    assert _find_undriven_cells_entries(tmp_path) == [slow_rel]
+    assert _find_undriven_cells_entries(tmp_path) == [fast_rel, slow_rel]
 
     test_file.write_text(
         "import pytest, fast_op, slow_op\n"
+        "execute_fast = fast_op.op\n"
+        "def _check(*, candidate, cell):\n"
+        "    assert candidate(cell) == candidate.reference(cell)\n"
         "@pytest.mark.parametrize('cell', fast_op.op.CELLS)\n"
         "def test_fast(cell):\n"
-        "    assert fast_op.op(cell) == fast_op.op.reference(cell)\n"
+        "    assert execute_fast(cell) == execute_fast.reference(cell)\n"
         "@pytest.mark.parametrize('cell', slow_op.op.CELLS)\n"
         "def test_slow(cell):\n"
-        "    assert slow_op.op(cell) == slow_op.op.reference(cell)\n"
+        "    _check(candidate=slow_op.op, cell=cell)\n"
     )
     assert _find_undriven_cells_entries(tmp_path) == []
 
@@ -1758,18 +1825,24 @@ def test_cells_drive_check_requires_entry_execution_against_reference(tmp_path: 
         "    CELLS = (Cell(why='local', spec={}),)\n"
         "class DistOp(OpWrapper):\n"
         "    CELLS = (Cell(why='dist', spec={}),)\n"
+        "class UninstantiatedOp(OpWrapper):\n"
+        "    CELLS = (Cell(why='uninst', spec={}),)\n"
         "local_op = LocalOp()\n"
         "dist_op = DistOp()\n"
     )
     mixed_rel = str((op_dir / "mixed_ops.py").relative_to(tmp_path))
     (test_dir / "test_mixed_ops.py").write_text(
         "import pytest\n"
-        "from mixed_ops import dist_op, local_op\n"
-        "@pytest.mark.parametrize('cell', local_op.CELLS)\n"
-        "def test_local(cell):\n"
-        "    assert local_op(cell) == local_op.reference(cell)\n"
+        "from mixed_ops import LocalOp, dist_op\n"
+        "@pytest.mark.parametrize('cell', LocalOp.CELLS)\n"
+        "def test_local_via_class(cell):\n"
+        "    op = LocalOp()\n"
+        "    assert op(cell) == op.reference(cell)\n"
         "@pytest.mark.parametrize('cell', dist_op.CELLS)\n"
         "def test_dist_ref_only(cell):\n"
         "    assert dist_op.reference(cell) is not None\n"
     )
-    assert _find_undriven_cells_entries(tmp_path) == [f"{mixed_rel}::dist_op"]
+    assert _find_undriven_cells_entries(tmp_path) == [
+        f"{mixed_rel}::dist_op",
+        f"{mixed_rel}::UninstantiatedOp",
+    ]
