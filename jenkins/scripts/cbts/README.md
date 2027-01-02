@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB (plus C/C++/CUDA `file-v3` residuals in `native_touch` when `--native-mode enabled`). Only Python files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -136,11 +136,13 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── selection/
 │   │   │   ├── SELECTION.md  how a decision is made: qualname concepts, decline gates, narrowing
 │   │   │   ├── selector.py   CoverageSelector.decide(): changed lines → qualnames → impacted / skippable per stage family
+│   │   │   ├── native_file_selector.py  pre-merge mechanical gates + file-v3 TouchDB lookup for C/C++/CUDA files
 │   │   │   ├── python_change_analysis.py  shared AST scopes, bindings, and local dependencies
 │   │   │   └── touch_db.py   read-only accessor over cbts_touchmap.sqlite + the untrusted-capture signals
 │   │   └── collection/    post-merge collection that produces the touch DB (see its README / COLLECTION.md)
 │   └── command/           unified CLI, `python -m cbts.command ...`
 │       ├── main.py        `main` — CLI entry + Selector + SelectionResult + scope combine
+│       ├── prepare_input.py   `prepare-input` — compute merge-base, collect changed files/diffs, and stamp head_commit
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
 │       └── coverage/
@@ -149,8 +151,11 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
 │           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for removals)
 │           └── collection/
-│               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
-│               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
+│               ├── extract_inputs.py      `coverage collection extract-inputs` — stream-extract stage coverage archives and retry tags
+│               ├── pystart_report.py      `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
+│               ├── native_build_graph.py  `coverage collection native-build-graph` — extract CMake, Ninja, and ELF native build graph
+│               ├── toolchain_probe.py     `coverage collection toolchain-probe` — probe compiler/CUDA ABI and dynamic repo couplings
+│               └── compact_touch_db.py    `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
 └── cbts_injectors/        bare-importable guest hooks (NOT part of the `cbts` package)
     ├── sitecustomize.py   loaded automatically by Python's `site` machinery in every instrumented subprocess
     └── cbts_plugin.py     pytest plugin, loaded via `-p cbts_plugin`
@@ -256,11 +261,15 @@ uses its baseline stage set.
 
 ## How it's invoked (CI)
 
-`getCbtsResult` calls `cbts.command main` on the L0_MergeRequest agent
-(via `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command main ...`):
+`getCbtsResult` invokes `cbts.command` in two steps on the `L0_MergeRequest` agent
+(via `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command ...`):
 
-1. `main --list-needed-diffs` → file patterns whose diffs Groovy must fetch
-   (Ant-style globs).
+1. `prepare-input --repo-root . --target-branch <branch> --pinned-head <sha> --pinned-base <sha> --changed-files-json cbts_changed_files.json --fallback-plan-out cbts_fallback_plan.json --out cbts_input.json` →
+   computes `merge-base` and collects `changed_files` and needed diffs from local git when a 40-hex
+   `--pinned-base` is supplied (or writes `cbts_fallback_plan.json` and exits `3` when `--pinned-base`
+   is unpinned or missing locally so Groovy fetches authoritative API diffs and re-runs
+   `prepare-input ... --fallback-diffs-json cbts_fallback_diffs.json`), stamping `head_commit` (and
+   `base_commit` only when resolved against an explicit `--pinned-base` or standalone local invocation).
 2. `main cbts_input.json` → decision JSON on stdout. When any block was
    narrowed, writes `${LLM_ROOT}/cbts_test_db/` with the affected YAMLs and
    only their affected blocks (kept entries preserve `TIMEOUT (n)`,
@@ -280,7 +289,9 @@ INPUT_JSON:
 ```json
 {
   "changed_files": ["tests/..."],
-  "diffs": {"tests/...": "@@ ..."}
+  "diffs": {"tests/...": "@@ ..."},
+  "base_commit": "<40-hex-sha>",
+  "head_commit": "<40-hex-sha>"
 }
 ```
 

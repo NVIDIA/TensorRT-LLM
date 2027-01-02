@@ -116,6 +116,7 @@ def _run(args: _Args) -> int:
     known = db.known_tests()
     stages = db.known_by_stage()
     footprint = db.per_test_footprint()
+    python_hit_tests = {t for t, n in footprint.items() if n > 0}
 
     print(f"=== CBTS coverage DB audit: {args.db} ===\n")
 
@@ -134,9 +135,12 @@ def _run(args: _Args) -> int:
 
     # -- Scale --
     print("\n## Scale")
+    native_files_meta = db.meta("native_files")
+    native_suffix = f" native_files={native_files_meta}" if native_files_meta is not None else ""
     print(
-        f"  known tests: {len(known)}  |  meta: tests={db.meta('tests')} files={db.meta('files')} "
-        f"functions={db.meta('functions')}"
+        f"  known tests: {len(known)} ({len(python_hit_tests)} with Python hits)  |  "
+        f"meta: tests={db.meta('tests')} files={db.meta('files')} "
+        f"functions={db.meta('functions')}{native_suffix}"
     )
     fr, qr = db.meta("file_rate_pct"), db.meta("func_rate_pct")
     if fr or qr:
@@ -145,7 +149,8 @@ def _run(args: _Args) -> int:
     # -- Per-stage --
     print("\n## Instrumented stages")
     for stage in sorted(stages):
-        print(f"  {stage}: {len(stages[stage])} known")
+        py_in_stage = sum(1 for nodeid in stages[stage] if f"{stage}/{nodeid}" in python_hit_tests)
+        print(f"  {stage}: {len(stages[stage])} touched ({py_in_stage} with Python hits)")
 
     # -- Completeness --
     untrusted = db.untrusted_tests(
@@ -163,13 +168,13 @@ def _run(args: _Args) -> int:
         if any(m in split_stage(test)[0] for m in _UNTRUSTED_STAGE_MARKERS):
             return "untrusted stage (GPU worker uninstrumented)"
         if footprint[test] < args.min_funcs:
-            return f"near-empty (<{args.min_funcs} funcs)"
+            return f"near-empty (<{args.min_funcs} Python funcs)"
         return "worker-lost (drove inference, no py_executor)"
 
     print("\n## Coverage completeness")
     if footprint:
         print(
-            f"  per-test footprint (functions entered): min={min(footprint.values())} "
+            f"  per-test footprint (Python functions entered): min={min(footprint.values())} "
             f"max={max(footprint.values())}  (few funcs => likely lost subprocess capture)"
         )
     else:
@@ -199,7 +204,7 @@ def _run(args: _Args) -> int:
     if args.list_untrusted:
         print("\n## Untrusted tests")
         for t in sorted(untrusted):
-            print(f"  [{footprint[t]:>5} funcs] {t}\n      -> {reason(t)}")
+            print(f"  [{footprint[t]:>5} Python funcs] {t}\n      -> {reason(t)}")
 
     # -- HEAD coverage gap: cases on an instrumented stage with no DB row --
     if args.test_db and Path(args.test_db).is_dir() and Path(args.stage_config).is_file():

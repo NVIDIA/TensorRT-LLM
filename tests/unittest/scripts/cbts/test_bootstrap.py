@@ -1218,3 +1218,89 @@ def test_session_record_is_on_disk_without_the_atexit_save(cbts_env):
         ("", "attribution", "no_context_channel"),
         ("", "incomplete", "no_context_channel"),
     ], taints
+
+
+def test_python_only_flush_coverage_failure_leaves_atexit_retry_armed(cbts_env):
+    """When Python-only `flush_coverage()` fails to save, `_final_save()` retries on exit."""
+    import sqlite3
+
+    env, workdir = cbts_env
+    (workdir / "product" / "dummy.py").write_text("def add(a, b):\n    return a + b\n")
+    env["CBTS_NATIVE_COLLECTION_FLAG"] = "0"
+    probe = textwrap.dedent("""
+        import sitecustomize
+        from cbts.coverage.collection import hooks
+        import dummy
+
+        hooks.active.switch_test_context("unit/test_dummy.py::test_a")
+        dummy.add(1, 2)
+        hooks.active.record_test_outcome("unit/test_dummy.py::test_a", "passed")
+
+        real_save = sitecustomize._tracker.save
+        calls = 0
+
+        def flaky_save(*args, **kwargs):
+            global calls
+            calls += 1
+            if calls == 1:
+                raise OSError("transient disk error during flush_coverage")
+            return real_save(*args, **kwargs)
+
+        sitecustomize._tracker.save = flaky_save
+        assert hooks.active.flush_coverage() is None
+    """)
+    env["PYTHONPATH"] = os.pathsep.join([str(workdir / "product"), env["PYTHONPATH"]])
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    leaves = list(workdir.glob(".cbtscov.*.sqlite"))
+    assert len(leaves) == 1, leaves
+    with sqlite3.connect(f"file://{leaves[0]}?mode=ro", uri=True) as db:
+        outcomes = db.execute(
+            "SELECT test, outcome FROM test_case_meta WHERE test != ''"
+        ).fetchall()
+    assert outcomes == [("unit/test_dummy.py::test_a", "passed")], outcomes
+
+
+def test_reentrant_sigterm_during_trtllm_serve_final_save_does_not_deadlock(cbts_env):
+    """A second SIGTERM arriving while `trtllm-serve` holds `_final_save_lock` must not self-deadlock."""
+    import signal
+
+    env, workdir = cbts_env
+    env["CBTS_STAGE"] = "GB200-Disagg-PerfSanity-FUNCTIONAL-ONLY-1"
+    probe = textwrap.dedent("""
+        import os, signal, sys
+        sys.path[:0] = [p for p in os.environ["PYTHONPATH"].split(os.pathsep) if p]
+        sys.orig_argv = [sys.executable, "/usr/local/bin/trtllm-serve"]
+        sys.argv = ["/usr/local/bin/trtllm-serve"]
+        import sitecustomize
+
+        orig_set = sitecustomize._stop_event.set
+        sent_second = False
+
+        def set_with_second_sigterm():
+            global sent_second
+            if not sent_second:
+                sent_second = True
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                os.kill(os.getpid(), signal.SIGTERM)
+            return orig_set()
+
+        sitecustomize._stop_event.set = set_with_second_sigterm
+        os.kill(os.getpid(), signal.SIGTERM)
+    """)
+    res = subprocess.run(
+        [sys.executable, "-S", "-c", probe],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    assert res.returncode == -signal.SIGTERM, (res.returncode, res.stdout, res.stderr)
