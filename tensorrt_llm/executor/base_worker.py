@@ -217,6 +217,9 @@ class BaseWorker(GenerationExecutor):
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
+        # Client IDs whose abort_request() arrived while submit() was still
+        # running _enqueue_request() (before _client_id_to_request_id was set).
+        self._pending_abort_client_ids: Set[int] = set()
         self._context_cancellation_reservations = ContextCancellationReservations(
         )
         self._await_response_helper = AwaitResponseHelper(weakref.proxy(self))
@@ -474,7 +477,19 @@ class BaseWorker(GenerationExecutor):
         can_cancel = getattr(self.engine, "_can_enqueue_cancellation", None)
         if (can_cancel() if callable(can_cancel) else
                 self.engine.can_enqueue_requests()):
-            request_id = self._client_id_to_request_id.get(client_id, None)
+            lock = getattr(self, "_results_lock", None) or nullcontext()
+            with lock:
+                request_id = self._client_id_to_request_id.get(client_id, None)
+                if request_id is None:
+                    results = getattr(self, "_results", None)
+                    if results is not None and client_id in results:
+                        pending = getattr(self, "_pending_abort_client_ids",
+                                          None)
+                        if pending is None:
+                            pending = set()
+                            self._pending_abort_client_ids = pending
+                        pending.add(client_id)
+                        return
             if request_id is None:
                 cancel_transfer = getattr(self.engine,
                                           "_cancel_context_transfer", None)
@@ -1094,19 +1109,20 @@ class BaseWorker(GenerationExecutor):
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
 
-        self._results[client_id] = result
+        lock = getattr(self, "_results_lock", None) or nullcontext()
         origins = getattr(self, "_wire_request_origins", None)
-        if origins is not None:
-            if getattr(request, "_decoded_from_proto_wire", False):
-                origins[client_id] = True
-            elif not request.sampling_params.exclude_input_from_output:
-                origins[client_id] = False
-
         external_tensor_clients = getattr(
             self, "_wire_external_tensor_result_clients", None)
-        if external_tensor_clients is not None and getattr(
-                request, "_accepts_external_tensor_results", False):
-            external_tensor_clients.add(client_id)
+        with lock:
+            self._results[client_id] = result
+            if origins is not None:
+                if getattr(request, "_decoded_from_proto_wire", False):
+                    origins[client_id] = True
+                elif not request.sampling_params.exclude_input_from_output:
+                    origins[client_id] = False
+            if external_tensor_clients is not None and getattr(
+                    request, "_accepts_external_tensor_results", False):
+                external_tensor_clients.add(client_id)
 
         mm_handle_ids: set[int] = set()
         use_verified_handles = (request.multimodal_params is not None
@@ -1169,15 +1185,24 @@ class BaseWorker(GenerationExecutor):
                         if id(h) not in mm_handle_ids:
                             mm_handle_ids.add(id(h))
                             release_external_tensor_handle(h)
-                self._results.pop(client_id, None)
-                if origins is not None:
-                    origins.pop(client_id, None)
-                if external_tensor_clients is not None:
-                    external_tensor_clients.discard(client_id)
+                with lock:
+                    self._results.pop(client_id, None)
+                    if (pending_aborts :=
+                            getattr(self, "_pending_abort_client_ids",
+                                    None)) is not None:
+                        pending_aborts.discard(client_id)
+                    if origins is not None:
+                        origins.pop(client_id, None)
+                    if external_tensor_clients is not None:
+                        external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
-        lock = getattr(self, "_results_lock", None) or nullcontext()
         refused = getattr(self, "_refused_client_ids", None)
+        pending_aborts = getattr(self, "_pending_abort_client_ids", None)
         with lock:
+            abort_after_register = (pending_aborts is not None
+                                    and client_id in pending_aborts)
+            if abort_after_register:
+                pending_aborts.discard(client_id)
             if refused is not None and client_id in refused:
                 self._client_id_to_request_id[client_id] = request_id
                 try:
@@ -1189,6 +1214,12 @@ class BaseWorker(GenerationExecutor):
                     self._pop_result(client_id)
             elif client_id in self._results:
                 self._client_id_to_request_id[client_id] = request_id
+                if abort_after_register:
+                    try:
+                        self.abort_request(client_id)
+                    except (RuntimeError, ValueError, OSError) as err:
+                        logger.warning(
+                            f"Failed aborting client_id {client_id}: {err}")
 
         self._handle_background_error()
 
@@ -2104,6 +2135,9 @@ class BaseWorker(GenerationExecutor):
                 clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+            if (pending_aborts := getattr(self, "_pending_abort_client_ids",
+                                          None)) is not None:
+                pending_aborts.discard(client_id)
             if origins := getattr(self, "_wire_request_origins", None):
                 origins.pop(client_id, None)
             if external_tensor_clients := getattr(
