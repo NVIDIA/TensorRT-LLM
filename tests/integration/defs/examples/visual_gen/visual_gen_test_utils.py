@@ -973,6 +973,8 @@ def _run_wan_lpips_pipeline(
     attention_backend="VANILLA",
     parallel=None,
     fully_eager=False,
+    quant_attention_config=None,
+    verify_pipeline=None,
 ):
     from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
     from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig, VisualGenArgs
@@ -981,7 +983,9 @@ def _run_wan_lpips_pipeline(
     _disable_inductor_compile_worker_quiesce()
     args_kwargs = dict(
         model=model_path,
-        attention_config=AttentionConfig(backend=attention_backend),
+        attention_config=AttentionConfig(
+            backend=attention_backend, quant_attention_config=quant_attention_config
+        ),
         torch_compile_config=TorchCompileConfig(enable=False),
     )
     if parallel is not None:
@@ -995,6 +999,8 @@ def _run_wan_lpips_pipeline(
                 transformer = getattr(pipeline, name, None)
                 assert transformer is None or transformer.sharder.token_sharded_tp, name
         try:
+            if verify_pipeline is not None:
+                verify_pipeline(pipeline)
             with torch.no_grad():
                 result = pipeline.forward(
                     prompt=prompt,

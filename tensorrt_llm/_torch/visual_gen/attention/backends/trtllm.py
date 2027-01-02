@@ -39,7 +39,7 @@ from tensorrt_llm.visual_gen.args import (
     VCQuantAttentionConfig,
 )
 
-from .dense_fp8 import DenseFp8Attention, dense_fp8_serves
+from .dense_fp8 import DenseFp8Attention, dense_fp8_serves, is_per_tensor_fp8
 
 if TYPE_CHECKING:
     from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -200,6 +200,19 @@ class TrtllmAttentionMetadata:
     def _evict_uncaptured_metadata(self) -> None:
         captured_keys = self._metadata_state.get("_captured_metadata_cache_keys") or ()
         evict_lru_unpinned(self._metadata_cache, self._MAX_METADATA_CACHE_ENTRIES, captured_keys)
+
+    def has_prepared_shape(self, batch_size: int, seq_len: int) -> bool:
+        """Check whether the current cache has prepared metadata for a uniform shape.
+
+        Args:
+            batch_size: Number of sequences.
+            seq_len: Length of each sequence after Ulysses exchange.
+
+        Returns:
+            Whether the metadata is present and prepared.
+        """
+        cached = self._metadata_cache.get((batch_size, (seq_len,) * batch_size))
+        return cached is not None and cached["prepared"]
 
     def _needs_prepare(self, batch_size: int, seq_lens: torch.Tensor) -> bool:
         """Check if we need to call prepare() (current request seq_lens or shared metadata object seq_lens changed).
@@ -442,6 +455,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # recompile, the attention frames for every layer.
         self.is_dense_layer = self.layer_idx in self.dense_layers
         self._dtype = dtype
+        self._head_group_backends: dict[int, TrtllmAttention] = {}
         self._paged_kv_host_cache: OrderedDict[
             tuple[int, int, int, int], dict[str, torch.Tensor]
         ] = OrderedDict()
@@ -819,6 +833,73 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             ),
         )
         return output.view(batch_size, seq_len, -1)
+
+    def prepare_head_groups(
+        self, groups: tuple[int, ...], batch_size: int, seq_len: int, *, capturing: bool
+    ) -> None:
+        """Prepare dense BF16 groups or a whole-group per-tensor FP8 call before CE.
+
+        Args:
+            groups: Local head count of each group; together they cover this rank's heads.
+            batch_size: Batch size of the gathered Q/K/V.
+            seq_len: Global sequence length after the Ulysses exchange.
+            capturing: Whether the current stream is capturing a CUDA graph.
+
+        Raises:
+            ValueError: The attention recipe or FP8 group widths are unsupported.
+            RuntimeError: A group backend or its metadata was not prepared before capture.
+        """
+        fp8 = is_per_tensor_fp8(self.quant_attention_config)
+        if self.sparse_params is not None or (self.quant_attention_config is not None and not fp8):
+            raise ValueError("TRTLLM CE requires dense BF16 or per-tensor FP8 attention")
+        if fp8 and groups != (self.num_heads,):
+            raise ValueError("TRTLLM per-tensor FP8 requires one whole head group")
+        for width in dict.fromkeys(groups):
+            backend = self if width == self.num_heads else self._head_group_backends.get(width)
+            if backend is None:
+                if capturing:
+                    raise RuntimeError(
+                        "TRTLLM head-group backend was not warmed before graph capture"
+                    )
+                backend = TrtllmAttention(
+                    layer_idx=self.layer_idx,
+                    num_heads=width,
+                    num_kv_heads=width,
+                    head_dim=self.head_dim,
+                    quant_config=self.quant_config,
+                    dtype=self._dtype,
+                    attention_metadata_state=self.metadata._metadata_state,
+                )
+                self._head_group_backends[width] = backend
+            if not backend.metadata.has_prepared_shape(batch_size, seq_len):
+                if capturing:
+                    raise RuntimeError(
+                        "TRTLLM head-group metadata was not warmed before graph capture"
+                    )
+                # Metadata entries may be evicted between eager CE calls. Prepare
+                # a missing entry before acquisition, not after CE has begun.
+                backend._prepare_metadata(batch_size, seq_len)
+
+    def forward_head_group(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs
+    ) -> torch.Tensor:
+        """Run dense attention for a head width prepared by ``prepare_head_groups``.
+
+        Args:
+            q: BF16 queries with shape ``[B, S, width, D]``.
+            k: BF16 keys with the same shape as ``q``.
+            v: BF16 values with the same shape as ``q``.
+            **kwargs: Additional arguments forwarded to the attention backend.
+
+        Returns:
+            Attention output with the same shape as ``q``.
+
+        Raises:
+            KeyError: The group width was not prepared before this call.
+        """
+        width = q.shape[2]
+        backend = self if width == self.num_heads else self._head_group_backends[width]
+        return backend.forward(q, k, v, **kwargs).reshape(q.shape)
 
     def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
         """Whether the dense FP8 kernels take prequantized Q/K/V (and write e4m3 output)."""

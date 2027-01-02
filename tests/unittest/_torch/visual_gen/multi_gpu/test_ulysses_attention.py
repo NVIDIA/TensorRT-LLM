@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -54,6 +54,7 @@ with _disable_mpi():
         AttentionTensorLayout,
     )
     from tensorrt_llm._torch.visual_gen.attention.backends.parallel import Attention2DAttention
+    from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
     from tensorrt_llm._torch.visual_gen.config import (
         DiffusionModelConfig,
         create_attention_metadata_state,
@@ -792,6 +793,258 @@ def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
 
 
 @torch.inference_mode()
+def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
+    """TRTLLM BF16 head groups agree with native Ulysses and replay a warmed graph."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
+
+    inner = TrtllmAttention(
+        num_heads=2,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        attention_metadata_state=create_attention_metadata_state(),
+    )
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner,
+        dist.group.WORLD,
+        ulysses_head_plan="per_head",
+        ulysses_ce_context=context,
+    )
+    torch.manual_seed(91 + rank)
+    q, k, v = torch.randn(
+        1, 128, 3, 2 * world_size, 128, dtype=torch.bfloat16, device="cuda"
+    ).unbind(2)
+    graph = None
+    try:
+        with pytest.raises(RuntimeError, match="not warmed before graph capture"):
+            inner.prepare_head_groups((1, 1), 1, 128 * world_size, capturing=True)
+        reference = attention._forward_unfused(q, k, v)
+        with patch.object(attention._ce_exchange, "acquire") as acquire:
+            with pytest.raises(ValueError, match="static Q/K/V scales"):
+                attention(q, k, v, static_v_scale=torch.ones((), device="cuda"))
+            acquire.assert_not_called()
+        actual = attention(q, k, v)
+        assert set(inner._head_group_backends) == {1}
+        torch.testing.assert_close(actual, reference, rtol=0.02, atol=0.02)
+
+        prepared = dict(inner._head_group_backends)
+        graph = torch.cuda.CUDAGraph()
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
+            captured = attention(q, k, v)
+        acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
+        context.before_graph_replay()
+        graph.replay()
+        assert inner._head_group_backends == prepared
+        torch.testing.assert_close(captured, next_reference, rtol=0.02, atol=0.02)
+    finally:
+        graph = None
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
+    """PrimTS FP8 quantizes the full received Q/K/V after a whole-group CE exchange."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
+
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        inner = TrtllmAttention(
+            num_heads=2,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+            attention_metadata_state=create_attention_metadata_state(),
+        )
+    assert any(fmha.supports_per_tensor_fp8 for fmha in inner._fmha_manager.fmha_libs)
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+    )
+    torch.manual_seed(94 + rank)
+    q, k, v = (
+        torch.randn(1, 128, 2 * world_size, 128, dtype=torch.bfloat16, device="cuda")
+        for _ in range(3)
+    )
+    for tensor in (q, k, v):
+        tensor[:, :, ::2].mul_(16 * (rank + 1))
+    graph = None
+    try:
+        reference = attention._forward_unfused(q, k, v)
+        with (
+            patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as fmha,
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+        ):
+            actual = attention(q, k, v)
+        assert fmha.call_count == acquire.call_count == 1
+        assert fmha.call_args.kwargs["q"].shape[2] == 2
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+        graph = torch.cuda.CUDAGraph()
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
+            captured = attention(q, k, v)
+        acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
+        context.before_graph_replay()
+        graph.replay()
+        torch.testing.assert_close(captured, next_reference, rtol=0, atol=0)
+    finally:
+        graph = None
+        context.close()
+
+    context = _PreparedCEContext()
+    try:
+        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' or 'auto' for CE"):
+            UlyssesAttention(
+                inner, dist.group.WORLD, ulysses_head_plan="per_head", ulysses_ce_context=context
+            )
+    finally:
+        context.close()
+
+    # The default QK16PV8 recipe does not have a CE head-group adapter.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        qk16pv8 = TrtllmAttention(
+            num_heads=2,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            quant_attention_config=QuantAttentionConfig(),
+            attention_metadata_state=create_attention_metadata_state(),
+        )
+    context = _PreparedCEContext()
+    try:
+        excluded = UlyssesAttention(
+            qk16pv8, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+        )
+        assert excluded._ce_exchange is None
+        assert "qk_dtype=v_dtype='fp8'" in excluded._head_group_backend_reason
+    finally:
+        context.close()
+
+
+@torch.inference_mode()
+def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
+    """Dynamic FP8 uses one full-width CE group and rejects ignored scales or splits."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
+
+    inner = CuDNNAttention(
+        num_heads=2,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+    )
+    context = _PreparedCEContext()
+    attention = UlyssesAttention(
+        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+    )
+    torch.manual_seed(93 + rank)
+    q, k, v = (
+        torch.randn(1, 128, 2 * world_size, 128, dtype=torch.bfloat16, device="cuda")
+        for _ in range(3)
+    )
+    for tensor in (q, k, v):
+        tensor[:, :, ::2].mul_(16 * (rank + 1))
+    graph = None
+    try:
+        # A single local head can still use a whole-group FP8 exchange.
+        single = UlyssesAttention(
+            CuDNNAttention(
+                num_heads=1, head_dim=128, quant_attention_config=inner.quant_attention_config
+            ),
+            dist.group.WORLD,
+            ulysses_head_plan="auto",
+            ulysses_ce_context=context,
+        )
+        assert single._ce_exchange is not None
+        assert single._ce_exchange is attention._ce_exchange
+        reference = attention._forward_unfused(q, k, v)
+        with (
+            patch.object(inner, "forward_head_group", wraps=inner.forward_head_group) as fmha,
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+        ):
+            actual = attention(q, k, v)
+        assert fmha.call_count == acquire.call_count == 1
+        assert fmha.call_args.kwargs["q"].shape[2] == 2
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        graph = torch.cuda.CUDAGraph()
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
+            captured = attention(q, k, v)
+        acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
+        context.before_graph_replay()
+        graph.replay()
+        torch.testing.assert_close(captured, next_reference, rtol=0, atol=0)
+    finally:
+        graph = None
+        context.close()
+
+    for plan, kwargs, message in (
+        ("per_head", {}, "needs ulysses_head_plan 'whole' or 'auto' for CE"),
+        ("whole", {"static_q_scale": torch.ones((), device="cuda")}, "static Q/K/V scales"),
+    ):
+        context = _PreparedCEContext()
+        try:
+            if plan == "per_head":
+                with pytest.raises(ValueError, match=message):
+                    UlyssesAttention(
+                        inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
+                    )
+                continue
+            attention = UlyssesAttention(
+                inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
+            )
+            with patch.object(attention._ce_exchange, "acquire") as acquire:
+                with pytest.raises(ValueError, match=message):
+                    attention(q, k, v, **kwargs)
+                acquire.assert_not_called()
+        finally:
+            context.close()
+
+
+@torch.inference_mode()
 def _logic_compiled_head_groups(rank: int, world_size: int) -> None:
     """Compiled blocks must still enter CE, including VisualGen-managed graph replay."""
     from torch._dynamo.testing import CompileCounterWithBackend
@@ -1010,6 +1263,12 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
         )
         assert attention._ce_exchange is not None
         assert attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None}) is None
+        assert (
+            attention._head_group_ineligibility_reason(
+                q, k, v, {"attention_mask": None, "grouped_tokens": (0, 2)}
+            )
+            is None
+        )
         from tensorrt_llm._torch.visual_gen.utils import Modality
 
         assert (
@@ -1691,6 +1950,15 @@ class TestUlyssesAttention:
 
     def test_whole_group_dynamic_fp8(self) -> None:
         _run_ce_test(_logic_whole_group_dynamic_fp8, world_size=4)
+
+    def test_trtllm_bf16_head_groups(self) -> None:
+        _run_ce_test(_logic_trtllm_bf16_head_groups)
+
+    def test_trtllm_fp8_whole_ce(self) -> None:
+        _run_ce_test(_logic_trtllm_fp8_whole_ce)
+
+    def test_cudnn_fp8_whole_ce(self) -> None:
+        _run_ce_test(_logic_cudnn_fp8_whole_ce)
 
     def test_compiled_head_groups_and_graph_replay(self) -> None:
         _run_ce_test(_logic_compiled_head_groups)

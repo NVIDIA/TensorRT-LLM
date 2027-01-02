@@ -245,6 +245,35 @@ def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_k
     assert (1, (224,)) in cache and (1, (256,)) in cache
 
 
+@pytest.mark.cpu_only
+def test_trtllm_head_group_metadata_preflight_tracks_lru_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        visual_trtllm, "BaseTrtllmAttentionMetadata", _FakeBaseTrtllmAttentionMetadata
+    )
+    monkeypatch.setattr(visual_trtllm.TrtllmAttentionMetadata, "_MAX_METADATA_CACHE_ENTRIES", 1)
+    attention = _make_wrapper()
+    attention.num_heads = 2
+    attention._head_group_backends = {}
+
+    attention.prepare_head_groups((2,), 1, 64, capturing=False)
+    cache = attention.metadata._metadata_cache
+    first = cache[(1, (64,))]["metadata"]
+    attention.metadata.prepare(1, 96)
+    assert (1, (64,)) not in cache
+
+    with pytest.raises(RuntimeError, match="not warmed before graph capture"):
+        attention.prepare_head_groups((2,), 1, 64, capturing=True)
+    assert (1, (64,)) not in cache
+
+    attention.prepare_head_groups((2,), 1, 64, capturing=False)
+    second = cache[(1, (64,))]["metadata"]
+    assert second is not first and second.prepare_calls == 1
+    attention.prepare_head_groups((2,), 1, 64, capturing=True)
+    assert cache[(1, (64,))]["metadata"] is second
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_graph_metadata_plans_its_own_wrappers():
     metadata = visual_trtllm.TrtllmAttentionMetadata(
