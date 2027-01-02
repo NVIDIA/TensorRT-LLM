@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -474,19 +474,6 @@ def llm_lora_model_root(request):
                              "gpt-oss-20b-lora-adapter_NIM_r8"))
 
     return ",".join(model_root_list)
-
-
-@pytest.fixture(scope="session")
-def mmlu_dataset_root():
-    models_root = llm_models_root()
-    assert models_root, "Did you set LLM_MODELS_ROOT?"
-
-    mmlu_dataset_root = os.path.join(models_root, "datasets", "mmlu")
-
-    assert os.path.exists(
-        mmlu_dataset_root
-    ), f"{mmlu_dataset_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    return mmlu_dataset_root
 
 
 @pytest.fixture(scope="function")
