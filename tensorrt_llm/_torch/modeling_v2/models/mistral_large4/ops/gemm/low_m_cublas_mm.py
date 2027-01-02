@@ -15,16 +15,47 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import CublasMm
 # cost grows with M x N while cuBLAS's stays nearly flat; 16x512, 16x576 and larger M stay on
 # cuBLAS.
 _LOW_M_DIRECT_TACTICS: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    (1, 160, 6144): (128, 2, 1),
+    (1, 512, 6144): (128, 4, 1),
+    (1, 576, 6144): (128, 1, 1),
+    (1, 1536, 7168): (128, 2, 1),
+    (2, 160, 6144): (128, 2, 2),
+    (2, 512, 6144): (128, 2, 2),
+    (2, 576, 6144): (128, 2, 2),
+    (2, 1536, 7168): (128, 4, 2),
     (3, 576, 6144): (128, 1, 3),
+    (3, 768, 6144): (128, 2, 3),
+    (3, 1536, 6144): (64, 2, 3),
+    (3, 1536, 7168): (64, 2, 3),
+    (3, 2048, 6144): (64, 4, 3),
+    (3, 3072, 6144): (64, 4, 3),
+    (3, 6144, 6144): (64, 4, 3),
     (4, 160, 6144): (128, 2, 4),
     (4, 512, 6144): (128, 1, 4),
     (4, 576, 6144): (128, 1, 4),
+    (4, 1536, 7168): (64, 2, 4),
+    (4, 1728, 6144): (64, 2, 4),
     (6, 576, 6144): (128, 2, 6),
+    (6, 768, 6144): (64, 2, 3),
+    (6, 1536, 6144): (64, 2, 6),
     (8, 160, 6144): (128, 2, 8),
     (8, 512, 6144): (128, 2, 8),
     (8, 576, 6144): (128, 2, 8),
+    (9, 576, 6144): (128, 2, 9),
+    (9, 768, 6144): (64, 4, 3),
+    (12, 512, 6144): (64, 2, 4),
     (12, 576, 6144): (64, 2, 4),
+}
+_LOW_M_DIRECT_TACTICS_SM103_ONLY: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    (12, 768, 6144): (64, 4, 4),
+}
+_LOW_M_DIRECT_TACTICS_SM107_ONLY: dict[tuple[int, int, int], tuple[int, int, int]] = {
     (16, 160, 6144): (128, 2, 8),
+}
+_ALL_LOW_M_DIRECT_TACTICS: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    **_LOW_M_DIRECT_TACTICS,
+    **_LOW_M_DIRECT_TACTICS_SM103_ONLY,
+    **_LOW_M_DIRECT_TACTICS_SM107_ONLY,
 }
 
 
@@ -54,14 +85,17 @@ def _low_m_direct_tactic(
         or mat_b.data_ptr() % 32 != 0
     ):
         return None
-    tactic = _LOW_M_DIRECT_TACTICS.get((mat_a.shape[0], mat_b.shape[1], mat_a.shape[1]))
-    if tactic is None or torch.cuda.get_device_capability(mat_a.device) != (10, 7):
-        return None
-    return tactic
+    key = (mat_a.shape[0], mat_b.shape[1], mat_a.shape[1])
+    cap = torch.cuda.get_device_capability(mat_a.device)
+    if cap == (10, 3):
+        return _LOW_M_DIRECT_TACTICS.get(key) or _LOW_M_DIRECT_TACTICS_SM103_ONLY.get(key)
+    if cap == (10, 7):
+        return _LOW_M_DIRECT_TACTICS.get(key) or _LOW_M_DIRECT_TACTICS_SM107_ONLY.get(key)
+    return None
 
 
 class LowMCublasMm(CublasMm):
-    """SM107 narrow BF16 projections, with the cuBLAS contract for other calls.
+    """SM103/SM107 narrow BF16 projections, with the cuBLAS contract for other calls.
 
     Fixed direct-kernel tactics accumulate in FP32 and round once to BF16.
     FP32 outputs, fused bias, collective buffers, operands below 32-byte alignment, other layouts/shapes, and other
@@ -69,7 +103,7 @@ class LowMCublasMm(CublasMm):
     stream ordering, like the cuBLAS path it replaces.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     note = """
     Exact finite BF16 direct tactics at the cells below. Other calls use
     CublasMm, including FP32 router logits and collective output buffers.
@@ -78,10 +112,10 @@ class LowMCublasMm(CublasMm):
     """
     CELLS = tuple(
         Cell(
-            why=f"SM107 low-M direct projection {m}x{k}x{n}",
+            why=f"SM103/SM107 low-M direct projection {m}x{k}x{n}",
             spec=dict(m=m, k=k, n=n, dtype=torch.bfloat16, bias=False, out_dtype=None),
         )
-        for m, n, k in _LOW_M_DIRECT_TACTICS
+        for m, n, k in _ALL_LOW_M_DIRECT_TACTICS
     )
 
     def __call__(

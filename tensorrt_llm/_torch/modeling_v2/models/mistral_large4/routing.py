@@ -198,7 +198,8 @@ def route(
         cfg.vocab_size,
     )
     nvfp4_world = mapping.world_size in (4, 8)
-    sm107_tp16_world = compute_capability == (10, 7) and mapping.world_size == 16
+    sm103_dep16_world = compute_capability == (10, 3) and mapping.world_size == 16
+    tp16_world = mapping.world_size == 16
     tep = (
         mapping.tp_size == mapping.world_size
         and mapping.pp_size == 1
@@ -292,7 +293,7 @@ def route(
         )
         return ModelingV2MistralLarge4Nvfp4Sm103Tep
 
-    if family_ok and nvfp4_world and dep:
+    if family_ok and (nvfp4_world or sm103_dep16_world) and dep:
         if compute_capability == (10, 7):
             # fmt: off
             # isort: off
@@ -318,7 +319,7 @@ def route(
         )
         return ModelingV2MistralLarge4Nvfp4Sm103Dep
 
-    if family_ok and (nvfp4_world or sm107_tp16_world) and tp:
+    if family_ok and (nvfp4_world or tp16_world) and tp:
         if compute_capability == (10, 7):
             # fmt: off
             # isort: off
@@ -365,14 +366,16 @@ def route(
         "targets are Mistral-Large-4-1T-A52B-NVFP4 (ModelOpt MIXED_PRECISION: NVFP4 routed "
         "experts, FP8_PB_WO linears, group 16, its 475-module map) on sm103 or sm107 in the tep, "
         "dep and tp layouts; each target serves 4 ranks on one node or 8 ranks over two nodes of "
-        "four (world_size=tp=4 or 8, pp=1), and on sm107 tp also serves 16 ranks over four nodes "
-        "of four (world_size=tp=16, pp=1); tep is tensor-parallel attention, expert-parallel "
+        "four (world_size=tp=4 or 8, pp=1), on sm103 dep also serves 16 ranks over four nodes of "
+        "four (world_size=tp=16, pp=1), and tp also serves 16 ranks over four nodes of "
+        "four (world_size=tp=16, pp=1); tep is tensor-parallel attention, expert-parallel "
         "MoE, attention DP off (world_size=4 tp=4 pp=1 moe_ep=4 moe_tp=1, or world_size=8 tp=8 "
         "pp=1 moe_ep=8 moe_tp=1: tep8); dep is attention data parallel with lm_head TP off, "
         "expert-parallel MoE (world_size=4 tp=4 pp=1 moe_ep=4 moe_tp=1, or world_size=8 tp=8 "
-        "pp=1 moe_ep=8 moe_tp=1: dep8); tp is tensor-parallel attention, tensor-parallel MoE "
+        "pp=1 moe_ep=8 moe_tp=1: dep8, or on sm103 world_size=16 tp=16 pp=1 moe_ep=16 moe_tp=1: "
+        "dep16); tp is tensor-parallel attention, tensor-parallel MoE "
         "(every expert on every rank, cut by width), attention DP off (world_size=4 tp=4 pp=1 "
-        "moe_ep=1 moe_tp=4, or world_size=8 tp=8 pp=1 moe_ep=1 moe_tp=8: tp8, or on sm107 "
+        "moe_ep=1 moe_tp=4, or world_size=8 tp=8 pp=1 moe_ep=1 moe_tp=8: tp8, or "
         "world_size=16 tp=16 pp=1 moe_ep=1 moe_tp=16: tp16). "
         "The sm103 default target also serves dep4 with lm_head TP and tp4 with MoE TP2 x EP2. "
         f"Set {DEFAULT_TARGET_ENV}=1 to select it for sm103 tp4, tep4 or dep4. "

@@ -250,12 +250,14 @@ def _guard_inputs():
         "out partly overlapping q",
         "tail inside q",
         "q with a strided head dim",
+        "empty rope_table",
     ],
 )
 def test_guard_refuses(case) -> None:
     spec, q, positions, s, b, fq = _guard_inputs()
     heads = spec["heads"]
     out, tail = q, fq[:, :heads, LATENT:]
+    rope_table = None
     if case == "s of the unsliced 64 heads":
         s = torch.cat([s] * 4)
     elif case == "positions of length 1":
@@ -269,12 +271,14 @@ def test_guard_refuses(case) -> None:
         out = flat[64:].view_as(q)
     elif case == "tail inside q":
         tail = q[..., TAIL:]
+    elif case == "empty rope_table":
+        rope_table = torch.empty((0, TAIL), dtype=torch.float32, device="cuda")
     else:
         q = torch.empty(*q.shape, 2, dtype=q.dtype, device="cuda")[..., 0]
         out = q
     with validating(op):
         with pytest.raises(ValueError, match="ssmax_scaling_fused_q"):
-            op(q, positions, s, b, out, tail, True)
+            op(q, positions, s, b, out, tail, True, rope_table=rope_table)
 
 
 def _unfused(q, positions, s, b, rope: bool, fq_heads: int = FQ_HEADS):
@@ -341,3 +345,49 @@ def test_device_log_is_torchs_log() -> None:
         x, y, x.numel(), BLOCK=1024, enable_fp_fusion=False
     )
     assert torch.equal(y.view(torch.int32), torch.log(x).view(torch.int32))
+
+
+@pytest.mark.parametrize("heads", (8, 16))
+@pytest.mark.parametrize("tokens", (1, 16, 36, 64))
+@pytest.mark.parametrize("rope", (True, False))
+def test_ssmax_fused_q_with_rope_table_exact_parity(heads: int, tokens: int, rope: bool) -> None:
+    """`rope_table` rotates the fused-query tail bitwise against reference and preserves poison."""
+    g = torch.Generator(device="cuda").manual_seed(3000 + heads * 31 + tokens + int(rope))
+    q = _queries((tokens, heads, 128), "normal", g)
+    positions = torch.randint(0, 4096, (tokens,), generator=g, device="cuda", dtype=torch.int32)
+    positions[0] = 0
+    if tokens > 2:
+        positions[1] = -1
+        positions[-1] = -2
+    s = (torch.rand((heads,), generator=g, device="cuda") * 0.66 - 0.08).to(torch.bfloat16)
+    b = (torch.rand((heads,), generator=g, device="cuda") * 0.70 + 0.90).to(torch.bfloat16)
+    ang = torch.randn((4096, 32), generator=g, device="cuda", dtype=torch.float32)
+    rope_table = torch.cat([ang.cos(), ang.sin()], dim=1).contiguous()
+    fq = _poisoned_fq(tokens, heads)
+    out = q.clone()
+    op(out, positions, s, b, out, fq[:, :heads, LATENT:], rope, rope_table=rope_table)
+    ref_out, ref_tail = op.reference(
+        q, positions, s, b, out, fq[:, :heads, LATENT:], rope, rope_table=rope_table
+    )
+    _bits_equal(out, ref_out, "out with rope_table")
+    _bits_equal(fq[:, :heads, LATENT:], ref_tail, "tail with rope_table")
+    rest = fq.view(torch.int16).clone()
+    rest[:, :heads, LATENT:] = POISON
+    assert bool((rest == POISON).all())
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_use_pdl_forwarded_to_is_valid_and_call(use_pdl: bool) -> None:
+    spec, q, positions, s, b, fq = _guard_inputs()
+    heads = spec["heads"]
+    out, tail = q.clone(), fq[:, :heads, LATENT:]
+    one_row_rope = torch.cat(
+        [torch.ones((1, 32), device="cuda"), torch.zeros((1, 32), device="cuda")], dim=1
+    ).contiguous()
+    with validating(op):
+        op(q, positions, s, b, out, tail, True, rope_table=one_row_rope, use_pdl=use_pdl)
+    ref_out, ref_tail = op.reference(
+        q, positions, s, b, out, tail, True, rope_table=one_row_rope, use_pdl=use_pdl
+    )
+    _bits_equal(out, ref_out, f"out use_pdl={use_pdl}")
+    _bits_equal(tail, ref_tail, f"tail use_pdl={use_pdl}")

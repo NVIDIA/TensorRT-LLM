@@ -94,6 +94,7 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         _max_ctx_len=max_seq_len,
         _iss_enabled=False,
         _use_ix_q_fused=False,
+        _use_pdl=False,
     )
     ix = SimpleNamespace(
         rope=True,
@@ -104,6 +105,7 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         q_norm_b=None,
         wq_b=None,
         wq_b_s=None,
+        wq_b_s_r128c4=None,
         wq_b_ugpu=None,
         wp=None,
         ssmax_s=None,
@@ -134,7 +136,7 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
             "layer_norm_fp8_block_scale_linear",
             lambda *a, **kw: torch.zeros(rows, heads * dim),
         )
-    fused = Mock(side_effect=lambda *a: (a[7], a[8]))
+    fused = Mock(side_effect=lambda *a, **kw: (a[7], a[8]))
     monkeypatch.setattr(modeling, "ssmax_indexer_q_side_fused", fused)
     if hasattr(modeling, "ml4_ix_q_fused"):
         monkeypatch.setattr(
@@ -163,15 +165,22 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
     monkeypatch.setattr(dsa_topk_mod, "indexer_topk_decode", generic)
     monkeypatch.setattr(dsa_topk_mod, "cute_dsl_radix_topk_decode", radix)
     target = SimpleNamespace(
-        core=core, _linear_fp8=lambda *a: torch.zeros(rows, heads * dim), _select_ctx=Mock()
+        core=core,
+        _linear_fp8=lambda *a: torch.zeros(rows, heads * dim),
+        _select_ctx=Mock(),
+        _ctx_q_split=lambda *a, **kw: None,
     )
+    if hasattr(modeling.DecodeTarget, "_indexer_keys"):
+        target._indexer_keys = MethodType(modeling.DecodeTarget._indexer_keys, target)
+    if hasattr(modeling.PrefillTarget, "_indexer_q_side"):
+        target._indexer_q_side = MethodType(modeling.PrefillTarget._indexer_q_side, target)
     output = torch.full((rows, topk), -1, dtype=torch.int32)
     args = (
         target,
         step,
         torch.zeros(rows, dim),
         torch.arange(rows),
-        SimpleNamespace(index=0, indexer=ix),
+        SimpleNamespace(index=0, indexer=ix, can_fused_ix_keys=False),
         output,
     )
     if mixed:

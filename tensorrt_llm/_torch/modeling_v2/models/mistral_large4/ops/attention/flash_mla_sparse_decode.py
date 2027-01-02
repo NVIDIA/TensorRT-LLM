@@ -353,10 +353,12 @@ class FlashMlaSparseDecode(OpWrapper):
         out: torch.Tensor | None,
         *,
         topk_length: torch.Tensor | None = None,
+        s_q: int = 1,
     ) -> torch.Tensor:
         rows, h_q = q.shape[0], q.shape[1]
+        batch = rows // s_q
         o, _ = _flash_mla_with_kvcache(
-            q.view(rows, 1, h_q, q.shape[-1]),
+            q.view(batch, s_q, h_q, q.shape[-1]),
             kv_cache,
             None,
             None,
@@ -364,12 +366,13 @@ class FlashMlaSparseDecode(OpWrapper):
             sched_meta,
             softmax_scale=softmax_scale,
             is_fp8_kvcache=True,
-            indices=indices.view(rows, 1, indices.shape[-1]),
+            indices=indices.view(batch, s_q, indices.shape[-1]),
             topk_length=topk_length,
         )
+        o = o.reshape(rows, h_q, D_NOPE)
         if out is None:
-            return o[:, 0]
-        out.copy_(o[:, 0, : out.shape[1]])
+            return o
+        out.copy_(o[:, : out.shape[1]])
         return out
 
     def reference(
@@ -382,6 +385,7 @@ class FlashMlaSparseDecode(OpWrapper):
         out: torch.Tensor | None,
         *,
         topk_length: torch.Tensor | None = None,
+        s_q: int = 1,
     ) -> torch.Tensor:
         """fp32, exact dequantization, softmax over the valid slots of each row's first
         `topk_length` (all of them when None); a new tensor shaped like `out`
@@ -394,7 +398,7 @@ class FlashMlaSparseDecode(OpWrapper):
         with true_fp32_matmul():
             lengths = None if topk_length is None else topk_length.tolist()
             for r in range(q.shape[0]):
-                idx = indices[r] if lengths is None else indices[r, : lengths[r]]
+                idx = indices[r] if lengths is None else indices[r, : lengths[r // s_q]]
                 idx = idx[idx >= 0].long()
                 if idx.numel() == 0:
                     continue
@@ -418,20 +422,23 @@ class FlashMlaSparseDecode(OpWrapper):
         out: torch.Tensor | None,
         *,
         topk_length: torch.Tensor | None = None,
+        s_q: int = 1,
     ) -> None:
         if q.shape[1] not in KERNEL_HEADS:
             raise ValueError(f"h_q {q.shape[1]} is not one of the kernel's {KERNEL_HEADS}")
+        if s_q < 1 or q.shape[0] % s_q != 0:
+            raise ValueError(f"s_q ({s_q}) must be positive and divide q rows ({q.shape[0]})")
         if out is not None and out.shape[1] > q.shape[1]:
             raise ValueError("out names more heads than q carries")
         if indices.dtype != torch.int32:
             raise ValueError("indices must be int32 slots")
         if topk_length is not None and (
             topk_length.dtype != torch.int32
-            or topk_length.shape != (q.shape[0],)
+            or topk_length.shape != (q.shape[0] // s_q,)
             or not topk_length.is_contiguous()
             or topk_length.device != q.device
         ):
-            raise ValueError("topk_length must be a contiguous int32 [rows] tensor beside q")
+            raise ValueError("topk_length must be a contiguous int32 [rows // s_q] tensor beside q")
         if kv_cache.shape[-1] != ROW_BYTES or kv_cache.dim() != 4 or kv_cache.shape[2] != 1:
             raise ValueError("kv_cache must be [pages, page_size, 1, 656]")
         if q.shape[0] > MAX_ROWS:

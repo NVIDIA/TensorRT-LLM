@@ -135,3 +135,19 @@ def test_out_inplace_strided_and_overlap_guard() -> None:
     with pytest.raises(AssertionError, match="overlap"):
         with validating(op):
             op(kv[:-1, :512], weight, 1e-5, out=kv[1:, :512])
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_explicit_use_pdl_matches_reference(use_pdl: bool) -> None:
+    """Explicit ``use_pdl=False`` / ``True`` passes the guard for both allocated and ``out=``."""
+    g = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn(16, 6144, generator=g, device="cuda").to(torch.bfloat16)
+    weight = torch.randn(6144, generator=g, device="cuda").to(torch.bfloat16)
+    ref = op.reference(x, weight, 1e-5, use_pdl=use_pdl)
+    with validating(op):
+        out = op(x, weight, 1e-5, use_pdl=use_pdl)
+        buf = torch.empty_like(x)
+        out_into = op(x, weight, 1e-5, out=buf, use_pdl=use_pdl)
+    assert out_into is buf
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(buf, ref)

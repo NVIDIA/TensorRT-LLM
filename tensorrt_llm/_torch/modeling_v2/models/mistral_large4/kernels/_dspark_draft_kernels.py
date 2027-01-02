@@ -13,8 +13,17 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_wait
 
 from tensorrt_llm._torch.speculative.vocab_parallel import argmax_combine
+
+
+@triton.jit
+def _mul_rn(a, b):
+    """fp32 product rounded to nearest with subnormals kept, matching `_widen_softcap_kernel`."""
+    return tl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
+    )
 
 
 @triton.jit
@@ -56,6 +65,8 @@ def draft_attention_partial_kernel(
     pool_s_slot,
     table_ptr,
     table_s_row,
+    num_table_rows,
+    num_pages,
     row_ptr,
     len_ptr,
     blk_ptr,
@@ -94,18 +105,27 @@ def draft_attention_partial_kernel(
     if split < NSPLIT:
         length = tl.load(len_ptr + b)
         table_row = tl.load(row_ptr + b)
+        row_valid = (table_row >= 0) & (table_row < num_table_rows)
+        safe_row = tl.where(row_valid, table_row, 0).to(tl.int64)
         start = tl.maximum(length - WINDOW, 0)
         keys: tl.constexpr = WINDOW // NSPLIT
         split_start = split * keys
         split_end = tl.minimum(split_start + keys, tl.maximum(length - start, 0))
+        safe_max_pos = tl.maximum(max_pos, 0)
         for t0 in range(split_start, split_end, BLOCK_T):
             pos = start + t0 + t
-            valid = pos < length
-            safe = tl.minimum(pos, max_pos)
-            page = tl.load(table_ptr + table_row * table_s_row + safe // PAGE)
-            page = tl.maximum(page, 0).to(tl.int64)
-            k_ptrs = pool_ptr + page * pool_s_page + (safe % PAGE) * pool_s_slot
-            m_i, l_i, acc = _attend(q_lat, q_pe, k_ptrs, valid, m_i, l_i, acc, scale, LAT, PE)
+            in_bounds = row_valid & (pos >= 0) & (pos < length) & (pos <= max_pos)
+            safe = tl.minimum(tl.maximum(pos, 0), safe_max_pos)
+            page = tl.load(
+                table_ptr + safe_row * table_s_row + safe // PAGE,
+                mask=in_bounds,
+                other=-1,
+            )
+            page_valid = in_bounds & (page >= 0) & (page < num_pages)
+            safe_page = tl.where(page_valid, page, 0).to(tl.int64)
+            safe_slot = tl.where(page_valid, safe % PAGE, 0).to(tl.int64)
+            k_ptrs = pool_ptr + safe_page * pool_s_page + safe_slot * pool_s_slot
+            m_i, l_i, acc = _attend(q_lat, q_pe, k_ptrs, page_valid, m_i, l_i, acc, scale, LAT, PE)
     else:
         valid = t < BLOCK
         k_ptrs = blk_ptr + (b * BLOCK + t).to(tl.int64) * (LAT + PE)
@@ -153,6 +173,7 @@ def latent_tail_kernel(
     query_s_row,
     pos_ptr,
     rope_ptr,
+    max_pos,
     eps,
     HEADS: tl.constexpr,
     NOPE: tl.constexpr,
@@ -167,7 +188,7 @@ def latent_tail_kernel(
     r = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1)
     half = tl.arange(0, PE // 2)
-    pos = tl.load(pos_ptr + r).to(tl.int64)
+    pos = tl.minimum(tl.maximum(tl.load(pos_ptr + r).to(tl.int64), 0), max_pos)
     cos = tl.load(rope_ptr + pos * PE + half)
     sin = tl.load(rope_ptr + pos * PE + PE // 2 + half)
     d = tl.arange(0, LAT)
@@ -201,6 +222,7 @@ def query_rope_tail_kernel(
     query_s_row,
     pos_ptr,
     rope_ptr,
+    max_pos,
     HEADS: tl.constexpr,
     NOPE: tl.constexpr,
     QK: tl.constexpr,
@@ -215,7 +237,7 @@ def query_rope_tail_kernel(
     """
     r = tl.program_id(0).to(tl.int64)
     half = tl.arange(0, PE // 2)
-    pos = tl.load(pos_ptr + r).to(tl.int64)
+    pos = tl.minimum(tl.maximum(tl.load(pos_ptr + r).to(tl.int64), 0), max_pos)
     cos = tl.load(rope_ptr + pos * PE + half)
     sin = tl.load(rope_ptr + pos * PE + PE // 2 + half)
     h = tl.arange(0, HEADS)
@@ -295,9 +317,16 @@ def markov_input_kernel(
 
 @triton.jit
 def markov_gate_kernel(
-    joint_ptr, state_ptr, state_out_ptr, emit_ptr, HAS_STATE: tl.constexpr, RANK: tl.constexpr
+    joint_ptr,
+    state_ptr,
+    bias_ptr,
+    state_out_ptr,
+    emit_ptr,
+    HAS_STATE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    RANK: tl.constexpr,
 ):
-    """`gate, cand, emit = joint.chunk(3)`; `state = sigmoid(gate) * state + (1 -
+    """`gate, cand, emit = (joint + bias).chunk(3)`; `state = sigmoid(gate) * state + (1 -
     sigmoid(gate)) * tanh(cand)`; `emit = tanh(emit)`. Every op rounds to bf16 as the bf16
     torch chain does; sigmoid is `1 / (1 + exp(-x))` in fp32, the torch kernel's form."""
     b = tl.program_id(0).to(tl.int64)
@@ -306,6 +335,10 @@ def markov_gate_kernel(
     g = tl.load(joint + d).to(tl.float32)
     c = tl.load(joint + RANK + d).to(tl.float32)
     e = tl.load(joint + 2 * RANK + d).to(tl.float32)
+    if HAS_BIAS:
+        g = _round_bf16(g + tl.load(bias_ptr + d).to(tl.float32))
+        c = _round_bf16(c + tl.load(bias_ptr + RANK + d).to(tl.float32))
+        e = _round_bf16(e + tl.load(bias_ptr + 2 * RANK + d).to(tl.float32))
     gate = _round_bf16(libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g)))
     if HAS_STATE:
         state = tl.load(state_ptr + b * RANK + d).to(tl.float32)
@@ -327,17 +360,29 @@ def markov_logits_kernel(
     part_max_ptr,
     part_idx_ptr,
     vocab,
+    inv_cap,
+    cap,
     CHUNKS: tl.constexpr,
     BLOCK_V: tl.constexpr,
     WRITE_OUT: tl.constexpr = True,
+    SOFTCAP: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
-    """`out[b] = base[b] + bias[b]` (fp32 plus a widened bf16) over one vocabulary chunk, and
-    the chunk's maximum with its first index. When `WRITE_OUT` is False, skips writing `out`."""
+    """`out[b] = base[b] + bias[b]` (fp32 or softcapped bf16 base plus a widened bf16 bias) over
+    one vocabulary chunk, and the chunk's maximum with its first index. When `WRITE_OUT` is False,
+    skips writing `out`. When `SOFTCAP` is True, applies bit-exact `cap * tanh(float(base) *
+    inv_cap)` inline before adding `bias`."""
     b = tl.program_id(0).to(tl.int64)
     chunk = tl.program_id(1)
     v = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = v < vocab
+    if USE_PDL:
+        gdc_wait()
     x = tl.load(base_ptr + b * base_s_row + v, mask=mask, other=0.0)
+    if SOFTCAP:
+        y = _mul_rn(x.to(tl.float32), inv_cap)
+        t = tl.where(tl.abs(y) < 1.1754943508222875e-38, y, libdevice.tanh(y))
+        x = _mul_rn(t, cap)
     x = x + tl.load(bias_ptr + b * vocab + v, mask=mask, other=0.0).to(tl.float32)
     if WRITE_OUT:
         tl.store(out_ptr + b * out_s_row + v, x, mask=mask)

@@ -134,6 +134,8 @@ validating: Any = None
 assert_within_ulp: Any = None
 #: `max_rows` -> (the workspace, its slot-counter mirror).
 WORKSPACES: Dict[int, Tuple[Any, "_Mirror"]] = {}
+#: `id(ws)` -> True when `_lamport._twoshot_compile_opts` selects NVLS `direct=0`.
+TWOSHOT_DIRECT_ZERO: Dict[int, bool] = {}
 #: How often the entry's own `__call__` and `reference` ran (see `_count_entry_calls`).
 SEEN: Dict[str, int] = {"__call__": 0, "reference": 0}
 
@@ -187,13 +189,17 @@ class _Mirror:
     policy, which no kernel of the workspace uses.
     """
 
-    def __init__(self, ws: Any) -> None:
+    def __init__(self, ws: Any, twoshot_bit: int = 0) -> None:
         self.ws = ws
+        self.twoshot_bit = twoshot_bit
         self.slot = 0
         self.counts = [0, 0, 0]
 
     def launched(self, rows: int) -> None:
-        self.counts[self.slot] = rows * HIDDEN // 8
+        count = rows * HIDDEN // 8
+        if self.twoshot_bit and rows > getattr(self.ws, "twoshot_above", TWOSHOT_ABOVE):
+            count |= self.twoshot_bit
+        self.counts[self.slot] = count
         self.slot = (self.slot + 1) % 3
 
     def check(self, where: str) -> None:
@@ -255,12 +261,47 @@ def _gate_norm_one_shot(norm: torch.Tensor, ref_norm: torch.Tensor, where: str) 
         raise AssertionError(f"{where}: {exc}") from None
 
 
-def _gathered(partials: List[torch.Tensor]) -> torch.Tensor:
-    """What the two-shot gather carries: the fp32 sum in rank order, rounded once to bf16."""
+def _fp32_sum(partials: List[torch.Tensor]) -> torch.Tensor:
+    """The exact fp32 partial sum in rank order."""
     acc = torch.zeros(partials[0].shape, dtype=torch.float32, device=partials[0].device)
     for p in partials:
         acc += p.float()
-    return acc.to(torch.bfloat16)
+    return acc
+
+
+def _gathered(partials: List[torch.Tensor]) -> torch.Tensor:
+    """What the two-shot gather carries: the fp32 sum in rank order, rounded once to bf16."""
+    return _fp32_sum(partials).to(torch.bfloat16)
+
+
+def _gate_direct_zero_faithful_residual(
+    acc: torch.Tensor,
+    residual: torch.Tensor,
+    new_residual: torch.Tensor,
+    where: str,
+) -> None:
+    """Check that NVLS `multimem.ld_reduce.add.acc::f32` faithfully rounds the fp32 sum.
+
+    On SM103 NVSwitch SHARP, `multimem.ld_reduce.add.acc::f32.v4.bf16x2` accumulates in
+    fp32 and returns one of the two adjacent representable bf16 neighbours (`trunc` or
+    `away` from zero) of the exact sum rather than round-to-nearest-even. Every residual
+    element must therefore equal `bf16(trunc + residual)` or `bf16(away + residual)`, up
+    to at most 0.1% boundary ties from fp32 reassociation. Multi-stage bf16 reductions
+    fail this envelope by orders of magnitude (bf16 pairwise: ~14.7% outliers at world 8;
+    two-level group-4 bf16: ~6.8% outliers).
+    """
+    u = acc.view(torch.int32)
+    trunc_u = u & -65536
+    res_f32 = residual.float()
+    r0 = (trunc_u.view(torch.float32) + res_f32).to(torch.bfloat16)
+    away_u = trunc_u + ((u & 65535) != 0).to(torch.int32).mul_(65536)
+    r1 = (away_u.view(torch.float32) + res_f32).to(torch.bfloat16)
+    outliers = int(((new_residual != r0) & (new_residual != r1)).sum().item())
+    frac = outliers / new_residual.numel()
+    assert frac <= 1e-3, (
+        f"{where}: {outliers}/{new_residual.numel()} ({frac:.4%}) residual elements fall "
+        f"outside the faithful fp32->bf16 2-neighbour envelope (max 0.10%)"
+    )
 
 
 def _refs_per_check(rows: int) -> int:
@@ -322,17 +363,19 @@ def _gate(
             f"{norm.numel()} differ from the reference",
             flush=True,
         )
-    if rows <= TWOSHOT_ABOVE:
+    ws_twoshot = getattr(ws, "twoshot_above", TWOSHOT_ABOVE)
+    if rows <= ws_twoshot:
         assert torch.equal(new_residual, ref_residual), f"{where}: one-shot residual not exact"
         _gate_norm_one_shot(norm, ref_norm, where)
         return
     assert_within_ulp(new_residual, ref_residual, element_ulp=4.0, rms_ulp=2.0)
     assert not torch.equal(new_residual, ref_residual), (
         f"{where}: a two-shot residual rounded once: the one-shot kernel ran above "
-        f"{TWOSHOT_ABOVE} rows"
+        f"{ws_twoshot} rows"
     )
     assert_within_ulp(norm, ref_norm, element_ulp=8.0, rms_ulp=2.0)
-    step_norm, step_residual = op.reference([_gathered(partials)], residual, weight, norm, ws)
+    acc = _fp32_sum(partials)
+    step_norm, step_residual = op.reference([acc.to(torch.bfloat16)], residual, weight, norm, ws)
     if report and RANK == 0:
         print(
             f"[rank 0] {where}: {int((norm != step_norm).sum())} norm and "
@@ -340,10 +383,25 @@ def _gate(
             f"the step-for-step reference",
             flush=True,
         )
-    assert torch.equal(new_residual, step_residual), (
-        f"{where}: the two-shot residual is not bf16(bf16(fp32 sum in rank order) + residual)"
-    )
-    _gate_norm_one_shot(norm, step_norm, where)
+    if TWOSHOT_DIRECT_ZERO.get(id(ws), False):
+        # NVLS `multimem.ld_reduce.add.acc::f32` accumulates in fp32 with faithful 1-ULP
+        # bf16 rounding (~0.622 RMS ULP residual, ~0.716 RMS ULP norm at world 8). Both
+        # RMS caps sit strictly below bf16 pairwise summation (>=0.755 residual, >=0.796
+        # norm), the 2-neighbour envelope rejects any intermediate bf16 reduction, and
+        # `_gate_norm_one_shot` certifies the RMSNorm epilogue against `new_residual`.
+        assert_within_ulp(new_residual, step_residual, element_ulp=4.0, rms_ulp=0.68)
+        _gate_direct_zero_faithful_residual(acc, residual, new_residual, where)
+        assert_within_ulp(norm, step_norm, element_ulp=5.0, rms_ulp=0.76)
+        x = new_residual.double()
+        norm_from_res = (
+            x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + ws.eps) * weight.double()
+        ).to(torch.bfloat16)
+        _gate_norm_one_shot(norm, norm_from_res, where)
+    else:
+        assert torch.equal(new_residual, step_residual), (
+            f"{where}: the two-shot residual is not bf16(bf16(fp32 sum in rank order) + residual)"
+        )
+        _gate_norm_one_shot(norm, step_norm, where)
 
 
 # ---- one call of the entry, with its inputs and its check -----------------
@@ -693,11 +751,12 @@ def check_peer_buffer_offsets_past_2_31_land_in_place() -> None:
                 )
             assert mirror.slot == 2, mirror.slot
 
+        clear_regions = 2 if mirror.twoshot_bit else WORLD
         _probe_call(max_rows, max_rows, "two-shot, whole workspace")
-        bits[2].fill_(_STALE)
+        bits[2, :clear_regions].fill_(_STALE)
         torch.cuda.synchronize()
         with _rank_local(f"{max_rows}-row workspace, slot 2 overwritten"):
-            assert int((bits[2] == _STALE).sum()) == WORLD * numel
+            assert int((bits[2, :clear_regions] == _STALE).sum()) == clear_regions * numel
         dist.barrier()
         _probe_call(1, max_rows, "two-shot clear", 0)
         _probe_call(TWOSHOT_ABOVE + 1, max_rows, "two-shot clear", 1)
@@ -853,7 +912,7 @@ def _gate_nvfp4_outputs(
 
 def check_nvfp4_and_add2_cells() -> None:
     """Drive `allreduce_add_rmsnorm_nvfp4.CELLS` and `allreduce_add2_rmsnorm.CELLS` at `WORLD`."""
-    if torch.cuda.get_device_capability() != (10, 7):
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
         return
     # allreduce_add_rmsnorm_nvfp4.CELLS
     for cell in nvfp4_op.CELLS:
@@ -966,6 +1025,49 @@ def check_nvfp4_and_add2_cells() -> None:
             _assert_same_on_every_rank(g_out, f"{cell.why} (graph)")
 
 
+def check_cluster_dsmem_sync_under_side_stream_contention() -> None:
+    """Exercise multi-wave ALL_TO_ALL_CLUSTER_REDUCTION DSMEM publishes under side-stream
+    contention and inter-rank skew to guard against CTA-Not-Present (Xid 13) faults."""
+    ws, mirror = WORKSPACES[max(WORKSPACES)]
+    rows = min(256, ws.max_rows)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    seed = _seed("cluster_dsmem_sync", str(WORLD))
+    p1 = _partials(rows, seed)
+    p2 = _partials(rows, seed + 17)
+    residual_init = _residual(rows, seed)
+    weight = _weight(seed)
+    gscale = torch.tensor([134.4], dtype=torch.float32, device=dev)
+    out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=dev)
+
+    host_src = torch.ones((1 << 20,), dtype=torch.int32, pin_memory=True)
+    dev_dst = torch.empty_like(host_src, device=dev)
+    side_stream = torch.cuda.Stream(device=dev)
+
+    for step in range(48):
+        if step % 16 == 0:
+            dist.barrier()
+            if RANK == WORLD - 1:
+                time.sleep(0.005)
+        with torch.cuda.stream(side_stream):
+            dev_dst.copy_(host_src, non_blocking=True)
+        residual = residual_init.clone()
+        op(p1[RANK], residual, weight, out, ws)
+        mirror.launched(rows)
+        if step % 3 == 1:
+            residual_q = residual_init.clone()
+            nvfp4_op(p1[RANK], residual_q, weight, gscale, ws)
+            mirror.launched(rows)
+        elif step % 3 == 2 and ws.fused_add2 is not None:
+            residual_a2 = residual_init.clone()
+            add2_op(p1[RANK], p2[RANK], residual_a2, weight, out, ws)
+            mirror.launched(rows)
+    side_stream.synchronize()
+    torch.cuda.synchronize()
+    with _rank_local("cluster_dsmem_sync_under_side_stream_contention"):
+        mirror.check("cluster_dsmem_sync_under_side_stream_contention")
+    _assert_same_on_every_rank(out, "cluster_dsmem_sync_under_side_stream_contention")
+
+
 CHECKS = (
     check_every_cell_names_this_configuration,
     check_the_workspaces_agreed_and_launched_nothing,
@@ -974,6 +1076,7 @@ CHECKS = (
     check_peer_buffer_offsets_past_2_31_land_in_place,
     check_the_workspace_eps_reaches_the_kernel,
     check_guards_refuse_a_row_count_above_the_budget,
+    check_cluster_dsmem_sync_under_side_stream_contention,
 )
 
 
@@ -1051,15 +1154,24 @@ def _run_one_rank(mpi: bool) -> int:
     for max_rows in sorted({op.CELLS[i].spec["max_rows"] for i in _mine()}):
         t0 = time.monotonic()
         free = torch.cuda.mem_get_info()[0]
+        is_sm10x = torch.cuda.get_device_capability() in ((10, 3), (10, 7))
         ws = _lamport.build_workspace(
             HIDDEN,
             EPS,
             max_rows,
             rank,
             world,
-            add_second_input=(torch.cuda.get_device_capability() == (10, 7)),
+            add_second_input=is_sm10x,
+            twoshot_quant=is_sm10x,
         )
-        WORKSPACES[max_rows] = (ws, _Mirror(ws))
+        is_sm103 = torch.cuda.get_device_capability() == (10, 3)
+        ts_opts = _lamport._twoshot_compile_opts(
+            HIDDEN, world, use_mc=bool(ws.multicast_base), is_sm103=is_sm103
+        )
+        twoshot_bit = _lamport._ar._SLOT_COUNT_TWOSHOT_BIT if ts_opts.get("clear_mode") == 2 else 0
+        WORKSPACES[max_rows] = (ws, _Mirror(ws, twoshot_bit=twoshot_bit))
+        TWOSHOT_DIRECT_ZERO[id(ws)] = ts_opts.get("direct") == 0
+        TWOSHOT_ABOVE = ws.twoshot_above
         torch.cuda.synchronize()
         if RANK == 0:
             print(

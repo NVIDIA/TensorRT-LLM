@@ -205,3 +205,46 @@ def test_tiled_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixt
     assert not torch.isnan(ref.float()).any(), "the reference read a page the requests lack"
     del ref
     assert _untouched(buf[n:]), "the call wrote rows of the buffer past N"
+
+
+def test_tiled_negative_block_returns_zero() -> None:
+    args, _ = _build(dict(cached=[0], new=[16], blocks=4, owners=2, tokens_per_block=32, row=1), 7)
+    pool, row, kv_req, kv_pos, table, out = args
+    table.fill_(-1)
+    tiled_op(pool, row, kv_req, kv_pos, table, out)
+    torch.cuda.synchronize()
+    assert bool((out == 0).all())
+
+
+@pytest.mark.parametrize("gather_fn", [op, tiled_op], ids=["untiled", "tiled"])
+def test_gather_bounds_invalid_entries_return_zero(gather_fn) -> None:
+    """Negative/OOB block_table entries, kv_req, and kv_pos zero-fill without OOB faults."""
+    args, _ = _build(dict(cached=[0], new=[16], blocks=4, owners=2, tokens_per_block=32, row=1), 11)
+    pool, row, kv_req, kv_pos, table, out = args
+    # Keep row 0 valid, corrupt rows 1..5 with each OOB failure mode.
+    valid_ref = op.reference(pool, row, kv_req[:1], kv_pos[:1], table, out[:1])
+    bad_req = kv_req.clone()
+    bad_pos = kv_pos.clone()
+    bad_table = table.clone()
+    bad_req[1] = -1
+    bad_req[2] = table.shape[0] + 2
+    bad_pos[3] = -1
+    bad_pos[4] = table.shape[1] * pool.shape[2] + 64
+    out.fill_(1.0)
+    gather_fn(pool, row, bad_req[:5], bad_pos[:5], bad_table, out[:5])
+    torch.cuda.synchronize()
+    _assert_bitwise(out[:1], valid_ref)
+    assert bool((out[1:5] == 0).all())
+
+    # Negative (-1) and OOB (>= num_blocks) block IDs in block_table.
+    bad_table.fill_(-1)
+    out.fill_(1.0)
+    gather_fn(pool, row, kv_req, kv_pos, bad_table, out)
+    torch.cuda.synchronize()
+    assert bool((out == 0).all())
+
+    bad_table.fill_(pool.shape[0] + 3)
+    out.fill_(1.0)
+    gather_fn(pool, row, kv_req, kv_pos, bad_table, out)
+    torch.cuda.synchronize()
+    assert bool((out == 0).all())

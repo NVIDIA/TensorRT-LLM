@@ -25,7 +25,9 @@ class FlashMlaSparsePrefill(OpWrapper):
 
     `kv`: bf16 `[N, 576]` (the dequantized fp8_ds_mla rows, `ds_mla_dequant_gather`).
     `indices`: int32 `[rows, topk]` rows of `kv`, -1 padded. `q`: bf16 `[rows, h_q, 576]`,
-    h_q 64 or 128 (fewer real heads first, zeros after; `out` names how many are kept).
+    h_q 64 or 128 (`out` names how many leading real heads are kept; FlashMLA processes query
+    heads in 32-head tiles, so padding heads in `[h_out, 32)` must be zero when `h_out < 32`,
+    while trailing heads `[32, h_q)` are independent and may hold stale values).
     Writes `out` (bf16 `[rows, h_out, 512]`) and returns it; when `out` is None, returns the
     kernel's own `[rows, h_q, 512]` output directly without copying.
     """

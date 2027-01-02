@@ -39,16 +39,19 @@ class CompiledIndexerKCacheUpdate:
     cache_contiguous: bool
 
 
-def build(device_id: int, *, is_neox: bool, cache_contiguous: bool) -> CompiledIndexerKCacheUpdate:
+def build(
+    device_id: int, *, is_neox: bool, cache_contiguous: bool, use_pdl: bool | None = None
+) -> CompiledIndexerKCacheUpdate:
     """Compile the four launchers a step can need: 2 or 8 rows per CTA, scalar or 8-byte loads.
 
     `cache_contiguous` must describe every cache view the launchers will write:
     the contiguous variant addresses a strided per-layer view as if it were
     dense. Four compiles of a few seconds each, cached per process by the kernel
-    module; allocates nothing. ue8m0 scales are fixed; PDL follows ``TRTLLM_ENABLE_PDL``.
+    module; allocates nothing. ue8m0 scales are fixed; PDL follows `use_pdl` when
+    supplied, or ``TRTLLM_ENABLE_PDL`` at load time.
     """
     fns = {}
-    use_pdl = get_env_enable_pdl()
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     for rows_per_block in _ROWS_PER_BLOCK:
         for vectorized in (False, True):
             fns[(rows_per_block, vectorized)] = (
@@ -59,7 +62,7 @@ def build(device_id: int, *, is_neox: bool, cache_contiguous: bool) -> CompiledI
                     rows_per_block=rows_per_block,
                     vectorized_loads=vectorized,
                     cache_contiguous=bool(cache_contiguous),
-                    use_pdl=use_pdl,
+                    use_pdl=pdl,
                 )
             )
     return CompiledIndexerKCacheUpdate(
@@ -399,7 +402,9 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
         normed = normed.float().to(torch.bfloat16).double()
 
         pe, nope = normed[:, :_ROPE_DIM], normed[:, _ROPE_DIM:]
-        table = rotary_cos_sin[position_ids[:n].long()].double()  # [n, 2, 32]
+        table = rotary_cos_sin[
+            position_ids[:n].long().clamp(0, rotary_cos_sin.shape[0] - 1)
+        ].double()  # [n, 2, 32]
         cos, sin = table[:, 0], table[:, 1]
         if is_neox:
             partner = torch.cat([pe[:, _HALF:], pe[:, :_HALF]], dim=-1)
@@ -479,7 +484,9 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
         if n == 0:
             return
         pos = position_ids[:n]
-        assert int(pos.min()) >= 0 and int(pos.max()) < rotary_cos_sin.shape[0], (
+        assert int(pos.min()) >= 0 and (
+            rotary_cos_sin.shape[0] == 1 or int(pos.max()) < rotary_cos_sin.shape[0]
+        ), (
             f"a position is outside the {rotary_cos_sin.shape[0]}-row rope table; "
             "the kernel reads past it"
         )

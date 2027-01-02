@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 GPU tests for all 7 Mistral Large 4 DSpark draft ops in `ops/dspark/draft_ops.py`."""
+"""SM103/SM107 GPU tests for all 7 Mistral Large 4 DSpark draft ops in `ops/dspark/draft_ops.py`."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires VR200/SM107",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires SM103 or SM107",
 )
 
 attention = draft_ops.triton_draft_attention
@@ -224,6 +224,10 @@ def test_markov_gate_cells(cell, certifying) -> None:  # noqa: F811
     new_state, emitted = markov_gate(joint, state)
     ref_state, ref_emitted = markov_gate.reference(joint, state)
     assert _bitwise(new_state, ref_state) and _bitwise(emitted, ref_emitted)
+    bias = _randn(3 * MARKOV_RANK, gen=gen, std=0.5)
+    b_state, b_emitted = markov_gate(joint, state, bias=bias)
+    ref_b_state, ref_b_emitted = markov_gate.reference(joint, state, bias=bias)
+    assert _bitwise(b_state, ref_b_state) and _bitwise(b_emitted, ref_b_emitted)
 
 
 @pytest.mark.parametrize("cell", markov_logits.CELLS, ids=[c.why[:48] for c in markov_logits.CELLS])
@@ -245,18 +249,43 @@ def test_markov_logits_cells(cell, certifying) -> None:  # noqa: F811
         assert bool((tokens == 1000).all())
     assert torch.equal(refined, expected)
 
+    # Fused BF16 softcap path matches standalone widen+softcap followed by markov_logits bitwise.
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.activation.triton_widen_softcap import (  # noqa: E501
+        triton_widen_softcap,
+    )
+
+    base_bf16 = _randn(batch, VOCAB, gen=gen, std=8.0)
+    capped = triton_widen_softcap(base_bf16, 30.0)
+    ref_out = torch.empty_like(capped)
+    got_out = torch.empty_like(capped)
+    ref_tok = markov_logits(capped, bias, ref_out)
+    got_tok = markov_logits(base_bf16, bias, got_out, softcap=30.0)
+    got_tok_greedy = markov_logits(base_bf16, bias, None, softcap=30.0)
+    assert torch.equal(got_out, ref_out)
+    assert torch.equal(got_tok, ref_tok) and torch.equal(got_tok_greedy, ref_tok)
+
 
 def test_draft_ops_guards() -> None:
     """Invalid shapes are rejected by draft-op guards."""
     batch = 4
     previous = torch.zeros(batch, dtype=torch.int64, device="cuda")
     embedding = torch.zeros(VOCAB, MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
+    joint = torch.zeros(batch, 3 * MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
+    state = torch.zeros(batch, MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
+    base = torch.zeros(batch, VOCAB, dtype=torch.bfloat16, device="cuda")
+    bias = torch.zeros(batch, VOCAB, dtype=torch.bfloat16, device="cuda")
     with validating(markov_gate), pytest.raises(ValueError, match="power of two"):
         markov_gate(torch.zeros(batch, 9, dtype=torch.bfloat16, device="cuda"), None)
+    with validating(markov_gate), pytest.raises(ValueError, match="bias"):
+        markov_gate(
+            joint, state, bias=torch.zeros(MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
+        )
     with validating(embed_draft_block), pytest.raises(ValueError, match="masks has"):
         embed_draft_block(
             previous, embedding, torch.zeros(1, MARKOV_RANK, dtype=torch.bfloat16, device="cuda"), 3
         )
+    with validating(markov_logits), pytest.raises(ValueError, match="softcap"):
+        markov_logits(base, bias, None, softcap=0.0)
 
 
 def test_markov_logits_nan_rows_return_valid_token() -> None:
@@ -273,3 +302,37 @@ def test_markov_logits_nan_rows_return_valid_token() -> None:
     assert torch.equal(tokens, ref_tokens)
     assert bool(((tokens >= 0) & (tokens < VOCAB)).all())
     assert tokens.tolist() == [0, 5000, 12345]
+
+
+def test_draft_attention_bounds_guards_padded_slots() -> None:
+    """Out-of-range table_rows and sentinel/OOB page entries are masked without faulting or reading page 0."""
+    spec = dict(batch=4, heads=64, block=3, window=2048, page=64, lengths=(256, 256, 256, 256))
+    ctx = _Context(spec, seed=9091)
+    # Poison page 0 with NaN so attending to a clamped -1 sentinel page would immediately surface.
+    ctx.pool[0].fill_(float("nan"))
+    table_rows = ctx.table_rows.clone()
+    table_rows[1] = -1
+    table_rows[2] = ctx.table.shape[0] + 5
+    # Inject sentinel -1 and OOB page indices into slot 3's page table.
+    row3 = int(table_rows[3])
+    ctx.table[row3, 0] = -1
+    ctx.table[row3, 1] = ctx.pool.shape[0] + 3
+
+    gen = _gen(9092)
+    query = _randn(ctx.batch, spec["block"], spec["heads"], LAT + PE, gen=gen)
+    block_kv = _randn(ctx.batch, spec["block"], LAT + PE, gen=gen)
+    args = (
+        query,
+        ctx.pool,
+        ctx.table,
+        table_rows,
+        ctx.length_t,
+        block_kv,
+        SCALE,
+        spec["window"],
+    )
+    out = attention(*args)
+    with _fp32_reduced_bf16_matmul():
+        ref = attention.reference(*args)
+    assert bool(torch.isfinite(out).all())
+    assert_within_ulp(out, ref, element_ulp=8, rms_ulp=1.5)

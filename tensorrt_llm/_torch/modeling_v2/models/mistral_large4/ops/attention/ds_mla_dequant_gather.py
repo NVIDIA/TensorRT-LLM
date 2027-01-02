@@ -19,12 +19,15 @@ ROW_BYTES = 656
 @triton.jit
 def _gather_kernel(
     pool_ptr,  # uint8 [blocks, owners, tpb, 656]
+    num_blocks,
     owners,
     row,
     kv_req_ptr,  # int32 [N]
     kv_pos_ptr,  # int32 [N]
     block_table_ptr,
     bt_stride,
+    bt_rows,
+    bt_cols,
     out_ptr,  # bf16 [N, 576] (row stride out_stride)
     out_stride,
     TPB: tl.constexpr,
@@ -33,17 +36,30 @@ def _gather_kernel(
     part = tl.program_id(1)
     req = tl.load(kv_req_ptr + w).to(tl.int64)
     pos = tl.load(kv_pos_ptr + w).to(tl.int64)
-    block = tl.load(block_table_ptr + req * bt_stride + pos // TPB).to(tl.int64)
-    src = pool_ptr + ((block * owners + row) * TPB + pos % TPB) * 656
+    page_idx = pos // TPB
+    in_bt = (req >= 0) & (req < bt_rows) & (pos >= 0) & (page_idx < bt_cols)
+    block = tl.load(block_table_ptr + req * bt_stride + page_idx, mask=in_bt, other=-1).to(tl.int64)
+    valid = in_bt & (block >= 0) & (block < num_blocks)
+    safe_block = tl.where(valid, block, 0)
+    safe_off = tl.where(valid, pos % TPB, 0)
+    src = pool_ptr + ((safe_block * owners + row) * TPB + safe_off) * 656
     dst = out_ptr + w.to(tl.int64) * out_stride
     if part < 4:
         cols = part * 128 + tl.arange(0, 128)
-        codes = tl.load(src + cols).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        scale = tl.load((src + 512 + part * 4).to(tl.pointer_type(tl.float32)))
+        codes = (
+            tl.load(src + cols, mask=valid & (cols >= 0), other=0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.float32)
+        )
+        scale = tl.load(
+            (src + 512 + part * 4).to(tl.pointer_type(tl.float32)), mask=valid, other=0.0
+        )
         tl.store(dst + cols, (codes * scale).to(tl.bfloat16))
     else:
         r = tl.arange(0, 64)
-        rope = tl.load((src + 528).to(tl.pointer_type(tl.bfloat16)) + r)
+        rope = tl.load(
+            (src + 528).to(tl.pointer_type(tl.bfloat16)) + r, mask=valid & (r >= 0), other=0.0
+        )
         tl.store(dst + 512 + r, rope)
 
 
@@ -149,7 +165,8 @@ class DsMlaDequantGather(OpWrapper):
         n = kv_req.shape[0]
         if n:
             _gather_kernel[(n, 5)](
-                pool, pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
+                pool, pool.shape[0], pool.shape[1], row, kv_req, kv_pos, block_table,
+                block_table.stride(0), block_table.shape[0], block_table.shape[1],
                 out, out.stride(0), TPB=pool.shape[2],
             )  # fmt: skip
         return out

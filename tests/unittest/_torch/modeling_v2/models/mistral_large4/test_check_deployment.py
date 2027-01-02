@@ -18,12 +18,14 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
     MistralLarge4CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
+    MistralLarge4PerfCacheManager,
     build_dep_runtime_hooks,
+    build_ml4_copy_plan,
     build_tep_runtime_hooks,
     build_tp_runtime_hooks,
     fused_spec_offsets_op,
 )
-from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
@@ -98,7 +100,25 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
 @pytest.mark.parametrize(
     "core_key, sm, mapping_spec, llm_kw, spec_cfg, match",
     [
-        # Coverage not duplicated in test_modeling_v2_routing.py: dep16, KV cache V2, bf16 KV.
+        # Accepted deployments across all 6 ModelCores (including SM103 DEP16 and SM103/SM107 TP16).
+        ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, None),
+        ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 16, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 4, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, None),
+        # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec.
+        ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, "sm_107"),
+        ("sm103_tep", (10, 3), ("tep", 16, {}), {}, None, r"world_size=16"),
         ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, r"world_size=16"),
         (
             "sm107_dep",
@@ -112,19 +132,41 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
     ],
 )
 def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, match) -> None:
-    """`check_deployment` rejects unsupported world/KV-cache settings before weight loading."""
+    """`check_deployment` accepts valid deployments and rejects unsupported settings before weight loading."""
     cls = _core_cls(core_key)
     layout, world, extra = mapping_spec
     m = _mapping(layout, world, **extra)
     mc = _model_cfg(m, spec_config=spec_cfg)
     args = _llm_args(**llm_kw)
-    with pytest.raises(NoTarget, match=match):
+    if match is None:
         cls.check_deployment(mc, args, sm)
+    else:
+        with pytest.raises(NoTarget, match=match):
+            cls.check_deployment(mc, args, sm)
+
+
+_SM103_ORTHOGONAL_HOOK_FLAGS = (
+    "prioritize_decode_graphs",
+    "skip_adp_count_gather",
+    "skip_verify_row_gather",
+    "merge_tuned_tactics_across_ranks",
+    "skip_greedy_rng_upload",
+    "exact_context_demotion",
+    "ctx_oop_retry_gate",
+    "ctx_srpt_aging",
+    "ctx_batch_wait_skip",
+    "kv_cache_gil_fast_path",
+    "spec_tail_bookkeep",
+    "context_onehot_index_fill",
+    "sampler_d2h_side_stream",
+    "spec_small_h2d",
+    "stage_decode_inputs",
+)
 
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
-    """Family runtime-hooks builders wire `MistralLarge4CacheManager`, fused spec-offset op,
-    and orthogonal non-legacy switches while leaving legacy step-input packing disabled."""
+    """Family runtime-hooks builders isolate SM103 flags under `perf_hooks=True` while keeping
+    SM107 defaults, cache managers, ADP guards, and legacy copy flags intact."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
     for hooks in (
@@ -150,8 +192,95 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
+        assert hooks.prompts_to_owners is False
+        assert hooks.stage_decode_inputs is False
+        assert hooks.dspark_ancestral_override is False
+        for flag in _SM103_ORTHOGONAL_HOOK_FLAGS:
+            assert getattr(hooks, flag) is False, f"SM107 default enabled {flag}"
         assert not hasattr(hooks.executor_events, "disable_gc")
         assert not hasattr(hooks.executor_events, "pin")
+
+    sm103_cases = (
+        (build_dep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True), False, True),
+        (build_dep_runtime_hooks(mapping, use_cuda_graph=False, perf_hooks=True), True, False),
+        (
+            build_tp_runtime_hooks(
+                SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True
+            ),
+            False,
+            False,
+        ),
+        (
+            build_tep_runtime_hooks(
+                SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True
+            ),
+            False,
+            False,
+        ),
+    )
+    for hooks, expect_prompts_to_owners, expect_hbm_planner in sm103_cases:
+        assert hooks.kv_cache_manager_cls is MistralLarge4PerfCacheManager
+        assert issubclass(hooks.kv_cache_manager_cls, MistralLarge4CacheManager)
+        assert hooks.attention_backend_cls is None
+        assert hooks.executor_thread_pin_cores == 1
+        assert hooks.numa_local_pinned_buffers is True
+        assert hooks.spec_offsets_op is fused_spec_offsets_op
+        assert hooks.pack_step_inputs is False
+        assert hooks.pack_parallel_scatter is False
+        assert hooks.pack_in_graph is False
+        assert hooks.pack_early_copy is False
+        assert hooks.skip_unchanged_h2d is False
+        assert hooks.h2d_changed_span is False
+        assert hooks.steady_decode_prepare is False
+        assert hooks.pack_spec_rng_uploads is False
+        assert hooks.stage_decode_inputs is True
+        assert hooks.dspark_ancestral_override is False
+        assert hooks.prompts_to_owners is expect_prompts_to_owners
+        if expect_hbm_planner:
+            assert isinstance(hooks.kv_balanced_admission_planner, rh.Ml4HbmAwareAdmissionPlanner)
+        else:
+            assert hooks.kv_balanced_admission_planner is None
+        for flag in _SM103_ORTHOGONAL_HOOK_FLAGS:
+            assert getattr(hooks, flag) is True, f"SM103 perf_hooks missed {flag}"
+        assert not hasattr(hooks.executor_events, "pin")
+
+
+def test_ml4_copy_plan_contract_and_one_copy_path() -> None:
+    """`build_ml4_copy_plan` enables in-graph DSA/decoder staging on CUDA graphs, bounds RNG
+    sites by expanded verify rows, and passes `check_one_copy_path` against all hook builders."""
+    eager = build_ml4_copy_plan(use_cuda_graph=False, max_batch_size=8, max_draft_len=3)
+    assert eager == CopyPlan()
+    assert not eager
+
+    small = build_ml4_copy_plan(use_cuda_graph=True, max_batch_size=64, max_draft_len=3)
+    assert small.parallel_scatter is True
+    assert small.final_flush == InGraph(early_copy=True)
+    assert CopySite.DSA_BLOCK_TABLE in small.merge
+    assert CopySite.DSA_INDEXER_BLOCK_OFFSETS in small.merge
+    assert CopySite.INPUT_IDS in small.merge
+    assert CopySite.INPUT_DRAFT_TOKENS in small.merge
+    assert CopySite.GRAPH_INPUT_IDS in small.merge
+    assert small.changed_span == frozenset(
+        {CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}
+    )
+    assert rh._SPEC_RNG_SITES <= small.merge
+
+    large = build_ml4_copy_plan(use_cuda_graph=True, max_batch_size=512, max_draft_len=3)
+    assert rh._SPEC_RNG_SITES.isdisjoint(large.merge)
+    assert CopySite.DSA_BLOCK_TABLE in large.merge
+
+    unknown = build_ml4_copy_plan(use_cuda_graph=True, max_batch_size=None, max_draft_len=3)
+    assert rh._SPEC_RNG_SITES.isdisjoint(unknown.merge)
+
+    mapping = SimpleNamespace(local_rank=0, enable_attention_dp=True)
+    dummy_model = SimpleNamespace()
+    for hooks in (
+        build_tp_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True),
+        build_tep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True),
+        build_dep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True),
+    ):
+        check_one_copy_path(dummy_model, small, hooks)
+        check_one_copy_path(dummy_model, large, hooks)
 
 
 def test_ml4_executor_events_gil_lifecycle() -> None:
@@ -738,17 +867,43 @@ def test_dspark_worker_clears_ctx_kv_ptrs_on_manager_rebind(monkeypatch) -> None
     assert worker._ctx_batch_arange is None
 
 
-def test_sm107_modelcore_post_load_weights_is_idempotent(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("mod_path", "cls_name"),
+    [
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_107__tp.modeling",
+            "MistralLarge4TpModelingV2",
+        ),
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_103__tp.modeling",
+            "MistralLarge4TpModelingV2",
+        ),
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_103__tep.modeling",
+            "MistralLarge4TepModelingV2",
+        ),
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_103__dep.modeling",
+            "MistralLarge4DepModelingV2",
+        ),
+    ],
+)
+def test_modelcore_post_load_weights_is_idempotent(
+    monkeypatch, mod_path: str, cls_name: str
+) -> None:
     """Calling `post_load_weights()` twice builds kernels/workspaces/targets only once."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
-        modeling as tp_mod,
-    )
+    import importlib
 
-    core = object.__new__(tp_mod.MistralLarge4TpModelingV2)
+    mod = importlib.import_module(mod_path)
+    core = object.__new__(getattr(mod, cls_name))
     core._prefill = object()
     calls: list[int] = []
     monkeypatch.setattr(
-        tp_mod.torch.cuda,
+        mod.torch.cuda,
         "current_device",
         lambda: calls.append(1) or 0,
     )
@@ -952,13 +1107,16 @@ def test_dspark_worker_gates_and_drains_aux_projection(monkeypatch) -> None:
     worker._ctx_proj_join_event = _FakeEvent("join")
     worker._batch_to_slot_buffer = SimpleNamespace(tensor=torch.zeros(4, dtype=torch.int32))
     worker._ctx_len = torch.zeros(4, dtype=torch.int32)
+    worker._max_ctx = 64
     monkeypatch.setattr(wmod.MistralLarge4DSparkWorker, "_draft_tokens_per_req", 4, raising=False)
     monkeypatch.setattr(wmod.torch.cuda, "current_stream", lambda: main_s)
     monkeypatch.setattr(wmod.torch.cuda, "stream", lambda s: _StreamCtx(s))
     monkeypatch.setattr(
         wmod,
         "compute_gen_ctx_positions",
-        lambda slots, ctx_len, width: torch.zeros(slots.shape[0] * width, dtype=torch.int64),
+        lambda slots, ctx_len, width, max_ctx=None: torch.zeros(
+            slots.shape[0] * width, dtype=torch.int64
+        ),
     )
 
     class _FakeCudaTensor:
@@ -1292,12 +1450,35 @@ def test_possible_blocker_hardening_guards() -> None:
     assert bool((tp_ref[1] == 0).all())
 
 
-def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None:
-    """`ModelingV2MistralLarge4Nvfp4Sm107Tp.post_load_weights` builds the BF16 symmetric
-    logits gather when `lm_head.output_dtype` is None (auto) and skips it for float32."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
-        modeling as tp_mod,
-    )
+@pytest.mark.parametrize(
+    ("mod_path", "shell_cls_name"),
+    [
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_107__tp.modeling",
+            "ModelingV2MistralLarge4Nvfp4Sm107Tp",
+        ),
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_103__tp.modeling",
+            "ModelingV2MistralLarge4Nvfp4Sm103Tp",
+        ),
+        (
+            "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+            "mistral_large_4_nvfp4__sm_103__tep.modeling",
+            "ModelingV2MistralLarge4Nvfp4Sm103Tep",
+        ),
+    ],
+)
+def test_tp_logits_gather_checks_lm_head_output_dtype(
+    monkeypatch, mod_path: str, shell_cls_name: str
+) -> None:
+    """TP/TEP shells build the BF16 symmetric logits gather when `lm_head.output_dtype` is
+    None (auto) and skip it when `output_dtype` is float32."""
+    import importlib
+
+    tp_mod = importlib.import_module(mod_path)
+    shell_cls = getattr(tp_mod, shell_cls_name)
 
     built_calls: list[tuple[int, int, int, int]] = []
     monkeypatch.setattr(
@@ -1310,7 +1491,7 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
 
     for output_dtype, expect_built in ((None, True), (torch.float32, False)):
         built_calls.clear()
-        shell = object.__new__(tp_mod.ModelingV2MistralLarge4Nvfp4Sm107Tp)
+        shell = object.__new__(shell_cls)
         shell.__dict__.update(
             model=SimpleNamespace(post_load_weights=lambda: None),
             draft_model=None,
@@ -1335,6 +1516,156 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
         else:
             assert shell._logits_gather is None
             assert built_calls == []
+
+
+def test_sm103_tp_decode_target_skips_moe_engines_on_context_role(monkeypatch) -> None:
+    """SM103 TP DecodeTarget skips persistent decode MoE engine builds when
+    `TRTLLM_DISAGG_ROLE=context`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    built: list[int] = []
+    monkeypatch.setattr(tp_mod, "_layer_views", lambda core, prepare_r128c4=True: [])
+    monkeypatch.setattr(tp_mod, "_wo_ar_push_for_core", lambda core: False)
+    monkeypatch.setattr(tp_mod, "_precompile_target_gemv", lambda core, layers: None)
+    monkeypatch.setattr(
+        tp_mod,
+        "_build_moe_engines",
+        lambda core, layers, dev: (built.append(1) or ({1: "s"}, {1: "l"})),
+    )
+    monkeypatch.setattr(tp_mod.torch.cuda, "Stream", lambda *a, **kw: object())
+    monkeypatch.setattr(tp_mod.torch.cuda, "Event", lambda *a, **kw: object())
+
+    core = SimpleNamespace(
+        w={"embed": torch.empty(1), "l0_attn_norm": torch.empty(1)},
+    )
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    ctx_target = tp_mod.DecodeTarget(core)
+    assert ctx_target._moe_states == {} and ctx_target._moe_layers == {} and built == []
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "gen")
+    gen_target = tp_mod.DecodeTarget(core)
+    assert gen_target._moe_states == {1: "s"} and gen_target._moe_layers == {1: "l"}
+    assert len(built) == 1
+
+
+def test_ml4_executor_events_gc_lifecycle_and_explicit_retention_passthrough() -> None:
+    """`Ml4ExecutorEvents` freezes GC without disabling it, restores cleanly, and explicit
+    `cold_tier_offload_min_priority` disables the automatic retention filter."""
+    import gc
+
+    tp_hooks = rh.build_tp_runtime_hooks(SimpleNamespace(local_rank=0), perf_hooks=True)
+    dep_hooks = rh.build_dep_runtime_hooks(
+        SimpleNamespace(local_rank=0, enable_attention_dp=True), perf_hooks=True
+    )
+    for hooks in (tp_hooks, dep_hooks):
+        assert hooks.executor_events.freeze_gc is True
+        assert not hasattr(hooks.executor_events, "disable_gc")
+        assert not hasattr(hooks.executor_events, "_disable_gc")
+
+    events = rh.Ml4ExecutorEvents(freeze_gc=True)
+    was_enabled = gc.isenabled()
+    cycle: list = []
+    cycle.append(cycle)
+    try:
+        base_freeze = gc.get_freeze_count()
+        events.after_warmup()
+        frozen_count = gc.get_freeze_count()
+        assert frozen_count > base_freeze
+        assert gc.isenabled() is was_enabled
+        assert events._gc_frozen is True
+        # Idempotent second call leaves freeze state intact.
+        events.after_warmup()
+        assert gc.get_freeze_count() == frozen_count
+        assert gc.isenabled() is was_enabled
+        events.at_shutdown()
+        assert events._gc_frozen is False
+        assert gc.get_freeze_count() == 0
+        assert gc.isenabled() is was_enabled
+    finally:
+        cycle.clear()
+        gc.unfreeze()
+
+    # Explicit user cold_tier_offload_min_priority (_ml4_auto_retention=False) bypasses the filter.
+    mgr = object.__new__(rh.MistralLarge4PerfCacheManager)
+    mgr.enable_block_reuse = True
+    mgr.is_draft = False
+    mgr.is_estimating_kv_cache = False
+    mgr._ml4_auto_retention = False
+    mgr._ml4_seen_conv_ids = {}
+    req = SimpleNamespace(
+        is_dummy=False,
+        prompt_len=32768,
+        py_conversation_params=SimpleNamespace(conversation_id="conv-nb4"),
+        py_retention_config=None,
+        kv_cache_retention_config=None,
+    )
+    for explicit_prio in (40, 90):
+        mgr._ml4_cold_tier_offload_min_priority = explicit_prio
+        assert mgr._retention_config_for_request(req) is None
+
+    # Automatic retention mode assigns the fixed keep priority (50).
+    mgr._ml4_auto_retention = True
+    mgr._ml4_cold_tier_offload_min_priority = 35
+    cfg_auto = mgr._retention_config_for_request(req)
+    assert cfg_auto is not None
+    assert cfg_auto.decode_retention_priority == 50
+    assert cfg_auto.token_range_retention_configs[0].priority == 50
+
+
+@pytest.mark.parametrize(
+    "core_key, inner_name, layout, world",
+    [
+        ("sm103_tp", "MistralLarge4TpModelingV2", "tp", 4),
+        ("sm103_tep", "MistralLarge4TepModelingV2", "tep", 4),
+        ("sm103_dep", "MistralLarge4DepModelingV2", "dep", 4),
+    ],
+)
+def test_sm103_modelcore_shells_wire_copy_plan_and_numa_hooks(
+    monkeypatch, core_key: str, inner_name: str, layout: str, world: int
+) -> None:
+    """Each SM103 ModelCore shell wires `copy_plan` and `runtime_hooks` cleanly in `__init__`."""
+    from dataclasses import replace as dc_replace
+
+    from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+
+    subdir, cls_name = _CORES[core_key]
+    mod = importlib.import_module(f"{_PKG}.{subdir}.modeling")
+    shell_cls = getattr(mod, cls_name)
+
+    monkeypatch.setattr(mod, inner_name, lambda _mc: SimpleNamespace())
+    monkeypatch.setattr(
+        mod.DecoderModelForCausalLM,
+        "__init__",
+        lambda self, model, **kwargs: torch.nn.Module.__init__(self),
+    )
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
+
+    m = _mapping(layout, world)
+    mc = dc_replace(
+        _model_cfg(m),
+        use_cuda_graph=True,
+        max_batch_size=32,
+    )
+    mc.pretrained_config.softmax_tanh_gating = 30.0
+    shell = shell_cls(mc)
+    plan = copy_plan_of(shell)
+    hooks = runtime_hooks_of(shell)
+    assert plan
+    assert plan.final_flush == InGraph(early_copy=True)
+    assert CopySite.DSA_BLOCK_TABLE in plan.merge
+    assert CopySite.DSA_INDEXER_BLOCK_OFFSETS in plan.merge
+    assert rh._SPEC_RNG_SITES <= plan.merge
+    assert hooks.numa_local_pinned_buffers is True
+    check_one_copy_path(shell, plan, hooks)
+
+    eager_mc = dc_replace(mc, use_cuda_graph=False)
+    eager_shell = shell_cls(eager_mc)
+    assert copy_plan_of(eager_shell) == CopyPlan()
+    check_one_copy_path(eager_shell, copy_plan_of(eager_shell), runtime_hooks_of(eager_shell))
 
 
 @pytest.mark.parametrize(

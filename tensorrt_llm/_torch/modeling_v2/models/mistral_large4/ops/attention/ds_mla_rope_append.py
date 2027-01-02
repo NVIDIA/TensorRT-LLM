@@ -61,54 +61,77 @@ def _rope_append_kernel(
     num_q_heads,
     pos_ptr,  # int32/int64 [T]
     table_ptr,  # fp32 [positions, 64]: cos of the 32 pairs, then their sin
+    max_pos,
     req_ptr,  # int32 [T]: the token's request row in block_table
     block_table_ptr,
     bt_stride,
+    bt_rows,
+    bt_cols,
     pool_ptr,  # uint8 [blocks, owners, tokens_per_block, 656]
+    num_blocks,
     owners,
     row,
     TPB: tl.constexpr,
     ROPE: tl.constexpr,
     HAS_Q: tl.constexpr,
     H_BLOCK: tl.constexpr,
+    ARENA: tl.constexpr = False,
+    slot_offset=0,
+    pos_stride=1,
 ):
     t = tl.program_id(0)
     part = tl.program_id(1)
-    pos = tl.load(pos_ptr + t).to(tl.int64)
-    req = tl.load(req_ptr + t).to(tl.int64)
-    block = tl.load(block_table_ptr + req * bt_stride + pos // TPB).to(tl.int64)
-    base = ((block * owners + row) * TPB + pos % TPB) * 656
+    pos = tl.load(pos_ptr + t * pos_stride).to(tl.int64)
+    if ARENA:
+        slot = tl.load(block_table_ptr + t).to(tl.int64)
+        block = slot + slot_offset
+        # Check the sentinel before the follower displacement is applied.
+        valid_block = (slot >= 0) & (block >= 0) & (block < num_blocks)
+        valid_block = valid_block & (pos >= 0) & (pos <= max_pos)
+    else:
+        req = tl.load(req_ptr + t).to(tl.int64)
+        page_idx = pos // TPB
+        in_bt = (req >= 0) & (req < bt_rows) & (pos >= 0) & (page_idx < bt_cols)
+        block = tl.load(block_table_ptr + req * bt_stride + page_idx, mask=in_bt, other=-1).to(
+            tl.int64
+        )
+        valid_block = in_bt & (block >= 0) & (block < num_blocks)
+    safe_pos = tl.minimum(tl.maximum(pos, 0), max_pos)
     lat = latent_ptr + t.to(tl.int64) * lat_stride
     half = tl.arange(0, 32)
     if part < 4:
-        cols = part * 128 + tl.arange(0, 128)
-        xt = tl.load(lat + cols).to(tl.float32)
-        # IEEE quotients: an approximate amax / 448 can cross a power of two and double the
-        # scale. A power-of-two scale divides exactly; |x / scale| <= 448 by construction.
-        ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
-        scale = _pow2_ceil(ratio)
-        codes = tl.fdiv(xt, scale, ieee_rounding=True).to(tl.float8e4nv)
-        tl.store(pool_ptr + base + cols, codes.to(tl.uint8, bitcast=True))
-        sp = (pool_ptr + base + 512 + part * 4).to(tl.pointer_type(tl.float32))
-        tl.store(sp, scale)
+        if valid_block:
+            base = ((block * owners + row) * TPB + pos % TPB) * 656
+            cols = part * 128 + tl.arange(0, 128)
+            xt = tl.load(lat + cols).to(tl.float32)
+            # IEEE quotients: an approximate amax / 448 can cross a power of two and double the
+            # scale. A power-of-two scale divides exactly; |x / scale| <= 448 by construction.
+            ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
+            scale = _pow2_ceil(ratio)
+            codes = tl.fdiv(xt, scale, ieee_rounding=True).to(tl.float8e4nv)
+            tl.store(pool_ptr + base + cols, codes.to(tl.uint8, bitcast=True))
+            sp = (pool_ptr + base + 512 + part * 4).to(tl.pointer_type(tl.float32))
+            tl.store(sp, scale)
     elif part == 4:
-        k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
-        k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
-        if ROPE:
-            kc = tl.load(table_ptr + pos * 64 + half)
-            ks = tl.load(table_ptr + pos * 64 + 32 + half)
-            y0 = k0 * kc - k1 * ks
-            y1 = k0 * ks + k1 * kc
-        else:
-            y0 = k0
-            y1 = k1
-        rp = (pool_ptr + base + 528).to(tl.pointer_type(tl.bfloat16))
-        tl.store(rp + 2 * half, y0.to(tl.bfloat16))
-        tl.store(rp + 2 * half + 1, y1.to(tl.bfloat16))
+        if valid_block:
+            base = ((block * owners + row) * TPB + pos % TPB) * 656
+            k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
+            k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
+            if ROPE:
+                kc = tl.load(table_ptr + safe_pos * 64 + half)
+                ks = tl.load(table_ptr + safe_pos * 64 + 32 + half)
+                y0 = k0 * kc - k1 * ks
+                y1 = k0 * ks + k1 * kc
+            else:
+                y0 = k0
+                y1 = k1
+            rp = (pool_ptr + base + 528).to(tl.pointer_type(tl.bfloat16))
+            tl.store(rp + 2 * half, y0.to(tl.bfloat16))
+            tl.store(rp + 2 * half + 1, y1.to(tl.bfloat16))
     else:
         if HAS_Q and ROPE:
-            qc = tl.load(table_ptr + pos * 64 + half)
-            qs = tl.load(table_ptr + pos * 64 + 32 + half)
+            qc = tl.load(table_ptr + safe_pos * 64 + half)
+            qs = tl.load(table_ptr + safe_pos * 64 + 32 + half)
             heads = tl.arange(0, H_BLOCK)
             hmask = heads[:, None] < num_q_heads
             qp = (
@@ -364,12 +387,13 @@ class DsMlaRopeAppend(OpWrapper):
         if tokens == 0:
             return pool
         heads = 0 if q is None else q.shape[1]
-        _rope_append_kernel[(tokens, 6)](
+        grid_parts = 6 if (q is not None and rope) else 5
+        _rope_append_kernel[(tokens, grid_parts)](
             latent, latent.stride(0),
             latent if q is None else q, 0 if q is None else q.stride(0),
             0 if q is None else q.stride(1), heads,
-            pos, table, req_idx, block_table, block_table.stride(0),
-            pool, pool.shape[1], row,
+            pos, table, table.shape[0] - 1, req_idx, block_table, block_table.stride(0),
+            block_table.shape[0], block_table.shape[1], pool, pool.shape[0], pool.shape[1], row,
             TPB=pool.shape[2], ROPE=bool(rope), HAS_Q=q is not None,
             H_BLOCK=max(16, triton.next_power_of_2(max(heads, 1))),
         )  # fmt: skip
@@ -462,3 +486,81 @@ class DsMlaRopeAppend(OpWrapper):
 
 
 ds_mla_rope_append = DsMlaRopeAppend()
+
+
+def ds_mla_rope_append_arena(
+    latent: torch.Tensor,
+    q: torch.Tensor | None,
+    pos: torch.Tensor,
+    table: torch.Tensor,
+    slots: torch.Tensor,
+    arena: torch.Tensor,
+    rope: bool,
+    slot_offset: int,
+) -> None:
+    """Append bf16 [T, 576] rows to uint8 [slots, 1, 1, 656] arena pages.
+
+    The int32 [T] slots already include the lease and leader buffer. Position
+    IDs still address the original RoPE table. A fused query passes q=None.
+    """
+    if (
+        latent.dim() != 2
+        or latent.dtype != torch.bfloat16
+        or latent.shape[-1] != DIM_NOPE + DIM_ROPE
+    ):
+        raise ValueError(f"latent must be bf16 [T, 576], got {latent.dtype} {tuple(latent.shape)}")
+    if latent.stride(1) != 1:
+        raise ValueError("latent rows must be contiguous")
+    tokens = latent.shape[0]
+    if (
+        pos.shape != (tokens,)
+        or pos.dtype not in (torch.int32, torch.int64)
+        or pos.device != latent.device
+        or pos.stride(0) <= 0
+    ):
+        raise ValueError(
+            f"pos must be int32/int64 [{tokens}] on {latent.device} with positive stride, "
+            f"got {pos.dtype} {tuple(pos.shape)} on {pos.device}"
+        )
+    if (
+        table.dim() != 2
+        or table.dtype != torch.float32
+        or table.shape[0] <= 0
+        or table.shape[-1] != DIM_ROPE
+        or table.device != latent.device
+        or not table.is_contiguous()
+    ):
+        raise ValueError("table must be contiguous fp32 [positions, 64]: 32 cos then 32 sin")
+    if q is not None and (
+        q.dim() != 3
+        or q.dtype != torch.bfloat16
+        or q.shape[0] != tokens
+        or q.shape[-1] < DIM_NOPE + DIM_ROPE
+        or q.stride(2) != 1
+        or q.device != latent.device
+    ):
+        raise ValueError("q must be bf16 [T, H, >= 576] with contiguous heads on latent.device")
+    if (
+        slots.shape != (tokens,)
+        or slots.dtype != torch.int32
+        or slots.device != latent.device
+        or not slots.is_contiguous()
+        or arena.dim() != 4
+        or arena.shape[1:] != (1, 1, TOKEN_BYTES)
+        or arena.dtype != torch.uint8
+        or arena.device != latent.device
+        or not arena.is_contiguous()
+    ):
+        raise ValueError("Invalid ML4 sparse write slots or arena view")
+    if tokens == 0:
+        return
+    heads = 0 if q is None else q.shape[1]
+    _rope_append_kernel[(tokens, 6 if q is not None and rope else 5)](
+        latent, latent.stride(0),
+        latent if q is None else q, 0 if q is None else q.stride(0),
+        0 if q is None else q.stride(1), heads,
+        pos, table, table.shape[0] - 1, None, slots, 0, 0, 0, arena, arena.shape[0], 1, 0,
+        TPB=1, ROPE=rope, HAS_Q=q is not None,
+        H_BLOCK=max(16, triton.next_power_of_2(max(heads, 1))),
+        ARENA=True, slot_offset=slot_offset, pos_stride=pos.stride(0),
+    )  # fmt: skip

@@ -128,3 +128,15 @@ def test_the_guard_is_not_on_the_hot_path() -> None:
     x, residual, weight = _one(dtype=torch.float8_e4m3fn)
     # fp8 is what the guard refuses; unguarded, the kernel answers anyway.
     op(x, residual, weight, 1e-6)
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_explicit_use_pdl_matches_reference(use_pdl: bool) -> None:
+    """Explicit ``use_pdl=False`` / ``True`` passes the guard and matches ``reference``."""
+    x, residual, weight = _one(rows=16, hidden=6144)
+    ref_x, ref_res = op.reference(x, residual, weight, 1e-5, use_pdl=use_pdl)
+    with validating(op):
+        out_x, out_res = op(x, residual, weight, 1e-5, use_pdl=use_pdl)
+    assert out_x is x and out_res is residual
+    torch.testing.assert_close(residual, ref_res)
+    torch.testing.assert_close(x, ref_x)

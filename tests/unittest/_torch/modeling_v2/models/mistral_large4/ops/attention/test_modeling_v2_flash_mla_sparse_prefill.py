@@ -87,13 +87,18 @@ def _build(spec, seed):
         idx[torch.rand(idx.shape, device="cuda", generator=g) < 0.2] = -1
     idx = idx.to(torch.int32)
     assert idx.shape[0] == spec["rows"]
-    q = torch.zeros(spec["rows"], spec["h_q"], 576, device="cuda")
-    q[:, : spec["h_out"]] = torch.randn(
-        spec["rows"], spec["h_out"], 576, device="cuda", generator=g
+    h_q, h_out = spec["h_q"], spec["h_out"]
+    q = torch.zeros(spec["rows"], h_q, 576, dtype=torch.bfloat16, device="cuda")
+    if h_q > 32:
+        q[:, 32:] = (torch.randn(spec["rows"], h_q - 32, 576, device="cuda", generator=g) * 10).to(
+            torch.bfloat16
+        )
+    q[:, :h_out] = torch.randn(spec["rows"], h_out, 576, device="cuda", generator=g).to(
+        torch.bfloat16
     )
-    out = torch.full((spec["rows"], spec["h_out"], 512), float("nan"), dtype=torch.bfloat16,
+    out = torch.full((spec["rows"], h_out, 512), float("nan"), dtype=torch.bfloat16,
                      device="cuda")  # fmt: skip
-    return q.to(torch.bfloat16), kv, idx, out
+    return q, kv, idx, out
 
 
 def _selection(pos: torch.Tensor, topk: int, g: torch.Generator, dense: bool) -> torch.Tensor:
@@ -123,8 +128,9 @@ def _build_1m(spec, seed):
     """The call's arguments, and the buffer `out` leads.
 
     `kv` is the first N rows of a `kv_rows`-row workspace whose later rows are NaN, as the
-    target's view of its 2**19-row buffer; `q` is zero past `h_out` heads; `out` leads a
-    NaN buffer `_OUT_TAIL` rows longer, as the context rows lead the step's `lat_out`.
+    target's view of its 2**19-row buffer; `q` zeros `[h_out, 32)` and puts stale finite noise
+    in `[32, h_q)`; `out` leads a NaN buffer `_OUT_TAIL` rows longer, as the context rows lead
+    the step's `lat_out`.
     """
     g = torch.Generator(device="cuda").manual_seed(seed)
     n = sum(spec["kv_len"])
@@ -136,8 +142,13 @@ def _build_1m(spec, seed):
     idx = torch.where(sel >= 0, sel + base[:, None], sel).to(torch.int32)
     rows = spec["rows"]
     assert idx.shape[0] == rows
-    q = torch.zeros(rows, spec["h_q"], 576, dtype=torch.bfloat16, device="cuda")
-    q[:, : spec["h_out"]] = torch.randn(rows, spec["h_out"], 576, device="cuda", generator=g)
+    h_q, h_out = spec["h_q"], spec["h_out"]
+    q = torch.zeros(rows, h_q, 576, dtype=torch.bfloat16, device="cuda")
+    if h_q > 32:
+        q[:, 32:] = (torch.randn(rows, h_q - 32, 576, device="cuda", generator=g) * 10).to(
+            torch.bfloat16
+        )
+    q[:, :h_out] = torch.randn(rows, h_out, 576, device="cuda", generator=g)
     out_buf = torch.empty(rows + _OUT_TAIL, spec["h_out"], 512, dtype=torch.bfloat16,
                           device="cuda")  # fmt: skip
     out_buf.view(torch.int16).fill_(_STALE)
@@ -234,8 +245,9 @@ def _build_ws(spec, seed):
     kv is the first N = sum(kv_len) rows of a `kv_rows`-row bf16 buffer whose later rows are
     NaN, as the bounded workspace's rows past the step's KV hold earlier steps' rows. The
     indices are request-local selections plus each request's offset in the workspace, -1 kept.
-    q is the first `rows` rows of the 64-head scratch, `h_out` live heads (all 64 at dep4) and
-    zeros after them, followed by `_PAD` NaN rows; out leads a NaN buffer `_PAD` rows longer.
+    q is the first `rows` rows of the 64-head scratch, `h_out` live heads (all 64 at dep4),
+    zeros in `[h_out, 32)`, and finite stale noise in `[32, h_q)` when `h_out < 32`, followed
+    by `_PAD` NaN rows; out leads a NaN buffer `_PAD` rows longer.
     """
     g = torch.Generator(device="cuda").manual_seed(seed)
     rows, n = spec["rows"], sum(spec["kv_len"])
@@ -253,7 +265,12 @@ def _build_ws(spec, seed):
     del sel
     h_q, h_out = spec["h_q"], spec["h_out"]
     q_buf = torch.full((rows + _PAD, h_q, 576), float("nan"), dtype=torch.bfloat16, device="cuda")
-    q_buf[:rows] = 0
+    if h_out < 32:
+        q_buf[:rows, h_out:32] = 0
+        if h_q > 32:
+            q_buf[:rows, 32:] = (
+                torch.randn(rows, h_q - 32, 576, device="cuda", generator=g) * 10
+            ).to(torch.bfloat16)
     q_buf[:rows, :h_out] = torch.randn(rows, h_out, 576, device="cuda", generator=g)
     out_buf = torch.full((rows + _PAD, h_out, 512), float("nan"), dtype=torch.bfloat16,
                          device="cuda")  # fmt: skip

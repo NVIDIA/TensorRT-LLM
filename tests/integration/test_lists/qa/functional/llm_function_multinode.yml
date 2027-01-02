@@ -198,6 +198,11 @@ tests:
     launch:
       mode: mpi
       world_size: 8
+  # ModelingV2 Mistral Large 4 sm_103: 16 GB300 GPUs over four nodes, tp16 quick DSpark
+  # profile (dep16-quick runs in L0 post-merge).
+  - case: accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_accuracy[tp16-quick] TIMEOUT (90)
+    launch:
+      nodes: 4
   # ModelingV2 Mistral Large 4 sm_107: 16 Rubin GPUs over four nodes, tp16 quick DSpark + 1M ISS passkey.
   - case: accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp16-quick] TIMEOUT (90)
     launch:
