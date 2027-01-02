@@ -9,7 +9,7 @@ protocol and failure handling, the attention wrapper, the layer hook and the sel
 They run a stand-in for the kernel that performs the kernel's stores one ``(128, 32)`` subtile
 at a time, with the row clipping of a TMA store, into NaN-filled receive buffers, and compare
 the result with what the peer-write exchange delivers. The real kernel is compared with the
-local fused kernel on real ranks in ``components/test_ulysses_peer_write_multi_gpu.py``.
+local fused kernel on real ranks in ``multi_gpu/test_ulysses_peer_write.py``.
 """
 
 import functools

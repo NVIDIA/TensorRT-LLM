@@ -376,8 +376,12 @@ def _visual_gen_test_sources(entry: Path, vg: Path) -> list[str]:
     """Return VisualGen unit test sources that own `entry`."""
     owner = entry.parent.relative_to(vg)
     if owner.parts and owner.parts[0] == "catalog":
-        mirror = _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner / f"test_{entry.name}"
-        return [mirror.read_text()] if mirror.is_file() else []
+        cat_dir = _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner
+        candidates = (
+            cat_dir / f"test_{entry.name}",
+            cat_dir / "multi_gpu" / f"test_{entry.name}",
+        )
+        return [path.read_text() for path in candidates if path.is_file()]
     if "ops" in owner.parts:
         owner = Path(*owner.parts[: owner.parts.index("ops")])
     test_dir = _UNIT_ROOT.parent / "visual_gen" / "modeling_v2" / owner
