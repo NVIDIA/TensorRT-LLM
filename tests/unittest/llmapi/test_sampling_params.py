@@ -343,7 +343,17 @@ def test_completion_logprobs_assignment_revalidates():
         request.to_sampling_params(backend="pytorch")
 
 
-@pytest.mark.parametrize("field", ["top_p", "min_p", "temperature"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "top_p",
+        "min_p",
+        "temperature",
+        "repetition_penalty",
+        "length_penalty",
+        "beam_search_diversity_rate",
+    ],
+)
 def test_sampling_params_rejects_nan(field):
     with pytest.raises(ValueError, match=field):
         SamplingParams(**{field: float("nan")})
@@ -357,6 +367,13 @@ def test_sampling_params_rejects_nan(field):
         ("min_p", -0.1),
         ("min_p", 1.1),
         ("temperature", -1.0),
+        ("repetition_penalty", 0.0),
+        ("repetition_penalty", -1.0),
+        ("length_penalty", -0.5),
+        ("beam_search_diversity_rate", -1.0),
+        ("min_tokens", -1),
+        ("no_repeat_ngram_size", -1),
+        ("prompt_ignore_length", -1),
     ],
 )
 def test_sampling_params_rejects_out_of_range(field, value):
@@ -375,6 +392,17 @@ def test_sampling_params_rejects_out_of_range(field, value):
         ("min_p", 1.0),
         ("temperature", 0.0),
         ("temperature", 1.0),
+        ("repetition_penalty", 0.5),
+        ("repetition_penalty", 1.0),
+        ("length_penalty", 0.0),
+        ("length_penalty", 0.8),
+        ("beam_search_diversity_rate", 0.0),
+        ("min_tokens", 0),
+        ("no_repeat_ngram_size", 0),
+        ("prompt_ignore_length", 0),
+        # No C++ checker bounds these two, so negative values stay valid.
+        ("presence_penalty", -1.0),
+        ("frequency_penalty", -1.0),
     ],
 )
 def test_sampling_params_accepts_in_range_values(field, value):

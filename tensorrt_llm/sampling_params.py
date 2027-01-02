@@ -276,15 +276,15 @@ class SamplingParams:
             If neither temperature, top_p, nor top_k are specified, sampling is greedy.
             If top_p < 1 and/or top_k > 1 are specified, sampling will proceed accordingly and temperature will default to temperature = 1.
             Setting temperature = 0 results in greedy sampling.
-        min_tokens (int, optional): Lower bound on the number of tokens to generate. Values < 1 have no effect. None means using C++ runtime default 1. Defaults to None.
-        beam_search_diversity_rate (float, optional): Encourages beams to diverge from each other by adding diversity_rate * source_beam_index to each candidate's ranking score during beam expansion, boosting candidates that expand from lower-ranked beams. Here source_beam_index is the rank of the beam a candidate expands from among the current step's input beams, ordered by cumulative log-probability (0 for the strongest beam). None means using C++ runtime default 0.f (disabled). Defaults to None.
+        min_tokens (int, optional): Lower bound on the number of tokens to generate. 0 has no effect. Negative values are rejected. None means using C++ runtime default 1. Defaults to None.
+        beam_search_diversity_rate (float, optional): Encourages beams to diverge from each other by adding diversity_rate * source_beam_index to each candidate's ranking score during beam expansion, boosting candidates that expand from lower-ranked beams. Here source_beam_index is the rank of the beam a candidate expands from among the current step's input beams, ordered by cumulative log-probability (0 for the strongest beam). Must be >= 0; invalid values are rejected. None means using C++ runtime default 0.f (disabled). Defaults to None.
         repetition_penalty (float, optional): Used to penalize tokens based on how often they appear in the sequence. It can have any value > 0.f. Values < 1.f encourages repetition, values > 1.f discourages it. None means using C++ runtime default 1.f. Defaults to None.
         presence_penalty (float, optional): Used to penalize tokens already present in the sequence (irrespective of the number of appearances). It can have any values. Values < 0.f encourage repetition, values > 0.f discourage it. None means using C++ runtime default 0.f. Defaults to None.
         frequency_penalty (float, optional): Used to penalize tokens already present in the sequence (dependent on the number of appearances). It can have any values. Values < 0.f encourage repetition, values > 0.f discourage it. None means using C++ runtime default 0.f. Defaults to None.
-        prompt_ignore_length (int, optional): Controls how many tokens to ignore from the prompt for presence and frequency penalties. Values <= 0 have no effect. Values > input (prompt) length will be clamped. None means using C++ runtime default 0. Defaults to None.
+        prompt_ignore_length (int, optional): Controls how many tokens to ignore from the prompt for presence and frequency penalties. 0 has no effect. Negative values are rejected. Values > input (prompt) length will be clamped. None means using C++ runtime default 0. Defaults to None.
         length_penalty (float, optional): Beam-search length penalty exponent. Beams are ranked by cum_log_prob / length**length_penalty, where length counts generated tokens only; the returned cumulative_logprob stays unnormalized. Must be >= 0. 0 disables the normalization. None means using C++ runtime default 0.f. Defaults to None.
         early_stopping (int, optional): Three-state, following HuggingFace. 1 stops as soon as best_of finished candidates exist. 0 and 2 are exhaustive: they keep a pool of finished candidates and continue while an unfinished beam could still outscore the worst of them, 0 bounding attainability with the beams' current length and 2 ("never") with max_seq_len when length_penalty > 0. Any other integer is treated as 2. None means using C++ runtime default 1. Defaults to None.
-        no_repeat_ngram_size (int, optional): Forbids repeating any n-gram of this size: a token is excluded from sampling if it would recreate an n-gram that already occurs in the sequence (prompt included). None or 0 disables the restriction. Defaults to None.
+        no_repeat_ngram_size (int, optional): Forbids repeating any n-gram of this size: a token is excluded from sampling if it would recreate an n-gram that already occurs in the sequence (prompt included). None or 0 disables the restriction. Negative values are rejected. Defaults to None.
         min_p (float, optional): scale the most likely token to determine the minimum token probability. None means using C++ runtime default 0.0. Defaults to None.
         beam_width_array (List[int], optional): Per-iteration beam widths for Variable-Beam-Width-Search; decoding past the end of the array holds its last entry. Must be non-decreasing -- a narrowing schedule is rejected. beam_width is raised to the array's maximum, which is the number of beams returned. Defaults to None.
 
@@ -472,6 +472,40 @@ class SamplingParams:
         if self.top_p_reset_ids is not None and self.top_p_reset_ids < 0:
             raise ValueError(
                 f"require top_p_reset_ids >= 0, got top_p_reset_ids={self.top_p_reset_ids}"
+            )
+
+        # These ranges mirror the remaining checkers in the
+        # executor::SamplingConfig constructor (samplingConfig.cpp check*
+        # helpers). Rejecting here gives a clear, early error instead of a
+        # RuntimeError from the C++ boundary. The float checks use the
+        # negated form above, so NaN is rejected too. presence_penalty and
+        # frequency_penalty have no C++ checker, so they stay unbounded.
+        if self.repetition_penalty is not None and not self.repetition_penalty > 0:
+            raise ValueError(
+                f"require repetition_penalty > 0, got repetition_penalty={self.repetition_penalty}"
+            )
+        if self.length_penalty is not None and not self.length_penalty >= 0:
+            raise ValueError(
+                f"require length_penalty >= 0, got length_penalty={self.length_penalty}"
+            )
+        if self.beam_search_diversity_rate is not None and not (
+            self.beam_search_diversity_rate >= 0
+        ):
+            raise ValueError(
+                "require beam_search_diversity_rate >= 0, got "
+                f"beam_search_diversity_rate={self.beam_search_diversity_rate}"
+            )
+        if self.min_tokens is not None and self.min_tokens < 0:
+            raise ValueError(f"require min_tokens >= 0, got min_tokens={self.min_tokens}")
+        if self.no_repeat_ngram_size is not None and self.no_repeat_ngram_size < 0:
+            raise ValueError(
+                f"require no_repeat_ngram_size >= 0, got "
+                f"no_repeat_ngram_size={self.no_repeat_ngram_size}"
+            )
+        if self.prompt_ignore_length is not None and self.prompt_ignore_length < 0:
+            raise ValueError(
+                f"require prompt_ignore_length >= 0, got "
+                f"prompt_ignore_length={self.prompt_ignore_length}"
             )
 
         if self.best_of is not None and self.best_of < self.n:
