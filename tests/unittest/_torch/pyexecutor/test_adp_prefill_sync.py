@@ -37,6 +37,9 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync import (
     ENV_PREFILL_BALANCE_MODE,
     ENV_PREFILL_CADENCE,
     ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS,
+    ENV_PREFILL_ZERO_GEN_CADENCE,
+    ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN,
+    ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN,
     AdpPrefillSyncController,
     install_adp_prefill_sync,
 )
@@ -121,6 +124,9 @@ def _make_controller(
     balance_mode: str | None = None,
     balance_min_tokens: int = 2048,
     balance_min_gen: int = 8,
+    zero_gen_cadence: int | None = None,
+    zero_gen_min_total_gen: int = 4,
+    zero_gen_max_total_gen: int = 0,
 ):
     return AdpPrefillSyncController(
         SimpleNamespace(dist=dist),
@@ -130,6 +136,9 @@ def _make_controller(
         balance_mode=balance_mode,
         balance_min_tokens=balance_min_tokens,
         balance_min_gen_requests=balance_min_gen,
+        zero_gen_cadence=zero_gen_cadence,
+        zero_gen_min_total_gen=zero_gen_min_total_gen,
+        zero_gen_max_total_gen=zero_gen_max_total_gen,
     )
 
 
@@ -167,34 +176,81 @@ def test_env_var_installation_and_guards(monkeypatch):
 
     assert install_adp_prefill_sync(executor, environ={}) is None
     assert install_adp_prefill_sync(executor, environ={ENV_PREFILL_CADENCE: "0"}) is None
+    assert install_adp_prefill_sync(executor, environ={ENV_PREFILL_ZERO_GEN_CADENCE: "0"}) is None
 
-    ctrl = install_adp_prefill_sync(
-        executor,
-        environ={
-            ENV_PREFILL_CADENCE: "6",
-            ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "0",
-            ENV_PREFILL_BALANCE_MODE: " MEDIAN ",
-            ENV_PREFILL_BALANCE_MIN_TOKENS: "3072",
-            ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS: "0",
-        },
-    )
+    # Malformed ZGC bounds are ignored when ZGC is off, and the startup log omits ZGC fields.
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.info") as info:
+        ctrl = install_adp_prefill_sync(
+            executor,
+            environ={
+                ENV_PREFILL_CADENCE: "6",
+                ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "0",
+                ENV_PREFILL_ZERO_GEN_CADENCE: "0",
+                ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "bad",
+                ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "-5",
+                ENV_PREFILL_BALANCE_MODE: " MEDIAN ",
+                ENV_PREFILL_BALANCE_MIN_TOKENS: "3072",
+                ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS: "0",
+            },
+        )
     assert isinstance(ctrl, AdpPrefillSyncController)
     assert (ctrl._cadence, ctrl._cadence_min_gen_requests) == (6, 0)
+    assert (
+        ctrl._zero_gen_cadence,
+        ctrl._zero_gen_min_total_gen,
+        ctrl._zero_gen_max_total_gen,
+    ) == (None, 4, 0)
     assert (ctrl._balance_mode, ctrl._balance_min_tokens, ctrl._balance_min_gen_requests) == (
         "median",
         3072,
         0,
+    )
+    info.assert_called_once_with(
+        "Attention-DP prefill sync enabled: cadence=6 (min_gen=0), "
+        "balance_mode=median (min_tokens=3072, min_gen=0)"
+    )
+
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.info") as info:
+        ctrl_zgc = install_adp_prefill_sync(
+            executor,
+            environ={
+                ENV_PREFILL_CADENCE: "6",
+                ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "2",
+                ENV_PREFILL_ZERO_GEN_CADENCE: "10",
+                ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "6",
+                ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "12",
+            },
+        )
+    assert isinstance(ctrl_zgc, AdpPrefillSyncController)
+    assert (
+        ctrl_zgc._zero_gen_cadence,
+        ctrl_zgc._zero_gen_min_total_gen,
+        ctrl_zgc._zero_gen_max_total_gen,
+    ) == (10, 6, 12)
+    info.assert_called_once_with(
+        "Attention-DP prefill sync enabled: cadence=6 (min_gen=2), "
+        "zero_gen_cadence=10 (min_total_gen=6, max_total_gen=12), "
+        "balance_mode=None (min_tokens=2048, min_gen=8)"
     )
 
     # Verify the default os.environ path when environ is omitted.
     monkeypatch.setenv(ENV_PREFILL_CADENCE, "4")
     monkeypatch.delenv(ENV_PREFILL_BALANCE_MODE, raising=False)
     monkeypatch.delenv(ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS, raising=False)
+    monkeypatch.delenv(ENV_PREFILL_ZERO_GEN_CADENCE, raising=False)
+    monkeypatch.delenv(ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN, raising=False)
+    monkeypatch.delenv(ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN, raising=False)
     ctrl_os = install_adp_prefill_sync(executor)
     assert isinstance(ctrl_os, AdpPrefillSyncController)
-    assert (ctrl_os._cadence, ctrl_os._cadence_min_gen_requests, ctrl_os._balance_mode) == (
+    assert (
+        ctrl_os._cadence,
+        ctrl_os._cadence_min_gen_requests,
+        ctrl_os._zero_gen_cadence,
+        ctrl_os._balance_mode,
+    ) == (
         4,
         16,
+        None,
         None,
     )
 
@@ -204,9 +260,69 @@ def test_env_var_installation_and_guards(monkeypatch):
         {ENV_PREFILL_BALANCE_MODE: "max"},
         {ENV_PREFILL_BALANCE_MODE: "mean", ENV_PREFILL_BALANCE_MIN_TOKENS: "0"},
         {ENV_PREFILL_CADENCE: "4", ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "-1"},
+        {ENV_PREFILL_CADENCE: "6", ENV_PREFILL_ZERO_GEN_CADENCE: "1"},
+        {ENV_PREFILL_CADENCE: "6", ENV_PREFILL_ZERO_GEN_CADENCE: "abc"},
+        {
+            ENV_PREFILL_CADENCE: "6",
+            ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+            ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "-1",
+        },
+        {
+            ENV_PREFILL_CADENCE: "6",
+            ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+            ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "-1",
+        },
+        {
+            ENV_PREFILL_CADENCE: "6",
+            ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+            ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "8",
+            ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "4",
+        },
     ):
         with pytest.raises(ValueError):
             install_adp_prefill_sync(executor, environ=bad_env)
+
+    # Zero-gen cadence requires primary cadence; warn and disable it when primary cadence is off.
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
+        assert (
+            install_adp_prefill_sync(
+                executor,
+                environ={
+                    ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+                    ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "not-an-int",
+                    ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "-1",
+                },
+            )
+            is None
+        )
+    assert warn.called
+
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
+        ctrl_bal = install_adp_prefill_sync(
+            executor,
+            environ={
+                ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+                ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN: "8",
+                ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN: "2",
+                ENV_PREFILL_BALANCE_MODE: "median",
+            },
+        )
+    assert isinstance(ctrl_bal, AdpPrefillSyncController)
+    assert ctrl_bal._zero_gen_cadence is None
+    assert warn.called
+
+    # Warn when cadence_min_gen is 0 because zero-gen cadence cannot engage.
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
+        ctrl_zero_floor = install_adp_prefill_sync(
+            executor,
+            environ={
+                ENV_PREFILL_CADENCE: "6",
+                ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "0",
+                ENV_PREFILL_ZERO_GEN_CADENCE: "4",
+            },
+        )
+    assert isinstance(ctrl_zero_floor, AdpPrefillSyncController)
+    assert warn.called
 
     # Unsupported runtime setups disable the controller and log a warning.
     non_chunked, _ = _make_v2_scheduler(chunking_enabled=False)
@@ -293,6 +409,269 @@ def test_cadence_holds_and_releases_across_ranks():
     assert per_rank[0] == [False, False, False, True, False]
     assert per_rank[1:] == [[False, False, False, False, False]] * 3
     assert dist.call_counts == [5] * world_size
+
+
+def test_zero_gen_cadence_holds_releases_and_respects_total_gen_guards():
+    world_size = 4
+    dist = _BarrierDist(world_size)
+    schedulers = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    controllers = [
+        _make_controller(
+            dist.for_rank(r),
+            schedulers[r],
+            cadence=6,
+            cadence_min_gen=1,
+            zero_gen_cadence=3,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=0,
+        )
+        for r in range(world_size)
+    ]
+
+    # 1. Rank 0 has zero decodes and total_gen=12 >= 4: ZGC owns hold, release, and pure-decode passes.
+    def _run_zgc(rank: int):
+        sched = schedulers[rank]
+        ctrl = controllers[rank]
+        out_steps = []
+        for _ in range(3):
+            real_n = 0 if rank == 0 else 4
+            reqs = [_make_v2_gen(100 * rank + i) for i in range(real_n)]
+            reqs.append(_make_v2_ctx(900 + rank, 4096))
+            active = ctrl.before_schedule(reqs, set())
+            try:
+                out = sched.schedule_request(reqs, set())
+            finally:
+                ctrl.after_schedule()
+            assert sched._adp_prefill_hold is False
+            out_steps.append((active, len(out.context_requests)))
+        pure_decode = [_make_v2_gen(100 * rank + i) for i in range(0 if rank == 0 else 4)]
+        active_pure = ctrl.before_schedule(pure_decode, set())
+        try:
+            assert sched._adp_prefill_hold is False
+        finally:
+            ctrl.after_schedule()
+        out_steps.append((active_pure, 0))
+        return out_steps
+
+    assert (
+        _run_ranks(_run_zgc, dist, world_size)
+        == [[(True, 0), (True, 0), (True, 1), (True, 0)]] * world_size
+    )
+
+    # 2. Below zero_gen_min_total_gen (total_gen=3 < 4): ZGC yields to legacy balance.
+    dist_low = _BarrierDist(world_size)
+    sched_low = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    ctrl_low = [
+        _make_controller(
+            dist_low.for_rank(r),
+            sched_low[r],
+            cadence=6,
+            cadence_min_gen=1,
+            zero_gen_cadence=3,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=0,
+        )
+        for r in range(world_size)
+    ]
+
+    def _run_low(rank: int):
+        sched = sched_low[rank]
+        ctrl = ctrl_low[rank]
+        real_n = 0 if rank == 0 else 1
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(real_n)]
+        reqs.append(_make_v2_ctx(900 + rank, 4096))
+        active = ctrl.before_schedule(reqs, set())
+        try:
+            out = sched.schedule_request(reqs, set())
+        finally:
+            ctrl.after_schedule()
+        return active, len(out.context_requests)
+
+    assert _run_ranks(_run_low, dist_low, world_size) == [(False, 1)] * world_size
+
+    # 3. total_gen == 0 disengages when min_total_gen=4 and engages when min_total_gen=0.
+    for min_total_gen, expected in (
+        (4, [(False, 1), (False, 1)]),
+        (0, [(True, 0), (True, 1)]),
+    ):
+        dist_zero = _BarrierDist(world_size)
+        sched_zero = [_make_v2_scheduler()[0] for _ in range(world_size)]
+        ctrl_zero = [
+            _make_controller(
+                dist_zero.for_rank(r),
+                sched_zero[r],
+                cadence=6,
+                cadence_min_gen=1,
+                zero_gen_cadence=2,
+                zero_gen_min_total_gen=min_total_gen,
+                zero_gen_max_total_gen=0,
+            )
+            for r in range(world_size)
+        ]
+
+        def _run_zero_total(rank: int, _scheds=sched_zero, _ctrls=ctrl_zero):
+            sched = _scheds[rank]
+            ctrl = _ctrls[rank]
+            out_steps = []
+            for step_idx in range(2):
+                reqs = [_make_v2_ctx(800 + 10 * step_idx + rank, 4096)]
+                active = ctrl.before_schedule(reqs, set())
+                try:
+                    out = sched.schedule_request(reqs, set())
+                finally:
+                    ctrl.after_schedule()
+                out_steps.append((active, len(out.context_requests)))
+            return out_steps
+
+        assert _run_ranks(_run_zero_total, dist_zero, world_size) == [expected] * world_size
+
+    # 4. Respect zero_gen_max_total_gen: disengage above 8 and engage at 8.
+    dist_max = _BarrierDist(world_size)
+    sched_max = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    ctrl_max = [
+        _make_controller(
+            dist_max.for_rank(r),
+            sched_max[r],
+            cadence=6,
+            cadence_min_gen=2,
+            zero_gen_cadence=2,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=8,
+        )
+        for r in range(world_size)
+    ]
+
+    def _run_max_guard(rank: int):
+        sched = sched_max[rank]
+        ctrl = ctrl_max[rank]
+        results = []
+        # Pass 1: total_gen=12 > 8 -> ZGC disengages and admits context.
+        high_n = 0 if rank == 0 else 4
+        reqs_high = [_make_v2_gen(100 * rank + i) for i in range(high_n)]
+        reqs_high.append(_make_v2_ctx(900 + rank, 4096))
+        active = ctrl.before_schedule(reqs_high, set())
+        try:
+            out = sched.schedule_request(reqs_high, set())
+        finally:
+            ctrl.after_schedule()
+        results.append((active, len(out.context_requests)))
+
+        # Passes 2-3: total_gen=8 <= 8 -> step 2 releases (2 % 2 == 0), step 3 holds (3 % 2 != 0).
+        mid_n = 0 if rank == 0 else (2 if rank < 3 else 4)
+        for step_idx in range(2):
+            reqs_mid = [_make_v2_gen(200 * rank + i) for i in range(mid_n)]
+            reqs_mid.append(_make_v2_ctx(950 + 10 * step_idx + rank, 4096))
+            active = ctrl.before_schedule(reqs_mid, set())
+            try:
+                out = sched.schedule_request(reqs_mid, set())
+            finally:
+                ctrl.after_schedule()
+            results.append((active, len(out.context_requests)))
+        return results
+
+    assert (
+        _run_ranks(_run_max_guard, dist_max, world_size)
+        == [[(False, 1), (True, 1), (True, 0)]] * world_size
+    )
+
+    # 5. Primary cadence takes precedence over ZGC when min_gen >= cadence_min_gen.
+    dist_prec = _BarrierDist(world_size)
+    sched_prec = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    ctrl_prec = [
+        _make_controller(
+            dist_prec.for_rank(r),
+            sched_prec[r],
+            cadence=6,
+            cadence_min_gen=2,
+            zero_gen_cadence=2,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=0,
+        )
+        for r in range(world_size)
+    ]
+
+    def _run_precedence(rank: int):
+        sched = sched_prec[rank]
+        ctrl = ctrl_prec[rank]
+        out_steps = []
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(2)] + [_make_v2_ctx(900 + rank, 4096)]
+        for _ in range(2):
+            active = ctrl.before_schedule(reqs, set())
+            try:
+                out = sched.schedule_request(reqs, set())
+            finally:
+                ctrl.after_schedule()
+            out_steps.append((active, len(out.context_requests)))
+        return out_steps
+
+    # Step 2 holds under cadence=6 even though 2 % zero_gen_cadence == 0.
+    assert (
+        _run_ranks(_run_precedence, dist_prec, world_size) == [[(True, 0), (True, 0)]] * world_size
+    )
+
+    # 6. Primary -> ZGC -> Primary transition with balance enabled probes consistently on release.
+    dist_tr = _BarrierDist(2)
+    pairs_tr = [
+        _make_v2_scheduler(max_num_tokens=8192, probe_reuse_fn=lambda _req: 4000) for _ in range(2)
+    ]
+    ctrls_tr = [
+        _make_controller(
+            dist_tr.for_rank(r),
+            pairs_tr[r][0],
+            cadence=6,
+            cadence_min_gen=16,
+            balance_mode="mean",
+            balance_min_tokens=1024,
+            balance_min_gen=8,
+            zero_gen_cadence=2,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=0,
+        )
+        for r in range(2)
+    ]
+
+    def _run_transition(rank: int):
+        sched, mgr = pairs_tr[rank]
+        ctrl = ctrls_tr[rank]
+        # Steps: 1 primary hold [16,16]; 2 ZGC release [16,10] (both probe -> cap 1024);
+        # 3 ZGC hold [16,10]; 4 primary hold [16,16]; 5 primary hold [16,16];
+        # 6 primary release [16,16] (both probe -> cap 1024).
+        gens_per_step = (16, 16 if rank == 0 else 10, 16 if rank == 0 else 10, 16, 16, 16)
+        trace = []
+        for idx, n_gen in enumerate(gens_per_step):
+            reqs = [_make_v2_gen(500 * rank + i) for i in range(n_gen)]
+            reqs.append(_make_v2_ctx(700 + 10 * idx + rank, 5000))
+            before_probes = mgr.probe_context_reuse.call_count
+            active = ctrl.before_schedule(reqs, set())
+            try:
+                cap = sched._adp_prefill_cap
+                out = sched.schedule_request(reqs, set())
+            finally:
+                ctrl.after_schedule()
+            trace.append(
+                (
+                    active,
+                    len(out.context_requests),
+                    cap,
+                    mgr.probe_context_reuse.call_count - before_probes,
+                )
+            )
+        return trace
+
+    assert (
+        _run_ranks(_run_transition, dist_tr, 2)
+        == [
+            [
+                (True, 0, None, 0),
+                (True, 1, 1024, 1),
+                (True, 0, None, 1),
+                (True, 0, None, 1),
+                (True, 0, None, 0),
+                (True, 1, 1024, 1),
+            ]
+        ]
+        * 2
+    )
 
 
 @pytest.mark.parametrize(
@@ -693,3 +1072,64 @@ def test_py_executor_schedule_handoff_and_error_cleanup():
         exec_obj._schedule()
     assert sched._adp_prefill_hold is False
     assert exec_obj.ctx_decoder_batcher.after_schedule.call_count == 6
+
+
+def test_py_executor_schedule_zero_gen_cadence_handoff():
+    world_size = 2
+    dist = _BarrierDist(world_size)
+    scheds = [_make_v2_scheduler(max_num_tokens=8192)[0] for _ in range(world_size)]
+    ctrls = [
+        _make_controller(
+            dist.for_rank(r),
+            scheds[r],
+            cadence=6,
+            cadence_min_gen=4,
+            zero_gen_cadence=2,
+            zero_gen_min_total_gen=4,
+            zero_gen_max_total_gen=6,
+        )
+        for r in range(world_size)
+    ]
+    execs = [
+        _make_schedule_executor(dist.for_rank(r), scheds[r], ctrls[r]) for r in range(world_size)
+    ]
+
+    def _run_rank(rank: int):
+        exec_obj = execs[rank]
+        trace = []
+        # Step 1 (gens=[0, 4], total=4 in [4, 6]): ZGC holds context and skips legacy balance.
+        exec_obj.active_requests = [
+            *(_make_v2_gen(100 * rank + i) for i in range(0 if rank == 0 else 4)),
+            _make_v2_ctx(10 + rank, 4096),
+        ]
+        scheduled, _, _ = exec_obj._schedule()
+        trace.append((len(scheduled.context_requests), exec_obj._balance_adp_requests.call_count))
+
+        # Step 2 (gens=[0, 6], total=6 in [4, 6]): ZGC releases context and skips legacy balance.
+        exec_obj.active_requests = [
+            *(_make_v2_gen(200 * rank + i) for i in range(0 if rank == 0 else 6)),
+            _make_v2_ctx(20 + rank, 4096),
+        ]
+        scheduled, _, _ = exec_obj._schedule()
+        trace.append((len(scheduled.context_requests), exec_obj._balance_adp_requests.call_count))
+
+        # Step 3 (gens=[1, 6], total=7 > max_total_gen=6): ZGC yields to legacy balance on all ranks.
+        exec_obj.active_requests = [
+            *(_make_v2_gen(300 * rank + i) for i in range(1 if rank == 0 else 6)),
+            _make_v2_ctx(30 + rank, 4096),
+        ]
+        scheduled, _, _ = exec_obj._schedule()
+        trace.append((len(scheduled.context_requests), exec_obj._balance_adp_requests.call_count))
+
+        # Step 4 (gens=[0, 3], total=3 < min_total_gen=4): ZGC yields to legacy balance on all ranks.
+        exec_obj.active_requests = [
+            *(_make_v2_gen(400 * rank + i) for i in range(0 if rank == 0 else 3)),
+            _make_v2_ctx(40 + rank, 4096),
+        ]
+        scheduled, _, _ = exec_obj._schedule()
+        trace.append((len(scheduled.context_requests), exec_obj._balance_adp_requests.call_count))
+        return trace
+
+    assert (
+        _run_ranks(_run_rank, dist, world_size) == [[(0, 0), (1, 0), (1, 1), (1, 2)]] * world_size
+    )

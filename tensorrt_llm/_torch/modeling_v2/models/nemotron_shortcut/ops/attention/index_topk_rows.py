@@ -4,10 +4,57 @@
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
+
+_ZERO_STARTS_LOCK = threading.Lock()
+_ZERO_STARTS: dict[torch.device, torch.Tensor] = {}
+_ZERO_STARTS_FIXED = 32768
+
+
+def _canonical_device(device: torch.device | str | int) -> torch.device:
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def zero_row_starts(n: int, device: torch.device | str | int) -> torch.Tensor:
+    """Return a contiguous int32 tensor of `n` zeros on `device`, reusing a cached buffer."""
+    dev = _canonical_device(device)
+    buf = _ZERO_STARTS.get(dev)
+    if buf is None:
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                if torch.cuda.is_current_stream_capturing():
+                    return torch.zeros(n, dtype=torch.int32, device=dev)
+                with _ZERO_STARTS_LOCK:
+                    buf = _ZERO_STARTS.get(dev)
+                    if buf is None:
+                        if torch.cuda.is_current_stream_capturing():
+                            return torch.zeros(n, dtype=torch.int32, device=dev)
+                        new_buf = torch.zeros(
+                            max(n, _ZERO_STARTS_FIXED), dtype=torch.int32, device=dev
+                        )
+                        ready = torch.cuda.Event()
+                        ready.record(torch.cuda.current_stream(dev))
+                        ready.synchronize()
+                        _ZERO_STARTS[dev] = new_buf
+                        buf = new_buf
+        else:
+            with _ZERO_STARTS_LOCK:
+                buf = _ZERO_STARTS.get(dev)
+                if buf is None:
+                    new_buf = torch.zeros(max(n, _ZERO_STARTS_FIXED), dtype=torch.int32, device=dev)
+                    _ZERO_STARTS[dev] = new_buf
+                    buf = new_buf
+    if n <= buf.numel():
+        return buf[:n]
+    return torch.zeros(n, dtype=torch.int32, device=dev)
 
 
 class IndexTopkRows(OpWrapper):
@@ -35,7 +82,7 @@ class IndexTopkRows(OpWrapper):
 
         selfsampling_topk_run_prefill(
             logits,
-            torch.zeros_like(lengths),
+            zero_row_starts(lengths.numel(), lengths.device),
             lengths,
             indices,
             deterministic=True,

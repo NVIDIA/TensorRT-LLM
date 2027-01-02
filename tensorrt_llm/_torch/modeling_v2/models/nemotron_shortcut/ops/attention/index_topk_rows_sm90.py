@@ -33,7 +33,7 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ..spans import one_device, plain_bits, spans_apart
-from .index_topk_rows import index_topk_rows
+from .index_topk_rows import index_topk_rows, zero_row_starts
 
 #: The longest row the kernel sorts: 32 entries per thread of its four warps, held in registers.
 _MAX_TOPK = 4096
@@ -134,7 +134,7 @@ class IndexTopkRowsSm90(OpWrapper):
 
         selfsampling_topk_run_prefill(
             logits,
-            torch.zeros_like(lengths),
+            zero_row_starts(lengths.numel(), lengths.device),
             lengths,
             indices,
             deterministic=True,

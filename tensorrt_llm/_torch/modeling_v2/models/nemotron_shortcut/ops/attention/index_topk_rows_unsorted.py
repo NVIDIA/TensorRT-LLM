@@ -8,6 +8,8 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from .index_topk_rows import zero_row_starts
+
 
 class IndexTopkRowsUnsorted(OpWrapper):
     """Select the top-k causal positions from FP32 index logits without post-sorting."""
@@ -38,7 +40,9 @@ class IndexTopkRowsUnsorted(OpWrapper):
     ) -> torch.Tensor:
         from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
 
-        starts = torch.zeros_like(lengths) if row_starts is None else row_starts
+        starts = (
+            zero_row_starts(lengths.numel(), lengths.device) if row_starts is None else row_starts
+        )
         selfsampling_topk_run_prefill(
             logits,
             starts,

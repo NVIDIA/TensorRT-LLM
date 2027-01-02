@@ -1789,5 +1789,77 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     assert hook_events[-1] == ("end_draft_loop", )
 
 
+@pytest.mark.cpu_only
+def test_set_draft_model_duck_types_mtp_capabilities(
+    monkeypatch: pytest.MonkeyPatch, ) -> None:
+    """Verify set_draft_model reads duck-typed kept-row and promotion attributes."""
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+
+    monkeypatch.delenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", raising=False)
+    streams: list[object] = []
+    events: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "Stream",
+        lambda: (streams.append(s := object()), s)[1],
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "Event",
+        lambda: (events.append(e := object()), e)[1],
+    )
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    worker.is_mtp_eagle = True
+    worker._uses_external_shared_target_kv = False
+    worker._promotion_stream = None
+    worker._promotion_done = None
+
+    draft = SimpleNamespace(
+        takes_kept_rows=True,
+        promotes_target_state_beside=True,
+    )
+    worker.set_draft_model(draft)
+    assert worker._draft_folds_kv_lens_increment is False
+    assert worker._draft_takes_kept_rows is True
+    assert worker._promotion_stream is streams[0]
+    assert worker._promotion_done is events[0]
+
+    # Repeated calls with promotion enabled reuse the existing stream and event.
+    worker.set_draft_model(draft)
+    assert len(streams) == 1
+    assert len(events) == 1
+
+    # TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1 disables kept_rows without disabling promotion.
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "1")
+    worker.set_draft_model(draft)
+    assert worker._draft_takes_kept_rows is False
+    assert worker._promotion_stream is streams[0]
+    assert worker._promotion_done is events[0]
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "0")
+
+    # Non-boolean truthy attributes (e.g. mocks or staticmethods) do not opt in.
+    worker.set_draft_model(MagicMock())
+    assert worker._draft_takes_kept_rows is False
+    assert worker._promotion_stream is None
+    assert worker._promotion_done is None
+
+    # External shared target KV disables side-stream promotion while keeping kept_rows.
+    worker._uses_external_shared_target_kv = True
+    worker.set_draft_model(draft)
+    assert worker._draft_takes_kept_rows is True
+    assert worker._promotion_stream is None
+    assert worker._promotion_done is None
+
+    # Non-MTP Eagle3 workers never enable MTP capabilities.
+    worker._uses_external_shared_target_kv = False
+    worker.is_mtp_eagle = False
+    worker.set_draft_model(draft)
+    assert worker._draft_takes_kept_rows is False
+    assert worker._promotion_stream is None
+    assert worker._promotion_done is None
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,12 @@
 Both controls are opt-in and off by default. Set environment variables to enable them:
 - ``TLLM_ADP_PREFILL_CADENCE``: release context admission every N steps (0/unset off; >= 2 on).
 - ``TLLM_ADP_PREFILL_CADENCE_MIN_GEN_REQUESTS``: minimum decodes per rank for cadence (default 16).
+- ``TLLM_ADP_PREFILL_ZERO_GEN_CADENCE``: release context admission every N steps when
+  ``min_gen`` falls below the cadence floor (0/unset off; >= 2 on).
+- ``TLLM_ADP_PREFILL_ZERO_GEN_MIN_TOTAL_GEN``: minimum total decodes across ranks for
+  zero-gen cadence (default 4).
+- ``TLLM_ADP_PREFILL_ZERO_GEN_MAX_TOTAL_GEN``: maximum total decodes across ranks for
+  zero-gen cadence (0 disables the upper bound; default 0).
 - ``TLLM_ADP_PREFILL_BALANCE_MODE``: Phase 2 context cap mode (``mean`` or ``median``; unset off).
 - ``TLLM_ADP_PREFILL_BALANCE_MIN_TOKENS``: minimum Phase 2 context cap floor (default 2048).
 - ``TLLM_ADP_PREFILL_BALANCE_MIN_GEN_REQUESTS``: minimum decodes per rank for cap (default 8).
@@ -45,11 +51,16 @@ _GEN_IN_PROGRESS_STATE_VALUE = LlmRequestState.GENERATION_IN_PROGRESS.value
 
 ENV_PREFILL_CADENCE = "TLLM_ADP_PREFILL_CADENCE"
 ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS = "TLLM_ADP_PREFILL_CADENCE_MIN_GEN_REQUESTS"
+ENV_PREFILL_ZERO_GEN_CADENCE = "TLLM_ADP_PREFILL_ZERO_GEN_CADENCE"
+ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN = "TLLM_ADP_PREFILL_ZERO_GEN_MIN_TOTAL_GEN"
+ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN = "TLLM_ADP_PREFILL_ZERO_GEN_MAX_TOTAL_GEN"
 ENV_PREFILL_BALANCE_MODE = "TLLM_ADP_PREFILL_BALANCE_MODE"
 ENV_PREFILL_BALANCE_MIN_TOKENS = "TLLM_ADP_PREFILL_BALANCE_MIN_TOKENS"
 ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS = "TLLM_ADP_PREFILL_BALANCE_MIN_GEN_REQUESTS"
 
 DEFAULT_CADENCE_MIN_GEN_REQUESTS = 16
+DEFAULT_ZERO_GEN_MIN_TOTAL_GEN = 4
+DEFAULT_ZERO_GEN_MAX_TOTAL_GEN = 0
 DEFAULT_BALANCE_MIN_TOKENS = 2048
 DEFAULT_BALANCE_MIN_GEN_REQUESTS = 8
 
@@ -71,11 +82,17 @@ class AdpPrefillSyncController:
         balance_mode: PrefillBalanceMode | None,
         balance_min_tokens: int,
         balance_min_gen_requests: int,
+        zero_gen_cadence: int | None = None,
+        zero_gen_min_total_gen: int = DEFAULT_ZERO_GEN_MIN_TOTAL_GEN,
+        zero_gen_max_total_gen: int = DEFAULT_ZERO_GEN_MAX_TOTAL_GEN,
     ) -> None:
         self.executor = executor
         self.scheduler = scheduler
         self._cadence = cadence
         self._cadence_min_gen_requests = cadence_min_gen_requests
+        self._zero_gen_cadence = zero_gen_cadence
+        self._zero_gen_min_total_gen = zero_gen_min_total_gen
+        self._zero_gen_max_total_gen = zero_gen_max_total_gen
         self._balance_mode = balance_mode
         self._balance_min_tokens = balance_min_tokens
         self._balance_min_gen_requests = balance_min_gen_requests
@@ -107,7 +124,18 @@ class AdpPrefillSyncController:
 
         cadence = self._cadence
         bal_mode = self._balance_mode
-        is_release_step = cadence is None or ((self._cadence_step + 1) % cadence) == 0
+        zgc = (
+            self._zero_gen_cadence
+            if cadence is not None
+            and self._zero_gen_cadence is not None
+            and self._zero_gen_cadence > 1
+            else None
+        )
+        is_release_step = (
+            cadence is None
+            or ((self._cadence_step + 1) % cadence) == 0
+            or (zgc is not None and ((self._cadence_step + 1) % zgc) == 0)
+        )
         # On non-release steps, probe only when cadence may not hold on this pass.
         cadence_may_fall_through = (
             self._cadence_min_gen_requests > self._balance_min_gen_requests
@@ -135,21 +163,35 @@ class AdpPrefillSyncController:
 
         dp_stats = self.executor.dist.tp_allgather_int64([pending_prefill, real_gen_count]).tolist()
         all_pending = [int(row[0]) for row in dp_stats]
-        min_gen = min(int(row[1]) for row in dp_stats)
+        if zgc is not None:
+            all_gen = [int(row[1]) for row in dp_stats]
+            min_gen = min(all_gen)
+            total_gen = sum(all_gen)
+        else:
+            min_gen = min(int(row[1]) for row in dp_stats)
+            total_gen = 0
         self._last_min_gen = min_gen
         any_pending = any(p > 0 for p in all_pending)
 
         cadence_held = False
+        zero_gen_active = False
         if cadence is not None:
             self._cadence_step += 1
-            if (
-                any_pending
-                and min_gen >= self._cadence_min_gen_requests
-                and (self._cadence_step % cadence) != 0
+            if min_gen >= self._cadence_min_gen_requests:
+                if any_pending and (self._cadence_step % cadence) != 0:
+                    self.scheduler.set_adp_prefill_hold(True)
+                    self._held = True
+                    cadence_held = True
+            elif (
+                zgc is not None
+                and total_gen >= self._zero_gen_min_total_gen
+                and (self._zero_gen_max_total_gen <= 0 or total_gen <= self._zero_gen_max_total_gen)
             ):
-                self.scheduler.set_adp_prefill_hold(True)
-                self._held = True
-                cadence_held = True
+                zero_gen_active = True
+                if any_pending and (self._cadence_step % zgc) != 0:
+                    self.scheduler.set_adp_prefill_hold(True)
+                    self._held = True
+                    cadence_held = True
 
         if (
             not cadence_held
@@ -170,7 +212,9 @@ class AdpPrefillSyncController:
                 self.scheduler.set_adp_prefill_cap(prefill_cap)
                 self._capped = True
 
-        return cadence is not None and min_gen >= self._cadence_min_gen_requests
+        return cadence is not None and (
+            min_gen >= self._cadence_min_gen_requests or zero_gen_active
+        )
 
     def after_schedule(self) -> None:
         """Clear any per-pass hold or Phase 2 context cap set by ``before_schedule``."""
@@ -195,20 +239,18 @@ def _parse_int_env(env: Mapping[str, str], name: str, default: int, *, min_value
     return value
 
 
-def _parse_cadence_env(env: Mapping[str, str]) -> int | None:
-    raw = env.get(ENV_PREFILL_CADENCE, "").strip()
+def _parse_cadence_env(env: Mapping[str, str], name: str = ENV_PREFILL_CADENCE) -> int | None:
+    raw = env.get(name, "").strip()
     if not raw:
         return None
     try:
         value = int(raw)
     except ValueError as exc:
-        raise ValueError(
-            f"{ENV_PREFILL_CADENCE} must be 0 or an integer >= 2, got {raw!r}"
-        ) from exc
+        raise ValueError(f"{name} must be 0 or an integer >= 2, got {raw!r}") from exc
     if value == 0:
         return None
     if value < 2:
-        raise ValueError(f"{ENV_PREFILL_CADENCE} must be 0 or an integer >= 2, got {value}")
+        raise ValueError(f"{name} must be 0 or an integer >= 2, got {value}")
     return value
 
 
@@ -237,7 +279,14 @@ def install_adp_prefill_sync(
 
     env = os.environ if environ is None else environ
     cadence = _parse_cadence_env(env)
+    zero_gen_cadence = _parse_cadence_env(env, ENV_PREFILL_ZERO_GEN_CADENCE)
     balance_mode = _parse_balance_mode_env(env)
+    if cadence is None and zero_gen_cadence is not None:
+        logger.warning(
+            f"{ENV_PREFILL_ZERO_GEN_CADENCE} requires {ENV_PREFILL_CADENCE} >= 2; "
+            f"disabling {ENV_PREFILL_ZERO_GEN_CADENCE}."
+        )
+        zero_gen_cadence = None
     if cadence is None and balance_mode is None:
         return None
 
@@ -251,6 +300,35 @@ def install_adp_prefill_sync(
         if cadence is not None
         else DEFAULT_CADENCE_MIN_GEN_REQUESTS
     )
+    zero_gen_min_total_gen = (
+        _parse_int_env(
+            env,
+            ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN,
+            DEFAULT_ZERO_GEN_MIN_TOTAL_GEN,
+            min_value=0,
+        )
+        if zero_gen_cadence is not None
+        else DEFAULT_ZERO_GEN_MIN_TOTAL_GEN
+    )
+    zero_gen_max_total_gen = (
+        _parse_int_env(
+            env,
+            ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN,
+            DEFAULT_ZERO_GEN_MAX_TOTAL_GEN,
+            min_value=0,
+        )
+        if zero_gen_cadence is not None
+        else DEFAULT_ZERO_GEN_MAX_TOTAL_GEN
+    )
+    if (
+        zero_gen_cadence is not None
+        and zero_gen_max_total_gen > 0
+        and zero_gen_max_total_gen < zero_gen_min_total_gen
+    ):
+        raise ValueError(
+            f"{ENV_PREFILL_ZERO_GEN_MAX_TOTAL_GEN} ({zero_gen_max_total_gen}) must be 0 or >= "
+            f"{ENV_PREFILL_ZERO_GEN_MIN_TOTAL_GEN} ({zero_gen_min_total_gen})"
+        )
     balance_min_tokens = (
         _parse_int_env(
             env,
@@ -309,9 +387,15 @@ def install_adp_prefill_sync(
         return None
 
     if cadence is not None and cadence_min_gen > executor.max_batch_size:
+        hold_label = "primary cadence hold" if zero_gen_cadence is not None else "cadence hold"
         logger.warning(
             f"{ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS} ({cadence_min_gen}) exceeds "
-            f"max_batch_size ({executor.max_batch_size}); cadence hold will not engage."
+            f"max_batch_size ({executor.max_batch_size}); {hold_label} will not engage."
+        )
+    if zero_gen_cadence is not None and cadence_min_gen == 0:
+        logger.warning(
+            f"{ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS} is 0; "
+            f"{ENV_PREFILL_ZERO_GEN_CADENCE} will not engage."
         )
     if balance_mode is not None and balance_min_gen > executor.max_batch_size:
         logger.warning(
@@ -319,11 +403,20 @@ def install_adp_prefill_sync(
             f"max_batch_size ({executor.max_batch_size}); prefill balance cap will not engage."
         )
 
-    logger.info(
-        f"Attention-DP prefill sync enabled: cadence={cadence} "
-        f"(min_gen={cadence_min_gen}), balance_mode={balance_mode} "
-        f"(min_tokens={balance_min_tokens}, min_gen={balance_min_gen})"
-    )
+    if zero_gen_cadence is not None:
+        logger.info(
+            f"Attention-DP prefill sync enabled: cadence={cadence} "
+            f"(min_gen={cadence_min_gen}), zero_gen_cadence={zero_gen_cadence} "
+            f"(min_total_gen={zero_gen_min_total_gen}, max_total_gen={zero_gen_max_total_gen}), "
+            f"balance_mode={balance_mode} "
+            f"(min_tokens={balance_min_tokens}, min_gen={balance_min_gen})"
+        )
+    else:
+        logger.info(
+            f"Attention-DP prefill sync enabled: cadence={cadence} "
+            f"(min_gen={cadence_min_gen}), balance_mode={balance_mode} "
+            f"(min_tokens={balance_min_tokens}, min_gen={balance_min_gen})"
+        )
     return AdpPrefillSyncController(
         executor,
         scheduler,
@@ -332,4 +425,7 @@ def install_adp_prefill_sync(
         balance_mode=balance_mode,
         balance_min_tokens=balance_min_tokens,
         balance_min_gen_requests=balance_min_gen,
+        zero_gen_cadence=zero_gen_cadence,
+        zero_gen_min_total_gen=zero_gen_min_total_gen,
+        zero_gen_max_total_gen=zero_gen_max_total_gen,
     )

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import threading
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -1641,6 +1642,7 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
         fake_worker = SimpleNamespace(
             draft_head=orig_draft_head,
             is_mtp_eagle=False,
+            set_draft_model=lambda _d: None,
             _sample_tokens_for_batch=_stock_sample,
         )
         from tensorrt_llm._torch import speculative as spec_pkg
@@ -2266,3 +2268,859 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
     assert isinstance(dep_attn["idx"].keywords["weight"], nvfp4_ops.MergedOutput)
 
     assert counts == {"low_m": 0, "fixed": 8, "fp8_det": 8}
+
+
+def test_shortcut_draft_model_kept_rows_and_worker_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DraftModel exposes MTP capabilities, handles kept_rows, and registers on init."""
+    from types import MethodType
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import mtp as shortcut_mtp
+    from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.delenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", raising=False)
+    core = SimpleNamespace(
+        batch_invariant=False,
+        attn_dp=False,
+        dp_size=2,
+        dp_rank=0,
+        num_layers=2,
+        index=None,
+    )
+    core._dp_sizes = MethodType(ShortcutDecoder._dp_sizes, core)
+    dm = shortcut_mtp.DraftModel(core, lm_head=object(), logits_processor=object())
+    assert dm.takes_kept_rows is True
+    assert dm.promotes_target_state_beside is True
+
+    # TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1 disables takes_kept_rows on DraftModel.
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "1")
+    assert dm.takes_kept_rows is False
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "0")
+    assert dm.takes_kept_rows is True
+
+    core.batch_invariant = True
+    assert dm.promotes_target_state_beside is False
+    core.batch_invariant = False
+
+    seen: list[tuple[Any, ...]] = []
+    layer = dm.mtp_layers[0]
+    monkeypatch.setattr(
+        shortcut_mtp, "attention_step_args", lambda md, decode, n_rows: {"n": n_rows}
+    )
+
+    def _stub_forward(
+        embed_tokens,
+        input_ids,
+        hidden_states,
+        md,
+        local_layer,
+        step,
+        plan,
+        sizes,
+        peer_active,
+        *,
+        pick_rows=None,
+        all_rank_num_tokens=None,
+    ):
+        del embed_tokens, input_ids, md, local_layer, step, plan
+        seen.append((pick_rows, sizes, peer_active, all_rank_num_tokens))
+        if hidden_states.shape[0] == 0:
+            return hidden_states
+        return hidden_states[pick_rows] * 2.0 if pick_rows is not None else hidden_states * 2.0
+
+    orig_forward = layer.forward
+    monkeypatch.setattr(layer, "forward", _stub_forward)
+    md = SimpleNamespace(
+        num_contexts=0,
+        kv_cache_manager=SimpleNamespace(layer_offsets={2: 0}),
+    )
+    hidden = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    ids = torch.arange(6, dtype=torch.int32)
+    embed = torch.arange(32, dtype=torch.float32).reshape(8, 4) * 0.25
+
+    # 1. TP compact kept_rows (attn_dp=False, all_rank_counts=None) returns only the kept rows.
+    kept_compact = DraftKeptRows(
+        ids=torch.tensor([1, 4], dtype=torch.int64), all_rank_counts=None, compact=True
+    )
+    out_compact = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=None,
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+        kept_rows=kept_compact,
+    )
+    assert out_compact.shape == (2, 4)
+    assert torch.equal(out_compact, hidden[[1, 4]] * 2.0)
+    assert seen[-1][1:] == (None, False, None)
+
+    # 2. ADP kept_rows exercises real ShortcutDecoder._dp_sizes for uniform, ragged, and idle ranks.
+    core.attn_dp = True
+    kept_uniform = DraftKeptRows(
+        ids=torch.tensor([0, 5], dtype=torch.int64), all_rank_counts=[2, 2], compact=False
+    )
+    out_uniform = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=[6, 6],
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+        kept_rows=kept_uniform,
+    )
+    assert out_uniform.shape == (6, 4)
+    assert torch.equal(out_uniform[[0, 5]], hidden[[0, 5]] * 2.0)
+    assert seen[-1][1:] == (None, True, [2, 2])
+
+    kept_ragged = DraftKeptRows(
+        ids=torch.tensor([0, 5], dtype=torch.int64), all_rank_counts=[2, 3], compact=False
+    )
+    out_ragged = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=[6, 9],
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+        kept_rows=kept_ragged,
+    )
+    assert out_ragged.shape == (6, 4)
+    assert torch.equal(out_ragged[[0, 5]], hidden[[0, 5]] * 2.0)
+    assert seen[-1][1:] == ([2, 3], True, [2, 3])
+
+    kept_empty = DraftKeptRows(
+        ids=torch.empty((0,), dtype=torch.int64), all_rank_counts=[0, 2], compact=False
+    )
+    out_empty = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=[0, 6],
+        input_ids=torch.empty((0,), dtype=torch.int32),
+        hidden_states=torch.empty((0, 4), dtype=torch.float32),
+        attn_metadata=md,
+        kept_rows=kept_empty,
+    )
+    assert out_empty.shape == (0, 4)
+    assert seen[-1][1:] == ([0, 2], True, [0, 2])
+
+    # Real _dp_sizes rejects an ADP call whose per-rank counts do not match local kept rows.
+    with pytest.raises(AssertionError, match="holds 2 rows"):
+        layer(
+            embed_tokens=embed,
+            all_rank_num_tokens=[6, 6],
+            input_ids=ids,
+            hidden_states=hidden,
+            attn_metadata=md,
+            kept_rows=DraftKeptRows(
+                ids=torch.tensor([0, 5], dtype=torch.int64),
+                all_rank_counts=None,
+                compact=False,
+            ),
+        )
+
+    # 3. Real DraftLayer.forward: attention sees all rows while MoE runs on kept rows only.
+    monkeypatch.setattr(layer, "forward", orig_forward)
+    attn_rows_seen: list[int] = []
+    moe_calls: list[tuple[int, list[int] | None]] = []
+    w_one = torch.ones((4,), dtype=torch.float32)
+    core.batch_invariant = True
+    core.eps = 1e-6
+    core._moe_stream = None
+    core.tp_reduce = lambda t: t
+    core.mtp = {
+        "enorm": w_one,
+        "hnorm": w_one,
+        "eh": "eh",
+        "norm_in": w_one,
+        "pre_moe_norm": w_one,
+        "final_norm": w_one,
+    }
+    core._norm = lambda x, w: x * w
+    core._norm_rounded_q = lambda x, w, plan=None: (x * w, None)
+    core.mm = lambda x, w, quantized=None: x[:, :4] + x[:, 4:]
+    core.attention = lambda local_layer, weights, x, *a, **kw: (
+        attn_rows_seen.append(x.shape[0]),
+        x * 0.5,
+    )[1]
+    core.moe = lambda weights, r_in, s_in, sizes, reduce, **kw: (
+        moe_calls.append((r_in.shape[0], sizes)),
+        r_in * 3.0,
+    )[1]
+
+    core.attn_dp = False
+    full_out = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=None,
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+    )
+    compact_out = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=None,
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+        kept_rows=kept_compact,
+    )
+    assert torch.equal(compact_out, full_out[[1, 4]])
+    assert attn_rows_seen == [6, 6]
+    assert moe_calls == [(6, None), (2, None)]
+
+    core.attn_dp = True
+    scattered_out = layer(
+        embed_tokens=embed,
+        all_rank_num_tokens=[6, 9],
+        input_ids=ids,
+        hidden_states=hidden,
+        attn_metadata=md,
+        kept_rows=kept_ragged,
+    )
+    assert scattered_out.shape == (6, 4)
+    assert torch.equal(scattered_out[[0, 5]], full_out[[0, 5]])
+    assert attn_rows_seen[-1] == 6
+    assert moe_calls[-1] == (2, [2, 3])
+
+    # 4. ShortcutForCausalLM.__init__ runs through real metaclass hooks and registers DraftModel.
+    registered: list[Any] = []
+
+    class _FakeDecoder(torch.nn.Module):
+        def __init__(self, _mc: Any) -> None:
+            super().__init__()
+            self.is_last_pp = True
+            self.attn_dp = False
+            self.batch_invariant = False
+            self.tp_size = 1
+            self.head_dim = 64
+            self.mtp_enabled = True
+
+    class _TestShortcut(ShortcutForCausalLM):
+        decoder_cls = _FakeDecoder
+
+    def _fake_base_init(self, decoder_model, config, hidden_size, vocab_size) -> None:
+        torch.nn.Module.__init__(self)
+        self.model = decoder_model
+        self.model_config = config
+        self.lm_head = object()
+        self.logits_processor = object()
+
+    from tensorrt_llm._torch import speculative as spec_pkg
+
+    fake_worker = SimpleNamespace(set_draft_model=lambda d: registered.append(d))
+    monkeypatch.setattr(shortcut_decoder.DecoderModelForCausalLM, "__init__", _fake_base_init)
+    monkeypatch.setattr(shortcut_decoder, "ShortcutLoraOwner", lambda **_kw: SimpleNamespace())
+    monkeypatch.setattr(spec_pkg, "get_spec_worker", lambda *_a, **_kw: fake_worker)
+    monkeypatch.setattr(spec_pkg, "should_use_separate_draft_kv_cache", lambda *_a, **_kw: False)
+    mc = SimpleNamespace(
+        pretrained_config=SimpleNamespace(hidden_size=32, vocab_size=64),
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        quant_config=None,
+        quant_config_dict=None,
+        spec_config=SimpleNamespace(),
+    )
+    built = _TestShortcut(mc)
+    assert registered == [built.draft_model]
+    assert isinstance(built.draft_model, shortcut_mtp.DraftModel)
+
+
+def test_zero_row_starts_canonical_device_threadsafe_and_capture_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify zero_row_starts canonicalizes CUDA devices, syncs before publish, and avoids capture pollution."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
+        index_topk_rows as topk_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
+        index_topk_rows_sm90 as topk_sm90_mod,
+    )
+
+    saved_cache = dict(topk_mod._ZERO_STARTS)
+    topk_mod._ZERO_STARTS.clear()
+    try:
+        cpu = torch.device("cpu")
+        s1 = topk_mod.zero_row_starts(8, cpu)
+        s2 = topk_mod.zero_row_starts(16, cpu)
+        assert s1.dtype == torch.int32 and s1.is_contiguous()
+        assert torch.equal(s1, torch.zeros(8, dtype=torch.int32))
+        assert s2.data_ptr() == s1.data_ptr()
+        assert cpu in topk_mod._ZERO_STARTS
+
+        # Rows above _ZERO_STARTS_FIXED fall back cleanly without replacing the cached buffer.
+        big_n = topk_mod._ZERO_STARTS_FIXED + 4
+        s_big = topk_mod.zero_row_starts(big_n, cpu)
+        assert s_big.shape == (big_n,) and s_big.data_ptr() != s1.data_ptr()
+        assert topk_mod._ZERO_STARTS[cpu].numel() == topk_mod._ZERO_STARTS_FIXED
+
+        # Canonical CUDA key normalizes indexless "cuda" and synchronizes before publication.
+        orig_zeros = torch.zeros
+        tls = threading.local()
+        default_dev = [0]
+        sync_log: list[str] = []
+        alloc_devices: list[torch.device] = []
+        capturing = [False]
+
+        def _get_cur_dev() -> int:
+            return getattr(tls, "dev", default_dev[0])
+
+        @contextlib.contextmanager
+        def _fake_cuda_device(dev: torch.device):
+            prev = getattr(tls, "dev", None)
+            tls.dev = dev.index
+            try:
+                yield
+            finally:
+                if prev is None:
+                    del tls.dev
+                else:
+                    tls.dev = prev
+
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self.dev_idx = _get_cur_dev()
+
+            def record(self, stream: Any) -> None:
+                assert stream == f"s{self.dev_idx}"
+                sync_log.append(f"record:{stream}")
+
+            def synchronize(self) -> None:
+                expected_dev = torch.device("cuda", self.dev_idx)
+                assert expected_dev not in topk_mod._ZERO_STARTS
+                sync_log.append(f"sync:{self.dev_idx}")
+
+        monkeypatch.setattr(torch.cuda, "current_device", _get_cur_dev)
+        monkeypatch.setattr(torch.cuda, "device", _fake_cuda_device)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: f"s{dev.index}")
+        monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+        monkeypatch.setattr(
+            topk_mod.torch,
+            "zeros",
+            lambda *a, device=None, **kw: (
+                alloc_devices.append(device),
+                sync_log.append(f"zeros:{device}"),
+                orig_zeros(*a, dtype=kw.get("dtype")),
+            )[2],
+        )
+
+        # Capture-time allocation on an uncached CUDA device must not sync or populate _ZERO_STARTS.
+        capturing[0] = True
+        s_cap = topk_mod.zero_row_starts(4, torch.device("cuda", 0))
+        assert s_cap.shape == (4,)
+        assert torch.device("cuda", 0) not in topk_mod._ZERO_STARTS
+        assert sync_log == ["zeros:cuda:0"]
+
+        # Eager cold miss on indexless "cuda" publishes under cuda:0 after event sync; "cuda:0" hits.
+        sync_log.clear()
+        capturing[0] = False
+        s_cuda_a = topk_mod.zero_row_starts(8, torch.device("cuda"))
+        s_cuda_b = topk_mod.zero_row_starts(12, torch.device("cuda:0"))
+        assert s_cuda_a.data_ptr() == s_cuda_b.data_ptr()
+        assert torch.device("cuda", 0) in topk_mod._ZERO_STARTS
+        assert torch.device("cuda") not in topk_mod._ZERO_STARTS
+        assert sync_log == ["zeros:cuda:0", "record:s0", "sync:0"]
+
+        # Explicit cuda:1 while current_device() is 0 activates cuda:1 for Event and sync.
+        sync_log.clear()
+        s_cuda1 = topk_mod.zero_row_starts(8, torch.device("cuda:1"))
+        assert s_cuda1.data_ptr() != s_cuda_a.data_ptr()
+        assert torch.device("cuda", 1) in topk_mod._ZERO_STARTS
+        assert _get_cur_dev() == 0
+        assert sync_log == ["zeros:cuda:1", "record:s1", "sync:1"]
+
+        # Changing current_device() routes indexless "cuda" to cuda:1 and hits the cached buffer.
+        default_dev[0] = 1
+        sync_log.clear()
+        s_cuda1_hit = topk_mod.zero_row_starts(12, torch.device("cuda"))
+        assert s_cuda1_hit.data_ptr() == s_cuda1.data_ptr()
+        assert sync_log == []
+
+        # Concurrent cold misses allocate once and return views into the same published buffer.
+        topk_mod._ZERO_STARTS.pop(torch.device("cuda", 2), None)
+        default_dev[0] = 2
+        sync_log.clear()
+        start_barrier = threading.Barrier(2, timeout=5.0)
+        ptrs: list[int] = []
+        errors: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                start_barrier.wait()
+                ptrs.append(topk_mod.zero_row_starts(10, torch.device("cuda", 2)).data_ptr())
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert not errors
+        assert len(ptrs) == 2 and ptrs[0] == ptrs[1]
+        assert sync_log == ["zeros:cuda:2", "record:s2", "sync:2"]
+
+        # Verify all top-k ops forward the preallocated zero starts tensor and preserve explicit starts.
+        seen_starts: list[torch.Tensor] = []
+        monkeypatch.setitem(
+            sys.modules,
+            "tensorrt_llm._torch.kernels.blackwell.top_k",
+            SimpleNamespace(
+                selfsampling_topk_run_prefill=lambda logits, starts, lengths, idx, **kw: (
+                    seen_starts.append(starts)
+                )
+            ),
+        )
+
+        class _NoopKernel:
+            def __getitem__(self, _grid: Any) -> Any:
+                return lambda *a, **kw: None
+
+        monkeypatch.setattr(topk_sm90_mod, "_sort_rows_kernel", _NoopKernel())
+        logits_f32 = torch.zeros((4, 32), dtype=torch.float32)
+        logits_f16 = torch.zeros((4, 32), dtype=torch.float16)
+        lengths = torch.tensor([32, 32, 32, 32], dtype=torch.int32)
+        out = torch.zeros((4, 32), dtype=torch.int32)
+
+        topk_mod.index_topk_rows(logits_f32, lengths, out)
+        topk_sm90_mod.index_topk_rows_sm90(logits_f32, lengths, out)
+        index_topk_rows_fp16(logits_f16, lengths, out)
+        index_topk_rows_unsorted(logits_f32, lengths, out)
+        assert len(seen_starts) == 4
+        assert all(t.data_ptr() == s1.data_ptr() and t.shape == (4,) for t in seen_starts)
+
+        explicit_starts = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+        seen_starts.clear()
+        index_topk_rows_fp16(logits_f16, lengths, out, row_starts=explicit_starts)
+        index_topk_rows_unsorted(logits_f32, lengths, out, row_starts=explicit_starts)
+        assert seen_starts == [explicit_starts, explicit_starts]
+    finally:
+        topk_mod._ZERO_STARTS.clear()
+        topk_mod._ZERO_STARTS.update(saved_cache)
+
+
+def test_bcg_shared_buffers_and_capture_record_stream_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BCG shared buffers propagate real data, preserve stream sync, and skip capture record_stream."""
+
+    class _TrackedEvent:
+        def __init__(self, label: str, log: list[str]) -> None:
+            self.label = label
+            self.log = log
+            self.recorded_on: str | None = None
+
+        def record(self, stream: Any) -> None:
+            self.recorded_on = stream.name
+            self.log.append(f"rec:{self.label}@{stream.name}")
+
+    class _TrackedStream:
+        def __init__(self, name: str, log: list[str]) -> None:
+            self.name = name
+            self.log = log
+
+        def wait_event(self, ev: _TrackedEvent) -> None:
+            assert ev.recorded_on is not None, f"{self.name} waited on unrecorded {ev.label}"
+            self.log.append(f"wait:{ev.label}({ev.recorded_on})@{self.name}")
+
+        def wait_stream(self, other: _TrackedStream) -> None:
+            self.log.append(f"wait_stream:{other.name}@{self.name}")
+
+    def _make_layers() -> list[dict[str, Any]]:
+        w = torch.ones((4,), dtype=torch.bfloat16)
+        r = torch.ones((1,), dtype=torch.float32)
+        base = {
+            "shortcut_read": r,
+            "shortcut_norm": w,
+            "mix_read": r,
+            "norm_in": w,
+            "mix_write": r,
+            "mix_retain": r,
+            "moe_read": r,
+            "pre_moe_norm": w,
+            "moe_write": r,
+            "moe_retain": r,
+            "res_read": r,
+            "res_write": r,
+            "res_retain": r,
+            "qkv": "qkv",
+            "idx": "idx",
+            "o": "o",
+            "gdp_in": "gdp_in",
+            "gdp_out": "gdp_out",
+            "shared_up": "su",
+            "shared_down": "sd",
+            "fc2_norm": w,
+            "fc2_latent": "fc2",
+        }
+        return [
+            {**base, "layer_idx": 0, "kind": shortcut_decoder._GDP},
+            {**base, "layer_idx": 1, "kind": shortcut_decoder._ATTN_MOE},
+            {**base, "layer_idx": 2, "kind": shortcut_decoder._GDP_MOE},
+            {**base, "layer_idx": 3, "kind": shortcut_decoder._ATTN_MOE},
+        ]
+
+    def _build_core(
+        log: list[str],
+        active_stream: list[_TrackedStream],
+        *,
+        attn_dp: bool,
+        use_moe_stream: bool,
+        backend: str = "nccl",
+        fail_in_shared: bool = False,
+    ) -> tuple[ShortcutDecoder, _TrackedStream, _TrackedStream]:
+        main_s = _TrackedStream("main", log)
+        moe_s = _TrackedStream("moe", log)
+        active_stream[:] = [main_s]
+        core = ShortcutDecoder.__new__(ShortcutDecoder)
+        torch.nn.Module.__init__(core)
+        core.streams = 1
+        core.is_first_pp = True
+        core.is_last_pp = True
+        core.dtype = torch.bfloat16
+        core.hidden = 4
+        core.heads_q = 1
+        core.head_dim = 4
+        core.gdp_v = 4
+        core.num_layers = 4
+        core.attn_dp = attn_dp
+        core.dp_size = 2 if attn_dp else 1
+        core.batch_invariant = False
+        core.eps = 1e-6
+        core.index = None
+        core.has_gdp = True
+        core._kv_layer = {i: i for i in range(4)}
+        core._dep_lam = (
+            SimpleNamespace(fits_rows=lambda _n: True) if backend == "uniform_lamport" else None
+        )
+        core._dep_lam_rag = (
+            SimpleNamespace(fits_sizes=lambda _s: True) if backend == "ragged_lamport" else None
+        )
+        core._layers = _make_layers()
+        core._readout = torch.ones((1,), dtype=torch.float32)
+        core.w = {
+            "embed": torch.zeros((8, 4), dtype=torch.bfloat16),
+            "final_norm": torch.ones((4,), dtype=torch.bfloat16),
+        }
+        core._moe_stream = moe_s if use_moe_stream else None
+        core._fork_evs = [_TrackedEvent(f"fork{i}", log) for i in range(4)]
+        core._join_evs = [_TrackedEvent(f"join{i}", log) for i in range(4)]
+        core._ar1_evs = [_TrackedEvent(f"ar1_{i}", log) for i in range(4)]
+        core._ar2_evs = [_TrackedEvent(f"ar2_{i}", log) for i in range(4)]
+        core._identity_reduce = lambda t: t
+        core._norm = lambda x, w: x
+        core._norm_rounded_q = lambda x, w, plan=None: (x, None)
+
+        def _mm(x: torch.Tensor, w: Any, quantized: Any = None) -> torch.Tensor:
+            del quantized
+            if w in ("o", "gdp_out"):
+                log.append(f"mm:{w}@{active_stream[0].name}")
+                return x * 2.0
+            return x
+
+        def _norm_reads_q(streams, pending, reads, read_streams, plans=None, keep=True):
+            del read_streams, plans, keep
+            if pending is not None:
+                upd = pending[0]
+                delta = (upd[0].float() + upd[1].float()) if isinstance(upd, tuple) else upd.float()
+                streams = streams + delta[:, None, :]
+            cur = streams[:, 0].to(torch.bfloat16)
+            return (
+                streams,
+                tuple(cur.clone() for _ in reads),
+                tuple(torch.zeros_like(cur) for _ in reads),
+            )
+
+        def _mlp(x: torch.Tensor, up: Any, down: Any, red: Any, *a: Any, **kw: Any) -> torch.Tensor:
+            del up, down, a, kw
+            log.append(f"shared_mlp@{active_stream[0].name}")
+            if fail_in_shared:
+                raise RuntimeError("injected shared mlp failure")
+            return red(torch.full_like(x, 0.5))
+
+        def _routed_lam(p: dict[str, Any], x: torch.Tensor, q: Any = None) -> torch.Tensor:
+            del q
+            log.append(f"dep_lam{p['layer_idx']}@{active_stream[0].name}")
+            return torch.full_like(x, float(10 + p["layer_idx"]))
+
+        def _routed_nccl(
+            p: dict[str, Any], x: torch.Tensor, sizes: Any, rag: Any = None, q: Any = None
+        ) -> torch.Tensor:
+            del sizes, q
+            tag = "dep_rag" if rag is not None else "dep_nccl"
+            log.append(f"{tag}{p['layer_idx']}@{active_stream[0].name}")
+            return torch.full_like(x, float(10 + p["layer_idx"]))
+
+        def _moe_full(
+            p: dict[str, Any],
+            r_in: torch.Tensor,
+            s_in: torch.Tensor,
+            sizes: Any,
+            red: Any,
+            **kw: Any,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del sizes, red, kw
+            log.append(f"moe_full{p['layer_idx']}@{active_stream[0].name}")
+            return torch.full_like(r_in, float(10 + p["layer_idx"])), torch.full_like(s_in, 0.5)
+
+        core.mm = _mm
+        core._norm_reads_q = _norm_reads_q
+        core._mlp = _mlp
+        core._moe_routed_dep_lamport = _routed_lam
+        core._moe_routed_dep_nccl = _routed_nccl
+        core.moe = _moe_full
+        core._moe_routed_tp_local = lambda p, x, q=None: (
+            log.append(f"tp_local{p['layer_idx']}@{active_stream[0].name}"),
+            torch.full_like(x, float(10 + p["layer_idx"])),
+        )[1]
+        core.attention = lambda kv, p, x, *a, **kw: (
+            log.append(f"attn{p['layer_idx']}@{active_stream[0].name}"),
+            torch.full_like(x, float(p["layer_idx"] + 1) * 2.0),
+        )[1]
+        return core, main_s, moe_s
+
+    # 1. Capture-time record_stream suppression on _record_quant_stream and _record_stream_if_eager.
+    rec_calls: list[str] = []
+    orig_record = torch.Tensor.record_stream
+    monkeypatch.setattr(
+        torch.Tensor, "record_stream", lambda self, s: rec_calls.append(getattr(s, "name", "s"))
+    )
+    try:
+        t = torch.zeros((2, 4), dtype=torch.bfloat16)
+        s_dummy = SimpleNamespace(name="moe")
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        ShortcutDecoder._record_quant_stream(t, (t, t), s_dummy)
+        ShortcutDecoder._record_stream_if_eager(t, s_dummy)
+        assert rec_calls == []
+
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        ShortcutDecoder._record_quant_stream(t, (t, None), s_dummy)
+        ShortcutDecoder._record_stream_if_eager(t, s_dummy)
+        assert rec_calls == ["moe", "moe", "moe"]
+
+        # Expected sum across layers 0..3:
+        # layer 0 (_GDP): break writes 1.0 -> mm(gdp_out) doubles to 2.0
+        # layer 1 (_ATTN_MOE): break writes 2.0 -> 4.0; routed 11.0 + shared 0.5 -> +15.5
+        # layer 2 (_GDP_MOE): break writes 3.0 -> 6.0; routed 12.0 + shared 0.5 -> +18.5
+        # layer 3 (_ATTN_MOE): break writes 4.0 -> 8.0; routed 13.0 + shared 0.5 -> +21.5
+        expected_val = 2.0 + 15.5 + 18.5 + 21.5
+        expected_tensor = torch.full((2, 4), expected_val, dtype=torch.bfloat16)
+
+        # 2. BCG DEP overlap across uniform Lamport, ragged Lamport, and NCCL backends.
+        monkeypatch.setattr(shortcut_decoder, "is_in_breakable_cuda_graph", lambda: True)
+        for backend, expected_tag, capturing in (
+            ("uniform_lamport", "dep_lam", True),
+            ("ragged_lamport", "dep_rag", True),
+            ("nccl", "dep_nccl", False),
+        ):
+            log_bcg: list[str] = []
+            active_stream: list[_TrackedStream] = []
+            attn_ptrs: list[int] = []
+            gdp_ptrs: list[int] = []
+            core_bcg, main_s, _ = _build_core(
+                log_bcg, active_stream, attn_dp=True, use_moe_stream=True, backend=backend
+            )
+
+            @contextlib.contextmanager
+            def _switch_stream(s: _TrackedStream, _active: list[_TrackedStream] = active_stream):
+                prev = _active[0]
+                _active[0] = s
+                try:
+                    yield
+                finally:
+                    _active[0] = prev
+
+            def _attn_break(
+                idx: int,
+                qkv: torch.Tensor,
+                iq: torch.Tensor,
+                buf: torch.Tensor,
+                _ptrs: list[int] = attn_ptrs,
+                _log: list[str] = log_bcg,
+                _active: list[_TrackedStream] = active_stream,
+            ) -> None:
+                del qkv, iq
+                _ptrs.append(buf.data_ptr())
+                _log.append(f"bcg_attn{idx}@{_active[0].name}")
+                buf.fill_(float(idx + 1))
+
+            def _gdp_break(
+                idx: int,
+                proj: torch.Tensor,
+                buf: torch.Tensor,
+                _ptrs: list[int] = gdp_ptrs,
+                _log: list[str] = log_bcg,
+                _active: list[_TrackedStream] = active_stream,
+            ) -> None:
+                del proj
+                _ptrs.append(buf.data_ptr())
+                _log.append(f"bcg_gdp{idx}@{_active[0].name}")
+                buf.fill_(float(idx + 1))
+
+            core_bcg._bcg_attn_break = _attn_break
+            core_bcg._bcg_gdp_break = _gdp_break
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda _c=capturing: _c)
+            monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None, _m=main_s: _m)
+            monkeypatch.setattr(torch.cuda, "stream", _switch_stream)
+
+            rec_calls.clear()
+            md_bcg = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[2, 2])
+            target_bcg = shortcut_decoder._DecoderTarget(core_bcg)
+            target_bcg.decode = False
+            prepared_bcg = shortcut_decoder._PreparedStep(
+                md_bcg,
+                None,
+                None,
+                None,
+                lambda s, f, w: s[:, 0].to(torch.bfloat16),
+                lambda t: t,
+                True,
+                None,
+            )
+            out_bcg = target_bcg.forward(
+                torch.zeros((2,), dtype=torch.int64), None, prepared_bcg, None
+            )
+            assert torch.equal(out_bcg, expected_tensor)
+            assert len(attn_ptrs) == 2 and len(set(attn_ptrs)) == 1
+            assert len(gdp_ptrs) == 2 and len(set(gdp_ptrs)) == 1
+            if capturing:
+                assert rec_calls == []
+            else:
+                # 3 MoE layers * (routed_in + routed_q on moe + routed on main) == 9 calls.
+                assert rec_calls == ["moe", "moe", "main"] * 3
+
+            # Verify both sides of fork/join event ordering and active-stream placement on layers 1-3.
+            for layer_idx, break_name, out_proj in (
+                (1, "bcg_attn1@main", "mm:o@main"),
+                (2, "bcg_gdp2@main", "mm:gdp_out@main"),
+                (3, "bcg_attn3@main", "mm:o@main"),
+            ):
+                i_brk = log_bcg.index(break_name)
+                i_fork_rec = log_bcg.index(f"rec:fork{layer_idx}@main")
+                i_fork_wait = log_bcg.index(f"wait:fork{layer_idx}(main)@moe")
+                i_routed = log_bcg.index(f"{expected_tag}{layer_idx}@moe")
+                i_join_rec = log_bcg.index(f"rec:join{layer_idx}@moe")
+                i_join_wait = log_bcg.index(f"wait:join{layer_idx}(moe)@main")
+                assert i_brk < i_fork_rec < i_fork_wait < i_routed < i_join_rec < i_join_wait
+                # Output projection reads the shared buffer on main stream after break and before join.
+                i_out_proj = log_bcg.index(out_proj, i_brk)
+                assert i_brk < i_out_proj < i_join_wait
+
+        # 3. Non-overlap TP BCG path shares bcg_attn_buf/bcg_gdp_buf without using side-stream overlap.
+        log_tp_bcg: list[str] = []
+        active_tp: list[_TrackedStream] = []
+        tp_attn_ptrs: list[int] = []
+        tp_gdp_ptrs: list[int] = []
+        core_tp_bcg, main_tp, _ = _build_core(
+            log_tp_bcg, active_tp, attn_dp=False, use_moe_stream=True
+        )
+        core_tp_bcg._bcg_attn_break = lambda idx, qkv, iq, buf: (
+            tp_attn_ptrs.append(buf.data_ptr()),
+            buf.fill_(float(idx + 1)),
+        )
+        core_tp_bcg._bcg_gdp_break = lambda idx, proj, buf: (
+            tp_gdp_ptrs.append(buf.data_ptr()),
+            buf.fill_(float(idx + 1)),
+        )
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: main_tp)
+        md_tp = SimpleNamespace(num_contexts=1, all_rank_num_tokens=None)
+        target_tp = shortcut_decoder._DecoderTarget(core_tp_bcg)
+        target_tp.decode = False
+        prepared_tp = shortcut_decoder._PreparedStep(
+            md_tp,
+            None,
+            None,
+            None,
+            lambda s, f, w: s[:, 0].to(torch.bfloat16),
+            lambda t: t,
+            False,
+            None,
+        )
+        out_tp_bcg = target_tp.forward(
+            torch.zeros((2,), dtype=torch.int64), None, prepared_tp, None
+        )
+        assert torch.equal(out_tp_bcg, expected_tensor)
+        assert len(tp_attn_ptrs) == 2 and len(set(tp_attn_ptrs)) == 1
+        assert len(tp_gdp_ptrs) == 2 and len(set(tp_gdp_ptrs)) == 1
+        assert "moe_full1@main" in log_tp_bcg and "tp_local1@moe" not in log_tp_bcg
+
+        # 4. Exception inside bcg_ovl synchronizes main_stream with moe_stream before re-raising.
+        log_err: list[str] = []
+        active_err: list[_TrackedStream] = []
+        core_err, main_err, _ = _build_core(
+            log_err, active_err, attn_dp=True, use_moe_stream=True, fail_in_shared=True
+        )
+        core_err._bcg_attn_break = lambda idx, qkv, iq, buf: buf.fill_(float(idx + 1))
+        core_err._bcg_gdp_break = lambda idx, proj, buf: buf.fill_(float(idx + 1))
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: main_err)
+
+        @contextlib.contextmanager
+        def _switch_err(s: _TrackedStream):
+            prev = active_err[0]
+            active_err[0] = s
+            try:
+                yield
+            finally:
+                active_err[0] = prev
+
+        monkeypatch.setattr(torch.cuda, "stream", _switch_err)
+        target_err = shortcut_decoder._DecoderTarget(core_err)
+        target_err.decode = False
+        prepared_err = shortcut_decoder._PreparedStep(
+            SimpleNamespace(num_contexts=1, all_rank_num_tokens=[2, 2]),
+            None,
+            None,
+            None,
+            lambda s, f, w: s[:, 0].to(torch.bfloat16),
+            lambda t: t,
+            True,
+            None,
+        )
+        with pytest.raises(RuntimeError, match="injected shared mlp failure"):
+            target_err.forward(torch.zeros((2,), dtype=torch.int64), None, prepared_err, None)
+        assert "wait_stream:moe@main" in log_err
+
+        # 5. Non-BCG dep_ovl keeps single-pass ordering and skips record_stream only under capture.
+        monkeypatch.setattr(shortcut_decoder, "is_in_breakable_cuda_graph", lambda: False)
+        for capturing in (True, False):
+            log_dep: list[str] = []
+            active_dep: list[_TrackedStream] = []
+            core_dep, main_dep, _ = _build_core(
+                log_dep, active_dep, attn_dp=True, use_moe_stream=True, backend="uniform_lamport"
+            )
+            core_dep._layers = [core_dep._layers[1]]
+
+            @contextlib.contextmanager
+            def _switch_dep(s: _TrackedStream, _active: list[_TrackedStream] = active_dep):
+                prev = _active[0]
+                _active[0] = s
+                try:
+                    yield
+                finally:
+                    _active[0] = prev
+
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda _c=capturing: _c)
+            monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None, _m=main_dep: _m)
+            monkeypatch.setattr(torch.cuda, "stream", _switch_dep)
+            rec_calls.clear()
+            target_dep = shortcut_decoder._DecoderTarget(core_dep)
+            target_dep.decode = False
+            prepared_dep = shortcut_decoder._PreparedStep(
+                SimpleNamespace(num_contexts=1, all_rank_num_tokens=[2, 2]),
+                None,
+                None,
+                None,
+                lambda s, f, w: s[:, 0].to(torch.bfloat16),
+                lambda t: t,
+                True,
+                None,
+            )
+            target_dep.forward(torch.zeros((2,), dtype=torch.int64), None, prepared_dep, None)
+            assert log_dep.index("dep_lam1@moe") < log_dep.index("attn1@main")
+            assert log_dep.index("rec:join1@moe") < log_dep.index("wait:join1(moe)@main")
+            if capturing:
+                assert rec_calls == []
+            else:
+                assert rec_calls == ["moe", "moe", "main"]
+    finally:
+        monkeypatch.setattr(torch.Tensor, "record_stream", orig_record)
