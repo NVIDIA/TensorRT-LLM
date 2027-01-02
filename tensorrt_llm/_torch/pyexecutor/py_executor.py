@@ -213,7 +213,7 @@ from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
 from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
-from .scheduler.scheduler_v2 import KVCacheV2Scheduler
+from .scheduler.scheduler_v2 import KVCacheV2Scheduler, PassClockSnapshot
 from .scheduler.waiting_queue import AgingPriorityWaitingQueue
 
 if TYPE_CHECKING:
@@ -1324,6 +1324,8 @@ class PyExecutor:
     _torch_mem_fraction: Optional[float] = None
     enable_batch_waiting: bool = False
     batch_wait_iter_log: str = ""
+    batch_wait_timeout_iters: int = 0
+    _gen_preemption = None
     # Declared on the class for executors built without __init__, which the
     # connector bring-up and shutdown paths still reach.
     _kv_connector_config = None
@@ -8283,13 +8285,21 @@ class PyExecutor:
 
         With ``defer_gen_receives`` the caller posts the admitted receives
         (``start_deferred_gen_receives``) once the step in flight has finished.
+        Eligible single-rank steps also refetch already-queued normal arrivals
+        without waiting after activation, and on idle wakes may refetch and
+        reschedule once when additional requests arrive during scheduling.
         """
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
+        started_idle = not self.active_requests
         new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
             return None, None
+        if self._can_refetch_arrived_requests(
+                has_context_work=bool(new_requests)):
+            new_requests.extend(
+                self._fetch_and_activate_requests(wait_for_batch=False))
 
         self._handle_control_request()
 
@@ -8388,11 +8398,41 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
+        can_reschedule_idle = (started_idle and bool(new_requests) and
+                               self._is_single_rank_context_refetch_eligible())
+        if can_reschedule_idle:
+            scheduling_counters = (
+                self._num_skipped_forward_ctx_chunks,
+                self._num_dropped_ctx_chunks,
+                self._num_reverted_ctx_tokens,
+            )
+            v2_scheduler = self._find_kv_cache_v2_scheduler()
+            pass_clocks = (v2_scheduler.snapshot_pass_clocks()
+                           if v2_scheduler is not None else None)
+        else:
+            scheduling_counters = None
+            v2_scheduler = None
+            pass_clocks = None
+
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
         if getattr(self, "_check_helix_schedule", False):
             self._check_helix_schedule_consistency(scheduled_batch)
         self._fail_scheduler_requests(scheduled_batch)
+        if (can_reschedule_idle and scheduling_counters is not None
+                and scheduled_batch.context_requests
+                and not scheduled_batch.paused_requests
+                and not scheduled_batch.recompute_paused_requests
+                and not scheduled_batch.encoder_requests
+                and not any(req.py_mm_encoder_state is not None
+                            for req in self.active_requests)
+                and self._can_refetch_arrived_requests(has_context_work=True)):
+            scheduled_batch = self._refetch_and_reschedule_context_batch(
+                scheduled_batch,
+                iter_stats,
+                scheduling_counters=scheduling_counters,
+                v2_scheduler=v2_scheduler,
+                pass_clocks=pass_clocks)
 
         # Must run after _schedule(): the empty scheduled batch it repairs does
         # not exist until the capacity scheduler has returned its verdict.
@@ -8486,6 +8526,66 @@ class PyExecutor:
                                       if r.is_attention_dp_dummy)
         self.num_unscheduled_requests = (len(self.active_requests) -
                                          scheduled_batch.batch_size)
+
+    def _is_single_rank_local(self) -> bool:
+        """Return whether execution is rank-local without DP, disagg, or KV connectors."""
+        return (self._dist_size(self.dist, "world_size") <= 1
+                and not self.enable_attention_dp
+                and self.kv_cache_transceiver is None
+                and self.kv_connector_manager is None)
+
+    def _is_single_rank_context_refetch_eligible(self) -> bool:
+        """Return whether this single-rank configuration allows zero-wait refetches."""
+        return (self._is_single_rank_local() and self.drafter is None
+                and self._gen_preemption is None
+                and self.batch_wait_timeout_iters <= 0)
+
+    def _can_refetch_arrived_requests(self, *, has_context_work: bool) -> bool:
+        """Return whether single-rank scheduling can refetch queued arrivals without waiting."""
+        if (not has_context_work or self.should_stop_processing
+                or self.is_shutdown
+                or not self._is_single_rank_context_refetch_eligible()
+                or self.control_requests):
+            return False
+        if len(self.active_requests) >= self.max_num_active_requests:
+            return False
+        return self.executor_request_queue.has_normal_request_before_control()
+
+    def _refetch_and_reschedule_context_batch(
+        self,
+        scheduled_batch: ScheduledRequests,
+        iter_stats: IterationStats | None,
+        *,
+        scheduling_counters: tuple[int, int, int],
+        v2_scheduler: KVCacheV2Scheduler | None,
+        pass_clocks: PassClockSnapshot | None,
+    ) -> ScheduledRequests:
+        """Refetch requests that arrived during an idle-wake schedule and reschedule the batch."""
+        # Fetch first so arrivals that activate nothing (e.g. deferred encoder
+        # items, n>1 head-of-line blocks, or invalid requests) keep the first
+        # schedule without reverting KV growth.
+        extra_requests = self._fetch_and_activate_requests(wait_for_batch=False)
+        if not extra_requests:
+            return scheduled_batch
+        self._revert_unexecuted_alloc(scheduled_batch)
+        (self._num_skipped_forward_ctx_chunks, self._num_dropped_ctx_chunks,
+         self._num_reverted_ctx_tokens) = scheduling_counters
+        if v2_scheduler is not None and pass_clocks is not None:
+            v2_scheduler.restore_pass_clocks(pass_clocks)
+        # Gate conditions exclude disagg, encoder/VLM multimodal items, drafter,
+        # CP/DP, and active generation rows, so control handling (deferred to
+        # the next step boundary before draft-token setup), disagg polls, and
+        # draft setup are skipped here.
+        if self.enable_iter_perf_stats:
+            self._pending_num_new_active_requests += len(extra_requests)
+            if iter_stats is not None:
+                iter_stats.num_active_requests = len(self.active_requests)
+                iter_stats.new_active_requests_queue_latency_ms = (
+                    self._get_new_active_requests_queue_latency())
+        self._prefetch_for_context_requests()
+        scheduled_batch, _, _ = self._schedule()
+        self._fail_scheduler_requests(scheduled_batch)
+        return scheduled_batch
 
     @staticmethod
     def _filter_scheduled_batch(scheduled_batch: ScheduledRequests,
@@ -10161,10 +10261,7 @@ class PyExecutor:
         batch = self.previous_batch
         if batch is None or batch.multistep_prefix:
             return False
-        if (self._dist_size(self.dist, "world_size") > 1
-                or self.enable_attention_dp
-                or self.kv_cache_transceiver is not None
-                or self.kv_connector_manager is not None):
+        if not self._is_single_rank_local():
             return False
         prev_scheduled = batch.scheduled_requests
         if prev_scheduled.generation_requests:
@@ -10325,8 +10422,10 @@ class PyExecutor:
         drain=True (default): wait for request queues, protected ownership and
             connector work to drain. Legacy transceiver transfers have a bounded
             wait; expiry permits the action despite possible stale KV.
-        drain=False: as soon as a fetched batch contains a control request,
-            fire the action first, then continue forwarding requests.
+        drain=False: fire the action at the next step boundary before
+            scheduling (controls fetched during an idle-wake post-schedule
+            refetch fire at the start of the following step), then continue
+            forwarding requests.
         """
         # Return when control_requests is an empty list, or absent (some
         # unit tests build a mock PyExecutor that never sets the attribute).
@@ -12440,11 +12539,11 @@ class PyExecutor:
                        request.is_context_init_state
                        for request in self.active_requests)
 
-    def _fetch_and_enqueue_requests(
-            self,
-            waiting_queue: WaitingQueue,
-            total_num_live_requests: int,
-            new_requests_hint: Optional[int] = None) -> None:
+    def _fetch_and_enqueue_requests(self,
+                                    waiting_queue: WaitingQueue,
+                                    total_num_live_requests: int,
+                                    new_requests_hint: Optional[int] = None,
+                                    wait_for_batch: bool = True) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
@@ -12460,6 +12559,9 @@ class PyExecutor:
                 mechanism. A request enqueued after the snapshot is picked up
                 one iteration later — the same timing window the probe has.
                 None keeps the probe path unchanged.
+            wait_for_batch: When False, skip ``batch_wait_timeout_ms`` waiting
+                so zero-wait refetches fold only already-queued items without
+                restarting batch wait.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -12564,6 +12666,7 @@ class PyExecutor:
                 timeout = datetime.timedelta(0)
             fetch_kwargs = {
                 "wait_for_batch":
+                wait_for_batch and
                 not (pending_retirement or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
@@ -13312,9 +13415,10 @@ class PyExecutor:
             and resident(req.py_request_id)) >= self.max_num_active_requests
 
     @nvtx_range("_fetch_new_requests")
-    def _fetch_new_requests(
-            self, waiting_queue: WaitingQueue,
-            active_requests: List[LlmRequest]) -> List[LlmRequest]:
+    def _fetch_new_requests(self,
+                            waiting_queue: WaitingQueue,
+                            active_requests: list[LlmRequest],
+                            wait_for_batch: bool = True) -> list[LlmRequest]:
         """Fetch new requests and return LlmRequests ready for execution."""
         # 1. Gather rank states and calculate total_num_active_requests
         load_sample = self._kv_load_tracker.begin_step(active_requests,
@@ -13454,7 +13558,8 @@ class PyExecutor:
         # 2. Fetch and enqueue to waiting queue
         self._fetch_and_enqueue_requests(waiting_queue,
                                          total_num_live_requests,
-                                         new_requests_hint=new_requests_hint)
+                                         new_requests_hint=new_requests_hint,
+                                         wait_for_batch=wait_for_batch)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
@@ -13778,11 +13883,23 @@ class PyExecutor:
                                 charge_budget=False)
             return True
 
-    def _fetch_and_activate_new_requests(self) -> List[LlmRequest]:
+    def _fetch_and_activate_new_requests(self) -> list[LlmRequest]:
+        """Fetch and activate new requests using the default batch-wait setting."""
+        # Keep the 0-arg signature intact for wrappers that patch this method
+        # (e.g. model-specific PP teardown hooks).
+        return PyExecutor._fetch_and_activate_requests(self,
+                                                       wait_for_batch=True)
+
+    def _fetch_and_activate_requests(self,
+                                     *,
+                                     wait_for_batch: bool = True
+                                     ) -> list[LlmRequest]:
         # Children of failed parents, by identity; they follow their parent.
         failed_children = set()
         new_requests_cur_rank = self._fetch_new_requests(
-            self.waiting_queue, self.active_requests)
+            self.waiting_queue,
+            self.active_requests,
+            wait_for_batch=wait_for_batch)
         if self._benchmark_stage_error is not None and new_requests_cur_rank:
             self._handle_errors(self._benchmark_stage_error,
                                 requests=new_requests_cur_rank,

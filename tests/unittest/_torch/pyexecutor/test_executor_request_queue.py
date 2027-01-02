@@ -652,3 +652,38 @@ def test_idle_wait_preserves_batch_fill_after_late_arrival(
         call.kwargs["timeout"]
         for call in requests.request_queue.get.call_args_list
     ] == pytest.approx([1.0, 0.005])
+
+
+def test_has_normal_request_before_control(
+        executor_queue: ExecutorRequestQueue) -> None:
+    """Normal requests count only when no control or shutdown item sits ahead."""
+
+    def check(expected: bool) -> None:
+        before = list(executor_queue.request_queue.queue)
+        assert executor_queue.has_normal_request_before_control() is expected
+        assert list(executor_queue.request_queue.queue) == before
+
+    check(False)
+
+    executor_queue.request_queue.put(
+        RequestQueueItem(10, is_canceled_request=True))
+    check(False)
+
+    executor_queue.request_queue.put(RequestQueueItem(11, Mock()))
+    check(True)
+
+    # A normal request ahead of a control item still counts.
+    executor_queue.request_queue = queue.Queue()
+    executor_queue.request_queue.put(RequestQueueItem(11, Mock()))
+    executor_queue.enqueue_control_request(drain=False, control_id="ctrl-0")
+    check(True)
+
+    executor_queue.request_queue = queue.Queue()
+    executor_queue.enqueue_control_request(drain=False, control_id="ctrl-1")
+    executor_queue.request_queue.put(RequestQueueItem(12, Mock()))
+    check(False)
+
+    executor_queue.request_queue = queue.Queue()
+    executor_queue.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
+    executor_queue.request_queue.put(RequestQueueItem(13, Mock()))
+    check(False)

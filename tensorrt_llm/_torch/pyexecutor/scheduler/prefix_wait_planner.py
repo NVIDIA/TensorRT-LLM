@@ -48,8 +48,8 @@ class PrefixWaitPlanner:
     units of the prompt, seeded with the request's reuse scope. Multimodal
     prompts are left out: their placeholder tokens do not identify the content.
     Decisions depend only on the requests and the cache manager's reuse tree,
-    and each rank schedules once per executor iteration, so ranks that schedule
-    the same requests take the same decisions and spend the same wait budget.
+    so ranks that run the same scheduling passes take the same decisions and
+    spend the same wait budget.
 
     Owned by :class:`KVCacheV2Scheduler`, which calls :meth:`plan` once per
     pass and :meth:`add_owner` for each context request it admits.
@@ -110,6 +110,14 @@ class PrefixWaitPlanner:
         ]:
             del self._fingerprints[request_id]
         return waiting
+
+    def snapshot_wait_passes(self) -> dict[int, int]:
+        """Capture per-request wait pass counts before a retryable scheduling pass."""
+        return dict(self._wait_passes)
+
+    def restore_wait_passes(self, wait_passes: dict[int, int]) -> None:
+        """Restore per-request wait pass counts after a discarded scheduling pass."""
+        self._wait_passes = dict(wait_passes)
 
     def add_owner(self, req: LlmRequest) -> None:
         """Let later requests wait for the prefix of ``req``, admitted with a fresh claim."""

@@ -17,7 +17,7 @@ import enum
 import os
 import time
 from collections import Counter
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import (
@@ -270,6 +270,18 @@ def _in_other_locality_domain(victim, locality_domain_id) -> bool:
         and isinstance(victim_domain, int)
         and victim_domain != locality_domain_id
     )
+
+
+class PassClockSnapshot(NamedTuple):
+    """Pass-counted scheduler state captured before a retryable scheduling pass."""
+
+    sched_iter: int
+    oop_gate_iter: int
+    ctx_srpt_pass: int
+    ctx_srpt_waiting_since: dict[int, int]
+    ctx_srpt_arrival_s: dict[int, float]
+    ctx_srpt_hold_start_s: float | None
+    prefix_wait_passes: dict[int, int] | None
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -1300,6 +1312,33 @@ class KVCacheV2Scheduler(RequestScheduler):
         self,
     ) -> tuple[LlmRequestState, LlmRequestState]:
         return self.no_schedule_until_state, self.no_schedule_after_state
+
+    def snapshot_pass_clocks(self) -> PassClockSnapshot:
+        """Capture pass-counted clocks before a scheduling pass that may be discarded."""
+        return PassClockSnapshot(
+            sched_iter=self._sched_iter,
+            oop_gate_iter=self._oop_gate_iter,
+            ctx_srpt_pass=self._ctx_srpt_pass,
+            ctx_srpt_waiting_since=dict(self._ctx_srpt_waiting_since),
+            ctx_srpt_arrival_s=dict(self._ctx_srpt_arrival_s),
+            ctx_srpt_hold_start_s=self._ctx_srpt_hold_start_s,
+            prefix_wait_passes=(
+                self._prefix_wait_planner.snapshot_wait_passes()
+                if self._prefix_wait_planner is not None
+                else None
+            ),
+        )
+
+    def restore_pass_clocks(self, snapshot: PassClockSnapshot) -> None:
+        """Restore pass-counted clocks after discarding a retryable scheduling pass."""
+        self._sched_iter = snapshot.sched_iter
+        self._oop_gate_iter = snapshot.oop_gate_iter
+        self._ctx_srpt_pass = snapshot.ctx_srpt_pass
+        self._ctx_srpt_waiting_since = dict(snapshot.ctx_srpt_waiting_since)
+        self._ctx_srpt_arrival_s = dict(snapshot.ctx_srpt_arrival_s)
+        self._ctx_srpt_hold_start_s = snapshot.ctx_srpt_hold_start_s
+        if self._prefix_wait_planner is not None and snapshot.prefix_wait_passes is not None:
+            self._prefix_wait_planner.restore_wait_passes(snapshot.prefix_wait_passes)
 
     def schedule_request(
         self,

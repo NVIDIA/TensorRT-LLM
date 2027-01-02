@@ -406,6 +406,9 @@ class RequestScheduler(ABC):
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
         """
+        The executor can discard the returned output and call this method again,
+        in the same step or a later step.
+
         :param active_requests: list of active requests, up to maximum number of sequences
         :param inflight_request_ids: set of request ids that are inflight (of all micro batches)
         :return: SchedulerOutput
@@ -593,6 +596,9 @@ class CapacityScheduler(ABC):
         self, active_requests: RequestList
     ) -> tuple[list[LlmRequest], list[LlmRequest], list[LlmRequest]]:
         """
+        The caller can discard the returned output and call this method again,
+        in the same step or a later step.
+
         :param active_requests: list of active requests, up to maximum number of sequences
         :return: (scheduledRequests, pausedRequests)
         """
