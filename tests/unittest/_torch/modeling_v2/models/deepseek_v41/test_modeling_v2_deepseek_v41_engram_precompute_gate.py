@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Side-stream Engram precompute gate for DeepSeek-V4.1 attention-DP targets.
 
@@ -68,7 +68,6 @@ class _FakeTable:
 
     def __call__(self, ids: torch.Tensor, background: bool = False) -> torch.Tensor:
         self.calls.append((tuple(ids.shape), background, self._active_stream[0].name))
-        rows = ids.shape[0]
         base = ids[:, : self.local_heads].to(torch.float32).unsqueeze(-1)
         offsets = torch.arange(self.head_dim, dtype=torch.float32).view(1, 1, -1)
         return (base + offsets * 0.25).to(torch.bfloat16)
@@ -247,7 +246,11 @@ def test_inline_fallback_matches_precompute_bit_for_bit(monkeypatch, mod_path):
 
     with with_multi_stream(True):
         pre = fx.engram.precompute(ids, counts, fx.side)
+        assert pre is not None and pre[2] is not None
+        assert fx.side.waited_streams == [fx.caller]
+        assert not fx.caller.waited_events
         out_pre = fx.engram.forward(x, ids, counts, pre=pre)
+        assert fx.caller.waited_events == [pre[2]]
         pre_same = fx.engram.precompute(ids, counts, fx.caller)
         assert pre_same is not None and pre_same[2] is None
         out_same = fx.engram.forward(x, ids, counts, pre=pre_same)
@@ -255,5 +258,6 @@ def test_inline_fallback_matches_precompute_bit_for_bit(monkeypatch, mod_path):
     with with_multi_stream(False):
         out_inline = fx.engram.forward(x, ids, counts, pre=None)
 
+    assert fx.caller.waited_events == [pre[2]]
     assert torch.equal(out_inline, out_pre)
     assert torch.equal(out_same, out_pre)
