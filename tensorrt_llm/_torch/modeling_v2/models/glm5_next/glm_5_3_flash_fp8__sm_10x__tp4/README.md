@@ -4,7 +4,7 @@
 # GLM-5.3-Flash FP8 on 4x B200 / B300: deployment
 
 This target (`glm_5_3_flash_fp8__sm_10x__tp4`) serves the GLM-5.3-Flash FP8 checkpoint on four Blackwell GPUs of one
-node, B200 / GB200 (sm_100) or B300 / GB300 (sm_103), with tensor parallelism 4 and MTP-3 speculative decoding.
+node, B200 / GB200 (sm_100) or B300 / GB300 (sm_103), with tensor parallelism 4 and optional MTP speculative decoding at a fixed draft length of 3 or 4.
 Compared with a standard
 GLM-5.3-Flash deployment, it needs `modeling_v2: require` in the server config and a larger `--max_num_tokens`; its
 CUDA kernels are in the glm5_next family library the build compiles.
@@ -42,7 +42,11 @@ moe_config:
   backend: AUTO
 ```
 
-`free_gpu_memory_fraction` can be raised for more KV-cache capacity.
+With the original block-FP8 weights, `kv_cache_config.dtype: auto` inherits the
+checkpoint's unquantized KV format and stores latent keys and values in BF16.
+Use `dtype: fp8` in the KV section to store E4M3 latents. Both modes keep the indexer
+in BF16. BF16 latents take twice the bytes per latent row. Size the cache for the
+intended context length and concurrency.
 
 ## 4. Launch
 
@@ -53,12 +57,20 @@ trtllm-serve /path/to/GLM-5.3-Flash \
   --trust_remote_code --config config.yaml
 ```
 
+For expert parallelism, use `--tp_size 4 --ep_size 4`. Each rank then holds 72 complete
+routed experts and one quarter of the shared expert. The layer routes over all 288 experts,
+computes only the local contributions and reduces them across the four ranks. Both the
+decoder and MTP layer use TRTLLM-Gen for this layout. The measurements below use EP1.
+
 What differs from a standard deployment:
 
 - `--max_num_tokens 32768`: long prompts prefill in larger chunks. The measurements below use it; the default
   token budget has not been measured on this target.
-- `--max_seq_len 131072` is the model's context length. Prompts of up to 13K tokens have been measured on this
-  target (the operations' certified cells stop there); longer ones are untested.
+- `--max_seq_len 131072` is the model's context limit. The throughput measurements below use prompts
+  up to 13K tokens. The four-GPU MTP4 prefix-reuse regression checks a 65,472-token prompt with a
+  49,152-token shared prefix, FP8 KV, and periodic 16,384-token KDA snapshots. It compares greedy
+  token IDs and log probabilities on identical prefill chunk boundaries. Other chunk layouts can
+  change rounding and the resulting token sequence.
 - Without the glm5_next family library (a build whose CUDA architectures include neither `100` nor `103`, or without multi-device
   support) the target is not selected, and `modeling_v2: require` fails at startup.
 - Keep the all-reduce strategy at its default (AUTO, or ONESHOT): the target runs the one-shot all-reduce, whose
@@ -89,3 +101,79 @@ temperature 0), the median of two runs of 32 requests at C1 and 64 or 128 at C8 
 
 The accuracy-harness rows are `test_accuracy.py` (5-shot, no chat template, the CI protocol); the last row asks
 the server above zero-shot through its OpenAI chat endpoint (greedy, chat template), a different protocol.
+
+## Sampling for RL rollouts
+
+For stochastic rollouts, the one-model MTP worker can sample draft tokens and verify
+them with rejection sampling. Start with three drafts. Four drafts increase the number
+of tokens each request verifies per step from four to five. Measure the time to finish
+all trajectories at the intended concurrency before choosing the longer chain.
+
+```yaml
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  use_rejection_sampling: true
+  use_relaxed_acceptance_for_thinking: false
+```
+
+Leave both draft weight formats on `auto`. For each generated token, request the
+target model's log probability with `logprobs=0` and `logprobs_simple_format=True`.
+At temperature 1 without filters, the raw log probability matches the sampling
+distribution. If only temperature changes, use `logprobs_mode="processed"` and apply
+the same temperature when scoring on the trainer. One-model speculative decoding
+does not support processed log probabilities with top-k or top-p filtering.
+
+`lm_head_output_dtype: float32` makes the target and draft heads store the FP32 GEMM
+accumulator, so the logits that the log probabilities come from are never rounded to
+BF16. On 4x GB300 it leaves the step times unchanged within noise, and greedy outputs
+of a set of long prompts match the BF16 head token for token.
+
+## Breakable prefill CUDA graphs
+
+The decoder captures row-local work and TP collectives at fixed token counts.
+With MTP rejection sampling, the graph also includes the KDA projections. The
+recurrence sees the real context lengths and verification windows between segments.
+
+For short buckets of up to 4,096 tokens split evenly over TP ranks, the graph can
+run sparse MLA on the context and verification rows together. It uses the BF16
+generation indexer and the corrected length of each query. Padding contributes no
+cache writes. Longer buckets and score matrices that exceed the workspace budget
+use the split FP8 context scorer between segments. The output head and the MTP
+worker receive only live rows.
+
+These optional settings cover prefill steps of up to 16,384 tokens.
+
+```yaml
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 12288, 16384]
+```
+
+Prefill and generation select sparse pools with the same tie rule and visit them in
+ascending order. Changing the bucket can change the indexer precision and GEMM or mHC
+tactics. Check rollout log probabilities against the trainer at the batch sizes
+and capture buckets used for training.
+
+## Updating the rollout policy
+
+Start with the block-FP8 checkpoint and `load_format: auto`. Set `modeling_v2: require`,
+TP4, MoE EP1 or EP4, BF16 or FP8 KV and `disable_mm_encoder: true` on the generation workers. Use the
+checkpoint's quantization configuration. A trainer can send unquantized weights even
+though the engine uses FP8. Workers that check `supports_bf16_refit` should pass these
+tensors through to the model without applying an expert-only quantizer.
+
+Each bucket contains whole, unsharded Hugging Face tensors with their checkpoint names
+(`model.language_model.*` and `lm_head.weight`). For each block-FP8 projection, send
+either a BF16 or FP32 weight, or an E4M3 weight and its FP32 `weight_scale_inv`.
+EP1 slices the intermediate before quantizing. EP4 accepts full expert tensors on the
+owning rank and skips the other ranks' expert keys. Shared projections keep their TP split. Weight and scale may arrive in
+separate buckets. Omitted projections, including a frozen MTP layer, keep their values.
+
+Use the worker's weight-update lifecycle on all ranks inside one executor control
+action. Call `begin_weight_update()` once, `model_loader.reload(model, bucket,
+allow_partial_loading=True)` for each bucket, then `finalize_weight_update()` once.
+For a non-draining update call `recompute_active_requests()` before
+`finish_weight_update()` so live requests prefill again under the new policy. The
+finish hook resets prefix reuse. Updates write into the storage captured by CUDA
+graphs. After a failed update, keep the engine out of service until a complete
+successful refit or a restart, since aborting does not roll back completed copies.

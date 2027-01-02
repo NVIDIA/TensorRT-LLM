@@ -23,6 +23,7 @@ import torch
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import async_tensor_h2d
 
 LINEAR_ATTENTION = "linear_attention"
@@ -219,3 +220,72 @@ class StepSchedule:
             block_tables=hybrid.glm_block_tables[:batch],
             metadata=attn_metadata,
         )
+
+
+class _GraphSite(device_copy.CopySiteEnum):
+    TABLES = ("glm53_fp8.prefill_tables", device_copy.Direction.D2D)
+
+
+@dataclass(frozen=True)
+class MixedSlice:
+    """One rank's view of a packed graph bucket, shared by all its MLA layers."""
+
+    rows: ContextRows
+    tables: torch.Tensor
+    local_tables: torch.Tensor
+    visible: torch.Tensor
+
+
+class MixedRows:
+    """Stable row metadata for sequence-parallel MLA in a short prefill graph.
+
+    Positions are derived from the corrected device lengths on every replay.
+    Padding rows have position -1, zero visible keys and no cache writes.
+    Only a pool's final member updates its key, including in a verify window.
+    """
+
+    def __init__(self, step: StepSchedule, capacity: int) -> None:
+        self.tables = torch.empty_like(step.metadata.mamba_metadata.glm_block_tables)
+        device = self.tables.device
+        self._rows = torch.arange(capacity, device=device, dtype=torch.int32)
+        self._ids = torch.empty_like(self._rows)
+        self._positions = self._rows.new_empty((capacity,), dtype=torch.long)
+        self._final = torch.empty_like(self._positions)
+        self._padding = torch.full((), -1, dtype=torch.long, device=device)
+
+    def prepare(self, step: StepSchedule, physical: int, kpool: int) -> None:
+        """Fill active request IDs and causal positions before entering the captured body."""
+        c = step.num_ctx_tokens
+        total = c + step.num_generation_tokens
+        batch = step.num_contexts + step.num_generations
+        assert 0 < c <= total <= physical <= self._rows.numel()
+        assert self.tables.shape == step.metadata.mamba_metadata.glm_block_tables.shape
+        device_copy.copy(_GraphSite.TABLES, self.tables[:batch], step.block_tables)
+
+        # A row's position is the last KV position of its request minus its
+        # distance from that request's last packed row.
+        ends = step.metadata.mamba_metadata.query_start_loc[1 : step.num_contexts + 1]
+        ids = self._ids[:physical]
+        pos = self._positions[:physical]
+        rows = self._rows[:c]
+        torch.searchsorted(ends, rows, right=True, out_int32=True, out=ids[:c])
+        first = step.kv_lens[: step.num_contexts] - ends
+        torch.add(first.index_select(0, ids[:c]), rows, out=pos[:c])
+        if step.num_generations:
+            width = step.gen_tokens_per_request
+            local = self._rows[: step.num_generation_tokens]
+            req = local // width
+            torch.add(req, step.num_contexts, out=ids[c:total])
+            last = step.kv_lens[step.num_contexts :].index_select(0, req)
+            torch.add(last - width, local % width, out=pos[c:total])
+        ids[total:].zero_()
+        pos[total:].fill_(-1)
+        final = self._final[:physical]
+        torch.where((pos + 1) % kpool == 0, pos, self._padding, out=final)
+
+    def partition(self, physical: int, lo: int, hi: int) -> MixedSlice:
+        """Build the local indexer's table per query row in the captured body."""
+        ids = self._ids[:physical]
+        rows = ContextRows(self._positions[:physical], ids, self._final[:physical], ids)
+        local = self.tables.index_select(0, ids[lo:hi])
+        return MixedSlice(rows, self.tables, local, rows.positions[lo:hi] + 1)

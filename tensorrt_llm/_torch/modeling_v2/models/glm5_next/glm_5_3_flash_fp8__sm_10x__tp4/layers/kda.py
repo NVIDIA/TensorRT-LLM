@@ -46,7 +46,7 @@ keeps the replay caches in a pool of their own.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -186,6 +186,21 @@ def _commit_conv_window(
         cache.commit_conv_window(slots, conv_pool, replay_slots)
 
 
+class KdaProjections(NamedTuple):
+    qkv: torch.Tensor
+    beta: torch.Tensor
+    forget: torch.Tensor
+    out_gate: torch.Tensor
+
+    def rows(self, start: int, end: int) -> KdaProjections:
+        return KdaProjections(
+            self.qkv[start:end],
+            self.beta[start:end],
+            self.forget[start:end],
+            self.out_gate[start:end],
+        )
+
+
 class KdaLayer:
     """One KDA layer's forward: the unreduced ``o_proj`` partial of every row of a step.
 
@@ -223,26 +238,39 @@ class KdaLayer:
         Returns:
             ``[N, hidden]`` bf16.
         """
-        num_contexts, num_ctx_tokens = step.num_contexts, step.num_ctx_tokens
-        num_rows = num_ctx_tokens + step.num_generation_tokens
-        assert x.shape[0] == num_rows, f"{x.shape[0]} rows for a step of {num_rows}"
+        n = step.num_ctx_tokens
+        assert x.shape[0] == n + step.num_generation_tokens
+        context = self.project(x[:n]) if n else None
+        generation = self.project(x[n:]) if step.num_generations else None
+        core = self.recurrent_core(step, attn_metadata, context, generation)
+        return low_m_bf16_gemm(core, self.w.o_proj)
+
+    def recurrent_core(
+        self,
+        step: StepSchedule,
+        attn_metadata: AttentionMetadata,
+        context: Optional[KdaProjections],
+        generation: Optional[KdaProjections],
+    ) -> torch.Tensor:
+        """Update only live slots, consuming the projections in packed step order."""
+        num_contexts = step.num_contexts
         hybrid = attn_metadata.mamba_metadata
         cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
         batch = num_contexts + step.num_generations
         slots = hybrid.state_indices[:batch]
         replay_slots = hybrid.replay_state_indices[:batch]
         cores = []
-        if num_contexts:
+        if context is not None:
             cores.append(
                 self._prefill(
-                    x[:num_ctx_tokens],
+                    context,
                     hybrid,
                     cache,
                     slots[:num_contexts],
                     replay_slots[:num_contexts],
                 )
             )
-        if step.num_generations:
+        if generation is not None:
             # A 16-byte-aligned copy when the verify kernel needs one, else the slots' tail.
             generation_slots = hybrid.generation_state_indices
             if generation_slots is None:
@@ -250,7 +278,6 @@ class KdaLayer:
             generation_replay_slots = hybrid.generation_replay_state_indices
             if generation_replay_slots is None:
                 generation_replay_slots = replay_slots[num_contexts:]
-            generation = x[num_ctx_tokens:num_rows]
             tokens = step.gen_tokens_per_request
             if tokens == 1:
                 cores.append(
@@ -262,8 +289,7 @@ class KdaLayer:
                         generation, tokens, cache, generation_slots, generation_replay_slots
                     )
                 )
-        core = cores[0] if len(cores) == 1 else torch.cat(cores)
-        return low_m_bf16_gemm(core, self.w.o_proj)
+        return cores[0] if len(cores) == 1 else torch.cat(cores)
 
     # -- projections ----------------------------------------------------------------------
 
@@ -282,36 +308,35 @@ class KdaLayer:
         gates = torch.bmm(pair, self.w.fb_gb_t)  # [2, n, D]
         return beta, gates[0], gates[1]
 
-    def _project(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def project(self, x: torch.Tensor) -> KdaProjections:
         """``(qkv [n, 3D], (beta, forget, out_gate))`` of generation rows ``x``. In a captured
         step of at most ``_OVERLAP_MAX_ROWS`` rows the gate projections run on the aux stream
         while the ``[q; k; v]`` GEMM runs on the current one; otherwise both run in order."""
         qkv = lambda: torch.nn.functional.linear(x, self.w.qkv)  # noqa: E731
         gates = lambda: self._gates(x)  # noqa: E731
         if x.shape[0] > _OVERLAP_MAX_ROWS:
-            return qkv(), gates()
-        return self.aux.fork_join(qkv, gates)
+            return KdaProjections(qkv(), *gates())
+        projected, controls = self.aux.fork_join(qkv, gates)
+        return KdaProjections(projected, *controls)
 
     # -- the three row kinds ----------------------------------------------------------------
 
     def _prefill(
         self,
-        x: torch.Tensor,
+        inputs: KdaProjections,
         hybrid: Glm5NextMamba2Metadata,
         cache: MambaLayerCache,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
     ) -> torch.Tensor:
-        """The gated core ``[T, D]`` of the context rows ``x [T, hidden]`` of ``slots`` (int32
+        """The gated core ``[T, D]`` of the context rows of ``slots`` (int32
         ``[num_contexts]``), each sequence continuing from its slot's conv history and state;
         ``replay_slots`` are the same requests' replay-cache slots."""
         w = self.w
-        tokens, num_contexts = x.shape[0], slots.shape[0]
+        qkv, beta, forget, out_gate = inputs
+        tokens, num_contexts = qkv.shape[0], slots.shape[0]
         conv_pool, state_pool = cache.conv, cache.temporal
         has_init = hybrid.has_initial_states[:num_contexts]
-        qkv = torch.nn.functional.linear(x, w.qkv)
         # The recurrence reads every slot as its initial state, so fresh slots start from zero;
         # the prefill conv clears fresh conv histories itself.
         reset_recurrent_state_rows(
@@ -326,7 +351,6 @@ class KdaLayer:
             has_init=has_init,
             max_seqlen=hybrid.kda_max_seqlen,
         )
-        beta, forget, out_gate = self._gates(x)
         o = kda_prefill(
             q=q,
             k=k,
@@ -358,21 +382,21 @@ class KdaLayer:
 
     def _decode(
         self,
-        x: torch.Tensor,
+        inputs: KdaProjections,
         cache: MambaLayerCache,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
     ) -> torch.Tensor:
-        """The gated core ``[B, D]`` of one new row per request (``x [B, hidden]``, ``slots``
+        """The gated core ``[B, D]`` of one new row per request (``slots``
         int32 ``[B]``); the requests' conv windows and FP32 state rows advance in place, and
         their replay-cache rows ``replay_slots`` take the new conv windows."""
         w = self.w
-        d, batch = self.channels, x.shape[0]
+        d, batch = self.channels, inputs.qkv.shape[0]
         conv_pool, state_pool = cache.conv, cache.temporal
         assert state_pool.dtype == torch.float32, f"KDA state pool {state_pool.dtype}, not FP32"
-        qkv, (beta, forget, out_gate) = self._project(x)
+        qkv, beta, forget, out_gate = inputs
         # Allocated per call: inside a CUDA graph capture this is the graph pool's stable buffer.
-        out = x.new_empty((batch, 1, self.heads, self.head_dim))
+        out = qkv.new_empty((batch, 1, self.heads, self.head_dim))
         kda_decode(
             x_q=self._heads(qkv[:, :d]),
             x_k=self._heads(qkv[:, d : 2 * d]),
@@ -404,14 +428,14 @@ class KdaLayer:
 
     def _verify(
         self,
-        x: torch.Tensor,
+        inputs: KdaProjections,
         tokens_per_request: int,
         cache: MambaLayerCache,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
     ) -> torch.Tensor:
         """The gated core ``[B * T, D]`` of ``T = tokens_per_request`` rows per request (the
-        golden row, then ``T - 1`` drafts; ``x [B * T, hidden]``, ``slots`` and their replay-cache
+        golden row, then ``T - 1`` drafts; ``slots`` and their replay-cache
         slots ``replay_slots`` int32 ``[B]``)."""
         if (
             not isinstance(cache, KDAReplayLayerCache)
@@ -423,7 +447,7 @@ class KdaLayer:
             )
         w = self.w
         d = self.channels
-        qkv, (beta, forget, out_gate) = self._project(x)
+        qkv, beta, forget, out_gate = inputs
         out = kda_mtp_decode(
             x_q=self._heads(qkv[:, :d]),
             x_k=self._heads(qkv[:, d : 2 * d]),
@@ -453,4 +477,4 @@ class KdaLayer:
             onorm_eps=self.norm_eps,
             replay_state_indices=replay_slots,
         )
-        return out.view(x.shape[0], d)
+        return out.view(qkv.shape[0], d)

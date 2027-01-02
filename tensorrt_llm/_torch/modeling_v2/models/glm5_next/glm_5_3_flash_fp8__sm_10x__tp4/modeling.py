@@ -4,7 +4,7 @@
 
 The checkpoint is the composite ``Glm5NextForConditionalGeneration`` release, served text
 only (``disable_mm_encoder``). The engine builds ``ModelingV2Glm53FlashFp8Sm10xTp4``, a
-``DecoderModelForCausalLM`` shell around ``Glm53FlashFp8Sm10xTp4Core``; one-model MTP-3
+``DecoderModelForCausalLM`` shell around ``Glm53FlashFp8Sm10xTp4Core``; one-model MTP
 drafts with the checkpoint's MTP layer through the engine's speculative worker.
 
 Each step runs one of two targets:
@@ -16,8 +16,9 @@ Each step runs one of two targets:
   reduce-scatter: the same bytes as the all-reduce it replaces. KDA, the MoE and the dense
   MLPs produce head- or intermediate-split partials as under TP. The MLA layers attend
   their context rows sequence parallel (all 64 heads, the owned rows only, zero for the
-  others, so the reduce-scatter leaves each owned row's full value); generation rows of a
-  mixed step stay head-parallel.
+  others, so the reduce-scatter leaves each owned row's full value). Mixed steps use head
+  parallelism for generation rows except in short rejection-sampling prefill graphs, where
+  those rows join the sequence-parallel context rows.
 - ``DecodeTarget`` for generation-only steps (the steps CUDA graphs capture): the decoder
   over every row under TP, with the TP all-reduce of a step of at most four rows fused into
   the mHC boundary after each sublayer.
@@ -40,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.metadata import Glm5NextMamba2Metadata
 from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -47,12 +49,15 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 
@@ -60,7 +65,7 @@ from ..routing import fp8_model_refused
 from . import weights as _weights
 from .dims import Dims
 from .layers.ffn import DenseMlp, MoeLayer
-from .layers.kda import KdaLayer
+from .layers.kda import KdaLayer, KdaProjections
 from .layers.mhc import Mhc
 from .layers.mla import MlaLayer, SparseAttentionScratch
 from .layers.streams import AuxStream
@@ -70,7 +75,8 @@ from .ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
 from .ops.moe.decode_moe import MAX_ROWS as _DECODE_MOE_ROWS
 from .ops.moe.prefill_moe import PrefillMoeWorkspace
 from .ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
-from .schedule import DENSE_MLP, LINEAR_ATTENTION, StepSchedule
+from .refit import WeightRefit
+from .schedule import DENSE_MLP, LINEAR_ATTENTION, MixedRows, StepSchedule
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
@@ -214,6 +220,10 @@ class _Mtp:
         self.mlp = mlp
 
 
+# Bound the per-row BF16 score buffers and preserve the split FP8 path for longer chunks.
+_MIXED_GRAPH_MAX_ROWS = 4096
+
+
 class PrefillTarget:
     """Steps with context rows, sequence parallel over the step's rows (see the module
     docstring)."""
@@ -222,6 +232,21 @@ class PrefillTarget:
         self.core = core
         self.comm = core.comm
         self.moe_workspace = PrefillMoeWorkspace()
+        self._mixed: Optional[MixedRows] = None
+
+    def _capture_mla(self, step: StepSchedule, physical: int) -> bool:
+        if not self.core.use_rejection_sampling or physical > _MIXED_GRAPH_MAX_ROWS:
+            return False
+        rows, remainder = divmod(physical, self.comm.tp_size)
+        return remainder == 0 and MlaLayer.fits_mixed_graph(step, rows, self.core.dims.index_kpool)
+
+    def prepare_graph(self, step: StepSchedule, physical: int) -> None:
+        """Refresh the packed attention layout even when the body will replay from a graph."""
+        if not self._capture_mla(step, physical):
+            return
+        if self._mixed is None:
+            self._mixed = MixedRows(step, _MIXED_GRAPH_MAX_ROWS)
+        self._mixed.prepare(step, physical, self.core.dims.index_kpool)
 
     def forward(
         self, step: StepSchedule, input_ids: torch.Tensor, attn_metadata: AttentionMetadata
@@ -242,9 +267,31 @@ class PrefillTarget:
         residual = _expand_streams(own, dims.hc_mult)
         post, comb, x = layers[0].hc_attn.pre_mapping(residual)
         x = flashinfer_rmsnorm(x, layers[0].input_norm, eps)
+        graph = core._graph_step is not None
+        mixed = None
+        if graph and self._capture_mla(step, num_tokens):
+            assert self._mixed is not None
+            mixed = self._mixed.partition(num_tokens, first_row, first_row + rows)
         for i, layer in enumerate(layers):
             full = comm.gather(x, num_tokens)
-            if layer.is_kda:
+            if graph and layer.is_kda and core.use_rejection_sampling:
+                attention = layer.attention
+                assert isinstance(attention, KdaLayer)
+                projected = attention.project(full)
+                recurrent = full.new_empty((num_tokens, attention.channels))
+                eager_on_graph(*projected, recurrent, i, inner=self._live_kda)
+                partial = low_m_bf16_gemm(recurrent, attention.w.o_proj)
+                del projected, recurrent
+            elif mixed is not None:
+                assert isinstance(layer.attention, MlaLayer)
+                partial = torch.zeros_like(full)
+                layer.attention.context_rows(
+                    full, step, first_row, first_row + rows, partial, mixed
+                )
+            elif graph:
+                partial = torch.empty_like(full)
+                eager_on_graph(full, partial, i, inner=self._live_attention)
+            elif layer.is_kda:
                 partial = layer.attention.partial(full, step, attn_metadata)
             else:
                 partial = self._mla_partial(layer.attention, full, step, rows)
@@ -263,6 +310,43 @@ class PrefillTarget:
                 residual = layer.hc_ffn.post_mapping(mlp_out, residual, post, comb)
             del mlp_out
         return comm.gather(_collapse_streams(residual, core.w.final_norm, eps), num_tokens)
+
+    def _live_kda(
+        self,
+        qkv: torch.Tensor,
+        beta: torch.Tensor,
+        forget: torch.Tensor,
+        gate: torch.Tensor,
+        out: torch.Tensor,
+        index: int,
+    ) -> None:
+        """Run the recurrence with real lengths, keeping the projections inside the graph."""
+        step = self.core._graph_step
+        assert step is not None
+        layer = self.core.layers[index].attention
+        assert isinstance(layer, KdaLayer)
+        c = step.num_ctx_tokens
+        n = c + step.num_generation_tokens
+        projected = KdaProjections(qkv, beta, forget, gate)
+        generation = projected.rows(c, n) if step.num_generations else None
+        cores = layer.recurrent_core(step, step.metadata, projected.rows(0, c), generation)
+        out[:n].copy_(cores)
+        out[n:].zero_()
+
+    def _live_attention(self, full: torch.Tensor, out: torch.Tensor, index: int) -> None:
+        """Use only real tokens for KDA, MLA and cache writes, then initialize every graph row."""
+        step = self.core._graph_step
+        assert step is not None, "prefill attention needs the current batch's schedule"
+        n = step.num_ctx_tokens + step.num_generation_tokens
+        layer = self.core.layers[index]
+        live = full[:n]
+        if layer.is_kda:
+            value = layer.attention.partial(live, step, step.metadata)
+        else:
+            rows = -(-n // self.comm.tp_size)
+            value = self._mla_partial(layer.attention, live, step, rows)
+        out[:n].copy_(value)
+        out[n:].zero_()
 
     def mtp_forward(
         self, step: StepSchedule, input_ids: torch.Tensor, hidden_states: torch.Tensor
@@ -295,15 +379,25 @@ class PrefillTarget:
         Every FFN GEMM input is the 1 x 128 block-FP8 quantization of the row, a per-row
         function: each rank quantizes its own rows (and runs the router on them), and the
         gather moves FP8 rows, their scales and the router logits instead of BF16 rows every
-        rank would quantize again.
+        rank would quantize again. The three travel as one byte row per token, so the step
+        pays one all-gather per FFN instead of three.
         """
         comm = self.comm
+        hidden = x.shape[-1]
         x_fp8, x_scale = fp8_quantize_1x128(x)
-        x_fp8 = comm.gather(x_fp8.view(torch.uint8), num_tokens).view(torch.float8_e4m3fn)
-        # Gathered row-major, then returned to the K-block-major layout the GEMMs read.
-        x_scale = comm.gather(x_scale.t().contiguous(), num_tokens).t().contiguous()
-        if isinstance(mlp, MoeLayer):
-            logits = comm.gather(mlp.router_logits(x), num_tokens)
+        moe = isinstance(mlp, MoeLayer)
+        # Each token's row: its FP8 values, its FP32 1 x 128 scales (row-major), then for the
+        # MoE its FP32 router logits; every section is a multiple of 16 bytes.
+        parts = [x_fp8.view(torch.uint8), x_scale.t().contiguous().view(torch.uint8)]
+        if moe:
+            parts.append(mlp.router_logits(x).view(torch.uint8))
+        full = comm.gather(torch.cat(parts, dim=1), num_tokens)
+        scale_end = hidden + hidden // 128 * 4
+        x_fp8 = full[:, :hidden].contiguous().view(torch.float8_e4m3fn)
+        # Returned to the K-block-major layout the GEMMs read.
+        x_scale = full[:, hidden:scale_end].contiguous().view(torch.float32).t().contiguous()
+        if moe:
+            logits = full[:, scale_end:].contiguous().view(torch.float32)
             return mlp.prefill_partial(x_fp8, x_scale, logits, self.moe_workspace)
         return mlp.partial_from_fp8(x_fp8, x_scale)
 
@@ -325,13 +419,16 @@ class PrefillTarget:
 
 
 class DecodeTarget:
-    """Generation-only steps under TP: every row is a generation (or verify) row. A step of at
-    most ``_DECODE_MOE_ROWS`` rows ends each sublayer unreduced and fuses the TP all-reduce
-    into the mHC boundary after it."""
+    """Generation-only steps under TP, with optional all-reduce and mHC fusion."""
 
     def __init__(self, core: "Glm53FlashFp8Sm10xTp4Core") -> None:
         self.core = core
         self.comm = core.comm
+        # The four-row MTP-3 check on SM103 is faster with the regular one-shot
+        # all-reduce followed by the independently tuned mHC operation.
+        self._separate_verify = (
+            core.use_rejection_sampling and torch.cuda.get_device_capability() == (10, 3)
+        )
 
     def forward(
         self, step: StepSchedule, input_ids: torch.Tensor, attn_metadata: AttentionMetadata
@@ -345,6 +442,7 @@ class DecodeTarget:
             x.shape[0] <= _DECODE_MOE_ROWS
             and comm.tp_size == _FUSED_BOUNDARY_WORLD
             and comm.peer_access
+            and not (self._separate_verify and step.gen_tokens_per_request == 4)
         )
         residual = _expand_streams(x, core.dims.hc_mult)
         post, comb, x = layers[0].hc_attn.pre_mapping(residual)
@@ -433,6 +531,15 @@ def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return low_m_bf16_gemm(rows, weight).view(*x.shape[:-1], -1)
 
 
+def _head_logits(x: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """This rank's vocabulary shard of the logits of ``x`` in the head's output dtype. A BF16
+    head runs ``_linear``; with ``lm_head_output_dtype: float32`` the shell head's GEMM stores
+    the FP32 accumulator, so the logits are never rounded to BF16."""
+    if getattr(lm_head, "output_dtype", None) in (None, lm_head.weight.dtype):
+        return _linear(x, lm_head.weight)
+    return lm_head.local_logits(x)
+
+
 def _mtp_own_columns(
     core: "Glm53FlashFp8Sm10xTp4Core", input_ids: torch.Tensor, hidden_states: torch.Tensor
 ) -> torch.Tensor:
@@ -440,11 +547,19 @@ def _mtp_own_columns(
     ``cat(enorm(embed(input_ids)), hnorm(hidden_states))[:, rank's quarter]``."""
     mtp = core.mtp
     eps = core.dims.rms_eps
-    e = flashinfer_rmsnorm(torch.nn.functional.embedding(input_ids, core.w.embed), mtp.w.enorm, eps)
-    h = flashinfer_rmsnorm(hidden_states, mtp.w.hnorm, eps)
-    joined = torch.cat([e, h], dim=-1)
-    tp, rank = core.comm.tp_size, core.comm.tp_rank
-    return torch.chunk(joined, tp, dim=-1)[rank].contiguous()
+    # The first two TP ranks own the embedding columns, the last two the hidden
+    # columns. RMSNorm still reduces over all 4096 features of the selected half.
+    half, shard = divmod(core.comm.tp_rank, core.comm.tp_size // 2)
+    if half == 0:
+        if core.use_rejection_sampling:
+            # The worker leaves -1 in the unused tail of each verification window.
+            # Keep the original accepted-token buffer intact for the sampler.
+            input_ids = input_ids.masked_fill(input_ids == -1, 0)
+        inputs = torch.nn.functional.embedding(input_ids, core.w.embed)
+        normalized = flashinfer_rmsnorm(inputs, mtp.w.enorm, eps)
+    else:
+        normalized = flashinfer_rmsnorm(hidden_states, mtp.w.hnorm, eps)
+    return normalized.chunk(core.comm.tp_size // 2, dim=-1)[shard].contiguous()
 
 
 class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
@@ -456,6 +571,7 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         spec = model_config.spec_config
         mtp = spec is not None and spec.spec_dec_mode.is_mtp_one_model()
         self.text_config = text_config
+        self.use_rejection_sampling = mtp and spec.use_rejection_sampling
         self.dims = Dims.from_config(
             text_config,
             model_config.mapping,
@@ -466,6 +582,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         self.layers: list[_Layer] = []
         self.mtp: Optional[_Mtp] = None
         self.comm: Optional[_Comm] = None
+        # The engine replays the decoder body without re-entering its forward.
+        # Only the outer shell and the attention breaks read the live schedule.
+        self._graph_step: Optional[StepSchedule] = None
         self._prefill: Optional[PrefillTarget] = None
         self._decode: Optional[DecodeTarget] = None
         # Read once: TRTLLM_MODELING_V2_VALIDATE asks the first forward to check the metadata
@@ -496,7 +615,13 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
                 attention = KdaLayer(w.attention, dims, i, aux)
             else:
                 attention = MlaLayer(w.attention, dims, i, aux, scratch)
-            mlp = DenseMlp(w.mlp, dims, i) if w.mlp_kind == DENSE_MLP else MoeLayer(w.mlp, dims, i)
+            mlp = (
+                DenseMlp(w.mlp, dims, i)
+                if w.mlp_kind == DENSE_MLP
+                else MoeLayer(
+                    w.mlp, dims, i, aux, use_rejection_sampling=self.use_rejection_sampling
+                )
+            )
             self.layers.append(
                 _Layer(
                     i,
@@ -515,7 +640,9 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
             self.mtp = _Mtp(
                 m,
                 MlaLayer(m.attention, dims, layer, aux, scratch),
-                MoeLayer(m.mlp, dims, layer),
+                MoeLayer(
+                    m.mlp, dims, layer, aux, use_rejection_sampling=self.use_rejection_sampling
+                ),
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -540,7 +667,8 @@ class Glm53FlashFp8Sm10xTp4Core(DecoderModel):
         target = self.select_target(attn_metadata)
         if self._contract_pending:
             self._check_step_contract(attn_metadata)
-        return target.forward(StepSchedule.build(attn_metadata), input_ids, attn_metadata)
+        step = self._graph_step or StepSchedule.build(attn_metadata)
+        return target.forward(step, input_ids, attn_metadata)
 
     def _check_step_contract(self, attn_metadata: AttentionMetadata) -> None:
         """Opt-in first-forward fail-fast (``TRTLLM_MODELING_V2_VALIDATE``): every field of the
@@ -601,7 +729,7 @@ class _VocabParallelHead:
         is_spec_decoding_head: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
-        local = _linear(hidden_states, self.lm_head.weight)
+        local = _head_logits(hidden_states, self.lm_head)
         gather = self.gather_output if gather_output is None else gather_output
         if not gather:
             return local
@@ -614,7 +742,8 @@ class MTPLayer:
     """The checkpoint's MTP layer as the speculative worker drives it: ``__call__`` runs the
     layer (whose output is already ``shared_head.norm``-ed, unlike DeepSeek's) and
     ``shared_head`` projects it, without another norm, to this rank's vocabulary shard of
-    the draft logits; the worker's greedy draft sampler gathers the argmax across ranks."""
+    the draft logits. The worker gathers the vocabulary for rejection sampling and only
+    the local maxima for greedy drafts."""
 
     def __init__(self, core: Glm53FlashFp8Sm10xTp4Core) -> None:
         self.core = core
@@ -646,7 +775,7 @@ class MTPLayer:
         if not return_context_logits:
             last = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             hidden_states = hidden_states[last]
-        return _linear(hidden_states, lm_head.weight)
+        return _head_logits(hidden_states, lm_head)
 
 
 class DraftModel:
@@ -680,6 +809,9 @@ def _normalize_top_config(config: PretrainedConfig, text: PretrainedConfig) -> N
 
 
 @disable_v2_by_default
+@PrefillCudaGraph.supported(
+    when=lambda f: f.backend == PrefillCudaGraphBackend.BREAKABLE and not f.attention_dp
+)
 class ModelingV2Glm53FlashFp8Sm10xTp4(
     DecoderModelForCausalLM[Glm53FlashFp8Sm10xTp4Core, PretrainedConfig]
 ):
@@ -719,6 +851,7 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
         self.draft_model = None
         self.spec_worker = None
         self._head: Optional[_VocabParallelHead] = None
+        self._refit: WeightRefit | None = None
         if self.model.dims.mtp:
             self.draft_model = DraftModel(self.model, self.lm_head)
             self.spec_worker = get_spec_worker(
@@ -755,17 +888,41 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
 
     # -- weights -------------------------------------------------------------------------
 
-    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
+    # The rollout worker can send BF16 HF tensors directly. Each rank quantizes its shard.
+    supports_bf16_refit = True
+
+    def pre_reload_weights(self) -> None:
+        if self._refit is not None:
+            self._refit.begin()
+
+    def load_weights(
+        self,
+        weights: Mapping[str, Any],
+        allow_partial_loading: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Load the initial checkpoint or update the existing operands in place."""
         assert self.lm_head.weight.dtype == torch.bfloat16, (
             f"the checkpoint's lm_head is BF16, the shell built {self.lm_head.weight.dtype}"
         )
-        self.model.load(weights, self.lm_head.weight)
+        if self.model.w is None:
+            if allow_partial_loading:
+                raise ValueError("A GLM-5.3-Flash refit requires an initialized checkpoint")
+            self.model.load(weights, self.lm_head.weight)
+            return
+        if self._refit is None:
+            self._refit = WeightRefit(self.model.w, self.model.dims, self.lm_head.weight)
+        self._refit.load(weights, partial=allow_partial_loading)
 
     def post_load_weights(self) -> None:
+        if self._refit is not None:
+            self._refit.finalize()
         super().post_load_weights()
         self.model.post_load_weights()
         if self._head is None:
             self._head = _VocabParallelHead(self.lm_head, self.model.comm)
+            if self.model.use_rejection_sampling:
+                self.spec_worker.enable_draft_logits_gather_op(self.model.comm.gather_vocab)
 
     # -- forward -------------------------------------------------------------------------
 
@@ -785,23 +942,39 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
 
         A step padded for a prefill CUDA graph or attention-DP peers (``padded_num_tokens``,
         neither of which this deployment runs) is cut back to its ``num_tokens`` rows before
-        the decoder, as the built-in model cuts its output. Context logits go through the
-        shell's ``LMHead``, whose bounded context-logits plan the logits processor applies."""
+        the decoder, as the built-in model cuts its output. The breakable prefill graph runs
+        row-local work and collectives at the bucket size; only live rows advance the cache.
+        Context logits go through the shell's ``LMHead``, whose bounded context-logits plan
+        the logits processor applies."""
         multimodal = kwargs.get("multimodal_params") or []
         assert not any(
             p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal
         ), "this target serves text only"
-        if attn_metadata.padded_num_tokens is not None:
+        graph = attn_metadata.num_contexts > 0 and is_in_breakable_cuda_graph()
+        if graph:
+            self.model._graph_step = StepSchedule.build(attn_metadata)
+        elif attn_metadata.padded_num_tokens is not None:
             num_tokens = attn_metadata.num_tokens
             input_ids = input_ids[:num_tokens]
             if position_ids is not None:
-                position_ids = position_ids[..., :num_tokens]
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-        )
+                position_ids = position_ids[..., : attn_metadata.num_tokens]
+        try:
+            if graph:
+                self.model._prefill.prepare_graph(self.model._graph_step, input_ids.shape[0])
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+            )
+        finally:
+            if graph:
+                self.model._graph_step = None
+        if graph and attn_metadata.padded_num_tokens is not None:
+            n = attn_metadata.num_tokens
+            input_ids, hidden = input_ids[:n], hidden[:n]
+            if position_ids is not None:
+                position_ids = position_ids[..., :n]
         head = self._head
         if self.spec_worker is None:
             if return_context_logits:

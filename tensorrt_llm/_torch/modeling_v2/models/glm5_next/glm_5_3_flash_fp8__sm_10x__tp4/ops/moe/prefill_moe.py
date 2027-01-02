@@ -12,12 +12,12 @@ The launches, for ``T`` rows and top-8 routing:
 * ``topk`` (``route``): sigmoid scores in the TRTLLM-Gen routing kernel's form, FP32 correction
   bias, top-8 (ties to the lower expert index; a NaN score ranks below every number),
   normalization and the routed scaling factor, one program per row.
-* The expert counts and their 128-aligned segment starts, in torch, with no host
-  synchronization. The buffers are sized for the worst case, ``8 T + 127 E`` rows.
+* Count the routed pairs by expert, then scan the tile counts to produce both the
+  128-aligned segment starts and the expert of each 128-row tile. Tiles past the last
+  segment keep -1 and the GEMMs skip them. The buffers hold up to ``8 T + 127 E`` rows,
+  rounded up to a tile.
 * ``place``: takes each (row, slot) pair's destination row in its expert's segment with an
   atomic increment and records the source row of every destination row.
-* The tile table: the expert of every 128-row tile (``searchsorted`` over the segment ends),
-  -1 for tiles past an expert's rows; the GEMMs skip those.
 * FC1: ``grouped_blockwise_fp8_gemm_gathered``, which loads each tile's rows from ``x``
   through the source-row table (TMA ``gather4``) instead of a permuted copy.
 * ``act``: clamped SwiGLU of the ``[up; gate]`` product, then the 1 x 128 FP8 quantization
@@ -45,6 +45,7 @@ from .grouped_blockwise_gemm import grouped_blockwise_fp8_gemm, grouped_blockwis
 _TOPK = 8
 _ALIGN = 128
 _ACT_ROWS = 4
+_COUNT_BLOCK = 2048
 _PLACE_BLOCK = 1024
 
 
@@ -84,6 +85,58 @@ def _topk_kernel(
     for i in tl.static_range(TOPK):
         w = tl.load(wts_ptr + row * TOPK + i)
         tl.store(wts_ptr + row * TOPK + i, w / total * scaling)
+
+
+@triton.jit(do_not_specialize=["pairs"])
+def _count_experts_kernel(
+    ids_ptr,
+    counts_ptr,
+    pairs,
+    E: tl.constexpr,
+    EP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pair = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # Bin E absorbs the last block's padding. Only real experts contribute.
+    expert = tl.load(ids_ptr + pair, mask=pair < pairs, other=E)
+    counts = tl.histogram(expert, EP)
+    e = tl.arange(0, EP)
+    tl.atomic_add(counts_ptr + e, counts, mask=(e < E) & (counts > 0), sem="relaxed")
+
+
+@triton.jit
+def _expert_tiles_kernel(
+    counts_ptr,
+    cursor_ptr,
+    tile_expert_ptr,
+    E: tl.constexpr,
+    EP: tl.constexpr,
+    ALIGN: tl.constexpr,
+):
+    e = tl.arange(0, EP)
+    counts = tl.load(counts_ptr + e, mask=e < E, other=0)
+    tiles = (counts + ALIGN - 1) // ALIGN
+    first = tl.cumsum(tiles, axis=0) - tiles
+    tl.store(cursor_ptr + e, first * ALIGN, mask=e < E)
+    # Each nonempty segment owns a disjoint range of whole tiles.
+    for k in range(tl.max(tiles, axis=0)):
+        tl.store(tile_expert_ptr + first + k, e, mask=k < tiles)
+
+
+def _expert_layout(
+    ids: torch.Tensor, num_experts: int, cap: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Start row per expert and expert per tile for the flattened top-8 ids."""
+    counts = torch.zeros(num_experts, dtype=torch.int32, device=ids.device)
+    pairs = ids.numel()
+    bins = triton.next_power_of_2(num_experts + 1)
+    _count_experts_kernel[(triton.cdiv(pairs, _COUNT_BLOCK),)](
+        ids, counts, pairs, num_experts, bins, _COUNT_BLOCK
+    )
+    cursor = torch.empty_like(counts)
+    tile_expert = torch.full((cap // _ALIGN,), -1, dtype=torch.int32, device=ids.device)
+    _expert_tiles_kernel[(1,)](counts, cursor, tile_expert, num_experts, bins, _ALIGN)
+    return cursor, tile_expert
 
 
 @triton.jit(do_not_specialize=["pairs"])
@@ -300,25 +353,15 @@ class PrefillMoe(OpWrapper):
         dev = x.device
         ids, wts = route(logits, bias, scaling)
         flat = ids.view(-1)
-        counts = torch.zeros(num_experts, dtype=torch.int32, device=dev)
-        counts.scatter_add_(0, flat.long(), torch.ones_like(flat))
-        padded = (counts + _ALIGN - 1) // _ALIGN * _ALIGN
-        starts = torch.cumsum(padded, 0, dtype=torch.int32) - padded
-        ends = starts + counts
-        cursor = starts.clone()
+        pairs = flat.numel()
+        cap = triton.cdiv(pairs + num_experts * (_ALIGN - 1), _ALIGN) * _ALIGN
+        cursor, tile_expert = _expert_layout(flat, num_experts, cap)
         dest = torch.empty_like(flat)
-
-        cap = (rows * _TOPK + num_experts * (_ALIGN - 1) + _ALIGN - 1) // _ALIGN * _ALIGN
         ws = workspace.get(cap, h, inter, dev)
         row_index = ws["row_index"].fill_(-1)
-        pairs = rows * _TOPK
         _place_kernel[(triton.cdiv(pairs, _PLACE_BLOCK),)](
             flat, cursor, dest, row_index, pairs, _TOPK, _PLACE_BLOCK, num_warps=4
         )
-        tile_row = torch.arange(0, cap, _ALIGN, device=dev, dtype=torch.int32)
-        tile_expert = torch.searchsorted(starts + padded, tile_row, right=True)
-        tile_expert = tile_expert.clamp_(max=num_experts - 1).to(torch.int32)
-        tile_expert = torch.where(tile_row < ends[tile_expert], tile_expert, -1)
         h1 = ws["h1"]
         grouped_blockwise_fp8_gemm_gathered(x, x_scale, row_index, w31, s31, tile_expert, h1)
         act, act_scale = ws["act"], ws["act_scale"]

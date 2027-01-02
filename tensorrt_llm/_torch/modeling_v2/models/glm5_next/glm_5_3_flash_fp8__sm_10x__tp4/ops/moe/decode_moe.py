@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The MoE branch of a decode step of at most 4 rows in one persistent CUDA launch (after the router GEMM).
+"""The MoE branch of small decode steps in persistent CUDA launches of up to four rows.
 
 Every CTA (one per SM) computes the routing itself (sigmoid scores, FP32 correction bias, top-8,
 normalized weights times the routed scaling factor) and derives the same static schedule from it,
@@ -33,12 +33,13 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 
 from ... import native_ops
 
-MAX_ROWS = 4
+MAX_ROWS = 4  # rows per persistent launch
+MAX_SPLIT_ROWS = 3 * MAX_ROWS
 _TOPK = 8
 
 
 class DecodeMoe(OpWrapper):
-    """``scaling * sum_i w_i * expert_{e_i}(x) + shared(x)`` for each of at most 4 rows.
+    """``scaling * sum_i w_i * expert_{e_i}(x) + shared(x)`` for each input row.
 
     ``logits`` are the router's FP32 ``[M, E]`` outputs; ``bias`` the FP32 correction bias.
     ``w31`` / ``s31`` are the routed experts' ``[E, 2I, H]`` FP8 ``[up; gate]`` weights and
@@ -53,41 +54,47 @@ class DecodeMoe(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="MTP draft row", spec=dict(m=1, e=288, h=4096, i=512)),
         Cell(why="MTP-3 verify of one request", spec=dict(m=4, e=288, h=4096, i=512)),
+        Cell(why="MTP-4 verify with a one-row tail", spec=dict(m=5, e=288, h=4096, i=512)),
     )
 
     note = """
     Top-8 ties go to the lower expert index. The scores are computed as the routing kernels of the
     larger steps' grouped GEMMs compute them (the tanh form of the sigmoid, plus the FP32 bias), so
-    near-equal experts order alike on both sides of the 4-row switch. The kernel is compiled for
-    H = 4096, I = 512 and E = 288 (moe_tp4) and holds at most 4 rows; larger steps are the caller's
-    to route to the grouped GEMMs. Its FC1 -> FC2 scratch and counters are device-global (the
-    counters double-buffered by call parity), so calls on one device must be ordered on one stream.
+    near-equal experts order alike across the switch. The kernel is compiled for H = 4096,
+    I = 512 and E = 288 (moe_tp4) and holds at most four rows per launch. Up to three launches
+    write disjoint slices of one output. Its FC1 -> FC2 scratch and counters are device-global
+    (the counters double-buffered by call parity), so calls on one device must be ordered on
+    one stream.
     Its CTAs, one per SM, wait on each other, so they must all be resident at once: the op raises
     when the device cannot hold the grid, and work that keeps SMs busy while waiting on this launch
-    would hang it. Each distinct expert of the step is read from HBM once, so the time follows the
+    would hang it. Each distinct expert of a launch is read from HBM once, so the time follows the
     number of distinct experts the rows select (one request's MTP-3 verify rows choose 14-33 of
     them, shared expert included).
     """
 
     def __call__(self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2):
         out = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
-        native_ops.decode_moe(
-            x,
-            logits,
-            bias,
-            scaling,
-            limit,
-            w31,
-            s31,
-            w2,
-            s2,
-            sw31,
-            ss31,
-            sw2,
-            ss2,
-            out,
-            get_env_enable_pdl(),
-        )
+        # The persistent kernel uses device-global scratch. Keep all groups on
+        # the calling stream, including during CUDA graph capture.
+        for start in range(0, x.shape[0], MAX_ROWS):
+            rows = slice(start, start + MAX_ROWS)
+            native_ops.decode_moe(
+                x[rows],
+                logits[rows],
+                bias,
+                scaling,
+                limit,
+                w31,
+                s31,
+                w2,
+                s2,
+                sw31,
+                ss31,
+                sw2,
+                ss2,
+                out[rows],
+                get_env_enable_pdl(),
+            )
         return out
 
     def reference(self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2):
@@ -118,7 +125,7 @@ class DecodeMoe(OpWrapper):
 
     def is_valid(self, x, logits, bias, scaling, limit, w31, s31, w2, s2, sw31, ss31, sw2, ss2):
         m, h = x.shape
-        assert 1 <= m <= MAX_ROWS, f"{m} rows; at most {MAX_ROWS}"
+        assert 1 <= m <= MAX_SPLIT_ROWS, f"expected 1 to {MAX_SPLIT_ROWS} rows, got {m}"
         assert x.dtype == torch.bfloat16 and x.is_contiguous()
         assert (
             logits.dtype == torch.float32 and logits.is_contiguous() and bias.dtype == torch.float32

@@ -49,10 +49,13 @@ STATE_ROW = HEADS * HEAD_DIM * HEAD_DIM
 #: The committed fp32 state's band, as a fraction of the used rows' largest entry (see the cells test).
 STATE_BAND = 1e-4
 
-# The MTP-3 verify steps the shipped target runs, by target directory under `models/`: GLM-5.3-Flash's KDA at
-# TP4, 1 + 3 tokens per request, CUDA-graph batches up to 64 requests, previous rounds accepting 0..3 drafts;
-# the pool bf16 (the default recurrent-state dtype) or fp32.
+# The TP4 target verifies one committed token followed by three or four drafts.
+# Exercise both the committed state and the pending prefix carried across rounds.
 CELLS: tuple[Cell, ...] = op.CELLS + (
+    Cell(
+        why="MTP-4 verify with no, partial and full acceptance on an fp32 pool",
+        spec=dict(batch=3, num_spec=4, pending=(0, 2, 4), state_dtype=torch.float32, pool=8),
+    ),
     Cell(
         why="MTP-3 verify of 1 request, 2 drafts pending, bf16 pool: the cluster-pair kernel",
         spec=dict(batch=1, num_spec=3, pending=(2,), state_dtype=torch.bfloat16, pool=8),
@@ -291,3 +294,43 @@ def test_guard_refuses_a_misaligned_operand() -> None:
     with pytest.raises(AssertionError, match="16-byte aligned"):
         with validating(op):
             op(*args)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        dict(batch=1, num_spec=3, pending=(2,), state_dtype=torch.bfloat16, pool=8),
+        dict(
+            batch=64,
+            num_spec=3,
+            pending=tuple(n % 4 for n in range(64)),
+            state_dtype=torch.float32,
+            pool=72,
+        ),
+        dict(
+            batch=3, num_spec=4, pending=(0, 2, 4), state_dtype=torch.float32, pool=8, replay_pool=6
+        ),
+    ],
+    ids=["mtp3-1-request", "mtp3-64-requests-two-cta", "mtp4-replay-pool"],
+)
+def test_planned_launch_matches_the_first_launch(spec) -> None:
+    """A call whose argument signature was seen launches the recorded plan without the checks: its output and
+    every in-place update equal those of the call that made the plan, bit for bit, and a call of another batch
+    size does not reuse that plan."""
+    from tensorrt_llm._torch.custom_ops import cute_dsl_kimi_k3_kda_mtp_ops as kda_mtp
+
+    seed = 41 + spec["batch"]
+    first_records, _, _, first_args = _build(spec, seed)
+    second_records, _, _, second_args = _build(spec, seed)
+    kda_mtp._launch_plans.clear()
+    first = op(*first_args)
+    assert len(kda_mtp._launch_plans) == 1, "the first call records its launch plan"
+    second = op(*second_args)
+    assert len(kda_mtp._launch_plans) == 1, "the second call launches the recorded plan"
+    assert torch.equal(first, second)
+    for got, want in zip(second_records, first_records):
+        assert torch.equal(got, want), "the planned launch updated the pools differently"
+    other = dict(spec, batch=2, pending=spec["pending"][:1] * 2)
+    _, _, _, other_args = _build(other, seed + 1)
+    op(*other_args)
+    assert len(kda_mtp._launch_plans) == 2, "a call of another batch size plans its own launch"

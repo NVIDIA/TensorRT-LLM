@@ -49,21 +49,23 @@ def _kpool_score_kernel(
     HP: tl.constexpr,
     BP: tl.constexpr,
 ):
-    """Score ``BP`` pools of row ``r`` against block table ``r``: ``sum_h w[h] * relu(q_h . key_j
-    * s)``, BF16 operands into the tensor-core dot with FP32 accumulation.
-
-    Pools whose last member is not yet visible to the row (``j >= kv_len // KPOOL``) get
-    ``min_value`` so a following top-k never picks them ahead of a candidate; a block of pools
-    past every visible one stores ``min_value`` without gathering keys.
-    """
+    """Score strided tiles of BP visible pools for row r. The rest get the FP32 minimum."""
     r = tl.program_id(0).to(tl.int64)
-    j0 = tl.program_id(1) * BP
-    j = j0 + tl.arange(0, BP)
+    lane = tl.program_id(1)
+    lanes = tl.num_programs(1)
     out_row = OUT + r * num_pools_max
-    num_cand = tl.load(KV_LENS + r).to(tl.int64) // KPOOL
-    if j0 >= num_cand:
-        tl.store(out_row + j, tl.full([BP], min_value, tl.float32), mask=j < num_pools_max)
-    else:
+    num_cand = tl.minimum(tl.load(KV_LENS + r).to(tl.int64) // KPOOL, num_pools_max)
+
+    # The graph reserves scores for the longest possible history. Fill the invisible
+    # suffix with wide stores independently of the tiles that gather keys and do dots.
+    first = tl.maximum(0, num_cand).to(tl.int32)
+    for start in range(first + lane * 256, num_pools_max, lanes * 256):
+        tail = start + tl.arange(0, 256)
+        tl.store(out_row + tail, tl.full([256], min_value, tl.float32), mask=tail < num_pools_max)
+    if lane * BP >= num_cand:
+        return
+    for j0 in tl.range(lane * BP, num_cand, lanes * BP, num_stages=2):
+        j = j0 + tl.arange(0, BP)
         d = tl.arange(0, HD)
         h = tl.arange(0, HP)
         hmask = h < H
@@ -81,7 +83,7 @@ def _kpool_score_kernel(
         scores = tl.maximum(scores * q_scale, 0.0)
         w = tl.load(W + r * w_row_stride + h * w_head_stride, mask=hmask, other=0.0)
         mixed = tl.sum(scores * (w.to(tl.float32) * w_scale)[:, None], axis=0)
-        tl.store(out_row + j, tl.where(valid, mixed, min_value), mask=j < num_pools_max)
+        tl.store(out_row + j, mixed, mask=valid)
 
 
 class KpoolScore(OpWrapper):
@@ -113,6 +115,10 @@ class KpoolScore(OpWrapper):
         Cell(
             why="single-token decode of eight 13K-token requests",
             spec=dict(requests=8, tokens=1, kv=13312),
+        ),
+        Cell(
+            why="empty history and a score width smaller than a suffix tile",
+            spec=dict(requests=1, tokens=1, kv=0, pages=7, slots=4),
         ),
         Cell(
             why="one row: an MTP draft step of one 13K-token request",
@@ -147,10 +153,12 @@ class KpoolScore(OpWrapper):
         if hd != head_dim:
             raise ValueError(f"kpool_score: q head_dim {hd} != {head_dim}")
         out = torch.empty(n, num_pools_max, dtype=torch.float32, device=q.device)
-        if n == 0:
+        if not n or not num_pools_max:
             return out
         bp = 64
-        _kpool_score_kernel[(n, triton.cdiv(num_pools_max, bp))](
+        # Small batches need more concurrent tiles per row to fill the GPU.
+        lanes = min(triton.cdiv(num_pools_max, bp), 64 if n <= 32 else 16)
+        _kpool_score_kernel[(n, lanes)](
             q,
             weights,
             index_pool,
@@ -172,7 +180,7 @@ class KpoolScore(OpWrapper):
             H=num_heads,
             HP=max(16, triton.next_power_of_2(num_heads)),
             BP=bp,
-            num_warps=4,
+            num_warps=2,
         )
         return out
 

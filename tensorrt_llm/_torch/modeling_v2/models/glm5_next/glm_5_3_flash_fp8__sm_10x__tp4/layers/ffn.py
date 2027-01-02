@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The FFN side: the three leading dense MLPs and the 288-expert MoE (top-8 plus one shared
-expert), block-FP8 throughout, the intermediate split over the four ranks.
+expert), block-FP8 throughout. The dense and shared MLPs split their intermediate
+over four ranks. Each rank holds a quarter of each routed expert or 72 whole experts.
 
 Every projection is a 128 x 128 block-FP8 weight with FP32 block scales read as the
 checkpoint stores them (``weight_scale_inv``, a dequantization multiplier), and every input
@@ -14,17 +15,17 @@ stacked ``[gate; up]`` (the activation reads ``[gate | up]``). The routed expert
 TRTLLM-gen FP8 block-scale runner, ``decode_moe`` and ``prefill_moe`` all read; the decode
 kernel also takes the shared expert in that layout, so the shared expert is kept in both.
 
-The MoE takes one of three paths by row count:
+EP4 uses the grouped runner with a local expert window for every step. TP4 takes
+one of three paths by row count:
 
-* at most ``decode_moe.MAX_ROWS`` (4) rows: ``decode_moe``, routing, the routed experts and
-  the shared expert (as a ninth slot) in one persistent launch;
+* up to four rows, or twelve with MTP rejection sampling: ``decode_moe``, routing,
+  the routed experts and the shared expert in persistent launches of up to four rows.
 * more rows in a generation step: the router GEMM, the TRTLLM-gen runner (routing in the
-  kernel) and the shared expert's two GEMMs, summed;
+  kernel) and the shared expert's two GEMMs, summed after the two branches join.
 * sequence-parallel prefill: ``prefill_moe`` on rows the caller quantized and gathered, with
   the shared expert's output as its addend.
 
-Outputs are this rank's partials (each expert's K-split of its intermediate); the caller
-reduces them once over the TP group.
+The caller reduces the routed and shared partials once over the TP group.
 """
 
 from __future__ import annotations
@@ -41,10 +42,15 @@ from ..ops.activation.silu_and_mul import silu_and_mul
 from ..ops.gemm.dsv3_router_gemm import dsv3_router_gemm
 from ..ops.gemm.fp8_blockwise_gemm import fp8_blockwise_gemm
 from ..ops.moe.decode_moe import MAX_ROWS as DECODE_MOE_ROWS
-from ..ops.moe.decode_moe import decode_moe
+from ..ops.moe.decode_moe import MAX_SPLIT_ROWS, decode_moe
 from ..ops.moe.fp8_block_scale_moe_runner import ROUTING_DEEPSEEK_V3, fp8_block_scale_moe_runner
 from ..ops.moe.prefill_moe import PrefillMoeWorkspace, prefill_moe
 from ..ops.quantization.fp8_quantize_1x128 import fp8_quantize_1x128
+from .streams import AuxStream
+
+# Above this many rows the routed experts leave too little capacity to overlap
+# the shared expert. Verification counts every row of the draft window.
+_OVERLAP_MAX_ROWS = 256
 
 
 @dataclass
@@ -107,9 +113,11 @@ def load_dense_mlp(ck: Checkpoint, dims: Dims, layer: int) -> DenseMlpWeights:
 
 def load_moe(ck: Checkpoint, dims: Dims, layer: int) -> MoeWeights:
     prefix = f"{dims.layer_prefix(layer)}mlp."
-    num_experts, hidden = dims.num_experts, dims.hidden
+    expert_ids = dims.expert_ids
+    num_experts, hidden = len(expert_ids), dims.hidden
     inter = dims.moe_intermediate_local
-    start, end = share(dims.moe_intermediate, dims.tp_size, dims.tp_rank)
+    start = dims.tp_rank * inter if dims.moe_ep_size == 1 else 0
+    end = start + inter
     sb, se = start // BLOCK, end // BLOCK
     device = ck.device
     w31 = torch.empty((num_experts, 2 * inter, hidden), dtype=torch.float8_e4m3fn, device=device)
@@ -121,8 +129,8 @@ def load_moe(ck: Checkpoint, dims: Dims, layer: int) -> MoeWeights:
         (num_experts, hidden // BLOCK, inter // BLOCK), dtype=torch.float32, device=device
     )
     half = inter // BLOCK
-    for e in range(num_experts):
-        ep = f"{prefix}experts.{e}."
+    for e, expert_id in enumerate(expert_ids):
+        ep = f"{prefix}experts.{expert_id}."
         w31[e, :inter] = ck.read(f"{ep}up_proj.weight", cut=rows(start, end))
         w31[e, inter:] = ck.read(f"{ep}gate_proj.weight", cut=rows(start, end))
         s31[e, :half] = ck.read(f"{ep}up_proj.weight_scale_inv", cut=rows(sb, se))
@@ -177,7 +185,20 @@ class DenseMlp:
 
 
 class MoeLayer:
-    def __init__(self, w: MoeWeights, dims: Dims, layer_idx: int) -> None:
+    def __init__(
+        self,
+        w: MoeWeights,
+        dims: Dims,
+        layer_idx: int,
+        aux: AuxStream,
+        *,
+        use_rejection_sampling: bool = False,
+    ) -> None:
+        self.expert_ids = dims.expert_ids
+        self._expert_parallel = len(self.expert_ids) != dims.num_experts
+        # The persistent decode kernel assumes 288 experts of local width 512.
+        self._decode_rows = MAX_SPLIT_ROWS if use_rejection_sampling else DECODE_MOE_ROWS
+        self.aux = aux
         self.w = w
         self.hidden = dims.hidden
         self.limit = dims.swiglu_limit
@@ -197,7 +218,7 @@ class MoeLayer:
         w = self.w
         flat = x.reshape(-1, self.hidden)
         logits = self.router_logits(flat)
-        if flat.shape[0] <= DECODE_MOE_ROWS:
+        if not self._expert_parallel and flat.shape[0] <= self._decode_rows:
             out = decode_moe(
                 flat.contiguous(),
                 logits,
@@ -212,8 +233,14 @@ class MoeLayer:
             )
             return out.view_as(x)
         x_fp8, x_scale = fp8_quantize_1x128(flat)
-        routed = self._runner(logits, x_fp8, x_scale)
-        shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
+        if flat.shape[0] <= _OVERLAP_MAX_ROWS:
+            routed, shared = self.aux.fork_join(
+                lambda: self._runner(logits, x_fp8, x_scale),
+                lambda: _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit),
+            )
+        else:
+            routed = self._runner(logits, x_fp8, x_scale)
+            shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
         return (routed + shared).view_as(x)
 
     def _runner(
@@ -237,8 +264,8 @@ class MoeLayer:
             1,  # n_group
             1,  # topk_group
             self.inter_local,
-            0,  # local_expert_offset: every rank holds every expert
-            self.num_experts,
+            self.expert_ids.start,
+            len(self.expert_ids),
             self.scaling,
             ROUTING_DEEPSEEK_V3,
             gemm1_clamp_limit=self.limit,
@@ -255,9 +282,12 @@ class MoeLayer:
         """Every row of a sequence-parallel prefill step, from the gathered quantized rows and
         router logits: the routed experts with the shared expert's output as the addend."""
         w = self.w
+        if self._expert_parallel:
+            routed = self._runner(logits, x_fp8, x_scale)
+            return routed + _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
         if AutoTuner.get().is_tuning_mode:
-            # Generation steps of more than decode_moe's rows run the TRTLLM-gen runner, which
-            # the engine's tuning warmup never reaches (its generation steps fit decode_moe).
+            # The engine's small generation warmup fits decode_moe and does not reach
+            # the TRTLLM-gen runner used by larger batches.
             # One call here tunes the runner for every row bucket up to the step token budget.
             self._runner(logits, x_fp8, x_scale)
         shared = _gated_from_fp8(w.shared, x_fp8, x_scale, self.limit)
