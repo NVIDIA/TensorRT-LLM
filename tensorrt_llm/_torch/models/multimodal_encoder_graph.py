@@ -333,6 +333,8 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
             `MultimodalEncoderCudaGraphConfig`.
         io_adapter: Encoder-specific layout, padding, input copying, and output collection. Supply
             either this adapter or the packed ``input_specs``/``output_specs`` pair.
+        world_size: Number of ranks participating in this encoder's tensor-parallel collectives.
+            Replicated encoders use one, including towers local to an attention-DP rank.
     """
 
     def __init__(
@@ -344,8 +346,12 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         input_specs: Mapping[str, EncoderGraphTensorSpec] | None = None,
         output_specs: Mapping[str, int] | None = None,
         io_adapter: EncoderGraphIOAdapter | None = None,
+        world_size: int = 1,
     ) -> None:
         self._encoder_fn = encoder_fn
+        self._sync_nccl_replay = (
+            world_size > 1 and torch.ops.trtllm.nccl_graph_transition_sync_enabled()
+        )
         self._metadata_provider = metadata_provider
         if io_adapter is None:
             if input_specs is None or output_specs is None:
@@ -471,7 +477,7 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         with torch.inference_mode():
             self._metadata_provider.refresh_in_place(captured.metadata, padded_seq_lengths)
         self._assert_metadata_buffers_stable(captured.metadata, captured.metadata_tensor_ptrs)
-        captured.graph.replay()
+        self._replay(captured.graph)
         if self._replay_stats_enabled:
             logger.info(
                 "Multimodal encoder CUDA graph bucket hit: "
@@ -479,6 +485,14 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
                 f"pad_slack={bucket.total_tokens - real_tokens}."
             )
         return self._io_adapter.collect_outputs(captured.outputs, seq_lengths)
+
+    def _replay(self, graph: torch.cuda.CUDAGraph) -> None:
+        synchronize = self._sync_nccl_replay and not torch.cuda.is_current_stream_capturing()
+        if synchronize:
+            torch.cuda.current_stream().synchronize()
+        graph.replay()
+        if synchronize:
+            torch.cuda.current_stream().synchronize()
 
     def clear(self, *, release_nccl_window_owners: bool = True) -> None:
         """Reset captures, releasing their pool owner only at coordinated teardown."""

@@ -29,6 +29,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
 )
+from tensorrt_llm._torch.nccl_utils import NcclForwardSync
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     EncoderCUDAGraphRunner,
@@ -262,6 +263,7 @@ class EncoderMixin:
         self._attention_runtime_features = attention_runtime_features
         self._config = config
         self._encoder_config = config
+        self._encoder_nccl_forward_sync = NcclForwardSync()
         self._initialize_encoder_cuda_graph()
 
     def _initialize_encoder_cuda_graph(self) -> None:
@@ -509,6 +511,12 @@ class EncoderMixin:
             num_processed += 1
         logger.info(f"Completed encoder CUDA graph {operation} for {num_processed} graph shape(s).")
 
+    def _synchronize_encoder_forward_transition(self, *, graph: bool) -> None:
+        """Order native NCCL submissions when encoder execution changes mode."""
+        if self._mapping.world_size == 1 or torch.cuda.is_current_stream_capturing():
+            return
+        self._encoder_nccl_forward_sync.synchronize(graph=graph)
+
     def _execute_encoder_cuda_graph(
         self,
         prepared: EncoderPreparedInputs,
@@ -524,12 +532,14 @@ class EncoderMixin:
         if runner.needs_capture(key):
 
             def capture_forward(inputs: dict[str, Any]) -> object:
+                self._synchronize_encoder_forward_transition(graph=False)
                 with MoeLoadBalancerIterContext(moe_load_balancer):
                     return forward(inputs)
 
             capture_outputs = runner.capture(key, capture_forward, prepared.kwargs)
         if runner.is_warmup_only:
             return capture_outputs
+        self._synchronize_encoder_forward_transition(graph=True)
         with MoeLoadBalancerIterContext(moe_load_balancer):
             return runner.replay(key, prepared.kwargs)
 
@@ -1087,6 +1097,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         graph_runner = self._encoder_cuda_graph_runner
         with with_shared_pool(graph_runner.get_graph_pool()):
             if prepared.graph_key is None:
+                self._synchronize_encoder_forward_transition(graph=False)
                 with MoeLoadBalancerIterContext(self._moe_load_balancer):
                     return forward(prepared.kwargs)
             graph_outputs = self._execute_encoder_cuda_graph(prepared, forward)

@@ -237,6 +237,8 @@ class Backend:
                 self.input_num_tokens,
                 self.capture_num_tokens,
                 self.num_streams,
+                world_size=self.mapping.world_size
+                if self.mapping is not None else tensorrt_llm.mpi_world_size(),
             )
             self._piecewise_runners.update(runners)
             self.generate_events(num_events)

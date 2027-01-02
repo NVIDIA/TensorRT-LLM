@@ -1293,6 +1293,9 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
             input_specs=input_specs,
             output_specs=output_specs,
             config=config,
+            world_size=1
+            if self.model_config.mapping.enable_attention_dp
+            else self.model_config.mapping.tp_size,
         )
 
     def _encoder_graph_fn(

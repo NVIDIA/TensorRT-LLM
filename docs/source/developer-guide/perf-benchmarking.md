@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 (perf-benchmarking)=
 
 # TensorRT LLM Benchmarking
@@ -31,6 +34,7 @@ The following guidance will mostly focus on benchmarks using `trtllm-bench` CLI.
     - [GPU Clock Management](#gpu-clock-management)
     - [Set power limits](#set-power-limits)
     - [Boost settings](#boost-settings)
+    - [NCCL graph policy](#nccl-graph-policy)
   - [Throughput Benchmarking](#throughput-benchmarking)
     - [Limitations and Caveats](#limitations-and-caveats)
       - [Validated Networks for Benchmarking](#validated-networks-for-benchmarking)
@@ -85,6 +89,51 @@ If supported, enable the boost slider using one of the available levels for maxi
 ```shell
 sudo nvidia-smi boost-slider --vboost <max_boost_slider>
 ```
+
+### NCCL graph policy
+
+For multi-rank PyTorch inference, select the policy before starting workers:
+
+```shell
+export TRTLLM_NCCL_GRAPH_POLICY=sync # Explicit protective strategy
+# For an independent control run:
+export TRTLLM_NCCL_GRAPH_POLICY=nccl_graph_mixing  # Preserve NCCL's default graph configuration
+```
+
+With the policy unset, executor startup selects shared mode 1 (`none`) for
+single-stream communication within a verified NVLink domain. Networking or
+unknown connectivity uses `sync`. Startup agrees on the participating ranks'
+CUDA-device UUIDs and NVLink paths; same-node placement alone is insufficient.
+Cross-node bypass additionally requires a matching healthy fabric cluster/clique
+and effective `NCCL_MNNVL_ENABLE=1`. Effective NCCL configuration-file overrides
+that may disable the local path retain protection. This setup adds no policy
+waits or topology probes to the serving hot path. Explicit `nccl_graph_mixing` or `sync`
+selections take precedence. Explicit `none` assumes the caller ensures the
+NVLink-only, single-stream contract. Direct native callers without executor
+startup retain `sync` by default. A process cannot change its implicit
+topology after its policy has been cached.
+
+`sync` waits at eager/graph transitions and graph replay stream changes for
+shared communicators. Decoder forwards that stay in the same mode on the same
+stream remain asynchronous. Piecewise and multimodal encoder replay wait both
+before and after each replay because eager work can occur between captured
+regions. These replay waits apply only to multi-rank execution and are skipped
+inside an enclosing capture. `nccl_graph_mixing` delegates graph mixing protection to NCCL.
+This policy is independent of the all-reduce strategy named `AUTO`.
+
+This build supports `none`, `sync` and `nccl_graph_mixing`; `split` requires the separate
+communicator-isolation implementation and is rejected by this build.
+
+Use the same value on every rank and restart all workers to change it. The
+policy is cached process-wide and does not change with serving concurrency.
+Remove `NCCL_GRAPH_MIXING_SUPPORT` from the environment and NCCL configuration
+files; `nccl_graph_mixing` with an explicit value of `1`, and `none` with `0`, are also accepted. Configuration
+validation reads `NCCL_CONF_FILE` (or the default user configuration) and
+`/etc/nccl.conf`, with process environment values taking precedence.
+
+Compare both policies on the intended request lengths and concurrency. Lower
+time per output token (TPOT) is better; higher output token throughput is better.
+An improvement in TPOT does not imply an improvement in throughput.
 
 ## Throughput Benchmarking
 

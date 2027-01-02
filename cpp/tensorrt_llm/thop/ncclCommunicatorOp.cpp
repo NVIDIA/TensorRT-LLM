@@ -16,7 +16,9 @@
 
 #include "tensorrt_llm/thop/ncclCommunicatorOp.h"
 
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/runtime/iBuffer.h"
+#include <torch/library.h>
 #if TRTLLM_ENABLE_NCCL_PROFILING && ENABLE_MULTI_DEVICE
 #include "tensorrt_llm/common/profiler.h"
 #include "tensorrt_llm/thop/ncclProfilerUtils.h"
@@ -110,3 +112,15 @@ static auto trtllmNcclCommunicator
           .def(torch::jit::init<int64_t, int64_t>())
           .def("send", &tensorrt_llm::torch_ext::NcclCommunicatorOp::send)
           .def("recv", &tensorrt_llm::torch_ext::NcclCommunicatorOp::recv);
+
+TORCH_LIBRARY_FRAGMENT(trtllm, m)
+{
+    m.def("configure_nccl_graph_default(bool nvlink_only) -> ()", &tensorrt_llm::common::configureNcclGraphDefault);
+    m.def("nccl_graph_local_transport_allowed(bool multi_node) -> bool",
+        &tensorrt_llm::common::ncclGraphLocalTransportAllowed);
+    m.def("nccl_graph_transition_sync_enabled() -> bool",
+        []() { return tensorrt_llm::common::getEnvNcclGraphPolicy() == tensorrt_llm::common::NcclGraphPolicy::kSync; });
+    m.def("nccl_graph_comm_isolation_enabled() -> bool",
+        []()
+        { return tensorrt_llm::common::getEnvNcclGraphPolicy() == tensorrt_llm::common::NcclGraphPolicy::kSplit; });
+}

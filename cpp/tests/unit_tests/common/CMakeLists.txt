@@ -232,3 +232,21 @@ if(ENABLE_MULTI_DEVICE AND BUILD_PYT)
     LABELS
     "unit;common;nccl;host")
 endif()
+
+add_tllm_gtest(
+  ncclGraphPolicyTest
+  OWNER
+  common
+  SOURCES
+  ncclGraphPolicyTest.cpp
+  ../../../tensorrt_llm/common/envUtils.cpp
+  LINK_LIBRARIES
+  tllm::common_cuda
+  LABELS
+  "unit;common;host")
+target_compile_definitions(
+  ncclGraphPolicyTest PRIVATE ENABLE_MULTI_DEVICE=$<BOOL:${ENABLE_MULTI_DEVICE}>
+                              TRTLLM_NCCL_SYSTEM_CONFIG_FILE="/dev/null")
+if(ENABLE_MULTI_DEVICE)
+  target_link_libraries(ncclGraphPolicyTest PRIVATE ${NCCL_LIB})
+endif()

@@ -61,6 +61,8 @@ class PiecewiseInterpreter(Interpreter):
         garbage_collect_values: bool = True,
         graph=None,
         max_num_streams: int = 1,
+        *,
+        world_size: int,
     ):
         super().__init__(module, garbage_collect_values, graph)
 
@@ -75,6 +77,7 @@ class PiecewiseInterpreter(Interpreter):
         self.enable_inductor = enable_inductor
         self.num_events = 0
         self.max_num_streams = max_num_streams
+        self.world_size = world_size
         self.runners: List["PiecewiseRunner"] = []
 
     def run(self, *args):
@@ -130,6 +133,7 @@ class PiecewiseInterpreter(Interpreter):
                 self.enable_inductor,
                 self.piecewise_runner_idx == 0,
                 self.piecewise_runner_idx == self.piecewise_runner_num - 1,
+                world_size=self.world_size,
             )
             self.module.__dict__[target] = runner
             self.runners.append(runner)
@@ -170,6 +174,8 @@ class PiecewiseRunner(object):
         enable_inductor: bool,
         is_first_runner: bool,
         is_last_runner: bool,
+        *,
+        world_size: int,
     ):
         if runtime_num_tokens_idx != None:
             assert isinstance(compile_time_num_tokens, torch.SymInt)
@@ -186,6 +192,9 @@ class PiecewiseRunner(object):
         self.entries: dict[int, Entry] = {}
         self.is_first_runner = is_first_runner
         self.is_last_runner = is_last_runner
+        self._sync_nccl_replay = (
+            world_size > 1
+            and torch.ops.trtllm.nccl_graph_transition_sync_enabled())
 
         for num_tokens in capture_num_tokens:
             self.entries[num_tokens] = Entry(
@@ -276,7 +285,7 @@ class PiecewiseRunner(object):
                 i.data_ptr() for i in output if isinstance(i, torch.Tensor)
             ]
 
-            entry.cuda_graph.replay()
+            self._replay(entry.cuda_graph)
 
             return output
 
@@ -288,9 +297,20 @@ class PiecewiseRunner(object):
             assert (entry.input_addresses == runtime_input_addresses
                     ), f"{entry.input_addresses} vs\n {runtime_input_addresses}"
 
-        entry.cuda_graph.replay()
+        self._replay(entry.cuda_graph)
 
         return entry.output
+
+    def _replay(self, graph: torch.cuda.CUDAGraph) -> None:
+        # Mode-1 NCCL requires host completion between eager and graph work,
+        # including submissions on the same stream.
+        synchronize = (self._sync_nccl_replay
+                       and not torch.cuda.is_current_stream_capturing())
+        if synchronize:
+            torch.cuda.current_stream().synchronize()
+        graph.replay()
+        if synchronize:
+            torch.cuda.current_stream().synchronize()
 
 
 def piecewise_optimizer(
@@ -300,6 +320,8 @@ def piecewise_optimizer(
     input_num_tokens: Union[int | torch.SymInt],
     capture_num_tokens: Sequence[int],
     max_num_streams: int = 1,
+    *,
+    world_size: int,
 ) -> tuple[GraphModule, int, List[PiecewiseRunner]]:
     graph_pool_handle = torch.cuda.graph_pool_handle()
     graph = gm.graph
@@ -344,6 +366,7 @@ def piecewise_optimizer(
         len(set(node_to_graph_id.values())) - len(exclude_modules_id),
         graph_pool_handle,
         max_num_streams=max_num_streams,
+        world_size=world_size,
     )
 
     interpreter.run(*example_inputs)
