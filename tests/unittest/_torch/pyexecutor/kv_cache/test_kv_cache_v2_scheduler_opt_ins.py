@@ -25,7 +25,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
     _OOP_GATE_MAX_SKIP,
     _StoreLeaseTouch,
 )
-from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -41,6 +41,8 @@ ENV = (
     "TLLM_CTX_REQUEST_CHUNK_CAP",
     "TRTLLM_DISABLE_CTX_FILL",
     "TLLM_STORE_LEASE_TOUCH",
+    "TLLM_CTX_SRPT_MAX_WAIT_PASSES",
+    "TRTLLM_CTX_OOP_RETRY_GATE",
 )
 
 
@@ -124,6 +126,129 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
         assert ids(out.recompute_paused_requests) == [1]
     else:
         mgr.preempt_request.assert_not_called()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("opted_in", [True, False])
+def test_a_failed_prepare_preempts_on_the_first_attempt(monkeypatch, opted_in, chunked):
+    """Without the retry gate, the failed prepare itself frees a started context-only victim and
+    ends the pass, for full and chunked context alike; not opted in, nothing is preempted."""
+    if opted_in:
+        _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    extra = {"ctx_chunk_config": (None, 128)} if chunked else {}
+    sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False, **extra)
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    reqs = [requester, _started(1, 128, context_only=True), make_ctx_request(2, 100)]
+    out = sched.schedule_request(reqs, set())
+
+    assert _victims(mgr) == ([1] if opted_in else [])
+    assert ids(out.recompute_paused_requests) == ([1] if opted_in else [])
+    # A preempting failure stops the pass, so request 2 does not take the freed pages; a chunked
+    # failure that does not preempt skips only the failed request.
+    assert sorted(ids(out.context_requests)) == ([1, 2] if chunked and not opted_in else [])
+
+
+def test_a_failed_prepare_never_reports_a_ledger_shortfall_under_guaranteed_no_evict(monkeypatch):
+    """GUARANTEED_NO_EVICT gives nothing up, and a prepare can fail before the completion ledger
+    admitted the request, so the failure neither preempts nor reports a ledger shortfall."""
+    _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+    )
+    monkeypatch.setattr(sched, "_report_completion_shortfall", report := Mock())
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+
+    assert _victims(mgr) == [] and not report.called
+
+
+@pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
+def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, held):
+    """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
+    retry gate replays the failure without a prepare call, and the replay preempts too, unless
+    completion admission holds the request back, as an attempt would."""
+    if opted_in:
+        _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    mgr.impl.cache_tier_list = [0]  # the gate needs page counts
+    mgr.impl.get_storage_statistics.return_value = [SimpleNamespace(available=0, evictable=0)]
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        ctx_chunk_config=(None, 128),
+        ctx_oop_retry_gate=True,
+    )
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+    reqs = [requester, _started(1, 128, context_only=True)]
+
+    def prepares():
+        return sum(c.args[0] is requester for c in mgr.prepare_context.call_args_list)
+
+    sched.set_transfer_probe(lambda req: True)  # pass 1: the only victim is protected
+    sched.schedule_request(reqs, set())
+    # The failed prepare left a retry entry for the requester; nothing was preempted.
+    assert (_victims(mgr), prepares(), 0 in sched._oop_gate_fail) == ([], 1, True)
+
+    sched.set_transfer_probe(lambda req: False)  # pass 2: same page counts, a victim is free
+    sched._ctx_scheduled_last = frozenset()
+    mgr.completion_admission_blocked.side_effect = lambda req: held and req is requester
+    out = sched.schedule_request(reqs, set())
+    preempts = opted_in and not held
+    assert prepares() == 1  # a replay
+    assert _victims(mgr) == ([1] if preempts else [])
+    # A replay that preempts ends the pass (STOP); otherwise it skips the request.
+    assert ids(out.context_requests) == ([] if preempts else [1])
+    assert (0 in sched._oop_gate_fail) is not preempts
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, 120.0), (30.0, 30.0)])
+def test_srpt_max_wait_seconds_come_from_the_scheduler_config(configured, expected):
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=True,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == expected
+
+
+@pytest.mark.parametrize(
+    ("aging", "configured", "warns"),
+    [(False, 30.0, True), (True, 30.0, False), (False, None, False)],
+)
+def test_an_ignored_srpt_max_wait_is_reported(monkeypatch, aging, configured, warns):
+    warning = Mock()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning", warning
+    )
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=aging,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == (30.0 if aging else 0.0)
+    assert any("context_srpt_max_wait_s" in c.args[0] for c in warning.call_args_list) is warns
 
 
 # ---- context fill and store-aware ranking ----
