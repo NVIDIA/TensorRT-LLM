@@ -8,4 +8,4 @@ SAEnhancerConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_computed_fields,Config,model_fields_set,validate,model_config,model_validate,model_copy,model_post_init,from_orm,model_fields,model_json_schema,model_dump,model_rebuild,model_validate_strings,schema,copy,parse_file,update_forward_refs,model_dump_json,schema_json,model_validate_json,model_extra,model_parametrized_name,parse_obj,construct,dict,model_construct,parse_raw,json
+    :exclude-members: model_dump,json,from_orm,copy,model_construct,parse_raw,validate,model_validate_json,Config,model_config,schema_json,model_copy,model_dump_json,parse_obj,model_extra,model_validate,parse_file,model_json_schema,construct,update_forward_refs,model_validate_strings,model_rebuild,model_fields_set,model_fields,schema,model_computed_fields,model_parametrized_name,dict,model_post_init

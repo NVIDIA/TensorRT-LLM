@@ -53,7 +53,7 @@ docker run --rm -it \
 -p 8000:8000 \
 -v ~/.cache:/root/.cache:rw \
 --name tensorrt_llm \
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc10.dev202701010007 \
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc10.dev202701020007 \
 /bin/bash
 ```
 

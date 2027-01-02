@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701020007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701020007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -846,6 +846,18 @@ of available MTP layers. For linear drafting (<code class="docutils literal notr
 in MTP-Eagle. Dynamic-tree drafting (<code class="docutils literal notranslate"><span class="pre">use_dynamic_tree=True</span></code>) requires an explicit
 <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> and a positive <code class="docutils literal notranslate"><span class="pre">dynamic_tree_max_topK</span></code>; it has no omitted-length
 default.</p>
+<p>By default, MTP-Eagle skips unused MLP rows on the first linear draft step for eligible batches with context requests.
+This applies to Qwen3-Next and the dense and MoE variants of Qwen3.5, including their multimodal models.
+For example, <code class="docutils literal notranslate"><span class="pre">max_draft_len=3</span></code> lets MTP-Eagle reuse one layer for three draft steps.
+Attention still writes the KV cache for every input row.
+The MLP processes the last prompt row of each context request and the last accepted row of each generation request.
+The layer returns one row per request to the LM head and the next draft step.</p>
+<p>Use BF16 hidden states. Set tensor, context and pipeline parallelism to one.
+Leave attention data parallelism, guided decoding and the suffix automaton off.
+You can leave decode CUDA graphs enabled. They do not capture the context draft step.</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=INFO</span></code> before startup.
+Look for <code class="docutils literal notranslate"><span class="pre">Draft</span> <span class="pre">step</span> <span class="pre">0</span> <span class="pre">picks</span></code> to check the row count and whether the epilogue ran.
+See <a class="reference internal" href="#draft-layer-row-picking">Draft layer row picking</a> for the opt-out switch.</p>
 <p>MTP can be combined with the <a class="reference internal" href="#suffix-automaton-sa-enhancement">Suffix Automaton enhancement</a> for improved acceptance rates on repetitive content. See the SA section below for details.</p>
 </section>
 <section id="pard">
@@ -1400,17 +1412,22 @@ serving workload before enabling wave simulation.</p>
 </section>
 <section id="draft-layer-row-picking">
 <h3>Draft layer row picking<a class="headerlink" href="#draft-layer-row-picking" title="Link to this heading">#</a></h3>
-<p>On the first draft step of MTP-Eagle and single-layer EAGLE 3 one-model
-drafting, and on every MTP layer of vanilla MTP, a draft layer that supports it
-runs its attention on every input row (writing the draft KV cache of each) but
-the rest of the layer (norms, MLP or MoE) only on the one row per request the
-drafter reads: the last prompt row of a context request, the last accepted row
-of a generation request. Vanilla MTP does not pick rows under attention data
-parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
-<code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1</span></code> turns this off. The picked rows
-are numerically equivalent to the full layer’s but not bitwise identical for
-MoE draft layers, whose kernels may round differently at another row count, so
-an occasional draft token can differ.</p>
+<p>Draft layers that support <code class="docutils literal notranslate"><span class="pre">pick_rows</span></code> write the draft KV cache for every input
+row. After attention, they process the last prompt row of each context request
+and the last accepted row of each generation request. This applies to the first draft step of
+MTP-Eagle and single-layer EAGLE 3 one-model drafting, and to each layer of
+vanilla MTP. Vanilla MTP skips <code class="docutils literal notranslate"><span class="pre">pick_rows</span></code> under attention data parallelism.
+MTP-Eagle skips <code class="docutils literal notranslate"><span class="pre">pick_rows</span></code> with the step-0 epilogue unless the layer supports compact output in that path.</p>
+<p>For eligible batches with context requests, <a class="reference internal" href="#mtp">Qwen3Next-based MTP-Eagle</a> can use
+<code class="docutils literal notranslate"><span class="pre">pick_rows</span></code> with or without the step-0 epilogue.
+The draft loop uses the original row indices for position IDs, including in the step-0 epilogue.</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1</span></code> before model creation to disable
+<code class="docutils literal notranslate"><span class="pre">pick_rows</span></code>, including Qwen context row selection.
+The switch also accepts <code class="docutils literal notranslate"><span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">yes</span></code> and <code class="docutils literal notranslate"><span class="pre">on</span></code>.
+An unset or empty value, <code class="docutils literal notranslate"><span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">no</span></code> or <code class="docutils literal notranslate"><span class="pre">off</span></code> permits row selection.
+The parser ignores case and surrounding whitespace. Other values raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>.
+The switch leaves generation-only <code class="docutils literal notranslate"><span class="pre">kept_rows</span></code> unchanged. Dense MLP and MoE kernels can round
+differently when the row count changes. This can change draft tokens.</p>
 </section>
 <section id="native-host-loop-acceleration-opt-in">
 <h3>Native host loop acceleration (opt-in)<a class="headerlink" href="#native-host-loop-acceleration-opt-in" title="Link to this heading">#</a></h3>
@@ -1614,9 +1631,9 @@ draft tokens, including non-speculative models).</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on January 01, 2027.</p>
+  <p>Last updated on January 02, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/700486b">700486b</a>.</p>
   
 </div></div>
       
