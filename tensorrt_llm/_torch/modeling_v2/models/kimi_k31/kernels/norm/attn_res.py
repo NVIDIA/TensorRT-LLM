@@ -331,12 +331,12 @@ def _lds_f32(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def _bar_sync(barrier_id: int, num_threads: int, *, loc=None, ip=None):
-    _asm_se(None, [], f"bar.sync {barrier_id}, {num_threads};", "", loc=loc, ip=ip)
+    _asm_se(None, [], f"barrier.cta.sync {barrier_id}, {num_threads};", "", loc=loc, ip=ip)
 
 
 @dsl_user_op
 def _bar_arrive(barrier_id: int, num_threads: int, *, loc=None, ip=None):
-    _asm_se(None, [], f"bar.arrive {barrier_id}, {num_threads};", "", loc=loc, ip=ip)
+    _asm_se(None, [], f"barrier.cta.arrive {barrier_id}, {num_threads};", "", loc=loc, ip=ip)
 
 
 @dsl_user_op

@@ -23,14 +23,14 @@ dominates the step.
 This library splits a generation step into two parts and merges them by log-sum-exp. Rows whose
 block tables start with identical pages form a group; the group's common full pages are read once
 for all of its queries (``Fa4Prefix``, no mask: every shared token precedes every query), and
-every row attends its own remaining pages (``Fa4Tail``, causal); both run through FlashAttention-4
-(SM90, SM100) or through Triton (``TritonPrefix`` and ``TritonTail``, any bf16 tensor-core GPU). The step's K/V is
-written into the row's own pages at ``kv_len - q_len + j``, exactly as the regular kernel does, so
+every row attends its own remaining pages (``Fa4Tail``, causal). Both parts use FlashAttention-4
+(SM90, SM100, SM103) or Triton (``TritonPrefix`` and ``TritonTail``, any bf16 tensor-core GPU).
+The step writes K/V into the row's own pages at ``kv_len - q_len + j``, as the regular kernel does, so
 the two paths are interchangeable step by step. Kernels: ``shared_prefix_fa4``,
 ``shared_prefix_triton``.
 
 Scope: generation-only batches with a linear draft (``q_len = 1 + K`` tokens per row, ``q_len >=
-MIN_Q_LEN``) of a dense GQA/MHA model on SM90 and SM100 (FlashAttention-4) or SM80 and newer
+MIN_Q_LEN``) of a dense GQA/MHA model on SM90, SM100 and SM103 (FlashAttention-4) or SM80 and newer
 (Triton, validated on SM120), bf16 paged KV cache of KV cache manager V2, no sliding window,
 sinks, custom masks, beam search or tree drafts. Every other batch is declined and
 the regular kernel runs. The draft layers run on the same metadata with the draft KV manager
@@ -137,8 +137,8 @@ every group, a very large value none."""
 def _kernel_backend(head_dim: int, dtype: torch.dtype, device) -> Optional[str]:
     """The kernel backend of this GPU and attention shape, or None when none can run.
 
-    FlashAttention-4 (SM90 and SM100) where it runs; otherwise Triton paged attention (any GPU with
-    bf16 tensor cores; split-KV for the shared prefix only)."""
+    Use FlashAttention-4 on SM90, SM100 and SM103 when available. Otherwise use Triton paged
+    attention on GPUs with bf16 tensor cores. Triton splits KV for the shared prefix only."""
     if fa4_supported(head_dim, dtype, device):
         return "fa4"
     if triton_supported(head_dim, dtype, device):

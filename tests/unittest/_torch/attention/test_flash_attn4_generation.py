@@ -28,7 +28,7 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
     pytest.mark.skipif(
         not fa4_arch_supported() or fa4_forward() is None,
-        reason="FlashAttention-4 generation path needs SM90 or SM100",
+        reason="needs FlashAttention-4 generation support on this GPU",
     ),
 ]
 

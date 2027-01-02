@@ -43,6 +43,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_wait
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
 from ..layers.kernels.dense_blockscaled_gemm_weight_first import (
@@ -1275,10 +1276,7 @@ class Sm100QkvProducerFoldGemmKernel(Sm100BlockScaledPersistentDenseGemmWeightFi
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            prims.barrier_cta_sync(self.tmem_ptr_sync_bar_id, thread_count=tmem_ptr_read_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator/SFA/SFB tensor
@@ -1512,10 +1510,7 @@ class Sm100QkvProducerFoldGemmKernel(Sm100BlockScaledPersistentDenseGemmWeightFi
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            prims.barrier_cta_sync(self.tmem_ptr_sync_bar_id, thread_count=tmem_ptr_read_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1603,13 +1598,9 @@ class Sm100QkvProducerFoldGemmKernel(Sm100BlockScaledPersistentDenseGemmWeightFi
                     Float32(1.0), ld_global_nc_bf16_as_f32(w_addr + Int64(epi_tidx) * 2)
                 )
                 # Every thread is done with the previous tile's weight.
-                cute.arch.barrier(
-                    barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
-                )
+                prims.barrier_cta_sync(self.epilog_sync_bar_id, thread_count=epilog_threads)
                 st_shared_f32(w_smem + epi_tidx * 4, w_plus)
-                cute.arch.barrier(
-                    barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
-                )
+                prims.barrier_cta_sync(self.epilog_sync_bar_id, thread_count=epilog_threads)
 
                 #
                 # Wait for accumulator buffer full, then the row's fp32 accumulators (rounded to BF16 below as the
@@ -1714,7 +1705,7 @@ class Sm100QkvProducerFoldGemmKernel(Sm100BlockScaledPersistentDenseGemmWeightFi
             #
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=use_2cta_instrs)
-            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+            prims.barrier_cta_sync(self.epilog_sync_bar_id, thread_count=epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 if use_2cta_instrs:
                     cute.arch.mbarrier_arrive(tmem_dealloc_mbar_ptr, cta_rank_in_cluster ^ 1)
