@@ -289,6 +289,14 @@ def derive_indexer_k_cache_layer_mask(
     ]
 
 
+def _resident_slots(slots: torch.Tensor, counts: list[int], limit: int) -> torch.Tensor:
+    """Keep the logical positions of holes and exclude stale slots past each request's end."""
+    width = slots.shape[1]
+    slots = slots.to(torch.int32)
+    owned = torch.arange(width, device="cpu") < torch.tensor(counts, device="cpu")[:, None]
+    return torch.where(owned & (slots >= 0) & (slots < limit), slots, -1)
+
+
 class DSACacheManager(KVCacheManager):
     """KV cache manager for DSA with additional indexer K-cache pools."""
 
@@ -383,7 +391,13 @@ class DSACacheManager(KVCacheManager):
             indexer_k_cache_layer_mask=indexer_k_cache_layer_mask,
             **kwargs,
         )
+        self._owned_block_counts: Optional[list[int]] = None
         self.num_blocks = self.blocks_in_primary_pool
+        self.is_mtp_target = (
+            not self.is_draft
+            and spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_vanilla()
+        )
         # V1 stores one INDEX_KEY page per physical pool slot.
         self.indexer_k_cache_page_scale = 1
 
@@ -422,6 +436,19 @@ class DSACacheManager(KVCacheManager):
         )
         return pool.view(self.num_blocks, block_size, 1, per_token_size)
 
+    def _fill_host_block_offsets(
+        self, request_ids: List[int], beam_width: int, num_context: int
+    ) -> None:
+        if self.max_draft_len and beam_width == 1:
+            # For one primary pool and beam, the native copy returns the exact owned width.
+            self._owned_block_counts = [
+                self.impl.copy_block_offsets(self.host_kv_cache_block_offsets, row, rid)
+                for row, rid in enumerate(request_ids)
+            ]
+        else:
+            self._owned_block_counts = None
+            super()._fill_host_block_offsets(request_ids, beam_width, num_context)
+
     def get_pool_block_indices(
         self,
         num_seqs: int,
@@ -429,12 +456,22 @@ class DSACacheManager(KVCacheManager):
         request_ids: Optional[List[int]] = None,
         num_contexts: int = 0,
         beam_width: int = 1,
+        max_blocks: Optional[int] = None,
     ) -> torch.Tensor:
         """Decode V1 block offsets into physical memory-pool block indices."""
-        del request_ids, num_contexts, beam_width
-        encoded = self.host_kv_cache_block_offsets[0, :num_seqs, 0, :]
-        max_pool_idx = self.blocks_in_primary_pool - 1
-        return (encoded // self.num_local_layers).clamp(min=0, max=max_pool_idx).to(torch.int32)
+        del num_contexts
+        encoded = self.host_kv_cache_block_offsets[0, :num_seqs, 0, :max_blocks]
+        slots = encoded // self.num_local_layers
+        if self.max_draft_len and request_ids and beam_width == 1:
+            counts = self._owned_block_counts
+            if counts is None:
+                # Standalone callers can supply a host table without a preceding batch copy.
+                rows = self.get_batch_cache_indices(
+                    request_ids, window_size=self.max_attention_window_vec[0]
+                )
+                counts = [len(row) for row in rows]
+            return _resident_slots(slots, counts, self.blocks_in_primary_pool)
+        return slots.clamp(min=0, max=self.blocks_in_primary_pool - 1).to(torch.int32)
 
     def get_batch_indexer_k_cache_indices(self, request_ids: List[int]) -> List[List[int]]:
         """
@@ -716,6 +753,11 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         ):
             raise ValueError("DSA requires a uniform shared INDEX_KEY page mapping across layers")
         self.num_blocks = self.blocks_in_primary_pool
+        self.is_mtp_target = (
+            not self.is_draft
+            and spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_vanilla()
+        )
         self.indexer_k_cache_pool_per_layer = [
             self._get_indexer_k_cache_pool_data(local_layer_idx) if has_indexer else None
             for local_layer_idx, has_indexer in enumerate(local_indexer_mask)
@@ -813,6 +855,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         request_ids: Optional[List[int]] = None,
         num_contexts: int = 0,
         beam_width: int = 1,
+        max_blocks: Optional[int] = None,
     ) -> torch.Tensor:
         """Read V2 stable slots in current-batch order as physical block IDs."""
         if request_ids is None:
@@ -821,7 +864,10 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             raise ValueError(f"Expected {num_seqs} request IDs, got {len(request_ids)}")
         copy_idx = self.index_mapper.get_copy_index(list(request_ids), num_contexts, beam_width)
         copy_idx = copy_idx.to(device="cpu", dtype=torch.long)
-        block_indices = self.host_kv_cache_block_offsets[0, copy_idx, 0, :]
+        block_indices = self.host_kv_cache_block_offsets[0, copy_idx, 0, :max_blocks]
+        if self.max_draft_len and request_ids and beam_width == 1:
+            counts = [self.kv_cache_map[rid].num_blocks for rid in request_ids]
+            return _resident_slots(block_indices, counts, self.num_blocks)
         return block_indices.clamp(min=0, max=self.num_blocks - 1).to(torch.int32)
 
     def get_unique_primary_pool(self) -> torch.Tensor:

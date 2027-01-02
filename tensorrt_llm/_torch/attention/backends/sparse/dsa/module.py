@@ -21,6 +21,7 @@ from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
+from . import floodgate
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -138,6 +139,10 @@ def forward_generation_sparse_attn(
     latent_cache: Optional[torch.Tensor] = None,
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
 ) -> torch.Tensor:
+    if floodgate.applies(self, attn_metadata, q, indexer_intermediates):
+        return floodgate.forward_generation(
+            self, q, attn_metadata, output, latent_cache, indexer_intermediates
+        )
     if get_sm_version() >= 100:
         return self.forward_absorption_generation(
             q,
@@ -635,6 +640,7 @@ class DSAHooks(MLASparseHooks):
 
     def initialize(self, mla: MLA) -> None:
         initialize_sparse_attn(mla, self.short_seq_mha_threshold)
+        floodgate.register_layer(mla)
         self.need_dense_mha = (
             self.need_dense_mha and mla.mapping.cp_size == 1 and mla.mqa.support_fused_rope()
         )
