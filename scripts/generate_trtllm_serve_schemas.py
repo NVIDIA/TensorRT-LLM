@@ -474,17 +474,21 @@ def _cross_field_rules(definitions: dict) -> None:
             when(_is_set_to("exclusive_pool", {"const": True}), chain),
         ]
     )
-    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    # StoreHostDonorConfig._check_lends_something() (incl. ssd_tier needs nvlink) and
+    # _check_numa_nodes().
     donor = definitions["StoreHostDonorConfig"]
+    late_auto, late_measured = (
+        _is_set_to(name, {"type": "object"}) for name in ("late_auto", "late_measured")
+    )
+    auto = _is_set_to("late_size_per_node", {"const": "auto"})
     donor.setdefault("allOf", []).extend(
         [
+            when(auto, {"oneOf": [late_auto, late_measured]}),
+            when(late_auto, auto),
+            when(late_measured, auto),
             when(
-                _is_set_to("late_size_per_node", {"const": "auto"}),
-                _is_set_to("late_auto", {"type": "object"}),
-            ),
-            when(
-                _is_set_to("late_auto", {"type": "object"}),
-                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("ssd_tier", {"type": "object"}),
+                _is_set_to("protocol", {"const": "nvlink"}),
             ),
         ]
     )
@@ -509,6 +513,13 @@ def _cross_field_rules(definitions: dict) -> None:
             "granularity": 1,
             "job_memory_limit": 1,
         },
+        "StoreHostDonorLateMeasuredConfig": {
+            "buffer_per_gpu": 0,
+            "head_buffer_per_gpu": 0,
+            "budget_per_gpu": 1,
+            "max_lent_per_node": 0,
+        },
+        "StoreHostDonorSsdTierConfig": {"node_capacity": 1, "dram_per_node": 1},
     }
     for model, fields in size_minima.items():
         for name, minimum in fields.items():
@@ -550,11 +561,11 @@ def _cross_field_rules(definitions: dict) -> None:
             ]
         }
     )
-    # StoreHostDonorLateAutoConfig._check_head_hosts().
-    late_auto = definitions["StoreHostDonorLateAutoConfig"]
-    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
-        if branch.get("type") == "array":
-            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
+    # _check_head_hosts() of both late sizing models.
+    for model in ("StoreHostDonorLateAutoConfig", "StoreHostDonorLateMeasuredConfig"):
+        for branch in definitions[model]["properties"]["head_hosts"]["anyOf"]:
+            if branch.get("type") == "array":
+                branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(

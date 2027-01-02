@@ -78,7 +78,7 @@ NVLink with EGM segments that the store host donor provides (see
 `MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
 EGM and the KV pool by NVLink copy, with no registration and no staging. Each
 load groups its copies by source segment, an asynchronous load of at least
-`EGM_LOAD_STREAMS` x `FANOUT_MIN_PAGES` pages is spread over that many copy
+`egm_load_streams` x `FANOUT_MIN_PAGES` pages is spread over that many copy
 threads, saves keep the store's placement, and the executor loop is asked to
 leave the legacy default stream.
 """
@@ -169,13 +169,33 @@ SAVE_DRAIN_TIMEOUT = 30.0
 
 # These per-key results from `batch_get_into_multi_buffers` guarantee that
 # no transfer can still write the destination. Mooncake reports a missing
-# object or invalid replica before it submits a transfer. It reports an
-# expired read lease before submission or after the transfer completes.
-# In the latter case the bytes may be stale, so recompute the page.
-_INVALID_REPLICA = -702
+# object, an invalid replica, and the replica lookup's REPLICA_IS_NOT_READY,
+# REPLICA_NOT_FOUND and REPLICA_IS_GONE before it submits a transfer. It
+# reports an expired read lease before submission or after the transfer
+# completes. In the latter case the bytes may be stale, so recompute the page.
 _OBJECT_NOT_FOUND = -704
+_INVALID_REPLICA = -702
+_REPLICA_IS_NOT_READY = -703
 _LEASE_EXPIRED = -707
-_QUIESCENT_GET_FAILURES = frozenset({_OBJECT_NOT_FOUND, _INVALID_REPLICA, _LEASE_EXPIRED})
+_REPLICA_NOT_FOUND = -710
+_REPLICA_IS_GONE = -712
+#: BUFFER_OVERFLOW: an SSD-tier owner had no free staging buffer to read the
+#: page into, so it refused the page before it submitted a transfer.
+_OWNER_STAGING_FULL = -10
+_QUIESCENT_GET_FAILURES = frozenset(
+    {
+        _OBJECT_NOT_FOUND,
+        _INVALID_REPLICA,
+        _REPLICA_IS_NOT_READY,
+        _LEASE_EXPIRED,
+        _REPLICA_NOT_FOUND,
+        _REPLICA_IS_GONE,
+        _OWNER_STAGING_FULL,
+    }
+)
+#: Pauses before each new read of the pages an owner refused for full staging.
+#: The pages still refused after the last one are clean misses.
+OWNER_STAGING_RETRY_DELAYS_S = (0.02, 0.05, 0.1, 0.2)
 
 #: One parked request's load, as the load threads take it off their queue: the
 #: request id, its page transfers, when it was queued, and the allocation fence
@@ -263,10 +283,6 @@ def _batched(items: Sequence, size: int):
         yield items[start : start + size]
 
 
-#: Copy threads one asynchronous EGM load is spread over: Mooncake issues a
-#: caller's NVLink copies on that thread's own stream, and one stream does not
-#: reach the link's bandwidth.
-EGM_LOAD_STREAMS = 2
 #: Fewest pages a load range gets when one load is split over several streams.
 #: Smaller loads stay on one stream, where the extra handoffs cost more than
 #: the parallel reads save.
@@ -1504,6 +1520,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Arm the EGM path: copies go straight into the KV pages, grouped by
         segment, with nothing registered and nothing staged."""
         self._egm_direct = True
+        if self._config.egm_direct_batch is not None:
+            self._async_batch_size = self._config.egm_direct_batch
 
     def _warn_raised_to_one_page(
         self, labels: List[str], budget: int, page_bytes: int, *, split: bool = False
@@ -1966,18 +1984,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 _wait_event(self._load_half_ready[which])
                 keys = [batch.keys[offset] for offset in wanted]
                 sizes = [batch.sizes[offset] for offset in wanted]
-                store_calls += 1
                 try:
-                    results = self._store.batch_get_into_multi_buffers(
-                        keys,
-                        [[host_base + batch.addresses[offset]] for offset in wanted],
-                        [[size] for size in sizes],
+                    results, calls = self._get_with_staging_retry(
+                        (
+                            keys,
+                            [[host_base + batch.addresses[offset]] for offset in wanted],
+                            [[size] for size in sizes],
+                        )
                     )
                 except BaseException:
                     # Whether the store submitted a transfer before raising is
                     # unknown, so it may still write into this half.
                     self._mark_unsettled_write()
                     raise
+                store_calls += calls
                 if len(results) != len(keys):
                     # Which pages landed is unknowable, so none of them counts.
                     self._mark_unsettled_write()
@@ -2143,12 +2163,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 get_args += (True,)
             with _timed_phase(phases, "get"):
                 try:
-                    results = self._store.batch_get_into_multi_buffers(*get_args)
+                    results, calls = self._get_with_staging_retry(get_args)
                 except BaseException:
                     # A raise gives no result that rules out an in-flight write.
                     self._mark_unsettled_write()
                     raise
-            store_calls += 1
+            store_calls += calls
             quiescent = len(results) == len(batch_keys)
             if not quiescent:
                 # Which pages landed is unknowable, so none of them counts.
@@ -2211,6 +2231,51 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     raise
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
+    def _get_with_staging_retry(self, get_args: tuple) -> Tuple[List[Any], int]:
+        """One store get, then new reads of the pages refused for full owner staging.
+
+        An SSD-tier owner refuses a page with `_OWNER_STAGING_FULL` before it
+        submits a transfer, and it refuses every page of a get at once when they
+        do not fit its staging together. Such pages are read again after each
+        pause of `OWNER_STAGING_RETRY_DELAYS_S`, in gets of half the previous
+        size or of the pages still refused, the last one page by page, so a load
+        whose pages each fit an idle owner completes. Pages that are still refused stay refused, which is a
+        clean miss. Returns the results and the store calls made.
+        """
+        keys, addresses, sizes, *flags = get_args
+        results, calls = list(self._store.batch_get_into_multi_buffers(*get_args)), 1
+        if len(results) != len(keys):
+            return results, calls
+        chunk = len(keys)
+        for attempt, delay in enumerate(OWNER_STAGING_RETRY_DELAYS_S, 1):
+            redo = [i for i, result in enumerate(results) if result == _OWNER_STAGING_FULL]
+            if not redo:
+                return results, calls
+            time.sleep(delay)
+            last = attempt == len(OWNER_STAGING_RETRY_DELAYS_S)
+            chunk = 1 if last else max(1, (min(chunk, len(redo)) + 1) // 2)
+            for start in range(0, len(redo), chunk):
+                part = redo[start : start + chunk]
+                calls += 1
+                again = self._store.batch_get_into_multi_buffers(
+                    [keys[i] for i in part],
+                    [addresses[i] for i in part],
+                    [sizes[i] for i in part],
+                    *flags,
+                )
+                if len(again) != len(part):
+                    # Which pages landed is unknowable, so none of them counts.
+                    return [-1] * len(keys), calls
+                for i, result in zip(part, again):
+                    results[i] = result
+        refused = results.count(_OWNER_STAGING_FULL)
+        if refused:
+            logger.warning(
+                f"mooncake-store: {refused} page(s) still refused for full owner staging "
+                f"after {len(OWNER_STAGING_RETRY_DELAYS_S)} retries; they are recomputed"
+            )
+        return results, calls
+
     def _fanout_load_pages(
         self,
         keys: List[str],
@@ -2227,7 +2292,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         before this reports or raises: a range that raised must not hide
         another one still writing KV pages.
         """
-        ranges = list(_fanout_ranges(len(keys), EGM_LOAD_STREAMS))
+        ranges = list(_fanout_ranges(len(keys), self._config.egm_load_streams))
         results: List[Any] = [None] * len(ranges)
 
         def run(slot: int) -> None:

@@ -3914,6 +3914,21 @@ class MooncakeStoreConfig(StrictBaseModel):
         description="Background load threads per rank when async_load is "
         "set. Each has its own CUDA stream and, under stage_through_host, an "
         "equal share of staging_buffer_bytes.")
+    egm_load_streams: PositiveInt = Field(
+        2,
+        telemetry=False,
+        status="prototype",
+        description="Copy threads that one asynchronous load spreads its "
+        "pages over on an NVLink pool (protocol: nvlink), whose pages are EGM. "
+        "Each thread copies on its own stream. 1 keeps a load on one stream. "
+        "Ignored without EGM or async_load.")
+    egm_direct_batch: Optional[PositiveInt] = Field(
+        None,
+        telemetry=False,
+        status="prototype",
+        description="Page keys per store call on the asynchronous load "
+        "threads when the pool runs over EGM. None uses transfer_batch_size. "
+        "Ignored without EGM or async_load.")
     soft_pin_ttl_ms: Optional[PositiveInt] = Field(
         None,
         telemetry=False,
@@ -4278,6 +4293,119 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
         return hosts
 
 
+class StoreHostDonorLateMeasuredConfig(StrictBaseModel):
+    """Size the late donation from measured host memory.
+
+    After warmup, and on a context server after its first request, a
+    background pass lends ``budget - usage - buffer`` every few minutes. The
+    budget per GPU in use is ``min(MemTotal / GPUs on the node, cgroup
+    memory.max / GPUs in use)``. The usage is the memory that reclaim cannot
+    free. No pass lends while the usage slope to the job's end would use up
+    the buffer. Lent memory is not taken back.
+    """
+    buffer_per_gpu: Union[StrictInt, str] = Field(
+        "36GiB",
+        status="prototype",
+        telemetry=False,
+        description="Host memory per GPU in use that is kept free and never "
+        "lent, also for the growth still to come.")
+    head_buffer_per_gpu: Union[StrictInt, str] = Field(
+        "64GiB",
+        status="prototype",
+        telemetry=False,
+        description="The same on the head node, which also runs the "
+        "frontend and the pool master.")
+    budget_per_gpu: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Optional cap on the host memory budget per GPU in use.")
+    max_lent_per_node: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Optional cap on what all measured donors of this job on "
+        "a node lend together.")
+    head_hosts: Optional[List[str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Host names that count as head nodes. Default: the node "
+        "the pool master runs on. A node whose role cannot be determined "
+        "counts as a head node.")
+
+    @field_validator("buffer_per_gpu",
+                     "head_buffer_per_gpu",
+                     "budget_per_gpu",
+                     "max_lent_per_node",
+                     mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        if value is None:
+            return value
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.late_measured.{info.field_name}: {exc}")
+        if parsed < 0 or (parsed == 0 and info.field_name == "budget_per_gpu"):
+            raise ValueError(
+                f"store_host_donor.late_measured.{info.field_name}: {value!r} "
+                "is out of range")
+        return value
+
+    @field_validator("head_hosts", mode="after")
+    @classmethod
+    def _check_head_hosts(cls, value):
+        if value is None:
+            return value
+        hosts = [host.strip() for host in value]
+        if not hosts or not all(hosts):
+            raise ValueError("store_host_donor.late_measured.head_hosts must "
+                             f"be a nonempty list of names, got {value}")
+        return hosts
+
+
+class StoreHostDonorSsdTierConfig(StrictBaseModel):
+    """An SSD tier for every EGM segment this server lends.
+
+    Each EGM owner gets a part of the node's SSD capacity in proportion to its
+    segment's share of dram_per_node, under a directory in root. Needs
+    protocol 'nvlink' (EGM) and a Mooncake build with SSD offload.
+    """
+    root: str = Field(
+        status="prototype",
+        telemetry=False,
+        description="Node-local directory the SSD tiers are created in. It "
+        "must exist on every node.")
+    node_capacity: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="SSD bytes all owners on a node may use together.")
+    dram_per_node: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="EGM bytes all owners on a node lend together, which "
+        "node_capacity is split over.")
+
+    @field_validator("node_capacity", "dram_per_node", mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.ssd_tier.{info.field_name}: {exc}")
+        if parsed <= 0:
+            raise ValueError(
+                f"store_host_donor.ssd_tier.{info.field_name} must be > 0")
+        return value
+
+
 class StoreHostDonorConfig(StrictBaseModel):
     """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
@@ -4341,7 +4469,8 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="Host bytes per node, for this server's ranks on it, "
         "registered after this server's ranks finished warmup and CUDA graph "
         "capture; other servers on the node may still be starting. 'auto' "
-        "sizes it per GPU from the late_auto budget.")
+        "sizes it per GPU from the late_auto budget, or from measured memory "
+        "with late_measured.")
     numa_nodes: Optional[List[NonNegativeInt]] = Field(
         None,
         status="prototype",
@@ -4380,6 +4509,17 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Budget the late size is computed from when "
         "late_size_per_node is 'auto'.")
+    late_measured: Optional[StoreHostDonorLateMeasuredConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Lend from measured host memory when late_size_per_node "
+        "is 'auto'; an alternative to late_auto.")
+    ssd_tier: Optional[StoreHostDonorSsdTierConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Give every EGM segment this server lends an SSD tier.")
     hbm_lend_size_per_gpu: Union[StrictInt, str] = Field(
         0,
         status="prototype",
@@ -4435,11 +4575,16 @@ class StoreHostDonorConfig(StrictBaseModel):
     def _check_lends_something(self) -> "StoreHostDonorConfig":
         from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
             parse_size
-        auto = self.late_size_per_node == "auto"
-        if auto != (self.late_auto is not None):
+        if self.ssd_tier is not None and self.protocol != "nvlink":
             raise ValueError(
-                "store_host_donor: late_size_per_node 'auto' and late_auto go "
-                "together; set both or neither.")
+                "store_host_donor.ssd_tier gives EGM owners an SSD tier and "
+                "needs protocol 'nvlink'.")
+        auto = self.late_size_per_node == "auto"
+        sizers = (self.late_auto is not None) + (self.late_measured is not None)
+        if sizers != (1 if auto else 0):
+            raise ValueError(
+                "store_host_donor: late_size_per_node 'auto' takes exactly one "
+                "of late_auto and late_measured; a fixed size takes neither.")
         if auto:
             return self
         if (parse_size(self.startup_size_per_node, strict_units=True) == 0
@@ -6778,6 +6923,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
+
+    context_srpt_max_wait_s: Optional[_PositiveFiniteFloat] = Field(
+        default=None,
+        status="prototype",
+        description="With shortest-uncached-first aging on and ranks that "
+        "schedule their own requests (attention DP), the seconds a context "
+        "request waits before it goes ahead of the shortest-first order. None "
+        "uses 120 s. KV cache manager V2 scheduler only; ignored otherwise.")
 
     context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
         default=None,
@@ -10392,9 +10545,10 @@ class TorchLlmArgs(BaseLlmArgs):
         "request finishes in a skipped iteration; with attention DP, what is "
         "left after the last record of a busy period is reported when the "
         "executor resumes. All other fields describe only the sampled "
-        "iteration, except gpuMemUsage, which is refreshed at most once every "
-        "2 seconds (so it can lag by up to 2 seconds and miss brief memory "
-        "spikes that start and end between reads, even when N = 1). "
+        "iteration, except gpuMemUsage, which by default is refreshed at most "
+        "once every 2 seconds (so it can lag by up to 2 seconds and miss brief "
+        "memory spikes that start and end between reads, even when N = 1; see "
+        "iter_perf_stats_gpu_mem_refresh_iters). "
         "Prometheus counters built from sampled fields (e.g. speculative "
         "decoding draft and accepted token totals) reach only about 1/N of the "
         "true totals, and gauges such as KV cache utilization refresh every N "
@@ -10403,6 +10557,28 @@ class TorchLlmArgs(BaseLlmArgs):
         "iteration log likewise prints only on every Nth iteration, and a "
         "printed line's num_fetched counts the requests fetched since the "
         "previous line.",
+        status="prototype")
+
+    iter_perf_stats_gpu_mem_refresh_iters: int = Field(
+        default=0,
+        ge=-1,
+        description=
+        "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads "
+        "the device at most once every 2 seconds. N > 0 reads it on the "
+        "iterations that are a multiple of N, so that attention-DP ranks read "
+        "it on the same iteration; use a multiple of iter_perf_stats_interval. "
+        "-1 never reads it and reports 0.",
+        status="prototype")
+
+    wait_device_before_request_release: bool = Field(
+        default=False,
+        description=
+        "Under the overlap scheduler without attention DP, wait for the device "
+        "before a finished request's KV cache, sampler and drafter state are "
+        "freed, because the next step may still be running on the GPU. Turn it "
+        "on when a tensor-parallel rank stalls in an all-reduce after requests "
+        "finish. It costs one device synchronization per finished request; the "
+        "tokens are unchanged.",
         status="prototype")
 
     print_iter_log: bool = Field(

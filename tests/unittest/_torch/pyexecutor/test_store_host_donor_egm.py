@@ -104,7 +104,8 @@ class Driver:
                 driver.stores.append(self)
 
             def setup(self, config):
-                """setup(config) -> int; keys include enable_egm_store_pool and egm_numa_nodes."""
+                """setup(config) -> int; keys include enable_egm_store_pool, egm_numa_nodes and
+                ssd_egm_capacity_bytes."""
                 self.config = config
                 return driver.allocate(
                     int(config["egm_numa_nodes"]), int(config["global_segment_size"])
@@ -260,6 +261,151 @@ def test_each_share_is_its_own_egm_client_rounded_to_a_gib(logs):
     assert donor.close() and all(store.closed for store in driver.stores)
 
 
+def test_measured_lend_counts_each_egm_segment(tmp_path):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor(
+        shd.plan_shares(0, 0, [0, 1], 0, 4), node, measured=shd.MeasuredAuto(), probes=probes
+    )
+    segments = []
+    donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
+    assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 0  # no socket room: no setup
+    assert "memory is unreadable" in segments[0]["failures"][0]["error"]
+    assert not donor._registrations
+    donor._meminfo, segments = meminfo, []
+    assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
+    assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
+    assert donor._auto_lend_egm_locked(0, 3 * GIB, segments) == 3 * GIB
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert donor._auto_lent == unit["lent"] == 13 * GIB and unit["weight"] == 2
+
+
+@pytest.fixture
+def ssd_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(shd.shutil, "disk_usage", lambda path: SimpleNamespace(free=10**15))
+    monkeypatch.setenv(shd.SSD_STAGING_ENV, str(4 * GIB))
+    return shd.SsdTier(root=str(tmp_path), node_capacity=6400 * GIB, dram_per_node=800 * GIB)
+
+
+def test_ssd_tier_is_reserved_per_owner_in_proportion_to_its_segment(ssd_root, logs):
+    node = Node(numa_free=105 * GIB)
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    # The 4 GiB staging buffer is checked with the segment: 100 + 4 GiB plus
+    # the 1 GiB headroom fits the socket, 101 + 4 GiB does not, and the late
+    # sizing asks for the largest segment the room check accepts.
+    assert donor._egm_room(0, auto=False) == 100 * GIB
+    with pytest.raises(shd._NoRoom):
+        donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 101 * GIB))
+    donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 100 * GIB))
+    config = driver.stores[-1].config
+    assert config["enable_ssd_offload"] == "true"
+    assert config["ssd_egm_capacity_bytes"] == str(800 * GIB)  # 6400 x 100 / 800
+    ledger = ssd_root.root + "/" + shd.SSD_LEDGER_NAME
+    assert open(ledger).read().split()[0] == str(800 * GIB)
+    assert config["ssd_offload_path"].startswith(ssd_root.root)
+
+
+def test_owner_without_ssd_room_fails_startup_and_skips_a_late_lend(ssd_root, logs):
+    with open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}", "w") as ledger:
+        ledger.write(f"{6396 * GIB} earlier\n")
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    with pytest.raises(RuntimeError, match="gets no SSD tier"):
+        donor._open_egm_client_locked(
+            shd._Registration("startup", shd.DonorShare(0, 64 * GIB, 0), 64 * GIB)
+        )
+    late = shd._Registration("late", shd.DonorShare(0, 0, 0), 64 * GIB)
+    donor._open_egm_client_locked(late)
+    assert late not in donor._registrations and driver.calls == []
+    missing = records(logs, f"{shd.EGM_TAG}_SSD_OWNER_MISSING")
+    assert [m["action"] for m in missing] == ["fail", "skip"] and missing[0]["available"] == 4 * GIB
+
+
+def test_measured_ssd_lend_across_sockets_pays_staging_per_segment(ssd_root, tmp_path):
+    # Socket 0 takes 10 GiB, the rest spills to socket 1: each owner's own
+    # 4 GiB staging comes out of the plan, so the job grows by the plan only.
+    node = Node(numa_free=10**15)
+    driver = Driver(node, {0: 10 * GIB, 1: 10**15})
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor(
+        shd.plan_shares(0, 0, [0, 1], 0, 4),
+        node,
+        driver,
+        ssd_tier=ssd_root,
+        measured=shd.MeasuredAuto(),
+        probes=probes,
+    )
+    donor._egm_room = lambda numa, auto: driver.usable[0] if numa == 0 else 10**15
+    # The measured entry point pays the first owner's staging too: 24 GiB decided.
+    try:
+        lent, segments = donor._auto_lend_locked(24 * GIB)
+    finally:
+        donor.close()  # releases its registry entry
+    owners = [seg["bytes"] for seg in segments if seg["bytes"]]
+    assert owners == [10 * GIB, 6 * GIB]
+    assert lent + 4 * GIB * len(owners) <= 24 * GIB
+
+
+def test_a_charged_ssd_staging_buffer_does_not_hide_an_uncharged_segment(ssd_root, logs):
+    node = Node()
+    driver = Driver(node, {0: 10**15}, charge=0.0)
+    allocate = driver.allocate  # setup also takes the 4 GiB staging, charged to the job
+    driver.allocate = lambda numa, size: node.grow(4 * GIB) or allocate(numa, size)
+    donor = make_donor([], node, driver, ssd_tier=ssd_root, late_auto=_late_auto())
+    donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 2 * GIB))
+    assert donor._egm_stop == "egm_uncharged"
+
+
+def test_ssd_staging_defaults_to_mooncake_s_buffer(monkeypatch):
+    monkeypatch.delenv(shd.SSD_STAGING_ENV, raising=False)
+    assert shd.ssd_staging_bytes() == 1280 * 1024**2
+    assert shd.ssd_staging_bytes({shd.SSD_STAGING_ENV: str(GIB)}) == GIB
+    assert shd.ssd_staging_bytes({shd.SSD_STAGING_ENV: f" +{GIB} "}) == GIB
+
+
+def test_ssd_tier_needs_a_wheel_that_takes_the_reservation():
+    class Store:
+        def setup(self, config):
+            """setup(config); keys include enable_egm_store_pool and egm_numa_nodes."""
+
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes, grouped=False):
+            """batch_get_into_multi_buffers(self: S, k: list, p: list, s: list, g: bool) -> list"""
+
+    shd.egm_wheel_check(Store)
+    with pytest.raises(RuntimeError, match="ssd_egm_capacity_bytes"):
+        shd.egm_wheel_check(Store, ssd_tier=True)
+    # An SSD tier needs EGM.
+    with pytest.raises(ValueError, match="SSD tier"):
+        make_donor([], Node(), egm=False, ssd_tier=shd.SsdTier("/ssd", GIB, GIB))
+
+
+def test_measured_lend_reports_a_failed_egm_setup_and_stops(tmp_path):
+    # The node backs only 3 GiB of the 10 GiB asked: the setup fails, the
+    # measured pass records the failure, and EGM lending ends for the rank.
+    node = Node()
+    driver = Driver(node, {0: 3 * GIB, 1: 300 * GIB})
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor(
+        shd.plan_shares(0, 0, [0, 1], 0, 4),
+        node,
+        driver,
+        measured=shd.MeasuredAuto(),
+        probes=probes,
+    )
+    segments = []
+    assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 0
+    (short,) = segments
+    assert short["short"] == 10 * GIB and short["failures"][0]["bytes"] == 10 * GIB
+    assert donor._egm_stop == "egm_setup_failed" and donor._auto_lent == 0
+    segments = []
+    assert donor._auto_lend_egm_locked(1, 10 * GIB, segments) == 0
+    assert driver.calls == [(0, 10 * GIB)]
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert unit["egm_uncharged"] is True  # what the failed setup kept stops the node too
+
+
 def _late_auto(margin_per_gpu=0, job_memory_limit=None):
     return shd.LateAuto(
         host_budget_per_gpu=0,
@@ -331,33 +477,31 @@ def test_a_failed_late_setup_ends_the_ranks_lending(logs):
     assert donor.close() and donor._registrations == []
 
 
-def test_a_late_share_skips_a_node_it_cannot_bind_to(logs):
-    # The share spills past node 0's room, but node 1 is outside the rank's
-    # cpuset: that node is refused, and the lend keeps what node 0 took.
+def test_a_late_share_skips_a_node_it_cannot_bind_to(ssd_root, logs):
+    # Home node 1 is outside the rank's cpuset: it is refused before any
+    # setup, so the one SSD share left still goes to node 0's owner.
     import errno
 
+    with open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}", "w") as ledger:
+        ledger.write(f"{6392 * GIB} earlier\n")
     node = Node(numa_free=40 * GIB)
     driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
-    donor = make_donor([], node, driver)
-    donor._meminfo = (
-        lambda numa: node.numa(numa)
-        if numa == 0
-        else {
-            "MemFree": 100 * GIB,
-            "FilePages": 0,
-            "SReclaimable": 0,
-        }
-    )
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    free = {"MemFree": 100 * GIB, "FilePages": 0, "SReclaimable": 0}
+    donor._meminfo = lambda numa: node.numa(numa) if numa == 0 else free
 
     def bind(numa):
         if numa == 1:
             raise OSError(errno.EINVAL, "Invalid argument")
 
     donor._bind_thread = bind
-    summary = donor._lend_egm_locked("late", 0, 50 * GIB)
-    assert summary["lent"] == 39 * GIB and summary["failed"] is None
+    summary = donor._lend_egm_locked("late", 1, 50 * GIB)
+    assert summary["lent"] == 35 * GIB and summary["failed"] is None
     assert [r["numa_node"] for r in summary["refused"]] == [1]
     assert donor._egm_stop is None
+    assert driver.stores[-1].config["ssd_egm_capacity_bytes"] == str(8 * GIB)
+    lines = open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}").read().splitlines()
+    assert [line.split()[0] for line in lines] == [str(6392 * GIB), str(8 * GIB)]
 
 
 def test_a_late_share_lends_what_its_node_has_room_for(logs):
@@ -427,6 +571,106 @@ def test_uncharged_segment_stops_an_auto_late_lend(logs):
     assert any("lending stopped (egm_uncharged)" in line for line in logs)
 
 
+def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs, tmp_path):
+    # Measured sizing reads the job cgroup too: an uncharged startup segment
+    # stops this donor and is published for the job's other servers on the node.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    shares = [shd.DonorShare(0, 8 * GIB, 0), shd.DonorShare(1, 8 * GIB, 0)]
+    donor = make_donor(shares, node, driver, measured=shd.MeasuredAuto(), probes=probes)
+    donor.start_startup()
+    donor.wait_startup()
+    assert donor._egm_stop == "egm_uncharged"
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
+    assert donor.close()  # its EGM memory stays until exit, and so does the published stop
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
+
+
+def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path):
+    # Another server of the job published a segment its cgroup missed: this
+    # donor's reading of the cgroup is too low, so it allocates nothing.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    shd.NodeRegistry(probes.registry_path, "nojob").put("other-server", {"egm_uncharged": True})
+    driver = Driver(node, {0: 10**15})
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    donor.start_startup()
+    # Seen at registration, before the connector budgets its segment.
+    assert donor.egm_stop == "egm_uncharged"
+    donor.wait_startup()
+    assert driver.calls == []
+    assert donor.close()  # it holds no EGM: closing leaves only the owner's stop
+    assert list(shd.NodeRegistry(probes.registry_path, "nojob").units()) == ["other-server"]
+
+
+def test_the_connector_budget_check_takes_up_a_stop_published_later(logs, tmp_path, monkeypatch):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor([], node, measured=shd.MeasuredAuto(), probes=probes)
+    donor.start_startup()
+    monkeypatch.setattr(shd, "_ACTIVE", donor)
+    assert not shd.egm_lending_stopped()
+    shd.NodeRegistry(probes.registry_path, "nojob").put("other", {"egm_uncharged": True})
+    assert shd.egm_lending_stopped() and donor.egm_stop == "egm_uncharged"
+    assert donor.close()
+
+
+def test_an_unmeasured_startup_segment_reaches_the_registry(logs, tmp_path):
+    # The job cgroup changed during the setup: the segment's charge is
+    # unknown, which the job's other servers on the node must learn too.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15})
+    allocate = driver.allocate
+
+    def moving(numa, size):
+        node.path = "/job/step_1"
+        return allocate(numa, size)
+
+    driver.allocate = moving
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert donor._egm_stop == "egm_unmeasured"
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
+    assert donor.close()
+
+
+def test_an_uncharged_startup_segment_that_cannot_be_published_fails_startup(
+    logs, tmp_path, monkeypatch
+):
+    # The job's other servers would lend into memory their cgroup misses.
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    driver = Driver(node, {0: 10**15}, charge=0.25)
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)], node, driver, measured=shd.MeasuredAuto(), probes=probes
+    )
+    put, calls = shd.NodeRegistry.put, []
+
+    def failing_put(registry, key, unit):
+        calls.append(key)
+        if len(calls) > 1:
+            raise OSError("read-only file system")
+        return put(registry, key, unit)
+
+    monkeypatch.setattr(shd.NodeRegistry, "put", failing_put)
+    donor.start_startup()
+    with pytest.raises(RuntimeError, match="startup registration failed") as error:
+        donor.wait_startup()
+    assert "cannot publish an uncharged EGM segment" in str(error.value.__cause__)
+    assert donor._egm_stop == "egm_uncharged"
+    donor.close()
+
+
 def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(logs, tmp_path):
     # The ranks of one server share the node lock and the scope they agreed
     # on; one finds its segment uncharged under an AUTO late size, so the
@@ -454,6 +698,33 @@ def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(l
     other.set_egm_scope("another server")
     assert other._open_egm_late(shd._Registration("late", share, 4 * GIB), fit=True)
     assert other_driver.calls == [(0, 4 * GIB)] and other._egm_stop is None
+
+
+def test_a_revocation_stops_the_servers_measured_donors(tmp_path):
+    # Measured donors size from the job cgroup too, so they take the permit:
+    # one rank's revocation stops the server's other measured donors on the
+    # node, even if the registry write that would carry the stop fails, and
+    # so does the permit's removal when a rank shuts down.
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    first, peer, other = (
+        make_donor(
+            [], node, local_rank=r, node_lock=lock, measured=shd.MeasuredAuto(), probes=probes
+        )
+        for r in range(3)
+    )
+    for donor, scope in ((first, "server"), (peer, "server"), (other, "another server")):
+        donor.set_egm_scope(scope)
+    with first._node_serialized():
+        assert not peer._uncharged_marked()
+        first._mark_uncharged()
+        assert peer._uncharged_marked() and not other._uncharged_marked()
+    # Shutdown removes the permit files under the node lock; the peer stays stopped.
+    first._release_permit()
+    assert not any(os.path.lexists(path) for path in first._lend_permit())
+    with peer._node_serialized():
+        assert peer._uncharged_marked()
 
 
 def test_an_uncharged_adoption_stops_the_adoption_of_the_servers_other_ranks(logs, tmp_path):
@@ -1029,3 +1300,70 @@ def test_connector_transport():
             connector_config(
                 protocol="nvlink", tenant_id="team-a", global_segment_size=segment
             ).with_store_transport(0, environ={})
+
+
+def test_an_error_after_a_measured_segment_registers_publishes_the_stop_with_it(
+    logs, tmp_path, monkeypatch
+):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor([], node, measured=shd.MeasuredAuto(), probes=probes)
+    monkeypatch.setattr(donor, "_log_registered", lambda *a, **k: (_ for _ in ()).throw(OSError()))
+    assert donor._auto_lend_egm_locked(0, 8 * GIB, []) == 8 * GIB
+    # Published by the lend itself, before any sample refreshes the entry.
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert unit["lent"] == 8 * GIB and unit["egm_uncharged"] is True
+
+
+@pytest.mark.parametrize(
+    ("failed_writes", "auto", "early"),
+    [(0, False, False), (1, False, False), (0, True, False), (1, False, True), (1, True, True)],
+)
+def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
+    logs, tmp_path, monkeypatch, failed_writes, auto, early
+):
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    # A publication the registry refuses is retried until it lands; ``early``:
+    # the peer passes after writes recover, before the retry.
+    monkeypatch.setattr(shd, "FIXED_PUBLISH_RETRY_S", 0.01)
+    write, fails = shd.NodeRegistry._write, [failed_writes]
+
+    def flaky_write(registry, units):
+        if fails[0]:
+            fails[0] -= 1
+            raise OSError("no space left")
+        write(registry, units)
+
+    monkeypatch.setattr(shd.NodeRegistry, "_write", flaky_write)
+    node = Node()
+    owner_driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    owner = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 0)],
+        node,
+        owner_driver,
+        node_lock=str(tmp_path / "node.lock"),
+        **({"late_auto": _late_auto()} if auto else {}),
+    )
+    if early:
+        owner._retry_fixed_uncharged = lambda: None  # the test runs the retry below
+    owner.start_startup()
+    owner.wait_startup()
+    # A fixed donor lends on; an AUTO one stops and publishes alike.
+    assert owner._egm_stop == ("egm_uncharged" if auto else None)
+    path = str(tmp_path / shd.REGISTRY_NAME.format(uid=os.getuid()))
+    for _ in range(0 if early else 500):
+        if owner._fixed_unpublished is None:
+            break
+        time.sleep(0.01)
+    if not early:
+        (unit,) = shd.NodeRegistry(path, "nojob").units().values()
+        assert unit["egm_uncharged"] is True and unit["weight"] == unit["lent"] == 0
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    probes = shd.MeasuredProbes(registry_path=path, environ={})
+    observer = make_donor([], node, driver, measured=shd.MeasuredAuto(), probes=probes)
+    assert observer._auto_lend_egm_locked(0, 8 * GIB, []) == 0 and driver.calls == []
+    assert observer.egm_stop == "egm_uncharged"
+    if early:  # the stop lands; an AUTO donor's own stop keeps the pending file too
+        owner._publish_fixed_uncharged(*owner._fixed_unpublished)
+        pending = shd._pending_stop_path(shd.NodeRegistry(path, "nojob"))
+        assert os.path.exists(pending) is auto

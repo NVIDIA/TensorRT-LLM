@@ -85,9 +85,10 @@ def _executor(max_num_active_requests, prefetch):
 
 
 def _item(rid, request_type):
-    return RequestQueueItem(
-        rid, SimpleNamespace(request_type=request_type, priority=DEFAULT_REQUEST_PRIORITY)
+    request = SimpleNamespace(
+        request_type=request_type, priority=DEFAULT_REQUEST_PRIORITY, input_token_ids=[1]
     )
+    return RequestQueueItem(rid, request)
 
 
 def _pop(ex, items, num_active):

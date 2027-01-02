@@ -222,7 +222,9 @@ def test_load_dispatch_marks_ownership_before_worker_launch(
             scheduled.reset_context_requests([])
 
     connector.take_scheduled_requests_pending_load.side_effect = park
-    connector.handle_metadata.side_effect = lambda: calls.append("metadata")
+    connector.handle_metadata.side_effect = lambda first_in_pass=True: calls.append(
+        "metadata" if not first_in_pass else "first metadata"
+    )
     connector.mark_prefix_loads_dispatched.side_effect = lambda: calls.append("own")
     connector.worker = Mock()
     connector.worker.start_load_kv.side_effect = lambda stream: calls.append("start")

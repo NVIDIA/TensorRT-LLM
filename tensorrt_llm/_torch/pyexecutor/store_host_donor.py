@@ -69,6 +69,14 @@ the cgroup v2 limit above the process and ``late_auto.job_memory_limit``
 refuses to start. A node whose role cannot be determined is sized as a head node. The computed size is logged as
 one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 
+``late_size_per_node: auto`` with ``late_measured`` (for example
+``buffer_per_gpu: 36GiB``) lends measured memory instead of planned peaks: after
+warmup (a context server also waits for its first request) a background thread
+lends ``budget - usage - buffer`` every few minutes (see `measured_lend`) and
+logs one ``STORE_HOST_DONOR_AUTO_LEND`` or ``_AUTO_HOLD`` line per pass. The
+donors of a node split its budget through a registry beside the node lock.
+Lent memory is not taken back.
+
 Every registration logs one ``STORE_HOST_DONOR_REGISTERED`` line and every
 release one ``STORE_HOST_DONOR_RETIRED`` line.
 ``TLLM_DISABLE_STORE_HOST_DONOR=1`` turns the feature off.
@@ -76,7 +84,8 @@ release one ``STORE_HOST_DONOR_RETIRED`` line.
 Every donor on a node takes one lock around its room check and allocation.
 It lives in ``/dev/shm`` by default; donors whose containers do not share
 that mount name a shared directory with ``TLLM_STORE_HOST_DONOR_LOCK_DIR``,
-which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
+which a ``late_auto.job_memory_limit`` (a host-wide bound) and
+``late_measured`` (whose donors share a registry beside the lock) require.
 
 ``protocol: nvlink`` runs the whole store over NVLink with EGM (host memory
 the GPUs reach through NVLink-C2C and the NVLink fabric) instead of RDMA.
@@ -87,6 +96,12 @@ segment set up without being charged to the job cgroup
 (``STORE_EGM_UNCHARGED``) stops further lending only under
 ``late_size_per_node: auto``, whose size comes from that cgroup; a fixed late
 size is lent in full.
+
+``ssd_tier`` gives every EGM owner an SSD tier under a node-local root, in
+proportion to its DRAM segment (see `reserve_ssd_capacity`). It needs a
+Mooncake build whose ``setup`` takes ``enable_ssd_offload``,
+``ssd_offload_path`` and ``ssd_egm_capacity_bytes``. A startup owner that gets
+no SSD tier fails startup; a late one is not lent.
 """
 
 import atexit
@@ -99,12 +114,16 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import stat
+import subprocess  # nosec B404 - scontrol reads the job's end time
+import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -134,6 +153,7 @@ __all__ = [
     "DonorShare",
     "EgmSetupError",
     "LateAuto",
+    "MeasuredAuto",
     "StoreHostDonor",
     "active_donor",
     "adopt_store_segment",
@@ -148,6 +168,7 @@ __all__ = [
     "head_node_role",
     "late_auto_per_gpu",
     "latch_egm_environment",
+    "measured_lend",
     "node_numa_disagreement",
     "plan_shares",
     "pool_declarations",
@@ -1033,11 +1054,13 @@ def _max_positional_args(method: Any) -> Optional[int]:
     return max(counts) if counts and name else None
 
 
-def egm_wheel_check(store_type: Any = None) -> None:
+def egm_wheel_check(store_type: Any = None, ssd_tier: bool = False) -> None:
     """Raise unless the Mooncake binding can allocate EGM segments and group loads.
 
     ``setup`` ignores dictionary keys it does not know, so only its docstring
-    tells a wheel with the EGM store pool from one without. An EGM load passes
+    tells a wheel with the EGM store pool from one without. With ``ssd_tier``
+    the wheel must also take ``ssd_egm_capacity_bytes``, or an owner would
+    ignore its SSD reservation. An EGM load passes
     ``batch_get_into_multi_buffers`` a fourth argument that groups its copies
     by segment, which a binding without it rejects only at the first load.
     """
@@ -1049,7 +1072,10 @@ def egm_wheel_check(store_type: Any = None) -> None:
                 f"{EGM_TAG}: protocol {EGM_PROTOCOL!r} needs the Mooncake Python bindings"
             ) from error
     doc = getattr(getattr(store_type, "setup", None), "__doc__", None) or ""
-    missing = [key for key in ("enable_egm_store_pool", "egm_numa_nodes") if key not in doc]
+    keys = ("enable_egm_store_pool", "egm_numa_nodes") + (
+        ("ssd_egm_capacity_bytes",) if ssd_tier else ()
+    )
+    missing = [key for key in keys if key not in doc]
     if missing:
         raise RuntimeError(
             f"{EGM_TAG}: protocol {EGM_PROTOCOL!r}, but this Mooncake wheel cannot allocate EGM "
@@ -1092,6 +1118,567 @@ def egm_setup_config(
 
 def _egm_kind(phase: str) -> str:
     return phase if phase in ("startup", "startup_adopted") else "late"
+
+
+#: Smallest SSD tier an owner gets; below it the owner gets none.
+SSD_OWNER_MIN_BYTES = 8 * _GIB
+#: Free space the SSD root keeps beyond the room its ledger leaves.
+SSD_ROOT_HEADROOM_BYTES = 256 * _GIB
+#: The ledger of the SSD tiers reserved under a root, one "<bytes> <dir>" line each.
+SSD_LEDGER_NAME = "capacity.lock"
+#: Mooncake's variable for the staging buffer an SSD-tier owner allocates beside its segment.
+SSD_STAGING_ENV = "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"
+
+
+@dataclass(frozen=True)
+class SsdTier:
+    """Byte values of ``store_host_donor.ssd_tier``."""
+
+    root: str
+    node_capacity: int
+    dram_per_node: int
+
+
+#: Mooncake's staging buffer per SSD owner when SSD_STAGING_ENV is unset
+#: (FileStorageConfig::local_buffer_size, 1280 MiB).
+SSD_STAGING_DEFAULT_BYTES = 1280 << 20
+
+
+def ssd_staging_bytes(environ: Optional[Mapping[str, str]] = None) -> int:
+    """The staging bytes an SSD-tier owner allocates outside its segment."""
+    text = ((os.environ if environ is None else environ).get(SSD_STAGING_ENV) or "").strip()
+    # Mooncake's parser takes surrounding whitespace and a leading plus sign.
+    digits = text[1:] if text.startswith("+") else text
+    return int(digits) if digits.isdigit() else SSD_STAGING_DEFAULT_BYTES
+
+
+def reserve_ssd_capacity(
+    tier: SsdTier, segment_bytes: int
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Reserve the SSD tier of one EGM owner. Returns its setup keys and a record.
+
+    The owner gets the node's SSD capacity in proportion to its DRAM segment,
+    cut to the room the node ledger leaves. The setup keys are empty when that
+    is less than `SSD_OWNER_MIN_BYTES`. A reservation stays in the ledger for
+    the life of the job: the job's node teardown removes the root.
+    """
+    import fcntl
+
+    requested = tier.node_capacity * segment_bytes // tier.dram_per_node
+    with open(os.path.join(tier.root, SSD_LEDGER_NAME), "a+", encoding="ascii") as ledger:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        ledger.seek(0)
+        available = tier.node_capacity - sum(
+            int(line.split()[0]) for line in ledger if line.strip()
+        )
+        free = shutil.disk_usage(tier.root).free
+        if free < available + SSD_ROOT_HEADROOM_BYTES:
+            raise RuntimeError(
+                f"{EGM_TAG}: the SSD root {tier.root} has {free} bytes free, under the "
+                f"{available} bytes its ledger leaves plus {SSD_ROOT_HEADROOM_BYTES} bytes headroom"
+            )
+        capacity = min(requested, available) // _GIB * _GIB
+        record = {"requested": requested, "available": available, "capacity": capacity}
+        if capacity < SSD_OWNER_MIN_BYTES:
+            return {}, record
+        path = tempfile.mkdtemp(prefix="owner-", dir=tier.root)
+        ledger.write(f"{capacity} {os.path.basename(path)}\n")
+        ledger.flush()
+    keys = {
+        "enable_ssd_offload": "true",
+        "ssd_offload_path": path,
+        "ssd_egm_capacity_bytes": str(capacity),
+    }
+    return keys, dict(record, path=path)
+
+
+# --------------------------------------------------------------------------
+# Measured late donation (late_size_per_node: auto with late_measured)
+# --------------------------------------------------------------------------
+
+#: The registry of one account's measured donors on a node, in the node lock's
+#: directory. The directory is shared with other accounts and sticky, so a file
+#: of another account could be neither read nor replaced: each account has its own.
+REGISTRY_NAME = "measured-registry-{uid}.json"
+#: Pause between retries of a fixed donor's uncharged-segment publication.
+FIXED_PUBLISH_RETRY_S = 30.0
+#: Seconds between checks for a context server's first request.
+TRAFFIC_POLL_S = 5.0
+
+
+def _pending_stop_path(registry: "NodeRegistry") -> str:
+    """The file beside ``registry`` whose shared lock a fixed or AUTO EGM donor of
+    the job holds from a setup until the segment proves charged or its uncharged
+    stop is in the registry."""
+    return f"{registry.path}.{hashlib.sha256(registry.job.encode()).hexdigest()[:16]}.pending"
+
+
+def _stop_pending(registry: "NodeRegistry") -> bool:
+    """Whether a donor holds the job's pending-stop file (node lock held); an
+    unreadable one counts as held, an unheld one is removed."""
+    import fcntl
+
+    path = _pending_stop_path(registry)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+@dataclass(frozen=True)
+class MeasuredAuto:
+    """Parameters of the measured late donation, in bytes and seconds."""
+
+    #: Kept free per GPU in use; never lent.
+    buffer_per_gpu: int = 36 * _GIB
+    #: The same on the head node (frontend, client and pool master).
+    head_buffer_per_gpu: int = 64 * _GIB
+    #: Most that all measured donors of this job on a node lend together.
+    max_lent_per_node: Optional[int] = None
+    #: Optional cap on the per-GPU budget.
+    budget_per_gpu: Optional[int] = None
+    head_hosts: Optional[Sequence[str]] = None
+    #: Seconds between lending passes.
+    topup_seconds: float = 300.0
+    #: Seconds between usage samples for the growth slope.
+    sample_seconds: float = 30.0
+    #: The slope is fit over the samples of this many last seconds.
+    slope_window_seconds: float = 900.0
+    #: A slope needs samples that span at least this many seconds.
+    min_slope_span_seconds: float = 240.0
+    #: Seconds left when the job's end time is unknown.
+    horizon_seconds: float = 7200.0
+    #: A pass lends nothing smaller than this.
+    min_segment: int = 2 * _GIB
+    #: Each NUMA node's segment is a multiple of this.
+    granularity: int = _GIB
+    #: A context server lends anyway when no request arrived within this many seconds.
+    traffic_timeout_seconds: float = 1800.0
+    #: The first lend also waits for a growth slope.
+    first_lend_needs_slope: bool = True
+    #: Quick passes after a lend that failed or came in short.
+    lend_retries: int = 3
+    #: Delay of the first such pass; each further one doubles it.
+    lend_retry_seconds: float = 30.0
+    #: Quick passes after a growth-guard hold while this donor lent nothing.
+    guard_resamples: int = 3
+    #: Delay of each such pass.
+    guard_resample_seconds: float = 30.0
+
+
+def _read_meminfo(path: str) -> Dict[str, int]:
+    values = {}
+    try:
+        with open(path) as handle:
+            for line in handle:
+                # "MemTotal:       1051992596 kB"
+                parts = line.split()
+                if len(parts) == 3 and parts[2] == "kB":
+                    values[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return {}
+    return values
+
+
+def node_used_nonfile(path: str = "/proc/meminfo") -> Optional[int]:
+    """Node memory in use that reclaim cannot free, or None when unreadable.
+
+    It is the total less free memory and the page cache and buffers reclaim can
+    free: the file LRUs, which hold neither shared memory nor mlocked pages, so
+    locked anonymous memory is not counted twice. Without them, ``Cached`` less
+    ``Shmem`` and ``Unevictable``, as in `node_obtainable_bytes`.
+    """
+    info = _read_meminfo(path)
+    if not all(k in info for k in ("MemTotal", "MemFree", "Cached", "Shmem")):
+        return None
+    if "Active(file)" in info and "Inactive(file)" in info:
+        cache = info["Active(file)"] + info["Inactive(file)"]
+    else:
+        cache = info.get("Buffers", 0) + max(
+            0, info["Cached"] - info["Shmem"] - info.get("Unevictable", 0)
+        )
+    return max(0, info["MemTotal"] - info["MemFree"] - cache)
+
+
+def node_gpu_count(
+    proc_dir: str = "/proc/driver/nvidia/gpus", dev_dir: str = "/dev"
+) -> Optional[int]:
+    """GPUs on the node, whatever CUDA_VISIBLE_DEVICES is; None when unknown."""
+    for directory, wanted in ((proc_dir, r"[^.].*"), (dev_dir, r"nvidia\d+")):
+        try:
+            count = len([name for name in os.listdir(directory) if re.fullmatch(wanted, name)])
+        except OSError:
+            count = 0
+        if count:
+            return count
+    return None
+
+
+def growth_slope(
+    samples: Sequence[Tuple[float, int]], now: float, window: float, min_span: float
+) -> Optional[float]:
+    """Least-squares slope, in bytes per second, of the ``(time, bytes)`` samples
+    of the last ``window`` seconds; None when they span less than ``min_span``."""
+    recent = [(t, v) for t, v in samples if now - window <= t <= now]
+    if len(recent) < 2 or recent[-1][0] - recent[0][0] < min_span:
+        return None
+    count = len(recent)
+    mean_t = sum(t for t, _ in recent) / count
+    mean_v = sum(v for _, v in recent) / count
+    var = sum((t - mean_t) ** 2 for t, _ in recent)
+    if var <= 0:
+        return None
+    return sum((t - mean_t) * (v - mean_v) for t, v in recent) / var
+
+
+def _scontrol_end_time(job_id: str) -> Optional[float]:
+    executable = shutil.which("scontrol")
+    if executable is None:
+        return None
+    try:
+        out = subprocess.run(  # nosec B603 - fixed argv, no shell
+            [executable, "show", "job", "-o", job_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"\bEndTime=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", out)
+    if match is None:
+        return None
+    return time.mktime(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+
+
+def job_end_epoch(
+    environ: Mapping[str, str], scontrol: Callable[[str], Optional[float]] = _scontrol_end_time
+) -> Tuple[Optional[float], str]:
+    """(epoch at which the job ends, source), or (None, "unknown")."""
+    text = environ.get("SLURM_JOB_END_TIME")
+    if text and text.strip().isdigit():
+        return float(text.strip()), "SLURM_JOB_END_TIME"
+    job = environ.get("SLURM_JOB_ID")
+    if job and job.strip().isdigit():
+        end = scontrol(job.strip())
+        if end is not None:
+            return end, "scontrol"
+    return None, "unknown"
+
+
+def measured_lend(
+    *,
+    node_budget: int,
+    node_buffer: int,
+    usage: int,
+    lent_node: int,
+    lent_unit: int,
+    weight: float,
+    active_gpus: float,
+    max_lent_per_node: Optional[int],
+    slope: Optional[float],
+    seconds_left: float,
+    require_slope: bool,
+    granularity: int,
+    min_segment: int,
+) -> Tuple[int, str, Dict[str, Any]]:
+    """Bytes one donor may lend now, the reason, and the terms.
+
+    The node can take ``budget - buffer - usage``; the donor its GPU share of
+    the node's lendable memory (usage without measured lends) less what it
+    lent. ``max_lent_per_node`` caps that share and the node's outstanding
+    total, also for a late donor. Nothing is lent while the growth slope,
+    carried to the job's end, would use up the buffer.
+    """
+    base_usage = usage - lent_node
+    node_room = node_budget - node_buffer - usage
+    share = weight / active_gpus if active_gpus > 0 else 0.0
+    unit_room = int((node_budget - node_buffer - base_usage) * share) - lent_unit
+    rooms = [node_room, unit_room]
+    cap_room = None
+    if max_lent_per_node is not None:
+        cap_room = min(int(max_lent_per_node * share) - lent_unit, max_lent_per_node - lent_node)
+        rooms.append(cap_room)
+    growth = None if slope is None else max(0.0, slope) * max(0.0, seconds_left)
+    terms = {
+        "node_room": node_room,
+        "unit_room": unit_room,
+        "cap_room": cap_room,
+        "projected_growth": None if growth is None else int(growth),
+        "usage_without_auto": base_usage,
+    }
+    amount = max(0, min(rooms)) // granularity * granularity
+    if node_room < 0 and lent_node > 0:
+        # What is lent leaves less than the buffer (usage grew, or a donor
+        # registered and raised it): lend nothing until the room is back.
+        return 0, "buffer_short", terms
+    if slope is None and require_slope:
+        return 0, "slope_unknown", terms
+    if growth is not None and growth > 0 and growth >= node_buffer:
+        return 0, "growth_guard", terms
+    if cap_room is not None and cap_room <= 0:
+        return 0, "max_lent", terms
+    if amount < max(min_segment, granularity):
+        return 0, "no_room", terms
+    return amount, "room", terms
+
+
+def cgroup_identity(path: Optional[str]) -> Optional[str]:
+    """The device and inode of the cgroup directory ``path``, or None.
+
+    Each container sees its own cgroup as ``/sys/fs/cgroup``, so only this
+    identity compares cgroups across containers.
+    """
+    if not path:
+        return None
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return f"{status.st_dev}:{status.st_ino}"
+
+
+class NodeRegistry:
+    """The GPUs and measured lends of the donors on this node, in one JSON file.
+
+    Written under the node lock and replaced atomically (reads take no lock).
+    `units` returns this job's live entries. A write keeps other jobs' entries
+    and drops those of gone processes in this PID namespace and those not
+    rewritten for `STALE_SECONDS` past ``quiet_s`` (the owner's longest quiet),
+    unless their process still holds its liveness file's lock (``live``).
+    """
+
+    #: This process's liveness files and their descriptors, locked until it exits.
+    _held: Dict[str, int] = {}
+    #: Held while a descriptor is opened and recorded, and across a fork.
+    _held_lock = threading.Lock()
+
+    #: An entry not rewritten for this long past its ``quiet_s`` belongs to a job that is gone.
+    STALE_SECONDS = 24 * 3600.0
+
+    def __init__(self, path: str, job: str) -> None:
+        self.path = path
+        self.job = job
+
+    @staticmethod
+    def _pid_namespace() -> str:
+        try:
+            return os.readlink("/proc/self/ns/pid")
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _start_time(pid: int) -> Optional[str]:
+        """The process's start time (``/proc/<pid>/stat`` field 22), which tells a
+        reused PID apart; None when unreadable."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                return handle.read().rsplit(b")", 1)[1].split()[19].decode()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+
+    def _all_live(self) -> Dict[str, Dict[str, Any]]:
+        """Every job's entries, without those that are provably gone.
+
+        Raises:
+            OSError, ValueError: The file exists but cannot be read. Nothing is
+                written then, so a transient failure never erases other loans.
+        """
+        try:
+            with open(self.path) as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            data = {"units": {}}
+        units = data.get("units") if isinstance(data, dict) else None
+        if not isinstance(units, dict):
+            raise ValueError(f"{LOG_TAG}: the node registry {self.path} is not readable")
+        namespace = self._pid_namespace()
+        now = time.time()
+        live = {}
+        for key, unit in units.items():
+            if not isinstance(unit, dict):
+                continue
+            if namespace and unit.get("ns") == namespace and isinstance(unit.get("pid"), int):
+                # A process this namespace can see: alive or gone, whatever its age.
+                try:
+                    os.kill(unit["pid"], 0)
+                except ProcessLookupError:
+                    self._owner_alive(unit.get("live"))  # removes the file
+                    continue
+                except PermissionError:
+                    pass
+                start = self._start_time(unit["pid"])
+                if unit.get("start") is not None and start is not None and start != unit["start"]:
+                    self._owner_alive(unit.get("live"))  # the PID was reused: gone
+                    continue
+            else:
+                # A process this namespace cannot see, of any job (a killed
+                # container leaves its entry): kept while its owner refreshes it.
+                stamp = unit.get("ts")
+                quiet = unit.get("quiet_s", 0)
+                if not isinstance(quiet, (int, float)) or quiet < 0:
+                    quiet = 0
+                if (
+                    not isinstance(stamp, (int, float)) or now - stamp > self.STALE_SECONDS + quiet
+                ) and not self._owner_alive(unit.get("live")):
+                    continue
+            live[key] = unit
+        return live
+
+    def units(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            key: unit for key, unit in self._all_live().items() if str(unit.get("job")) == self.job
+        }
+
+    def put(self, key: str, unit: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        everyone = self._all_live()
+        new = self._live_path(self._live_name(key)) not in self._held
+        everyone[key] = {
+            **unit,
+            "job": self.job,
+            "pid": os.getpid(),
+            "ns": self._pid_namespace(),
+            "start": self._start_time(os.getpid()),
+            "ts": time.time(),
+            "live": self._hold_live(key),
+        }
+        try:
+            self._write(everyone)
+        except BaseException:
+            if new:  # no entry names it: release it
+                self._release(key)
+            raise
+        return {k: u for k, u in everyone.items() if str(u.get("job")) == self.job}
+
+    def remove(self, key: str) -> None:
+        try:
+            everyone = self._all_live()
+            if everyone.pop(key, None) is not None:
+                self._write(everyone)
+        finally:  # an entry left behind then expires like an abandoned one
+            self._release(key)
+
+    def _release(self, key: str) -> None:
+        path = self._live_path(self._live_name(key))
+        with self._held_lock:
+            fd = self._held.pop(path, None)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                os.close(fd)
+
+    @staticmethod
+    def _live_name(key: str) -> str:
+        return ".live-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+    def _live_path(self, name: str) -> str:
+        return os.path.join(os.path.dirname(self.path) or ".", name)
+
+    def _hold_live(self, key: str) -> str:
+        """Lock a liveness file for ``key`` until this process exits; returns its name.
+
+        A reader in another PID namespace cannot test the PID, but can test the lock.
+        """
+        import fcntl
+
+        path = self._live_path(self._live_name(key))
+        with self._held_lock:
+            if path not in self._held:
+                created = True
+                try:
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                except FileExistsError:  # e.g. a forked child's: never removed here
+                    fd, created = os.open(path, os.O_RDWR | os.O_NOFOLLOW), False
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(fd)
+                    if created:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                    raise
+                self._held[path] = fd
+        return os.path.basename(path)
+
+    def _owner_alive(self, name: Any) -> bool:
+        """Whether the owner of the liveness file ``name`` still holds its lock.
+        A file whose owner is gone is removed."""
+        import fcntl
+
+        if not isinstance(name, str) or not re.fullmatch(r"\.live-[0-9a-f]{32}", name):
+            return False
+        try:
+            fd = os.open(self._live_path(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # unknown: an entry that may hold a stop is kept
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True  # held (EWOULDBLOCK), or unknown
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(self._live_path(name))
+            return False
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _after_fork_in_child() -> None:
+        # A forked child's copies would keep the parent's locks after it exits.
+        for fd in NodeRegistry._held.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        NodeRegistry._held.clear()
+        NodeRegistry._held_lock.release()
+
+    def _write(self, units: Dict[str, Dict[str, Any]]) -> None:
+        handle = tempfile.NamedTemporaryFile(
+            "w", dir=os.path.dirname(self.path) or ".", prefix=".registry-", delete=False
+        )
+        try:
+            with handle:
+                json.dump({"units": units}, handle, sort_keys=True)
+            os.replace(handle.name, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(handle.name)
+            raise
+
+
+os.register_at_fork(
+    before=NodeRegistry._held_lock.acquire,
+    after_in_parent=NodeRegistry._held_lock.release,
+    after_in_child=NodeRegistry._after_fork_in_child,
+)
+
+
+@dataclass
+class MeasuredProbes:
+    """Where the measured mode reads the node from; tests inject files.
+
+    ``registry_path`` "" puts the registry in the node lock's directory.
+    """
+
+    meminfo_path: str = "/proc/meminfo"
+    gpu_proc_dir: str = "/proc/driver/nvidia/gpus"
+    dev_dir: str = "/dev"
+    registry_path: Optional[str] = ""
+    environ: Optional[Mapping[str, str]] = None
+    clock: Callable[[], float] = time.time
+    scontrol: Callable[[str], Optional[float]] = _scontrol_end_time
 
 
 # --------------------------------------------------------------------------
@@ -1339,6 +1926,8 @@ class StoreHostDonor:
         late_mode: str = "auto",
         late_delay_seconds: float = 0.0,
         late_auto: Optional[LateAuto] = None,
+        measured: Optional[MeasuredAuto] = None,
+        probes: Optional[MeasuredProbes] = None,
         startup_per_node: int = 0,
         numa_nodes: Sequence[int] = (),
         head_role: Callable[..., tuple] = head_node_role,
@@ -1349,6 +1938,7 @@ class StoreHostDonor:
         meminfo: Callable[[int], Dict[str, int]] = node_meminfo,
         egm: bool = False,
         hbm_lend: Optional[StoreHbmLend] = None,
+        ssd_tier: Optional[SsdTier] = None,
     ) -> None:
         if late_mode not in ("auto", "same_client", "new_client"):
             raise ValueError(f"{LOG_TAG}: unknown late_mode {late_mode!r}")
@@ -1390,9 +1980,42 @@ class StoreHostDonor:
         self.numa_nodes = list(numa_nodes)
         if late_auto is not None and not self.numa_nodes:
             raise ValueError(f"{LOG_TAG}: late_auto needs the NUMA node list")
+        if measured is not None and (late_auto is not None or not self.numa_nodes):
+            raise ValueError(
+                f"{LOG_TAG}: measured sizing needs the NUMA node list and excludes late_auto"
+            )
         self._head_role = head_role
         self._job_memory = job_memory if job_memory is not None else _default_job_memory
         self._node_lock_path = "" if node_lock is _DEFAULT_LOCK else node_lock
+        self.measured = measured
+        self._measured_lending = False  # set while a measured pass allocates
+        self._probes = replace(probes) if probes is not None else MeasuredProbes()
+        if self._probes.registry_path == "":
+            lock = node_lock_path()[0] if self._node_lock_path == "" else self._node_lock_path
+            self._probes.registry_path = (
+                os.path.join(os.path.dirname(lock), REGISTRY_NAME.format(uid=os.getuid()))
+                if lock
+                else None
+            )
+        #: Set by the executor: True once the server received its first request.
+        self.traffic_probe: Optional[Callable[[], bool]] = None
+        #: Set by the executor: wait for the first request before the first lend.
+        self.wait_traffic = False
+        self._unit_key = f"{socket.gethostname()}:{os.getpid()}:{rank}:{uuid.uuid4().hex[:12]}"
+        self._auto_lent = 0
+        self._auto_passes = 0
+        self._auto_samples: deque = deque()
+        self._auto_sample_scope: Optional[tuple] = None
+        self._auto_short_logged = False
+        #: A fixed donor's uncharged segment the registry did not take yet.
+        self._fixed_unpublished: Optional[tuple] = None
+        #: The pending-stop file this donor holds (see `_hold_pending_stop`), or None.
+        self._pending_path: Optional[str] = None
+        self._auto_retries = 0
+        self._auto_resamples = 0
+        self._auto_head: Optional[tuple] = None
+        self._auto_job_end: Optional[tuple] = None
+        self._auto_started = False
         self._held_since: Optional[float] = None
         self.late_auto_record: Optional[Dict[str, Any]] = None
         self._late_auto_role: Optional[tuple] = None
@@ -1416,6 +2039,7 @@ class StoreHostDonor:
         self._stop = threading.Event()
         #: Why EGM lending stopped for good, or None.
         self._egm_stop: Optional[str] = None
+        self._egm_held_stop = False  # whether memory this donor keeps until exit caused it
         #: This rank's offer for the name its node's ranks share a
         #: lending permit under (see `set_egm_scope`).
         self.egm_scope_token = uuid.uuid4().hex
@@ -1427,11 +2051,15 @@ class StoreHostDonor:
         self._permit_failed = False
         #: GPU memory this rank lends next to the host shares, or None.
         self.hbm_lend = hbm_lend
+        if ssd_tier is not None and not self.egm:
+            raise ValueError(f"{LOG_TAG}: an SSD tier needs protocol {EGM_PROTOCOL!r} (EGM)")
+        #: The SSD tier every EGM owner of this rank gets, or None.
+        self.ssd_tier = ssd_tier
         if self.egm:
             # The latch sets MOONCAKE_STORE_BACKEND, which mooncake.store
             # reads when the wheel check first imports it.
             env = latch_egm_environment()
-            egm_wheel_check(_store_type(store_factory))
+            egm_wheel_check(_store_type(store_factory), ssd_tier=ssd_tier is not None)
             record = {
                 "rank": rank,
                 "local_rank": local_rank,
@@ -1491,6 +2119,10 @@ class StoreHostDonor:
         kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
+        if self._measured_lending and obtainable is None:  # a node budget is no socket room
+            raise _NoRoom(
+                f"{LOG_TAG}: NUMA node {node} memory is unreadable; holding a measured lend"
+            )
         if auto and obtainable is None:
             # An optional AUTO allocation needs the socket's room established.
             raise _NoRoom(
@@ -1556,7 +2188,9 @@ class StoreHostDonor:
                 # AUTO sizing lends nothing without a readable job bound.
                 return 0
             room = min(room, bound.room - self._late_process_reserve())
-        return max(0, room - self.local_buffer_size)
+        # An SSD-tier owner also allocates its staging buffer beside the segment.
+        staging = ssd_staging_bytes() if self.ssd_tier is not None else 0
+        return max(0, room - self.local_buffer_size - staging)
 
     def _late_process_reserve(self) -> int:
         """Host memory an AUTO late share leaves for this server's processes."""
@@ -1781,6 +2415,10 @@ class StoreHostDonor:
         node = reg.share.numa_node
         requested = reg.bytes
         reg.bytes = egm_segment_bytes(reg.bytes)
+        if self._egm_stop is None and self.measured is not None and self._uncharged_seen():
+            # A donor of this job on the node already allocated memory its
+            # cgroup misses: allocate no more against that reading.
+            self.stop_lending("egm_uncharged")
         if self._egm_stop is not None:
             # Lending stops for good on this rank; the server keeps what it has.
             logger.warning(
@@ -1805,10 +2443,12 @@ class StoreHostDonor:
             raise RuntimeError(
                 f"{EGM_TAG}: {EGM_MAX_CLIENTS} EGM clients already open on rank {self.rank}"
             )
+        # An SSD-tier owner also allocates its staging buffer beside the segment.
+        staging = ssd_staging_bytes() if self.ssd_tier is not None else 0
         # Read before the room check, so the check sees the newest usage.
         job_before_info = self._job_memory()
         job_before = job_before_info.get("nonfile")
-        before = self._check_headroom(node, reg.bytes, client=True, auto=auto)
+        before = self._check_headroom(node, reg.bytes + staging, client=True, auto=auto)
         hostname = reg.hostname or self._hostname()
         config = egm_setup_config(
             hostname=hostname,
@@ -1817,10 +2457,48 @@ class StoreHostDonor:
             numa_node=node,
             metadata_server=self.metadata_server,
         )
+        if not self._hold_pending_stop():
+            # Like a node lock that cannot be taken: refuse rather than lend unseen.
+            raise RuntimeError(
+                f"{EGM_TAG}: the job's pending-stop file cannot be held; the {reg.phase} "
+                f"share on NUMA node {node} is not lent"
+            )
         started = time.monotonic()
+
+        def reserve() -> bool:
+            # Reserved on the bound thread with the store built: a refused
+            # bind or a failed constructor leaves the SSD room to the next owner.
+            if self.ssd_tier is None:
+                return True
+            tier, record = reserve_ssd_capacity(self.ssd_tier, reg.bytes)
+            record.update(rank=self.rank, phase=reg.phase, numa_node=node, staging=staging)
+            if not tier:
+                # A DRAM-only owner drops what it evicts instead of moving it to SSD.
+                late = _egm_kind(reg.phase) == "late"
+                record["action"] = "skip" if late else "fail"
+                logger.warning(f"{EGM_TAG}_SSD_OWNER_MISSING {json.dumps(record, sort_keys=True)}")
+                if not late:
+                    raise RuntimeError(
+                        f"{EGM_TAG}: the {reg.phase} owner on NUMA node {node} gets no SSD "
+                        f"tier: the ledger under {self.ssd_tier.root} has "
+                        f"{record['available']} bytes of room"
+                    )
+                return False
+            config.update(tier)
+            logger.info(f"{EGM_TAG}_SSD_OWNER {json.dumps(record, sort_keys=True)}")
+            return True
 
         def work():
             store = self._store_factory()
+            reserved = False
+            try:
+                reserved = reserve()
+            finally:
+                if not reserved:
+                    with contextlib.suppress(Exception):
+                        store.close()
+            if not reserved:
+                return None
             with _EGM_STATE_LOCK:
                 _EGM_STATE["clients"] += 1
             try:
@@ -1840,13 +2518,23 @@ class StoreHostDonor:
             except BaseException:
                 with contextlib.suppress(Exception):
                     store.close()
+                self._egm_stop, self._egm_held_stop = self._egm_stop or "egm_setup_failed", True
+                self._publish_uncharged()  # a failed setup may keep memory the cgroup misses
                 raise
             return store
 
-        reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        try:
+            reg.store = self._run_bound(node, work, f"store-host-donor-{reg.phase}-n{node}")
+        except Exception:  # an interrupt may leave the setup running: kept
+            self._release_pending_stop()  # e.g. a bind refusal; a failed setup keeps it
+            raise
+        if reg.store is None:  # no setup attempted (DRAM-only late owner skipped)
+            self._release_pending_stop()
+            return
         reg.segment_name = _segment_name(reg.store, hostname)
         with self._lock:
             self._registrations.append(reg)
+        stop_before = self._egm_stop
         job_after_info = self._job_memory()
         job_after = job_after_info.get("nonfile")
         appeared = (job_before_info.get("limit") is None) != (job_after_info.get("limit") is None)
@@ -1874,33 +2562,54 @@ class StoreHostDonor:
         )
         if cgroup_delta is None and limited and self._egm_stop is None:
             # Its charge could not be read under a cgroup limit: lend no more
-            # on memory that cannot be measured.
+            # on memory that cannot be measured, and neither may the job's
+            # other measured donors on the node.
             self._egm_stop = "egm_unmeasured"
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
-        threshold = EGM_CHARGED_FRACTION * reg.bytes
-        if (
-            cgroup_delta is not None
-            and node_taken is not None
-            and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
-        ):
-            if self.late_auto is None:
-                # A fixed late share is checked against its NUMA node's free
-                # memory, which does see this memory, and memory the job
-                # cgroup does not see cannot get the job OOM-killed: lend on.
-                log = logger.warning
-            else:
-                # An AUTO late share is sized from the job cgroup, which would
-                # miss this memory: stop lending rather than lend into it twice.
-                self._egm_stop = "egm_uncharged"
-                self._mark_uncharged()
-                log = logger.error
-            log(
-                f"{EGM_TAG}_UNCHARGED "
-                + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
-            )
-        # Logged after the stop is set, so a logging failure cannot skip it.
-        self._log_registered(reg, time.monotonic() - started, before, egm=egm)
+        try:
+            threshold = EGM_CHARGED_FRACTION * reg.bytes
+            if (
+                cgroup_delta is not None
+                and node_taken is not None
+                and min(node_taken, reg.bytes + staging) - max(0, cgroup_delta) >= threshold
+            ):
+                if self.late_auto is None and self.measured is None:
+                    # A fixed late share is checked against its NUMA node's free
+                    # memory, which does see this memory, and memory the job
+                    # cgroup does not see cannot get the job OOM-killed: lend on.
+                    log = logger.warning
+                    self._publish_fixed_uncharged(job_after_info.get("path"))
+                else:
+                    # An AUTO or measured late share is sized from the job cgroup,
+                    # which would miss this memory: stop lending rather than lend
+                    # into it twice.
+                    self._egm_stop = "egm_uncharged"
+                    self._mark_uncharged()
+                    if self.measured is None:  # an AUTO donor: other servers' measured donors
+                        self._publish_fixed_uncharged(job_after_info.get("path"))
+                    log = logger.error
+                log(
+                    f"{EGM_TAG}_UNCHARGED "
+                    + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
+                )
+            # Logged after the stop is set, so a logging failure cannot skip it.
+            self._log_registered(reg, time.monotonic() - started, before, egm=egm)
+        finally:
+            # Published even if a log line fails. An unmeasured segment is
+            # published like an uncharged one: the job's other measured donors
+            # must not lend into it either.
+            own = stop_before is None and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+            self._egm_held_stop |= own
+            if (
+                self.measured is not None
+                and stop_before is None
+                and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+            ):
+                # A startup segment the job's other servers cannot learn of fails
+                # startup; a late one has stopped this donor's lending already.
+                self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
+            self._release_pending_stop()
 
     def check_store_pool(self, master: str, metadata_server: str) -> None:
         """Raise unless ``master`` and ``metadata_server``, the KV connector's
@@ -2082,11 +2791,13 @@ class StoreHostDonor:
         # when the startup share is zero. Under late_auto the late size is
         # unknown until after warmup, but its upper bound tells whether any
         # late share can follow.
-        late_pending = (
-            self.late_mode != "new_client"
-            and self.late_auto is not None
-            and self.late_auto_record is None
-            and self._late_auto_upper_bound() > 0
+        late_pending = self.late_mode != "new_client" and (
+            self.measured is not None
+            or (
+                self.late_auto is not None
+                and self.late_auto_record is None
+                and self._late_auto_upper_bound() > 0
+            )
         )
         for share in self.shares:
             if self._stop.is_set():
@@ -2099,8 +2810,10 @@ class StoreHostDonor:
             if not needs_client:
                 continue
             reg = _Registration("startup", share, share.startup_bytes)
-            if share.startup_bytes > 0 or (
-                share.late_bytes > 0 and self.late_mode == "same_client"
+            if (
+                share.startup_bytes > 0
+                or (share.late_bytes > 0 and self.late_mode == "same_client")
+                or self.measured is not None
             ):
                 self._open_client(reg)
                 continue
@@ -2158,9 +2871,9 @@ class StoreHostDonor:
             return None
         base = self._base_for(node)
         if self.late_mode == "same_client":
-            if base is None and self.late_auto is not None:
+            if base is None and (self.late_auto is not None or self.measured is not None):
                 # The AUTO startup client was not opened (no room for it):
-                # a late share that fits now gets a fitted client of its own.
+                # a late share that fits now gets a client of its own.
                 return None
             if base is None:
                 raise RuntimeError(
@@ -2176,6 +2889,11 @@ class StoreHostDonor:
         """Begin the startup registrations on a background thread."""
         if self._startup_thread is not None:
             raise RuntimeError(f"{LOG_TAG}: startup already started")
+        if self.measured is not None:
+            # Co-located workers see each other's GPUs before any of them
+            # lends, and a rank without a share can still adopt its
+            # connector's EGM segment, which must be published if uncharged.
+            self._auto_register_unit()
         if not self.shares:
             return
 
@@ -2292,7 +3010,8 @@ class StoreHostDonor:
         onto another NUMA node skips a node it cannot bind to.
         """
         for share in self.shares:
-            if share.startup_bytes > 0 or share.late_bytes > 0 or self.late_auto is not None:
+            auto = self.late_auto is not None or self.measured is not None
+            if share.startup_bytes > 0 or share.late_bytes > 0 or auto:
                 self._run_bound(
                     share.numa_node, lambda: None, f"store-host-donor-probe-n{share.numa_node}"
                 )
@@ -2378,7 +3097,7 @@ class StoreHostDonor:
         it lends no AUTO share.
         """
         self._egm_scope = scope
-        if self.late_auto is None or self._permit_issued:
+        if (self.late_auto is None and self.measured is None) or self._permit_issued:
             return
         self._permit_issued = True
         permit, _ = self._lend_permit()
@@ -2494,7 +3213,9 @@ class StoreHostDonor:
         permit; a fixed one is checked against the node's free memory.
         """
         permit, revoked = self._lend_permit()
-        if self.late_auto is None or permit is None:
+        # A measured late size also comes from the job cgroup (this PR), so a
+        # measured donor takes the permit as an AUTO one does.
+        if (self.late_auto is None and self.measured is None) or permit is None:
             return False
         if self._permit_failed:
             return True
@@ -2512,7 +3233,12 @@ class StoreHostDonor:
         return True
 
     def _lend_egm_locked(
-        self, phase: str, home: int, planned: int, auto: bool = False
+        self,
+        phase: str,
+        home: int,
+        planned: int,
+        auto: bool = False,
+        on_lent: Optional[Callable[[int], None]] = None,
     ) -> Dict[str, Any]:
         """Lend ``planned`` bytes of EGM, starting on NUMA node ``home``, as one
         or more segments. Call with the node lock held.
@@ -2526,9 +3252,14 @@ class StoreHostDonor:
         size, stays with the process and is not lent, so the job still grows
         by at most ``planned``.
 
+        ``on_lent`` gets the bytes of each segment once it is registered. For
+        such a measured lend of an SSD-tier owner, whose caller took one
+        staging buffer out of ``planned``, every further segment's own staging
+        buffer comes out of the rest of the plan too.
         Returns the summary that is also logged.
         """
         align = EGM_ALIGN
+        staging = ssd_staging_bytes() if on_lent is not None and self.ssd_tier is not None else 0
         requested = max(0, planned)
         planned = requested // align * align
         if requested and not planned:
@@ -2547,7 +3278,9 @@ class StoreHostDonor:
                     self._egm_stop = "egm_client_cap"
                 if self._egm_stop is not None:
                     break
-                size = planned - lent
+                size = planned - lent - staging * len(segments)
+                if size < align:
+                    break
                 room = self._egm_room(node, auto)
                 if room is not None:
                     size = min(size, room)
@@ -2573,8 +3306,10 @@ class StoreHostDonor:
                             {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                         )
                         failed = {"numa_node": node, "bytes": size, "error": str(error)}
-                        if self._egm_stop is None:
-                            self._egm_stop = "egm_setup_failed"
+                        if self._egm_stop is None:  # its charge is unmeasured: published
+                            self._egm_stop, self._egm_held_stop = "egm_setup_failed", True
+                        if on_lent is not None:  # publishes the stop under the node lock
+                            on_lent(reg.bytes)
                         break
                     # Headroom, cgroup or client-cap refusals, or a node this
                     # rank cannot bind to: this node takes no more now.
@@ -2586,6 +3321,8 @@ class StoreHostDonor:
                 segments.append(
                     {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                 )
+                if on_lent is not None:
+                    on_lent(reg.bytes)
             if failed is not None or self._egm_stop is not None or planned - lent < align:
                 break
         summary = {
@@ -2633,6 +3370,8 @@ class StoreHostDonor:
 
     @property
     def has_late(self) -> bool:
+        if self.measured is not None:
+            return bool(self.shares)
         if self.late_auto is not None and self.late_auto_record is None:
             return True
         return any(share.late_bytes > 0 for share in self.shares)
@@ -2645,9 +3384,13 @@ class StoreHostDonor:
         owners does not count). The donor then stays open, since the
         registration can still finish, as after a startup timeout, and a
         second call raises while it runs. Over EGM the late pass runs once,
-        so a call after it ran raises RuntimeError too.
+        so a call after it ran raises RuntimeError too. The measured mode
+        starts its background lending instead.
         """
         self.wait_startup()
+        if self.measured is not None:
+            self._auto_start()
+            return
         box: Dict[str, BaseException] = {}
 
         def target():
@@ -2693,6 +3436,9 @@ class StoreHostDonor:
     def schedule_late(self) -> None:
         """Register the late portion ``late_delay_seconds`` from now, in the background."""
         self.wait_startup()
+        if self.measured is not None:
+            self._auto_start()
+            return
         if not self.has_late:
             return
 
@@ -2737,6 +3483,556 @@ class StoreHostDonor:
         """Lend this rank's GPU memory (after warmup, before serving)."""
         if self.hbm_lend is not None:
             self.hbm_lend.mount(self._hostname())
+
+    # -- measured late donation -----------------------------------------------
+
+    def _auto_environ(self) -> Mapping[str, str]:
+        environ = self._probes.environ
+        return os.environ if environ is None else environ
+
+    def _auto_registry(self) -> Optional[NodeRegistry]:
+        path = self._probes.registry_path
+        if not path:
+            return None
+        return NodeRegistry(path, self._auto_environ().get("SLURM_JOB_ID") or "nojob")
+
+    def _auto_weight(self) -> float:
+        """GPUs this donor stands for: its worker's GPUs on the node, split over
+        the ranks that own a NUMA node."""
+        return self.local_size * len(self.shares) / len(self.numa_nodes)
+
+    def _auto_put(self) -> Dict[str, Dict[str, Any]]:
+        """Record this donor's GPUs and lent bytes in the registry. Call with the node lock held."""
+        registry = self._auto_registry()
+        if registry is None:
+            raise RuntimeError(f"{LOG_TAG}: no node registry")
+        unit = {
+            "weight": self._auto_weight(),
+            "lent": self._auto_lent,
+            "rank": self.rank,
+            "cgroup": cgroup_identity(self._job_memory().get("path")),
+            # Read by every measured donor of the job on the node, whatever its
+            # server: their shared cgroup reading misses this memory too.
+            "egm_uncharged": self._egm_held_stop,
+            # Samples refresh the entry only once the late delay and the wait
+            # for traffic are over: other jobs keep it that much longer.
+            "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
+        }
+        return registry.put(self._unit_key, unit)
+
+    def _auto_register_unit(self) -> None:
+        """Record this donor in the node registry before any registration.
+
+        Raises:
+            RuntimeError: The registry cannot be used: co-located donors split the
+                node and publish uncharged EGM through it, so the donor refuses to start.
+        """
+        registry = self._auto_registry()
+        if registry is None:
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured needs the node registry beside a shared node lock"
+            )
+        try:
+            with self._node_serialized():
+                units = self._auto_put()
+                # A stop the job already published holds before the connector
+                # budgets its segment, not only at the allocation. No second
+                # registry read: one that failed would leave this entry counted.
+                if self.egm and (
+                    self._uncharged_marked()
+                    or _stop_pending(registry)
+                    or any(unit.get("egm_uncharged") is True for unit in units.values())
+                ):
+                    self.stop_lending("egm_uncharged")
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError(
+                f"{LOG_TAG}: late_measured cannot use the node registry {registry.path}: {error}"
+            ) from error
+
+    def _auto_unregister(self) -> None:
+        registry = self._auto_registry()
+        if registry is None:
+            return
+        try:
+            # Runs at close, after the stop is set: wait for the lock on an
+            # event of its own, bounded by the holder timeout in `_acquire`.
+            with node_lock(self._node_lock_path, threading.Event()):
+                if self._egm_held_stop:
+                    self._auto_put()  # its EGM memory stays until exit: so does the stop
+                else:
+                    registry.remove(self._unit_key)
+        except (OSError, RuntimeError, ValueError, _Stopped) as error:
+            logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
+            if not self._egm_held_stop:  # the entry then expires like an abandoned one
+                registry._release(self._unit_key)
+
+    def _auto_seconds_left(self, now: float) -> Tuple[float, str]:
+        if self._auto_job_end is None:
+            self._auto_job_end = job_end_epoch(self._auto_environ(), self._probes.scontrol)
+        end, source = self._auto_job_end
+        if end is None:
+            return float(self.measured.horizon_seconds), "horizon"
+        return max(0.0, end - now), source
+
+    def _publish_uncharged(self, required: bool = False) -> None:
+        """Publish this donor's EGM stop to the job's other measured donors on the
+        node through the registry (node lock held). Raises RuntimeError when
+        ``required`` and the registry cannot be written."""
+        if self.measured is None:
+            return
+        try:
+            self._auto_put()
+        except (OSError, RuntimeError, ValueError) as error:
+            if required:
+                raise RuntimeError(
+                    f"{LOG_TAG}: cannot publish an uncharged EGM segment to the node registry: "
+                    f"{error}"
+                ) from error
+            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+
+    def _publish_fixed_uncharged(self, cgroup_path: Optional[str]) -> None:
+        """Publish a fixed-size or AUTO donor's uncharged segment to the job's measured
+        donors on the node, whose cgroup reading misses it (node lock held).
+        Weight 0: it moves no budget, it only stops their lending."""
+        registry = self._auto_registry()
+        if registry is None:
+            return
+        unit = {"weight": 0, "lent": 0, "rank": self.rank, "egm_uncharged": True, "quiet_s": 0}
+        first = self._fixed_unpublished is None
+        self._fixed_unpublished = (cgroup_path,)  # set first: it keeps the pending-stop file
+        try:
+            registry.put(self._unit_key, {**unit, "cgroup": cgroup_identity(cgroup_path)})
+            self._fixed_unpublished = None
+            self._release_pending_stop()  # the registry entry holds the peers from now on
+        except (OSError, RuntimeError, ValueError) as error:
+            if first:
+                logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+                # Retried until it lands: the memory stays until the process exits.
+                with contextlib.suppress(RuntimeError):  # no thread: never fails the lend
+                    threading.Thread(target=self._retry_fixed_uncharged, daemon=True).start()
+
+    def _hold_pending_stop(self) -> bool:
+        """Before a fixed or AUTO EGM setup (node lock held): hold the job's
+        pending-stop file, so that the job's measured donors hold until the
+        segment proves charged or its stop lands in the registry, even if the
+        first registry write fails. False when it cannot be held."""
+        import fcntl
+
+        registry = self._auto_registry()
+        if self.measured is not None or registry is None:
+            return True
+        path = _pending_stop_path(registry)
+        with NodeRegistry._held_lock:  # a forked child closes what `_held` lists
+            if path in NodeRegistry._held:
+                return True
+            try:
+                flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                fd = os.open(path, flags, 0o644)
+            except OSError:
+                return False
+            try:
+                if os.fstat(fd).st_uid != os.getuid():  # its owner could remove it
+                    raise PermissionError(path)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+            NodeRegistry._held[path] = fd
+        self._pending_path = path
+        return True
+
+    def _release_pending_stop(self) -> None:
+        """Release the pending-stop file, unless a stop of this donor is not in the
+        registry yet or its memory stays uncharged, unmeasured or after a failed setup."""
+        path = self._pending_path
+        if path is None or self._fixed_unpublished is not None or self._egm_held_stop:
+            return
+        with NodeRegistry._held_lock:
+            fd = NodeRegistry._held.pop(path, None)
+            if fd is not None:
+                os.close(fd)
+        self._pending_path = None
+        _stop_pending(self._auto_registry())  # removes the file once no donor holds it
+
+    def _retry_fixed_uncharged(self) -> None:
+        while self._fixed_unpublished is not None:
+            time.sleep(FIXED_PUBLISH_RETRY_S)
+            with contextlib.suppress(OSError, RuntimeError, _Stopped):
+                with node_lock(self._node_lock_path, threading.Event()):
+                    pending = self._fixed_unpublished
+                    if pending is not None:
+                        self._publish_fixed_uncharged(*pending)
+
+    def _uncharged_seen(self) -> bool:
+        """Whether a donor of this job on the node left an uncharged EGM
+        segment: this server's marker, a held pending-stop file, or a registry
+        entry. Call with the node lock held."""
+        if self._uncharged_marked():
+            return True
+        registry = self._auto_registry()
+        if registry is not None and _stop_pending(registry):
+            return True
+        return registry is not None and any(
+            unit.get("egm_uncharged") is True for unit in registry.units().values()
+        )
+
+    def _auto_node(self) -> Dict[str, Any]:
+        """The budget inputs of this node now. Call with the node lock held."""
+        probes = self._probes
+        registry = self._auto_registry()
+        units = registry.units() if registry is not None else {}
+        if registry is not None and self._unit_key not in units:
+            units = self._auto_put()
+        meminfo = _read_meminfo(probes.meminfo_path)
+        job = self._job_memory()
+        node_used = node_used_nonfile(probes.meminfo_path)
+        out: Dict[str, Any] = {
+            "active_gpus": sum(float(u.get("weight", 0)) for u in units.values()),
+            "donors_on_node": len(units),
+            "lent_node": sum(int(u.get("lent", 0)) for u in units.values()),
+            "memtotal": meminfo.get("MemTotal"),
+            "node_gpus": node_gpu_count(probes.gpu_proc_dir, probes.dev_dir),
+            "cgroup_limit": job.get("limit"),
+            "cgroup_path": job.get("path"),
+            # Who lent `lent_node`: a reading after a donor leaves or joins
+            # subtracts other lends, so it forms no slope with earlier ones.
+            "registry_members": sorted(units),
+        }
+        if job.get("limit") is None:
+            out["usage"], out["usage_source"] = node_used, "node_meminfo_nonfile"
+            return out
+        out["usage"], out["usage_source"] = job.get("nonfile"), "job_cgroup_nonfile"
+        # A cgroup counts only what it holds. A donor of another cgroup on this
+        # node (another job step's container), or of an unknown one, holds
+        # memory this cgroup misses, while ``lent_node`` counts its lends. The
+        # node's usage then sees them all; without it nothing is lent.
+        own = cgroup_identity(job.get("path"))
+        foreign = sum(
+            1
+            for key, unit in units.items()
+            if key != self._unit_key and (own is None or unit.get("cgroup") != own)
+        )
+        out["foreign_cgroup_donors"] = foreign
+        if foreign and out["usage"] is not None:
+            if node_used is None:
+                out["usage"], out["usage_source"] = None, "unknown_colocated_node_usage"
+            elif node_used > out["usage"]:
+                out["usage"], out["usage_source"] = node_used, "node_meminfo_nonfile_colocated"
+        return out
+
+    def _auto_sample(self) -> None:
+        with self._node_serialized():
+            node = self._auto_node()
+            # Refresh this donor's entry, so other jobs sharing the registry
+            # never take it for one a finished job left.
+            if self._auto_registry() is not None:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    self._auto_put()
+        if node["usage"] is None:
+            return
+        now = self._probes.clock()
+        # Readings of another scope (node or a cgroup) do not form one slope.
+        scope = self._usage_scope(node)
+        if scope != self._auto_sample_scope:
+            self._auto_samples.clear()
+            self._auto_sample_scope = scope
+        self._auto_samples.append((now, node["usage"] - node["lent_node"]))
+        while (
+            self._auto_samples
+            and self._auto_samples[0][0] < now - self.measured.slope_window_seconds
+        ):
+            self._auto_samples.popleft()
+
+    @staticmethod
+    def _usage_scope(node: Mapping[str, Any]) -> tuple:
+        """What a usage reading measures: samples of different scopes form no slope."""
+        return (
+            node.get("usage_source"),
+            node.get("cgroup_path"),
+            node.get("foreign_cgroup_donors", 0) > 0,
+            tuple(node.get("registry_members", ())),
+        )
+
+    def _auto_pass(self) -> Dict[str, Any]:
+        """One lending pass: measure, decide, lend and log. Returns the logged record."""
+        m = self.measured
+        now = self._probes.clock()
+        if self._auto_head is None:
+            self._auto_head = self._head_role(self.master, m.head_hosts)
+        head, basis = self._auto_head
+        buffer_per_gpu = m.head_buffer_per_gpu if head else m.buffer_per_gpu
+        seconds_left, end_source = self._auto_seconds_left(now)
+        slope = growth_slope(
+            list(self._auto_samples), now, m.slope_window_seconds, m.min_slope_span_seconds
+        )
+        first = self._auto_passes == 0
+        record: Dict[str, Any] = {
+            "pass": self._auto_passes,
+            "rank": self.rank,
+            "host": socket.gethostname(),
+            "head": head,
+            "head_basis": basis,
+            "seconds_left": round(seconds_left, 1),
+            "end_source": end_source,
+            "slope_gib_per_min": None if slope is None else round(slope * 60 / _GIB, 4),
+            "weight": self._auto_weight(),
+        }
+        amount, reason = 0, "unknown"
+        with self._node_serialized():
+            node: Dict[str, Any] = {}
+            if self._egm_stop is None and self._uncharged_seen():
+                # Another rank or server of this job found a segment its cgroup
+                # missed, so the usage this pass would read is too low.
+                self.stop_lending("egm_uncharged")
+            if self._egm_stop is not None:
+                reason = self._egm_stop
+            elif self._probes.registry_path is None:
+                reason = "registry_unavailable"
+            else:
+                node = self._auto_node()
+            record.update(node)
+            missing = [k for k in ("memtotal", "node_gpus", "usage") if not node.get(k)]
+            if node and (missing or node["active_gpus"] <= 0):
+                reason = "unknown_" + "_".join(missing or ["active_gpus"])
+            elif node:
+                if self._usage_scope(node) != self._auto_sample_scope:
+                    # The samples measure another scope than this reading.
+                    slope = None
+                    record["slope_gib_per_min"] = None
+                active = node["active_gpus"]
+                per_gpu = node["memtotal"] / node["node_gpus"]
+                if node["cgroup_limit"] is not None:
+                    per_gpu = min(per_gpu, node["cgroup_limit"] / active)
+                if m.budget_per_gpu is not None:
+                    per_gpu = min(per_gpu, m.budget_per_gpu)
+                # Co-located workers can count more GPUs than the node has.
+                budget = int(min(per_gpu * active, node["memtotal"]))
+                buffer = int(buffer_per_gpu * active)
+                amount, reason, terms = measured_lend(
+                    node_budget=budget,
+                    node_buffer=buffer,
+                    usage=node["usage"],
+                    lent_node=node["lent_node"],
+                    lent_unit=self._auto_lent,
+                    weight=self._auto_weight(),
+                    active_gpus=active,
+                    max_lent_per_node=m.max_lent_per_node,
+                    slope=slope,
+                    seconds_left=seconds_left,
+                    require_slope=m.first_lend_needs_slope or not first,
+                    granularity=len(self.shares) * m.granularity,
+                    min_segment=m.min_segment,
+                )
+                record.update(terms, budget=budget, buffer=buffer)
+                if reason == "buffer_short" and not self._auto_short_logged:
+                    logger.warning(
+                        f"{LOG_TAG}_AUTO_BUFFER_SHORT rank={self.rank}: the node is "
+                        f"{-terms['node_room']} bytes short of its {buffer}-byte buffer with "
+                        f"{node['lent_node']} bytes lent; lending holds until the room is back"
+                    )
+                self._auto_short_logged = reason == "buffer_short"
+                if amount > 0 and self.egm:
+                    # An EGM segment can turn out uncharged, which the job's
+                    # other servers learn only through the registry: lend only
+                    # while it takes writes.
+                    try:
+                        self._auto_put()
+                    except (OSError, RuntimeError, ValueError) as error:
+                        amount, reason = 0, "registry_unwritable"
+                        logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
+                if amount > 0:
+                    amount, segments = self._auto_lend_locked(amount)
+                    record["segments"] = segments
+                    record["lend_failed"] = any(
+                        seg.get("failures") or seg.get("short") for seg in segments
+                    )
+                    if amount == 0:
+                        reason = self._egm_stop or "lend_failed"
+        self._auto_passes += 1
+        if first and not m.first_lend_needs_slope:
+            # The slope is fit over serving from here on, not over warmup.
+            self._auto_samples.clear()
+        record.update(reason=reason, amount=amount, lent_unit=self._auto_lent)
+        tag = "AUTO_LEND" if amount > 0 else "AUTO_HOLD"
+        logger.info(f"{LOG_TAG}_{tag} {json.dumps(record, sort_keys=True, default=str)}")
+        return record
+
+    def _auto_lend_locked(self, amount: int) -> Tuple[int, List[Dict[str, Any]]]:
+        """Lend ``amount`` over the owned NUMA nodes, each cut to what it can
+        back. Returns the bytes lent and the segments. Call with the node lock held."""
+        m = self.measured
+        each = amount // len(self.shares) // m.granularity * m.granularity
+        segments: List[Dict[str, Any]] = []
+        lent = 0
+        for share in self.shares:
+            node = share.numa_node
+            if self.egm:
+                # An SSD-tier owner's staging comes out of the decided amount,
+                # so the job grows by the amount, not by amount and staging.
+                if self.ssd_tier is not None:
+                    size = (each - ssd_staging_bytes()) // m.granularity * m.granularity
+                else:
+                    size = each
+                if size < max(m.min_segment, m.granularity):
+                    segments.append({"numa_node": node, "bytes": 0, "below_min": size})
+                    continue
+                lent += self._auto_lend_egm_locked(node, size, segments)
+                continue
+            base = self._late_base(node)
+            # A segment that needs its own client also brings that client's
+            # transfer buffer: both come out of the decided amount.
+            size = each if base is not None else each - self.local_buffer_size
+            obtainable = node_obtainable_bytes(self._meminfo(node))
+            if obtainable is None:  # a node budget is no room on this socket: retried
+                unreadable = {"numa_node": node, "error": "NUMA memory unreadable"}
+                segments.append({"numa_node": node, "bytes": 0, "failures": [unreadable]})
+                continue
+            spare = obtainable - NODE_HEADROOM_BYTES
+            size = min(size, spare if base is not None else spare - self.local_buffer_size)
+            size = max(0, size) // m.granularity * m.granularity
+            if size < m.granularity:
+                segments.append({"numa_node": node, "bytes": 0, "obtainable": obtainable})
+                continue
+            reg = _Registration(f"late_auto{self._auto_passes}", DonorShare(node, 0, size), size)
+            segment: Dict[str, Any] = {"numa_node": node}
+            self._measured_lending = True
+            try:
+                if base is not None:
+                    self._mount_on_locked(base, reg)
+                else:
+                    self._open_client_locked(reg)
+            except _NoRoom as error:  # refused at the final check: recorded, retried
+                segment["failures"] = [{"numa_node": node, "error": str(error)}]
+            finally:
+                self._measured_lending = False
+                registered = reg in self._registrations
+                if registered:
+                    self._auto_lent += reg.bytes
+                    lent += reg.bytes
+                    self._auto_put()
+            segments.append({**segment, "bytes": reg.bytes if registered else 0})
+        return lent, segments
+
+    def _auto_lend_egm_locked(self, node: int, size: int, segments: List[Dict[str, Any]]) -> int:
+        """Lend ``size`` bytes of EGM homed on ``node``. Appends the segments and
+        returns the bytes lent. Call with the node lock held."""
+        lent = [0]
+
+        def count(nbytes: int) -> None:
+            # Counted as each segment registers, so that co-located donors
+            # see it even if a later step of this lend raises.
+            lent[0] += nbytes
+            self._auto_lent += nbytes
+            self._auto_put()
+
+        self._measured_lending = True
+        try:
+            summary = self._lend_egm_locked(
+                f"late_auto{self._auto_passes}", node, size, on_lent=count
+            )
+        finally:
+            self._measured_lending = False
+        segments.extend(summary["segments"])
+        if summary["lent"] < summary["planned"]:
+            short = summary["planned"] - summary["lent"]
+            failures = list(summary["refused"])
+            if summary["failed"] is not None:
+                failures.append(summary["failed"])
+            segments.append({"numa_node": node, "bytes": 0, "short": short, "failures": failures})
+        return lent[0]
+
+    def _auto_next_delay(self, failed: bool, record: Optional[Mapping[str, Any]] = None) -> float:
+        """Seconds to the next pass: after a failed or short lend, up to
+        ``lend_retries`` quick passes with doubling delays; after a growth-guard
+        hold with nothing lent, up to ``guard_resamples`` quick full passes; then
+        the normal cadence, and the count starts again."""
+        m = self.measured
+        if failed:
+            self._auto_resamples = 0
+            if self._auto_retries >= m.lend_retries:
+                # The quick passes start again after this normal-cadence one.
+                self._auto_retries = 0
+                return m.topup_seconds
+            delay = min(m.topup_seconds, m.lend_retry_seconds * (2**self._auto_retries))
+            self._auto_retries += 1
+            return delay
+        self._auto_retries = 0
+        held = record is not None and record.get("reason") == "growth_guard"
+        if not held or self._auto_lent > 0 or self._auto_resamples >= m.guard_resamples:
+            self._auto_resamples = 0
+            return m.topup_seconds
+        self._auto_resamples += 1
+        delay = min(m.topup_seconds, m.guard_resample_seconds)
+        logger.info(
+            f"{LOG_TAG}_AUTO_RESAMPLE rank={self.rank} resample={self._auto_resamples}/"
+            f"{m.guard_resamples} in {delay:g} s"
+        )
+        return delay
+
+    def _auto_wait_traffic(self) -> bool:
+        """Wait for the first request when the executor asks. False when closing."""
+        if not self.wait_traffic or self.traffic_probe is None:
+            return True
+        started = self._probes.clock()
+        while not self.traffic_probe():
+            if self._probes.clock() - started >= self.measured.traffic_timeout_seconds:
+                logger.warning(f"{LOG_TAG}_AUTO: no request arrived; lending anyway")
+                return True
+            if self._stop.wait(TRAFFIC_POLL_S):
+                return False
+        return True
+
+    def _auto_loop(self) -> None:
+        m = self.measured
+        try:
+            if self._stop.wait(self.late_delay_seconds) or not self._auto_wait_traffic():
+                return
+            clock = self._probes.clock
+            next_pass = next_sample = clock()
+            while not self._stop.is_set():
+                now = clock()
+                if now >= next_pass:
+                    record: Optional[Dict[str, Any]] = None
+                    try:
+                        record = self._auto_pass()
+                        failed = bool(record.get("lend_failed"))
+                    except _Stopped:
+                        return
+                    except Exception as error:  # noqa: BLE001 - this pass holds; the next one retries
+                        self._auto_passes += 1
+                        failed = True
+                        logger.error(f"{LOG_TAG}_AUTO_FAILED pass rank={self.rank}: {error}")
+                    next_pass = now + self._auto_next_delay(failed, record)
+                    next_sample = clock()
+                if now >= next_sample:
+                    try:
+                        self._auto_sample()
+                    except _Stopped:
+                        return
+                    except Exception as error:  # noqa: BLE001 - one sample lost
+                        logger.warning(f"{LOG_TAG}_AUTO sample failed rank={self.rank}: {error}")
+                    next_sample = now + m.sample_seconds
+                if self._stop.wait(max(0.0, min(next_pass, next_sample) - clock())):
+                    return
+        except _Stopped:
+            return
+        except BaseException as error:  # noqa: BLE001 - nobody to raise to
+            self._late_error = error
+            logger.error(f"{LOG_TAG}_FAILED phase=late_auto rank={self.rank}: {error}")
+
+    def _auto_start(self) -> None:
+        """Start the measured lending thread once, on the owners of a NUMA share only."""
+        with self._lock:
+            if self._auto_started or not self.shares or self._stop.is_set():
+                return
+            self._auto_started = True
+            self._late_thread = threading.Thread(
+                target=self._auto_loop, name="store-host-donor-late-auto", daemon=True
+            )
+            self._late_thread.start()
+        params = {k: v for k, v in self.measured.__dict__.items() if k != "head_hosts"}
+        record = {"rank": self.rank, "weight": self._auto_weight(), "params": params}
+        logger.info(f"{LOG_TAG}_AUTO_START {json.dumps(record, sort_keys=True)}")
 
     # -- shutdown -------------------------------------------------------------
 
@@ -2799,6 +4095,8 @@ class StoreHostDonor:
                     continue
             ok = self._retire(reg) and ok
         self._closed = ok
+        if ok and self.measured is not None:
+            self._auto_unregister()
         return ok
 
     def summary(self) -> Dict[str, Any]:
@@ -2830,9 +4128,24 @@ def active_donor() -> Optional[StoreHostDonor]:
 
 
 def egm_lending_stopped() -> bool:
-    """Whether the active donor stopped lending EGM for good, so it adopts nothing."""
+    """Whether the active donor stopped lending EGM for good, so it adopts nothing.
+
+    A measured donor first takes up a stop the job published since it started.
+    """
     donor = active_donor()
-    return donor is not None and donor.egm_stop is not None
+    if donor is None:
+        return False
+    if donor.measured is not None and donor.egm and donor.egm_stop is None:
+        try:
+            with donor._node_serialized():
+                if donor._uncharged_seen():
+                    donor.stop_lending("egm_uncharged")
+        except Exception as error:  # noqa: BLE001 - every rank must reach the budget exchange
+            # An unreadable registry stops this rank's lending; the stop is its
+            # own, never published to the job's other donors.
+            logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={donor.rank}: {error}")
+            donor.stop_lending("egm_registry_unreadable")
+    return donor.egm_stop is not None
 
 
 def check_store_pool(master: str, metadata_server: str) -> None:
@@ -2975,6 +4288,10 @@ def start_store_host_donor(
     if "node_lock" not in donor_kwargs:
         if auto is not None and auto.job_memory_limit is not None:
             require_shared_node_lock("store_host_donor.late_auto.job_memory_limit", environ)
+        if config.late_size_per_node == "auto" and getattr(config, "late_measured", None):
+            # Co-located donors split one node budget through the registry
+            # beside the lock, so they must all open the same one.
+            require_shared_node_lock("store_host_donor.late_measured", environ)
         # The lock comes from the same environment the check above read.
         lock_path, named = node_lock_path(environ)
         if named:
@@ -3022,16 +4339,33 @@ def start_store_host_donor(
 
 
 def _late_sizing(config: Any, environ: Mapping[str, str]) -> tuple:
-    """(late_auto, fixed late bytes per node) of a config.
+    """(late_auto, measured, fixed late bytes per node) of a config.
 
-    ``auto`` sizes the late portion from the ``late_auto`` budget; anything
-    else is a fixed size per node.
+    ``auto`` sizes the late portion from the ``late_auto`` budget or from
+    measured memory (``late_measured``); anything else is a fixed size per node.
     """
-    if config.late_size_per_node == "auto":
-        if config.late_auto is None:
-            raise ValueError(f"{LOG_TAG}: late_size_per_node 'auto' needs late_auto")
-        return _late_auto_from_config(config.late_auto, environ), 0
-    return None, _parse(config.late_size_per_node)
+    measured = getattr(config, "late_measured", None)
+    if config.late_size_per_node != "auto":
+        return None, None, _parse(config.late_size_per_node)
+    if measured is not None and config.late_auto is None:
+        optional = (measured.budget_per_gpu, measured.max_lent_per_node)
+        budget, max_lent = (None if v is None else _parse(v) for v in optional)
+        return (
+            None,
+            MeasuredAuto(
+                buffer_per_gpu=_parse(measured.buffer_per_gpu),
+                head_buffer_per_gpu=_parse(measured.head_buffer_per_gpu),
+                budget_per_gpu=budget,
+                max_lent_per_node=max_lent,
+                head_hosts=tuple(measured.head_hosts) if measured.head_hosts else None,
+            ),
+            0,
+        )
+    if config.late_auto is None or measured is not None:
+        raise ValueError(
+            f"{LOG_TAG}: late_size_per_node 'auto' needs exactly one of late_auto and late_measured"
+        )
+    return _late_auto_from_config(config.late_auto, environ), None, 0
 
 
 def _build_donor(
@@ -3050,7 +4384,7 @@ def _build_donor(
         else (list(numa_nodes) if numa_nodes is not None else cpu_numa_nodes())
     )
     startup = _parse(config.startup_size_per_node)
-    auto, late = _late_sizing(config, environ)
+    auto, measured, late = _late_sizing(config, environ)
     shares = plan_shares(startup, late, nodes, local_rank, local_size)
     pool = resolve_pool_settings(config.master, environ, timeout=config.master_timeout)
     master = pool.master
@@ -3079,6 +4413,16 @@ def _build_donor(
             "donation needs an rdma pool (a tcp segment is committed only when the pool "
             "writes it, so no room check can hold)"
         )
+    if getattr(config, "ssd_tier", None) is not None:
+        tier = config.ssd_tier
+        donor_kwargs = {
+            "ssd_tier": SsdTier(
+                root=tier.root,
+                node_capacity=_parse(tier.node_capacity),
+                dram_per_node=_parse(tier.dram_per_node),
+            ),
+            **donor_kwargs,
+        }
     hbm = _parse(config.hbm_lend_size_per_gpu)
     device_name = ""
     if (shares or hbm) and not egm:
@@ -3133,6 +4477,7 @@ def _build_donor(
         late_mode=config.late_mode,
         late_delay_seconds=config.late_delay_seconds,
         late_auto=auto,
+        measured=measured,
         startup_per_node=startup,
         numa_nodes=nodes,
         **donor_kwargs,
@@ -3143,7 +4488,7 @@ def _build_donor(
         "local_size": local_size,
         "numa_nodes": nodes,
         "startup_per_node": startup,
-        "late_per_node": "auto" if auto is not None else late,
+        "late_per_node": "measured" if measured else ("auto" if auto is not None else late),
         "late_auto": None
         if auto is None
         else {k: v for k, v in auto.__dict__.items() if k != "head_hosts"}

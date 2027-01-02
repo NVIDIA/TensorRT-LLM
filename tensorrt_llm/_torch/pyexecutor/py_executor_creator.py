@@ -78,8 +78,8 @@ from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
                     is_mla, kv_cache_manager_v2_incompatible_features)
-from .config_utils import (is_decode_only, is_minimax_m3,
-                           resolve_cache_transceiver_config,
+from .config_utils import (configured_disagg_role, is_decode_only,
+                           is_minimax_m3, resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import (KvCacheConnectorManager,
                                             KvCacheConnectorScheduler)
@@ -2440,6 +2440,14 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
+    if getattr(donor, "measured", None) is not None:
+        # A disaggregated server lends once serving began, unless it is known
+        # to generate: a context server may start without a role hint.
+        llm_args = py_executor.llm_args
+        donor.wait_traffic = (is_disagg_enabled(
+            getattr(llm_args, "cache_transceiver_config", None)) and
+                              configured_disagg_role(llm_args) != "generation")
+        donor.traffic_probe = lambda: py_executor.num_fetch_requests > 0
     _fleet_vote(dist, donor.wait_startup)
     _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
@@ -2454,7 +2462,8 @@ def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
 
     Ranks on one node lend from one memory budget, so a segment the job
     cgroup missed on any of them makes the accounting of all of them unsafe.
-    Other stops stay on their rank. The
+    Only that uncharged stop is shared (for measured donors also an
+    unmeasured one, which they publish alike); other stops stay on their rank. The
     ranks on a node also agree on the scope of the marker that carries a stop
     found later, during a late pass. A collective: every rank calls it, and
     it is a no-op off EGM.
@@ -2466,7 +2475,9 @@ def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
     peers = [(stop, token) for node, stop, token in stops if node == host]
     # The first rank on the node names the scope, the same on every rank.
     donor.set_egm_scope(peers[0][1])
-    if any(stop == "egm_uncharged" for stop, _ in peers):
+    shared = ("egm_uncharged", "egm_unmeasured") if getattr(
+        donor, "measured", None) is not None else ("egm_uncharged", )
+    if any(stop in shared for stop, _ in peers):
         donor.stop_lending("egm_uncharged")
 
 

@@ -6557,6 +6557,12 @@ def create_py_executor_resources(
 
     if (not isinstance(kv_cache_manager, KVCacheManagerV2)
             and scheduler_config is not None
+            and scheduler_config.context_srpt_max_wait_s is not None):
+        logger.warning(
+            "scheduler_config.context_srpt_max_wait_s is ignored: it needs the "
+            "KV cache manager V2 scheduler")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
             and scheduler_config.context_chunk_cap is not None):
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
@@ -6640,6 +6646,8 @@ def create_py_executor_resources(
             preempt_least_prefill_progress=model_hooks.ctx_only_preemption
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
+            srpt_max_wait_s=(scheduler_config.context_srpt_max_wait_s
+                             if scheduler_config is not None else None),
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
