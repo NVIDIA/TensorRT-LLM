@@ -132,9 +132,13 @@ def test_encoder_replay_window_covers_block(
     class BackendReached(Exception):
         pass
 
-    def initialize_backend(manager: CSA2CacheManager, *_args: object, **_kwargs: object) -> None:
+    def initialize_backend(
+        manager: CSA2CacheManager, kv_cache_config: KvCacheConfig, *_args: object, **_kwargs: object
+    ) -> None:
+        manager.enable_block_reuse = kv_cache_config.enable_block_reuse
         assert manager._decoder_replay_window == replay_window
         assert manager._encoder_replay_enabled == (encoder_replay is not False)
+        assert manager.has_context_recovery is (encoder_replay is not False and block_reuse)
         raise BackendReached
 
     def estimate_cache(*args: object, **_kwargs: object) -> None:

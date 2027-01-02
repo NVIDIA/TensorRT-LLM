@@ -77,6 +77,14 @@ static SizeType32 reuse_adjusted_compute(SizeType32 chunkSize, SizeType32 reusab
     return std::max<SizeType32>(0, contextRemaining - reusable);
 }
 
+static SizeType32 contextComputeTokens(LlmRequest const& llmReq, SizeType32 chunkSize)
+{
+    SizeType32 const contextRemaining = llmReq.getContextRemainingLength();
+    SizeType32 const reusable
+        = llmReq.isFirstContextChunk() ? std::min(llmReq.getEstimatedReusableTokens(), contextRemaining) : 0;
+    return reuse_adjusted_compute(chunkSize, reusable, contextRemaining);
+}
+
 MicroBatchScheduler::MicroBatchScheduler(std::optional<batch_scheduler::ContextChunkingConfig> ctxChunkConfig,
     std::optional<SizeType32> maxContextLength, LlmRequestState noScheduleUntilState,
     LlmRequestState noScheduleAfterState)
@@ -95,11 +103,7 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
     SizeType32 numCtxTokens{0};
     for (auto const& llmReq : contextsToBeChunked)
     {
-        SizeType32 const chunkSize = llmReq->getContextChunkSize();
-        SizeType32 const contextRemaining = llmReq->getContextRemainingLength();
-        SizeType32 const reusable
-            = llmReq->isFirstContextChunk() ? std::min(llmReq->getEstimatedReusableTokens(), contextRemaining) : 0;
-        numCtxTokens += reuse_adjusted_compute(chunkSize, reusable, contextRemaining);
+        numCtxTokens += contextComputeTokens(*llmReq, llmReq->getContextChunkSize());
     }
 
     // Discard draft tokens that won't fit into the existing chunk unit, max
@@ -116,19 +120,21 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
 
             if (maxContextLength)
             {
-                // How much space is remaining before reaching maxContextLength?
-                SizeType32 remainingContextLength = maxContextLength.value() - llmReq->getContextChunkSize();
+                // How much compute space is remaining before reaching maxContextLength?
+                SizeType32 const reqCompute = contextComputeTokens(*llmReq, llmReq->getContextChunkSize());
+                SizeType32 const remainingContextLength = maxContextLength.value() - reqCompute;
                 remainingSpaceForDraftTokens = std::min(remainingSpaceForDraftTokens, remainingContextLength);
             }
+            remainingSpaceForDraftTokens = std::max(SizeType32{0}, remainingSpaceForDraftTokens);
+            SizeType32 keptDrafts = std::min(llmReq->getNumDraftTokens(), remainingSpaceForDraftTokens);
             if (ctxTokensCapacity)
             {
                 // How much space is remaining before reaching ctxTokensCapacity?
-                remainingSpaceForDraftTokens
-                    = std::min(remainingSpaceForDraftTokens, ctxTokensCapacity.value() - numCtxTokens);
-                numCtxTokens += remainingSpaceForDraftTokens;
+                keptDrafts = std::max(SizeType32{0}, std::min(keptDrafts, ctxTokensCapacity.value() - numCtxTokens));
+                numCtxTokens += keptDrafts;
             }
             // Discard draft tokens.
-            SizeType32 const draftTokensToDiscard = llmReq->getNumDraftTokens() - remainingSpaceForDraftTokens;
+            SizeType32 const draftTokensToDiscard = llmReq->getNumDraftTokens() - keptDrafts;
             if (draftTokensToDiscard > 0)
             {
                 TLLM_LOG_DEBUG("Discarding %d draft tokens", draftTokensToDiscard);
@@ -146,7 +152,8 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
 //
 // Budget accounting is compute-aware: tokens covered by the reusable KV-cache prefix
 // (getEstimatedReusableTokens) are served from cache and do not consume forward-pass
-// capacity. Only tokens beyond that prefix count against ctxTokensCapacity.
+// capacity. Only tokens beyond that prefix count against ctxTokensCapacity and
+// maxContextLength.
 // The reusable prefix is only considered on the very first chunk of a request
 // (isFirstContextChunk), since subsequent chunks start past the cached prefix.
 //
@@ -187,7 +194,7 @@ void MicroBatchScheduler::setCtxRequestsChunkSize<MicroBatchScheduler::ContextCh
             SizeType32 const computeIncrement = actualCompute - pastCompute;
 
             if ((ctxTokensCapacity && numCtxTokens + computeIncrement > ctxTokensCapacity.value())
-                || (maxContextLength && actualChunkSize > maxContextLength.value()))
+                || (maxContextLength && actualCompute > maxContextLength.value()))
             {
                 llmReq->setContextChunkSize(pastChunkSize);
                 continue;

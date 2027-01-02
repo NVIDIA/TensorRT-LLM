@@ -72,7 +72,9 @@ total end-to-end latency. In summary, one should select reasonably high max_num_
 The original behavior was to process all context tokens at once. However, this feature splits the context into several chunks. In this way, the
 context chunks can be batched with more tokens during the generation phase,
 which should increase overall throughput. Chunking contexts also removes
-constraints on input length. To enable this feature, the FMHA paged kv-cache also
+constraints on input length when `max_num_tokens` is at least the context chunk
+unit (`tokens_per_block`, or `max(256, tokens_per_block)` with sliding-window
+attention). To enable this feature, the FMHA paged kv-cache also
 needs to be enabled. Except for the last chunk, the size of each context chunk needs to be an integer multiple of the kv-cache block size.
 
 ## KV Cache
@@ -144,4 +146,4 @@ The [visualization](#the-schedulers) of the TensorRT LLM scheduler showed that i
 
 ![TRT-LLM Scheduler Visualization Chunked Context 1](../media/TRTLLM_Scheduler_Vis_Chunked_Context_1.svg)
 
-This is extremely beneficial for several reasons. First, it eliminates the possibility of requests with large prompts (relative to max num tokens) not being scheduled due to other requests already in-flight. In production workloads, this can mitigate queuing effects and worst case TTFT numbers. Second, it allows for setting smaller values of max num tokens, since you no longer need max num tokens to be at least as large as the longest prompt you want to support. For long-context cases this is extremely important, because setting extremely large values of max-num tokens takes away from memory available to be used as kv-cache. Given that, in the worst-case scenario, chunked context has minimal impact on performance but can significantly benefit it in many situations, NVIDIA recommends that you always enable it.
+This is extremely beneficial for several reasons. First, it eliminates the possibility of requests with large prompts (relative to max num tokens) not being scheduled due to other requests already in-flight. In production workloads, this can mitigate queuing effects and worst case TTFT numbers. Second, it allows for setting smaller values of `max_num_tokens` (as long as `max_num_tokens` is at least the context chunk unit), since you no longer need `max_num_tokens` to be at least as large as the longest prompt you want to support. For long-context cases this is extremely important, because setting extremely large values of max-num tokens takes away from memory available to be used as kv-cache. Given that, in the worst-case scenario, chunked context has minimal impact on performance but can significantly benefit it in many situations, NVIDIA recommends that you always enable it.

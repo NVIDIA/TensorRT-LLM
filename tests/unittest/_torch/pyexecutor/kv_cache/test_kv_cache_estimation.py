@@ -163,6 +163,31 @@ def test_mla_profile_respects_context_limit(
         assert sum(len(req.input_token_ids) for req in requests) == 8192
 
 
+@pytest.mark.parametrize(
+    "max_num_tokens,tokens_per_block,max_attention_window,max_seq_len",
+    [
+        pytest.param(16, 32, None, 262144, id="below_tokens_per_block"),
+        pytest.param(128, 32, [128], 262144, id="below_swa_chunk_unit"),
+    ],
+)
+def test_mla_profile_falls_back_below_chunk_unit_size(
+    mla_profile_creator: KvCacheCreator,
+    max_num_tokens: int,
+    tokens_per_block: int,
+    max_attention_window: list[int] | None,
+    max_seq_len: int,
+) -> None:
+    creator = mla_profile_creator
+    creator._max_num_tokens = max_num_tokens
+    creator._tokens_per_block = tokens_per_block
+    creator._max_seq_len = max_seq_len
+    creator._kv_cache_config = SimpleNamespace(max_attention_window=max_attention_window)
+    requests = creator._create_dummy_context_requests(max_seq_len)
+    assert creator._mla_chunked_profile_length is None
+    assert creator._profiled_prompt_len == max_num_tokens
+    assert all(len(req.input_token_ids) <= max_num_tokens for req in requests)
+
+
 def test_mla_profile_uses_runtime_chunk_dimensions(mla_profile_creator: KvCacheCreator) -> None:
     creator = mla_profile_creator
     features = creator._model_engine.attn_runtime_features
