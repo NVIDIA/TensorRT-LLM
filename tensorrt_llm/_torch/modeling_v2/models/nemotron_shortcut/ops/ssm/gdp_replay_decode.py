@@ -22,9 +22,11 @@ _MAX_CONV_RING_ROWS = 12
 _MAX_BANKED_RING_SLOTS = 16
 
 
-def _resolve_gdp_replay_op():
+def _resolve_gdp_replay_op(capability=None):
     try:
-        gdp_op, _ = get_gdp_replay_kernels()
+        gdp_op, _ = (
+            get_gdp_replay_kernels() if capability is None else get_gdp_replay_kernels(capability)
+        )
     except ModuleNotFoundError as error:
         if is_missing_replay_backend(error):
             return None
@@ -32,7 +34,18 @@ def _resolve_gdp_replay_op():
     return gdp_op
 
 
+# The sm_100 / sm_103 / sm_107 backend (CuTe DSL or FlashInfer), resolved at import.
 _GDP_OP = _resolve_gdp_replay_op()
+# Device index -> whether it is an sm_90 GPU, whose backend is the Triton package (first call per
+# device); other GPUs use _GDP_OP.
+_SM90_DEVICES: dict[int, bool] = {}
+
+
+def _backend_for(device: torch.device):
+    sm90 = _SM90_DEVICES.get(device.index)
+    if sm90 is None:
+        sm90 = _SM90_DEVICES[device.index] = torch.cuda.get_device_capability(device) == (9, 0)
+    return _resolve_gdp_replay_op((9, 0)) if sm90 else _GDP_OP
 
 
 def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
@@ -43,7 +56,7 @@ def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
 class GdpReplayDecode(OpWrapper):
     """Fused conv + gate + replay recurrence + gated RMSNorm decode op."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_90, Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="MTP speculative replay decode with active and inactive (-1) slots",
@@ -78,14 +91,15 @@ class GdpReplayDecode(OpWrapper):
         out: torch.Tensor,
         launch_dependents: bool = True,
     ) -> torch.Tensor:
-        assert _GDP_OP is not None, "gdp_conv_replay_kernels is not available"
         if not isinstance(flush_min, int) or isinstance(flush_min, bool):
             raise TypeError(f"flush_min must be an int (not bool), got {type(flush_min).__name__}")
         if not isinstance(launch_dependents, bool):
             raise TypeError(
                 f"launch_dependents must be a bool, got {type(launch_dependents).__name__}"
             )
-        _GDP_OP.gdp_conv_replay(
+        gdp_op = _backend_for(conv_in.device)
+        assert gdp_op is not None, "no GDP replay backend for this GPU"
+        gdp_op.gdp_conv_replay(
             conv_in,
             ab,
             conv_weight,
