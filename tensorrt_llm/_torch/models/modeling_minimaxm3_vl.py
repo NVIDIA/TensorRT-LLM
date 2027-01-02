@@ -681,10 +681,29 @@ def prepare_multimodal_inputs_embeds(
                 "mm_token_indices contains out-of-range positions for "
                 f"input_ids of length {int(input_ids.shape[0])}"
             )
+        if any(a >= b for a, b in zip(idx_list, idx_list[1:])):
+            raise ValueError("mm_token_indices must be strictly increasing without duplicates")
         merge = getattr(vision_tower, "spatial_merge_size", 2)
         image_runs: List[Tuple[int, int]] = []
         video_runs: List[Tuple[int, int]] = []
         cursor = 0
+
+        def _next_contiguous_run(n: int) -> Tuple[int, int]:
+            nonlocal cursor
+            chunk = idx_list[cursor : cursor + n]
+            if len(chunk) != n:
+                raise ValueError(
+                    "mm_token_indices length is shorter than the sum of "
+                    "per-item visual token counts derived from grid_thws"
+                )
+            if chunk[-1] - chunk[0] + 1 != n:
+                raise ValueError(
+                    "mm_token_indices must form a contiguous span per modality "
+                    f"item; got span [{chunk[0]}, {chunk[-1]}] for {n} expected tokens"
+                )
+            cursor += n
+            return (chunk[0], chunk[-1])
+
         # When ``mm_modality_order`` is supplied, walk per-item left-to-right
         # so a prompt with [video][image] gets video positions assigned to
         # video_runs and image positions to image_runs. Without the order
@@ -715,17 +734,11 @@ def prepare_multimodal_inputs_embeds(
                         f"mm_modality_order entries must be 'image' or 'video'; got {modality!r}"
                     )
                 n = compute_visual_token_count(g[0], g[1], g[2], merge)
-                chunk = idx_list[cursor : cursor + n]
-                if len(chunk) != n:
-                    raise ValueError(
-                        "mm_token_indices length is shorter than the sum of "
-                        "per-item visual token counts derived from grid_thws"
-                    )
+                run = _next_contiguous_run(n)
                 if modality == "image":
-                    image_runs.append((chunk[0], chunk[-1]))
+                    image_runs.append(run)
                 else:
-                    video_runs.append((chunk[0], chunk[-1]))
-                cursor += n
+                    video_runs.append(run)
             if img_idx != len(image_grid_list):
                 raise ValueError(
                     f"mm_modality_order consumed {img_idx} image items but "
@@ -739,24 +752,10 @@ def prepare_multimodal_inputs_embeds(
         else:
             for g in image_grid_list:
                 n = compute_visual_token_count(g[0], g[1], g[2], merge)
-                chunk = idx_list[cursor : cursor + n]
-                if len(chunk) != n:
-                    raise ValueError(
-                        "mm_token_indices length is shorter than the sum of "
-                        "per-item visual token counts derived from grid_thws"
-                    )
-                image_runs.append((chunk[0], chunk[-1]))
-                cursor += n
+                image_runs.append(_next_contiguous_run(n))
             for g in video_grid_list:
                 n = compute_visual_token_count(g[0], g[1], g[2], merge)
-                chunk = idx_list[cursor : cursor + n]
-                if len(chunk) != n:
-                    raise ValueError(
-                        "mm_token_indices length is shorter than the sum of "
-                        "per-item visual token counts derived from grid_thws"
-                    )
-                video_runs.append((chunk[0], chunk[-1]))
-                cursor += n
+                video_runs.append(_next_contiguous_run(n))
         if cursor != len(idx_list):
             raise ValueError(
                 f"mm_token_indices has {len(idx_list)} entries but the "
