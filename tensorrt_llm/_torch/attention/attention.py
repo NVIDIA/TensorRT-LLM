@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple, Union
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -44,8 +45,10 @@ def extract_extra_attrs(layer_idx: str, attn_type: str):
     assert metadata_ref is not None, "Attention metadata is not set"
     metadata = metadata_ref()
     assert isinstance(
-        metadata, (FlashInferAttentionMetadata, TrtllmAttentionMetadata)
-    ), "Metadata must be a subclass of FlashInferAttentionMetadata or TrtllmAttentionMetadata"
+        metadata,
+        (FlashInferAttentionMetadata, TrtllmAttentionMetadata,
+         TrtllmCoreMetadata
+         )), "Metadata must be FlashInfer or TRT-LLM attention metadata"
 
     attn_layers = extra_attrs.get(attn_type + "_layers", None)
     assert attn_layers is not None, "Attention layer is not registered"
@@ -563,7 +566,6 @@ class Attention(nn.Module):
         mapping_with_cp: Optional[Mapping] = None,
         head_dim: Optional[int] = None,
         use_gqa_decode_fmha: bool = False,
-        cache_context_plan: bool = False,
         context_fmha_head_dim_per_stage_kv: int = 0,
         context_last_rows_only: bool = False,
         register_to_config: bool = True,
@@ -591,7 +593,6 @@ class Attention(nn.Module):
             mapping_with_cp (Optional[Mapping]): Override mapping with CP configuration.
             use_gqa_decode_fmha (bool): With the TRTLLM backend, serve generation calls with the GQA decode FMHA
                 library (backends/fmha/gqa_decode.py), offering it the output gate and the prologue's FP8 KV append.
-            cache_context_plan (bool): Let the TRTLLM backend plan a context-only forward once for all layers.
             context_fmha_head_dim_per_stage_kv (int): See TrtllmAttention; 0 keeps the default context kernel.
             context_last_rows_only (bool): See TrtllmAttention; the layer reads only each context request's last row.
             register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
@@ -889,15 +890,11 @@ class Attention(nn.Module):
             attention_chunk_size=self.attention_chunk_size,
             sparse_params=sparse_params,
             gqa_decode=gqa_decode,
-            cache_context_plan=cache_context_plan,
             context_fmha_head_dim_per_stage_kv=
             context_fmha_head_dim_per_stage_kv,
             context_last_rows_only=context_last_rows_only,
             fmha_libs=fmha_libs,
         )
-        self.cache_context_plan = cache_context_plan
-        # (_use_quantize_output(), FP4 KV cache) once the weights are loaded, with cache_context_plan.
-        self._output_quant_flags: Optional[Tuple[bool, bool]] = None
 
         self.support_fused_qkv = self.attn.support_fused_qkv()
 
@@ -976,6 +973,10 @@ class Attention(nn.Module):
         return q, k, v
 
     def _use_quantize_output(self):
+        if (not self.has_quant_scale or self.attn_output_gate
+                or self.is_marlin_enabled):
+            return False
+
         # If o_proj can't consume, then no need to quantize the output to nvfp4
         if hasattr(self.attn, 'has_nvfp4'
                    ) and self.attn.has_nvfp4 and not self.o_proj.has_nvfp4:
@@ -1001,17 +1002,12 @@ class Attention(nn.Module):
             self.o_proj,
             'pre_quant_scale') and self.o_proj.pre_quant_scale is not None
 
-        return self.has_quant_scale and not self.attn_output_gate and not has_awq_pre_quant_scale and not self.is_marlin_enabled
+        return not has_awq_pre_quant_scale
 
     def _get_output_quant_flags(self) -> Tuple[bool, bool]:
-        """(_use_quantize_output(), FP4 KV cache); both depend only on the loaded quant config and o_proj."""
-        flags = self._output_quant_flags
-        if flags is None:
-            flags = (self._use_quantize_output(), self.quant_config is not None
-                     and self.quant_config.layer_quant_mode.has_fp4_kv_cache())
-            if self.cache_context_plan:
-                self._output_quant_flags = flags
-        return flags
+        """(_use_quantize_output(), FP4 KV cache)."""
+        return (self._use_quantize_output(), self.quant_config is not None
+                and self.quant_config.layer_quant_mode.has_fp4_kv_cache())
 
     def create_output(self, q: torch.Tensor, attn_metadata: AttentionMetadata,
                       mask_type: str):

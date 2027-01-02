@@ -1,0 +1,35 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# nvidia/Qwen3.8-27B-NVFP4 on one RTX PRO 6000 Blackwell (96 GB): agentic serving with long
+# reused prefixes, traces up to 256k tokens.
+# Runs the modeling_v2 sm_120 target qwen3_8_27b_nvfp4__sm_120__tp1: FP8 KV, no speculative
+# decoding. The GDN state is int16 rows with fp32 row scales, stored in the int8-typed pool that
+# mamba_ssm_cache_dtype: int8 selects.
+# Serves text only: the target refuses image and video requests. For image or video input,
+# set modeling_v2: "off", kv_cache_config.mamba_ssm_cache_dtype: auto and
+# kv_cache_config.enable_block_reuse: false. The support matrix lists no KV cache reuse with
+# images or video for Qwen3_5ForConditionalGeneration. enable_block_reuse: false also turns
+# off KV cache reuse for text requests.
+# For reasoning and tool calls, serve with --reasoning_parser qwen3_5 --tool_parser qwen3_coder.
+# GDN state snapshots are periodic, so a request reuses the cached prefix of an earlier one.
+modeling_v2: require
+max_batch_size: 128
+max_seq_len: 262144
+enable_chunked_prefill: true
+cuda_graph_config:
+  enable_padding: true
+  batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128]
+kv_cache_config:
+  dtype: fp8
+  mamba_ssm_cache_dtype: int8
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+  mamba_state_config:
+    periodic_snapshot_interval: 4096
+  free_gpu_memory_fraction: 0.85
+  avg_seq_len: 102150
+scheduler_config:
+  capacity_scheduler_policy: MAX_UTILIZATION
+stream_interval: 20
+trust_remote_code: true

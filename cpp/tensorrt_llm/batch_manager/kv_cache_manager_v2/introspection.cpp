@@ -79,6 +79,18 @@ std::pair<size_t, size_t> KvCacheIntrospection::livingCacheAndBatchCounts(KvCach
     return {manager.mLivingKvCaches.size(), manager.mLivingBatches.size()};
 }
 
+size_t KvCacheIntrospection::gpuPhysicalBytes(KvCacheManager& manager)
+{
+    auto const lock = manager.lockShared();
+    auto const& allocator = *manager.storage().mGpuPhysMemAllocator;
+    size_t total = 0;
+    for (auto const& pool : allocator.mPools)
+    {
+        total += (pool->outstandingCount() + pool->cachedCount()) * allocator.physMemSize();
+    }
+    return total;
+}
+
 KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBytes(KvCacheManager& manager)
 {
     auto const lock = manager.lockExclusive();
@@ -106,6 +118,20 @@ KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBy
         }
     }
     return result;
+}
+
+HostMemBackingConfig KvCacheIntrospection::hostPoolBackingConfig(
+    KvCacheManager& manager, CacheLevel level, PoolGroupIndex pgIdx, PoolIndex poolIdx)
+{
+    auto const lock = manager.lockShared();
+    auto const& pool = manager.storage().poolGroup(level, pgIdx).mPools.at(poolIdx);
+    TLLM_CHECK_WITH_INFO(pool->medium() == CacheTier::HOST_MEM,
+        "KvCacheIntrospection::hostPoolBackingConfig requires a HOST_MEM slot pool");
+    auto const& backing = static_cast<HostSlotPool const&>(*pool).mHostMem.mBacking;
+    return HostMemBackingConfig{
+        .numaNode = backing.numaNode(),
+        .allowRemoteNumaFallback = backing.allowRemoteNumaFallback(),
+    };
 }
 
 KvCacheIntrospection::ActivePageStats KvCacheIntrospection::activePageStats(KvCache const& kvCache)
@@ -362,7 +388,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
     std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
     std::vector<int32_t> const& inactiveRows, int unitChunks, std::vector<int32_t> const& residentValid,
-    std::vector<int32_t> const& unitMask)
+    std::vector<int32_t> const& unitMask, bool wideProbe)
 {
     CUstream const stream = nullptr;
     // Far enough into the clock that every age the probe accepts has a timestamp of its own
@@ -487,6 +513,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.historyTokens = reinterpret_cast<int32_t const*>(history.get());
         args.capacityTokens = reinterpret_cast<int32_t const*>(capacity.get());
         args.unitTokens = 1;
+        args.wideProbe = wideProbe;
         args.inFlightSlot
             = reinterpret_cast<int32_t*>(inFlight.get()) + countOffset * static_cast<size_t>(maxInFlightUnits);
         args.maxInFlightUnits = maxInFlightUnits;

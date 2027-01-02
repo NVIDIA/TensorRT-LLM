@@ -23,7 +23,7 @@ reference users read follows the registry rather than a hand-kept list.
 from dataclasses import fields
 
 from . import moe_resolution
-from .impl_identity import MOE_IMPL_REGISTRY, MoEImplId
+from .impl_identity import MOE_IMPL_REGISTRY, MoEImplId, descriptor_of
 from .moe_resolution import BACKEND_FAMILY, MoEImplClass, backend_family_of
 
 CATALOG_BEGIN = "<!-- BEGIN GENERATED MOE IMPL CATALOG: scripts/generate_moe_impl_catalog.py -->"
@@ -81,7 +81,7 @@ def moe_impl_catalog_markdown() -> str:
         shortest = MOE_IMPL_REGISTRY.shortest_query(identity, among=identities).compact()
         lines.append(
             f"| `{identity}` | `{shortest}` | {family_cell} | {rank} "
-            f"| {_cell(impl_cls.descriptor.doc)} |"
+            f"| {_cell(descriptor_of(impl_cls).doc)} |"
         )
 
     lines += ["", "Segment values a tactic can use, by field:", ""]

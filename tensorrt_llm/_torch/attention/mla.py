@@ -24,6 +24,7 @@ import torch
 from torch import nn
 
 import tensorrt_llm.quantization.utils.fp8_utils as fp8_utils
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -66,6 +67,7 @@ from .backends.interface import AttentionBackend, PositionalEmbeddingParams, Pre
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
+from .mla_rope_hadamard import mla_rope_hadamard_enabled, reject_mla_rope_hadamard
 from .rotary_embedding import RotaryEmbedding
 
 _MIN_STRIDED_KV_EXPAND_TOKENS = 4096
@@ -876,6 +878,18 @@ class MLA(nn.Module):
         self.rope_fusion = self.mqa.support_fused_rope()
         self.rotary_emb = None
         self.apply_rotary_emb = not self.rope_fusion
+        # TRTLLM_MLA_ROPE_HADAMARD=1 takes effect in the MLA RoPE kernels of the TRTLLM backend; a
+        # latent without a RoPE part has nothing to mix.
+        if mla_rope_hadamard_enabled() and self.qk_rope_head_dim > 0:
+            if self.kv_cache_dtype == "fp8_ds_mla":
+                reject_mla_rope_hadamard("MLA with the fp8_ds_mla KV cache")
+            for backend in (self.mha, self.mqa):
+                if backend is not None and not backend.supports_mla_rope_mixing():
+                    reject_mla_rope_hadamard(
+                        f"MLA on the {type(backend).__name__} attention backend"
+                    )
+            if self.apply_rotary_emb:
+                reject_mla_rope_hadamard("MLA with the RoPE applied by the module")
         if self.apply_rotary_emb:
             self.rotary_emb = RotaryEmbedding(
                 pos_embd_params.rope,
@@ -920,6 +934,8 @@ class MLA(nn.Module):
         )
         mla_weight_dtype = torch.float8_e4m3fn if has_fp8_block_scales else self.dtype
         if _uses_dense_fp4_mla(self):
+            # Its cache updates apply the RoPE in kernels of their own.
+            reject_mla_rope_hadamard("dense FP4 MLA (an NVFP4 KV cache without sparse attention)")
             # The absorption weights follow kv_b_proj: BF16, or FP8 with
             # 128x128 block scales. Generation has a BMM for each that writes
             # into the same fused Q slice, and the context path expands KV
@@ -930,7 +946,8 @@ class MLA(nn.Module):
                     "FP4 MLA requires fused RoPE on the TRTLLM backend without "
                     "fp8_ds_mla cache packing."
                 )
-            if not self.mqa.rope_params.duplicate_data:
+            mqa: TrtllmAttention = self.mqa
+            if not mqa.rope_params.duplicate_data:
                 raise ValueError("FP4 MLA requires RopeParams.duplicate_data=True.")
         self.k_b_proj_trans = nn.Parameter(
             torch.empty(
@@ -1123,7 +1140,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1132,12 +1148,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""
@@ -1748,7 +1764,7 @@ class MLA(nn.Module):
                 )
 
         if isinstance(self.mha, TrtllmAttention):
-            assert isinstance(attn_metadata, TrtllmAttentionMetadata)
+            assert isinstance(attn_metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
             if attn_metadata.helix_context_local_slots is not None:
                 if self.mha.uses_fp4_mla_attention:
                     raise NotImplementedError(
@@ -2009,7 +2025,8 @@ class MLA(nn.Module):
                     if self.kv_cache_dtype == "fp8_ds_mla":
                         fused_q[..., self.kv_lora_rank :] = q_pe
                     else:
-                        self.mqa.mla_rope_generation(
+                        mqa: TrtllmAttention = self.mqa
+                        mqa.mla_rope_generation(
                             fused_q,
                             q_pe,
                             latent_cache,
@@ -2107,8 +2124,8 @@ class MLA(nn.Module):
             cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
             cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
             fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
             quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
             helix_v_up=helix_v_up,
             **kwargs,
@@ -2237,7 +2254,10 @@ class MLA(nn.Module):
         )
 
         fused_q_fp8 = None
+        quant_scale_qkv = None
         if self._use_fused_q_fp8_context(attn_metadata, rope_applied_in_python):
+            mqa: TrtllmAttention = self.mqa
+            quant_scale_qkv = mqa.kv_scale_orig_quant
             # FP8 Q written once: nope columns by the bmm epilogue, rope columns
             # by the RoPE kernel (kOutputFp8Q). The attention op still takes a
             # bf16 Q for num_tokens / dtype; nothing reads it, so pass a view.
@@ -2322,7 +2342,7 @@ class MLA(nn.Module):
             # fused FP8-Q path only (both None otherwise): the C++ op skips
             # invokeMLAContextFp8Quantize when both are set.
             quant_q_buffer=fused_q_fp8,
-            quant_scale_qkv=self.mqa.kv_scale_orig_quant if fused_q_fp8 is not None else None,
+            quant_scale_qkv=quant_scale_qkv,
             **kwargs,
         )
         fused_q = None

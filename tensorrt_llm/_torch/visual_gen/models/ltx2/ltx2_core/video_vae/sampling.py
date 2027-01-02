@@ -55,6 +55,7 @@ class SpaceToDepthDownsample(nn.Module):
         if self.stride[0] == 2:
             x = torch.cat([x[:, :, :1, :, :], x], dim=2)
 
+        x_in = None
         if self.residual:
             x_in = rearrange(
                 x,
@@ -75,7 +76,7 @@ class SpaceToDepthDownsample(nn.Module):
             p3=self.stride[2],
         )
 
-        if self.residual:
+        if x_in is not None:
             x = x + x_in
 
         return x
@@ -107,6 +108,7 @@ class DepthToSpaceUpsample(nn.Module):
         self.out_channels_reduction_factor = out_channels_reduction_factor
 
     def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+        x_in = None
         if self.residual:
             x_in = rearrange(
                 x,
@@ -130,6 +132,6 @@ class DepthToSpaceUpsample(nn.Module):
         )
         if self.stride[0] == 2:
             x = x[:, :, 1:, :, :]
-        if self.residual:
+        if x_in is not None:
             x = x + x_in
         return x

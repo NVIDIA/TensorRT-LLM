@@ -182,6 +182,7 @@ def test_every_installed_family_library_loads():
             [sys.executable, "-c", _LOAD_ONE_FAMILY, family],
             capture_output=True,
             text=True,
+            timeout=300,
         )
         assert result.returncode == 0, (
             f"{library.name} failed to load:\n{result.stdout}\n{result.stderr}"

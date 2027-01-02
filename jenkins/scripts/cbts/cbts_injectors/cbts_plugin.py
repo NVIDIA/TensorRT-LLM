@@ -37,6 +37,7 @@ from cbts.coverage.collection.channel import (
     ContextServer,
     safe_print,
 )
+from cbts.coverage.collection.multi_node import is_disagg_functional_stage
 from cbts.coverage.collection.pool import install_pool_env_patch
 
 _server: Optional[ContextServer] = None
@@ -55,7 +56,11 @@ def pytest_configure(config: pytest.Config) -> None:  # noqa: D401 - pytest hook
     global _server
     install_pool_env_patch()
     try:
-        _server = ContextServer.start()
+        _server = (
+            ContextServer.start(strict_stop=True)
+            if is_disagg_functional_stage(os.environ.get("CBTS_STAGE", ""))
+            else ContextServer.start()
+        )
     except Exception as exc:
         # Report only: CBTS setup failure doesn't block test run. Nothing wraps this
         # hook, so the report itself must not be able to raise either -- that would
@@ -102,7 +107,24 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
                 ]
             )
 
-    yield
+    started = _synchronize_multi_node(nodeid, "start")
+    try:
+        yield
+    finally:
+        saved = _synchronize_multi_node(nodeid, "flush")
+        if started is False or saved is False:
+            with contextlib.suppress(Exception):
+                taints = [(None, nodeid, TAINT_INCOMPLETE, "multi_node_rank_sync_failed")]
+                if started is False:
+                    # A rank may still be on the preceding context. Its later
+                    # touches cannot be attributed to either case with confidence.
+                    taints.extend(
+                        [
+                            (None, "", TAINT_ATTRIBUTION, "multi_node_rank_sync_failed"),
+                            (None, "", TAINT_INCOMPLETE, "multi_node_rank_sync_failed"),
+                        ]
+                    )
+                hooks.active.record_channel_taints(taints)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -203,3 +225,12 @@ def _record_taints(taints: Iterable[tuple[Optional[str], str, str, str]]) -> Non
     # Folded into this process's leaf database, which its final save writes after
     # this hook returns.
     hooks.active.record_channel_taints(taints)
+
+
+def _synchronize_multi_node(nodeid: str, phase: str) -> Optional[bool]:
+    """Keep coverage synchronization failures out of pytest's result path."""
+    try:
+        return hooks.active.synchronize_multi_node(nodeid, phase)
+    except Exception as exc:
+        safe_print(f"[cbts] multi-node {phase} failed: {exc!r}")
+        return False

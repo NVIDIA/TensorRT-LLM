@@ -416,7 +416,9 @@ def test_gen_admission_precedes_readiness_wait_and_receive_publication(
     ] == [1, 1, 0]
 
 
-@pytest.mark.parametrize("is_kv_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "is_kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 @pytest.mark.parametrize("diagnostic_mode", ["disabled", "enabled", "failing"])
 def test_gen_admission_diagnostics_preserve_preparation_and_receive_behavior(
     monkeypatch: pytest.MonkeyPatch, is_kv_manager_v2: bool, diagnostic_mode: str
@@ -1284,6 +1286,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
 ) -> None:
     request_id = 41
     session = SimpleNamespace(
+        close=Mock(return_value=True),
         wait_complete=Mock(return_value=WaitResult.COMPLETED),
         status=SessionStatus.READY,
         has_transferring_tasks=Mock(return_value=False),
@@ -1302,12 +1305,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
         return_value=([], [], [request_id], [request_id], set())
     )
 
-    def retire_send_session(rid: int, **_kwargs) -> None:
-        transceiver._send_sessions.pop(rid, None)
-        transceiver._send_reqs.pop(rid, None)
-
-    transceiver._retire_send_session = Mock(side_effect=retire_send_session)
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"
@@ -1365,10 +1363,7 @@ def test_ctx_settlement_continues_when_diagnostic_session_snapshot_is_stale(
         return [], [], [request_id], [request_id], set()
 
     transceiver._ctx_consensus_outcome = Mock(side_effect=retire_before_diagnostic_snapshot)
-    transceiver._retire_send_session = Mock(
-        side_effect=lambda rid, **_kwargs: transceiver._send_reqs.pop(rid, None)
-    )
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"
@@ -1627,6 +1622,7 @@ def test_native_writer_result_precedes_local_destination_completion(
         request_id=31,
         params=DisaggregatedParams(disagg_request_id=request_id),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     report_token = b"report-token-123"
@@ -1719,6 +1715,7 @@ def test_native_deadline_diagnostics_preserve_fixed_nonterminal_timeout(
         sender=sender,
         timeout_s=0.1,
         overall_timeout_s=1.0,
+        prompt_embeds_digest=None,
     )
     session.send(_extent(7).local)
     session.send(_extent(7).local)

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inline-PTX pieces of `qsa_paged_sparse_gqa_nvfp4_verify`'s kernel beyond the ones the
 per-row kernel (`qsa_paged_sparse_gqa_nvfp4_decode`) already has: the union scan's bit
-operations, vector global loads and stores, the tcgen05 thread-sync fences, and tcgen05.mma issue with
-precomputed descriptors.
+operations and shared-memory hash atomics, vector global loads and stores, the tcgen05
+thread-sync fences, and tcgen05.mma issue with precomputed descriptors.
 
 `gemm_ts` issues every K step of a GEMM whose A operand sits in tensor memory from one
 inline-PTX block, the shared-memory descriptor of B advanced by immediates; the encodings are
@@ -64,6 +64,70 @@ def red_or_shared(saddr, v, *, loc=None, ip=None):
         loc,
         ip,
         side=True,
+    )
+
+
+@dsl_user_op
+def cas_shared(saddr, cmp, val, *, loc=None, ip=None):
+    """`atom.shared.cas.b32`: the old word at `saddr`."""
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [
+                _ir(saddr, cutlass.Int32, loc, ip),
+                _ir(cmp, cutlass.Int32, loc, ip),
+                _ir(val, cutlass.Int32, loc, ip),
+            ],
+            "atom.shared.cas.b32 $0, [$1], $2, $3;",
+            "=r,r,r,r",
+            loc,
+            ip,
+            side=True,
+        )
+    )
+
+
+@dsl_user_op
+def ballot(x, *, loc=None, ip=None):
+    """`vote.sync.ballot` of `x != 0` over the full warp."""
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [_ir(x, cutlass.Int32, loc, ip)],
+            "{ .reg .pred p; setp.ne.u32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xffffffff; }",
+            "=r,r",
+            loc,
+            ip,
+            side=True,
+        )
+    )
+
+
+@dsl_user_op
+def sts_u16(saddr, a, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [_ir(saddr, cutlass.Int32, loc, ip), _ir(a, cutlass.Int32, loc, ip)],
+        "{ .reg .b16 h; cvt.u16.u32 h, $2; st.shared.u16 [$1], h; mov.u32 $0, 0; }",
+        "=r,r,r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def lds_u16(saddr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            T.i32(),
+            [_ir(saddr, cutlass.Int32, loc, ip)],
+            "{ .reg .b16 h; ld.shared.u16 h, [$1]; cvt.u32.u16 $0, h; }",
+            "=r,r",
+            loc,
+            ip,
+            side=True,
+        )
     )
 
 

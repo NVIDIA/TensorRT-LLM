@@ -16,11 +16,12 @@ device tables (rewritten before each replay).
 import collections
 import contextlib
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
     csa2_gen_fmha as _gen_fmha,
 )
@@ -76,6 +77,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_local_window,
     csa2_shared_plan,
     csa2_shared_stage,
+    has_full_swa_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
     csa2_sparse_context,
@@ -190,7 +192,7 @@ class StepCtx:
     rid: torch.Tensor  # [n] int64 request row of each token
     cs: torch.Tensor  # [n] first position of the token's request in this step
     ce: torch.Tensor  # [n] one past its last position
-    segs: List[Tuple[int, int, int, int]]  # (t0, t1, row, span) per request
+    segs: list[tuple[int, int, int, int]]  # (t0, t1, row, span) per request
     kvm: object  # the CSA2CacheManager
     rope: Dict[int, torch.Tensor]  # 0: base-theta table, 1: compressed-KV (YaRN) table
     nreq: int  # table rows (requests in the batch, padding included)
@@ -216,26 +218,25 @@ class StepCtx:
     floor: Optional[torch.Tensor] = (
         None  # [n] first window position each row may read (bounded replay), else all
     )
-    # [nreq] int32: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
-    # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
-    hist_end: Optional[torch.Tensor] = None
+    # Host-side GLOBAL prefix lengths. Requests without pending Encoder replay have a zero prefix.
+    hist_end: list[int] | None = None
+    swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
 
 
-def _unpublished_history(
-    addr: torch.Tensor,
-    first: torch.Tensor,
-    cu_out: torch.Tensor,
-    hist_end: torch.Tensor,
-    ratio: int,
-) -> torch.Tensor:
-    """`addr` (an owner's GLOBAL write slot per compressed output) with -1 for the outputs an Encoder replay must not
-    publish: request `r`'s outputs (`cu_out[r]:cu_out[r + 1]`) whose group `[first, first + ratio)` ends at or before
-    its Global end `hist_end[r]`. Those rows are in the cache already (the replay's Global claim); stock's encoder
-    replay compresses each owner from `hist_end - hist_end % ratio` on (`_prepare_owner_tables`), which is the same
-    set of groups."""
-    out = torch.arange(addr.shape[0], device=addr.device)
-    req = torch.searchsorted(cu_out[1:].long(), out, right=True).clamp_max(hist_end.shape[0] - 1)
-    return torch.where(first.long() + ratio > hist_end.long()[req], addr, -1)
+def _replay_sources(
+    segs: list[tuple[int, int, int, int]], hist_end: list[int], ratio: int
+) -> list[slice]:
+    """Keep the source suffix used by CSA2TrtllmMetadata._prepare_owner_tables.
+
+    Historical queries rebuild SWA, but their compressor pages may already be
+    unmapped. Keep the first half of a pair crossing an odd prefix boundary.
+    """
+    slices = []
+    for begin, end, request, span in segs:
+        prefix = hist_end[request]
+        count = min(end - begin, max(0, span - (prefix - prefix % ratio)))
+        slices.append(slice(end - count, end))
+    return slices
 
 
 def _swa_plan(ctx: StepCtx, ratios) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -379,10 +380,19 @@ def _owner_plan(ctx: StepCtx, sources, ratios) -> dict:
     return plan
 
 
-def _context_owner_plan(ctx: StepCtx, sources, ratios) -> dict:
-    """`_owner_plan` of a context chunk: request `r` (`segs[r]`) has `t1 - t0` rows ending at position `span`, as the
-    engine's prepare uploads its query lengths and KV ends; its compression batch has as many output rows as the step
-    has rows (the engine's `capacity`)."""
+def _context_owner_plan(
+    ctx: StepCtx,
+    sources: list[int],
+    ratios: list[int],
+    source_slices: list[slice] | None = None,
+) -> dict:
+    """Build GLOBAL slots and compression offsets for a context chunk.
+
+    Each request normally contributes all rows in its segment. During Encoder replay,
+    `source_slices` selects one suffix per request for owners with the same compression ratio.
+    The offsets and output capacity count only the selected rows. Each request keeps its
+    original exclusive end position (`span`).
+    """
     n, dev = ctx.pos.shape[0], ctx.pos.device
     nreq = len(ctx.segs)
     i32 = dict(dtype=torch.int32, device=dev)
@@ -390,6 +400,9 @@ def _context_owner_plan(ctx: StepCtx, sources, ratios) -> dict:
     assert [r for _, _, r, _ in ctx.segs] == list(range(nreq)) and sum(rows) == n, (
         "requests in table order, every row"
     )
+    if source_slices is not None:
+        rows = [s.stop - s.start for s in source_slices]
+        n = sum(rows)
     cu = [0]
     for r in rows:
         cu.append(cu[-1] + r)
@@ -661,6 +674,7 @@ class _Attention(nn.Module):
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
         self.cand_block, self.cand_topk = cfg.candidate_block_size, cfg.candidate_topk_blocks
+        self.logits_budget = get_indexer_mqa_logits_elem_budget()
         self.index_topk, self.index_heads, self.index_hd = (
             cfg.index_topk,
             cfg.index_n_heads,
@@ -776,6 +790,7 @@ class _Attention(nn.Module):
         self.direct_decode = csa2_direct_decode_supported(self.hl, 1, dev)
         # whether the `gen_fmha` core serves this layer's heads and selection width here
         self.gen_fmha_core = csa2_gen_fmha_supported(self.hl, self.index_topk, dev)
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -906,6 +921,7 @@ class _Attention(nn.Module):
                 ctx.cands if self.uses_cands else None,
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 heuristic=self.prefill_self_sampling,
+                logits_budget=self.logits_budget,
             )
         if self.is_cand_source:
             ctx.cands = cands
@@ -1070,13 +1086,34 @@ class _Attention(nn.Module):
             req_cs=None if t.paged or t.floor is None else _req_cs(t),
         )
 
-    def _compress(self, ctx, x, pos, src=None):
-        """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
-        GLOBAL pool row each is published at and the first position of its pair: the engine's compressor
-        (`CSA2Compressor.project`: `csa2_compressor_project` over the bf16 projection, `src` when already made) on the
-        step's compressed groups (`_owner_plan`), for generation steps and context chunks alike."""
+    def _compress(
+        self,
+        ctx: StepCtx,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        src: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return normalized latents, index keys, GLOBAL slots and the first position of each group.
+
+        `src` is the compressor projection of `x` when the caller already made it.
+        Encoder replay restricts the compressor input to each request's live suffix.
+        Sliding-window attention still uses the full input.
+        """
         L = self.layer
-        plan = _owner_plan(ctx, self.sources, self.ratios)
+        if ctx.hist_end is None:
+            plan = _owner_plan(ctx, self.sources, self.ratios)
+        else:
+            # Restrict the state writes before compression. Masking GLOBAL
+            # slots afterwards still writes every historical KV/score row.
+            key = ("replay_owners", self.ratio)
+            if key not in ctx.cache:
+                slices = _replay_sources(ctx.segs, ctx.hist_end, self.ratio)
+                owners = [o for o in self.sources if self.ratios[o] == self.ratio]
+                ctx.cache[key] = slices, _context_owner_plan(ctx, owners, self.ratios, slices)
+            slices, plan = ctx.cache[key]
+            rows = x if src is None else src
+            rows = rows[slices[0]] if len(slices) == 1 else torch.cat([rows[s] for s in slices])
+            x, src = (rows, None) if src is None else (None, rows)
         _, slots, first, _, _, starts, ends, cu_comp = plan["owners"][L]
         if src is None:
             src = _compressor_source(self, x)
@@ -1102,14 +1139,13 @@ class _Attention(nn.Module):
             self.i_wk,
             self.ratio,
         )
-        if ctx.hist_end is not None:  # an Encoder replay's historical groups publish nothing
-            slots = _unpublished_history(slots, first, cu_comp, ctx.hist_end, self.ratio)
         return lat, k_raw, slots, first
 
     def publish_global(self, x: torch.Tensor, ctx: StepCtx) -> None:
-        """Owner layer at the bounded-replay boundary (stock's `prepare_ced_global_kv`): publish the compressed KV and
-        index-key rows of every row of `x` (the layer's normalised attention input) without running the layer; the layer
-        then runs over the replay rows only, with `ctx.published` set."""
+        """Publish the live KV and index-key rows before bounded replay narrows the input.
+
+        The layer then runs on the replay rows with `ctx.published` set.
+        """
         assert self.ratio == 1 and self.is_owner and not ctx.paged, (
             "the replay boundary is an unpooled KV owner of a context step"
         )
@@ -1558,7 +1594,20 @@ class _Attention(nn.Module):
         if ctx.mixed:
             return csa2_sparse_context(q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink)
         data, scale = csa2_sparse_context_o_a_input(
-            q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
+            q,
+            bank,
+            idx,
+            lens,
+            q_scale,
+            bmm1,
+            bmm2,
+            self.attn_sink,
+            pos,
+            rope_q,
+            self.gl,
+            full_swa_window=not self.ratio
+            and ctx.nreq == 1
+            and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
         )
         return csa2_o_projection_fp8_in(
             data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha

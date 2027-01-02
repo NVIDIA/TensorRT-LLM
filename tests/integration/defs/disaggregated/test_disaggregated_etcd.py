@@ -17,6 +17,7 @@ import os
 import signal
 import subprocess
 import time
+import traceback
 
 import requests
 from defs.common import single_host_ucx_env
@@ -405,8 +406,8 @@ def run_automated_disaggregated_test(example_dir, env=None, cwd=None):
         logger.info("✅ All automated disaggregated tests passed successfully!")
         return True
 
-    except Exception as e:
-        logger.exception(f"Error during automated test: {e}")
+    except Exception:
+        logger.error("Error during automated test:\n%s", traceback.format_exc())
         return False
     finally:
         cleanup_processes(processes)

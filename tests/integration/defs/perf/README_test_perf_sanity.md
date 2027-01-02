@@ -168,11 +168,13 @@ config-parse time rather than silently falling through to the default client.
 - Tunables are passed through `client_env_var` (`AGENTX_MAX_CTX`, `AGENTX_DURATION`,
   `AGENTX_WARMUP_PER_LANE`). Artifacts land in
   `{test_output_dir}/agentx.{server_idx}.{client_idx}/concurrency_{N}/`.
-- `al` (Mean Avg Decoded Tokens per Iter) is exempt from the spec-decoding hard-fail for
-  agentx lanes: it derives from a TRT-LLM-specific per-response field that `aiperf` does
-  not propagate. This loses no signal as long as the lane pins the accepted length with
-  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` (set per-yaml), which makes `al` a
-  restatement of a configured constant rather than a measurement.
+- The agentx lanes skip the hard check on `al` (Mean Avg Decoded Tokens per Iter).
+  `aiperf` omits the per-response field that TensorRT-LLM uses for this metric.
+  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` sets the expected draft count on eligible rows.
+  Placeholder rows keep their natural counts in the engine. The measured average can be lower
+  after parallel prefill or a disaggregated handoff with missing drafts.
+  With forced acceptance, every rejection sampling step uses an extra full-vocabulary tensor
+  to select proposal probabilities and bypasses the slot-indexed rejection override.
 
 ## Overview
 
@@ -245,7 +247,7 @@ There are two modes for perf sanity tests: aggregated (aggr) and disaggregated (
 
 **File Naming**: `xxx.yaml` (can contain `-` hyphen).
 
-**Example**: `gb200_gpt-oss-120b-fp4_8k1k_con4_ctx1_tp1_gen1_tp4_eplb0_mtp0_ccb-NIXL.yaml`
+**Example**: `b200_deepseek-r1-fp4_1k1k_con1_ctx1_dep4_gen1_tep8_eplb0_mtp3_ccb-NIXL.yaml`
 
 **Use Case**: Disaggregated architecture where model runs across multiple nodes with separate context (prefill) and generation (decode) servers.
 
@@ -599,6 +601,17 @@ All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added *
 
 A disagg config with `hardware.single_node: true` runs all of its workers on one node. `jenkins/scripts/perf/local/submit.py` then requests one node and one pytest task without `DISAGG_SERVING_TYPE`, and the test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. A plain `pytest` run on one node takes the same path. The test is skipped when the node has fewer GPUs than the workers need. Only e2e without DWDP is supported. Configs without the flag keep the per-role SLURM launch, even when their workers would fit on one node.
 
+### Shared nodes
+
+By default, each ctx and gen server gets whole nodes. A disagg config with `hardware.share_nodes: true` lets servers share a node:
+
+- The servers get GPUs in launch order: gen servers first, then ctx servers.
+- A server with fewer GPUs than a node shares its node with the next servers. A larger server gets whole nodes.
+- The job takes `ceil(total worker GPUs / gpus_per_node)` nodes.
+- Each server is still one SLURM step. A server with fewer GPUs than a node runs as an `--overlap` step, and `CUDA_VISIBLE_DEVICES` shows it only its GPUs.
+
+Both `submit.py` scripts reject a layout in which a server crosses a node boundary but does not get whole nodes. They also reject a layout that puts all servers on one node, and DWDP ctx servers. `local/submit.py` also rejects `hardware.single_node`. Both scripts also reject a `CUDA_VISIBLE_DEVICES` assignment in the worker env (`environment.worker_env_var`, `ctx_worker_env_var` or `gen_worker_env_var`, and `EXTRA_CONTAINER_EXPORTS` of `local/submit.py`) and in the `env_overrides` of `worker_config.ctx` or `worker_config.gen` (inline or in the file of their `extra_llm_api_config_path`): it would replace the GPU list of each server. Servers on one node share its host memory, so make sure that their host-memory use (for example, KV cache host tiers) fits on the node.
+
 ## Quick Reference for AI Agents
 
 When working with perf sanity tests, use these paths:
@@ -656,6 +669,8 @@ Calculate:
 | Nodes per gen worker | `ceil(gen_tp / gpus_per_node)` | `ceil(8/4) = 2` |
 | Total nodes | `(nodes_per_ctx * num_ctx) + (nodes_per_gen * num_gen)` | `1*1 + 2*1 = 3` |
 | Total GPUs | `total_nodes * gpus_per_node` | `3 * 4 = 12` |
+
+With `hardware.share_nodes: true` (see [Shared nodes](#shared-nodes)), total nodes is `ceil((ctx_tp * num_ctx + gen_tp * num_gen) / gpus_per_node)` instead.
 
 ### Step 3: Find the Test-db YAML File
 

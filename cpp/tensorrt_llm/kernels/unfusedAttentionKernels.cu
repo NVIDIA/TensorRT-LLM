@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.  All rights reserved.
  * Copyright (c) 2021, NAVER Corp.  Authored by CLOVA.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1668,20 +1668,24 @@ __global__ void transpose4dBatchMajorKVCache(T const* kSrc, T const* vSrc, KVCac
         return;
     }
 
-    // Get linear token index
-    int tokenIdx = idx / sizePerHeadDivX;
-    // Apply cyclic kv cache if tokenIdx >= max_attention_window_size.
-    // which means we will drop the tokens in the beginning if seqLen > max_attention_window_size.
-    int const tokenIdxLowerBound = max(sequence_lengths[batchIdx] - attentionWindowSize, 0);
-    // Get channel index
-    int const channelIdx = idx % sizePerHeadDivX;
-    if (tokenIdx >= sequence_lengths[batchIdx] || tokenIdx < tokenIdxLowerBound)
+    int const tokenIdx = idx / sizePerHeadDivX;
+    if (tokenIdx >= sequence_lengths[batchIdx])
     {
         return;
     }
 
-    // Get token index in kv cache
-    auto tokenKVIdx = kvCacheBuffer.getKVTokenIdx(tokenIdx);
+    // Paged decode addresses the block table by absolute token position. Only the
+    // linear buffer reuses rows within a head when the sequence exceeds the window.
+    int tokenKVIdx = tokenIdx;
+    if constexpr (std::is_same_v<KVCacheBuffer, KVLinearBuffer>)
+    {
+        if (tokenIdx < sequence_lengths[batchIdx] - attentionWindowSize)
+        {
+            return;
+        }
+        tokenKVIdx = kvCacheBuffer.getKVTokenIdx(tokenIdx);
+    }
+    int const channelIdx = idx % sizePerHeadDivX;
     // Get pointer to the dst block given sequence, head and token ids
     auto valDst = handle_k ? reinterpret_cast<T_dst*>(kvCacheBuffer.getKBlockPtr(batchIdx, tokenKVIdx))
                            : reinterpret_cast<T_dst*>(kvCacheBuffer.getVBlockPtr(batchIdx, tokenKVIdx));

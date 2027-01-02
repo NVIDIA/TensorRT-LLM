@@ -5,7 +5,7 @@
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.quantization.utils import fp8_utils
 
 _NATIVE_LINEARS = frozenset(("wq_a", "wq_b", "wkv", "index_wq_b", "o_b_proj"))
@@ -184,6 +184,42 @@ def load_attention_weights(
                     "CSA2 native weight-scale allocation does not match checkpoint geometry"
                 )
             native_scales[owner_name] = value.reshape_as(linear.weight_scale)
+    if native:
+        existing_scale = getattr(module, "o_a_proj_scale", None)
+        if existing_scale is not None:
+            existing_block128 = getattr(module, "_o_a_fp8_block128", None)
+            if existing_block128 is not None and existing_block128 != grouped_block128:
+                raise ValueError(
+                    "CSA2 reload cannot change o_a_proj scale layout between block-32 and block-128"
+                )
+            if grouped_block128 and get_sm_version() == 120:
+                o_a_shape = module.o_a_proj.shape
+                expected_pre = (o_a_shape[0], o_a_shape[1] // 128, o_a_shape[2] // 128)
+                if tuple(grouped_scales.shape) != expected_pre:
+                    raise ValueError(
+                        f"CSA2 reload o_a_proj scale shape mismatch: {tuple(grouped_scales.shape)} != {expected_pre}"
+                    )
+            elif (
+                tuple(grouped_scales.shape) != tuple(existing_scale.shape)
+                or grouped_scales.dtype != existing_scale.dtype
+            ):
+                raise ValueError(
+                    f"CSA2 reload o_a_proj scale mismatch: "
+                    f"{tuple(grouped_scales.shape)}/{grouped_scales.dtype} != "
+                    f"{tuple(existing_scale.shape)}/{existing_scale.dtype}"
+                )
+            if (
+                grouped_block128
+                and is_sm_100f()
+                and getattr(module, "_o_a_mxfp8_scale", None) is not None
+            ):
+                from .projection import mxfp8_weight_scale
+
+                if mxfp8_weight_scale(grouped_scales) is None:
+                    raise ValueError(
+                        "CSA2 reload cannot replace MXFP8-eligible o_a_proj_scale with "
+                        "non-power-of-two block-128 scales"
+                    )
     with torch.no_grad():
         for name, parameter in module.named_parameters():
             if name in prepared:
@@ -205,5 +241,14 @@ def load_attention_weights(
                     num_groups=weight.shape[0],
                     is_sfa=False,
                 )
-            module.o_a_proj_scale = grouped_scales
+            existing_scale = getattr(module, "o_a_proj_scale", None)
+            if (
+                existing_scale is not None
+                and existing_scale.shape == grouped_scales.shape
+                and existing_scale.dtype == grouped_scales.dtype
+                and existing_scale.device == grouped_scales.device
+            ):
+                existing_scale.copy_(grouped_scales)
+            else:
+                module.o_a_proj_scale = grouped_scales
             module._o_a_fp8_block128 = grouped_block128

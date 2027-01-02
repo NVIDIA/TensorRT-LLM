@@ -202,10 +202,17 @@ def _allocate_retained(nbytes: int) -> _HostMemory:
 
 
 def _checked_layout(manager: KVCacheManagerV2) -> ManagerLayout:
-    """The attach's checks of the manager: a v2 manager, no context or pipeline parallelism, no
-    lender yet, no recurrent state, no sparse buffer."""
+    """Check that the V2 manager can lend complete blocks.
+
+    Exclude DKV, context and pipeline parallelism, existing lenders, lossy codecs,
+    recurrent state, and sparse buffers.
+    """
     _manager.require_v2(manager)
     mapping = _manager.mapping(manager)
+    if _manager.has_dkv(manager):
+        raise ValueError(
+            "The KV cache lender cannot use DKV because each rank holds only one page of each logical block"
+        )
     # TODO: the layout derives only tensor-parallel shards, so context-parallel ranks, Helix's
     # included, would give different pages the same object_keys.
     cp_size = int(mapping.cp_size)

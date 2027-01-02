@@ -40,7 +40,7 @@ pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
     pytest.mark.skipif(
         not fa4_arch_supported() or fa4_forward() is None,
-        reason="FlashAttention-4 generation path needs SM90 or SM100",
+        reason="needs FlashAttention-4 generation support on this GPU",
     ),
 ]
 
@@ -177,6 +177,7 @@ def test_mixed_batch_kv_length_gate(min_kv, uses_fa4, spies, monkeypatch):
         monkeypatch.setenv("TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV", min_kv)
     monkeypatch.setenv("TLLM_FMHA_LIBS", _FA4)
     inputs = generate_inputs(case, seed=7)
+    golden = None
     if uses_fa4:
         golden = run_backend(case, "VANILLA", inputs, kv_dtype=torch.bfloat16, kv_layout="NHD")
     else:
@@ -188,6 +189,7 @@ def test_mixed_batch_kv_length_gate(min_kv, uses_fa4, spies, monkeypatch):
         case, "TRTLLM", inputs, kv_dtype=torch.bfloat16, fuse_rope=True, kv_layout="HND"
     )
     if uses_fa4:
+        assert golden is not None
         assert spies["fa4_rows"] and spies["regular_phases"] == ["context"]
         atol, rtol = _tolerances(case, torch.bfloat16)
         torch.testing.assert_close(out.float(), golden.float(), atol=atol, rtol=rtol)

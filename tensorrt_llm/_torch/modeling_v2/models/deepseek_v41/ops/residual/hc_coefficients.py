@@ -122,9 +122,19 @@ hc_coefficients = HcCoefficients()
 FMA_MAX_ROWS = 8  # the engine's `FMA_COEFF_MAX_ROWS` (`mhc_coefficient_fma.MAX_ROWS`)
 
 
+def _tf32_rows(hidden: int, sinkhorn_iters: int, device: torch.device) -> int | None:
+    """Use MMA only for the shape measured on SM103 with five draft tokens."""
+    if (hidden, sinkhorn_iters) == (5120, 20) and torch.cuda.get_device_capability(device) == (
+        10,
+        3,
+    ):
+        return 6
+    return None
+
+
 def hc_fma_fits(num_tokens: int, hidden: int, mult: int) -> bool:
     """Whether a boundary of `num_tokens` rows takes `hc_coefficients_fma` (a setup-free predicate, shapes only):
-    up to 8 rows, 4 copies, a width the kernel splits into 256-column CTAs, an sm_100 / sm_103 device. The engine also
+    up to 8 rows, 4 copies, a hidden size divisible by 64, an sm_100 / sm_103 device. The engine also
     requires the stream to be replicated over the TP group (attention TP), which is the caller's to know.
     """
     from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import (
@@ -147,35 +157,39 @@ def hc_fma_state(hc_fn: torch.Tensor, hidden: int, sinkhorn_iters: int) -> tuple
     """
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
-    fma.compile_all(hidden, sinkhorn_iters)
+    fma.compile_all(
+        hidden,
+        sinkhorn_iters,
+        device=hc_fn.get_device(),
+        tf32_rows=_tf32_rows(hidden, sinkhorn_iters, hc_fn.device),
+    )
     return fma.prepare_fma_weight(hc_fn), fma.fma_counter(hc_fn.device)
 
 
 class HcCoefficientsFma(OpWrapper):
-    """`hc_coefficients` of up to 8 rows in one CUDA-core launch (the engine's `MhcCoefficientFmaKernel`, the
-    built-in model's coefficients of small TP-replicated boundaries, #22360): a CTA per 256 residual columns forms the
-    24-wide mixer product and the sum of squares with FP32 FMAs, the last CTA to arrive sums the partials in CTA
-    order and runs the RMS scale, sigmoids and Sinkhorn. Runs at the direct decode's 58% shared-memory carveout, so
-    its CTAs share SMs with the attention it overlaps. With `release_after_wait` it lets its dependents launch from
-    its dependency wait on (a consumer that reads the coefficients only after its own wait, a split boundary).
+    """Compute the mixer and sum of squares in one launch. On SM103, six rows with hidden size
+    5120 and 20 Sinkhorn iterations use TF32 MMA on the same rounded weights as the FMA path. Both accumulate in FP32.
+    The last CTA reduces the partials before the RMS scale, sigmoids and Sinkhorn iterations.
+    Both release points request the same 58% shared memory carveout as direct decode.
+    With `release_after_wait`, dependents can launch after the dependency wait.
+    A split-boundary consumer reads the coefficients after its own wait.
 
     `weight` / `counter` are `hc_fma_state`'s; the other arguments are `hc_coefficients`'s.
     """
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
-        Cell(why="tep8 decode rows 6", spec=dict(n=6, d=5120)),
+        Cell(why="TF32 MMA, six rows", spec=dict(n=6, d=5120)),
         Cell(why="one row", spec=dict(n=1, d=5120)),
         Cell(why="eight rows: the kernel's edge", spec=dict(n=8, d=5120)),
         Cell(
-            why="tep8 decode rows 6, releasing dependents after its wait",
+            why="TF32 MMA, six rows, releasing dependents after its wait",
             spec=dict(n=6, d=5120, release=True),
         ),
     )
     note = """
-    FP32 products of the TF32-rounded weight with the BF16 residual (as DeepGEMM's TF32 GEMM forms them) in another
-    summation order: within a few 1e-5 relative of `hc_coefficients` (the engine measured 8.2e-6 / 6.7e-6 / 2.6e-5 for
-    pre / post / comb), so the `hc_coefficients` band against the float64 reference holds.
+    FMA and TF32 MMA both use the TF32-rounded weight and BF16 residual with FP32 accumulation.
+    Their reduction orders differ. The op tests compare both variants with the float64 reference.
     """
 
     def __call__(
@@ -200,6 +214,7 @@ class HcCoefficientsFma(OpWrapper):
         pre, post, comb = mhc_coefficients_fma(
             residual.view(n, hc_mult * d), weight, hc_scale, hc_base, rms_eps, hc_eps, hc_eps, post_mult,
             sinkhorn_iters, counter, release_after_wait=release_after_wait,
+            tf32=n == _tf32_rows(d, sinkhorn_iters, residual.device),
         )  # fmt: skip
         return pre.view(n, hc_mult), post.view(n, hc_mult), comb.view(n, hc_mult, hc_mult)
 
@@ -241,7 +256,16 @@ class HcCoefficientsFma(OpWrapper):
             residual, weight, hc_scale, hc_base, hc_mult, sinkhorn_iters, rms_eps, hc_eps, post_mult
         )
         n, _, d = residual.shape
-        assert hc_fma_fits(n, d, hc_mult), "1..8 rows, 4 copies, 256-column CTAs"
+        assert hc_fma_fits(n, d, hc_mult), "1..8 rows, 4 copies, hidden size divisible by 64"
+        if n == _tf32_rows(d, sinkhorn_iters, residual.device):
+            from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import (
+                prepare_fma_weight,
+            )
+
+            assert weight.data_ptr() % 16 == 0
+            assert torch.equal(
+                weight.view(torch.int32), prepare_fma_weight(weight).view(torch.int32)
+            ), "TF32-rounded weight from hc_fma_state"
         assert counter.dtype == torch.int32 and counter.numel() == 1, "hc_fma_state's ticket"
 
 

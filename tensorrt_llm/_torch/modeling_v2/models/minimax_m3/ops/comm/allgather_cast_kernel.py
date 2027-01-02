@@ -37,6 +37,11 @@
 # reserved. A flag only grows (multimem max of the epoch), so it needs no re-arming, and calls with different grids
 # share it: a reader waits until flag >= its epoch.
 #
+# peer_ilp (default off; same bits): the CTA's ready flag is raised by thread 32, which polls no flag, so the release's
+# wait for the pushes does not delay thread 0's poll; and each thread issues its vector's loads from all world - 1
+# peer slots before storing any of them (peers in rank order from rank + 1), instead of one load -> store round trip
+# per peer.
+#
 # ORDERING: every call must start after the previous call on its rank completed. The op launches the kernel without
 # programmatic dependent launch, so a launch waits for all prior work on the stream, whatever kernels run between two
 # calls (a PDL launch would rely on every kernel in between executing griddepcontrol.wait). The kernel still releases
@@ -204,6 +209,7 @@ def allgather_cast_kernel(
     flag_off: cutlass.Constexpr[int],  # first flag word of the workspace
     max_grid: cutlass.Constexpr[int],  # flag columns per rank
     fp32: cutlass.Constexpr[bool],  # fp32 shard copied as is (else bf16 widened to fp32)
+    peer_ilp: cutlass.Constexpr[bool] = False,  # see the header
 ):
     ve = VEC_ELEMS_FP32 if fp32 else VEC_ELEMS
     n_vec = rows * shard_cols // ve
@@ -237,7 +243,7 @@ def allgather_cast_kernel(
         v += cutlass.Int32(THREADS)
     prims.barrier_cta_sync(0)
     target = epoch + cutlass.Int32(1)
-    if tx == 0:
+    if tx == (32 if peer_ilp else 0):
         _multimem_max_release_sys(
             buf_mc.data_ptr(cutlass.Int32(flag_off) + rank * cutlass.Int32(max_grid) + cta).toint(),
             target,
@@ -274,21 +280,44 @@ def allgather_cast_kernel(
                     _trap()
     prims.barrier_cta_sync(0)
 
-    for r in cutlass.range_constexpr(world):
-        if cutlass.Int32(r) != rank:
-            src = buf_base + cutlass.Int32(r * slot)
-            v = lo + tx
-            while v < hi:
-                got = buf_uc.load(
-                    idx=src + v * cutlass.Int32(4), vector_size=4, alignment=16, is_volatile=True
+    if cutlass.const_expr(peer_ilp):
+        v = lo + tx
+        while v < hi:
+            row = v // cutlass.Int32(row_vecs)
+            col = v - row * cutlass.Int32(row_vecs)
+            peers = [(rank + cutlass.Int32(p)) % cutlass.Int32(world) for p in range(1, world)]
+            gots = [
+                buf_uc.load(
+                    idx=buf_base + r * cutlass.Int32(slot) + v * cutlass.Int32(4), vector_size=4, alignment=16,
+                    is_volatile=True,
                 )
-                row = v // cutlass.Int32(row_vecs)
-                col = v - row * cutlass.Int32(row_vecs)
+                for r in peers
+            ]  # fmt: skip
+            for i in cutlass.range_constexpr(world - 1):
                 _store_out(
-                    out, row * cutlass.Int32(out_row) + cutlass.Int32(r * shard_cols) + col * cutlass.Int32(ve),
-                    got, fp32,
+                    out, row * cutlass.Int32(out_row) + peers[i] * cutlass.Int32(shard_cols) + col * cutlass.Int32(ve),
+                    gots[i], fp32,
                 )  # fmt: skip
-                v += cutlass.Int32(THREADS)
+            v += cutlass.Int32(THREADS)
+    else:
+        for r in cutlass.range_constexpr(world):
+            if cutlass.Int32(r) != rank:
+                src = buf_base + cutlass.Int32(r * slot)
+                v = lo + tx
+                while v < hi:
+                    got = buf_uc.load(
+                        idx=src + v * cutlass.Int32(4),
+                        vector_size=4,
+                        alignment=16,
+                        is_volatile=True,
+                    )
+                    row = v // cutlass.Int32(row_vecs)
+                    col = v - row * cutlass.Int32(row_vecs)
+                    _store_out(
+                        out, row * cutlass.Int32(out_row) + cutlass.Int32(r * shard_cols) + col * cutlass.Int32(ve),
+                        got, fp32,
+                    )  # fmt: skip
+                    v += cutlass.Int32(THREADS)
 
     # Every CTA read the epoch before arriving; the last one advances it for the next call.
     if tx == 0:
@@ -316,9 +345,11 @@ def allgather_cast(
     fp32: cutlass.Constexpr[bool],
     use_pdl: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    peer_ilp: cutlass.Constexpr[bool] = False,
 ) -> None:
     allgather_cast_kernel(
         shard, out, buf_uc, buf_mc, flags, rank, grid, rows, shard_cols, world, slot, flag_off, max_grid, fp32,
+        peer_ilp,
     ).launch(
         grid=[grid, 1, 1],
         block=[THREADS, 1, 1],

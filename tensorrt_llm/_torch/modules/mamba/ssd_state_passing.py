@@ -1,7 +1,7 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_state_passing.py
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 #
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -207,8 +207,8 @@ def _state_passing_fwd(
             #   states are used are for each example of the batch.
             assert initial_states.shape == (batch, nheads, dim)
 
+    seqlen = seq_idx.shape[-1] if seq_idx is not None else 0
     if seq_idx is not None:
-        seqlen = seq_idx.shape[-1]
         assert seq_idx.shape == (batch, seqlen)
     out_dtype = states.dtype if out_dtype is None else out_dtype
     out = torch.empty((batch, nchunks, nheads, dim),
@@ -230,7 +230,7 @@ def _state_passing_fwd(
             len(chunk_offsets) if chunk_offsets is not None else 0,
             dim,
             nchunks,
-            seqlen if seq_idx is not None else 0,
+            seqlen,
             chunk_size,
             states.stride(0),
             states.stride(1),

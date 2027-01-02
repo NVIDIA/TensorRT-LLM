@@ -17,10 +17,10 @@ from .beam_shared_prefix import BeamSharedPrefixFmha  # noqa: F401
 from .combined import CombinedFmha
 from .cute_dsl_mla import CuteDslMlaFmha
 from .fallback import NATIVE_FMHA_LIBS, FallbackFmha
+from .flash_attn4_context import FlashAttn4ContextFmha  # noqa: F401
 from .flash_attn4_generation import FlashAttn4GenerationFmha  # noqa: F401
 from .flash_mla import FlashMlaFmha
 from .flashinfer_sparse_mla import FlashInferSparseMlaFmha
-from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from .fmha_v2 import FmhaV2Fmha
 from .fp4_mla import Fp4MlaFmha
 from .gqa_decode import GqaDecodeFmha
@@ -55,7 +55,6 @@ __all__ = [
     "FMHA_LIB_GROUPS",
     "FallbackFmha",
     "FlashInferSparseMlaFmha",
-    "FlashInferTrtllmGenFmha",
     "FlashMlaFmha",
     "Fmha",
     "FmhaCls",

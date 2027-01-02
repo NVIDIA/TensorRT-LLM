@@ -20,7 +20,7 @@ from tokenizers import Tokenizer
 from tokenizers.decoders import ByteFallback, ByteLevel, Fuse, Sequence, Strip
 from tokenizers.models import BPE, WordLevel
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
-from transformers import PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -215,3 +215,129 @@ def test_num_special_tokens_to_add_delegates_to_the_wrapped_tokenizer() -> None:
     assert tokenizer.num_special_tokens_to_add(
         pair=True
     ) == tokenizer.tokenizer.num_special_tokens_to_add(True)
+
+
+# ---------------------------------------------------------------------------
+# Byte-level incremental whitespace streaming
+# ---------------------------------------------------------------------------
+
+
+class _ByteDecoderTokenizer(PreTrainedTokenizer):
+    """Tiny byte vocabulary whose ``byte_decoder`` preserves trailing whitespace."""
+
+    def __init__(self) -> None:
+        self.byte_decoder = {chr(i): i for i in range(256)}
+        self.vocab = {chr(i): i for i in range(256)}
+        self.vocab[" " * 16] = 256
+        self.tokens = dict(enumerate(self.vocab))
+        super().__init__(clean_up_tokenization_spaces=False)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self.vocab)
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self.vocab, **self.added_tokens_encoder)
+
+    def _tokenize(self, text: str, **kwargs) -> list[str]:
+        return [chr(byte) for byte in text.encode("utf-8")]
+
+    def _convert_token_to_id(self, token: str) -> int:
+        return self.vocab[token]
+
+    def _convert_id_to_token(self, index: int) -> str:
+        return self.tokens[index]
+
+    def convert_tokens_to_string(self, tokens: list[str]) -> str:
+        return bytes(self.byte_decoder[c] for c in "".join(tokens)).decode("utf-8", "replace")
+
+
+class _NoByteDecoderTokenizer(_ByteDecoderTokenizer):
+    """Slow tokenizer without a ``byte_decoder`` mapping."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._bytes = self.byte_decoder
+        del self.byte_decoder
+
+    def convert_tokens_to_string(self, tokens: list[str]) -> str:
+        return bytes(self._bytes[c] for c in "".join(tokens)).decode("utf-8", "replace")
+
+
+@pytest.mark.parametrize("chunk_size", [1, 8])
+@pytest.mark.parametrize(
+    "text",
+    ["normal text", "\n \t  ", "中文🙂\n", 'key="   \n\t     ', "a\u00a0b\r\n", "e\u0301"],
+)
+def test_byte_level_streaming_matches_prefix_decode_every_chunk(text: str, chunk_size: int) -> None:
+    tokenizer = TransformersTokenizer(_ByteDecoderTokenizer())
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    streamed = ""
+    states = None
+    for start in range(0, len(ids), chunk_size):
+        end = min(start + chunk_size, len(ids))
+        streamed, states = tokenizer.decode_incrementally(ids[start:end], streamed, states)
+        prefix = tokenizer.decode(ids[:end])
+        if not prefix.endswith("\ufffd"):
+            assert streamed == prefix
+    streamed, _ = tokenizer.decode_incrementally([], streamed, states, flush=True)
+    assert streamed == tokenizer.decode(ids) == text
+
+
+def test_byte_level_streaming_emits_long_whitespace_runs() -> None:
+    tokenizer = TransformersTokenizer(_ByteDecoderTokenizer())
+    text = ""
+    states = None
+    for count in range(8, 20001, 8):
+        text, states = tokenizer.decode_incrementally([256] * 8, text, states)
+        assert len(text) == count * 16
+    assert text == " " * (20000 * 16)
+
+
+def test_byte_level_streaming_buffers_split_utf8_and_skips_special_tokens() -> None:
+    inner = _ByteDecoderTokenizer()
+    inner.add_special_tokens({"eos_token": "<eos>"})
+    tokenizer = TransformersTokenizer(inner)
+    text, states = tokenizer.decode_incrementally([32], skip_special_tokens=True)
+    assert text == " "
+    text, states = tokenizer.decode_incrementally(
+        [inner.eos_token_id], text, states, skip_special_tokens=True
+    )
+    assert text == " "
+    for byte in [0xE4, 0xB8]:
+        text, states = tokenizer.decode_incrementally([byte], text, states)
+        assert text == " "
+    text, states = tokenizer.decode_incrementally([0xAD], text, states)
+    assert text == " 中"
+    text, states = tokenizer.decode_incrementally([0xE4], text, states)
+    assert text == " 中"
+    text, _ = tokenizer.decode_incrementally([], text, states, flush=True)
+    assert text == " 中\ufffd"
+
+
+def test_byte_level_streaming_holdback_guards() -> None:
+    # A tokenizer without a byte_decoder mapping still defers trailing whitespace.
+    tok_no_byte = TransformersTokenizer(_NoByteDecoderTokenizer())
+    text, states = tok_no_byte.decode_incrementally([32])
+    assert text == ""
+    text, _ = tok_no_byte.decode_incrementally([ord("a")], text, states)
+    assert text == " a"
+
+    # clean_up_tokenization_spaces=True retains lookahead holdback.
+    tok = TransformersTokenizer(_ByteDecoderTokenizer())
+    text, states = tok.decode_incrementally([ord("a")], clean_up_tokenization_spaces=True)
+    text, states = tok.decode_incrementally(
+        [ord(" ")], text, states, clean_up_tokenization_spaces=True
+    )
+    assert text == "a"
+    text, _ = tok.decode_incrementally([ord(".")], text, states, clean_up_tokenization_spaces=True)
+    assert text == "a."
+
+    # hold_trailing_whitespace=True defers whitespace (used for whitespace-leading stop strings).
+    text, states = tok.decode_incrementally([ord("a")], hold_trailing_whitespace=True)
+    text, states = tok.decode_incrementally(
+        [ord("\n")], text, states, hold_trailing_whitespace=True
+    )
+    assert text == "a"
+    text, _ = tok.decode_incrementally([], text, states, flush=True, hold_trailing_whitespace=True)
+    assert text == "a\n"

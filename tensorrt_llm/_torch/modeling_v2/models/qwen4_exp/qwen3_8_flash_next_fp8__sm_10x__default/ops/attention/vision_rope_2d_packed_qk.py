@@ -31,7 +31,7 @@
 # `flash_attn/ops/triton/rotary.py`: `rotary_kernel` and `apply_rotary`.
 """Vision-tower 2-D rotary, in place on the q|k prefix of the packed qkv projection.
 
-The caller builds the per-token `cos` / `sin` table once per tower forward from `grid_thw`.
+The caller builds the per-token `cos` / `sin` table once per `grid_thw` and reuses it.
 The kernel is flash-attn 2's `rotary_kernel` (header above) cut down to one sequence, NeoX
 pairing, int64 token offsets and in-place writes; the registered rope ops take 1-D positions only.
 """
@@ -140,8 +140,9 @@ class VisionRope2dPackedQk(OpWrapper):
     )
 
     note = """
-    Source: the Triton kernel above. Called eagerly by every vision block; the tower is
-    replicated, so every member runs these shapes. Bitwise equal to `reference` at every cell.
+    Every vision block calls the Triton kernel above. Each replica runs these shapes.
+    The kernel matches `reference` bit for bit at every cell.
+    `test_flash_next_fp8_vision_cuda_graph_replay_matches_eager` covers capture in the FP8 tower.
 
     Preconditions: `qk` 3-D, any strides; `cos` and `sin` fp32, contiguous, `[T, head_dim // 2]`.
     `is_valid` refuses the silent failures: a non-fp32 table (rotates by rounded angles), a
@@ -149,7 +150,7 @@ class VisionRope2dPackedQk(OpWrapper):
     k head writes into the first v head), a strided table (wrong angles).
 
     Not certified: float16 / float32 / float8 q|k; head geometries other than 16 x 72; partial
-    rotary; calls past 32768 rows (the tower's per-call ceiling); T = 0; CUDA-graph capture;
+    rotary; calls past 32768 rows (the tower's per-call ceiling); T = 0;
     out-of-place use.
     """
 

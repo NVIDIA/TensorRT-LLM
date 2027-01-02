@@ -294,6 +294,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swiglu_limit: float = float("inf"),
+        relu2_clamp: Optional[float] = None,
     ):
         self.a_path = a_path
         # locality domain half-GEMM: two partitions write their N-half into a shared
@@ -302,6 +303,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         self.sf_vec_size = sf_vec_size
         self.topk = topk
         self.activation_type = validate_activation_type(activation_type)
+        if relu2_clamp is not None:
+            if self.activation_type != ActivationType.Relu2:
+                raise ValueError("relu2_clamp requires ActivationType.Relu2")
+            if not 0 < relu2_clamp < float("inf"):
+                raise ValueError("relu2_clamp must be finite and positive")
+        self.relu2_clamp = None if relu2_clamp is None else float(relu2_clamp)
         if self.activation_type == ActivationType.SiTu:
             if situ_beta is None or situ_linear_beta is None:
                 raise ValueError(
@@ -1762,7 +1769,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         #
         # Specialized Schedule Warp
@@ -3461,8 +3469,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             # Wait for C store complete
             #
             c_pipeline.producer_tail()
-
-        cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _apply_swiglu_epilogue(
@@ -3630,8 +3638,25 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         alpha_val,
         tCompute: cute.Tensor,
     ):
-        """Relu2: ``tCompute[i] = relu(alpha * up[i]) ** 2``."""
-        if cutlass.const_expr(self.vectorized_f32):
+        """Apply squared ReLU to the scaled FC1 output.
+
+        Without a clamp, compute ``relu(alpha * up[i]) ** 2``.
+        With ``relu2_clamp=c``, compute ``relu(c * tanh(bf16(alpha * up[i]) / c)) ** 2``.
+        Round to BF16 after the cap and after the square, matching Blackwell's
+        ``_apply_relu2_scalar``.
+        """
+        if cutlass.const_expr(self.relu2_clamp is not None):
+            # Match the BF16 rounding in the Blackwell ReLU2 epilogue.
+            inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
+            cap = cutlass.Float32(self.relu2_clamp)
+            for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
+                scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
+                value = scaled.to(cutlass.BFloat16).to(cutlass.Float32)
+                value = cute.arch.fmax(value, 0.0)
+                value = cute.arch.fmax(cap * cute.math.tanh(value * inv_c), 0.0)
+                value = value.to(cutlass.BFloat16).to(cutlass.Float32)
+                tCompute[i] = (value * value).to(cutlass.BFloat16).to(cutlass.Float32)
+        elif cutlass.const_expr(self.vectorized_f32):
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 scaled = cute.arch.mul_packed_f32x2(
                     (acc_vec_up[i], acc_vec_up[i + 1]),
@@ -4305,12 +4330,9 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         if not (a_major == "k" and b_major == "k"):
             return False
 
-        # Where the SFA gather copies pairs of K tiles (sf_vec_size 32), each
-        # row of scales must be a whole number of 16 B copies.
-        if (
-            _sfa_k_tiles_per_copy(mma_tiler[2], sf_vec_size, sf_dtype) > 1
-            and (k // sf_vec_size * sf_dtype.width // 8) % 16 != 0
-        ):
+        # SFA is always gathered with 16 B cp.async.cg copies on every A path,
+        # so each row of scales must be a whole number of 16 B copies.
+        if (k // sf_vec_size * sf_dtype.width // 8) % 16 != 0:
             return False
         return True
 

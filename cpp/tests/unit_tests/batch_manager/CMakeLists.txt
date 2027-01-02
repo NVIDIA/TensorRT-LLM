@@ -16,10 +16,8 @@
 # Whole-archive keeps the poison listener's static registration in each test.
 add_library(tllm_kv_cache_test_support STATIC EXCLUDE_FROM_ALL
             kvCacheManagerV2PoisonCheck.cpp)
-target_link_libraries(
-  tllm_kv_cache_test_support
-  PUBLIC tllm::kv_cache
-  PRIVATE gtest)
+target_link_libraries(tllm_kv_cache_test_support
+                      PRIVATE tllm::kv_cache_host_memory gtest)
 target_compile_features(tllm_kv_cache_test_support PRIVATE cxx_std_20)
 
 add_tllm_gtest(
@@ -34,59 +32,17 @@ add_tllm_gtest(
   "unit;batch-manager;host")
 
 add_tllm_gtest(
-  blockKeyTest
-  OWNER
-  batch-manager
-  SOURCES
-  blockKeyTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;host")
-
-add_tllm_gtest(
-  radixBlockTreeTest
-  OWNER
-  batch-manager
-  SOURCES
-  radixBlockTreeTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;host")
-
-add_tllm_gtest(
-  cacheTransBufferTest
-  OWNER
-  batch-manager
-  SOURCES
-  cacheTransBufferTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
-  bufferIndexHolderTest
-  OWNER
-  batch-manager
-  SOURCES
-  bufferIndexHolderTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
   capacitySchedulerTest
   OWNER
   batch-manager
   SOURCES
   capacitySchedulerTest.cpp
+  TEST_FILTER
+  "${capacity_pre_merge}"
   LINK_LIBRARIES
   tllm::batch_scheduler
   LABELS
-  "unit;batch-manager;gpu")
+  "unit;batch-manager;host")
 
 add_tllm_gtest(
   contextProgressTest
@@ -116,41 +72,12 @@ add_tllm_gtest(
   batch-manager
   SOURCES
   evictionPolicyTest.cpp
+  TEST_FILTER
+  "-${eviction_post_merge}"
   LINK_LIBRARIES
   tllm::kv_cache_legacy
   LABELS
   "unit;batch-manager;host")
-
-add_tllm_gtest(
-  kvCacheManagerTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-# GDS partial-copy cases load the NIXL wrapper at runtime.
-if(TARGET tensorrt_llm_nixl_wrapper)
-  add_dependencies(kvCacheManagerTest tensorrt_llm_nixl_wrapper)
-  set_property(
-    TARGET kvCacheManagerTest
-    APPEND
-    PROPERTY BUILD_RPATH "$<TARGET_FILE_DIR:tensorrt_llm_nixl_wrapper>")
-endif()
-
-add_tllm_gtest(
-  kvCacheManagerFabricMemoryTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheManagerFabricMemoryTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
 
 add_tllm_gtest(
   kvCacheManagerV2StreamingEventTest
@@ -272,6 +199,18 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2RemoteIoPoolTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2RemoteIoPoolTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
   kvCacheManagerV2StatsTest
   OWNER
   batch-manager
@@ -381,17 +320,6 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
-  kvCacheUtilsTest
-  OWNER
-  batch-manager
-  SOURCES
-  kvCacheUtilsTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")
-
-add_tllm_gtest(
   llmRequestTest
   OWNER
   batch-manager
@@ -408,10 +336,12 @@ add_tllm_gtest(
   batch-manager
   SOURCES
   microBatchSchedulerTest.cpp
+  TEST_FILTER
+  "-${micro_batch_post_merge}"
   LINK_LIBRARIES
   tllm::batch_scheduler
   LABELS
-  "unit;batch-manager;gpu")
+  "unit;batch-manager;host")
 
 add_tllm_gtest(
   peftCacheManagerTest
@@ -446,14 +376,3 @@ add_tllm_gtest(
   tllm::batch_scheduler
   LABELS
   "unit;batch-manager;host")
-
-add_tllm_gtest(
-  truncateBlocksTest
-  OWNER
-  batch-manager
-  SOURCES
-  truncateBlocksTest.cpp
-  LINK_LIBRARIES
-  tllm::kv_cache_legacy
-  LABELS
-  "unit;batch-manager;gpu")

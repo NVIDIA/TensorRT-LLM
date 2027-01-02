@@ -25,6 +25,7 @@ from tensorrt_llm.executor.utils import (
 )
 from tensorrt_llm.llmapi.llm_args import AutoDecodingConfig
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import CpType
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.encode_batcher import InputTooLongError
 from tensorrt_llm.serve.render.decisions import (
@@ -121,6 +122,8 @@ def _is_prompt_limit_error(message: str) -> bool:
 def _prompt_bounds(args: Any) -> tuple[int | None, int | None]:
     """Return ``(max_context_to_report, max_prompt_tokens)`` for a generation server."""
     cp = max(args.context_parallel_size, args.parallel_config.cp_size)
+    if cp > 1 and args.cp_config is not None and args.cp_config.cp_type == CpType.ULYSSES:
+        cp = 1
     seq_bound: tuple[int, int] | None = None
     if args.max_seq_len is not None:
         seq_limit = args.max_seq_len * cp

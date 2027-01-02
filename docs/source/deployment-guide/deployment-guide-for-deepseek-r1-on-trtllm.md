@@ -204,6 +204,30 @@ kv_cache_config:
   * `backend`: The backend to use for MoE operations.
     **Default**: `CUTLASS`
 
+#### `attention_dp_config`
+
+* **Description**: Controls how requests are scheduled across ranks when `enable_attention_dp: true`. See [ADP Balance Strategy](../blogs/tech_blog/blog10_ADP_Balance_Strategy.md) for how it works.
+
+* **Options**:
+
+  * `enable_balance`: If `true`, ranks briefly hold new context requests so that they run their context (prefill) phases together, instead of one rank's mixed context-and-generation iteration stalling the others.
+    **Default**: `false`
+
+  * `batching_wait_iters`: When every rank has context requests, a free context slot and generation work, the number of iterations the ranks wait to accumulate more context requests before scheduling them together. If any rank has no generation work, context requests are scheduled immediately instead.
+    **Default**: `10`
+
+  * `timeout_iters`: When some rank has no context request or no free context slot, the other ranks hold back their context requests until every rank is ready; after this many iterations they schedule them anyway. If any rank has no generation work, they are scheduled immediately. It does not limit the `batching_wait_iters` wait. A shorter timeout for under-occupied ranks is off by default. It applies only to this hold-back wait, never to the `batching_wait_iters` wait. Setting `TLLM_ADP_BALANCE_MIN_GENERATION_REQUESTS` to a value from 1 to `max_batch_size` turns it on; while some rank has fewer real generation requests than that value, `TLLM_ADP_BALANCE_LOW_OCCUPANCY_TIMEOUT_ITERS` replaces `timeout_iters`. That timeout defaults to `0`, which releases context requests immediately, and must be between 0 and `timeout_iters`. Values outside these ranges raise an error at startup.
+    **Default**: `50`
+
+  **Recommendation**: For throughput deployments that combine attention DP with MTP speculative decoding, as the throughput configuration above does, try `enable_balance: true`. With MTP, ranks that land on a mixed context-and-generation iteration slow down every other rank. In one GB200 throughput test (DeepSeek-R1 FP4, 8 GPUs, ISL/OSL 128/2048, MTP with `max_draft_len: 3`, TensorRT-LLM 1.4.0rc4) balancing raised output throughput by about 45% at the same concurrency. The throughput configuration above uses `max_draft_len: 1`, so this figure is not representative of it; measure the gain for your own configuration. Balancing can increase time to first token at low concurrency, so measure it before enabling it for latency-sensitive deployments.
+
+```yaml
+attention_dp_config:
+  enable_balance: true
+  batching_wait_iters: 10
+  timeout_iters: 50
+```
+
 #### `attn_backend`
 
 * **Description**: The backend to use for attention calculations.

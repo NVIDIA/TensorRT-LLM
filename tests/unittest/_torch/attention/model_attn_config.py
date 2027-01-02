@@ -96,6 +96,7 @@ class ModelAttnConfig:
         cfg = self.sparse_attention_config
         if cfg is None:
             return None
+        assert isinstance(cfg, DeepSeekSparseAttentionConfig)
         return cfg.index_topk
 
 
@@ -271,6 +272,24 @@ _STANDARD = [
         num_heads=40,
         num_kv_heads=10,
         head_dim=128,
+    ),
+    ModelAttnConfig(
+        "phi3_mha_hd96_swa2047",
+        "Phi-3-mini-4k",
+        num_heads=32,
+        num_kv_heads=32,
+        head_dim=96,
+        mask="sliding",
+        sliding_window=2047,
+    ),
+    ModelAttnConfig(
+        "phi3_medium_gqa_swa2047",
+        "Phi-3-medium-4k",
+        num_heads=40,
+        num_kv_heads=10,
+        head_dim=128,
+        mask="sliding",
+        sliding_window=2047,
     ),
     ModelAttnConfig(
         "gpt_oss_gqa_hd64_gptj",

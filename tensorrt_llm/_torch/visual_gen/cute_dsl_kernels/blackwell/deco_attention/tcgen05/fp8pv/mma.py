@@ -35,6 +35,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Int32, Int64
+from cutlass.experimental import primitives as prims
 
 from ...common.mem import sptr
 from ..ptx import idesc_bf16, opaque_i32, smem_desc_hi, tc_commit_means, tc_mma_f8f6f4, tc_mma_means
@@ -218,7 +219,7 @@ class MmaRole:
                 # slot [K(i) | V(i-1)] (its full barrier was probed during the previous S0 wait)
                 k_handle = load_kv_consumer.wait_and_advance(kv_tok)
                 v_desc0 = self.v_desc(
-                    v_addr0 + k_handle.index * (2 * self.kv_half_bytes),
+                    v_addr0 + k_handle.index * self.kv_slot_bytes,
                     ones_addr + self.vs_ones_offset(kv_begin + i - 1),
                 )
                 tSrKi = self.qk.k_operand(qk_mma, k_handle.index)
@@ -301,7 +302,7 @@ class MmaRole:
             vm_last = (kv_begin + n_local - 1) >> self.vs_shift
             vm_st = (vm_last - 1) & 1
             v_desc0 = self.v_desc(
-                v_addr0 + v_handle.index * (2 * self.kv_half_bytes),
+                v_addr0 + v_handle.index * self.kv_slot_bytes,
                 ones_addr + self.vs_ones_offset(kv_begin + n_local - 1),
             )
             p0_mma_consumer = self.mma_pv(
@@ -323,9 +324,7 @@ class MmaRole:
             # tile (its v_mean came with the last V); then O_j goes to the epilogue warpgroup
             a_off, b_off, e_off = self.vs_offs
             for j, o_handle in ((0, o0_handle), (1, o1_handle)):
-                cute.arch.barrier(
-                    barrier_id=self.vs_bar_id + j, number_of_threads=self.vs_bar_threads
-                )
+                prims.barrier_cta_sync(self.vs_bar_id + j, thread_count=self.vs_bar_threads)
                 tc_mma_means(
                     o0_addr if j == 0 else o1_addr,
                     smem_base,

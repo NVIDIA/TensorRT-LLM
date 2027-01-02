@@ -8,11 +8,13 @@ import math
 import os
 import weakref
 from dataclasses import fields, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
 
 from tensorrt_llm._torch.autotuner import autotune
+from tensorrt_llm._torch.visual_gen.cache.teacache import register_extractor
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
@@ -20,17 +22,19 @@ from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
 from tensorrt_llm.logger import logger
 
 from ..ltx2.ltx2_core.audio_vae import AudioDecoderConfigurator, decode_audio
-from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier, get_pixel_coords
-from ..ltx2.ltx2_core.types import (
-    VIDEO_SCALE_FACTORS,
-    AudioLatentShape,
-    VideoLatentShape,
-    VideoPixelShape,
-)
+from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier, prepare_video_positions
+from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from ..ltx2.ltx2_core.video_vae import TilingConfig
 from ..ltx2.parallel_vae import tile_parallel_decode
-from ..ltx2.pipeline_ltx2 import LTX2Pipeline, _load_component_weights, _LTX2CUDAGraphRunner
+from ..ltx2.pipeline_ltx2 import (
+    _LTX_CACHE_DIT_GRAPH_ERROR,
+    LTX2Pipeline,
+    LTX2TeaCacheExtractor,
+    _load_component_weights,
+    _LTX2CUDAGraphRunner,
+)
 from ..ltx2.text_cache import TextCache
+from .checkpoint import ltx23_auxiliary_filenames, ltx23_two_stage_paths
 from .ltx23_core.audio_vae import LTX23VocoderConfigurator
 from .ltx23_core.connector import (
     LTX23AudioConnectorConfigurator,
@@ -106,6 +110,10 @@ class _LTX23CUDAGraphRunner(_LTX2CUDAGraphRunner):
         # Outputs of distinct mask/shape graphs must not alias freed storage.
         self._graph_output_refs[key] = outputs[0]
 
+    def clear(self) -> None:
+        super().clear()
+        self._mask_fingerprints.clear()
+
     @staticmethod
     def _clone_value(value):
         cloned = _LTX2CUDAGraphRunner._clone_value(value)
@@ -173,8 +181,11 @@ def detect_native_ltx_pipeline(config: dict) -> str:
     defaults={
         "text_encoder_path": "google/gemma-3-12b-it-qat-q4_0-unquantized",
         "workflow": "generation",
+        "spatial_upsampler_path": None,
+        "distilled_lora_path": None,
     },
     doc="Lightricks LTX-2.3 text-to-video generation and retake with audio.",
+    router=lambda config, checkpoint_dir: LTX23Pipeline.resolve_variant(config, checkpoint_dir),
 )
 class LTX23Pipeline(BasePipeline):
     """Text-to-video pipeline for the LTX-2.3 checkpoint (native single-file safetensors)."""
@@ -186,19 +197,53 @@ class LTX23Pipeline(BasePipeline):
     _TRANSFORMER_EXCLUDE_PREFIXES = LTX2Pipeline._TRANSFORMER_EXCLUDE_PREFIXES
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig") -> None:
+        """Check CFG, Cache-DiT compatibility, and TeaCache coefficients before loading the model.
+
+        Args:
+            pipeline_config: Resolved generation configuration.
+        """
         if pipeline_config.parallel.cfg_size != 1:
             raise NotImplementedError("LTX-2.3 generation requires parallel.cfg_size=1.")
+        if pipeline_config.cache_backend == "cache_dit" and pipeline_config.cuda_graph.enable:
+            raise ValueError(_LTX_CACHE_DIT_GRAPH_ERROR)
+        if (
+            pipeline_config.cache_backend == "cache_dit"
+            and pipeline_config.runtime_lora is not None
+        ):
+            raise NotImplementedError("LTX-2.3 Cache-DiT does not support runtime LoRA adapters.")
+        if pipeline_config.cache_backend == "teacache":
+            teacache = pipeline_config.teacache
+            if teacache is None or not teacache.coefficients:
+                raise ValueError(
+                    "LTX-2.3 TeaCache requires a nonempty cache_config.coefficients list."
+                )
         super().__init__(pipeline_config)
 
     @classmethod
-    def resolve_variant(cls, config):
+    def resolve_variant(
+        cls, config: "DiffusionPipelineConfig", checkpoint_dir: str | None = None
+    ) -> type["LTX23Pipeline"]:
+        """Select the workflow and resolve bare filenames beside the loaded checkpoint.
+
+        Args:
+            config: Internal pipeline configuration.
+            checkpoint_dir: Resolved local checkpoint file or directory from the registry.
+        """
         workflow = config.extra_attrs.get("workflow", "generation")
+        paths = ltx23_two_stage_paths(config.extra_attrs, workflow, config.cache_backend)
         if workflow == "retake":
             from .pipeline_ltx23_retake import LTX23RetakePipeline
 
             return LTX23RetakePipeline
-        if workflow != "generation":
-            raise ValueError(f"Unsupported LTX-2.3 workflow: {workflow!r}")
+        if paths:
+            from .pipeline_ltx23_two_stages import LTX23TwoStagesPipeline
+
+            if checkpoint_dir is not None:
+                checkpoint = Path(checkpoint_dir)
+                root = checkpoint if checkpoint.is_dir() else checkpoint.parent
+                for key, name in ltx23_auxiliary_filenames(paths).items():
+                    config.extra_attrs[key] = str(root / name)
+            return LTX23TwoStagesPipeline
         return cls
 
     default_warmup_resolutions = LTX2Pipeline.default_warmup_resolutions
@@ -213,6 +258,15 @@ class LTX23Pipeline(BasePipeline):
     _setup_cuda_graphs = LTX2Pipeline._setup_cuda_graphs
     _transformer_class = LTX23Model
     _cuda_graph_runner_class = _LTX23CUDAGraphRunner
+
+    def post_load_weights(self) -> None:
+        """Finalize transformer weights and register the TeaCache extractor when enabled."""
+        super().post_load_weights()
+        if self.pipeline_config.cache_backend == "teacache":
+            register_extractor(
+                "LTX23Model",
+                LTX2TeaCacheExtractor(LTX2Pipeline._compute_ltx2_timestep_embedding),
+            )
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         self.forward(
@@ -280,6 +334,10 @@ class LTX23Pipeline(BasePipeline):
             if model_config.attention_metadata_state is None:
                 model_config.attention_metadata_state = {}
             model_config.attention_metadata_state["_ltx23_static_global_scale"] = 1.0
+            if quant_attention.ignore_steps:
+                model_config.attention_metadata_state.setdefault(
+                    "bf16_attention_metadata_state", {}
+                )["_ltx23_static_global_scale"] = 1.0
         LTX2Pipeline._init_transformer(self)
         self.transformer_in_channels = self.transformer._transformer_config.get("in_channels", 128)
 
@@ -450,7 +508,8 @@ class LTX23Pipeline(BasePipeline):
         guidance_rescale: float = 0.0,
         output_type: str = "pt",
         max_sequence_length: int = 1024,
-    ):
+    ) -> PipelineOutput:
+        """Encode conditions and denoise video/audio before refinement or decoding."""
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
         generator = torch.Generator(device=self.device).manual_seed(seed)
@@ -477,6 +536,8 @@ class LTX23Pipeline(BasePipeline):
             neg_video_embeds, video_embeds = video_embeds_combined.chunk(2, dim=0)
             neg_audio_embeds, audio_embeds = audio_embeds_combined.chunk(2, dim=0)
             neg_connector_mask, connector_mask = connector_mask_combined.chunk(2, dim=0)
+            del combined_embeds, combined_mask, video_embeds_combined, audio_embeds_combined
+            del connector_mask_combined
         else:
             video_embeds, audio_embeds, connector_mask = self._process_connectors(
                 prompt_embeds, prompt_attention_mask
@@ -519,13 +580,9 @@ class LTX23Pipeline(BasePipeline):
             dtype=self.dtype,
         )
 
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape, device=self.device
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
         )
-        video_positions = get_pixel_coords(
-            video_positions.float(), VIDEO_SCALE_FACTORS, causal_fix=True
-        )
-        video_positions[:, 0, ...] = video_positions[:, 0, ...] / frame_rate
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape, device=self.device
         )
@@ -636,17 +693,61 @@ class LTX23Pipeline(BasePipeline):
         )
         latents, extra_stream_latents = result
         audio_latents = extra_stream_latents["audio"]
+        del result, extra_stream_latents
+
+        # Drop stage-one text cache references, keeping the conditions for refinement.
+        text_cache = None
+        del prompt_embeds, prompt_attention_mask, neg_prompt_embeds, neg_prompt_attention_mask
+        del neg_video_embeds, neg_audio_embeds, neg_connector_mask, v_ctx, a_ctx, v_mask
+        if do_cfg:
+            # chunk() views would otherwise keep the negative branch's storage
+            # alive throughout refinement and VAE decode.
+            video_embeds = video_embeds.clone()
+            audio_embeds = audio_embeds.clone()
+            if connector_mask is not None:
+                connector_mask = connector_mask.clone()
 
         timer.mark_post_start()
+        return self._decode_denoise_output(
+            latents=latents,
+            audio_latents=audio_latents,
+            video_shape=video_shape,
+            audio_shape=audio_shape,
+            video_context=video_embeds,
+            audio_context=audio_embeds,
+            context_mask=connector_mask,
+            generator=generator,
+            timer=timer,
+            frame_rate=frame_rate,
+            output_type=output_type,
+        )
 
+    def _decode_denoise_output(
+        self,
+        *,
+        latents: torch.Tensor,
+        audio_latents: torch.Tensor,
+        video_shape: VideoLatentShape,
+        audio_shape: AudioLatentShape,
+        video_context: torch.Tensor,
+        audio_context: torch.Tensor,
+        context_mask: torch.Tensor | None,
+        generator: torch.Generator,
+        timer: CudaPhaseTimer,
+        frame_rate: float,
+        output_type: str,
+    ) -> PipelineOutput:
+        """Decode denoised streams; subclasses may refine them before decoding."""
         logger.info("Decoding video and audio...")
 
         def decode_video_fn(vid_latents):
+            """Decode the packed video stream or return its unpacked latents."""
             return self._decode_video(
                 vid_latents, video_shape, TilingConfig.default(), generator, output_type
             )
 
         def decode_audio_fn(aud_latents):
+            """Unpack the audio stream and optionally decode its waveform."""
             aud_latents = self.audio_patchifier.unpatchify(aud_latents, audio_shape)
             if output_type == "latent":
                 return aud_latents

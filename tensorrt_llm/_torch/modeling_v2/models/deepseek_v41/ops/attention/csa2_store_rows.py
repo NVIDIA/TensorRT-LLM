@@ -57,13 +57,14 @@ class Csa2RopeInplace(OpWrapper):
     (`csa2_stock_rope_table`); `inverse` rotates back. Returns `x`.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = tuple(
         Cell(why=why, spec=dict(n=300, heads=h, dim=d, inverse=inv))
         for h, d, what in (
             (64, 512, "all 64 query heads"),
             (32, 128, "32 index heads"),
             (8, 512, "8 heads of a tp8 rank"),
+            (16, 512, "16 heads of an sm120 tp4 rank"),
         )
         for inv, why in ((False, f"{what}: forward rotation"), (True, f"{what}: inverse rotation"))
     )
@@ -117,7 +118,7 @@ class Csa2StoreRows(OpWrapper):
     `(data int8 [n, heads, 64], scales uint8 [n, heads, 4])`, else None.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="a 1280-row decode step of dep8 (batch 320 x 4 tokens): all four jobs",

@@ -18,7 +18,7 @@ A mixin rather than a kernel root, so a leaf of another kernel can take it
 without inheriting from the grouped-GEMM root.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -29,6 +29,11 @@ from ....locality_domain.runtime import LocalityDomainRuntime
 from ....locality_domain_utils import _copy_to_new_cuda_allocation, get_reserved_remainder_stream
 from ....model_config import ModelConfig
 from ....utils import ActivationType, AuxStreamType, EventType
+
+if TYPE_CHECKING:
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    from ..quantization import FusedMoEMethodBase
 
 #: Rows along N each locality-domain shard must be a multiple of: the Rubin
 #: locality-domain kernels tile N in 128-row blocks and the shard scales are
@@ -48,6 +53,18 @@ class CuteDslLocalityDomainMixin:
     value. The lifecycle overrides chain to ``super()``, so the mixin sits
     before ``MoEImplBase`` in the bases.
     """
+
+    if TYPE_CHECKING:
+        hidden_size: int
+        intermediate_size_per_partition: int
+        quant_config: QuantConfig | None
+        quant_method: FusedMoEMethodBase
+        use_fused_finalize: bool
+        dtype: torch.dtype
+        activation_type: ActivationType
+        w3_w1_weight: torch.nn.Parameter
+        w2_weight: torch.nn.Parameter
+        rebuild_tensor_metadata: dict[str, dict[str, torch.Tensor]]
 
     #: Full-size scale parameters that ``_locality_domain_scale_shard``
     #: replaces with per-partition shards, released after the split.

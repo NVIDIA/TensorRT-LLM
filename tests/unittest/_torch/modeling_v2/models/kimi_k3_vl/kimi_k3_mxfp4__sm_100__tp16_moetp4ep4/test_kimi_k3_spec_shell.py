@@ -17,9 +17,8 @@ parameters, recording workers. (tp16_moetp16ep1's class: ``test_tp16_moetp16ep1_
 * DSpark with a standalone MLA drafter: ``K3MLADSparkDrafter`` on its CUTEDSL block decode, sharing only the LM head.
 * The GQA drafter on ``attention_backend`` VANILLA (flash-attn over the worker's arena), and AUTO falling back to
   VANILLA where TRTLLM-Gen is unavailable, as the built-in GQA DSpark drafter does.
-* The MLA drafter on VANILLA (the eager decode) and on TRTLLM (flashinfer's MLA decode); AUTO with CUTEDSL
-  unavailable, or an explicit backend unavailable, fails as the built-in MLA DSpark drafter does (it does not
-  degrade).
+* The MLA drafter on VANILLA (eager decode) and TRTLLM (native MLA decode). AUTO and CUTEDSL both require
+  the CuTe DSL decode.
 * Declined with ``NoTarget``: DFlash, an embedded DSpark draft, an FA4 GQA drafter attention (which
   ``DSparkDecodingConfig`` cannot request). The drafter config is loaded with the kwargs ``route`` loads it with.
 * The drafter's load cuts each projection for its TP rank exactly as the built-in loader (``load_weight_shard``) does,
@@ -568,12 +567,8 @@ def test_dspark_mla_drafter_without_cutedsl_fails_like_the_builtin(
 
 
 def test_dspark_mla_drafter_on_trtllm(dspark, monkeypatch):
-    """TRTLLM: flashinfer's TRTLLM-Gen MLA decode with the upper-triangle fixup."""
+    """TRTLLM selects native MLA decode for paged caches and eager attention for the private arena."""
     _use_mla_drafter(dspark, monkeypatch)
-    monkeypatch.setattr(
-        target_drafter_mla._mla_ops, "mla_paged_decode_unavailability_reason", lambda: None
-    )
-    monkeypatch.setattr(target_drafter_mla._mla_ops, "mla_paged_decode_kernel", lambda: object())
     dspark.spec_config.attention_backend = "TRTLLM"
     shell = _shell(dspark.spec_config)
     drafter = shell.draft_model
@@ -581,17 +576,3 @@ def test_dspark_mla_drafter_on_trtllm(dspark, monkeypatch):
     assert drafter.dflash_attention_backend == "TRTLLM"
     assert drafter._block_decode_variant(True) == "trtllm_gen"
     assert drafter._block_decode_variant(False) == "eager"
-
-
-def test_dspark_mla_drafter_without_flashinfer_mla_fails_like_the_builtin(dspark, monkeypatch):
-    _use_mla_drafter(dspark, monkeypatch)
-    monkeypatch.setattr(
-        target_drafter_mla._mla_ops,
-        "mla_paged_decode_unavailability_reason",
-        lambda: "no flashinfer MLA here",
-    )
-    dspark.spec_config.attention_backend = "TRTLLM"
-    with pytest.raises(
-        ValueError, match="attention_backend='TRTLLM' was requested but it is unavailable"
-    ):
-        _shell(dspark.spec_config)

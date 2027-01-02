@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,13 +14,15 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 from torch import nn
+from transformers import Qwen3NextConfig
 
 from tensorrt_llm._torch.distributed import AllReduceFusionOp, MoEAllReduceParams
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_qwen3_next
 from tensorrt_llm._torch.models.modeling_qwen3_next import (
     Qwen3NextForCausalLM,
@@ -33,10 +35,20 @@ from tensorrt_llm._torch.models.modeling_qwen3_next import (
     _Fp8HiddenStates,
     _Qwen3NextDecoderLayerBase,
 )
+from tensorrt_llm._torch.models.modeling_speculative import MTPForCausalLM
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.modules.rms_norm import Fp8NormOutput, RMSNorm
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEDecodeOptions
+from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+from tensorrt_llm._torch.speculative.interface import (
+    DISABLE_DRAFT_ROW_PICK_ENV_VAR,
+    DraftRowPick,
+    draft_layer_picks_rows,
+    draft_row_pick_enabled,
+)
 from tensorrt_llm._torch.utils import AuxStreamType, EventType
+from tensorrt_llm.llmapi import MTPDecodingConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -327,7 +339,6 @@ def test_attention_takes_the_gqa_decode_kernel_where_the_model_declares_it(
     modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
 
     assert built["use_gqa_decode_fmha"] is enabled
-    assert built["cache_context_plan"] is enabled
     assert built["fp8_output_gate"] is False
     assert built["context_fmha_head_dim_per_stage_kv"] == 0
 
@@ -722,6 +733,194 @@ def test_mtp_forward_returns_the_kept_rows(monkeypatch, compact) -> None:
         assert out.shape == (rows, 4) and torch.equal(out[ids], expected)
         assert not out[[0, 2, 3]].any()
     assert attn_metadata.all_rank_num_tokens is target_rank_tokens
+
+
+def _context_draft(
+    mapping: Mapping, layers: int = 1
+) -> tuple[MTPForCausalLM, Eagle3OneModelWorker]:
+    """Exercise capability discovery without allocating model weights or CUDA sampler buffers."""
+    spec_config = MTPDecodingConfig(max_draft_len=3)
+    spec_config.num_nextn_predict_layers = layers
+    config = ModelConfig(
+        pretrained_config=Qwen3NextConfig(num_nextn_predict_layers=layers),
+        mapping=mapping,
+        spec_config=spec_config,
+    )
+    target = nn.Module()
+    target.aux_stream_dict = {}
+    target.embed_tokens = nn.Identity()
+
+    def init_layer(layer: Qwen3NextMTP, config: ModelConfig, *_: object) -> None:
+        nn.Module.__init__(layer)
+        layer.model_config = config
+
+    with patch.object(Qwen3NextMTP, "__init__", init_layer):
+        draft = MTPForCausalLM(config, model=target)
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    nn.Module.__init__(worker)
+    worker.is_mtp_eagle = spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+    worker._uses_external_shared_target_kv = False
+    worker.sa_enhancer = None
+    worker.guided_decoder = None
+    worker.mapping = mapping
+    worker._step0_row_pick = DraftRowPick("test")
+    worker.spec_config = spec_config
+    worker.set_draft_model(draft)
+    return draft, worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tp,cp,pp,attention_dp,layers,disable,enabled",
+    [
+        (1, 1, 1, False, 1, None, True),
+        (1, 1, 1, False, 1, "0", True),
+        (1, 1, 1, False, 1, "1", False),
+        (1, 1, 1, False, 1, "yes", False),
+        (2, 1, 1, False, 1, None, False),
+        (4, 1, 1, False, 1, None, False),
+        (8, 1, 1, False, 1, None, False),
+        (1, 2, 1, False, 1, None, False),
+        (1, 1, 2, False, 1, None, False),
+        (1, 1, 1, True, 1, None, False),
+        (2, 1, 1, True, 1, None, False),
+        (1, 1, 1, False, 2, None, False),
+    ],
+)
+def test_mtp_context_kept_rows_capability(
+    monkeypatch: pytest.MonkeyPatch,
+    tp: int,
+    cp: int,
+    pp: int,
+    attention_dp: bool,
+    layers: int,
+    disable: str | None,
+    enabled: bool,
+) -> None:
+    if disable is None:
+        monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, disable)
+    mapping = Mapping(
+        world_size=tp * cp * pp,
+        tp_size=tp,
+        cp_size=cp,
+        pp_size=pp,
+        enable_attention_dp=attention_dp,
+    )
+    draft, worker = _context_draft(mapping, layers)
+    assert len(draft.mtp_layers) == layers
+    assert worker._step0_row_pick.resolve(list(draft.mtp_layers), worker.mapping) is enabled
+    if disable is not None:
+        # Generation-only row selection is independent of the opt-out.
+        config = draft.model_config
+        config.extra_attrs["qwen3_next_decode_kernels"] = True
+        config.cuda_graph_batch_sizes = (2,)
+        assert Qwen3NextMTP.takes_kept_rows(config)
+
+
+@pytest.mark.cpu_only
+def test_draft_row_pick_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    layer = nn.Identity()
+    layer.supports_pick_rows = True
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+    assert draft_row_pick_enabled()
+    resolver = DraftRowPick("test")
+    for value in ("", "0", "False", "NO", "off"):
+        monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, value)
+        assert draft_layer_picks_rows(layer), value
+    for value in ("1", "TRUE", "yes", " On "):
+        monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, value)
+        assert not draft_layer_picks_rows(layer), value
+    monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "invalid")
+    with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
+        draft_row_pick_enabled()
+    with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
+        DraftRowPick("test")
+
+    # A failed lookup must not cache a decision for the same layer.
+    for _ in range(2):
+        with pytest.raises(ValueError, match=DISABLE_DRAFT_ROW_PICK_ENV_VAR):
+            resolver.resolve([layer])
+    monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0")
+    assert resolver.resolve([layer])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the row gather is a Triton kernel")
+@torch.no_grad()
+def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare the next draft inputs with and without row selection in a mixed batch."""
+    from tensorrt_llm._torch.speculative.fused_accept import step0_epilogue
+
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+    draft, worker = _context_draft(Mapping())
+    assert draft.mtp_layers[0].supports_pick_rows
+    spec = SimpleNamespace(
+        runtime_draft_len=3,
+        subseq_all_rank_num_tokens=None,
+        is_layer_capture=lambda _: False,
+        all_rank_num_tokens=None,
+        all_rank_num_seqs=None,
+        batch_indices_cuda=torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+    )
+    # Two prompts, then two generation requests in reverse slot order.
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=8,
+        seq_lens_cuda=torch.tensor([5, 3, 4, 4], device="cuda", dtype=torch.int32),
+        all_rank_num_tokens=None,
+    )
+    model = _new_mtp()
+    layer, seen = _kept_rows_layer(16, 4)
+    model.layer_idx = 0
+    model.model_config = draft.model_config
+    model.mapping = model.model_config.mapping
+    model.disable_attn_allreduce = True
+    model.fusion_config = layer.fusion_config
+    model.input_layernorm = nn.Identity()
+    model.mixer_forward = layer.mixer_forward
+    model.post_attention_layernorm = layer.post_attention_layernorm
+    model.next_layer_layernorm = layer.next_layer_layernorm
+    model.mlp = layer.mlp
+    model.fc = nn.Linear(8, 4, bias=False, device="cuda", dtype=torch.bfloat16)
+    draft.mtp_layers[0] = model
+    draft.embed_tokens = nn.Embedding(16, 4, device="cuda", dtype=torch.bfloat16)
+    inputs = dict(
+        input_ids=torch.arange(16, device="cuda"),
+        position_ids=torch.arange(16, device="cuda"),
+        hidden_states=torch.randn(16, 4, device="cuda", dtype=torch.bfloat16),
+        attn_metadata=md,
+    )
+    full, _ = worker._run_draft_forward(draft, inputs, spec, 0)
+    assert seen["rows"] == 16
+    # The first generation request accepts two tokens, the second accepts all four.
+    accepted = torch.tensor([1, 1, 2, 4], device="cuda", dtype=torch.int32)
+    gather = worker._step0_gather_ids(md.seq_lens_cuda, accepted, spec, 2, 2, 3, 8)
+    assert gather.tolist() == [4, 7, 13, 11]
+    picked = worker._step0_pick_rows(
+        draft, inputs, spec, md, md.seq_lens_cuda, accepted, 2, 2, True
+    )
+    assert picked is not None and torch.equal(picked, gather)
+    packed, _ = worker._run_draft_forward(draft, dict(inputs, pick_rows=picked), spec, 0)
+    assert seen["rows"] == 4 and md.all_rank_num_tokens is None
+    assert torch.equal(packed, full[gather])
+    epilogue = step0_epilogue(
+        md.seq_lens_cuda,
+        accepted,
+        packed,
+        inputs["position_ids"],
+        md.seq_lens_cuda.clone(),
+        md.seq_lens_cuda.clone(),
+        2,
+        4,
+        3,
+        8,
+        hidden_compact=True,
+        kept_ids=picked,
+    )
+    assert epilogue is not None and epilogue.hidden is packed
+    assert torch.equal(epilogue.positions(1), inputs["position_ids"][gather] + 1)
 
 
 @pytest.mark.parametrize(

@@ -58,8 +58,8 @@ def sm120_device(device: torch.device) -> bool:
 @lru_cache(maxsize=None)
 def sm120_kernels_available() -> bool:
     try:
-        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import (  # noqa: F401
-            flux3_sm120_nvfp4,
+        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.sm120 import (
+            flux3_sm120_nvfp4,  # noqa: F401
         )
     except (ImportError, OSError):  # CuTe DSL unavailable
         return False
@@ -285,6 +285,7 @@ class Sm120NVFP4Block(nn.Module):
         sample_bounds: Optional[Bounds],
         timestep: Optional[Tensor],
         grouped_lengths: Optional[Tuple[int, ...]] = None,
+        token_tags: Optional[Tuple[object, ...]] = None,
     ) -> Tensor:
         """Attention output projection + MLP of the modulated block input ``x`` [B, S, hidden]."""
         attn = self._attn[0]
@@ -304,7 +305,11 @@ class Sm120NVFP4Block(nn.Module):
         )
         width = self.qkv_weight.shape[0] // 3
         q, k, v = (t.view(*x.shape[:-1], width) for t in qkv.split(width, dim=-1))
-        output = out_proj(attn.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths))
+        output = out_proj(
+            attn.attend_projected(
+                q, k, v, sample_bounds, timestep, grouped_lengths, token_tags=token_tags
+            )
+        )
         if not self._share_quant:
             data, scales, _ = gate_up.quant_method._input_prepare(gate_up, rows)
         hidden, hidden_scales = torch.ops.trtllm.flux3_sm120_nvfp4_swiglu_fp4(

@@ -30,9 +30,8 @@ from typing import Iterator, Optional
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
-
 from . import step_inputs
+from .device_copy import DeviceCopyBuffer
 
 
 class H2DSkipCache:
@@ -74,7 +73,9 @@ class H2DSkipCache:
         if entry is not None and entry[1] == key and entry[2].matches(src, exact=True):
             return False
         old = entry[2].host_values if entry is not None else None
-        buffer = entry[2] if entry is not None and entry[1] == key else DeviceCopyBuffer(dst)
+        buffer = (
+            entry[2] if entry is not None and entry[1] == key else DeviceCopyBuffer(dst, site=None)
+        )
         buffer.invalidate()
         self._shadow.pop(addr, None)
         if not (
@@ -212,15 +213,11 @@ def copy_h2d_pool_shared(dst: torch.Tensor, src: torch.Tensor, pack: bool = Fals
     Every graph key's metadata takes its buffers from one pool, which hands the same block to each key that asks
     for the same buffer name, and the captured graphs write some of those blocks on the device at every replay. The
     host shadow therefore does not describe the device contents, so such a copy is never skipped. With ``pack=True``,
-    the copy may join the open pack with an active cache. Without a cache, only an open pack that issues after input
-    preparation can take the copy.
+    the copy may join the open pack with an active cache. Without a cache, it copies directly.
     """
     cache = _active.get()
     if cache is None:
-        if pack:
-            step_inputs.copy_metadata_(dst, src)
-        else:
-            dst.copy_(src, non_blocking=True)
+        dst.copy_(src, non_blocking=True)
         return True
     if SKIP_POOL_SHARED_UPLOADS:
         return cache.copy(dst, src, pack)

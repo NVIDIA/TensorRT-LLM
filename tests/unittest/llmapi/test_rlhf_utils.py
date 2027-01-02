@@ -90,6 +90,7 @@ def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypat
             max_cuda_graph_batch_size=8,
             max_beam_width=1,
             max_num_tokens=16,
+            num_seq_slots=8,
             spec_config=None,
             use_mrope=False,
             original_max_total_draft_tokens=1,
@@ -250,6 +251,40 @@ def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Modu
         resource_manager=object(),
     )
     return extension, model, model_loader
+
+
+def _refit_with_nonfinite_check_off(extension: WorkerExtension) -> None:
+    extension.engine.sampler = SimpleNamespace(fail_nonfinite_logits=False)
+    with (
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.ipc_collect"),
+        patch("torch.cuda.empty_cache"),
+    ):
+        extension.update_weights(None)
+
+
+def test_a_finalized_refit_turns_the_nonfinite_logits_check_on() -> None:
+    extension, _, _ = _make_worker_extension()
+
+    _refit_with_nonfinite_check_off(extension)
+
+    assert extension.engine.sampler.fail_nonfinite_logits
+
+
+@pytest.mark.parametrize("failing_step", ["finalize", "recapture"])
+def test_a_failed_refit_leaves_the_nonfinite_logits_check_off(failing_step: str) -> None:
+    extension, _, model_loader = _make_worker_extension()
+    failing = (
+        model_loader.finalize_update_weights
+        if failing_step == "finalize"
+        else extension.engine.model_engine.restore_compiled_model_after_refit
+    )
+    failing.side_effect = RuntimeError("refit failed")
+
+    with pytest.raises(RuntimeError, match="refit failed"):
+        _refit_with_nonfinite_check_off(extension)
+
+    assert not extension.engine.sampler.fail_nonfinite_logits
 
 
 def _make_cuda_handle_args(

@@ -348,7 +348,7 @@ class TestBuildKvCacheLayoutColdTierCodecGuard(unittest.TestCase):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
 
         for secondary in (CacheTier.HOST_MEM, CacheTier.DISK, CacheTier.REMOTE, CacheTier.GPU_MEM):
-            with self.subTest(secondary=secondary):
+            with self.subTest(secondary=secondary.name):
                 mgr = self._fake_manager([CacheTier.GPU_MEM, secondary])
                 with mock.patch.object(KvCachePageCodec, "from_manager") as mock_from_manager:
                     layout = build_kv_cache_layout_v2(mgr)

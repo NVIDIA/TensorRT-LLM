@@ -141,9 +141,13 @@ Currently the yml files are manually maintained, which requires developer to upd
 
 While TensorRT LLM is GPU-centric, the specific feature covered by a unit test may not need to interact with a GPU on its own. For unit tests that do not intrinsically require a GPU, prefer the CPU-only stages to avoid reserving unnecessary GPU resources. The CPU-only option applies only to unit tests.
 
-When a test requires a GPU, choose the cheapest GPU that fulfills its requirements. In most cases, an integration test case should run on only one GPU type, unless it is especially important or behaves differently on different GPUs.
+When a test requires a GPU, choose the cheapest available GPU pool that meets its requirements. Run each test on one GPU type unless the behavior differs across hardware.
 
-The priority is A10 > A30 > L40S > A100 > H100 > B200.
+For hardware-agnostic single-GPU tests, use this priority order:
+
+`CPU (l0_cpu.yml, cpu_only)` > `A100 (l0_a100.yml)` > `H100 (l0_h100.yml)` > `B200 / B300 (l0_b200.yml / l0_b300.yml)`
+
+GPU capacity in the Blossom pool is limited for L40S, GH200, RTX Pro 6000D, RTX 5080, RTX 5090, and DGX H200. Do not place hardware-agnostic tests on these GPU pools. Use them only when the test requires that specific hardware or architecture.
 
 ## 2. Add an integration test
 
@@ -181,7 +185,7 @@ pytest unittest/an_existing_file.py -m "part0 and gpu2" # run some cases in a fi
 2. Check existing bridge cases and make sure your cases are not covered by an existing one.
 For example, you may want to add `pytest unittest/an_existing_file.py -k "some_keyword or another_keyword"`, but there is already `pytest unittest/an_existing_file.py -k "not third_keyword"` which covers your filter.
 
-3. Choose a suitable CI stage and add a line to the corresponding test list config. For example, adding `unittest/an_existing_file.py -k "some_keyword or another_keyword"` to `tests/integration/test_lists/test-db/l0_a10.yml`.
+3. Choose a suitable CI stage and add a line to the corresponding test list config. For example, adding `unittest/an_existing_file.py -k "some_keyword or another_keyword"` to `tests/integration/test_lists/test-db/l0_a100.yml`.
 
 For CPU and GPU registration or batching changes, follow the
 [test registration and batching guidance](integration/test_lists/AGENTS.md#test-registration-and-batching),
@@ -189,13 +193,13 @@ including effective collection, worker-count, isolation and GPU-memory checks.
 
 ## 4. Run a CI stage locally
 
-Each yml file in `integration/test_lists/test-db` corresponds to a CI stage. You can run a stage locally, e.g. `l0_a10.yml`, as follows.
+Each yml file in `integration/test_lists/test-db` corresponds to a CI stage. You can run a stage locally, e.g. `l0_a100.yml`, as follows.
 
-1. Open `l0_a10.yml`, it should look like:
+1. Open `l0_a100.yml`, it should look like:
 
 ```yaml
 version: 0.0.1
-l0_a10:
+l0_a100:
 - condition:
     ranges:
       system_gpu_count:
@@ -203,59 +207,48 @@ l0_a10:
         lte: 1
     wildcards:
       gpu:
-      - '*a10*'
+      - '*a100*'
       linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: "pytorch"
   tests:
-  # ------------- PyTorch tests ---------------
-  - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_mixed[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_overlap[TinyLlama-1.1B-Chat-v1.0]
-  # ------------- CPP tests ---------------
-  - cpp/test_e2e.py::test_model[medusa-86]
-  - cpp/test_e2e.py::test_model[redrafter-86]
-  - cpp/test_e2e.py::test_model[mamba-86]
-  - cpp/test_e2e.py::test_model[recurrentgemma-86]
-  - cpp/test_e2e.py::test_model[eagle-86]
+  - unittest/llmapi/test_llm_pytorch.py
+  - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
+  - accuracy/test_llm_api_pytorch_encode.py::TestDecoderEncode::test_decoder_encode_matches_huggingface[tinyllama-1.1b]
 ```
 
-2. Copy all items in `tests` field to a text file, for example, `a10_list.txt`. Don't forget to remove extra characters like comments and the dash marks.
+2. Copy all items in `tests` field to a text file, for example, `a100_list.txt`. Don't forget to remove extra characters like comments and the dash marks.
 
 ```
-disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_mixed[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_overlap[TinyLlama-1.1B-Chat-v1.0]
-cpp/test_e2e.py::test_model[medusa-86]
-cpp/test_e2e.py::test_model[redrafter-86]
-cpp/test_e2e.py::test_model[mamba-86]
-cpp/test_e2e.py::test_model[recurrentgemma-86]
-cpp/test_e2e.py::test_model[eagle-86]
+unittest/llmapi/test_llm_pytorch.py
+unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
+accuracy/test_llm_api_pytorch_encode.py::TestDecoderEncode::test_decoder_encode_matches_huggingface[tinyllama-1.1b]
 ```
 
 3. Invoke `pytest` with TRT-LLM custom option `--test-list`:
 
 ```shell
 cd tests/integration/defs
-pytest . --test-list="a10_list.txt" --output-dir=/tmp/llm_integration_test
+pytest . --test-list="a100_list.txt" --output-dir=/tmp/llm_integration_test
 ```
 
 ## 5. Set timeout for some long cases individually
 To set a timeout for specific long-running test cases, follow these steps:
 
 ### For CI (test-db YAML files):
-1. Locate the test case line in the corresponding test-db YAML file (e.g., `tests/integration/test_lists/test-db/l0_a10.yml`).
+1. Locate the test case line in the corresponding test-db YAML file (e.g., `tests/integration/test_lists/test-db/l0_a100.yml`).
 2. Append `TIMEOUT (...)` to the test case line, as shown below:
    ```yaml
-   - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] TIMEOUT (30)
+   - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu TIMEOUT (30)
    ```
    - Ensure there is **at least one space** before and after the `TIMEOUT` keyword.
    - The time value inside the parentheses `()` must be a **number** representing the timeout in **minutes**.
 
 ### For Local Testing (TXT files):
-1. If you are running the tests locally using a prepared `.txt` file (e.g., `a10_list.txt`), append the `TIMEOUT` setting to the test case line in the same way:
+1. If you are running the tests locally using a prepared `.txt` file (e.g., `a100_list.txt`), append the `TIMEOUT` setting to the test case line in the same way:
    ```
-   disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] TIMEOUT (30)
+   disaggregated/test_disaggregated.py::test_disaggregated_single_gpu TIMEOUT (30)
    ```
 
 ## 6. Set isolated execution for cases individually
@@ -273,7 +266,7 @@ Add `ISOLATION` to the test case line with proper spacing:
 
 **For CI (test-db YAML files):**
 ```yaml
-- disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] ISOLATION
+- disaggregated/test_disaggregated.py::test_disaggregated_single_gpu ISOLATION
 ```
 
 ## 7. Combining test markers

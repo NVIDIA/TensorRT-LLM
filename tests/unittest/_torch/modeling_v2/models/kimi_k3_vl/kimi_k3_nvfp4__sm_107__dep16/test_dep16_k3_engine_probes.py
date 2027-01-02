@@ -66,12 +66,13 @@ def _text_and_outer():
     return text, outer
 
 
-def test_runtime_hooks_reach_the_engine():
+@pytest.mark.cpu_only
+def test_runtime_hooks_reach_the_engine() -> None:
     """The engine arms its hooks only from the ``RuntimeHooks`` it reads off the outermost model
     (``runtime_hooks_of``), the target's registered class. The text model declares none (no fused
     decode head); the target class adds the 4 GiB left outside the PyTorch cap, the dep16 generation
     recipe's KV-balanced admission planner and the family's cache manager (KDA mid-chunk snapshots
-    off); everything else stays at the default."""
+    off), and the FC1 scale agreement check. Everything else stays at the default."""
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS, runtime_hooks_of
 
     planner_cls = _dep16("modeling").K3Dep16KvBalancedAdmission
@@ -94,8 +95,11 @@ def test_runtime_hooks_reach_the_engine():
     )
     assert hooks.kv_cache_manager_cls is cache.KimiK3Sm107CacheManager
     assert hooks.kv_cache_manager_cls.KDA_MIDCHUNK_SNAPSHOT_ALIGNMENT == 0
+    assert hooks.executor_events is not None
+    hooks.executor_events.after_warmup()  # No expert weights in the bare text model.
     rest = dataclasses.replace(
         hooks,
+        executor_events=None,
         torch_mem_safety_margin=None,
         kv_balanced_admission_planner=None,
         kv_cache_manager_cls=None,

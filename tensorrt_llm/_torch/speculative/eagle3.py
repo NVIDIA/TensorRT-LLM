@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Set
 
@@ -9,8 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import (CopySiteEnum,
+                                                        DeviceCopyBuffer,
+                                                        Direction)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -18,6 +21,8 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.flashinfer import FlashInferAttentionMetadata
 from ..attention.backends.sparse.params import MTPIndexShareMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
+from ..attention.metadata.draft.base import DraftMetadata
 from ..model_config import ModelConfig
 from ..modules.bf16_draft_head import is_plain_mtp_shared_head
 from ..modules.logits_processor import LogitsProcessor
@@ -26,9 +31,11 @@ from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
                                            SpeculativeAcceptance)
 from ..pyexecutor.scheduler import ScheduledRequests
+from ..utils import get_model_extra_attrs
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
+                        advance_draft_runtime_kv_lens,
                         supports_sharded_target_sampling)
 from .kept_rows import (DraftKeptRows, generation_only_on_every_rank,
                         kept_row_ids)
@@ -38,7 +45,12 @@ from .spec_tree_manager import SpecTreeManager
 from .vocab_parallel import is_vocab_sharded_lm_head
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import EagleDecodingConfig
+    from ...llmapi.llm_args import EagleDecodingConfig, MTPDecodingConfig
+
+
+class Eagle3CopySite(CopySiteEnum):
+    BATCH_INDICES = ("eagle3.batch_indices", Direction.H2D)
+    SLOT_IDS = ("eagle3.slot_ids", Direction.H2D)
 
 
 def _reset_mtp_index_share(attn_metadata: MTPIndexShareMetadata) -> None:
@@ -340,8 +352,11 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
             device='cuda',
         )
         self._batch_indices_upload = DeviceCopyBuffer(
-            self.batch_indices_cuda, pin_memory=prefer_pinned())
+            self.batch_indices_cuda,
+            site=Eagle3CopySite.BATCH_INDICES,
+            pin_memory=prefer_pinned())
         self._slot_ids_upload = DeviceCopyBuffer(self.slot_ids,
+                                                 site=Eagle3CopySite.SLOT_IDS,
                                                  pin_memory=prefer_pinned())
 
         # Set tree flags based on config
@@ -472,7 +487,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     _promotion_done: Optional[torch.cuda.Event] = None
 
     def __init__(self,
-                 spec_config: "EagleDecodingConfig",
+                 spec_config: "EagleDecodingConfig | MTPDecodingConfig",
                  mapping: Optional[Mapping] = None,
                  model_config: Optional[ModelConfig] = None,
                  use_separate_draft_kv_cache: bool = False,
@@ -498,8 +513,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         # SA enhancer (common to both modes)
         self.sa_enhancer: Optional[SADraftEnhancer] = None
-        if getattr(spec_config, 'sa_config', None) is not None:
-            self.sa_enhancer = SADraftEnhancer(spec_config.sa_config.threshold)
+        sa_config = getattr(spec_config, 'sa_config', None)
+        if sa_config is not None:
+            self.sa_enhancer = SADraftEnhancer(sa_config.threshold)
         self.use_dynamic_tree = getattr(spec_config, 'use_dynamic_tree', False)
         self._uses_external_shared_target_kv = (
             spec_config._use_shared_kv_cache)
@@ -547,20 +563,49 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
 
-    def _step0_draft_layer_picks_rows(self, draft_model: nn.Module,
-                                      use_epilogue: bool) -> bool:
-        """Whether the draft layer of step 0 takes ``pick_rows`` (see
-        draft_layer_picks_rows). Not with the step-0 epilogue, which gathers
-        the rows from the full output itself."""
+    def _step0_pick_rows(
+        self,
+        draft_model: nn.Module,
+        inputs: dict,
+        spec_metadata: Eagle3OneModelSpecMetadata,
+        attn_metadata: AttentionMetadata,
+        step0_seq_lens: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        num_contexts: int,
+        num_gens: int,
+        use_epilogue: bool,
+    ) -> Optional[torch.Tensor]:
+        """Return the original row indices for a compact step-0 output."""
         if self.is_mtp_eagle:
             mtp_layers = getattr(draft_model, "mtp_layers", None)
-            draft_layer = mtp_layers[0] if mtp_layers else None
+            layer = mtp_layers[0] if mtp_layers else None
         else:
-            draft_layer = getattr(draft_model, "model", None)
-        return self._step0_row_pick.resolve(
-            [draft_layer],
-            self.mapping,
-            decline="spec-decode fast paths" if use_epilogue else None)
+            layer = getattr(draft_model, "model", None)
+        context_only = getattr(layer, "pick_rows_context_only", False)
+        if context_only:
+            # These layers use a separate generation-only path. The compact
+            # epilogue reads the same original indices as the eager loop.
+            if not num_contexts or not self._can_pick_context_rows(
+                    inputs["hidden_states"], spec_metadata, num_contexts,
+                    attn_metadata.num_ctx_tokens):
+                return None
+        decline = ("spec-decode fast paths"
+                   if use_epilogue and not context_only else None)
+        if not self._step0_row_pick.resolve([layer], self.mapping, decline):
+            return None
+        if context_only:
+            return kept_row_ids(step0_seq_lens,
+                                spec_metadata.batch_indices_cuda,
+                                num_accepted_tokens, num_contexts, num_gens,
+                                spec_metadata.runtime_draft_len,
+                                attn_metadata.num_ctx_tokens)
+        # set_spec_metadata_all_rank_num_tokens sets both.
+        assert (spec_metadata.all_rank_num_tokens is None
+                or spec_metadata.subseq_all_rank_num_tokens is not None)
+        return self._step0_gather_ids(step0_seq_lens, num_accepted_tokens,
+                                      spec_metadata, num_contexts, num_gens,
+                                      spec_metadata.runtime_draft_len,
+                                      attn_metadata.num_ctx_tokens)
 
     @property
     def max_draft_len(self) -> int:
@@ -658,6 +703,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                       draft_model,
                       resource_manager=None):
 
+        # The metadata outlives the pass, so this pass's step-0
+        # prompt-embedding rows come off it before any return. SpecMetadata
+        # defaults them to None; duck-typed metadata may not define them.
+        prompt_embeds_rows = getattr(spec_metadata, "prompt_embeds_draft_rows",
+                                     None)
+        if prompt_embeds_rows is not None:
+            spec_metadata.prompt_embeds_draft_rows = None
+
         runtime_draft_len = spec_metadata.runtime_draft_len
         # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
@@ -728,8 +781,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             else:
                 # The step-0 sequence lengths, before the draft loop rewrites them.
                 pre_draft_seq_lens = attn_metadata._seq_lens_cuda
-                # Save the old attn_metadata and spec_metadata
-                self._prepare_attn_metadata_for_spec_dec(attn_metadata)
+                # Metadata v2 gives the draft loop its own metadata.
+                uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
+                # Save the target metadata for restoration after the draft loop.
+                if not uses_metadata_v2:
+                    self._prepare_attn_metadata_for_spec_dec(attn_metadata)
 
                 # Prepare inputs for the 1st draft model forward
                 position_ids = position_ids.squeeze(0)
@@ -741,6 +797,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata=attn_metadata,
                     spec_metadata=spec_metadata,
                     draft_model=draft_model)
+                # Only a drafter with takes_prompt_embeds_rows gets any; the
+                # draft loop drops them after step 0.
+                if prompt_embeds_rows is not None:
+                    inputs["prompt_embeds_rows"] = prompt_embeds_rows
 
                 # Predict draft tokens. ``original_all_rank_num_tokens`` is saved here
                 # so the post-loop restore (below) can put attn_metadata back into a
@@ -757,7 +817,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     num_accepted_tokens, original_all_rank_num_tokens,
                     resource_manager, accepted_tokens, pre_draft_seq_lens)
                 # restore attn_metadata to support cuda graph
-                self._restore_attn_metadata_from_spec_dec(attn_metadata)
+                if not uses_metadata_v2:
+                    self._restore_attn_metadata_from_spec_dec(attn_metadata)
                 # restore all_rank_num_tokens for attention DP
                 if original_all_rank_num_tokens is not None:
                     attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
@@ -773,7 +834,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.batch_indices_cuda, batch_size,
                 num_accepted_tokens)
 
-        attn_metadata.use_spec_decoding = True
+        if not isinstance(attn_metadata, TrtllmCoreMetadata):
+            attn_metadata.use_spec_decoding = True
 
         # The state kept beside the declared one is committed only once draft
         # preparation has succeeded; a step that fails above leaves it staged.
@@ -911,6 +973,32 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                              compact=kept_counts is None and use_epilogue
                              and not spec_metadata.is_layer_capture(0))
 
+    def _can_pick_context_rows(self, hidden: torch.Tensor,
+                               spec_metadata: SpecMetadata, num_contexts: int,
+                               num_ctx_tokens: int) -> bool:
+        """Check that no other consumer needs the full step-0 output."""
+        if self.guided_decoder is not None:
+            reason = "guided decoding"
+        elif self.sa_enhancer is not None:
+            reason = "suffix automaton"
+        elif spec_metadata.is_layer_capture(0):
+            reason = "hidden-state capture"
+        elif torch.compiler.is_compiling():
+            reason = "draft loop compilation"
+        elif torch.cuda.is_current_stream_capturing():
+            reason = "draft loop CUDA graph capture"
+        elif (not isinstance(hidden, torch.Tensor) or not hidden.is_cuda
+              or hidden.dtype != torch.bfloat16 or hidden.ndim != 2):
+            reason = "expected a 2D BF16 CUDA tensor"
+        elif not num_contexts < num_ctx_tokens <= hidden.shape[0]:
+            reason = "no extra prompt rows or inconsistent token count"
+        else:
+            return True
+
+        logger.debug_once(f"MTP context pass 0 skips row selection: {reason}",
+                          key=f"mtp_context_decline:{reason}")
+        return False
+
     def _forward_linear_draft_loop(self,
                                    inputs,
                                    attn_metadata,
@@ -932,9 +1020,12 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # MTP Eagle: step 0's gather ids, hidden rows, later positions and
         # step-0 -> 1 metadata update in one launch (the step-0 epilogue). It
         # reads the pre-loop sequence lengths, since it writes the live ones.
+        # V1 updates the target metadata in place. V2 uses separate draft metadata.
+        draft_hooks = (attn_metadata.get_metadata(DraftMetadata) if isinstance(
+            attn_metadata, TrtllmCoreMetadata) else None)
         use_epilogue = (pre_draft_seq_lens is not None and self.is_mtp_eagle
                         and self.spec_decode_fast_paths
-                        and self.guided_decoder is None
+                        and self.guided_decoder is None and draft_hooks is None
                         and hasattr(attn_metadata, "kv_lens_cuda"))
         step0 = None
         # [k + 1, b] int32 token buffer of an epilogue step: row 0 = each
@@ -971,15 +1062,31 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # object: draft_kv_cache_context swaps buffers in place for every
                 # TrtllmAttentionMetadata, and sparse metadata all derive from it.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
-            draft_attn_metadata = draft_scope.enter_context(
-                self.draft_kv_cache_context(
-                    attn_metadata,
-                    draft_kv_cache_manager,
-                    enable_draft_locality_domain_forkjoin=True))
+            if draft_hooks is not None:
+                draft_hooks.begin_draft_loop_all(num_accepted_tokens)
+                draft_scope.callback(draft_hooks.end_draft_loop_all)
+                draft_hooks.begin_draft_step_all(0)
+                draft_attn_metadata = draft_hooks.draft_metadata
+                # The attention custom ops resolve the metadata from the
+                # model's extra attributes, not from their arguments.
+                extra_attrs = get_model_extra_attrs()
+                if extra_attrs is not None:
+                    target_metadata_ref = extra_attrs.get("attention_metadata")
+                    extra_attrs["attention_metadata"] = weakref.ref(
+                        draft_attn_metadata)
+                    draft_scope.callback(extra_attrs.__setitem__,
+                                         "attention_metadata",
+                                         target_metadata_ref)
+            else:
+                draft_attn_metadata = draft_scope.enter_context(
+                    self.draft_kv_cache_context(
+                        attn_metadata,
+                        draft_kv_cache_manager,
+                        enable_draft_locality_domain_forkjoin=True))
             attn_metadata = draft_attn_metadata
             inputs["attn_metadata"] = draft_attn_metadata
-            if self.is_mtp_eagle and is_dsa_cache_manager(
-                    draft_kv_cache_manager):
+            if (draft_hooks is None and self.is_mtp_eagle
+                    and is_dsa_cache_manager(draft_kv_cache_manager)):
                 # Overlap scheduling corrects kv_lens_cuda from the runtime
                 # accepted-token counts inside the captured graph. The target
                 # forward refreshes target slot mappings during that correction;
@@ -989,35 +1096,17 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             for i in range(runtime_draft_len):
                 if uses_mtp_index_share:
                     attn_metadata.set_skip_topk(i > 0)
-                # Step 0 with a row-picking draft layer: the rows the loop
-                # reads (step 0's gather ids) are known before the forward, and
-                # the layer runs everything after its attention on them only.
-                # Under attention DP every rank makes the same decision (it
-                # depends on the model and config only), and the
-                # post-attention collectives get the per-request counts the
-                # later steps use.
+                # Attention writes every KV row. A layer that takes pick_rows
+                # returns one post-attention row per request, in gather order.
                 pick_rows = None
-                if i == 0 and self._step0_draft_layer_picks_rows(
-                        draft_model, use_epilogue):
-                    # set_spec_metadata_all_rank_num_tokens sets both.
-                    assert (spec_metadata.all_rank_num_tokens is None
-                            or spec_metadata.subseq_all_rank_num_tokens
-                            is not None)
-                    pick_rows = self._step0_gather_ids(
-                        step0_seq_lens, num_accepted_tokens, spec_metadata,
-                        num_contexts, num_gens, runtime_draft_len,
-                        attn_metadata.num_ctx_tokens)
+                if i == 0:
+                    pick_rows = self._step0_pick_rows(
+                        draft_model, inputs, spec_metadata, attn_metadata,
+                        step0_seq_lens, num_accepted_tokens, num_contexts,
+                        num_gens, use_epilogue)
+                if pick_rows is not None:
                     inputs["pick_rows"] = pick_rows
-                    logger.info_once(
-                        f"Draft step 0 picks {batch_size} of "
-                        f"{inputs['input_ids'].shape[0]} rows after attention",
-                        key="spec_draft_step0_pick_rows")
-                # Run draft model (mode-specific via helper). The helper
-                # passes ``all_rank_num_tokens`` as a kwarg so the draft model
-                # handles save/restore internally (Eagle3DraftModel.forward
-                # uses try/finally); attn_metadata is left untouched here.
-                # A kept-rows draft layer (MTP declares it) selects its own
-                # step-0 rows; it never also takes pick_rows.
+                # Keep the generation-only layout and its rank counts.
                 kept_rows = None
                 if (i == 0 and self._draft_takes_kept_rows and pick_rows is None
                         and self.guided_decoder is None):
@@ -1031,8 +1120,13 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     hidden_states, hidden_states_to_save = self._run_draft_forward(
                         draft_model, inputs, spec_metadata, i)
                 finally:
+                    if pick_rows is not None:
+                        inputs.pop("pick_rows")
                     inputs.pop("kept_rows", None)
-                compact = kept_rows is not None and kept_rows.compact
+                    inputs.pop("prompt_embeds_rows", None)
+                compact_ids = pick_rows
+                if kept_rows is not None and kept_rows.compact:
+                    compact_ids = kept_rows.ids
 
                 # Compute gather_ids: on the first draft step each generation
                 # request may have accepted multiple tokens, so we index into
@@ -1058,13 +1152,21 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                            token_buffer is not None else None,
                                            last_out=token_buffer[0] if
                                            token_buffer is not None else None,
-                                           hidden_compact=compact)
+                                           hidden_compact=compact_ids
+                                           is not None,
+                                           kept_ids=compact_ids)
                     if step0 is None:
                         token_buffer = None  # needs the epilogue's row 0
+                if pick_rows is not None:
+                    logger.info_once(
+                        f"Draft step 0 picks {batch_size} of "
+                        f"{inputs['input_ids'].shape[0]} rows after attention "
+                        f"(use_epilogue={step0 is not None})",
+                        key=f"spec_draft_step0_pick_rows:{step0 is not None}")
                 if i == 0 and step0 is not None:
                     gather_ids = step0.gather_ids
-                elif i == 0 and pick_rows is not None:
-                    gather_ids = pick_rows
+                elif compact_ids is not None:
+                    gather_ids = compact_ids
                 elif i == 0:
                     gather_ids = self._step0_gather_ids(
                         step0_seq_lens, num_accepted_tokens, spec_metadata,
@@ -1079,7 +1181,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # step and the draft input on the next.
                 if i == 0 and step0 is not None:
                     request_hidden_states = step0.hidden
-                elif compact:
+                elif kept_rows is not None and kept_rows.compact:
                     request_hidden_states = hidden_states
                 elif self.is_mtp_eagle:
                     request_hidden_states = hidden_states[output_rows]
@@ -1144,6 +1246,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     fused_draft_head = self._fused_draft_head_for(
                         request_hidden_states.shape[0]
                         if self.is_mtp_eagle else batch_size, spec_metadata)
+                logits = None
+                token_count = None
                 if draft_head is not None:
                     new_draft_token = draft_head.sample(
                         request_hidden_states,
@@ -1258,6 +1362,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         out=token_row,
                         vocab_sharded=draft_logits_are_shard)
                     if use_lm_head_tp_in_adp:
+                        assert token_count is not None
                         new_draft_token = new_draft_token[:token_count]
                     if token_buffer is not None and token_row is None:
                         token_buffer[i + 1].copy_(new_draft_token)
@@ -1280,7 +1385,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         position_ids = (_select_mtp_position_ids(
                             inputs["position_ids"], gather_ids) + 1)
                     inputs = {
-                        "input_ids": new_draft_token,
+                        "input_ids": next_draft_tokens[-1],
                         "position_ids": position_ids,
                         "hidden_states": hidden_states,
                         "attn_metadata": attn_metadata,
@@ -1288,7 +1393,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     }
 
                 # Update attn_metadata for the next iteration.
-                if i == 0:
+                if draft_hooks is not None:
+                    draft_hooks.end_draft_step_all(i)
+                    if i + 1 < runtime_draft_len:
+                        draft_hooks.begin_draft_step_all(i + 1)
+                elif i == 0:
                     attn_metadata._seq_lens[:batch_size].fill_(1)
                     if step0 is None:  # else: done by the step-0 epilogue
                         attn_metadata._seq_lens_cuda[:batch_size].fill_(1)
@@ -1301,11 +1410,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                                          num_contexts].fill_(1)
                     if has_kv_cache:
                         attn_metadata.num_contexts = 0
-                    if hasattr(attn_metadata, 'kv_lens_cuda') and step0 is None:
-                        attn_metadata.kv_lens_cuda[num_contexts:batch_size] -= (
-                            runtime_draft_len -
-                            num_accepted_tokens[num_contexts:])
-                        attn_metadata.kv_lens_cuda[:num_contexts] += 1
+                    self._update_kv_lens_after_first_draft_step(
+                        attn_metadata, num_accepted_tokens, num_contexts,
+                        batch_size, runtime_draft_len, step0 is not None)
 
                     if has_kv_cache:
                         self._prepare_flash_mla_generation_layout(
@@ -1321,13 +1428,15 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata.use_spec_decoding = False
                 else:
                     if hasattr(attn_metadata, 'kv_lens_cuda'):
-                        if (step0 is not None and i + 1 < runtime_draft_len
-                                and self._draft_folds_kv_lens_increment):
+                        defer_increment = (step0 is not None
+                                           and i + 1 < runtime_draft_len and
+                                           self._draft_folds_kv_lens_increment)
+                        if defer_increment:
                             # The next MTP pass applies it (in its fused
                             # input launch when it takes one).
                             inputs["kv_lens_increment"] = batch_size
-                        else:
-                            attn_metadata.kv_lens_cuda[:batch_size] += 1
+                        self._update_kv_lens_for_chained_draft_step(
+                            attn_metadata, batch_size, defer_increment)
                         attn_metadata.update_for_spec_dec()
         next_new_tokens = None
         if token_buffer is not None:
@@ -1345,6 +1454,35 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             next_draft_tokens[num_contexts:] = gen_draft_tokens
 
         return next_draft_tokens, next_new_tokens
+
+    @staticmethod
+    def _update_kv_lens_after_first_draft_step(
+            attn_metadata, num_accepted_tokens: torch.Tensor, num_contexts: int,
+            batch_size: int, runtime_draft_len: int,
+            epilogue_updated_device: bool) -> None:
+        """Move the KV lengths from the verification step to the first draft step.
+
+        The step-0 epilogue applies the device update itself. Either way, every
+        row's host length advances by one: a context row grows by one token, and
+        a generation row whose draft tokens were all accepted grows by one as
+        well, so the host length stays an upper bound for the device length.
+        """
+        if not hasattr(attn_metadata, 'kv_lens_cuda'):
+            return
+        if not epilogue_updated_device:
+            attn_metadata.kv_lens_cuda[num_contexts:batch_size] -= (
+                runtime_draft_len - num_accepted_tokens[num_contexts:])
+            attn_metadata.kv_lens_cuda[:num_contexts] += 1
+        advance_draft_runtime_kv_lens(attn_metadata, batch_size)
+
+    @staticmethod
+    def _update_kv_lens_for_chained_draft_step(
+            attn_metadata, batch_size: int,
+            device_increment_deferred: bool) -> None:
+        """Advance the KV lengths of every row by one token after a chained step."""
+        if not device_increment_deferred:
+            attn_metadata.kv_lens_cuda[:batch_size] += 1
+        advance_draft_runtime_kv_lens(attn_metadata, batch_size)
 
     @staticmethod
     def _step0_gather_ids(seq_lens: torch.Tensor,
@@ -1429,13 +1567,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     @torch.compile(options={"max-autotune": True})
     def _topk_kernel(self, gen_logprobs, num_gens, mtp_num_modules,
                      spec_metadata):
-        topk_value, topk_indices = torch.topk(gen_logprobs,
-                                              k=self.spec_config.relaxed_topk,
-                                              dim=-1)
-        topk_indices = topk_indices.reshape(num_gens, mtp_num_modules + 1,
-                                            self.spec_config.relaxed_topk)
-        topk_value = topk_value.reshape(num_gens, mtp_num_modules + 1,
-                                        self.spec_config.relaxed_topk)
+        mtp_config: "MTPDecodingConfig" = self.spec_config
+        topk = mtp_config.relaxed_topk
+        topk_value, topk_indices = torch.topk(gen_logprobs, k=topk, dim=-1)
+        topk_indices = topk_indices.reshape(num_gens, mtp_num_modules + 1, topk)
+        topk_value = topk_value.reshape(num_gens, mtp_num_modules + 1, topk)
         draft_tokens = spec_metadata.draft_tokens.reshape(
             num_gens, mtp_num_modules)
         return topk_value, topk_indices, draft_tokens
@@ -1466,6 +1602,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         if getattr(self.spec_config, 'use_relaxed_acceptance_for_thinking',
                    False):
+            mtp_config: "MTPDecodingConfig" = self.spec_config
             # Relaxed acceptance — common path for Eagle3 and MTP Eagle.
             # Accepts draft tokens that fall within the top-K candidates of the
             # target distribution during the thinking phase.
@@ -1489,8 +1626,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             last_tokens_idx_for_thinking = torch.cumsum(
                 attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             ctx_input_ids = input_ids[:attn_metadata.num_ctx_tokens]
-            ctx_is_think = (ctx_input_ids ==
-                            self.spec_config.begin_thinking_phase_token).int()
+            ctx_is_think = (
+                ctx_input_ids == mtp_config.begin_thinking_phase_token).int()
             ctx_is_think_cumsum = torch.cumsum(ctx_is_think, dim=0)
             ctx_last_cumsum = ctx_is_think_cumsum[
                 last_tokens_idx_for_thinking[:num_contexts]]
@@ -1501,7 +1638,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                     dtype=torch.int,
                                     device=ctx_last_cumsum.device))
             ctx_delta = (ctx_think_tokens_num
-                         >= 1).int() * self.spec_config.relaxed_delta
+                         >= 1).int() * mtp_config.relaxed_delta
             ctx_slot_ids = spec_metadata.slot_ids[:num_contexts]
             relaxed_delta_pool.index_copy_(0, ctx_slot_ids, ctx_delta)
 
@@ -1514,9 +1651,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.slot_ids, topk_value, topk_indices, draft_tokens,
                 relaxed_delta_pool, num_accepted_tokens, accepted_tokens,
                 runtime_draft_len, batch_size, num_contexts,
-                self.spec_config.relaxed_topk, self.spec_config.relaxed_delta,
-                self.spec_config.begin_thinking_phase_token,
-                self.spec_config.end_thinking_phase_token)
+                mtp_config.relaxed_topk, mtp_config.relaxed_delta,
+                mtp_config.begin_thinking_phase_token,
+                mtp_config.end_thinking_phase_token)
 
             num_accepted_tokens = self._apply_force_accepted_tokens(
                 num_accepted_tokens,
