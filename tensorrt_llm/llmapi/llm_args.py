@@ -7822,8 +7822,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description=
         "When a reusable block is evicted from GPU to host, also copy it to disk in the background, so its "
         "later host-to-disk eviction writes nothing. Copies use free disk space only and are written after "
-        "restores and evictions. Requires `disk_io_threads` > 0. Only used by KV cache manager v2 with a disk "
-        "cache.")
+        "restores and evictions. Requires `disk_io_threads` > 0. Lock-step ranks (PP, CP, or TP without "
+        "attention DP), draft managers, or configs without a host tier disable this option with a warning. "
+        "Only used by KV cache manager v2 with a disk cache.")
     disk_protected_copy_fraction: float = Field(
         default=1.0,
         ge=0.0,
@@ -7835,6 +7836,36 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "before any of those blocks, and write-through makes no copy beyond it. 1.0 keeps copies ahead of all of "
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_direct_io: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Open disk KV cache backing files with O_DIRECT to bypass the OS page cache. "
+        "The default codec pads host and disk cold pages to 4 KiB boundaries even when the "
+        "filesystem falls back to buffered I/O. "
+        "Direct I/O activates when cold pages are 4 KiB-aligned and the filesystem passes a 4 KiB probe. "
+        "Otherwise, the tier falls back to buffered I/O. "
+        "Opt-in (default False). Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_host_reserve_fraction: float = Field(
+        default=0.0,
+        ge=0.0,
+        lt=1.0,
+        status="prototype",
+        description=
+        "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages "
+        "to disk in the background. Requires `disk_io_threads` > 0 and a host tier. "
+        "Applies independently of `disk_write_through`. "
+        "A positive value switches the disk tier to unfenced transfers. "
+        "The executor thread then waits for disk transfers in flight. "
+        "A restore from disk waits for its reads, and an eviction can wait for writes that still "
+        "hold slots. "
+        "A failed transfer of a page's only copy then takes the page out of reuse, and resuming a "
+        "request that holds it raises DiskIoError. "
+        "Lock-step ranks (PP, CP, or TP without attention DP) or configs without a host tier disable "
+        "this option with a warning. Draft managers also disable it. "
+        "Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
@@ -8359,6 +8390,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
+        if self.disk_host_reserve_fraction > 0.0 and self.disk_io_threads == 0:
+            raise ValueError(
+                "kv_cache_config.disk_host_reserve_fraction > 0 requires disk_io_threads > 0"
+            )
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -8367,6 +8402,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_direct_io", self.disk_direct_io),
+                ("disk_host_reserve_fraction",
+                 self.disk_host_reserve_fraction > 0.0),
             ) if value
         ]
         if disk_options:
@@ -8378,6 +8416,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 raise ValueError(
                     f"kv_cache_config.{', '.join(disk_options)} requires use_kv_cache_manager_v2"
                 )
+            if self.disk_direct_io and self.disk_io_threads == 0:
+                logger.warning(
+                    "kv_cache_config.disk_direct_io is enabled with disk_io_threads=0: "
+                    "when no process-wide I/O pool is active, each disk transfer runs "
+                    "synchronously inside a CUDA host callback.")
             if not self.enable_block_reuse and (
                     self.disk_keep_copy_after_restore
                     or self.disk_write_through):

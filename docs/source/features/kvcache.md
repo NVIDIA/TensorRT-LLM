@@ -497,14 +497,20 @@ allowed, but the options below that involve the host tier then have no effect.
 `disk_prefetch_num_reqs` starts copying the disk-resident prefix blocks of that many queued context
 requests to host memory ahead of time (0 disables it; it requires block reuse).
 
-Four prototype options reduce the cost of disk I/O. The first three are off by default:
+Six prototype options control disk I/O behavior (off by default except `disk_protected_copy_fraction`):
 
 | Option | Effect |
 |---|---|
-| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through) writes; a write that has waited too long is served ahead of that order. Range 0-256. |
+| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through and host-reserve) writes; a write that has waited too long is served ahead of that order. Range 0-256. |
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
-| `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0); without a host tier it is turned off with a warning. |
+| `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0). Lock-step ranks, draft managers, or configs without a host tier disable it with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
+| `disk_direct_io` | Opt-in (default `false`). Opens the disk backing file with `O_DIRECT` to bypass the OS page cache. The default codec pads host and disk cold pages to 4 KiB boundaries even when the filesystem falls back to buffered I/O. Direct I/O activates when cold pages are 4 KiB-aligned and the filesystem passes a 4 KiB `pwrite`/`pread` probe; otherwise the tier falls back to buffered I/O. |
+| `disk_host_reserve_fraction` | Opt-in (default `0.0`, range `[0, 1)`). Keeps this fraction of host slots free by moving the coldest host pages to disk in the background ahead of demand. Requires `disk_io_threads` > 0 and a host tier. Independent of `disk_write_through`. A positive value switches the disk tier to unfenced transfers (see below). Lock-step ranks or configs without a host tier disable it with a warning; draft managers also disable it. |
+
+In this section, *lock-step ranks* are ranks that schedule the same requests together (PP, CP, or TP without attention DP). Separate draft managers also disable `disk_write_through` and `disk_host_reserve_fraction`.
+
+When `disk_host_reserve_fraction` is positive, the disk tier switches to unfenced transfers. The executor thread then waits for disk transfers in flight. A restore from disk waits for its reads, and an eviction can wait for writes that still hold slots. A failed transfer of a page's only copy then takes the page out of reuse, and resuming a request that holds it raises `DiskIoError`.
 
 `disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. They act
 only on blocks that are fully computed and reusable, so they have no effect when block reuse is disabled.
@@ -531,7 +537,7 @@ The worker pool is shared by the whole process: the first KV cache manager that 
 value is ignored).
 
 Setting any of these options to a non-default value without `disk_cache_size` > 0, or with KV cache manager
-V1, is rejected, and `disk_write_through` without `disk_io_threads` > 0 is rejected.
+V1, fails validation. Both `disk_write_through` and `disk_host_reserve_fraction` > 0 also require `disk_io_threads` > 0.
 
 ```yaml
 kv_cache_config:

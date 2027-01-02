@@ -3783,6 +3783,8 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     assert default.disk_keep_copy_after_restore is False
     assert default.disk_write_through is False
     assert default.disk_protected_copy_fraction == 1.0
+    assert default.disk_direct_io is False
+    assert default.disk_host_reserve_fraction == 0.0
 
     config = KvCacheConfig(disk_cache_size=2048,
                            disk_cache_path=str(tmp_path),
@@ -3840,6 +3842,57 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     # Without retained copies it only warns: there is nothing for it to limit.
     KvCacheConfig(**disk, disk_protected_copy_fraction=0.5)
 
+    # Opt-in O_DIRECT and host-reserve validation.
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=4,
+                           disk_direct_io=True,
+                           disk_host_reserve_fraction=0.1)
+    assert config.disk_direct_io is True
+    assert config.disk_host_reserve_fraction == 0.1
+    # Host reserve and write-through can be set together.
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=4,
+                           disk_write_through=True,
+                           disk_host_reserve_fraction=0.1)
+    assert config.disk_write_through is True
+    assert config.disk_host_reserve_fraction == 0.1
+    # Direct I/O with disk_io_threads=0 warns and still constructs cleanly.
+    with patch.object(llm_args_mod.logger, "warning") as mock_warning:
+        config = KvCacheConfig(**disk, disk_direct_io=True)
+    assert config.disk_direct_io is True
+    assert any("disk_direct_io" in str(call.args[0])
+               and "no process-wide I/O pool" in str(call.args[0])
+               for call in mock_warning.call_args_list)
+    with pytest.raises(ValidationError,
+                       match="disk_direct_io requires disk_cache_size"):
+        KvCacheConfig(disk_direct_io=True)
+    with pytest.raises(
+            ValidationError,
+            match="disk_host_reserve_fraction requires disk_cache_size"):
+        KvCacheConfig(disk_io_threads=4, disk_host_reserve_fraction=0.1)
+    with pytest.raises(
+            ValidationError,
+            match="disk_host_reserve_fraction > 0 requires disk_io_threads"):
+        KvCacheConfig(**disk, disk_host_reserve_fraction=0.1)
+    with pytest.raises(ValidationError,
+                       match="disk_direct_io requires use_kv_cache_manager_v2"):
+        KvCacheConfig(**disk,
+                      disk_direct_io=True,
+                      use_kv_cache_manager_v2=False)
+    with pytest.raises(
+            ValidationError,
+            match="disk_host_reserve_fraction requires use_kv_cache_manager_v2"
+    ):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      disk_host_reserve_fraction=0.1,
+                      use_kv_cache_manager_v2=False)
+    for bad_reserve in (-0.1, 1.0, 1.5):
+        with pytest.raises(ValidationError):
+            KvCacheConfig(**disk,
+                          disk_io_threads=4,
+                          disk_host_reserve_fraction=bad_reserve)
+
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskCacheTierConfig
 
     tier = DiskCacheTierConfig(2048, str(tmp_path))
@@ -3847,6 +3900,9 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     assert tier.keep_copy_after_restore is False
     assert tier.write_through is False
     assert tier.protected_copy_fraction == 1.0
+    assert tier.direct_io is False
+    assert tier.host_reserve_fraction == 0.0
+    assert tier.unfenced_disk_io is False
     tier.validate()
 
     tier = DiskCacheTierConfig(2048,
@@ -3861,6 +3917,17 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                         str(tmp_path),
                         num_io_threads=4,
                         write_through=True).validate()
+    DiskCacheTierConfig(2048,
+                        str(tmp_path),
+                        num_io_threads=4,
+                        host_reserve_fraction=0.1,
+                        unfenced_disk_io=True).validate()
+    with pytest.raises(ValueError,
+                       match="hostReserveFraction > 0 requires unfencedDiskIo"):
+        DiskCacheTierConfig(2048,
+                            str(tmp_path),
+                            num_io_threads=4,
+                            host_reserve_fraction=0.1).validate()
     with pytest.raises(ValueError, match="writeThrough requires numIoThreads"):
         DiskCacheTierConfig(2048, str(tmp_path), write_through=True).validate()
     with pytest.raises(ValueError,
