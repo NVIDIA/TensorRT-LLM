@@ -284,7 +284,11 @@ class DeepSeekV4FlashMLA:
         num_tokens = q.shape[0]
         q_head_dim = self._qk_nope_head_dim + self._qk_rope_head_dim
         q_concat = q.view(num_tokens, self._num_heads, q_head_dim)
-        padded_heads = ((self._num_heads + 63) // 64) * 64
+        padded_heads = (
+            self._num_heads
+            if self._num_heads in (8, 16, 32)
+            else ((self._num_heads + 63) // 64) * 64
+        )
         if self._num_heads != padded_heads:
             logger.warning_once(
                 f"Padding num_heads from {self._num_heads} to {padded_heads} "

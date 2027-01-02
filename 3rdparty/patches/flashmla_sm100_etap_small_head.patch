@@ -1,0 +1,931 @@
+diff --git a/csrc/api/sparse_fwd.h b/csrc/api/sparse_fwd.h
+index 4a2d80f..388ef0a 100644
+--- a/csrc/api/sparse_fwd.h
++++ b/csrc/api/sparse_fwd.h
+@@ -7,6 +7,7 @@
+ #include "sm90/prefill/sparse/phase1.h"
+ #include "sm100/prefill/sparse/fwd/head128/phase1.h"
+ #include "sm100/prefill/sparse/fwd/head64/phase1.h"
++#include "sm100/prefill/sparse/etap/phase1.h"
+ #include "sm100/prefill/sparse/fwd_for_small_topk/head128/phase1.h"
+ 
+ enum class FwdFeatures : int {
+@@ -242,7 +243,23 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
+             fwd_impl.run(params, required_features);
+         }
+     } else if (is_sm100f) {
+-        if (h_q == 64) {
++        if (sm100::fwd::etap::is_sm100_small_heads_h_q(h_q)) {
++            at::Tensor sm100_partial_state;
++            sm100::fwd::etap::EtapSplitParams sm100_etap_params{params};
++            sm100_etap_params.etap_splits = sm100::fwd::etap::get_etap_splits(params, /*allow_auto=*/true);
++            if (sm100_etap_params.etap_splits > 1) {
++                const int64_t states = static_cast<int64_t>(s_q) * sm100_etap_params.etap_splits * h_q;
++                sm100_partial_state = torch::empty({states * (d_v + 2)}, opts.dtype(torch::kFloat));
++                sm100_etap_params.etap_out_accum = sm100_partial_state.data_ptr<float>();
++                sm100_etap_params.etap_lse_accum = sm100_etap_params.etap_out_accum + states * d_v;
++                sm100_etap_params.etap_max_accum = sm100_etap_params.etap_lse_accum + states;
++            }
++            DISPATCH_HEAD_DIM(d_qk, HEAD_DIM_QK, [&]() {
++                DISPATCH_BOOLEAN_FLAG(have_topk_length, HAVE_TOPK_LENGTH, [&]() {
++                    sm100::fwd::etap::run_etap<HEAD_DIM_QK, HAVE_TOPK_LENGTH>(sm100_etap_params);
++                });
++            });
++        } else if (h_q == 64) {
+             Fwd_Sm100_Head64_Impl fwd_impl;
+             fwd_impl.run(params, required_features);
+         } else if (h_q == 128) {
+diff --git a/csrc/sm100/prefill/sparse/etap/etap.cuh b/csrc/sm100/prefill/sparse/etap/etap.cuh
+new file mode 100644
+index 0000000..5c07165
+--- /dev/null
++++ b/csrc/sm100/prefill/sparse/etap/etap.cuh
+@@ -0,0 +1,794 @@
++#pragma once
++
++#include <math_constants.h>
++#include <cute/tensor.hpp>
++#include <cutlass/arch/arch.h>
++#include <cutlass/arch/barrier.h>
++#include <cutlass/arch/reg_reconfig.h>
++#include <cutlass/cuda_host_adapter.hpp>
++#include <kerutils/kerutils.cuh>
++
++#include "defines.h"
++#include "utils.h"
++#include "phase1.h"
++
++namespace sm100::fwd::etap {
++
++using namespace cute;
++
++template<int D_QK_, int H, bool HAVE_TOPK_LENGTH, bool SPLIT = false>
++struct Sm100EtapKernel {
++
++static_assert(H == 8 || H == 16 || H == 32);
++static_assert(D_QK_ == 512 || D_QK_ == 576);
++static constexpr int D_QK = D_QK_;
++static constexpr int D_V = 512;
++static constexpr bool HAVE_ROPE = (D_QK == 576);
++static constexpr int B_TOPK = 64;
++// With separate k_nope (64 KB/buf) + k_rope (8 KB/buf, 2 bufs = 16 KB for HAVE_ROPE):
++//   H=8:  3*64 + 16 + 9 (q) + 3 (p) = 220 KB <= 227 KB!
++//   H=16, D=512: 3*64 + 0 + 16 (q) + 6 (p) = 214 KB <= 227 KB!
++//   H=16, D=576: 3*64 + 8 (1 rope buf!) + 18 (q) + 6 (p) = 224 KB <= 227 KB!
++//   H=32: 2*64 + 16 + 36 + 8 = 188 KB <= 227 KB (2 bufs)
++static constexpr int NUM_BUFS = (H <= 16) ? 3 : 2;
++static constexpr int NUM_ROPE_BUFS = HAVE_ROPE ? ((H == 16) ? 1 : 2) : 1;
++// WG0 (warps 0..3, 128): Softmax + Lazy TMEM Rescale + Epilogue
++// WG1 (warps 4..7, 128): 4 parallel KV TMA gather4 producer warps + Q cp.async
++// Warp 8 (32): MMA issue warp (tcgen05.mma)
++static constexpr int NUM_THREADS = 128 + 128 + 32;
++static constexpr float MAX_INIT_VAL = -1e30f;
++static constexpr int O_LD = D_V + 8;
++
++static constexpr int M_PV = (H == 8) ? 64 : 128;
++static constexpr int NUM_PV_TILES = D_V / M_PV;
++static constexpr int TMEM_O_COLS = NUM_PV_TILES * H;
++static constexpr int TMEM_S_BASE = TMEM_O_COLS;
++static constexpr int TMEM_ALLOC_COLS = (H == 32) ? 256 : 128;
++
++template<int NUM_TILES>
++using SmemLayoutKTiles = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<B_TOPK>, Int<64 * NUM_TILES>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++using SmemLayoutKNoPE = SmemLayoutKTiles<D_V / 64>;
++using SmemLayoutKRoPE = SmemLayoutKTiles<1>;
++
++using SmemLayoutQNoPE = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<H>, Int<D_V>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++using SmemLayoutQRoPE = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<H>, Int<64>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++using SmemLayoutVtTile = decltype(coalesce(
++    composition(
++        SmemLayoutKTiles<M_PV / 64>{},
++        Layout<Shape<Int<M_PV>, Int<B_TOPK>>, Stride<Int<B_TOPK>, _1>>{}
++    ),
++    Shape<_1, _1>{}
++));
++
++using SmemLayoutP = decltype(coalesce(tile_to_shape(
++    UMMA::Layout_K_SW128_Atom<bf16>{},
++    Shape<Int<H>, Int<B_TOPK>>{},
++    Step<_1, _2>{}
++), Shape<_1, _1>{}));
++
++struct SharedMemoryPlan {
++    union {
++        struct {
++            array_aligned<bf16, cosize_v<SmemLayoutKNoPE>, 1024> k_nope[NUM_BUFS];
++            array_aligned<bf16, HAVE_ROPE ? NUM_ROPE_BUFS * cosize_v<SmemLayoutKRoPE> : 16, 1024> k_rope;
++        } kv;
++        array_aligned<bf16, H * O_LD, 128> o;
++    } u;
++    array_aligned<bf16, cosize_v<SmemLayoutQNoPE>, 1024> q_nope;
++    array_aligned<bf16, HAVE_ROPE ? cosize_v<SmemLayoutQRoPE> : 16, 128> q_rope;
++    array_aligned<bf16, cosize_v<SmemLayoutP>, 128> p[NUM_BUFS];
++    float warp_max[4][H];
++    float warp_sum[4][H];
++    float cur_m[H];
++    float real_m[H];
++    float cur_scale_o[H];
++    int any_scale_flag;
++    bool is_kv_valid[NUM_BUFS][B_TOPK];
++    uint32_t tmem_start_addr;
++    transac_bar_t bar_q_ready, bar_q_free, bar_epi_done;
++    transac_bar_t bar_k_nope_ready[NUM_BUFS], bar_kv_valid_ready[NUM_BUFS], bar_kv_valid_free[NUM_BUFS];
++    transac_bar_t bar_k_rope_ready[NUM_ROPE_BUFS], bar_k_rope_free[NUM_ROPE_BUFS];
++    transac_bar_t bar_qk_done[NUM_BUFS], bar_s_free[2];
++    transac_bar_t bar_p_ready[NUM_BUFS], bar_pv_done[NUM_BUFS];
++};
++static_assert(sizeof(SharedMemoryPlan) <= 227 * 1024, "SharedMemoryPlan exceeds SM100 227 KB limit");
++
++using TiledMMA_QK = decltype(make_tiled_mma(
++    SM100_MMA_F16BF16_SS_NOELECT<bf16, bf16, float, B_TOPK, H, UMMA::Major::K, UMMA::Major::K>{}
++));
++
++using TiledMMA_PV = decltype(make_tiled_mma(
++    SM100_MMA_F16BF16_SS_NOELECT<bf16, bf16, float, M_PV, H, UMMA::Major::MN, UMMA::Major::K>{}
++));
++
++enum NamedBarriers : uint32_t {
++    wg0_sync = 0
++};
++
++struct TmaParams {
++    CUtensorMap tensor_map_kv;
++    bool use_tma_kv;
++};
++
++static __device__ __forceinline__ int get_topk_length(const SparseAttnFwdParams& params, int s_q_idx) {
++    int topk_length = params.topk;
++    if constexpr (HAVE_TOPK_LENGTH) topk_length = min(topk_length, max(0, __ldg(params.topk_length + s_q_idx)));
++    return topk_length;
++}
++
++static __device__ __forceinline__ void load_q_128(
++    const SparseAttnFwdParams& params, SharedMemoryPlan& plan, int s_q_idx, int tid128
++) {
++    Tensor sQn = make_tensor(make_smem_ptr(plan.q_nope.data()), SmemLayoutQNoPE{});
++    const bf16* q = params.q + (int64_t)s_q_idx * params.stride_q_s_q;
++    const bool aligned = (params.stride_q_s_q % 8 == 0) && (params.stride_q_h_q % 8 == 0) && ((reinterpret_cast<uintptr_t>(params.q) & 15) == 0);
++    if (aligned) {
++        constexpr int VECS_N = H * (D_V / 8);
++        CUTE_UNROLL
++        for (int i = tid128; i < VECS_N; i += 128) {
++            int row = i / (D_V / 8), col = (i % (D_V / 8)) * 8;
++            uint32_t dst = cute::cast_smem_ptr_to_uint(&sQn(row, col));
++            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(q + (int64_t)row * params.stride_q_h_q + col));
++        }
++        if constexpr (HAVE_ROPE) {
++            Tensor sQr = make_tensor(make_smem_ptr(plan.q_rope.data()), SmemLayoutQRoPE{});
++            constexpr int VECS_R = H * (64 / 8);
++            CUTE_UNROLL
++            for (int i = tid128; i < VECS_R; i += 128) {
++                int row = i / 8, col = (i % 8) * 8;
++                uint32_t dst = cute::cast_smem_ptr_to_uint(&sQr(row, col));
++                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(q + (int64_t)row * params.stride_q_h_q + D_V + col));
++            }
++        }
++        cutlass::arch::cpasync_barrier_arrive_noinc((uint64_t*)(&plan.bar_q_ready));
++    } else {
++        for (int i = tid128; i < H * D_V; i += 128) {
++            sQn(i / D_V, i % D_V) = q[(int64_t)(i / D_V) * params.stride_q_h_q + (i % D_V)];
++        }
++        if constexpr (HAVE_ROPE) {
++            Tensor sQr = make_tensor(make_smem_ptr(plan.q_rope.data()), SmemLayoutQRoPE{});
++            for (int i = tid128; i < H * 64; i += 128) {
++                sQr(i / 64, i % 64) = q[(int64_t)(i / 64) * params.stride_q_h_q + D_V + (i % 64)];
++            }
++        }
++        fence_view_async_shared();
++        plan.bar_q_ready.arrive();
++    }
++}
++
++static __device__ __forceinline__ void devfunc(const EtapSplitParams& params, const TmaParams& tma_params) {
++#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200)) || (defined(__CLION_IDE__) || defined(__VSCODE_IDE__))
++    const int tid = threadIdx.x;
++    const int warp_idx = cutlass::canonical_warp_idx_sync();
++    const int lane_idx = tid % 32;
++
++    extern __shared__ char wksp_buf[];
++    SharedMemoryPlan& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
++
++    if (warp_idx == 0) {
++        if (elect_one_sync()) {
++            if (tma_params.use_tma_kv) {
++                cute::prefetch_tma_descriptor(&(tma_params.tensor_map_kv));
++            }
++            plan.bar_q_ready.init(128);
++            plan.bar_q_free.init(1);
++            plan.bar_epi_done.init(128);
++            CUTE_UNROLL
++            for (int b = 0; b < NUM_BUFS; ++b) {
++                plan.bar_k_nope_ready[b].init(tma_params.use_tma_kv ? 4 : 128);
++                plan.bar_kv_valid_ready[b].init(64);
++                plan.bar_kv_valid_free[b].init(128);
++                plan.bar_qk_done[b].init(1);
++                plan.bar_p_ready[b].init(128);
++                plan.bar_pv_done[b].init(1);
++            }
++            CUTE_UNROLL
++            for (int b = 0; b < 2; ++b) {
++                plan.bar_s_free[b].init(128);
++            }
++            if constexpr (HAVE_ROPE) {
++                CUTE_UNROLL
++                for (int r = 0; r < NUM_ROPE_BUFS; ++r) {
++                    plan.bar_k_rope_ready[r].init(tma_params.use_tma_kv ? 4 : 128);
++                    plan.bar_k_rope_free[r].init(1);
++                }
++            }
++            fence_barrier_init();
++        }
++        cute::TMEM::Allocator1Sm().allocate(TMEM_ALLOC_COLS, &plan.tmem_start_addr);
++        TRAP_ONLY_DEVICE_ASSERT(plan.tmem_start_addr == 0);
++        cute::TMEM::Allocator1Sm().release_allocation_lock();
++    }
++    __syncthreads();
++
++    if (warp_idx < 4) {
++        // Warpgroup 0 (128 threads): Softmax + Lazy TMEM Rescale + Epilogue
++        const bool active_key = (lane_idx < 16);
++        const int my_key = warp_idx * 16 + lane_idx;
++        const bool active_pv = (M_PV == 128) || (lane_idx < 16);
++        const int my_pv_row = (M_PV == 128) ? tid : (warp_idx * 16 + lane_idx);
++
++        int global_block = 0;
++
++        CUTE_NO_UNROLL
++        for (int s_q_idx = SPLIT ? blockIdx.x / params.etap_splits : blockIdx.x;
++             s_q_idx < params.s_q; s_q_idx += SPLIT ? params.s_q : gridDim.x) {
++            const int total_blocks = ku::ceil_div(get_topk_length(params, s_q_idx), (int)B_TOPK);
++            const int split = SPLIT ? blockIdx.x % params.etap_splits : 0;
++            const int first_block = SPLIT ? int((int64_t)total_blocks * split / params.etap_splits) : 0;
++            const int end_block = SPLIT ? int((int64_t)total_blocks * (split + 1) / params.etap_splits) : total_blocks;
++            const int num_blocks = end_block - first_block;
++
++            float rL[H];
++            CUTE_UNROLL
++            for (int h = 0; h < H; ++h) {
++                rL[h] = 0.0f;
++                if (tid == 0) {
++                    plan.cur_m[h] = MAX_INIT_VAL;
++                    plan.real_m[h] = -CUDART_INF_F;
++                }
++            }
++            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++            const int g0 = global_block;
++            CUTE_NO_UNROLL
++            for (int b = 0; b < num_blocks; ++b) {
++                const int gb = g0 + b;
++                const int buf = gb % NUM_BUFS;
++                const int ph = (gb / NUM_BUFS) & 1;
++
++                plan.bar_qk_done[buf].wait(ph);
++                plan.bar_kv_valid_ready[buf].wait(ph);
++                ku::tcgen05_after_thread_sync();
++
++                float s_reg[H];
++                ku::tmem_ld_32dp32bNx<H>(TMEM_S_BASE + (gb & 1) * H, s_reg);
++                cutlass::arch::fence_view_async_tmem_load();
++                ku::tcgen05_before_thread_sync();
++                plan.bar_s_free[gb & 1].arrive();
++
++                const bool is_valid = active_key ? plan.is_kv_valid[buf][my_key] : false;
++                plan.bar_kv_valid_free[buf].arrive();
++
++                const float scale = params.sm_scale_div_log2;
++                CUTE_UNROLL
++                for (int h = 0; h < H; ++h) {
++                    float v = is_valid ? s_reg[h] * scale : -CUDART_INF_F;
++                    s_reg[h] = v;
++                    float wmax = v;
++                    wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, 8));
++                    wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, 4));
++                    wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, 2));
++                    wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, 1));
++                    if (lane_idx == 0) {
++                        plan.warp_max[warp_idx][h] = wmax;
++                    }
++                }
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++                if (warp_idx == 0) {
++                    bool local_scale = false;
++                    if (lane_idx < H) {
++                        int h = lane_idx;
++                        float bmax = fmaxf(
++                            fmaxf(plan.warp_max[0][h], plan.warp_max[1][h]),
++                            fmaxf(plan.warp_max[2][h], plan.warp_max[3][h])
++                        );
++                        float old_m = plan.cur_m[h];
++                        bool do_scale = (bmax - old_m) > 6.0f;
++                        float new_max = do_scale ? fmaxf(bmax, old_m) : old_m;
++                        float so = do_scale ? exp2f(old_m - new_max) : 1.0f;
++                        plan.real_m[h] = fmaxf(plan.real_m[h], bmax);
++                        plan.cur_m[h] = new_max;
++                        plan.cur_scale_o[h] = so;
++                        local_scale = do_scale && (b > 0);
++                    }
++                    int any = __any_sync(0xffffffff, local_scale);
++                    if (lane_idx == 0) {
++                        plan.any_scale_flag = any;
++                    }
++                }
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++                Tensor sP = make_tensor(make_smem_ptr(plan.p[buf].data()), SmemLayoutP{});
++                CUTE_UNROLL
++                for (int h = 0; h < H; ++h) {
++                    float new_max = plan.cur_m[h];
++                    float so = plan.cur_scale_o[h];
++                    float pval = is_valid ? exp2f(s_reg[h] - new_max) : 0.0f;
++                    rL[h] = fmaf(rL[h], so, pval);
++                    if (active_key) {
++                        sP(h, my_key) = bf16(pval);
++                    }
++                }
++                if (plan.any_scale_flag) {
++                    const int gbp = gb - 1;
++                    plan.bar_pv_done[gbp % NUM_BUFS].wait((gbp / NUM_BUFS) & 1);
++                    ku::tcgen05_after_thread_sync();
++                    CUTE_UNROLL
++                    for (int tv = 0; tv < NUM_PV_TILES; ++tv) {
++                        float o_reg[H];
++                        ku::tmem_ld_32dp32bNx<H>(tv * H, o_reg);
++                        cutlass::arch::fence_view_async_tmem_load();
++                        CUTE_UNROLL
++                        for (int h = 0; h < H; ++h) {
++                            o_reg[h] *= plan.cur_scale_o[h];
++                        }
++                        ku::tmem_st_32dp32bNx<H>(tv * H, o_reg);
++                        cutlass::arch::fence_view_async_tmem_store();
++                    }
++                    ku::tcgen05_before_thread_sync();
++                }
++                fence_view_async_shared();
++                plan.bar_p_ready[buf].arrive();
++            }
++
++            // Epilogue: reduce rL across active lanes 0..15
++            CUTE_UNROLL
++            for (int h = 0; h < H; ++h) {
++                float sum = active_key ? rL[h] : 0.0f;
++                sum += __shfl_xor_sync(0xffffffff, sum, 8);
++                sum += __shfl_xor_sync(0xffffffff, sum, 4);
++                sum += __shfl_xor_sync(0xffffffff, sum, 2);
++                sum += __shfl_xor_sync(0xffffffff, sum, 1);
++                if (lane_idx == 0) {
++                    plan.warp_sum[warp_idx][h] = sum;
++                }
++            }
++            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++            if (tid < H) {
++                int h = tid;
++                float l = plan.warp_sum[0][h] + plan.warp_sum[1][h] + plan.warp_sum[2][h] + plan.warp_sum[3][h];
++                float m = plan.cur_m[h];
++                float rm = plan.real_m[h];
++                const bool empty = (l == 0.0f || rm == -CUDART_INF_F);
++                float attn_sink = (SPLIT || params.attn_sink == nullptr) ? -CUDART_INF_F : params.attn_sink[h] * CUDART_L2E_F;
++                plan.cur_scale_o[h] = empty ? 0.0f : (1.0f / (l + exp2f(attn_sink - m)));
++                int64_t g_offset = SPLIT ? ((int64_t)s_q_idx * params.etap_splits + split) * H + h : (int64_t)s_q_idx * H + h;
++                float* maxima = SPLIT ? params.etap_max_accum : params.max_logits;
++                float* lses = SPLIT ? params.etap_lse_accum : params.lse;
++                maxima[g_offset] = empty ? -CUDART_INF_F : rm * CUDART_LN2_F;
++                lses[g_offset] = empty ? (SPLIT ? -CUDART_INF_F : CUDART_INF_F) : logf(l) + m * CUDART_LN2_F;
++            }
++            NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++            if (num_blocks > 0) {
++                const int glast = g0 + num_blocks - 1;
++                plan.bar_pv_done[glast % NUM_BUFS].wait((glast / NUM_BUFS) & 1);
++                ku::tcgen05_after_thread_sync();
++            }
++
++            if constexpr (SPLIT) {
++                float* partial_base = params.etap_out_accum + ((int64_t)s_q_idx * params.etap_splits + split) * H * D_V;
++                CUTE_UNROLL
++                for (int tv = 0; tv < NUM_PV_TILES; ++tv) {
++                    float o_reg[H];
++                    if (num_blocks > 0) {
++                        ku::tmem_ld_32dp32bNx<H>(tv * H, o_reg);
++                        cutlass::arch::fence_view_async_tmem_load();
++                    } else {
++                        CUTE_UNROLL
++                        for (int h = 0; h < H; ++h) o_reg[h] = 0.0f;
++                    }
++                    if (active_pv) {
++                        int dim = tv * M_PV + my_pv_row;
++                        CUTE_UNROLL
++                        for (int h = 0; h < H; ++h) {
++                            partial_base[(int64_t)h * D_V + dim] = o_reg[h] * plan.cur_scale_o[h];
++                        }
++                    }
++                }
++                plan.bar_epi_done.arrive();
++            } else {
++                bf16* sO = plan.u.o.data();
++                CUTE_UNROLL
++                for (int tv = 0; tv < NUM_PV_TILES; ++tv) {
++                    float o_reg[H];
++                    if (num_blocks > 0) {
++                        ku::tmem_ld_32dp32bNx<H>(tv * H, o_reg);
++                        cutlass::arch::fence_view_async_tmem_load();
++                    } else {
++                        CUTE_UNROLL
++                        for (int h = 0; h < H; ++h) o_reg[h] = 0.0f;
++                    }
++                    if (active_pv) {
++                        int dim = tv * M_PV + my_pv_row;
++                        CUTE_UNROLL
++                        for (int h = 0; h < H; ++h) {
++                            sO[h * O_LD + dim] = bf16(o_reg[h] * plan.cur_scale_o[h]);
++                        }
++                    }
++                }
++                NamedBarrier::arrive_and_wait(128, NamedBarriers::wg0_sync);
++
++                const int64_t out_row = (int64_t)s_q_idx * H * D_V;
++                if ((reinterpret_cast<uintptr_t>(params.out) & 15) == 0) {
++                    for (int i = tid; i < H * (D_V / 8); i += 128) {
++                        int head = i / (D_V / 8), col = (i % (D_V / 8)) * 8;
++                        *reinterpret_cast<uint4*>(params.out + out_row + (int64_t)head * D_V + col) =
++                            *reinterpret_cast<const uint4*>(sO + head * O_LD + col);
++                    }
++                } else {
++                    for (int i = tid; i < H * D_V; i += 128) {
++                        int head = i / D_V, col = i % D_V;
++                        params.out[out_row + (int64_t)head * D_V + col] = sO[head * O_LD + col];
++                    }
++                }
++                plan.bar_epi_done.arrive();
++            }
++            global_block += num_blocks;
++        }
++    } else if (warp_idx < 8) {
++        // Warpgroup 1 (warps 4..7, 128 threads): 4 parallel TMA gather4 producer warps + Q cp.async
++        const int prod_tid = tid - 128; // 0..127
++        const int prod_warp = warp_idx - 4; // 0..3
++        int q_free_phase = 0;
++        int epi_phase = 0;
++        bool is_first_query = true;
++        int global_block = 0;
++
++        CUTE_NO_UNROLL
++        for (int s_q_idx = SPLIT ? blockIdx.x / params.etap_splits : blockIdx.x;
++             s_q_idx < params.s_q; s_q_idx += SPLIT ? params.s_q : gridDim.x) {
++            const int topk_length = get_topk_length(params, s_q_idx);
++            const int total_blocks = ku::ceil_div(topk_length, (int)B_TOPK);
++            const int split = SPLIT ? blockIdx.x % params.etap_splits : 0;
++            const int first_block = SPLIT ? int((int64_t)total_blocks * split / params.etap_splits) : 0;
++            const int end_block = SPLIT ? int((int64_t)total_blocks * (split + 1) / params.etap_splits) : total_blocks;
++            const int num_blocks = end_block - first_block;
++            const int* gIndices = params.indices + (int64_t)s_q_idx * params.stride_indices_s_q;
++
++            if (!is_first_query) {
++                plan.bar_q_free.wait(q_free_phase);
++                q_free_phase ^= 1;
++                if constexpr (!SPLIT) {
++                    plan.bar_epi_done.wait(epi_phase);
++                    epi_phase ^= 1;
++                }
++            }
++            is_first_query = false;
++            load_q_128(params, plan, s_q_idx, prod_tid);
++
++            const int g0 = global_block;
++            CUTE_NO_UNROLL
++            for (int b = 0; b < num_blocks; ++b) {
++                const int gb = g0 + b;
++                const int buf = gb % NUM_BUFS;
++                const int ph = (gb / NUM_BUFS) & 1;
++
++                if (gb >= NUM_BUFS) {
++                    plan.bar_pv_done[buf].wait(ph ^ 1);
++                    if (prod_tid < 64) {
++                        plan.bar_kv_valid_free[buf].wait(ph ^ 1);
++                    }
++                }
++
++                if (prod_tid < 64) {
++                    int offs = (first_block + b) * B_TOPK + prod_tid;
++                    int idx = offs < topk_length ? __ldg(gIndices + offs) : -1;
++                    plan.is_kv_valid[buf][prod_tid] = (idx >= 0 && idx < params.s_kv);
++                    plan.bar_kv_valid_ready[buf].arrive();
++                }
++
++                if (tma_params.use_tma_kv) {
++                    if (elect_one_sync()) {
++                        constexpr int ROWS_PER_WARP = B_TOPK / 4; // 16
++                        int4 row_idxs[4];
++                        const bool full_block = ((first_block + b + 1) * B_TOPK <= topk_length) &&
++                                                ((reinterpret_cast<uintptr_t>(gIndices + (first_block + b) * B_TOPK) & 15) == 0);
++                        CUTE_UNROLL
++                        for (int local_r = 0; local_r < 4; ++local_r) {
++                            const int row_base = (local_r * 4 + prod_warp) * 4;
++                            const int base_offs = (first_block + b) * B_TOPK + row_base;
++                            int4 row_idx;
++                            if (full_block) {
++                                row_idx = __ldg(reinterpret_cast<const int4*>(gIndices + base_offs));
++                            } else {
++                                row_idx.x = (base_offs + 0 < topk_length) ? __ldg(gIndices + base_offs + 0) : -1;
++                                row_idx.y = (base_offs + 1 < topk_length) ? __ldg(gIndices + base_offs + 1) : -1;
++                                row_idx.z = (base_offs + 2 < topk_length) ? __ldg(gIndices + base_offs + 2) : -1;
++                                row_idx.w = (base_offs + 3 < topk_length) ? __ldg(gIndices + base_offs + 3) : -1;
++                            }
++                            if (row_idx.x < 0 || row_idx.x >= params.s_kv) row_idx.x = -1;
++                            if (row_idx.y < 0 || row_idx.y >= params.s_kv) row_idx.y = -1;
++                            if (row_idx.z < 0 || row_idx.z >= params.s_kv) row_idx.z = -1;
++                            if (row_idx.w < 0 || row_idx.w >= params.s_kv) row_idx.w = -1;
++                            row_idxs[local_r] = row_idx;
++                        }
++
++                        // Load NoPE (512 dims) into k_nope[buf]
++                        plan.bar_k_nope_ready[buf].arrive_and_expect_tx(ROWS_PER_WARP * D_V * sizeof(bf16));
++                        bf16* sKn_base = plan.u.kv.k_nope[buf].data() + prod_warp * 4 * 64;
++                        CUTE_UNROLL
++                        for (int local_r = 0; local_r < 4; ++local_r) {
++                            CUTE_UNROLL
++                            for (int tile_col = 0; tile_col < D_V / 64; ++tile_col) {
++                                ku::tma_gather4(
++                                    &(tma_params.tensor_map_kv),
++                                    plan.bar_k_nope_ready[buf],
++                                    sKn_base + local_r * 16 * 64 + tile_col * (B_TOPK * 64),
++                                    tile_col * 64,
++                                    row_idxs[local_r],
++                                    (int64_t)TMA::CacheHintSm90::EVICT_LAST
++                                );
++                            }
++                        }
++
++                        // Load RoPE (64 dims) into k_rope[rbuf]
++                        if constexpr (HAVE_ROPE) {
++                            const int rbuf = gb % NUM_ROPE_BUFS;
++                            const int rph = (gb / NUM_ROPE_BUFS) & 1;
++                            if (gb >= NUM_ROPE_BUFS) {
++                                plan.bar_k_rope_free[rbuf].wait(rph ^ 1);
++                            }
++                            plan.bar_k_rope_ready[rbuf].arrive_and_expect_tx(ROWS_PER_WARP * 64 * sizeof(bf16));
++                            bf16* sKr_base = plan.u.kv.k_rope.data() + rbuf * (B_TOPK * 64) + prod_warp * 4 * 64;
++                            CUTE_UNROLL
++                            for (int local_r = 0; local_r < 4; ++local_r) {
++                                ku::tma_gather4(
++                                    &(tma_params.tensor_map_kv),
++                                    plan.bar_k_rope_ready[rbuf],
++                                    sKr_base + local_r * 16 * 64,
++                                    D_V,
++                                    row_idxs[local_r],
++                                    (int64_t)TMA::CacheHintSm90::EVICT_LAST
++                                );
++                            }
++                        }
++                    }
++                } else {
++                    Tensor sKn = make_tensor(make_smem_ptr(plan.u.kv.k_nope[buf].data()), SmemLayoutKNoPE{});
++                    for (int i = prod_tid; i < B_TOPK * D_V; i += 128) {
++                        int r = i / D_V, c = i % D_V;
++                        int offs = (first_block + b) * B_TOPK + r;
++                        int t = offs < topk_length ? __ldg(gIndices + offs) : -1;
++                        sKn(r, c) = (t >= 0 && t < params.s_kv) ? params.kv[(int64_t)t * params.stride_kv_s_kv + c] : bf16(0.0f);
++                    }
++                    fence_view_async_shared();
++                    plan.bar_k_nope_ready[buf].arrive();
++                    if constexpr (HAVE_ROPE) {
++                        const int rbuf = gb % NUM_ROPE_BUFS;
++                        const int rph = (gb / NUM_ROPE_BUFS) & 1;
++                        if (gb >= NUM_ROPE_BUFS) {
++                            plan.bar_k_rope_free[rbuf].wait(rph ^ 1);
++                        }
++                        Tensor sKr = make_tensor(make_smem_ptr(plan.u.kv.k_rope.data() + rbuf * (B_TOPK * 64)), SmemLayoutKRoPE{});
++                        for (int i = prod_tid; i < B_TOPK * 64; i += 128) {
++                            int r = i / 64, c = i % 64;
++                            int offs = (first_block + b) * B_TOPK + r;
++                            int t = offs < topk_length ? __ldg(gIndices + offs) : -1;
++                            sKr(r, c) = (t >= 0 && t < params.s_kv) ? params.kv[(int64_t)t * params.stride_kv_s_kv + D_V + c] : bf16(0.0f);
++                        }
++                        fence_view_async_shared();
++                        plan.bar_k_rope_ready[rbuf].arrive();
++                    }
++                }
++            }
++            global_block += num_blocks;
++        }
++    } else {
++        // Warp 8: MMA Issue Warp (tcgen05.mma)
++        if (elect_one_sync()) {
++            TiledMMA_QK tiled_mma_qk{};
++            TiledMMA_PV tiled_mma_pv{};
++            Tensor sQn = make_tensor(make_smem_ptr(plan.q_nope.data()), SmemLayoutQNoPE{});
++
++            int q_phase = 0;
++            int global_block = 0;
++
++            CUTE_NO_UNROLL
++            for (int s_q_idx = SPLIT ? blockIdx.x / params.etap_splits : blockIdx.x;
++                 s_q_idx < params.s_q; s_q_idx += SPLIT ? params.s_q : gridDim.x) {
++                const int total_blocks = ku::ceil_div(get_topk_length(params, s_q_idx), (int)B_TOPK);
++                const int split = SPLIT ? blockIdx.x % params.etap_splits : 0;
++                const int first_block = SPLIT ? int((int64_t)total_blocks * split / params.etap_splits) : 0;
++                const int end_block = SPLIT ? int((int64_t)total_blocks * (split + 1) / params.etap_splits) : total_blocks;
++                const int num_blocks = end_block - first_block;
++
++                plan.bar_q_ready.wait(q_phase);
++                q_phase ^= 1;
++                if (num_blocks == 0) {
++                    plan.bar_q_free.arrive();
++                    continue;
++                }
++
++                const int g0 = global_block;
++                CUTE_NO_UNROLL
++                for (int b = 0; b < num_blocks + 1; ++b) {
++                    if (b < num_blocks) {
++                        const int gb = g0 + b;
++                        const int buf = gb % NUM_BUFS;
++                        const int ph = (gb / NUM_BUFS) & 1;
++
++                        if (gb >= 2) {
++                            plan.bar_s_free[gb & 1].wait(((gb >> 1) & 1) ^ 1);
++                        }
++                        plan.bar_k_nope_ready[buf].wait(ph);
++                        ku::tcgen05_after_thread_sync();
++
++                        Tensor sKn = make_tensor(make_smem_ptr(plan.u.kv.k_nope[buf].data()), SmemLayoutKNoPE{});
++                        Tensor tS = partition_fragment_C(tiled_mma_qk, Shape<Int<B_TOPK>, Int<H>>{});
++                        tS.data().get() = TMEM_S_BASE + (gb & 1) * H;
++
++                        ku::utcmma_ss(tiled_mma_qk, sKn, sQn, tS, true);
++
++                        if constexpr (HAVE_ROPE) {
++                            const int rbuf = gb % NUM_ROPE_BUFS;
++                            const int rph = (gb / NUM_ROPE_BUFS) & 1;
++                            plan.bar_k_rope_ready[rbuf].wait(rph);
++                            ku::tcgen05_after_thread_sync();
++                            Tensor sKr = make_tensor(make_smem_ptr(plan.u.kv.k_rope.data() + rbuf * (B_TOPK * 64)), SmemLayoutKRoPE{});
++                            Tensor sQr = make_tensor(make_smem_ptr(plan.q_rope.data()), SmemLayoutQRoPE{});
++                            ku::utcmma_ss(tiled_mma_qk, sKr, sQr, tS, false);
++                            ku::umma_arrive_noelect(plan.bar_k_rope_free[rbuf]);
++                        }
++
++                        ku::umma_arrive_noelect(plan.bar_qk_done[buf]);
++                        if (b + 1 == num_blocks) {
++                            ku::umma_arrive_noelect(plan.bar_q_free);
++                        }
++                    }
++                    if (b > 0) {
++                        const int gbp = g0 + b - 1;
++                        const int pbuf = gbp % NUM_BUFS;
++                        const int pph = (gbp / NUM_BUFS) & 1;
++
++                        plan.bar_p_ready[pbuf].wait(pph);
++                        ku::tcgen05_after_thread_sync();
++
++                        Tensor sP = make_tensor(make_smem_ptr(plan.p[pbuf].data()), SmemLayoutP{});
++                        CUTE_UNROLL
++                        for (int tv = 0; tv < NUM_PV_TILES; ++tv) {
++                            Tensor sVt = make_tensor(
++                                make_smem_ptr(plan.u.kv.k_nope[pbuf].data() + tv * (M_PV * B_TOPK)),
++                                SmemLayoutVtTile{}
++                            );
++                            Tensor tO = partition_fragment_C(tiled_mma_pv, Shape<Int<M_PV>, Int<H>>{});
++                            tO.data().get() = tv * H;
++                            ku::utcmma_ss(tiled_mma_pv, sVt, sP, tO, b == 1);
++                        }
++                        ku::umma_arrive_noelect(plan.bar_pv_done[pbuf]);
++                    }
++                }
++                global_block += num_blocks;
++            }
++        }
++    }
++
++    __syncthreads();
++    if (warp_idx == 0) {
++        cute::TMEM::Allocator1Sm().free(0, TMEM_ALLOC_COLS);
++    }
++#else
++    if (cute::thread0()) {
++        CUTE_INVALID_CONTROL_PATH("This kernel only supports sm100");
++    }
++#endif
++}
++
++};
++
++template<typename Kernel>
++__global__ void __launch_bounds__(Kernel::NUM_THREADS, 1, 1)
++sm100_sparse_attn_fwd_etap_kernel(
++    __grid_constant__ const EtapSplitParams params,
++    __grid_constant__ const typename Kernel::TmaParams tma_params
++) {
++    Kernel::devfunc(params, tma_params);
++}
++
++template<int H>
++__global__ void sm100_combine_etap_splits(__grid_constant__ const EtapSplitParams params) {
++    constexpr int D_V = 512;
++    const int query = blockIdx.x / H, head = blockIdx.x % H;
++    const int tid = threadIdx.x;
++    __shared__ float weights[32];
++    if (tid < 32) {
++        const int64_t offset = ((int64_t)query * params.etap_splits + tid) * H + head;
++        float lse = tid < params.etap_splits ? params.etap_lse_accum[offset] : -CUDART_INF_F;
++        float max_lse = lse;
++        float maximum = tid < params.etap_splits ? params.etap_max_accum[offset] : -CUDART_INF_F;
++        for (int delta = 16; delta; delta /= 2) {
++            max_lse = fmaxf(max_lse, __shfl_xor_sync(0xffffffff, max_lse, delta));
++            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, delta));
++        }
++        const bool empty = maximum == -CUDART_INF_F;
++        float weight = empty ? 0.0f : expf(lse - max_lse);
++        float sum = weight;
++        for (int delta = 16; delta; delta /= 2)
++            sum += __shfl_xor_sync(0xffffffff, sum, delta);
++        if (tid == 0) {
++            params.max_logits[(int64_t)query * H + head] = maximum;
++            params.lse[(int64_t)query * H + head] = empty ? CUDART_INF_F : max_lse + logf(sum);
++        }
++        if (!empty && params.attn_sink != nullptr)
++            sum += expf(params.attn_sink[head] - max_lse);
++        weights[tid] = empty ? 0.0f : weight / sum;
++    }
++    __syncthreads();
++    for (int dim = tid; dim < D_V; dim += blockDim.x) {
++        float result = 0.0f;
++        for (int split = 0; split < params.etap_splits; ++split) {
++            const int64_t offset = (((int64_t)query * params.etap_splits + split) * H + head) * D_V + dim;
++            result += weights[split] * params.etap_out_accum[offset];
++        }
++        params.out[((int64_t)query * H + head) * D_V + dim] = bf16(result);
++    }
++}
++
++template<int D_QK, int H, bool HAVE_TOPK_LENGTH, bool SPLIT = false>
++void launch_etap(const EtapSplitParams& params) {
++    using Kernel = Sm100EtapKernel<D_QK, H, HAVE_TOPK_LENGTH, SPLIT>;
++    typename Kernel::TmaParams tma_params{};
++    tma_params.use_tma_kv =
++        (params.s_kv > 0) &&
++        ((reinterpret_cast<uintptr_t>(params.kv) & 15) == 0) &&
++        (params.stride_kv_s_kv % 8 == 0);
++    if (tma_params.use_tma_kv) {
++        uint64_t size[2] = {(uint64_t)D_QK, (uint64_t)params.s_kv};
++        uint64_t stride[1] = {(uint64_t)params.stride_kv_s_kv * sizeof(bf16)};
++        uint32_t box_size[2] = {64, 1};
++        uint32_t elem_stride[2] = {1, 1};
++        CUresult res = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
++            &tma_params.tensor_map_kv,
++            CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
++            2,
++            params.kv,
++            size,
++            stride,
++            box_size,
++            elem_stride,
++            CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
++            CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
++            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
++            CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
++        );
++        KU_ASSERT(res == CUresult::CUDA_SUCCESS);
++    }
++
++    auto kernel = &sm100_sparse_attn_fwd_etap_kernel<Kernel>;
++    constexpr size_t smem_size = sizeof(typename Kernel::SharedMemoryPlan);
++    KU_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
++    const int blocks = SPLIT ? params.s_q * params.etap_splits : std::min(params.s_q, params.num_sm);
++    kernel<<<blocks, Kernel::NUM_THREADS, smem_size, params.stream>>>(params, tma_params);
++    KU_CHECK_KERNEL_LAUNCH();
++    if constexpr (SPLIT) {
++        sm100_combine_etap_splits<H><<<params.s_q * H, 128, 0, params.stream>>>(params);
++        KU_CHECK_KERNEL_LAUNCH();
++    }
++}
++
++template<int D_QK, bool HAVE_TOPK_LENGTH>
++void run_etap(const EtapSplitParams& params) {
++    KU_ASSERT(params.d_qk == D_QK && params.d_v == 512 && params.h_kv == 1);
++    if (params.s_q == 0) return;
++    if (params.h_q == 8) {
++        if (params.etap_splits > 1) launch_etap<D_QK, 8, HAVE_TOPK_LENGTH, true>(params);
++        else launch_etap<D_QK, 8, HAVE_TOPK_LENGTH, false>(params);
++    } else if (params.h_q == 16) {
++        if (params.etap_splits > 1) launch_etap<D_QK, 16, HAVE_TOPK_LENGTH, true>(params);
++        else launch_etap<D_QK, 16, HAVE_TOPK_LENGTH, false>(params);
++    } else {
++        KU_ASSERT(params.h_q == 32);
++        if (params.etap_splits > 1) launch_etap<D_QK, 32, HAVE_TOPK_LENGTH, true>(params);
++        else launch_etap<D_QK, 32, HAVE_TOPK_LENGTH, false>(params);
++    }
++}
++
++}
+diff --git a/csrc/sm100/prefill/sparse/etap/phase1.h b/csrc/sm100/prefill/sparse/etap/phase1.h
+new file mode 100644
+index 0000000..d20aacb
+--- /dev/null
++++ b/csrc/sm100/prefill/sparse/etap/phase1.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <cuda_runtime_api.h>
++
++#include "params.h"
++
++namespace sm100::fwd::etap {
++
++inline bool is_sm100_small_heads_h_q(int h_q) {
++    return h_q == 8 || h_q == 16 || h_q == 32;
++}
++
++struct EtapSplitParams : SparseAttnFwdParams {
++    int etap_splits = 1;
++    float* etap_out_accum = nullptr; // [s_q, etap_splits, h_q, d_v]
++    float* etap_lse_accum = nullptr; // [s_q, etap_splits, h_q], natural logarithm
++    float* etap_max_accum = nullptr; // [s_q, etap_splits, h_q]
++};
++
++inline int get_etap_splits(const SparseAttnFwdParams& params, bool allow_auto) {
++    if (params.s_q == 0 || params.s_q > 64 || !is_sm100_small_heads_h_q(params.h_q)) return 1;
++    int requested = 0;
++    if (const char* value = std::getenv("FLASH_MLA_ETAP_SPLITS")) {
++        char* end;
++        long splits = std::strtol(value, &end, 10);
++        if (end == value || *end != '\0' || splits < 1 || splits > 32)
++            throw std::invalid_argument("FLASH_MLA_ETAP_SPLITS must be an integer in [1, 32]");
++        requested = static_cast<int>(splits);
++    }
++    if (requested == 1 || (requested == 0 && (!allow_auto || params.topk_length != nullptr))) return 1;
++    int limit = std::min({32, params.num_sm / params.s_q, params.topk / 128});
++    if (requested == 0 && (params.topk < 640 || (params.topk < 1024 && limit < 4))) return 1;
++    if (requested == 0) {
++        cudaStreamCaptureStatus capture;
++        cudaError_t status = cudaStreamIsCapturing(params.stream, &capture);
++        if (status != cudaSuccess)
++            throw std::runtime_error("cudaStreamIsCapturing: " + std::string(cudaGetErrorString(status)));
++        if (capture != cudaStreamCaptureStatusActive) return 1;
++    }
++    if (requested > 0 && requested <= limit) return requested;
++    int splits = 1;
++    while (splits * 2 <= limit && (requested == 0 || splits * 2 <= requested)) splits *= 2;
++    return splits;
++}
++
++template<int D_QK, bool HAVE_TOPK_LENGTH>
++void run_etap(const EtapSplitParams& params);
++
++}
+diff --git a/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k512.cu b/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k512.cu
+index e1c87be..e0e0195 100644
+--- a/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k512.cu
++++ b/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k512.cu
+@@ -6,3 +6,12 @@ namespace sm100::fwd::head64 {
+ template void run_fwd_phase1_kernel<512>(const SparseAttnFwdParams& params);
+ 
+ }
++
++#include "../../../etap/etap.cuh"
++
++namespace sm100::fwd::etap {
++
++template void run_etap<512, false>(const EtapSplitParams& params);
++template void run_etap<512, true>(const EtapSplitParams& params);
++
++}
+diff --git a/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k576.cu b/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k576.cu
+index 1bd214e..777e3b3 100644
+--- a/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k576.cu
++++ b/csrc/sm100/prefill/sparse/fwd/head64/instantiations/phase1_k576.cu
+@@ -6,3 +6,12 @@ namespace sm100::fwd::head64 {
+ template void run_fwd_phase1_kernel<576>(const SparseAttnFwdParams& params);
+ 
+ }
++
++#include "../../../etap/etap.cuh"
++
++namespace sm100::fwd::etap {
++
++template void run_etap<576, false>(const EtapSplitParams& params);
++template void run_etap<576, true>(const EtapSplitParams& params);
++
++}

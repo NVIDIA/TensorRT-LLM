@@ -3147,6 +3147,76 @@ def test_flash_mla_cuda_graph_changes_selection():
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("heads", [8, 16, 32])
+def test_flash_mla_sm90_passes_native_small_heads(monkeypatch, heads):
+    """SM90 hands 8/16/32 query heads to FlashMLA instead of padding to 64."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
+
+    flash_mla = pytest.importorskip("tensorrt_llm.flash_mla")
+    seen_heads: list[int] = []
+    seen_sink_heads: list[int] = []
+
+    def fake_flash_mla_sparse_fwd(q, bank, indices, scale, d_v=None, attn_sink=None):
+        seen_heads.append(q.shape[1])
+        seen_sink_heads.append(attn_sink.shape[0])
+        return torch.zeros((q.shape[0], q.shape[1], d_v), dtype=q.dtype), None, None
+
+    monkeypatch.setattr(csa2_backend, "get_sm_version", lambda: 90)
+    monkeypatch.setattr(flash_mla, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
+
+    tokens, width = 3, 17
+    q = torch.zeros(tokens, heads, 512, dtype=torch.bfloat16)
+    bank = torch.zeros(tokens * width, 512, dtype=torch.bfloat16)
+    indices = torch.arange(tokens * width, dtype=torch.int32).reshape(tokens, width)
+    sink = torch.zeros(heads, dtype=torch.float32)
+
+    out = CSA2FlashMLA.run_shared(q, bank, indices, sink, 512**-0.5)
+
+    assert seen_heads == [heads]
+    assert seen_sink_heads == [heads]
+    assert out.shape == (tokens, heads, 512)
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,kernel_heads",
+    [
+        (8, 32, 8),
+        (8, 33, 64),
+        (16, 32, 16),
+        (16, 33, 64),
+        (32, 16, 32),
+        (32, 17, 64),
+    ],
+)
+def test_flash_mla_sm100_small_head_token_limit(monkeypatch, heads, tokens, kernel_heads):
+    """SM100 keeps native small heads up to the per-head token limit, then pads to 64."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
+
+    flash_mla = pytest.importorskip("tensorrt_llm.flash_mla")
+    seen_heads: list[int] = []
+    seen_sink_heads: list[int] = []
+
+    def fake_flash_mla_sparse_fwd(q, bank, indices, scale, d_v=None, attn_sink=None):
+        seen_heads.append(q.shape[1])
+        seen_sink_heads.append(attn_sink.shape[0])
+        return torch.zeros((q.shape[0], q.shape[1], d_v), dtype=q.dtype), None, None
+
+    monkeypatch.setattr(csa2_backend, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(flash_mla, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
+
+    width = 17
+    q = torch.zeros(tokens, heads, 512, dtype=torch.bfloat16)
+    bank = torch.zeros(tokens * width, 512, dtype=torch.bfloat16)
+    indices = torch.arange(tokens * width, dtype=torch.int32).reshape(tokens, width)
+    sink = torch.zeros(heads, dtype=torch.float32)
+
+    out = CSA2FlashMLA.run_shared(q, bank, indices, sink, 512**-0.5)
+
+    assert seen_heads == [kernel_heads]
+    assert seen_sink_heads == [kernel_heads]
+    assert out.shape == (tokens, heads, 512)
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()

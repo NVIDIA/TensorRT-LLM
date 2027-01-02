@@ -151,6 +151,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
     # FlashMLA instantiates 64/128 query heads. Pad TP-local heads to the next
     # size and discard the extra outputs; heads attend independently.
     _KERNEL_HEAD_COUNTS = (64, 128)
+    _SM90_KERNEL_HEAD_COUNTS = (8, 16, 32, 64, 128)
 
     # FlashInfer's SM120 GLM53_NOPE prefill instantiates these query-head counts.
     _SM120_KERNEL_HEAD_COUNTS = (8, 16, 32, 64)
@@ -687,11 +688,17 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         if pad:
             topk_rows = torch.nn.functional.pad(topk_rows, (0, pad), value=INDEX_SENTINEL)
         local_heads = q_latent.shape[1]
-        kernel_heads = next((h for h in self._KERNEL_HEAD_COUNTS if h >= local_heads), None)
+        sm_version = get_sm_version()
+        sm100_etap_max_tokens = 32 if local_heads <= 16 else 16
+        use_small_heads = sm_version == 90 or (
+            100 <= sm_version < 110 and q_latent.shape[0] <= sm100_etap_max_tokens
+        )
+        head_counts = self._SM90_KERNEL_HEAD_COUNTS if use_small_heads else self._KERNEL_HEAD_COUNTS
+        kernel_heads = next((h for h in head_counts if h >= local_heads), None)
         if kernel_heads is None:
             raise ValueError(
                 f"glm_kpool: {local_heads} query heads exceed every FlashMLA "
-                f"sparse-kernel instantiation {self._KERNEL_HEAD_COUNTS}"
+                f"sparse-kernel instantiation {head_counts}"
             )
         if kernel_heads != local_heads:
             # Zero-filled query lanes; per-head attention keeps them inert and
