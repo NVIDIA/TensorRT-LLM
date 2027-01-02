@@ -415,8 +415,10 @@ options to speed up weight loading via efficient streaming from storage.
   each rank reads only the tensors that it loads.
 - `prefetch`: It reads the checkpoint files into the OS page cache, and then
   loads the weights as `native` does. The ranks of a node read different files
-  at the same time. Without MPI, as under Ray, each process reads all the
-  files. It reads the files only when they fit in the available host memory,
+  at the same time. Without MPI, as under Ray, the processes of a node divide
+  the files by GPU index. A process with no file reports `native`. If no
+  process reads a file, the model reads that file on demand. It reads the
+  files only when they fit in the available host memory,
   minus some headroom, and `TLLM_OVERRIDE_LAYER_NUM` is not set. The ranks of
   a node must also find the same files. Otherwise it loads the weights as
   `native` does. If a rank cannot read its files, the load continues, and the

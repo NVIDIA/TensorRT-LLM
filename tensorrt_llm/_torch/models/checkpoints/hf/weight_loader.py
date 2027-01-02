@@ -1508,6 +1508,13 @@ class HfWeightLoader(BaseWeightLoader):
         Returns:
             Why the read stopped, or None when this rank read its share.
         """
+        if (local_communicator is None and mpi_disabled()
+                and not self._prefetch_share(weight_files)):
+            # This process cannot learn whether a peer read the files.
+            reason = ("without MPI, the processes divide the files by GPU "
+                      "index, and this process has no file")
+            logger.info(f"Not prefetching the checkpoint files: {reason}.")
+            return reason
         logger.info(
             f"Prefetching {prefetch_size / (1024**3):.2f}GB checkpoint files.")
         try:
@@ -1698,15 +1705,14 @@ class HfWeightLoader(BaseWeightLoader):
                     report_progress(num_read)
         return total_read
 
-    def prefetch_files(self, file_names: List[str], local_communicator=None):
+    @staticmethod
+    def _prefetch_share(file_names: List[str],
+                        local_communicator=None) -> List[str]:
+        """Return the files that this rank reads in a prefetch.
+
+        Each rank reads the files with the indices local_rank,
+        local_rank + local_size, local_rank + 2 * local_size, and so on.
         """
-        Prefetch safetensors files to memory so that the weight loading will be much faster.
-        When multiple ranks run in parallel, each rank will prefetch some files.
-        If this rank cannot read one of its files, it reads its other files
-        and then raises the ``OSError``.
-        """
-        # Find out the files to prefetch for the current rank.
-        # Each rank loads files with indices local_rank, local_rank + local_mpi_size, local_rank + 2*local_mpi_size, etc.
         if (local_communicator is None and ENABLE_MULTI_DEVICE
                 and not mpi_disabled()):
             # The prefetch collectives use the node communicator. Its rank
@@ -1715,12 +1721,24 @@ class HfWeightLoader(BaseWeightLoader):
         if local_communicator is not None:
             rank = local_communicator.Get_rank()
             size = local_communicator.Get_size()
+        elif mpi_disabled():
+            # Without MPI, as under Ray, local_mpi_rank() is the GPU index. So
+            # the processes of a node divide the files by GPU index. If no
+            # process reads a file, the model reads that file on demand.
+            size = max(1, torch.cuda.device_count())
+            rank = local_mpi_rank() % size
         else:
-            # Without MPI, no rank knows which files its peers read. So this
-            # process reads every file.
-            rank, size = ((0, 1) if mpi_disabled() else
-                          (local_mpi_rank(), local_mpi_size()))
-        local_file_names = file_names[rank::size]
+            rank, size = local_mpi_rank(), local_mpi_size()
+        return file_names[rank::size]
+
+    def prefetch_files(self, file_names: List[str], local_communicator=None):
+        """
+        Prefetch safetensors files to memory so that the weight loading will be much faster.
+        When multiple ranks run in parallel, each rank will prefetch some files.
+        If this rank cannot read one of its files, it reads its other files
+        and then raises the ``OSError``.
+        """
+        local_file_names = self._prefetch_share(file_names, local_communicator)
         if len(local_file_names) == 0:
             return
 

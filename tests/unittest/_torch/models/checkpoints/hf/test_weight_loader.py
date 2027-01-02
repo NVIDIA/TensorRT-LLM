@@ -777,31 +777,52 @@ def test_prefetch_status_is_native_when_the_thread_pool_cannot_start(tmp_path, m
     assert any("can't start new thread" in call.args[0] for call in warning.call_args_list)
 
 
-def test_prefetch_files_reads_every_file_without_mpi(tmp_path, monkeypatch):
-    # Without MPI, a process cannot learn which files its peers read. A
-    # process on GPU 2 of 8 must still read the only shard.
+def test_prefetch_without_mpi_reads_the_files_of_its_gpu(tmp_path, monkeypatch):
+    # Without MPI, the processes of a node divide the files by GPU index. A
+    # process on GPU 2 of 8 reads files 2 and 10 of 12. With one shard, it
+    # reads no file and reports native: it cannot learn whether a peer read it.
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
     monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(wl, "mpi_disabled", lambda: True)
     monkeypatch.setattr(wl, "local_mpi_rank", lambda: 2)
-    monkeypatch.setattr(wl, "local_mpi_size", lambda: 1)
     monkeypatch.setattr(wl.torch.cuda, "device_count", lambda: 8)
     monkeypatch.setattr(
         wl, "local_mpi_comm", mock.Mock(side_effect=AssertionError("must not use MPI"))
     )
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
+    files = [str(tmp_path / f"model-{index:05d}.safetensors") for index in range(12)]
+    loader = HfWeightLoader(checkpoint_io_policy="prefetch")
+    with mock.patch.object(loader, "_prefetch_one_file") as prefetch_one_file:
+        loader.prefetch_files(files)
+
+    assert [call.args[0] for call in prefetch_one_file.call_args_list] == [files[2], files[10]]
+
     shard = tmp_path / "model.safetensors"
     shard.write_bytes(b"\0" * 4096)
+    with (
+        mock.patch.object(loader, "_prefetch_one_file") as prefetch_one_file,
+        mock.patch.object(
+            loader, "_map_safetensors_files", return_value=ConsumableWeightsDict({})
+        ) as map_files,
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
 
-    loader = HfWeightLoader()
-    with mock.patch.object(loader, "_prefetch_one_file") as prefetch_one_file:
-        loader.prefetch_files([str(shard)])
-
-    assert [call.args[0] for call in prefetch_one_file.call_args_list] == [str(shard)]
+    status = loader.last_checkpoint_io_status
+    assert (status.selected, status.effective) == ("prefetch", "native")
+    assert status.fallback_reason == (
+        "without MPI, the processes divide the files by GPU index, and this process has no file"
+    )
+    prefetch_one_file.assert_not_called()
+    map_files.assert_called_once_with([str(shard)])
 
 
 def test_prefetch_files_reads_every_file_after_a_failed_read(tmp_path, monkeypatch):
     # The rank has more files than threads. A failed read must not cancel
-    # the queued reads of its other files.
+    # the queued reads of its other files. The process has the only GPU.
     monkeypatch.setattr(wl, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(wl.torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(wl.multiprocessing, "cpu_count", lambda: 1)
     files = [str(tmp_path / f"model-{index:05d}.safetensors") for index in range(8)]
     read_files = []
