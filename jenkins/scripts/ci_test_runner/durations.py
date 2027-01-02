@@ -21,12 +21,17 @@ number), the durations its own recent runs measured. A stage balances its shards
 family's durations where the family recorded the test, and by the shared file otherwise.
 """
 
+import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 STAGE_DURATIONS_FILE = ".test_durations_by_stage"
 SHARED_DURATIONS_FILE = ".test_durations"
+TEST_DURATIONS_DIR = "tests/integration/defs/test_durations"
+_CLUSTER_KEY_RE = re.compile(r"[^a-zA-Z0-9]")
+_CLUSTER_HASH_LEN = 16
 
 # Test-list YAML entries may carry trailing turtle directives that are NOT part
 # of the test identity and never appear in an OpenSearch s_turtle_name:
@@ -54,6 +59,23 @@ def normalize_test_spec(name: str) -> str:
     if not name:
         return name
     return _TURTLE_DIRECTIVE_RE.sub("", name).strip()
+
+
+def cluster_duration_key(cluster_name: str) -> str:
+    """Normalize a Slurm cluster name to its alphanumeric/underscore key."""
+    return _CLUSTER_KEY_RE.sub("_", cluster_name)
+
+
+def cluster_duration_filename(cluster_name: str) -> str:
+    """Return the neutral filename under ``TEST_DURATIONS_DIR`` for a cluster.
+
+    Hashes the normalized cluster key with SHA-256 so checked-in duration files
+    are deterministic across producers and readers without embedding cluster
+    identifiers in filenames.
+    """
+    key = cluster_duration_key(cluster_name)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_CLUSTER_HASH_LEN]
+    return f".{digest}"
 
 
 def pytest_split_key(spec: str) -> str:
@@ -117,3 +139,9 @@ def write_stage_durations(
     path = Path(output_dir) / "stage_test_durations.json"
     path.write_text(json.dumps(durations, indent=1, sort_keys=True))
     return str(path), len(recorded), len(specs)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: durations.py <cluster_name>")
+    print(cluster_duration_filename(sys.argv[1]))

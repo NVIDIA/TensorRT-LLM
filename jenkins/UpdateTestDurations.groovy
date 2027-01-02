@@ -369,10 +369,14 @@ pipeline {
                                 for (clusterName in SlurmConfig.activeClusterNames()) {
                                     def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
                                     def newFile = "new_test_durations_${clusterKey}.json"
-                                    def clusterDurationPath = "${TEST_DURATIONS_DIR}/.${clusterKey}"
                                     if (!fileExists("${LLM_ROOT}/${newFile}")) {
                                         continue
                                     }
+                                    def clusterFileName = sh(
+                                        script: "python3 ${SCM_ROOT}/jenkins/scripts/ci_test_runner/durations.py ${clusterKey}",
+                                        returnStdout: true
+                                    ).trim()
+                                    def clusterDurationPath = "${TEST_DURATIONS_DIR}/${clusterFileName}"
                                     if (!sanityCheckItemCount(
                                             "${LLM_ROOT}/${clusterDurationPath}",
                                             "${LLM_ROOT}/${newFile}",
