@@ -148,6 +148,8 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
     local (`musespark_open_vision_processing` and `musespark_open_audio`).
     """
 
+    supports_tokenization_cache = True
+
     def __init__(
         self,
         model_path: str,
@@ -166,6 +168,7 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
         self._config = config
         self._tokenizer = tokenizer
         self._model_path = model_path
+        self._init_tokenization_cache(self._tokenization_cache_requested, tokenizer)
         # Some exports declare the preprocessing knobs in `processor_config.json`
         # (HuggingFace spellings) instead of `vision_config.navit_config`; they
         # are merged in so the checkpoint's own video token budget applies.
@@ -389,6 +392,13 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
         mm_data = inputs.get("multi_modal_data") or {}
 
         if not mm_data:
+            if text_prompt:
+                # _encode always passes add_special_tokens=False.
+                ids = self._encode_with_tokenization_cache(
+                    text_prompt, sampling_params, adds_no_special_tokens=True
+                )
+                if ids is not None:
+                    return ids, None
             return self._encode(text_prompt), None
 
         # Every modality key must be consumed below. Anything else -- including
