@@ -124,14 +124,18 @@ The identity example delegates to the original class method. It is only a smoke
 test, not an optimization, and assumes no pre-existing instance forward override.
 Calling `core.forward` here would recursively call the candidate itself.
 
-Optional `prepare(core)` and `cleanup(core)` functions own candidate-private
-scratch. Keep scratch in module globals or another candidate-owned object; do not
-overwrite permanent weights or model state. Top-level import must not run GPU
-collectives or mutate the model. `cleanup(core)` must only release local resources and must not enter collectives:
-normal worker shutdown is not a collective callback schedule. `prepare(core)`
-must likewise perform rank-local work only (no inference collectives): all-rank
-consensus (`pre_warmup`) runs immediately after `prepare(core)` and state reset,
-before collective warmup/capture begins.
+Allocate candidate scratch space in the optional `prepare(core)` hook.
+Store it in module globals or another candidate-owned object.
+The runtime clears the retired module's globals after cleanup and before the next
+candidate's `prepare(core)`. Remove external callbacks in `cleanup(core)`.
+Do not call retired candidate functions.
+Do not overwrite permanent weights or model state.
+
+Do not run GPU collectives or change the model at import time.
+Use the optional `cleanup(core)` hook to release local resources.
+Keep both hooks local to each rank. Worker shutdown does not coordinate cleanup
+across ranks. All ranks agree at `pre_warmup` after preparation and state reset,
+before collective warmup and graph capture.
 Import required installed kernel packages normally;
 the first version transports one Python source file, not arbitrary dependency trees.
 It does not unload/replace already-registered native operators. Content-addressed

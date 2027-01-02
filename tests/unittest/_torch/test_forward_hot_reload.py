@@ -266,18 +266,27 @@ class SessionTests(unittest.TestCase):
         self.session = runtime.ForwardHotReload(self.adapter)
         self.core.adapter = self.adapter
         old = self.activate(
-            ADD + b"def cleanup(core):\n"
+            ADD + b"def prepare(core):\n"
+            b"    global scratch\n"
+            b"    scratch = set()\n"
+            b"def cleanup(core):\n"
             b"    core.events.append('cleanup' if core.adapter.graph is None else 'graph-alive')\n"
         )
         old_module = weakref.ref(sys.modules[old.module_name])
+        scratch = weakref.ref(
+            sys.modules[old.module_name].scratch, lambda _: self.core.events.append("released")
+        )
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
         self.core.events.clear()
         self.activate(SUB + b"def prepare(core): core.events.append('prepare')\n")
         self.assertEqual(
             self.core.events,
-            ["retire", "cleanup", "cleaned", "bound", "prepare", "reset", "capture"]
+            ["retire", "cleanup", "released", "cleaned", "bound", "prepare", "reset", "capture"]
             + ["reset-captured"],
         )
-        gc.collect()
+        self.assertIsNone(scratch())
         self.assertIsNone(old_module())
         self.assertNotIn(old.module_name, sys.modules)
 
@@ -316,12 +325,15 @@ class SessionTests(unittest.TestCase):
         # A close whose candidate cleanup fails also fences and retains.
         self.setUp()
         candidate = self.activate(
-            ADD + b"def cleanup(core): raise RuntimeError('close cleanup failed')\n"
+            ADD + b"scratch = set()\n"
+            b"def cleanup(core): raise RuntimeError('close cleanup failed')\n"
         )
+        scratch = weakref.ref(sys.modules[candidate.module_name].scratch)
         with self.assertRaisesRegex(RuntimeError, "close cleanup failed"):
             self.session.close()
         self.assertEqual(self.session.status()["state"], "FAILED")
         self.assertIn(candidate.module_name, sys.modules)
+        self.assertIsNotNone(scratch())
 
     def test_fence_during_a_callback_cannot_be_overwritten(self) -> None:
         """A fence during reset_state keeps its error and stops the install before before_warmup."""
@@ -389,18 +401,22 @@ class SessionTests(unittest.TestCase):
 
     def test_close_and_abort_remove_the_candidate_module(self) -> None:
         hooks = (
+            b"scratch = set()\n"
             b"def prepare(core): core.events.append('prepare')\n"
             b"def cleanup(core): core.events.append('cleanup')\n"
         )
         staged = self.stage(ADD + hooks)
         reference = weakref.ref(sys.modules[staged.module_name])
+        scratch = weakref.ref(sys.modules[staged.module_name].scratch)
         self.session.abort_prepare()
-        gc.collect()
+        self.assertIsNone(scratch())
         self.assertIsNone(reference())
         self.assertEqual(self.core.events, [])  # staging runs no hook
         active = self.activate(ADD + hooks)
+        scratch = weakref.ref(sys.modules[active.module_name].scratch)
         self.core.events.clear()
         self.session.close()
+        self.assertIsNone(scratch())
         self.assertEqual(self.core.events, ["retire", "cleanup"])  # no recapture
         self.assertNotIn(active.module_name, sys.modules)
         self.assertNotIn("forward", vars(self.core))
