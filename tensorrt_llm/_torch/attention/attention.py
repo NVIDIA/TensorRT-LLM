@@ -1432,8 +1432,8 @@ class Attention(nn.Module):
         Returns:
             tuple: A tuple of (q, k, v).
         """
-        # If RoPE is fused into the attention OP, do not apply RoPE here.
-        if not self.rope_fusion and position_ids is not None:
+        # Skip local rotation for fused RoPE and layers without a rotary embedding.
+        if not self.rope_fusion and position_ids is not None and self.rotary_emb is not None:
             q, k, v = self.split_qkv(q, k, v)
             q, k = self.rotary_emb(position_ids, [q, k])
         return q, k, v

@@ -105,6 +105,7 @@ class Cohere2Attention(Attention):
             pos_embd_params = PositionalEmbeddingParams(
                 type=PositionEmbeddingType.rope_gptj,
                 rope=rope_params,
+                is_neox=False,
             )
             self.attention_window_size = config.sliding_window
         else:
@@ -183,7 +184,7 @@ class Cohere2DecoderLayer(DecoderLayer):
         hidden_states = self.input_layernorm(hidden_states)
 
         hidden_states_attention = self.self_attn(
-            position_ids=None,
+            position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
             **kwargs,
