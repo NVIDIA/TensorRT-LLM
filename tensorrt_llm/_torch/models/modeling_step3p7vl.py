@@ -1093,6 +1093,8 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         enable_tokenization_cache: bool = False,
         **kwargs,
     ):
+        if not trust_remote_code:
+            raise ValueError("Step3p7VL requires trust_remote_code=True for its processor")
         super().__init__(
             model_path=model_path,
             config=config,
