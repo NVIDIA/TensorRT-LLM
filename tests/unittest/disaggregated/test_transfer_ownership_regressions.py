@@ -1005,6 +1005,7 @@ def _legacy_cancel_transceiver(rid: int, session: RxSession) -> tuple[KvCacheTra
     """A transceiver holding one legacy receive session and its request."""
     request = SimpleNamespace(
         request_id=rid,
+        py_request_id=rid,
         py_disaggregated_params=DisaggregatedParams(disagg_request_id=rid),
         py_kv_transfer_timed_out=False,
         py_kv_transfer_committed_cause=None,

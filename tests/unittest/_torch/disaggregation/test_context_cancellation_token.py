@@ -23,7 +23,9 @@ from test_queued_context_cancellation import _request as _raw_request
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     CONTROL_REQUEST_ID,
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
     RequestAdmissionState,
+    RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ExecutorRequest,
@@ -89,8 +91,11 @@ def _engines() -> tuple[FakeDistGroup, list[PyExecutor]]:
     """
     group = FakeDistGroup(2, 2)
     engines = [_executor(_serialized_rank(group, rank)) for rank in range(2)]
-    for engine in engines:
+    for rank, engine in enumerate(engines):
         _prepare_fetch(engine)
+        engine.dist.allgather = lambda releases, rank=rank: group.rank(rank)._gather(
+            group.world_rendezvous(), "allgather", releases
+        )
     return group, engines
 
 
@@ -331,6 +336,14 @@ def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
     with patch("torch.cuda.synchronize"):
         group.run(lambda rank: engines[rank]._handle_control_request())
     queue.abort_sleep_transition()
+    for engine, request in zip(engines, retained):
+        engine._retire_request_id_if_unowned(request)
+        assert engine._pending_request_id_releases == [(request.py_request_id, None)]
+    group.run(
+        lambda rank: engines[rank]._handle_special_queue_items(
+            [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
+        )
+    )
     successor, successor_token = _reserve(worker, 11, 303)
     worker.submit(successor)
     assert worker.cancel_context_cancellation(old_token) == "queued"
@@ -441,18 +454,24 @@ def test_token_cancel_receipt_means_queue_only(
 
 
 def test_queue_distinguishes_numeric_cancel_token_cancel_and_benchmark_vote() -> None:
-    """A benchmark vote is not a cancellation, and only numeric cancels expose pending IDs."""
+    """Token cancellation and both vote controls keep distinct queue identities."""
     engine = _executor()
     queue = engine.executor_request_queue
     engine.cancel_request(11)
     engine.cancel_context_request("11")
     queue.enqueue_benchmark_stage_vote_request()
+    queue.request_queue.put(RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID))
     assert queue.pending_cancellation_ids() == {11}
-    numeric, token, vote = queue.get_from_request_queue(datetime.timedelta(0), wait_for_batch=False)
+    numeric, token, vote, retirement = queue.get_from_request_queue(
+        datetime.timedelta(0), wait_for_batch=False
+    )
     assert numeric.is_canceled_request and numeric.id == 11
     assert token.is_canceled_request and token.cancel_context_token == "11"
     assert not token.is_benchmark_stage_vote_request
+    assert not token.is_request_id_retirement_vote_request
     assert vote.is_benchmark_stage_vote_request and not vote.is_canceled_request
+    assert retirement.is_request_id_retirement_vote_request
+    assert not retirement.is_canceled_request
 
 
 @pytest.mark.parametrize(

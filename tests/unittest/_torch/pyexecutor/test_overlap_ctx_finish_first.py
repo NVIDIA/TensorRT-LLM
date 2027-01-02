@@ -125,9 +125,10 @@ def _executor(
     executor.dist = SimpleNamespace(
         rank=0,
         tp_size=ws,
+        pp_size=1,
         cp_size=1,
         world_size=ws,
-        has_pp=lambda: False,
+        has_pp=False,
         tp_allgather_int64=lambda vec, *, prefer_cpu=False, _ws=ws: [list(vec) for _ in range(_ws)],
     )
     executor.model_engine = SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=None)
@@ -137,8 +138,12 @@ def _executor(
     executor.request_accumulated = []
     executor.canceled_req_ids = []
     executor.is_shutdown = False
+    executor._disable_mpi = False
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
+    executor._staged_request_id_releases = []
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor._merged_transfer_flush = None
     executor._postlaunch_build = False
     executor._postlaunch_genprep = False
@@ -235,7 +240,8 @@ def _first_pass(calls: list) -> list:
 )
 def test_finish_order(monkeypatch, case):
     calls = []
-    prev = _pending(_request(1))
+    previous_request = _request(1)
+    prev = _pending(previous_request)
     cur = _request(2)
     if case == "same":
         cur = _request(1)
@@ -257,6 +263,14 @@ def test_finish_order(monkeypatch, case):
     ex.should_exclude_last_generation_logits = True
     if case == "cancel":
         ex.canceled_req_ids = [2]
+    if case == "on":
+        previous_request.is_dummy = False
+        previous_request.py_request_id_release_notified = False
+        ex.async_transfer_manager = None
+        ex._notify_request_id_retirement = Mock()
+        ex._hold_overlap_request_ids(prev.scheduled_requests)
+        ex._retire_request_id_if_unowned(previous_request)
+        assert id(previous_request) in ex._overlap_deferred_request_id_releases
     ex._executor_loop_overlap()
     step = _first_pass(calls)
     assert step.count("forward") == 1
@@ -265,6 +279,11 @@ def test_finish_order(monkeypatch, case):
         assert step.count("update_requests") == 1 and step.count("handle_responses") == 1
         assert (step.index("handle_responses") < step.index("forward")) == (case == "on")
         assert ("include_latest_logits" in step) == (case == "on")
+    if case == "on":
+        assert id(previous_request) not in ex._overlap_request_id_holds
+        assert id(previous_request) not in ex._overlap_deferred_request_id_releases
+        ex._notify_request_id_retirement.assert_called_once_with(previous_request)
+        assert previous_request.py_request_id_release_notified
     assert ex.previous_batch.scheduled_requests is batch
 
 
@@ -531,9 +550,11 @@ def test_early_host_fatal_broadcasts_shutdown_after_drain(monkeypatch, fatal_ran
         ex._fetch_and_enqueue_requests(ex.waiting_queue, rank)
         ex._handle_special_queue_items.assert_not_called()
         if rank == 0:
-            ex.executor_request_queue.enqueue_cancel_request(11)
+            assert ex.executor_request_queue.enqueue_cancel_request(11) is None
         ex._fetch_and_enqueue_requests(ex.waiting_queue, rank)
-        assert ex.canceled_req_ids == [11]
+        (cancel,) = ex._handle_special_queue_items.call_args.args[0]
+        assert cancel.is_canceled_request and cancel.cancel_admission_id is None
+        assert ex.canceled_req_ids == []
         ex.canceled_req_ids.clear()
         ex._handle_special_queue_items.reset_mock()
         if rank == fatal_rank:

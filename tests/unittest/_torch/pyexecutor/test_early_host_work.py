@@ -13,12 +13,15 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     EARLY_HOST_WORK_ENV,
     OVERLAP_CTX_FINISH_FIRST_ENV,
     PyExecutor,
 )
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -338,25 +341,60 @@ def test_startup_vote_includes_disabled_and_invalid_ranks(monkeypatch, cp, inval
 
 
 def test_early_intake_keeps_cancellation_and_control_order():
-    ex = _worker(SimpleNamespace(rank=0, pp_size=1))
+    ex = _worker(SimpleNamespace(rank=0, pp_size=1, world_size=2))
     ex.request_accumulated = []
     ex.executor_request_queue = ExecutorRequestQueue(ex.dist, 8, False, 0)
+    ex.gather_all_responses = False
+    ex.canceled_req_ids = [1]
     ex.request_broadcaster = Mock()
     ex.request_broadcaster.broadcast.side_effect = lambda items, **kwargs: items
     received = []
     ex.waiting_queue = SimpleNamespace(add_requests=received.extend)
     raw = ex.executor_request_queue.get_request_queue()
-    first, cancel, control, last = (
-        RequestQueueItem(1),
+    assert (
+        ex.executor_request_queue.enqueue_request(
+            Request(
+                input_token_ids=[1],
+                max_tokens=2,
+                sampling_config=SamplingConfig(),
+                disagg_request_id=1,
+            )
+        )
+        == 1
+    )
+    cancel, control, last = (
         RequestQueueItem(1, is_canceled_request=True),
         RequestQueueItem(CONTROL_REQUEST_ID),
         RequestQueueItem(2),
     )
-    for item in (first, cancel, control, last):
+    for item in (cancel, control, last):
         raw.put(item)
     ex._enqueue_early_context_requests()
+    (first,) = received
+    assert first.id == 1 and first.is_normal_request
+    assert ex.executor_request_queue.has_dispatched_request_ids()
+    assert ex.canceled_req_ids == []
     assert received == [first]
     assert ex.request_accumulated == [cancel, control, last]
+
+    peer = _worker(SimpleNamespace(rank=1, pp_size=1, world_size=2))
+    peer.gather_all_responses = True
+    peer.canceled_req_ids = []
+    peer._staged_responses = []
+    peer._response_channel = ResponseChannel()
+    peer._response_channel.deliver(
+        [(1, LlmResponse(1, error_msg="old", client_id=1, ends_sequence_group=True), None)]
+    )
+    peer.request_broadcaster = Mock()
+    peer.request_broadcaster.broadcast.return_value = [first]
+    peer_received = []
+    peer.waiting_queue = SimpleNamespace(add_requests=peer_received.extend)
+    peer._enqueue_early_context_requests()
+    current = LlmResponse(1, client_id=1)
+    peer._response_channel.deliver([(1, current, None)])
+    assert peer_received == [first]
+    assert peer._response_channel.responses[1][-1] is current
+
     raw.put(RequestQueueItem(3))
     ex._enqueue_early_context_requests()
     assert received == [first] and raw.get_nowait().id == 3

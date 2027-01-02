@@ -6,12 +6,16 @@ import contextlib
 import threading
 import time
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _RequestIdRetired
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -59,12 +63,15 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         dist=SimpleNamespace(
             rank=rank,
             world_size=4,
+            cp_size=1,
             mapping=SimpleNamespace(tp_group=[0, 1, 2, 3]),
             tp_gather=gather,
             allgather=gather,
         ),
         gather_all_responses=gather_all,
         enable_attention_dp=attention_dp,
+        _pending_request_id_releases=[],
+        canceled_req_ids=[],
         _response_channel=channel,
         _maybe_record_hang_diagnostic_phase=phases.append,
         _merged_transfer_flush=None,
@@ -72,6 +79,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         _staged_responses=[],
         _staged_at=0,
         _staged_retirements=[],
+        _staged_request_id_releases=[],
         _loop_iteration=7,
         gathers=gathers,
         phases=phases,
@@ -95,6 +103,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         "_enqueue_responses",
         "_gather_and_publish_responses",
         "_flush_staged_responses",
+        "_release_request_id_on_admitting_rank",
         "_handle_special_queue_items",
         "_await_single_response",
         "_mark_loop_error_delivered",
@@ -147,6 +156,42 @@ def test_attention_dp_still_gathers_and_wakes_only_for_gathered_responses(
     executor._enqueue_responses([])
     assert executor.gathers == [[]]
     assert executor._response_channel.response_cv.notifies == notifies
+
+
+@pytest.mark.parametrize(
+    "respond", [False, True], ids=["retirement_only", "response_before_retirement"]
+)
+def test_attention_dp_retirement_releases_route_before_optional_delivery(respond):
+    response = LlmResponse(request_id=3, client_id=3, error_msg="done")
+    gathered_responses = [(3, response)] if respond else []
+    gathered_responses.append((3, _RequestIdRetired()))
+    executor = _executor(attention_dp=True, gathered=[[], gathered_responses, [], []])
+    route = Mock()
+    queue = ExecutorRequestQueue(executor.dist, 8, False, 0)
+    request = Request(
+        input_token_ids=[1], max_tokens=2, disagg_request_id=3, sampling_config=SamplingConfig()
+    )
+    assert queue.enqueue_request(request, waiter=(executor._response_channel, route)) == 3
+    executor.executor_request_queue = queue
+    with pytest.raises(ValueError, match="already in use"):
+        queue.enqueue_request(request)
+
+    executor._enqueue_responses([])
+
+    assert executor.gathers == [[]]
+    assert 3 not in executor._response_channel.result_wait_queues
+    assert executor._response_channel.response_cv.notifies == int(respond)
+    if respond:
+        route.put_response.remote.assert_called_once_with(3, response)
+    else:
+        route.put_response.remote.assert_not_called()
+    replacement_route = Mock()
+    assert (
+        queue.enqueue_request(request, waiter=(executor._response_channel, replacement_route)) == 3
+    )
+    replacement = LlmResponse(request_id=3, client_id=4, error_msg="replacement")
+    executor._response_channel.publish([(3, replacement)])
+    replacement_route.put_response.remote.assert_called_once_with(4, replacement)
 
 
 def test_an_empty_batch_stages_nothing_and_the_flush_wakes_once():
@@ -273,7 +318,7 @@ def _encoder(rank=0):
         _broadcaster=SimpleNamespace(broadcast=lambda items, prefer_cpu: items, sync_clock=False),
         _respond_with_errors=lambda rejected: None,
         _error_budget=SimpleNamespace(consume=lambda message: True),
-        _publish=lambda responses, released: None,
+        _publish=lambda responses, released, *, queued_items=(): None,
         fetched=fetched,
         _event_loop_error=None,
         _completion_error=None,

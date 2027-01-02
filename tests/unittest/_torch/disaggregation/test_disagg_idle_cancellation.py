@@ -78,7 +78,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason, RequestType
+from tensorrt_llm.bindings.executor import FinishReason, Request, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.base_worker import BaseWorker
@@ -151,6 +151,8 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     monkeypatch.setattr(coordinator_mod, "is_disagg_inflight_cancel_enabled", lambda: False)
     engine = object.__new__(PyExecutor)
+    engine._overlap_request_id_holds = {}
+    engine._overlap_deferred_request_id_releases = {}
     engine.enable_iter_perf_stats = False
     engine.model_engine = SimpleNamespace(wait_for_input_copy=Mock(), is_spec_decode=False)
     engine.dense_dwdp_manager = None
@@ -163,6 +165,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
+    engine._pending_request_id_releases = []
     engine._pending_response_terminations = []
     engine.is_shutdown = False
     engine.enable_attention_dp = False
@@ -175,6 +178,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     engine.dist = SimpleNamespace(
         rank=0,
         tp_size=1,
+        cp_size=1,
         pp_size=1,
         world_size=1,
         mapping=SimpleNamespace(tp_group=[0]),
@@ -258,7 +262,23 @@ def _enable_context_first(executor: PyExecutor, request: LlmRequest) -> None:
     transceiver._context_first_ownership = True
 
 
-def _abort(executor: PyExecutor, request: LlmRequest, *, repeats: int = 1) -> None:
+def _admit(executor: PyExecutor, request: LlmRequest) -> None:
+    """Reserve the original request ID before exercising worker cancellation."""
+    queue = executor.executor_request_queue
+    admitted = queue.enqueue_request(
+        Request(
+            input_token_ids=[1],
+            max_tokens=1,
+            sampling_config=SamplingConfig(),
+            client_id=101,
+            disagg_request_id=request.py_request_id,
+        )
+    )
+    assert admitted == request.py_request_id
+    assert queue.get_request_queue().get_nowait().id == admitted
+
+
+def _abort(executor: PyExecutor, request: LlmRequest, *, repeats: int = 1) -> BaseWorker:
     """Deliver worker cancellation through the real executor request queue.
 
     Args:
@@ -275,6 +295,7 @@ def _abort(executor: PyExecutor, request: LlmRequest, *, repeats: int = 1) -> No
     raw = executor.executor_request_queue.get_request_queue()
     items = [raw.get_nowait() for _ in range(repeats)]
     assert executor._handle_special_queue_items(items) == []
+    return worker
 
 
 def _assert_released_once(executor: PyExecutor, request: LlmRequest) -> None:
@@ -303,6 +324,7 @@ def test_queued_cancellation_remains_gated_before_activation(
 ) -> None:
     """Only qualified runtimes remove queued aborts before a model batch."""
     request = _request(1)
+    _admit(executor, request)
     _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.waiting_queue.add_requests([RequestQueueItem(1), RequestQueueItem(2)])
     _abort(executor, request)
@@ -322,12 +344,13 @@ def test_worker_abort_settles_waiting_request_without_model_batch(
 ) -> None:
     """Duplicate aborts settle idle work once and preserve a healthy sibling."""
     cancelled, healthy = _request(1, context=context), _request(2, context=context)
+    _admit(executor, cancelled)
     _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.active_requests = [cancelled, healthy]
     executor.waiting_queue.add_request(RequestQueueItem(1))
     if context:
         _require_v2_transceiver(executor)._wait_reqs = {1: cancelled, 2: healthy}
-    _abort(executor, cancelled, repeats=2)
+    worker = _abort(executor, cancelled, repeats=2)
 
     remaining = executor._cancel_waiting_disagg_requests([cancelled, healthy])
 
@@ -339,9 +362,16 @@ def test_worker_abort_settles_waiting_request_without_model_batch(
     if context:
         assert _require_v2_transceiver(executor)._wait_reqs == {2: healthy}
     _assert_released_once(executor, cancelled)
-    _abort(executor, cancelled)
+    queue = executor.executor_request_queue
+    assert cancelled.py_request_id not in queue._inflight_request_ids
+    assert cancelled.py_request_id not in queue._admission_ids
+    worker.abort_request(101)
+    assert queue.get_request_queue().empty()
+    assert cancelled.py_request_id not in queue._inflight_request_ids
     executor._cancel_waiting_disagg_requests([])
     executor._flush_pending_transfer_responses()
+    assert len(executor._response_channel.responses[cancelled.py_request_id]) == 1
+    executor.sampler.release_request.assert_called_once_with(cancelled)
     executor.resource_manager.free_resources.assert_called_once_with(cancelled)
 
 
@@ -351,6 +381,7 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
 ) -> None:
     """Cancel an earlier peer wait once without reviving it on late readiness."""
     cancelled, healthy = _request(1, context=True), _request(2, context=True)
+    _admit(executor, cancelled)
     for request in (cancelled, healthy):
         request.state = LlmRequestState.CONTEXT_INIT
     executor.active_requests = [cancelled, healthy]
@@ -388,6 +419,7 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
 def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> None:
     """Late receive completion cannot schedule an already cancelled request."""
     request = _request(1)
+    _admit(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
     executor.active_requests = [request]
     _abort(executor, request)
@@ -401,6 +433,7 @@ def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> Non
 def test_existing_transfer_error_is_not_rewritten_as_cancellation(executor: PyExecutor) -> None:
     """Cancellation unblocks error cleanup without replacing its outcome."""
     request = _request(1)
+    _admit(executor, request)
     request.state = LlmRequestState.DISAGG_TRANS_ERROR
     executor.active_requests = [request]
     _abort(executor, request)
@@ -433,6 +466,7 @@ def test_post_batch_error_preservation_stays_in_the_qualified_path(
         executor.kv_connector_manager = Mock(capacity_only=False)
         executor.kv_connector_manager.defer_load_termination.return_value = False
     request = _request(1, context=runtime.startswith("context"))
+    _admit(executor, request)
     request.state = LlmRequestState.DISAGG_TRANS_ERROR
     executor.active_requests = [request]
     _abort(executor, request)
@@ -467,6 +501,8 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
 ) -> None:
     """Flush before fetching only when error consensus covers the response group."""
     request = _request(1)
+    if failure_rank == 0:
+        _admit(executor, request)
     request.state = LlmRequestState.DISAGG_TRANS_ERROR
     if failure_rank == 0:
         executor.active_requests = [request]
@@ -584,6 +620,7 @@ def test_existing_compute_request_keeps_post_batch_cancellation(
 ) -> None:
     """Model-active work retains the existing post-sampler cancel boundary."""
     request = _request(1, context=context)
+    _admit(executor, request)
     _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
@@ -612,6 +649,7 @@ def test_between_batch_cancellation_preserves_current_response_counters(
     executor: PyExecutor,
 ) -> None:
     request = _request(1, streaming=True, lora_task_id=0)
+    _admit(executor, request)
     request.state = LlmRequestState.GENERATION_IN_PROGRESS
     request.add_new_tokens([9])
     request.py_decoding_iter = 1
@@ -658,6 +696,7 @@ def test_model_request_cancels_between_batches_without_another_forward(
 ) -> None:
     """A consumed abort needs no further model work to publish its result."""
     request, healthy = _request(1, context=context, lora_task_id=0), _request(2)
+    _admit(executor, request)
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
     )
@@ -668,7 +707,7 @@ def test_model_request_cancels_between_batches_without_another_forward(
         _require_v2_transceiver(executor)._wait_reqs[1] = request
     _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = bridge_enabled
     executor.active_requests = [request, healthy]
-    _abort(executor, request, repeats=2)
+    worker = _abort(executor, request, repeats=2)
 
     assert executor._cancel_waiting_disagg_requests([]) == []
 
@@ -679,7 +718,11 @@ def test_model_request_cancels_between_batches_without_another_forward(
     assert executor._pending_response_terminations == [request]
     executor.resource_manager.free_resources.assert_not_called()
     _assert_released_once(executor, request)
-    _abort(executor, request)
+    queue = executor.executor_request_queue
+    assert request.py_request_id not in queue._inflight_request_ids
+    worker.abort_request(101)
+    assert queue.get_request_queue().empty()
+    assert request.py_request_id not in queue._admission_ids
     executor._cancel_waiting_disagg_requests([])
     _assert_released_once(executor, request)
 
@@ -691,6 +734,7 @@ def test_scheduler_excludes_cancelled_model_work_without_releasing_its_roots(
 ) -> None:
     """Stop future batches by executor ID, including cancellation of a parent."""
     parent = _request(1, context=context, num_return_sequences=2 if child else 1)
+    _admit(executor, parent)
     if context:
         parent.state = LlmRequestState.CONTEXT_INIT
     if child:
@@ -757,6 +801,7 @@ def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary
     """Update physical model resources before finishing the retained request."""
     _prepare_overlap_resources(executor)
     request = _request(1, context=context, lora_task_id=0)
+    _admit(executor, request)
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
     )
@@ -929,6 +974,7 @@ def _prepare_generation_harvest(executor: PyExecutor, requests: list[LlmRequest]
 def test_deferred_lora_generation_resumes_from_harvested_host_token(executor: PyExecutor) -> None:
     """Keep adapter retention without treating a resumed request as overlapping."""
     held = _request(1, lora_task_id=0)
+    _admit(executor, held)
     deferred = _request(2, lora_task_id=1)
     continuing = _request(3)
     _prepare_generation_harvest(executor, [held, deferred, continuing])
@@ -1097,6 +1143,7 @@ def test_model_cancellation_keeps_unqualified_scheduler_paths_unchanged(
     """No new profile or connector path inherits this admission change."""
     context = unsupported.startswith("ctx_")
     request = _request(1, context=context)
+    _admit(executor, request)
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
     )
@@ -1155,6 +1202,7 @@ def test_model_cancel_failure_keeps_ownership_and_retries_without_new_work(
 ) -> None:
     """A failed cancellation call is not permission to release the request."""
     request = _request(1, context=True)
+    _admit(executor, request)
     request.state = LlmRequestState.CONTEXT_INIT
     executor.active_requests = [request]
     transceiver = executor.kv_cache_transceiver
@@ -1184,6 +1232,7 @@ def test_disabled_bridge_preserves_unqualified_cancellation_paths(
 ) -> None:
     """Session-free CTX support does not enable other unqualified paths."""
     request = _request(1, context=case.startswith("context"))
+    _admit(executor, request)
     transceiver = _require_v2_transceiver(executor)
     transceiver._fp4_mla_bridge_enabled = False
     session = Mock()
@@ -1226,10 +1275,13 @@ def test_idle_cancellation_preserves_unhandled_queued_abort(
     executor.kv_cache_transceiver = transceiver
     executor.disagg._transceiver = transceiver
     request = _request(1, context=True)
+    _admit(executor, request)
     executor.active_requests = [request]
     executor.waiting_queue.add_request(RequestQueueItem(2))
     _abort(executor, request)
-    _abort(executor, _request(2))
+    queued = _request(2)
+    _admit(executor, queued)
+    _abort(executor, queued)
 
     remaining = executor._cancel_waiting_disagg_requests([request])
 
@@ -1250,6 +1302,7 @@ def test_idle_cancellation_preserves_unhandled_queued_abort(
 def test_connector_owned_request_stays_on_existing_cancellation_path(executor: PyExecutor) -> None:
     """Connector cancellation remains governed by its existing path."""
     request = _request(1)
+    _admit(executor, request)
     executor.kv_connector_manager = Mock(capacity_only=False)
     executor.active_requests = [request]
     _abort(executor, request)
@@ -1266,6 +1319,7 @@ def test_connector_owned_request_stays_on_existing_cancellation_path(executor: P
 def test_cancel_does_not_rewrite_an_already_finished_request(executor: PyExecutor) -> None:
     """Finished CTX work stays on its existing response and cleanup path."""
     request = _request(1, context=True)
+    _admit(executor, request)
     request.finish_by_reason(FinishReason.LENGTH)
     executor.active_requests = [request]
     _abort(executor, request)
@@ -1368,6 +1422,7 @@ def test_parked_executor_failure_precedes_generation_cancellation(
         settled_before_cancel: Whether physical evidence arrives before cancellation.
     """
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     executor._fatal_error = None
     session, aux = _published_receive(executor, request)
@@ -1444,6 +1499,7 @@ def test_parked_native_failure_waits_for_physical_cancel_completion(
     executor.disagg._transceiver = transceiver
     monkeypatch.setattr(coordinator_mod, "is_disagg_inflight_cancel_enabled", lambda: True)
     request = _request(1)
+    _admit(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     executor.active_requests = [request]
     executor._fatal_error = None
@@ -1484,6 +1540,7 @@ def test_parked_failure_closes_unpublished_receive_admission(
         context_first: Whether to include the earlier executor error in the BF16 vote.
     """
     request = _request(1)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -1587,6 +1644,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
 ) -> None:
     """Preserve the committed result through either cancellation and retirement path."""
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     executor._fatal_error = None
     executor.perf_manager = Mock()
@@ -1691,6 +1749,7 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
         context_first: Whether the receive uses protected BF16 group cancellation.
     """
     request = _request(1)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     executor.active_requests = [request]
@@ -1727,7 +1786,15 @@ def test_committed_receive_timeout_survives_either_cancellation_order(
         assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     executor.disagg.reap_gen_receives(0)
     if not abort_first:
-        _abort(executor, request)
+        queue = executor.executor_request_queue
+        assert request.py_request_id not in queue._inflight_request_ids
+        worker = object.__new__(BaseWorker)
+        worker.doing_shutdown = True
+        worker.engine = executor
+        worker._client_id_to_request_id = {101: request.py_request_id}
+        worker.abort_request(101)
+        assert queue.get_request_queue().empty()
+        assert request.py_request_id not in queue._admission_ids
         executor._cancel_waiting_disagg_requests([])
     executor._flush_pending_transfer_responses()
 
@@ -1754,10 +1821,11 @@ def test_worker_cancel_retains_published_kv_and_aux_until_both_settle(
 ) -> None:
     """Respond immediately, but neither KV nor AUX alone permits destination reuse."""
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     session, aux = _published_receive(executor, request)
     handle = TaskHandle(session, session._kv_tasks[0], token_end=8)
-    _abort(executor, request, repeats=2)
+    worker = _abort(executor, request, repeats=2)
 
     def complete(resource: str) -> None:
         """Deliver terminal evidence for one of the session's two resources."""
@@ -1795,10 +1863,16 @@ def test_worker_cancel_retains_published_kv_and_aux_until_both_settle(
     assert not _require_v2_transceiver(executor)._recv_sessions
     aux.free_slot.assert_called_once_with(0)
     complete(last_resource)
-    _abort(executor, request)
+    queue = executor.executor_request_queue
+    assert request.py_request_id not in queue._inflight_request_ids
+    worker.abort_request(101)
+    assert queue.get_request_queue().empty()
+    assert request.py_request_id not in queue._admission_ids
     executor._cancel_waiting_disagg_requests([])
     executor.disagg.poll_gen_transfers()
     executor._flush_pending_transfer_responses()
+    assert len(executor._response_channel.responses[request.py_request_id]) == 1
+    executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
 
 
@@ -1807,6 +1881,7 @@ def test_settled_receive_waits_for_terminal_response_before_request_release(
 ) -> None:
     """Receive polling cannot remove response routing before cancellation is delivered."""
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     session, _ = _published_receive(executor, request)
     _abort(executor, request)
@@ -1853,6 +1928,7 @@ def test_connector_save_waits_for_receive_retirement(
         capacity_only: Whether the connector only manages capacity, without KV I/O.
     """
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     session, aux = _published_receive(executor, request)
     connector = _receive_save_connector(executor, capacity_only=capacity_only)
@@ -1941,6 +2017,7 @@ def test_transient_receive_cancellation_handoff_recovers_without_publication(
         handoff: Whether the first cancellation enters through the physical handoff API.
     """
     request = _request(1)
+    _admit(executor, request)
     _enable_context_first(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     executor.active_requests = [request]
@@ -2005,6 +2082,7 @@ def test_receive_progress_does_not_hide_notification_programming_error(
 def test_peer_notification_error_does_not_delay_logical_cancellation(executor: PyExecutor) -> None:
     """Retry peer notification while the accepted cancellation retains its physical claims."""
     request = _request(1)
+    _admit(executor, request)
     executor.active_requests = [request]
     session, aux = _published_receive(executor, request)
     notify = session._receiver.send_cancel_to_senders
@@ -2053,6 +2131,7 @@ def test_cancelled_unpublished_receive_retains_local_fence_with_fixed_grace(
         context_first: Whether to exercise BF16 logical-result consensus.
     """
     request = _request(1)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -2129,6 +2208,7 @@ def test_cancelled_receive_shutdown_preserves_roots_until_fence_settles(
         query_raises: Whether CUDA completion cannot currently be queried.
     """
     request = _request(1)
+    _admit(executor, request)
     request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     executor.active_requests = [request]
     transceiver = _require_v2_transceiver(executor)
@@ -2343,6 +2423,7 @@ def test_pending_receive_retirement_keeps_idle_fetch_and_shutdown_live(
         context_first: Whether to exercise BF16 logical-result consensus.
     """
     request = _request(1)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     executor.active_requests = [request]
@@ -2520,6 +2601,7 @@ def test_preparation_applies_worker_cancel_before_publication_or_scheduling(
 ) -> None:
     """The real preparation path applies abort before admitting more work."""
     cancelled, healthy = _request(1, context=context), _request(2)
+    _admit(executor, cancelled)
     if context:
         cancelled.state = LlmRequestState.CONTEXT_INIT
     executor.active_requests = [cancelled, healthy]
@@ -3285,6 +3367,7 @@ def test_pending_rank_info_timeout_precedes_later_user_cancellation(
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = dist
         engine.disagg._dist = dist
+        _admit(engine, request)
         engine._fatal_error = None
         engine.perf_manager = Mock()
         engine.active_requests = [request]
@@ -3422,6 +3505,7 @@ def test_context_first_cancel_agrees_outcome_before_group_retirement(
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = dist
         engine.disagg._dist = dist
+        _admit(engine, request)
         engine._fatal_error = None
         transceiver = _require_v2_transceiver(engine)
         transceiver._dist = dist
@@ -3576,6 +3660,7 @@ def test_fp4_init_and_unpublished_receive_keep_their_cancellation_paths(
     if benchmark:
         monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
     unadmitted, unpublished = _request(1), _request(2)
+    _admit(executor, unadmitted)
     assert _require_v2_transceiver(executor)._fp4_mla_bridge_enabled
     assert unadmitted.py_disaggregated_params.schedule_style is DisaggScheduleStyle.GENERATION_FIRST
     executor.active_requests = [unadmitted, unpublished]
@@ -3609,6 +3694,7 @@ def test_context_first_abort_before_receive_admission(
 ) -> None:
     """A worker with no receive poll must handle the abort without a runnable batch."""
     cancelled = make_llm_request(1, RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    _admit(executor, cancelled)
     _enable_context_first(executor, cancelled)
     cancelled.py_disaggregated_params.first_gen_tokens = list(
         cancelled.context_phase_params.first_gen_tokens
@@ -3655,6 +3741,7 @@ def test_context_first_post_batch_cancel_releases_a_prior_failure_vote(
 ) -> None:
     """After group retirement, post-batch cancellation must not block failure cleanup."""
     request = _request(1)
+    _admit(executor, request)
     _enable_context_first(executor, request)
     executor._fatal_error = None
     executor.active_requests = [request]
@@ -3695,6 +3782,7 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
 ) -> None:
     """Only a local-first cancel may offer the settled destination to the connector."""
     request, healthy = _request(1), _request(2)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -3751,6 +3839,7 @@ def test_moving_connector_preserves_agreed_receive_outcome_after_drain(
 def test_moving_connector_does_not_save_reaped_fp4_failure(executor: PyExecutor) -> None:
     """An abort handled after the failed receive is reaped cannot offer its KV to a connector."""
     request, healthy = _request(1), _request(2)
+    _admit(executor, request)
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [request, healthy]
     executor._fatal_error = None
@@ -3785,6 +3874,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
 ) -> None:
     """A writer draining after logical failure can release KV; a page-free vote cannot."""
     request, blocked = _request(1), _request(2)
+    _admit(executor, request)
     blocked.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [request, blocked]
     executor._fatal_error = None
@@ -3868,6 +3958,7 @@ def test_context_first_failed_fence_handoff_contains_without_release(
 ) -> None:
     """Untrackable CUDA access triggers containment instead of unbounded retention."""
     destination = _request(1)
+    _admit(executor, destination)
     _enable_context_first(executor, destination)
     destination.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     executor.active_requests = [destination]
@@ -3943,6 +4034,7 @@ def test_context_first_cancel_emits_settlement_only_after_session_close(
 ) -> None:
     """Settlement diagnostics observe physical retirement and cannot obstruct it."""
     request = _request(1)
+    _admit(executor, request)
     _enable_context_first(executor, request)
     executor.active_requests = [request]
     transceiver = _require_v2_transceiver(executor)
@@ -4012,6 +4104,7 @@ def test_pending_group_cancel_is_excluded_by_real_schedule(
 ) -> None:
     """Uncommitted cancellation blocks new scheduling without releasing its owner."""
     cancelled, healthy = _request(1), _request(2)
+    _admit(executor, cancelled)
     _enable_context_first(executor, cancelled)
     cancelled.state = state
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -4041,6 +4134,7 @@ def test_latched_timeout_wins_before_first_user_cancel_vote(
 ) -> None:
     """A recorded executor timeout cannot be cleared by a later user cancellation."""
     request = _request(1)
+    _admit(executor, request)
     _enable_context_first(executor, request)
     executor._fatal_error = None
     executor.active_requests = [request]
@@ -4108,6 +4202,8 @@ def test_one_sided_intent_wakes_the_agreed_idle_tp_receive_poll(
     for rank, (engine, request) in enumerate(zip(engines, requests)):
         _enable_context_first(engine, request)
         engine.active_requests = [request]
+        if origin == "client-abort" and rank == 0:
+            _admit(engine, request)
         engine._fatal_error = None
         engine.disagg._transfer_outcomes = [0, 0, 0]
         dist = group.rank(rank)
@@ -4186,7 +4282,9 @@ def test_post_poll_alignment_uses_this_iterations_global_cancel_ids(
 
     # The ID has no active replica. The first pass consumes it before the
     # second pass, so even rank 0's local list cannot stand in for the vote.
-    _abort(engines[0], _request(17))
+    request = _request(17)
+    _admit(engines[0], request)
+    _abort(engines[0], request)
     for expected in (2, 1):
         group.run(prepare)
         for engine in engines:
@@ -4215,6 +4313,7 @@ def test_protected_tp_cancel_with_capacity_connector_never_enters_receive_admiss
         dist.mapping = Mapping(world_size=2, rank=rank, tp_size=2)
         engine.dist = dist
         engine.disagg._dist = dist
+        _admit(engine, request)
         tc = _require_v2_transceiver(engine)
         tc._dist, tc._mapping = dist, dist.mapping
         tc._gen_need_sync = True
@@ -4596,6 +4695,7 @@ def test_receive_peer_cancellation_preserves_the_winning_disposition(
         peer_first: Whether the peer wins before the worker accepts user cancellation.
     """
     request = _request(1)
+    _admit(executor, request)
     if context_first:
         _enable_context_first(executor, request)
     executor._fatal_error = None
@@ -4655,6 +4755,27 @@ def _gen_cancel_rank(
     return engine
 
 
+def test_zero_gen_peer_intent_reaches_its_local_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
+    requests = []
+    for engine in engines:
+        request = _request(8)
+        _enable_context_first(engine, request)
+        request.py_disaggregated_params.disagg_request_id = 0
+        request.py_disaggregated_params.ctx_request_id = 101
+        engine.active_requests = [request]
+        requests.append(request)
+
+    assert engines[0].disagg.cancel_gen_logically(requests[0]) is ReceiveCancellation.PENDING
+    for _ in range(3):
+        group.run(lambda rank: engines[rank].disagg.reap_gen_receives(0))
+
+    assert all(
+        req.py_kv_receive_cancel_outcome is ReceiveCancellation.CANCELLED for req in requests
+    )
+
+
 @pytest.mark.parametrize(
     ("peer_first_by_rank", "backend_failure"),
     [
@@ -4677,6 +4798,7 @@ def test_deferred_receive_reaps_prior_cancel_before_executor_abort(
     requests = []
     for rank, engine in enumerate(engines):
         request, next_request = _request(1), _request(2)
+        _admit(engine, request)
         _enable_context_first(engine, request)
         _enable_context_first(engine, next_request)
         engine.active_requests = [request, next_request]
@@ -4743,6 +4865,7 @@ def test_fp4_reaped_receive_keeps_first_outcome(
 ) -> None:
     """The FP4 owner must not need a live session to process a subsequent abort."""
     request, next_request = _request(1), _request(2)
+    _admit(executor, request)
     executor._fatal_error = None
     executor.enable_attention_dp = executor.disagg._enable_attention_dp = True
     executor.active_requests = [request, next_request]
@@ -4802,6 +4925,7 @@ def test_default_receive_traces_transport_cancel(
 ) -> None:
     """A default-profile peer cancel can fail the request after transport retirement."""
     req = _request(1)
+    _admit(executor, req)
     executor._fatal_error = None
     executor.active_requests = [req]
     owner = _require_v2_transceiver(executor)
@@ -4919,6 +5043,7 @@ def test_keyed_start_failure_without_session_on_one_rank_survives_queued_abort(
     engines = [_gen_cancel_rank(monkeypatch, group, rank) for rank in range(2)]
     requests, healthy = [_request(1) for _ in engines], [_request(2) for _ in engines]
     for engine, request, other in zip(engines, requests, healthy):
+        _admit(engine, request)
         _enable_context_first(engine, request)
         _receive_save_connector(engine, capacity_only=False)
         other.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -5218,6 +5343,7 @@ def test_shared_gen_cancellation_retires_each_candidates_fence(
 ) -> None:
     """Parent cancellation can finish logically while a child's local KV is still busy."""
     parent, child = _context_first_sampling_candidates(executor)
+    _admit(executor, parent)
     healthy = _request(13)
     healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor.active_requests = [parent, child, healthy]
@@ -5483,6 +5609,8 @@ def test_gen_failure_stops_unpublished_sampling_sibling(
 
     for rank, engine in enumerate(engines):
         parent, child = _context_first_sampling_candidates(engine)
+        if late_abort:
+            _admit(engine, parent)
         healthy = _request(99)
         _enable_context_first(engine, healthy)
         engine.active_requests = [parent, child, healthy]

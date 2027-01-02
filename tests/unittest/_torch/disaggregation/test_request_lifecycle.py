@@ -21,6 +21,11 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
     PyExecutorRequestRegistry,
 )
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
@@ -67,6 +72,12 @@ def _executor() -> tuple[PyExecutor, _ExecutorMocks]:
     executor._pending_recompute_pause_ids = set()
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
+    executor._cp_retired_request_ids = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
+    executor.executor_request_queue = Mock(spec=["release_request_id"])
     executor._prefetched_request_ids = set()
     executor.inflight_req_ids = ReqIdsSet()
     executor.sampler = mocks.sampler
@@ -75,7 +86,7 @@ def _executor() -> tuple[PyExecutor, _ExecutorMocks]:
     executor.draft_model_engine = None
     executor._release_multimodal_resources = mocks.release_multimodal_resources
     executor.gather_all_responses = False
-    executor.dist = SimpleNamespace(rank=0)
+    executor.dist = SimpleNamespace(rank=0, pp_size=1, cp_size=1, world_size=1)
     executor._response_channel = ResponseChannel()
     executor.active_requests = []
     executor.canceled_req_ids = []
@@ -87,6 +98,19 @@ def _request() -> LlmRequest:
     return executor_request_to_llm_request(
         1, trtllm.Request(input_token_ids=[1, 2], max_tokens=8), [], False
     )
+
+
+def _reserve_route_id(executor: PyExecutor, request_id: int) -> None:
+    """Use the real admission reservation before testing route retirement."""
+    queue = ExecutorRequestQueue(executor.dist, 8, False, 0.0)
+    assert (
+        queue.enqueue_request(
+            trtllm.Request(input_token_ids=[1, 2], max_tokens=8, disagg_request_id=request_id)
+        )
+        == request_id
+    )
+    assert queue.request_queue.get_nowait().id == request_id
+    executor.executor_request_queue = queue
 
 
 @pytest.mark.parametrize("first_owner", ["connector", "transceiver"])
@@ -345,6 +369,7 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
             rank=rank,
             pp_rank=rank,
             pp_size=2,
+            world_size=2,
             is_first_pp_rank=rank == 0,
             is_last_pp_rank=rank == 1,
             prev_pp_rank=1 - rank,
@@ -358,6 +383,8 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
     handlers = []
     for rank, ((executor, mocks), request) in enumerate(zip(ranks, requests)):
         executor.dist = dist(rank)
+        if rank == 0:
+            _reserve_route_id(executor, request.py_request_id)
         handler = DisaggPPTerminationHandler(executor.dist, executor._on_disagg_pp_termination)
         handlers.append(handler)
         executor._disagg_pp_termination_handler = handler
@@ -390,6 +417,15 @@ def test_pp_ring_releases_a_delayed_owner_without_another_consensus() -> None:
     root_mocks.enqueue_responses.assert_called_once_with([(requests[0].py_request_id, response)])
 
     assert len(sends) == 4
+    assert requests[0].py_request_id in root._response_channel.result_wait_queues
+    executors = [pair[0] for pair in ranks]
+    releases_by_rank = [list(executor._pending_request_id_releases) for executor in executors]
+    assert releases_by_rank == [[(request.py_request_id, None)] for request in requests]
+    for executor in executors:
+        executor.dist.allgather = Mock(return_value=releases_by_rank)
+        executor._handle_special_queue_items(
+            [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
+        )
     assert requests[0].py_request_id not in root._response_channel.result_wait_queues
     for (executor, mocks), request, handler in zip(ranks, requests, handlers):
         mocks.resource_manager.free_resources.assert_called_once_with(request)
@@ -404,10 +440,13 @@ def test_failed_preemption_victim_terminates_after_connector_save(attention_dp: 
     """A failed victim must retain terminal intent until response publication."""
     executor, mocks = _executor()
     executor.enable_attention_dp = attention_dp
-    executor.dist = SimpleNamespace(rank=0, world_size=2 if attention_dp else 1)
+    executor.dist = SimpleNamespace(
+        rank=0, pp_size=1, cp_size=1, world_size=2 if attention_dp else 1
+    )
     executor._kv_connector_failed = False
     request = _request()
     request_id = request.py_request_id
+    _reserve_route_id(executor, request_id)
     executor.active_requests = [request]
     executor._fatal_error = None
     executor._wait_for_model_engine_input_copy = Mock()

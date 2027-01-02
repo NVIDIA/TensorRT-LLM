@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
@@ -148,7 +149,6 @@ def test_draft_manager_with_a_different_domain_count_gets_a_valid_domain(
 
 def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
     """Single-domain V2 never materializes request.input_token_ids; multi-domain uses int32 array."""
-    import types
     from unittest.mock import patch
 
     import numpy as np
@@ -184,15 +184,12 @@ def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
                 picked.append(input_tokens)
                 return 1 if num_domains > 1 else None
 
-        stub = types.SimpleNamespace(
-            enable_attention_dp=False,
+        stub = make_partial_executor(
             adp_router=SimpleNamespace(exclude_retiring_requests=False),
             max_num_active_requests=1,
-            canceled_req_ids=[],
             enable_iter_perf_stats=False,
             num_fetch_requests=0,
-            dist=SimpleNamespace(cp_config={}, cp_rank=0, cp_size=1, rank=0),
-            kv_cache_transceiver=None,
+            dist=SimpleNamespace(cp_config={}, cp_rank=0, cp_size=1, rank=0, world_size=1),
             _should_exclude_last_generation_logits=lambda: False,
             _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
             _kv_cache_capacity={},
@@ -201,7 +198,6 @@ def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
             kv_cache_manager=_Mgr(),
             _num_embeddings=1024,
         )
-        stub._cancel_queued_context_requests = lambda _wq: None
         stub._cancel_queued_requests = lambda _wq: None
         stub._fetch_and_enqueue_requests = lambda _wq, _live, **kw: None
         stub._pop_from_waiting_queue = lambda _wq, _active, _states: ([item], {})

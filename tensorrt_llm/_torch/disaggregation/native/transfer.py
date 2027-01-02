@@ -27,7 +27,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -73,6 +73,7 @@ from tensorrt_llm._torch.disaggregation.base.transfer import (
     TxSessionBase,
     WaitResult,
     get_wire_request_id,
+    uses_local_zero_gen_id,
 )
 from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     QuiescenceFatalEvent,
@@ -617,6 +618,13 @@ class AgentResult(Enum):
 # KV_AGENT_RESULT is [type, frame]; the frame is one binary struct carrying instance_rank,
 # unique_rid, slice_id, is_last, status and transfer_size.
 _KV_RESULT_FRAME = struct.Struct("<qqq?Bq")
+_MAX_KV_RESULT_RID = (1 << 63) - 1
+
+
+def _valid_kv_result_rid(rid: object) -> bool:
+    return type(rid) is int and 0 <= rid <= _MAX_KV_RESULT_RID
+
+
 # Per-writer KV result report token length.
 _KV_RESULT_REPORT_TOKEN_BYTES = 16
 _AGENT_RESULT_CODE = {
@@ -818,6 +826,7 @@ class SendTaskBase(_LogicalTask):
         self._exception: Optional[Exception] = None
         self.lock = threading.Lock()
         self._params = params
+        self._id_allocated_locally = False
         self._unique_rid: Optional[int] = params.disagg_request_id
         self._perf_timer = PerfTimer() if perf_log_manager.enabled else None
         self._physical_owner = SendOperationOwner()
@@ -1462,7 +1471,10 @@ class Sender(SenderBase):
                 event,
                 side="ctx",
                 request_id=write_meta.unique_rid,
-                request_id_scope=disagg_diagnostics.get_request_id_scope(write_meta.task._params),
+                request_id_scope=disagg_diagnostics.get_request_id_scope(
+                    write_meta.task._params,
+                    id_allocated_locally=getattr(write_meta.task, "_id_allocated_locally", False),
+                ),
                 rank_info=self._registrar.self_rank_info,
                 slice_id=write_meta.slice_id,
                 peer_rank=write_meta.peer_rank,
@@ -3610,7 +3622,10 @@ class Sender(SenderBase):
                     side="ctx",
                     request_id=info.unique_rid,
                     request_id_scope=(
-                        disagg_diagnostics.get_request_id_scope(session._base_args.params)
+                        disagg_diagnostics.get_request_id_scope(
+                            session._base_args.params,
+                            id_allocated_locally=getattr(session, "_id_allocated_locally", False),
+                        )
                         if session is not None
                         else "unknown"
                     ),
@@ -4016,8 +4031,10 @@ class TxSession(TxSessionBase):
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         prompt_embeds_digest: Optional[bytes],
+        id_allocated_locally: bool = False,
     ):
         super().__init__(sender, SessionArgsBase(params, prompt_len=prompt_len))
+        self._id_allocated_locally = id_allocated_locally
         self._timeout_s = timeout_s
         self._overall_timeout_s = overall_timeout_s
         # Compared with every generation_first REQUEST_DATA before any write to it.
@@ -4187,7 +4204,10 @@ class TxSession(TxSessionBase):
                 event,
                 side="ctx",
                 request_id=self.disagg_request_id,
-                request_id_scope=disagg_diagnostics.get_request_id_scope(self._base_args.params),
+                request_id_scope=disagg_diagnostics.get_request_id_scope(
+                    self._base_args.params,
+                    id_allocated_locally=self._id_allocated_locally,
+                ),
                 local_request_id=self.request_id,
                 rank_info=self._sender._registrar.self_rank_info,
                 timeout_owner="native_tx_session",
@@ -4220,6 +4240,7 @@ class TxSession(TxSessionBase):
                 slice_id,
                 prompt_len=self._base_args.prompt_len,
             )
+            task._id_allocated_locally = self._id_allocated_locally
             task._unique_rid = self.disagg_request_id
             task._enforce_physical_ownership = self._enforce_physical_ownership
             task.bind_logical_outcomes(self._logical_outcomes)
@@ -5106,10 +5127,17 @@ class Receiver(ReceiverBase):
             release_admission = self._acquire_ownership_admission()
         pre_cancel = False
         cancelled_by_peer = False
+        rid = rx_session.disagg_request_id
         try:
             with self._sessions_lock:
                 if self._shutdown:
                     raise RuntimeError("cannot create an RxSession after Receiver shutdown")
+                if not _valid_kv_result_rid(rid):
+                    raise ReceiveAdmissionFenced(
+                        "receive session ID must be a non-negative signed 64-bit integer"
+                    )
+                if self._resolve_session_entry(rid, self._sessions.get(rid)) is not None:
+                    raise ReceiveAdmissionFenced(f"receive session {rid} is already registered")
                 sender = self._live_recovery_sender()
                 with sender._admission_lock if sender is not None else nullcontext():
                     if sender is not None and (sender._agent_failed or sender._shutdown_requested):
@@ -5117,12 +5145,12 @@ class Receiver(ReceiverBase):
                             "NIXL receive admission is closed during agent recovery"
                         )
                     if getattr(rx_session, "_enforce_physical_ownership", False):
-                        self._sessions[rx_session.disagg_request_id] = rx_session
+                        self._sessions[rid] = rx_session
                     else:
-                        self._sessions[rx_session.disagg_request_id] = weakref.ref(rx_session)
-                if rx_session.disagg_request_id in self._pre_cancelled_rids:
+                        self._sessions[rid] = weakref.ref(rx_session)
+                if rid in self._pre_cancelled_rids:
                     pre_cancel = True
-                    cancelled_by_peer = self._pre_cancelled_rids.pop(rx_session.disagg_request_id)
+                    cancelled_by_peer = self._pre_cancelled_rids.pop(rid)
         finally:
             if release_admission is not None:
                 release_admission()
@@ -5981,13 +6009,12 @@ class RxSession(RxSessionBase):
                 self._aux_physical_owner.cancel_unpublished()
             if self._retirement is not None:
                 self._retirement.close()
-            with self._receiver._sessions_lock:
-                session_entry = self._receiver._sessions.get(self.disagg_request_id)
-                if (
-                    self._receiver._resolve_session_entry(self.disagg_request_id, session_entry)
-                    is self
-                ):
-                    self._receiver._sessions.pop(self.disagg_request_id, None)
+            rid = self.disagg_request_id
+            if _valid_kv_result_rid(rid):
+                with self._receiver._sessions_lock:
+                    session_entry = self._receiver._sessions.get(rid)
+                    if self._receiver._resolve_session_entry(rid, session_entry) is self:
+                        self._receiver._sessions.pop(rid, None)
             if self._aux_buffer is not None and self.aux_slot is not None:
                 self._aux_buffer.free_slot(self.aux_slot)
                 self.aux_slot = None
@@ -7271,6 +7298,7 @@ class TransferWorker:
                 if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
                 else None
             ),
+            id_allocated_locally=getattr(request, "py_disagg_id_allocated_locally", False),
         )
 
     def create_receive_retirement(self, request_id: int) -> RetirementDeadline:
@@ -7317,6 +7345,9 @@ class TransferWorker:
     def create_rx_session(self, request: LlmRequest) -> RxSession:
         params = request.py_disaggregated_params
         assert params is not None
+        if uses_local_zero_gen_id(request):
+            # The receiver uses the CTX source ID, which remains process-scoped.
+            params = replace(params, disagg_request_id=None)
         return RxSession(
             request_id=request.py_request_id,
             params=params,

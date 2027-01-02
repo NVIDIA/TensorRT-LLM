@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from tensorrt_llm._torch.pyexecutor import request_delivery
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import RankZeroIOGate, ResponseChannel
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi.llm_args import ExecutorRuntimeConfig, TorchLlmArgs
 
 pytestmark = pytest.mark.cpu_only
@@ -61,6 +62,7 @@ def test_stage_without_intake_and_flush_on_idle() -> None:
     executor = object.__new__(PyExecutor)
     executor._stage_responses_enabled = True
     executor._response_channel = ResponseChannel()
+    executor._staged_request_id_releases = []
     executor.active_requests = [object()]
     executor._start_response_staging_iteration()
     assert executor._stage_responses and not executor.client_io_during_gpu_wait
@@ -73,7 +75,9 @@ def test_stage_without_intake_and_flush_on_idle() -> None:
     assert not executor._staged_responses
 
 
-@pytest.mark.parametrize("reason", ["cancel", "transfer_cancel", "shutdown", "loop_exit"])
+@pytest.mark.parametrize(
+    "reason", ["cancel", "client_cancel", "transfer_cancel", "shutdown", "loop_exit"]
+)
 def test_gate_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
     executor = object.__new__(PyExecutor)
     executor.active_requests = [object()]
@@ -83,6 +87,7 @@ def test_gate_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch, reason: str) ->
     executor.executor_request_queue = SimpleNamespace(
         enqueue_cancel_request=cancelled.append,
         enqueue_context_transfer_cancel=cancelled.append,
+        can_enqueue_cancellation=lambda: True,
     )
     gate = executor._r0_io_gate = RankZeroIOGate(30)
     monkeypatch.setattr(request_delivery, "time", SimpleNamespace(monotonic=lambda: 0.0))
@@ -125,6 +130,20 @@ def test_gate_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch, reason: str) ->
             elif reason == "transfer_cancel":
                 executor._cancel_context_transfer(42)
                 assert cancelled == [42]
+            elif reason == "client_cancel":
+                worker = BaseWorker()
+                worker.engine = executor
+                try:
+                    worker._client_id_to_request_id[42] = 101
+                    executor.executor_request_queue.enqueue_cancel_request = (
+                        lambda request_id, *, expected_client_id: cancelled.append(
+                            (request_id, expected_client_id)
+                        )
+                    )
+                    worker.abort_request(42)
+                    assert cancelled == [(101, 42)]
+                finally:
+                    worker.engine = None
             else:
                 executor.cancel_request(42)
                 assert cancelled == [42]

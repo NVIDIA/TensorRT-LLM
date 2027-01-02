@@ -117,6 +117,8 @@ def _idle_executor(monkeypatch, calls: list) -> PyExecutor:
         monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
     executor = object.__new__(PyExecutor)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.model_engine = None
     executor.dense_dwdp_manager = None
     verify_instance(

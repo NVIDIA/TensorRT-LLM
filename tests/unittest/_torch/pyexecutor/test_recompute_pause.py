@@ -12,10 +12,12 @@ from _torch.pyexecutor.executor_test_utils import make_partial_executor
 from _torch.pyexecutor.multimodal_utils import make_mm_request
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import NoopDisaggCoordinator
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.py_executor import _UNBOUNDED_PAUSE_MAX_INPUT_LEN, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import ReqIdsSet
 
 
@@ -24,12 +26,20 @@ class _StubRequest:
         self.request_id = request_id
         self.py_request_id = request_id
         self.is_dummy_request = False
+        self.is_attention_dp_dummy = False
+        self.is_cuda_graph_dummy = False
         self.is_finished = False
+        self.is_child = False
+        self.py_request_id_release_notified = False
         self.py_request_termination_requested = False
         self.py_request_terminated = False
         self.py_request_resources_released = False
         self.py_request_pp_termination_agreed = False
         self.reset_for_recompute = Mock()
+
+    @property
+    def is_dummy(self) -> bool:
+        return self.is_attention_dp_dummy or self.is_cuda_graph_dummy or self.is_dummy_request
 
 
 def _make_executor(handler: Mock | None) -> PyExecutor:
@@ -48,8 +58,11 @@ def _make_executor(handler: Mock | None) -> PyExecutor:
     executor._prefetched_request_ids = set()
     executor._disagg_coordinator = NoopDisaggCoordinator()
     executor.gather_all_responses = False
-    executor.dist = types.SimpleNamespace(rank=0)
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
+    executor.dist = types.SimpleNamespace(rank=0, cp_size=1, pp_size=1, world_size=1)
     executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = Mock()
     executor.active_requests = []
     return executor
 
@@ -147,7 +160,15 @@ def test_terminal_request_does_not_recompute_after_pp_consensus() -> None:
     request = _StubRequest()
     request.is_finished = True
     executor.active_requests = [request]
-    executor._response_channel.result_wait_queues[request.py_request_id] = Mock()
+    queue = ExecutorRequestQueue(executor.dist, 8, False, 0)
+    native = Request(
+        input_token_ids=[1],
+        max_tokens=1,
+        sampling_config=SamplingConfig(),
+        disagg_request_id=request.py_request_id,
+    )
+    assert queue.enqueue_request(native, waiter=(executor._response_channel, Mock())) == 7
+    executor.executor_request_queue = queue
     executor._pending_recompute_pause_ids.add(request.py_request_id)
     executor.inflight_req_ids.insert(request.py_request_id)
 
@@ -159,6 +180,7 @@ def test_terminal_request_does_not_recompute_after_pp_consensus() -> None:
     assert request.py_request_id not in executor._pending_recompute_pause_ids
     assert request.py_request_id not in executor.inflight_req_ids
     assert request.py_request_id not in executor._response_channel.result_wait_queues
+    assert queue.enqueue_request(native) == request.py_request_id
 
 
 @pytest.mark.cpu_only

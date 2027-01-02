@@ -22,6 +22,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 from test_context_first_profile import _rank_info
+from test_request_id import _make_queue
 from test_transfer_ownership_regressions import (
     _make_owned_receiver,
     _make_owned_sender,
@@ -30,6 +31,7 @@ from test_transfer_ownership_regressions import (
 )
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
+from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.lifecycle.retirement import RetirementWatchdog
 from tensorrt_llm._torch.disaggregation.native.extent import (
@@ -40,7 +42,13 @@ from tensorrt_llm._torch.disaggregation.native.extent import (
 )
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    SamplingConfig,
+    executor_request_to_llm_request,
+)
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.bindings.executor import Request, RequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
@@ -160,7 +168,7 @@ _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
 
 def _native_pair(
-    monkeypatch: pytest.MonkeyPatch, *, completes: bool
+    monkeypatch: pytest.MonkeyPatch, *, completes: bool, tx_request=None
 ) -> tuple[
     transfer_mod.TransferWorker,
     transfer_mod.TxSession,
@@ -171,7 +179,7 @@ def _native_pair(
     Mock,
 ]:
     worker = _worker()
-    tx = worker.create_tx_session(_request())
+    tx = worker.create_tx_session(_request() if tx_request is None else tx_request)
     rx = worker.create_rx_session(_request())
     tx.send(_sole_piece(tokens=16))
     send_task = tx.kv_tasks[0]
@@ -212,6 +220,50 @@ def _native_pair(
         kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     return worker, tx, rx, meta, request, status, dealer
+
+
+@pytest.mark.parametrize(("supplied_id", "expected_scope"), [(0, "process"), (401, "run")])
+def test_queue_admission_reaches_native_sender_scope(
+    monkeypatch: pytest.MonkeyPatch, supplied_id: int, expected_scope: str
+) -> None:
+    queue = _make_queue(max_batch_size=401)
+    params = DisaggregatedParams(
+        request_type="context_only",
+        disagg_request_id=supplied_id,
+        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+        ctx_info_endpoint="ctx-info",
+    )
+    native = Request(
+        input_token_ids=[1] * 16,
+        max_tokens=1,
+        sampling_config=SamplingConfig(),
+        type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        disagg_request_id=supplied_id,
+    )
+    admitted_id = queue.enqueue_request(
+        ExecutorRequest(native, PythonRequestInputs(disaggregated_params=params))
+    )
+    item = queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids or [], False
+    )
+    assert admitted_id == request.py_request_id == 401
+    worker, tx, rx, meta, _, _, _ = _native_pair(monkeypatch, completes=True, tx_request=request)
+    assert tx.disagg_request_id == meta.unique_rid == admitted_id
+
+    emitted = Mock()
+    monkeypatch.setattr(disagg_diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    monkeypatch.setattr(disagg_diagnostics, "emit_event", emitted)
+    worker._sender._deliver_kv_to_agent(meta)
+    completed = [
+        call.kwargs for call in emitted.call_args_list if call.args == ("ctx_backend_complete",)
+    ]
+    assert len(completed) == 1
+    assert completed[0]["request_id"] == admitted_id
+    assert completed[0]["request_id_scope"] == expected_scope
+    assert tx.close()
+    assert rx.close()
+    assert not worker._retirement_watchdog._owners
 
 
 def test_context_first_completes_after_kv_without_auxiliary_transfer(

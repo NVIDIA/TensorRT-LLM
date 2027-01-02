@@ -48,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor import py_executor as executor_module
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter, RankState
 
 pytestmark = pytest.mark.cpu_only
@@ -202,6 +203,10 @@ def _make_executor(group, rank, *, active_requests, coordinator=None, runner=Non
     ex._packed_sync_enabled = True
     ex._prefetched_rank_states = None
     ex._packed_can_queue = None
+    ex._pending_request_id_releases = []
+    ex._cp_ready_request_id_releases = []
+    ex._overlap_request_id_holds = {}
+    ex._overlap_deferred_request_id_releases = {}
     coordinator = coordinator or _Coordinator()
     coordinator.bind(ex)
     ex._disagg_coordinator = coordinator
@@ -270,6 +275,24 @@ def test_loop_head_steady_state_is_one_gather_and_stashes_rank_states():
         assert [s.num_active_requests for s in states] == [2, 1]
         assert [s.num_active_tokens for s in states] == [8, 10]
         assert all(isinstance(s, RankState) for s in states)
+
+
+def test_loop_head_held_lane_shares_retiring_work_without_retirement_vote():
+    group = _FakeGroup(2)
+    executors = [_make_executor(group, rank, active_requests=[]) for rank in range(2)]
+    batch = ScheduledRequests()
+    batch.append_generation_request(_req(42))
+    executors[1]._hold_overlap_request_ids(batch)
+
+    _run_loop_head(group, executors)
+
+    for rank, engine in enumerate(executors):
+        assert group.ops[rank] == ["allgather_ints"]
+        retiring_work = [state.num_retiring_requests for state in engine._prefetched_rank_states]
+        assert retiring_work == [0, 1]
+        assert all(
+            state.num_pending_request_id_releases == 0 for state in engine._prefetched_rank_states
+        )
 
 
 def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():

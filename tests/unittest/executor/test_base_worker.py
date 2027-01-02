@@ -1443,6 +1443,35 @@ def multimodal_enqueue_case(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("supplied_id", [-7, -1, False, True, "12", 1.5])
+def test_enqueue_rejects_disagg_id_before_native_conversion(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+    supplied_id: object,
+) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, request, queue = multimodal_enqueue_case
+    worker.engine.kv_cache_transceiver = None
+    request.disaggregated_params = DisaggregatedParams(
+        request_type="context_and_generation", disagg_request_id=supplied_id)
+
+    with patch(
+            "tensorrt_llm.executor.base_worker.tllm.Request") as native_request:
+        with pytest.raises(
+                RequestError,
+                match="disagg_request_id must be a non-negative integer"):
+            worker._enqueue_request(request)
+    native_request.assert_not_called()
+    assert queue.request_queue.empty()
+    assert queue._inflight_request_ids == set()
+
+    request.disaggregated_params.disagg_request_id = 17
+    assert worker._enqueue_request(request) == 17
+    assert queue.request_queue.get_nowait().id == 17
+
+
+@pytest.mark.cpu_only
 def test_enqueue_transfers_media_ownership(
     multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
                                    ExecutorRequestQueue],
@@ -2354,3 +2383,37 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
     assert gen_item.request.context_phase_params is not None
     assert gen_item.request.context_phase_params.req_id == 7
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("disagg_id", "num_sequences", "source_id"),
+    [(0, 1, 101), (None, 1, 101), (0, 2, 0)],
+    ids=["zero_single", "unset_single", "zero_family"],
+)
+def test_generation_phase_source_uses_ctx_for_single_zero(
+        disagg_id: int | None, num_sequences: int, source_id: int) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=object())
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=disagg_id,
+        ctx_request_id=101,
+        schedule_style=base_worker.DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    request = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4,
+                                       end_id=2,
+                                       n=num_sequences,
+                                       top_k=2),
+        disaggregated_params=params,
+    )
+
+    assert worker.submit(request) is not None
+    item = queue.request_queue.get_nowait()
+    assert item.request.context_phase_params.req_id == source_id
+    assert item.request.disagg_request_id == disagg_id
+    assert params.disagg_request_id == disagg_id
+    assert len(item.child_req_ids or ()) == num_sequences - 1

@@ -168,7 +168,7 @@ def test_request_helper_preserves_rank_info_without_inventing_fields(
     ("disagg_id", "ctx_id", "expected_id", "expected_scope"),
     [
         (99, 7, 99, "run"),
-        (0, 7, 0, "run"),
+        (0, 7, 7, "process"),
         (None, 7, 7, "process"),
         (None, 0, 0, "process"),
         (None, None, 41, "process"),
@@ -187,6 +187,8 @@ def test_request_identity_matches_transport_without_promoting_local_ids(
     request = SimpleNamespace(
         request_id=41,
         py_request_id=41,
+        is_generation_only_request=True,
+        py_sequence_group=SimpleNamespace(size=1),
         py_disaggregated_params=SimpleNamespace(disagg_request_id=disagg_id, ctx_request_id=ctx_id),
     )
 

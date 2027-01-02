@@ -179,7 +179,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     ctx_request_id: Optional[int] = None
     encoded_opaque_state: Optional[str] = Field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
-    disagg_request_id: Optional[int] = None
+    disagg_request_id: Optional[int] = Field(default=None, ge=0, strict=True)
     context_cancellation_token: Optional[str] = Field(
         default=None,
         repr=False,

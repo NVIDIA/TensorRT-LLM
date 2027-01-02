@@ -60,11 +60,18 @@ Each locally tracked transfer uses `kv.*` fields: `kv.request_id`, `kv.transfer_
 `request`, `transfer`, and `status` numeric domains: identical numbers in
 different domains do not imply the same observation.
 
-`kv.transfer_id` is the disaggregated request ID when present, otherwise the
-peer context request ID, otherwise the local request ID. Zero is valid.
-`kv.request_id_scope` is `run` for an explicit disaggregated ID and `process`
-for either fallback. Only join events across workers when they belong to
-the same run and use a run-scoped ID. Python V2 also reports the local
+`kv.transfer_id` is the positive caller-supplied disaggregated request ID when
+present, otherwise the peer context request ID, otherwise the local request ID.
+For a direct single-sequence GEN receive with explicit zero and a context source,
+the native receive and trace use that context source; zero remains on the original
+request for admission. Other zero-ID paths retain their own native session key.
+`kv.request_id_scope` is `run` for a positive caller-supplied disaggregated ID,
+including one equal to `ctx_request_id`, and `process` for zero, unset, or an ID
+allocated by the local executor for a CTX send. The latter stays process-scoped
+even though the send task uses its allocated number as `disagg_request_id`.
+Only join events across workers when they belong to the same run and use a
+run-scoped ID; equal process-scoped numbers from different workers can name
+different transfers. Python V2 also reports the local
 instance UUID in `kv.instance`. The C++ binding does not expose this UUID.
 
 The default `status_request_id` returns `req.request_id`, which the C++
