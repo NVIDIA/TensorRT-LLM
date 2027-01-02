@@ -1006,6 +1006,76 @@ TEST(KvCacheManagerV2ColdPageTest, DiscardSleepRestoresFullHotAndColdTiers)
     }
 }
 
+TEST(KvCacheManagerV2ColdPageTest, ResidentOwnersRejectHiddenCachesAndExtraReferences)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    auto manager = std::make_shared<KvCacheManager>(makeConfig());
+    auto const apiLock = manager->lockExclusive();
+    EXPECT_NO_THROW(manager->validateResidentOwners({}));
+
+    auto padding = manager->createKvCache({}, {}, RequestIdType{1});
+    auto closePadding = FuncGuard([&]() { padding->close(); });
+    manager->markStatsExcluded(padding->id);
+    ASSERT_TRUE(padding->resume(reinterpret_cast<CUstream>(stream)));
+    EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+    padding->stopCommitting();
+    ASSERT_TRUE(padding->resize(4, 0));
+    EXPECT_NO_THROW(manager->validateResidentOwners({padding}));
+    EXPECT_THROW(manager->validateResidentOwners({padding, padding}), TllmException);
+    {
+        // No allocation changes: the native registry alone exposes the additional cache.
+        auto hidden = manager->createKvCache({}, {}, RequestIdType{2});
+        auto closeHidden = FuncGuard([&]() { hidden->close(); });
+        EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+    }
+    {
+        auto const& entry = padding->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][LifeCycleId{0}];
+        // Hold only one extra reference at a time to exercise each ownership check.
+        auto page = blockPageGetPage(entry);
+        EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+        auto holder = page->hold();
+        page.reset();
+        EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+        auto lock = holder->uniqLock.lock();
+        ASSERT_TRUE(lock);
+        holder.reset();
+        EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+    }
+    EXPECT_NO_THROW(manager->validateResidentOwners({padding}));
+    {
+        auto& storage = manager->storage();
+        auto slots = storage.newSlots(kHotLevel, TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, 1));
+        EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+        storage.releaseSlot(LifeCycleId{0}, kHotLevel, std::move(slots[LifeCycleId{0}].front()));
+    }
+    EXPECT_NO_THROW(manager->validateResidentOwners({padding}));
+    {
+        auto source = manager->createKvCache({}, {}, RequestIdType{3});
+        auto closeSource = FuncGuard([&]() { source->close(); });
+        ASSERT_TRUE(source->resume(reinterpret_cast<CUstream>(stream)));
+        ASSERT_TRUE(source->resize(4));
+        std::vector<TokenIdExt> tokens(4, TokenIdExt{TokenId{1}});
+        source->commit(TokenSpan{tokens.data(), 4});
+    }
+    EXPECT_THROW(manager->validateResidentOwners({padding}), TllmException);
+}
+
+TEST(KvCacheManagerV2ColdPageTest, ResidentOwnersRejectUnsupportedStorageEvenWithoutCaches)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    auto sparse = makeSparseTieredConfig();
+    sparse.hostSparsePoolQuota = size_t{64} << 20;
+    for (auto config : {std::move(sparse), test::makeHybridTieredConfig()})
+    {
+        config.cacheTiers.resize(1);
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        EXPECT_THROW(manager->validateResidentOwners({}), TllmException);
+    }
+}
+
 TEST(KvCacheManagerV2ColdPageTest, SleepPreflightCountsOnlyExclusiveRetirements)
 {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);

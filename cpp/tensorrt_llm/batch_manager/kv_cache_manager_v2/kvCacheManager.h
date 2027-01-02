@@ -181,6 +181,10 @@ public:
     //! Check capacity after the specified internal caches retire, without changing cache state.
     void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
 
+    //! Match native caches, page references and occupied slots to the engine's validated cache set.
+    //! The caller must park the executor, drain copies and verify the active internal caches first.
+    void validateResidentOwners(std::vector<std::shared_ptr<KvCache>> const& expected) const;
+
     //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
     [[nodiscard]] bool isMemoryReady() const;
 

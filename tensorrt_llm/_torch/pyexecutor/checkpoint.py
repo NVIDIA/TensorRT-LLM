@@ -834,6 +834,8 @@ class NativeCheckpoint:
             kv_inventory["resident_kv"] = _resident_tp1_kv_inventory(
                 manager, runner.retiring_padding_ids(engine.resource_manager, manager)
             )
+            # A native cache or page holder can outlive its entry in the engine.
+            manager.impl.validate_resident_owners(list(manager.kv_cache_map.values()))
         owners = []
         for request_id, cache in sorted(manager.kv_cache_map.items()):
             if not manager.impl.is_stats_excluded(request_id):
