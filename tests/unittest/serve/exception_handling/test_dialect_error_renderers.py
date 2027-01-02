@@ -22,7 +22,6 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from tensorrt_llm.serve._base.routing import make_router
-from tensorrt_llm.serve.disagg_auth import redact_validation_error
 from tensorrt_llm.serve.exception_handling.register import (
     ANTHROPIC,
     OPENAI,
@@ -33,6 +32,10 @@ from tensorrt_llm.serve.exception_handling.register import (
     install_exception_handlers,
     openai_validation_error_renderer,
     route_dialect,
+)
+from tensorrt_llm.serve.openai_protocol.common import (
+    summarize_validation_errors,
+    validation_error_envelope,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -134,18 +137,18 @@ def _routes(app):
 
 def test_validation_bodies_per_dialect():
     exc = _validation_error()
-    text = redact_validation_error(exc)
-    assert "'input'" not in text
+    message, param = summarize_validation_errors(exc.errors())
+    assert "'input'" not in message
     registry = default_error_renderers()
 
     openai = registry.render(OPENAI, None, exc)
     assert (openai.status_code, openai.body) == (
         400,
-        JSONResponse(content={"error": text}).body,
+        JSONResponse(content=validation_error_envelope(message, param)).body,
     ), f"openai validation body changed: {openai.body!r}"
 
     anthropic = registry.render(ANTHROPIC, None, exc)
-    expected = {"type": "error", "error": {"type": "invalid_request_error", "message": text}}
+    expected = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
     assert (anthropic.status_code, anthropic.body) == (400, JSONResponse(content=expected).body), (
         f"anthropic validation body changed: {anthropic.body!r}"
     )
@@ -171,17 +174,17 @@ def test_validation_bodies_per_dialect():
 
 def test_openai_validation_text_cap():
     exc = _validation_error()
-    text = redact_validation_error(exc)
+    message, param = summarize_validation_errors(exc.errors())
     uncapped = openai_validation_error_renderer(None)(None, exc)
-    assert uncapped.body == JSONResponse(content={"error": text}).body
+    assert uncapped.body == JSONResponse(content=validation_error_envelope(message, param)).body
 
     limit = 10
     capped = openai_validation_error_renderer(limit)(None, exc)
-    cut = text[:limit] + " ... [truncated %d bytes]" % (len(text) - limit)
-    assert capped.body == JSONResponse(content={"error": cut}).body
+    cut = message[:limit] + " ... [truncated %d bytes]" % (len(message) - limit)
+    assert capped.body == JSONResponse(content=validation_error_envelope(cut, param)).body
     assert capped.status_code == 400
 
-    at_limit = openai_validation_error_renderer(len(text))(None, exc)
+    at_limit = openai_validation_error_renderer(len(message))(None, exc)
     assert at_limit.body == uncapped.body, "a text exactly at the limit is not cut"
 
 
