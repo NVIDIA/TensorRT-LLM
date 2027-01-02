@@ -777,6 +777,8 @@ class GuidedDecoder:
 
             matcher = self.grammar_matchers[slot]
             if matcher_init:
+                self.num_advanced_draft_tokens[slot] = 0
+                self.is_draft_terminated[slot] = False
                 with nvtx_range_debug("Guided.matcher_create"):
                     matcher = self.grammar_matcher_factory.create(
                         req.guided_decoding_params)
@@ -1228,6 +1230,8 @@ class GuidedDecoder:
             if not req.is_generation_only_first_iteration:
                 continue
             slot = req.seq_slot
+            self.num_advanced_draft_tokens[slot] = 0
+            self.is_draft_terminated[slot] = False
             try:
                 self.grammar_matchers[
                     slot] = self.grammar_matcher_factory.create(
@@ -1626,7 +1630,9 @@ class CapturableGuidedDecoder(GuidedDecoder):
             if draft_step == 0:
                 self.rollback_rejected_tokens()
             self.build()
-            if draft_step == self.max_num_draft_tokens - 1:
+            num_draft_tokens = getattr(self.requests, "max_num_draft_tokens",
+                                       self.max_num_draft_tokens)
+            if draft_step == num_draft_tokens - 1:
                 self.rollback_draft_tokens()
             # Overwrite num_bitmask_tokens since the request might not be updated on CUDA stream yet.
             self.copy_bitmask(num_bitmask_tokens=len(self.requests))

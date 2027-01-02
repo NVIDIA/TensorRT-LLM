@@ -1650,3 +1650,180 @@ def test_rank_split_fails_a_request_on_every_rank_when_the_ranks_built_different
         assert torch.equal(
             rows, reference[0][2][expected[reference[0][1].nonzero().flatten()].bool()]
         )
+
+
+def _unmasked_tokens(logits_row: torch.Tensor) -> set[int]:
+    return set(torch.nonzero(torch.isfinite(logits_row), as_tuple=False).flatten().tolist())
+
+
+def _capturable_req(
+    req_id: int,
+    slot: int,
+    pattern: str,
+    *,
+    is_gen: bool = False,
+    last_token: int | None = None,
+    draft_tokens: list[int] | None = None,
+):
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+    from tensorrt_llm.bindings.executor import SamplingConfig
+
+    req = LlmRequest(
+        request_id=req_id,
+        max_new_tokens=16,
+        input_tokens=[ord("x")],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        guided_decoding_params=_regex(pattern),
+    )
+    req.py_seq_slot = slot
+    req.py_draft_tokens = list(draft_tokens or [])
+    if is_gen:
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        if last_token is not None:
+            req.add_new_token(last_token, 0)
+    return req
+
+
+@needs_gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("isolate_guided_decoder")
+def test_capturable_execute_draft_batch_rolls_back_at_runtime_draft_len(backend: str) -> None:
+    """execute_draft_batch rolls back draft advances at runtime_draft_len - 1 when lower than max_num_draft_tokens."""
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+
+    decoder = CapturableGuidedDecoder(
+        _byte_vocab_config(backend),
+        max_num_sequences=4,
+        vocab_size_padded=_VOCAB,
+        max_num_draft_tokens=4,
+    )
+
+    ctx_batch = ScheduledRequests()
+    ctx_batch.context_requests_last_chunk = [_capturable_req(100, slot=0, pattern="abcde")]
+    decoder.add_batch(ctx_batch, runtime_draft_len=2)
+    ctx_logits = torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32)
+    decoder.execute(ctx_logits)
+    torch.cuda.synchronize()
+    assert _unmasked_tokens(ctx_logits[0]) == {ord("a")}
+    assert decoder.take_failed_requests(decoder.last_added_batch_id) == []
+
+    accepted = torch.tensor([1], dtype=torch.int32, device="cuda")
+    for step, tok, expected_char in ((0, ord("a"), "b"), (1, ord("b"), "c")):
+        draft_in = torch.tensor([tok], dtype=torch.int32, device="cuda")
+        decoder.add_draft_batch(draft_in, accepted, draft_step=step)
+        draft_logits = torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32)
+        decoder.execute_draft_batch(draft_logits, draft_step=step)
+        torch.cuda.synchronize()
+        assert _unmasked_tokens(draft_logits[0]) == {ord(expected_char)}
+
+    assert decoder.num_advanced_draft_tokens[0] == 0
+    assert decoder.is_draft_terminated[0] is False
+
+    gen_batch = ScheduledRequests()
+    gen_batch.generation_requests = [
+        _capturable_req(
+            100,
+            slot=0,
+            pattern="abcde",
+            is_gen=True,
+            last_token=ord("a"),
+            draft_tokens=[ord("b"), ord("c")],
+        )
+    ]
+    decoder.add_batch(gen_batch, runtime_draft_len=2)
+    gen_logits = torch.zeros((3, _VOCAB), device="cuda", dtype=torch.float32)
+    decoder.execute(gen_logits)
+    torch.cuda.synchronize()
+
+    assert decoder.take_failed_requests(decoder.last_added_batch_id) == []
+    assert _unmasked_tokens(gen_logits[0]) == {ord("b")}
+    assert _unmasked_tokens(gen_logits[1]) == {ord("c")}
+    assert _unmasked_tokens(gen_logits[2]) == {ord("d")}
+
+
+@needs_gpu
+@pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("isolate_guided_decoder")
+def test_capturable_draft_terminated_resets_across_steps_and_slot_reuse(backend: str) -> None:
+    """Draft termination resets at runtime_draft_len - 1 and when a slot is reused via _start_request."""
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+
+    decoder = CapturableGuidedDecoder(
+        _byte_vocab_config(backend),
+        max_num_sequences=4,
+        vocab_size_padded=_VOCAB,
+        max_num_draft_tokens=4,
+    )
+
+    ctx_batch = ScheduledRequests()
+    ctx_batch.context_requests_last_chunk = [_capturable_req(100, slot=0, pattern="ab")]
+    decoder.add_batch(ctx_batch, runtime_draft_len=1)
+    decoder.execute(torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32))
+    torch.cuda.synchronize()
+
+    decoder.add_draft_batch(
+        torch.tensor([ord("z")], dtype=torch.int32, device="cuda"),
+        torch.tensor([1], dtype=torch.int32, device="cuda"),
+        draft_step=0,
+    )
+    decoder.execute_draft_batch(
+        torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32), draft_step=0
+    )
+    torch.cuda.synchronize()
+    assert decoder.is_draft_terminated[0] is False
+
+    # Reusing slot 0 via matcher_init clears any stale draft state.
+    decoder.is_draft_terminated[0] = True
+    decoder.num_advanced_draft_tokens[0] = 2
+    batch2 = ScheduledRequests()
+    batch2.context_requests_last_chunk = [_capturable_req(101, slot=0, pattern="xy")]
+    decoder.add_batch(batch2, runtime_draft_len=1)
+    ctx_logits2 = torch.zeros((1, _VOCAB), device="cuda", dtype=torch.float32)
+    decoder.execute(ctx_logits2)
+    torch.cuda.synchronize()
+    assert decoder.is_draft_terminated[0] is False
+    assert decoder.num_advanced_draft_tokens[0] == 0
+    assert _unmasked_tokens(ctx_logits2[0]) == {ord("x")}
+
+    batch2_gen = ScheduledRequests()
+    batch2_gen.generation_requests = [
+        _capturable_req(
+            101, slot=0, pattern="xy", is_gen=True, last_token=ord("x"), draft_tokens=[ord("y")]
+        )
+    ]
+    decoder.add_batch(batch2_gen, runtime_draft_len=1)
+    gen_logits2 = torch.zeros((2, _VOCAB), device="cuda", dtype=torch.float32)
+    decoder.execute(gen_logits2)
+    torch.cuda.synchronize()
+    assert _unmasked_tokens(gen_logits2[0]) == {ord("y")}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_init_disagg_gen_requests_resets_draft_slot_state(backend: str) -> None:
+    """Disaggregated generation-only first iteration resets stale draft counters on slot reuse."""
+    from tensorrt_llm._torch.pyexecutor.grammar_matcher import XGrammarMatcherFactory
+
+    factory_cls = XGrammarMatcherFactory if backend == "xgrammar" else LLGuidanceMatcherFactory
+    decoder = object.__new__(GuidedDecoder)
+    decoder.grammar_matcher_factory = factory_cls(_byte_vocab_config(backend), _VOCAB)
+    decoder.grammar_matchers = [None] * 4
+    decoder.num_advanced_tokens = [0] * 4
+    decoder.num_advanced_draft_tokens = [3, 0, 0, 0]
+    decoder.is_draft_terminated = [True, False, False, False]
+
+    req = GuidedRequest(
+        request_id=200,
+        seq_slot=0,
+        guided_decoding_params=_regex("ab"),
+        new_token=ord("a"),
+        draft_tokens=[],
+        is_generation_only_first_iteration=True,
+    )
+    decoder._init_disagg_gen_requests(
+        GuidedRequests([req], num_contexts=0, num_generations=1, max_num_draft_tokens=1)
+    )
+    assert decoder.is_draft_terminated[0] is False
+    assert decoder.num_advanced_draft_tokens[0] == 0
+    assert decoder.grammar_matchers[0] is not None
