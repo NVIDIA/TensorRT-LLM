@@ -1,0 +1,2144 @@
+diff --git a/mooncake-store/include/config/bucket_backend_config.h b/mooncake-store/include/config/bucket_backend_config.h
+index 1007d59b..4e0a0a6d 100644
+--- a/mooncake-store/include/config/bucket_backend_config.h
++++ b/mooncake-store/include/config/bucket_backend_config.h
+@@ -71,4 +71,30 @@ struct BucketBackendConfig {
+     static BucketBackendConfig FromEnvironment();
+ };
+ 
++// Clamp the process-wide bucket caps (read from env) to one SSD owner's
++// reservation (FileStorageConfig::owner_reservation_bytes). With an eviction
++// policy, IsEnableOffloading() admits on the bucket cap alone and
++// PrepareEviction() enforces only the bucket caps, so without this clamp every
++// owner in a process/node inherits the full env cap regardless of its share.
++// Both caps end at most at the owner's bytes: the physical cap bounds the
++// bucket files that partly evicted buckets still hold, so the owners'
++// physical allowances together stay within the reservations (the node SSD
++// budget). Returns true when either cap changed. No-op for owner <= 0 or
++// policy NONE (NONE admits on FileStorageConfig::total_size_limit already).
++inline bool ClampBucketCapsToOwner(BucketBackendConfig& config,
++                                   int64_t owner_bytes) {
++    if (owner_bytes <= 0 ||
++        config.eviction_policy == BucketEvictionPolicy::NONE) {
++        return false;
++    }
++    bool changed = false;
++    for (int64_t* cap : {&config.max_total_size, &config.max_physical_bytes}) {
++        if (*cap <= 0 || *cap > owner_bytes) {
++            *cap = owner_bytes;
++            changed = true;
++        }
++    }
++    return changed;
++}
++
+ }  // namespace mooncake
+diff --git a/mooncake-store/include/offset_second_chance.h b/mooncake-store/include/offset_second_chance.h
+new file mode 100644
+index 00000000..b76529b4
+--- /dev/null
++++ b/mooncake-store/include/offset_second_chance.h
+@@ -0,0 +1,99 @@
++#pragma once
++
++// second-chance (CLOCK with a read window) eviction for the
++// offset_allocator SSD tier.
++//
++// Before: the offset backend evicts its FIFO head (oldest write) once the SSD
++// is full. The oldest data on disk are the first blocks of long, still-live
++// conversations, so one head eviction voids the whole prefix chain.
++// After: the backend asks the master to evict with the second-chance RPC.
++// The master keeps (refuses with OBJECT_HAS_LEASE) a key that was read
++// (get / exist / prefetch, i.e. DRAM *and* SSD hits; the backend only sees
++// SSD reads) within kReadWindowNs and has not already been kept for that
++// read. The backend re-queues a kept key at the FIFO tail (new seq, same
++// extent, no rewrite) and evicts the next candidate instead. Same bytes on
++// disk; only the eviction order changes.
++//
++// Termination: one reprieve per read stamp, so a key is kept again only if it
++// is read again; and the master forces an eviction after kMaxRefusalRun
++// consecutive refusals (all-hot fallback).
++//
++// Off by default: MOONCAKE_OFFSET_SECOND_CHANCE=1 in the SSD owner's
++// environment turns it on (read when each offset backend is constructed). The master
++// needs no flag: it protects only keys a client asks about through the
++// second-chance RPC; every other eviction (dangling-replica heal, bucket and
++// file backends) keeps the old unconditional RPC.
++
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <strings.h>
++
++namespace mooncake::second_chance {
++
++// A read within this window protects a key from one eviction (fixed).
++inline constexpr int64_t kReadWindowNs =
++    std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::seconds(1200))
++        .count();
++
++// Consecutive master refusals after which the next candidate is evicted
++// anyway (~40 GB of 5 MB blocks).
++inline constexpr uint32_t kMaxRefusalRun = 8192;
++
++// Re-queue rounds the backend runs per offloaded key before it gives up for
++// that key (each round scans up to max_evict_per_offload candidates).
++inline constexpr int kMaxRequeueRounds = 8;
++
++inline constexpr const char* kEnvName = "MOONCAKE_OFFSET_SECOND_CHANCE";
++
++// Default OFF; "1", "true", "on", "yes" turn it on.
++inline bool EnabledFromValue(const char* v) {
++    if (v == nullptr || v[0] == '\0') return false;
++    return std::strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
++           strcasecmp(v, "on") == 0 || strcasecmp(v, "yes") == 0;
++}
++
++inline bool EnabledFromEnv() { return EnabledFromValue(std::getenv(kEnvName)); }
++
++// Master decision for one key. last_read_ns = 0 means never read.
++// reprieved_read_ns is the read stamp that already bought a reprieve.
++inline bool ShouldKeep(int64_t now_ns, int64_t last_read_ns,
++                       int64_t reprieved_read_ns, uint32_t refusal_run) {
++    if (last_read_ns <= 0) return false;
++    if (refusal_run >= kMaxRefusalRun) return false;
++    if (reprieved_read_ns == last_read_ns) return false;
++    return now_ns - last_read_ns < kReadWindowNs;
++}
++
++inline int64_t NowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::system_clock::now().time_since_epoch())
++        .count();
++}
++
++// While an offset backend runs its eviction handler, the handler (FileStorage)
++// appends the keys the master kept here. Null = the caller cannot re-queue,
++// so the handler uses the unconditional RPC. Same thread only: the handler is
++// called synchronously from NotifyAndCommitPreparedEviction.
++inline thread_local std::vector<std::string>* tls_kept_keys = nullptr;
++
++class ScopedKeptKeysSink {
++   public:
++    explicit ScopedKeptKeysSink(std::vector<std::string>* sink)
++        : prev_(tls_kept_keys) {
++        tls_kept_keys = sink;
++    }
++    ~ScopedKeptKeysSink() { tls_kept_keys = prev_; }
++    ScopedKeptKeysSink(const ScopedKeptKeysSink&) = delete;
++    ScopedKeptKeysSink& operator=(const ScopedKeptKeysSink&) = delete;
++
++   private:
++    std::vector<std::string>* prev_;
++};
++
++}  // namespace mooncake::second_chance
+diff --git a/mooncake-store/include/ssd_restore_cache.h b/mooncake-store/include/ssd_restore_cache.h
+new file mode 100644
+index 00000000..d04ac8bf
+--- /dev/null
++++ b/mooncake-store/include/ssd_restore_cache.h
+@@ -0,0 +1,201 @@
++#pragma once
++
++// Promote-on-restore cache for the SSD owner (FileStorage).
++//
++// Before: a promotion task (SSD -> DRAM) read its page from the SSD again,
++// even though the same page had just been read for a restore and sat in the
++// owner's staging buffer until the requester released it.
++// After: when a restore batch is released, its pages are kept here for a
++// short time (bounded bytes + TTL). A promotion for one of those keys takes
++// the bytes from here, with no second SSD read. Same bytes: the staging
++// buffer is only read by the transfer engine after BatchLoad filled it.
++//
++// Off by default (the cache holds up to 1/8 of the staging buffer and only
++// pays when promotions run): MOONCAKE_PROMOTE_FROM_RESTORE=1 turns it on
++// (read at FileStorage construction).
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <unordered_map>
++
++namespace mooncake {
++
++inline bool PromoteFromRestoreEnabledFromValue(const char* v) {
++    return v && std::strcmp(v, "1") == 0;
++}
++
++inline bool PromoteFromRestoreEnabledFromEnv() {
++    return PromoteFromRestoreEnabledFromValue(
++        std::getenv("MOONCAKE_PROMOTE_FROM_RESTORE"));
++}
++
++// Holder = whatever owns the bytes (FileStorage::AllocatedBatch). An entry
++// keeps its holder alive; the holder's memory returns to the staging
++// allocator once every entry sharing it is taken, expired or evicted. The
++// budget counts what the cache keeps alive: each holder's full size, once,
++// while any of its entries is cached.
++template <typename Holder>
++class SsdRestoreCache {
++   public:
++    using Clock = std::chrono::steady_clock;
++
++    struct Entry {
++        std::shared_ptr<Holder> holder;
++        const void* ptr = nullptr;
++        size_t size = 0;
++    };
++
++    SsdRestoreCache(size_t budget_bytes, std::chrono::milliseconds ttl)
++        : budget_(budget_bytes), ttl_(ttl) {}
++
++    // Insert (or refresh) @p key, a @p size byte range of @p holder, which
++    // holds @p holder_bytes in all. A holder larger than the budget is
++    // ignored.
++    void Insert(const std::string& key, std::shared_ptr<Holder> holder,
++                const void* ptr, size_t size, size_t holder_bytes,
++                Clock::time_point now = Clock::now()) {
++        if (budget_ == 0 || size == 0 || !holder) return;
++        holder_bytes = std::max(holder_bytes, size);
++        if (holder_bytes > budget_) return;
++        std::lock_guard<std::mutex> lock(mu_);
++        EraseLocked(key);
++        PruneExpiredLocked(now);
++        const Holder* owner = holder.get();
++        while (!holders_.count(owner) && bytes_ + holder_bytes > budget_ &&
++               !lru_.empty()) {
++            DropFrontLocked();
++            ++evicted_;
++        }
++        lru_.push_back(Node{key, Entry{std::move(holder), ptr, size}, now});
++        index_.emplace(key, std::prev(lru_.end()));
++        ChargeLocked(owner, holder_bytes);
++        ++inserted_;
++    }
++
++    // Remove and return @p key if present and not expired.
++    std::optional<Entry> Take(const std::string& key,
++                              Clock::time_point now = Clock::now()) {
++        std::lock_guard<std::mutex> lock(mu_);
++        PruneExpiredLocked(now);
++        auto it = index_.find(key);
++        // Insert reads its clock before the lock, so entries are not in time
++        // order and the prune can stop before an expired one: check this one.
++        if (it != index_.end() && now - it->second->inserted_at > ttl_) {
++            EraseLocked(key);
++            it = index_.end();
++        }
++        if (it == index_.end()) {
++            ++misses_;
++            return std::nullopt;
++        }
++        Entry e = std::move(it->second->entry);
++        UnchargeLocked(e.holder.get());
++        lru_.erase(it->second);
++        index_.erase(it);
++        ++hits_;
++        return e;
++    }
++
++    void Erase(const std::string& key) {
++        std::lock_guard<std::mutex> lock(mu_);
++        EraseLocked(key);
++    }
++
++    void Clear() {
++        std::lock_guard<std::mutex> lock(mu_);
++        lru_.clear();
++        index_.clear();
++        holders_.clear();
++        bytes_ = 0;
++    }
++
++    size_t bytes() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return bytes_;
++    }
++    size_t size() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return index_.size();
++    }
++    uint64_t hits() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return hits_;
++    }
++    uint64_t misses() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return misses_;
++    }
++    uint64_t inserted() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return inserted_;
++    }
++    uint64_t evicted() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return evicted_;
++    }
++    size_t budget() const { return budget_; }
++
++   private:
++    struct Node {
++        std::string key;
++        Entry entry;
++        Clock::time_point inserted_at;
++    };
++
++    // A holder is charged its full size while any of its entries is cached.
++    void ChargeLocked(const Holder* owner, size_t holder_bytes) {
++        auto [it, inserted] = holders_.try_emplace(owner, 0, holder_bytes);
++        if (inserted) bytes_ += holder_bytes;
++        ++it->second.first;
++    }
++
++    void UnchargeLocked(const Holder* owner) {
++        auto it = holders_.find(owner);
++        if (it == holders_.end()) return;
++        if (--it->second.first == 0) {
++            bytes_ -= it->second.second;
++            holders_.erase(it);
++        }
++    }
++
++    void DropFrontLocked() {
++        auto& n = lru_.front();
++        UnchargeLocked(n.entry.holder.get());
++        index_.erase(n.key);
++        lru_.pop_front();
++    }
++
++    void PruneExpiredLocked(Clock::time_point now) {
++        while (!lru_.empty() && now - lru_.front().inserted_at > ttl_) {
++            DropFrontLocked();
++        }
++    }
++
++    void EraseLocked(const std::string& key) {
++        auto it = index_.find(key);
++        if (it == index_.end()) return;
++        UnchargeLocked(it->second->entry.holder.get());
++        lru_.erase(it->second);
++        index_.erase(it);
++    }
++
++    const size_t budget_;
++    const std::chrono::milliseconds ttl_;
++    mutable std::mutex mu_;
++    std::list<Node> lru_;
++    std::unordered_map<std::string, typename std::list<Node>::iterator> index_;
++    // Cached holders: entries still cached and the bytes each holds.
++    std::unordered_map<const Holder*, std::pair<size_t, size_t>> holders_;
++    size_t bytes_ = 0;
++    uint64_t hits_ = 0, misses_ = 0, inserted_ = 0, evicted_ = 0;
++};
++
++}  // namespace mooncake
+diff --git a/mooncake-store/src/bucket_direct_write.h b/mooncake-store/src/bucket_direct_write.h
+new file mode 100644
+index 00000000..b92e762c
+--- /dev/null
++++ b/mooncake-store/src/bucket_direct_write.h
+@@ -0,0 +1,100 @@
++#pragma once
++
++// O_DIRECT bucket data writes for the bucket (LRU/FIFO) SSD backend.
++//
++// Buffered bucket writes (1.5-1.9 GB/s per node) filled the Linux page cache,
++// which then had to be dropped (drop_caches / cgroup reclaim) and caused steady
++// major faults on the serving ranks. With direct writes on, the bucket data
++// file is opened O_DIRECT and written from a 4 KiB-aligned staging buffer in
++// fixed-size chunks; the tail is zero-padded to 4 KiB. The true data length is
++// already recorded in the bucket metadata (data_size, per-key offsets), and
++// reads address keys by offset, so the padding is never read as data.
++// Metadata (.meta) files stay buffered (small, parsed by size).
++//
++// Off by default: MOONCAKE_BUCKET_BUFFERED_WRITES=0 turns direct writes on;
++// unset or 1 keeps the buffered write path. Read when each backend is
++// constructed.
++
++#include <sys/uio.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace mooncake::detail {
++
++inline constexpr size_t kBucketDirectIOAlignment = 4096;
++// Staging chunk per write call; matches the 32 MiB write wave of the
++// read-priority path, so one chunk = one wave.
++inline constexpr size_t kBucketDirectWriteChunkBytes = 32ull << 20;
++
++inline bool bucket_buffered_writes_requested() {
++    const char* v = std::getenv("MOONCAKE_BUCKET_BUFFERED_WRITES");
++    return !(v && std::strcmp(v, "0") == 0);
++}
++
++inline size_t bucket_align_up(size_t n, size_t a = kBucketDirectIOAlignment) {
++    return (n + a - 1) / a * a;
++}
++
++// Gathers @p iovs (total @p total bytes) into @p staging (aligned to
++// kBucketDirectIOAlignment, @p chunk bytes, chunk a multiple of the
++// alignment) and calls write_fn(const void* buf, size_t len, int64_t offset)
++// once per chunk, at file offsets 0, chunk, 2*chunk, ... Every call has an
++// aligned buffer, an aligned length and an aligned offset; the final chunk is
++// zero-padded up to the alignment. write_fn returns the number of bytes
++// written or a negative value on error.
++//
++// Returns the total padded bytes written (== bucket_align_up(total)), or -1
++// on a write error / short write, or -2 on invalid arguments.
++template <typename WriteFn>
++int64_t write_iovs_aligned_chunked(const iovec* iovs, size_t iovcnt,
++                                   size_t total, char* staging, size_t chunk,
++                                   WriteFn&& write_fn) {
++    if (staging == nullptr || chunk == 0 ||
++        chunk % kBucketDirectIOAlignment != 0 ||
++        reinterpret_cast<uintptr_t>(staging) % kBucketDirectIOAlignment != 0) {
++        return -2;
++    }
++    size_t iov_total = 0;
++    for (size_t i = 0; i < iovcnt; ++i) iov_total += iovs[i].iov_len;
++    if (iov_total != total) return -2;
++    if (total == 0) return 0;
++
++    size_t iov_idx = 0;
++    size_t iov_off = 0;  // bytes already consumed from iovs[iov_idx]
++    size_t consumed = 0;
++    int64_t file_off = 0;
++    while (consumed < total) {
++        const size_t want = std::min(chunk, total - consumed);
++        size_t filled = 0;
++        while (filled < want) {
++            const iovec& v = iovs[iov_idx];
++            const size_t n = std::min(want - filled, v.iov_len - iov_off);
++            std::memcpy(staging + filled,
++                        static_cast<const char*>(v.iov_base) + iov_off, n);
++            filled += n;
++            iov_off += n;
++            if (iov_off == v.iov_len) {
++                ++iov_idx;
++                iov_off = 0;
++                // Skip empty iovecs so the next lookup never reads past end.
++                while (iov_idx < iovcnt && iovs[iov_idx].iov_len == 0) {
++                    ++iov_idx;
++                }
++            }
++        }
++        consumed += filled;
++        const size_t len = bucket_align_up(filled);
++        if (len > filled) std::memset(staging + filled, 0, len - filled);
++        const int64_t wrote = write_fn(static_cast<const void*>(staging), len,
++                                       file_off);
++        if (wrote < 0 || static_cast<size_t>(wrote) != len) return -1;
++        file_off += static_cast<int64_t>(len);
++    }
++    return file_off;
++}
++
++}  // namespace mooncake::detail
+diff --git a/mooncake-store/src/offset_parallel_load.h b/mooncake-store/src/offset_parallel_load.h
+new file mode 100644
+index 00000000..2c0a0d18
+--- /dev/null
++++ b/mooncake-store/src/offset_parallel_load.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++// Parallel BatchLoad plan for the offset_allocator SSD backend.
++//
++// Before: per page, three synchronous reads one after another (24 B header and
++// key through two O_DIRECT bounce reads of the same 4 KiB block, then the
++// value), and the pages of a call one after another, so a call cost the serial
++// sum of its reads (~9-14 pages x ~0.45-0.6 ms).
++// After: per page, ONE aligned read of the record head (header + key + pad,
++// = the value offset within the record, 4 KiB for normal keys) into a small
++// aligned scratch block, and one read of the value straight into the
++// destination. All head and value reads of a call are submitted together
++// (io_uring batch_read, up to the ring depth in flight); header and key are
++// validated after completion exactly as before. Same bytes land in the
++// destination. Values whose destination / length / offset is not 4 KiB
++// aligned keep the old per-page read (bounce path).
++//
++// Off by default: the serial loop stays unless MOONCAKE_OFFSET_SERIAL_BATCHLOAD=0
++// (parallel reads raised the decode step when the SSD owner shares the
++// serving process). Read when each backend is constructed.
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace mooncake::detail {
++
++inline constexpr uint64_t kOffsetLoadAlignment = 4096;
++
++inline bool offset_serial_batchload_requested() {
++    const char* v = std::getenv("MOONCAKE_OFFSET_SERIAL_BATCHLOAD");
++    return !(v && std::strcmp(v, "0") == 0);
++}
++
++inline bool offset_load_aligned(uint64_t v) {
++    return v % kOffsetLoadAlignment == 0;
++}
++
++// Plan for one page. head_len = value offset within the record (header + key
++// + padding), always a multiple of 4 KiB when the record start is aligned.
++struct OffsetPagePlan {
++    uint64_t head_off = 0;
++    uint64_t head_len = 0;
++    uint64_t value_off = 0;
++    bool head_direct = false;   // head read can go in the parallel batch
++    bool value_direct = false;  // value read can go in the parallel batch
++};
++
++// header_size = RecordHeader::SIZE, value_off_in_record =
++// RecordHeader::ValueOffsetInRecord(key_len).
++inline OffsetPagePlan plan_offset_page(uint64_t record_off,
++                                       uint64_t value_off_in_record,
++                                       const void* dest, uint64_t value_len) {
++    OffsetPagePlan p;
++    p.head_off = record_off;
++    p.head_len = value_off_in_record;
++    p.value_off = record_off + value_off_in_record;
++    p.head_direct = offset_load_aligned(record_off) &&
++                    offset_load_aligned(value_off_in_record) &&
++                    value_off_in_record > 0;
++    p.value_direct = p.head_direct && value_len > 0 &&
++                     offset_load_aligned(p.value_off) &&
++                     offset_load_aligned(value_len) &&
++                     offset_load_aligned(reinterpret_cast<uintptr_t>(dest));
++    return p;
++}
++
++}  // namespace mooncake::detail
+diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
+new file mode 100644
+index 00000000..386cd37b
+--- /dev/null
++++ b/mooncake-store/src/offset_parallel_write.h
+@@ -0,0 +1,153 @@
++#pragma once
++
++// Parallel offload writes for the offset_allocator SSD backend.
++//
++// Before: BatchOffload wrote the records of a batch one at a time, each with
++// one synchronous vector_write. The header iov lives on the stack (not 4 KiB
++// aligned), so every 4.98 MB record went through the O_DIRECT bounce path:
++// posix_memalign of the whole record (mmap + page faults + munmap), a full
++// memcpy, then one write at queue depth 1. The CRC-32C over the value also
++// ran inline. One owner thread wrote ~150-190 pages/s while NVMe reads ran at
++// 25-31 GB/s/node, so offload fell > 600 s behind.
++// After: allocation, eviction and metadata stay on the single offload thread
++// in the same order (same offsets, same FIFO seq). The per-record work - CRC,
++// head block (header + key + zero pad, 4 KiB aligned), and the disk write -
++// runs on kOffsetWriters threads, kOffsetWriteGroup records at a time. A head
++// block in its own aligned buffer lets aligned values go straight from the
++// source (no copy); unaligned values are copied into a reused per-thread
++// aligned buffer (no per-write mmap). Same bytes at the same offsets.
++//
++// Off by default: the per-record loop stays unless
++// MOONCAKE_OFFSET_SERIAL_OFFLOAD=0 (read at backend construction).
++
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <exception>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace mooncake::detail {
++
++inline constexpr size_t kOffsetWriters = 4;
++inline constexpr size_t kOffsetWriteGroup = 8;
++
++inline bool offset_serial_offload_requested() {
++    const char* v = std::getenv("MOONCAKE_OFFSET_SERIAL_OFFLOAD");
++    return !(v && std::strcmp(v, "0") == 0);
++}
++
++// Fixed pool; RunAll blocks until every job ran. The calling thread also
++// runs jobs, so RunAll never waits on an idle pool.
++class OffsetWriterPool {
++   public:
++    explicit OffsetWriterPool(size_t threads)
++        : OffsetWriterPool(threads, [](std::function<void()> loop) {
++              return std::thread(std::move(loop));
++          }) {}
++    // A worker that cannot be started (e.g. at the thread limit) leaves the
++    // pool smaller instead of failing; RunAll then runs more on the caller.
++    template <typename Spawn>
++    OffsetWriterPool(size_t threads, Spawn&& spawn) {
++        workers_.reserve(threads);
++        for (size_t i = 0; i < threads; ++i) {
++            try {
++                workers_.push_back(spawn([this] { Loop(); }));
++            } catch (const std::exception&) {
++                break;
++            }
++        }
++    }
++    ~OffsetWriterPool() {
++        {
++            std::lock_guard<std::mutex> l(mu_);
++            stop_ = true;
++        }
++        cv_.notify_all();
++        for (auto& t : workers_) t.join();
++    }
++    size_t workers() const { return workers_.size(); }
++    OffsetWriterPool(const OffsetWriterPool&) = delete;
++    OffsetWriterPool& operator=(const OffsetWriterPool&) = delete;
++
++    void RunAll(std::vector<std::function<void()>>& jobs) {
++        if (jobs.empty()) return;
++        {
++            std::lock_guard<std::mutex> l(mu_);
++            for (auto& j : jobs) queue_.push_back(&j);
++            pending_ += jobs.size();
++        }
++        cv_.notify_all();
++        // Help until the queue is empty, then wait for in-flight jobs.
++        while (true) {
++            std::function<void()>* job = nullptr;
++            {
++                std::unique_lock<std::mutex> l(mu_);
++                if (queue_.empty()) {
++                    done_cv_.wait(l, [this] { return pending_ == 0; });
++                    return;
++                }
++                job = queue_.front();
++                queue_.pop_front();
++            }
++            Run(job);
++        }
++    }
++
++   private:
++    void Run(std::function<void()>* job) {
++        (*job)();
++        std::lock_guard<std::mutex> l(mu_);
++        if (--pending_ == 0) done_cv_.notify_all();
++    }
++    void Loop() {
++        while (true) {
++            std::function<void()>* job = nullptr;
++            {
++                std::unique_lock<std::mutex> l(mu_);
++                cv_.wait(l, [this] { return stop_ || !queue_.empty(); });
++                if (stop_ && queue_.empty()) return;
++                job = queue_.front();
++                queue_.pop_front();
++            }
++            Run(job);
++        }
++    }
++
++    std::mutex mu_;
++    std::condition_variable cv_, done_cv_;
++    std::deque<std::function<void()>*> queue_;
++    size_t pending_ = 0;
++    bool stop_ = false;
++    std::vector<std::thread> workers_;
++};
++
++// Reused 4 KiB-aligned scratch, one per writer thread.
++class AlignedScratch {
++   public:
++    ~AlignedScratch() { std::free(p_); }
++    char* get(size_t n) {
++        if (n > cap_) {
++            std::free(p_);
++            p_ = nullptr;
++            cap_ = 0;
++            const size_t want = (n + 4095) / 4096 * 4096;
++            void* q = nullptr;
++            if (posix_memalign(&q, 4096, want) != 0) return nullptr;
++            p_ = static_cast<char*>(q);
++            cap_ = want;
++        }
++        return p_;
++    }
++
++   private:
++    char* p_ = nullptr;
++    size_t cap_ = 0;
++};
++
++}  // namespace mooncake::detail
+diff --git a/mooncake-store/src/uring_file.cpp b/mooncake-store/src/uring_file.cpp
+index f2d8b654..4eec195f 100644
+--- a/mooncake-store/src/uring_file.cpp
++++ b/mooncake-store/src/uring_file.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "file_interface.h"
+ #include "uring_submit.h"
++#include "uring_read_priority.h"
+ 
+ namespace mooncake {
+ 
+@@ -117,6 +118,7 @@ class SharedUringRing {
+             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+         ensure_buf_registered();
+         bool fix = in_registered_buf(buf, len);
++        detail::RestoreReadGuard read_guard;
+         return submit_rw(/*write=*/false, fd, buf, len, off, fix);
+     }
+ 
+@@ -132,6 +134,7 @@ class SharedUringRing {
+                                                 int cnt, off_t off) {
+         if (!initialized_)
+             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
++        detail::RestoreReadGuard read_guard;
+         return submit_vector(/*write=*/false, fd, iovs, cnt, off);
+     }
+ 
+@@ -152,6 +155,7 @@ class SharedUringRing {
+         if (!initialized_)
+             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+         ensure_buf_registered();
++        detail::RestoreReadGuard read_guard;
+         for (int i = 0; i < cnt; ++i) {
+             descs[i].bytes_read = 0;
+             descs[i].error = ErrorCode::OK;
+@@ -440,6 +444,25 @@ class SharedUringRing {
+         return {};
+     }
+ 
++    // Read-over-write priority: before a write wave, wait (bounded) while
++    // any thread has a restore read in flight. See uring_read_priority.h.
++    static void yield_to_restore_reads() {
++        detail::defer_write_for_reads(
++            [] {
++                return detail::inflight_restore_reads().load(
++                    std::memory_order_relaxed);
++            },
++            [] {
++                return std::chrono::duration_cast<std::chrono::microseconds>(
++                           std::chrono::steady_clock::now().time_since_epoch())
++                    .count();
++            },
++            [](int64_t us) {
++                std::this_thread::sleep_for(std::chrono::microseconds(us));
++            },
++            true);
++    }
++
+     // Chunked contiguous read or write.
+     tl::expected<size_t, ErrorCode> submit_rw(bool is_write, int fd, void* buf,
+                                               size_t len, off_t off,
+@@ -454,10 +477,16 @@ class SharedUringRing {
+         size_t remaining = len;
+         off_t cur = off;
+ 
++        const bool read_prio = is_write && detail::read_priority_enabled();
+         while (remaining > 0) {
+-            size_t cs = calc_chunk(remaining, QUEUE_DEPTH);
++            const size_t cs = detail::write_wave_chunk_bytes(
++                calc_chunk(remaining, QUEUE_DEPTH), read_prio);
+             unsigned n = std::min(
+                 static_cast<unsigned>((remaining + cs - 1) / cs), QUEUE_DEPTH);
++            if (read_prio) {
++                n = detail::write_wave_chunks(n, cs, true);
++                yield_to_restore_reads();
++            }
+ 
+             for (unsigned i = 0; i < n; ++i) {
+                 size_t chunk = std::min({cs, remaining, max_rw_count()});
+@@ -505,13 +534,16 @@ class SharedUringRing {
+                                                   off_t off) {
+         const ErrorCode err_code =
+             is_write ? ErrorCode::FILE_WRITE_FAIL : ErrorCode::FILE_READ_FAIL;
+-        const size_t max_io = max_rw_count();
+-
+         uint64_t op = next_operation_tag();
+         size_t total = 0;
+         off_t cur = off;
+         int remaining = cnt;
+         int idx = 0;
++        const bool read_prio = is_write && detail::read_priority_enabled();
++        // An iovec above this goes through submit_rw, which splits it (into
++        // write waves with read priority on).
++        const size_t max_io =
++            detail::vector_iov_limit(max_rw_count(), read_prio);
+ 
+         while (remaining > 0) {
+             if (iovs[idx].iov_len > max_io) {
+@@ -531,6 +563,11 @@ class SharedUringRing {
+                    iovs[idx + batch].iov_len <= max_io) {
+                 ++batch;
+             }
++            if (read_prio) {
++                batch = detail::write_wave_iovs(
++                    batch, [&](int k) { return iovs[idx + k].iov_len; }, true);
++                yield_to_restore_reads();
++            }
+ 
+             for (int i = 0; i < batch; ++i) {
+                 struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+diff --git a/mooncake-store/src/uring_read_priority.h b/mooncake-store/src/uring_read_priority.h
+new file mode 100644
+index 00000000..9ae6c042
+--- /dev/null
++++ b/mooncake-store/src/uring_read_priority.h
+@@ -0,0 +1,112 @@
++#pragma once
++
++// Read-over-write priority for the io_uring SSD path (restores before
++// offloads). Rings are thread-local, so restore reads and offload writes only
++// meet in the NVMe queue. A 256 MiB bucket write used to go out as one
++// 32 x 8 MiB wave, so a restore issued meanwhile waited behind the whole
++// bucket. With priority on, a bucket write is split into waves of at most
++// kWriteWaveBytes, and before each wave the writer waits (bounded by
++// kMaxWriteDeferUs) while any restore read is in flight. Bytes, offsets and
++// write order are unchanged. Off by default: MOONCAKE_SSD_READ_PRIORITY=1
++// turns it on.
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++namespace mooncake::detail {
++
++inline constexpr size_t kWriteWaveBytes = 32ull << 20;  // 32 MiB per wave
++inline constexpr int64_t kMaxWriteDeferUs = 1000;       // per wave
++inline constexpr int64_t kWriteDeferPollUs = 50;
++
++inline std::atomic<int64_t>& inflight_restore_reads() {
++    static std::atomic<int64_t> count{0};
++    return count;
++}
++
++inline bool read_priority_enabled_from_env() {
++    const char* v = std::getenv("MOONCAKE_SSD_READ_PRIORITY");
++    return v && std::strcmp(v, "1") == 0;
++}
++
++inline bool read_priority_enabled() {
++    static const bool enabled = read_priority_enabled_from_env();
++    return enabled;
++}
++
++// RAII: counts one read operation in flight on any thread. A no-op with
++// read priority off, so reads on the thread-local rings share no counter.
++class RestoreReadGuard {
++   public:
++    RestoreReadGuard() : active_(read_priority_enabled()) {
++        if (active_) {
++            inflight_restore_reads().fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    ~RestoreReadGuard() {
++        if (active_) {
++            inflight_restore_reads().fetch_sub(1, std::memory_order_relaxed);
++        }
++    }
++    RestoreReadGuard(const RestoreReadGuard&) = delete;
++    RestoreReadGuard& operator=(const RestoreReadGuard&) = delete;
++
++   private:
++    const bool active_;
++};
++
++// Number of chunks (each @p chunk bytes) a write wave may carry.
++// Disabled -> @p n unchanged (old behavior). Always >= 1.
++inline unsigned write_wave_chunks(unsigned n, size_t chunk, bool enabled) {
++    if (!enabled || n == 0 || chunk == 0) return n;
++    const size_t cap = std::max<size_t>(1, kWriteWaveBytes / chunk);
++    return static_cast<unsigned>(std::min<size_t>(n, cap));
++}
++
++// Chunk size of a write wave: at most kWriteWaveBytes, so even a chunk of a
++// very large write fits one wave.
++inline size_t write_wave_chunk_bytes(size_t chunk, bool enabled) {
++    return enabled ? std::min(chunk, kWriteWaveBytes) : chunk;
++}
++
++// Largest iovec a vector write submits as one SQE: with read priority on,
++// a larger one is split into write waves like a contiguous write.
++inline size_t vector_iov_limit(size_t max_io, bool enabled) {
++    return enabled ? std::min(max_io, kWriteWaveBytes) : max_io;
++}
++
++// Number of leading iovecs (of @p batch) a write wave may carry: stop before
++// the running byte total would exceed kWriteWaveBytes. Always >= 1.
++template <typename LenFn>
++int write_wave_iovs(int batch, LenFn&& len_at, bool enabled) {
++    if (!enabled || batch <= 1) return batch;
++    size_t bytes = len_at(0);
++    int k = 1;
++    while (k < batch && bytes + len_at(k) <= kWriteWaveBytes) {
++        bytes += len_at(k);
++        ++k;
++    }
++    return k;
++}
++
++// Wait while restore reads are in flight, at most kMaxWriteDeferUs.
++// Returns the microseconds deferred. Injected clock/sleep for tests.
++template <typename InflightFn, typename NowUsFn, typename SleepUsFn>
++int64_t defer_write_for_reads(InflightFn&& inflight, NowUsFn&& now_us,
++                              SleepUsFn&& sleep_us, bool enabled) {
++    if (!enabled || inflight() <= 0) return 0;
++    const int64_t start = now_us();
++    int64_t waited = 0;
++    while (inflight() > 0 && waited < kMaxWriteDeferUs) {
++        sleep_us(std::min(kWriteDeferPollUs, kMaxWriteDeferUs - waited));
++        waited = now_us() - start;
++    }
++    return waited;
++}
++
++}  // namespace mooncake::detail
+diff --git a/mooncake-store/tests/CMakeLists.txt b/mooncake-store/tests/CMakeLists.txt
+index c351956b..f2297e9a 100644
+--- a/mooncake-store/tests/CMakeLists.txt
++++ b/mooncake-store/tests/CMakeLists.txt
+@@ -395,6 +395,7 @@ add_store_test(nvme_kv_io_concurrency_config_test
+ add_store_test(nvme_kv_storage_backend_test nvme_kv/storage_backend_test.cpp)
+ add_store_test(storage_backend_test storage_backend_test.cpp)
+ add_store_test(bucket_backend_config_test bucket_backend_config_test.cpp)
++add_store_test(ssd_io_building_blocks_test ssd_io_building_blocks_test.cpp)
+ add_store_test(file_per_key_config_test file_per_key_config_test.cpp)
+ add_store_test(offset_allocator_backend_config_test
+                offset_allocator_backend_config_test.cpp)
+diff --git a/mooncake-store/tests/ssd_io_building_blocks_test.cpp b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
+new file mode 100644
+index 00000000..ebc5f7cb
+--- /dev/null
++++ b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
+@@ -0,0 +1,90 @@
++#include <gtest/gtest.h>
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++#include "../src/offset_parallel_write.h"
++#include "../src/uring_read_priority.h"
++#include "config/bucket_backend_config.h"
++#include "ssd_restore_cache.h"
++
++namespace mooncake {
++namespace {
++
++TEST(SsdIoBuildingBlocks, OwnerPhysicalAllowancesFitTheNodeBudget) {
++    // Two 64 GiB owners on a 128 GiB node, FIFO, 128 GiB logical cap, with
++    // and without an explicit 192 GiB physical overhang.
++    constexpr int64_t kGiB = int64_t{1} << 30;
++    for (int64_t physical : {192 * kGiB, int64_t{0}}) {
++        int64_t logical_sum = 0, physical_sum = 0;
++        for (int owner = 0; owner < 2; ++owner) {
++            BucketBackendConfig config;
++            config.eviction_policy = BucketEvictionPolicy::FIFO;
++            config.max_total_size = 128 * kGiB;
++            config.max_physical_bytes = physical;
++            EXPECT_TRUE(ClampBucketCapsToOwner(config, 64 * kGiB));
++            logical_sum += config.max_total_size;
++            physical_sum += config.max_physical_bytes;
++        }
++        EXPECT_EQ(logical_sum, 128 * kGiB) << physical;
++        EXPECT_EQ(physical_sum, 128 * kGiB) << physical;
++    }
++    // Caps already within the owner's bytes are kept.
++    BucketBackendConfig config;
++    config.eviction_policy = BucketEvictionPolicy::FIFO;
++    config.max_total_size = kGiB;
++    config.max_physical_bytes = 3 * kGiB / 2;
++    EXPECT_FALSE(ClampBucketCapsToOwner(config, 2 * kGiB));
++    EXPECT_EQ(config.max_physical_bytes, 3 * kGiB / 2);
++}
++
++TEST(SsdIoBuildingBlocks, WriterPoolSurvivesAFailedWorkerStart) {
++    int started = 0;
++    detail::OffsetWriterPool pool(3, [&](std::function<void()> loop) {
++        if (started++ == 1) {
++            throw std::system_error(
++                std::make_error_code(std::errc::resource_unavailable_try_again));
++        }
++        return std::thread(std::move(loop));
++    });
++    EXPECT_EQ(pool.workers(), 1U);
++    std::atomic<int> ran{0};
++    std::vector<std::function<void()>> jobs(8, [&] { ++ran; });
++    pool.RunAll(jobs);
++    EXPECT_EQ(ran.load(), 8);
++}
++
++TEST(SsdIoBuildingBlocks, ReadPrioritySplitsALargeVectorWrite) {
++    constexpr size_t kMaxIo = size_t{1} << 31;
++    // A 64 MiB iovec is above the limit, so it is written in waves.
++    EXPECT_LT(detail::vector_iov_limit(kMaxIo, true), size_t{64} << 20);
++    EXPECT_EQ(detail::vector_iov_limit(kMaxIo, true), detail::kWriteWaveBytes);
++    EXPECT_EQ(detail::vector_iov_limit(kMaxIo, false), kMaxIo);
++    // A 1.5 GiB write at queue depth 32 has 64 MiB chunks: each wave of
++    // chunks stays within kWriteWaveBytes.
++    const size_t chunk = detail::write_wave_chunk_bytes(size_t{64} << 20, true);
++    EXPECT_EQ(chunk * detail::write_wave_chunks(32, chunk, true),
++              detail::kWriteWaveBytes);
++    EXPECT_EQ(detail::write_wave_chunk_bytes(size_t{64} << 20, false),
++              size_t{64} << 20);
++}
++
++TEST(SsdIoBuildingBlocks, RestoreCacheTakeChecksTheEntrysOwnAge) {
++    using Clock = SsdRestoreCache<int>::Clock;
++    SsdRestoreCache<int> cache(1 << 20, std::chrono::seconds(10));
++    auto holder = std::make_shared<int>(0);
++    char bytes[8] = {};
++    const auto t0 = Clock::now();
++    // An older entry queued behind a newer one (clock read before the lock).
++    cache.Insert("new", holder, bytes, 4, 4, t0 + std::chrono::seconds(5));
++    cache.Insert("old", holder, bytes + 4, 4, 4, t0);
++    EXPECT_FALSE(cache.Take("old", t0 + std::chrono::seconds(11)).has_value());
++    EXPECT_TRUE(cache.Take("new", t0 + std::chrono::seconds(11)).has_value());
++}
++
++}  // namespace
++}  // namespace mooncake
+diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
+index 859734e2..0cb06f7a 100644
+--- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
++++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
+@@ -5,6 +5,7 @@
+ 
+ #include "cuda_alike.h"
+ 
++#include <atomic>
+ #include <functional>
+ #include <iostream>
+ #include <memory>
+@@ -137,6 +138,16 @@ class NvlinkTransport : public Transport {
+     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
+                                     uint64_t target_id);
+ 
++    // Resolves the destination of every request before any slice is created,
++    // so a failed relocation leaves nothing pending, and against one
++    // descriptor per target: if a descriptor refresh or a re-mapping of a
++    // region it uses happens meanwhile, the whole batch is resolved again.
++    // On success pins[i] holds a reference on the mapping request i uses
++    // (nullptr for a local target); the caller hands it to the slice.
++    Status relocateRequests(const std::vector<const TransferRequest*>& requests,
++                            std::vector<uint64_t>& dest_addrs,
++                            std::vector<void*>& pins);
++
+     const char* getName() const override { return policy_->protocol(); }
+ 
+    private:
+@@ -144,15 +155,60 @@ class NvlinkTransport : public Transport {
+ 
+     std::atomic_bool running_;
+ 
++    // References on an opened mapping: one held by the mapping itself and one
++    // per slice whose copy uses it (dropped when the slice is freed, unless
++    // its copy was attempted and did not complete: it may still run). A retired
++    // mapping is closed once only its own reference is left.
++    struct MappingPin {
++        std::atomic<int64_t> refs{1};
++    };
++    static void releasePin(MappingPin* pin);
++    static void releaseSlicePin(Slice* slice);
++
+     struct OpenedShmEntry {
+         void* shm_addr;
+         uint64_t length;
+         int device_id{-1};
++        // The exported handle the mapping was opened from.
++        std::string shm_name;
++        // Fabric mappings: the imported allocation handle, released (after
++        // unmapping) when the mapping is closed.
++        CUmemGenericAllocationHandle fabric_handle{};
++        bool owns_fabric_handle{false};
++        uint64_t installed_seq{0};  // remap_seq_ when it was installed
++        MappingPin* pin{nullptr};
+     };
+ 
++    static const TransferMetadata::BufferDesc* findRemoteRegion(
++        const std::shared_ptr<SegmentDesc>& desc, uint64_t addr,
++        uint64_t length);
++    // Maps `entry` of segment `target_id` (reusing a current mapping),
++    // rebases dest_addr onto it and reports the mapping's installed_seq (one
++    // per installation, so an address reused later differs) in *mapping.
++    // If the region is mapped for a different registration, it is replaced
++    // only when that mapping was installed at or before replace_up_to (the
++    // remap sequence read before `entry`'s descriptor was fetched);
++    // otherwise kMappingDiffers is returned.
++    static constexpr int kMappingDiffers = 1;
++    int mapRemoteRegion(const TransferMetadata::BufferDesc& entry,
++                        uint64_t& dest_addr, uint64_t target_id,
++                        uint64_t replace_up_to, uint64_t* mapping = nullptr);
++    void closeRemoteMapping(const OpenedShmEntry& entry);
++    // Moves retired mappings no slice uses any more into *idle.
++    void takeIdleRetiredLocked(std::vector<OpenedShmEntry>* idle);
++    // Closes retired mappings no slice uses any more (outside remap_lock_).
++    void closeIdleRetired();
++
+     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
+         remap_entries_;
++    // Mappings replaced by a re-registration at the same address. A transfer
++    // issued before the replacement may still use one, so each is closed once
++    // the last slice using it is freed (closeIdleRetired, at the next
++    // submission) or when the transport is destroyed. Guarded by remap_lock_.
++    std::vector<OpenedShmEntry> retired_remap_entries_;
++    std::atomic<size_t> retired_count_{0};
+     RWSpinlock remap_lock_;
++    std::atomic<uint64_t> remap_seq_{0};  // last installed_seq
+     bool use_fabric_mem_;
+     std::shared_ptr<GpuIpcTransportPolicy> policy_;
+ 
+diff --git a/mooncake-transfer-engine/include/transport/transport.h b/mooncake-transfer-engine/include/transport/transport.h
+index 818fcbcc..380d9cca 100644
+--- a/mooncake-transfer-engine/include/transport/transport.h
++++ b/mooncake-transfer-engine/include/transport/transport.h
+@@ -245,6 +245,9 @@ class Transport {
+                 void *cuda_stream;  // cudaStream_t, used by async NVLink
+                                     // transport
+                 int cuda_device;    // device that owns cuda_stream
++                // NVLink: the remote mapping the copy uses, released when the
++                // slice is freed (NvlinkTransport::MappingPin).
++                void *mapping_pin;
+             } local;
+             struct {
+                 void *event;  // cudaEvent_t
+diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
+index 1804f9a4..9a0ea044 100644
+--- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
+@@ -28,6 +28,8 @@
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <optional>
++#include <stdexcept>
+ #include <unordered_set>
+ #include <vector>
+ 
+@@ -264,6 +266,9 @@ static void submitBatchMemcpy(const std::vector<Slice *> &slices,
+     if (slices.empty()) return;
+ 
+     const size_t count = slices.size();
++    // A copy is attempted on `stream` from here on; a failed one may still
++    // have been accepted, so it keeps its mapping pinned (releaseSlicePin).
++    for (auto *slice : slices) slice->local.cuda_stream = (void *)stream;
+ 
+     // A vendor policy may provide a lower-CPU batch primitive.  MUSA uses
+     // muMemoryTransferBatchAsync here; CUDA keeps the existing runtime paths
+@@ -681,22 +686,22 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
+ // }
+ 
+ NvlinkTransport::~NvlinkTransport() {
+-    if (use_fabric_mem_) {
+-        for (auto &entry : remap_entries_) {
+-            freePinnedLocalMemory(entry.second.shm_addr);
+-        }
+-    } else {
+-        for (auto &entry : remap_entries_) {
+-            cudaError_t close_err = policy_->closeIpcMemHandle(
+-                entry.second.shm_addr, entry.second.device_id);
+-            if (close_err != cudaSuccess) {
+-                LOG(ERROR) << policy_->displayName()
+-                           << ": cudaIpcCloseMemHandle failed: "
+-                           << cudaGetErrorString(close_err);
+-            }
+-        }
++    for (auto &entry : remap_entries_) {
++        retired_remap_entries_.push_back(entry.second);
+     }
+     remap_entries_.clear();
++    std::vector<OpenedShmEntry> idle;
++    takeIdleRetiredLocked(&idle);
++    if (!retired_remap_entries_.empty()) {
++        LOG(WARNING) << "NvlinkTransport: keeping " << retired_remap_entries_.size()
++                     << " mapping(s) open that unfinished slices still use";
++    }
++    for (auto &entry : retired_remap_entries_) releasePin(entry.pin);
++    retired_remap_entries_.clear();
++    for (auto &entry : idle) {
++        closeRemoteMapping(entry);
++        releasePin(entry.pin);
++    }
+ #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
+     std::lock_guard<std::mutex> lock(register_mutex_);
+     for (auto it = host_numa_registration_handles_.begin();
+@@ -768,9 +773,6 @@ Status NvlinkTransport::submitTransfer(
+             std::to_string(batch_id));
+     }
+ 
+-    size_t task_id = batch_desc.task_list.size();
+-    batch_desc.task_list.resize(task_id + entries.size());
+-
+     // Synchronize with the caller's GPU work (e.g., PyTorch gather operations)
+     // that produced the source data. We use cudaEventSynchronize (CPU-blocking)
+     // instead of cudaStreamWaitEvent to avoid expensive cross-device event
+@@ -792,24 +794,34 @@ Status NvlinkTransport::submitTransfer(
+                                std::string(cudaGetErrorString(sync_err)));
+     }
+ 
+-    // Phase 1: Prepare slices and collect memcpy parameters
++    // Phase 1: Resolve every destination, then prepare slices and collect
++    // memcpy parameters. Nothing is published if a relocation fails.
++    std::vector<const TransferRequest *> requests;
++    requests.reserve(entries.size());
++    for (auto &request : entries) requests.push_back(&request);
++    std::vector<uint64_t> dest_addrs;
++    std::vector<void *> pins;
++    Status relocated = relocateRequests(requests, dest_addrs, pins);
++    if (!relocated.ok()) return relocated;
++
+     std::vector<void *> dsts, srcs;
+     std::vector<size_t> sizes;
+     std::vector<Slice *> slices;
+ 
+-    for (auto &request : entries) {
++    size_t task_id = batch_desc.task_list.size();
++    batch_desc.task_list.resize(task_id + entries.size());
++    for (size_t index = 0; index < entries.size(); ++index) {
++        auto &request = entries[index];
+         TransferTask &task = batch_desc.task_list[task_id];
+         ++task_id;
+-        uint64_t dest_addr = request.target_offset;
+-        if (request.target_id != LOCAL_SEGMENT_ID) {
+-            int rc = relocateSharedMemoryAddress(dest_addr, request.length,
+-                                                 request.target_id);
+-            if (rc) return Status::Memory("device memory not registered");
+-        }
++        const uint64_t dest_addr = dest_addrs[index];
+         task.total_bytes = request.length;
+         Slice *slice = getSliceCache().allocate();
+         slice->source_addr = (char *)request.source;
+         slice->local.dest_addr = (char *)dest_addr;
++        slice->local.mapping_pin = pins[index];
++        slice->local.cuda_stream = nullptr;  // set once a copy is attempted
++        if (pins[index]) slice->cleanup_callback = releaseSlicePin;
+         slice->length = request.length;
+         slice->opcode = request.opcode;
+         slice->task = &task;
+@@ -909,43 +921,75 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
+ 
+ Status NvlinkTransport::submitTransferTask(
+     const std::vector<TransferTask *> &task_list) {
++    // The caller has already published these tasks (MultiTransport polls them
++    // and reports scatter fragments from them). A submission that fails
++    // before any slice exists gives each task one failed slice, so it reads
++    // FAILED instead of a zero-slice COMPLETED.
++    auto fail_tasks = [&](Status status) {
++        for (auto *task : task_list) {
++            if (!task || !task->request) continue;
++            Slice *slice = getSliceCache().allocate();
++            slice->source_addr = (char *)task->request->source;
++            slice->length = task->request->length;
++            slice->opcode = task->request->opcode;
++            slice->task = task;
++            slice->target_id = task->request->target_id;
++            slice->status = Slice::PENDING;
++            slice->ts = getCurrentTimeInNano();
++            task->total_bytes = task->request->length;
++            task->slice_list.push_back(slice);
++            __sync_fetch_and_add(&task->slice_count, 1);
++            slice->markFailed();
++        }
++        return status;
++    };
+     // Synchronize with caller's GPU work via cudaEventSynchronize.
+     cudaEvent_t sync_event = getCallerSyncEvent();
+     cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
+     if (sync_err != cudaSuccess) {
+         LOG(ERROR) << "NvlinkTransport: cudaEventRecord failed: "
+                    << cudaGetErrorString(sync_err);
+-        return Status::Context("cudaEventRecord failed: " +
+-                               std::string(cudaGetErrorString(sync_err)));
++        return fail_tasks(
++            Status::Context("cudaEventRecord failed: " +
++                            std::string(cudaGetErrorString(sync_err))));
+     }
+     sync_err = cudaEventSynchronize(sync_event);
+     if (sync_err != cudaSuccess) {
+         LOG(ERROR) << "NvlinkTransport: cudaEventSynchronize failed: "
+                    << cudaGetErrorString(sync_err);
+-        return Status::Context("cudaEventSynchronize failed: " +
+-                               std::string(cudaGetErrorString(sync_err)));
++        return fail_tasks(
++            Status::Context("cudaEventSynchronize failed: " +
++                            std::string(cudaGetErrorString(sync_err))));
++    }
++
++    // Phase 1: Resolve every destination (see submitTransfer()), then prepare
++    // slices and collect memcpy parameters.
++    std::vector<const TransferRequest *> requests;
++    requests.reserve(task_list.size());
++    for (auto *task : task_list) {
++        assert(task && task->request);
++        requests.push_back(task->request);
+     }
++    std::vector<uint64_t> dest_addrs;
++    std::vector<void *> pins;
++    Status relocated = relocateRequests(requests, dest_addrs, pins);
++    if (!relocated.ok()) return fail_tasks(relocated);
+ 
+-    // Phase 1: Prepare slices and collect memcpy parameters
+     std::vector<void *> dsts, srcs;
+     std::vector<size_t> sizes;
+     std::vector<Slice *> slices;
+ 
+     for (size_t index = 0; index < task_list.size(); ++index) {
+-        assert(task_list[index]);
+         auto &task = *task_list[index];
+-        assert(task.request);
+         auto &request = *task.request;
+-        uint64_t dest_addr = request.target_offset;
+-        if (request.target_id != LOCAL_SEGMENT_ID) {
+-            int rc = relocateSharedMemoryAddress(dest_addr, request.length,
+-                                                 request.target_id);
+-            if (rc) return Status::Memory("device memory not registered");
+-        }
++        const uint64_t dest_addr = dest_addrs[index];
+         task.total_bytes = request.length;
+         Slice *slice = getSliceCache().allocate();
+         slice->source_addr = (char *)request.source;
+         slice->local.dest_addr = (char *)dest_addr;
++        slice->local.mapping_pin = pins[index];
++        slice->local.cuda_stream = nullptr;  // set once a copy is attempted
++        if (pins[index]) slice->cleanup_callback = releaseSlicePin;
+         slice->length = request.length;
+         slice->opcode = request.opcode;
+         slice->task = &task;
+@@ -1316,119 +1360,385 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+ #endif
+ }
+ 
++Status NvlinkTransport::relocateRequests(
++    const std::vector<const TransferRequest *> &requests,
++    std::vector<uint64_t> &dest_addrs, std::vector<void *> &pins) {
++    constexpr int kMaxAttempts = 4;
++    if (retired_count_.load(std::memory_order_relaxed) > 0) closeIdleRetired();
++    // Targets this submission force-refreshed: the descriptor fetched, and
++    // the remap sequence read before the fetch began. A mapping installed at
++    // or before that sequence is no newer than the fetched view.
++    std::unordered_map<uint64_t,
++                       std::pair<uint64_t, std::shared_ptr<SegmentDesc>>>
++        fetched;
++    auto refresh = [&](uint64_t target_id) {
++        const uint64_t seq = remap_seq_.load();
++        auto desc = metadata_->getSegmentDescByID(target_id,
++                                                  /*force_update=*/true);
++        fetched[target_id] = {seq, desc};
++        return desc;
++    };
++    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
++        // One descriptor per target for the whole batch: every request of a
++        // target resolves against the same registration view.
++        std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>> views;
++        // The mapping each region of the batch resolved to.
++        std::unordered_map<std::pair<uint64_t, uint64_t>, uint64_t, PairHash>
++            used;
++        bool consistent = true;
++        dest_addrs.clear();
++        dest_addrs.reserve(requests.size());
++        // The mapped region of each request (target, region address).
++        std::vector<std::optional<std::pair<uint64_t, uint64_t>>> keys(
++            requests.size());
++        for (const auto *request : requests) {
++            uint64_t dest_addr = request->target_offset;
++            if (request->target_id != LOCAL_SEGMENT_ID) {
++                auto &view = views[request->target_id];
++                if (!view) {
++                    auto it = fetched.find(request->target_id);
++                    view = it != fetched.end()
++                               ? it->second.second
++                               : metadata_->getSegmentDescByID(
++                                     request->target_id);
++                }
++                auto region =
++                    findRemoteRegion(view, dest_addr, request->length);
++                if (!region) {
++                    // A late owner can publish its DRAM segment before
++                    // registering its SSD staging buffer. Refresh the
++                    // descriptor before rejecting a range; the batch is then
++                    // resolved again so no request keeps the older view.
++                    auto fresh = refresh(request->target_id);
++                    region =
++                        findRemoteRegion(fresh, dest_addr, request->length);
++                    if (!region) {
++                        LOG(ERROR)
++                            << "Requested address " << (void *)dest_addr
++                            << " to " << (void *)(dest_addr + request->length)
++                            << " not found!";
++                        return Status::Memory("device memory not registered");
++                    }
++                    LOG(INFO)
++                        << "NVLINK_REGION_REFRESHED segment=" << fresh->name;
++                    consistent = consistent && fresh == view;
++                    view = fresh;
++                }
++                auto fit = fetched.find(request->target_id);
++                uint64_t mapping = 0;
++                int rc = mapRemoteRegion(
++                    *region, dest_addr, request->target_id,
++                    fit != fetched.end() ? fit->second.first : 0, &mapping);
++                if (rc == kMappingDiffers) {
++                    // Another submission mapped a different registration of
++                    // this region, maybe a newer one: refresh the view and
++                    // resolve the batch again before replacing anything.
++                    view = refresh(request->target_id);
++                    consistent = false;
++                    dest_addrs.push_back(dest_addr);
++                    continue;
++                }
++                if (rc) {
++                    return Status::Memory("device memory not registered");
++                }
++                keys[dest_addrs.size()] =
++                    std::make_pair(request->target_id, region->addr);
++                auto [it, inserted] = used.emplace(
++                    std::make_pair(request->target_id, region->addr), mapping);
++                consistent = consistent && (inserted || it->second == mapping);
++            }
++            dest_addrs.push_back(dest_addr);
++        }
++        if (consistent) {
++            // A region re-mapped by another submission meanwhile (a
++            // re-registration) makes the batch resolve again. Each request
++            // pins its mapping under the same lock, so a replacement after
++            // this point retires it and keeps it open until the slices using
++            // it are freed.
++            RWSpinlock::ReadGuard guard(remap_lock_);
++            for (const auto &[key, mapping] : used) {
++                auto it = remap_entries_.find(key);
++                if (it == remap_entries_.end() ||
++                    it->second.installed_seq != mapping) {
++                    consistent = false;
++                    break;
++                }
++            }
++            if (consistent) {
++                pins.assign(requests.size(), nullptr);
++                for (size_t i = 0; i < keys.size(); ++i) {
++                    if (!keys[i]) continue;
++                    MappingPin *pin = remap_entries_.find(*keys[i])->second.pin;
++                    if (pin) pin->refs.fetch_add(1, std::memory_order_relaxed);
++                    pins[i] = pin;
++                }
++            }
++        }
++        if (consistent) return Status::OK();
++    }
++    LOG(ERROR)
++        << "NvlinkTransport: remote registrations changed during each of "
++        << kMaxAttempts << " attempts to resolve a batch";
++    return Status::Memory("NVLink registrations changed during submission");
++}
++
++const TransferMetadata::BufferDesc *NvlinkTransport::findRemoteRegion(
++    const std::shared_ptr<SegmentDesc> &desc, uint64_t addr, uint64_t length) {
++    if (!desc) return nullptr;
++    auto it = std::find_if(
++        desc->buffers.begin(), desc->buffers.end(), [&](const auto &entry) {
++            if (entry.shm_name.empty() || addr < entry.addr) return false;
++            const uint64_t offset = addr - entry.addr;
++            return offset <= entry.length && length <= entry.length - offset;
++        });
++    return it == desc->buffers.end() ? nullptr : &*it;
++}
++
+ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
+                                                  uint64_t length,
+                                                  uint64_t target_id) {
+     auto desc = metadata_->getSegmentDescByID(target_id);
+-    int index = 0;
+-    for (auto &entry : desc->buffers) {
+-        if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
+-            dest_addr + length <= entry.addr + entry.length) {
+-            remap_lock_.lockShared();
+-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
+-                auto shm_addr =
+-                    remap_entries_[std::make_pair(target_id, entry.addr)]
+-                        .shm_addr;
+-                remap_lock_.unlockShared();
+-                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
+-                return 0;
++    auto region = findRemoteRegion(desc, dest_addr, length);
++    if (!region && target_id != LOCAL_SEGMENT_ID) {
++        desc = metadata_->getSegmentDescByID(target_id, /*force_update=*/true);
++        region = findRemoteRegion(desc, dest_addr, length);
++        if (region) {
++            LOG(INFO) << "NVLINK_REGION_REFRESHED segment=" << desc->name;
++        }
++    }
++    if (!region) {
++        LOG(ERROR) << "Requested address " << (void *)dest_addr << " to "
++                   << (void *)(dest_addr + length) << " not found!";
++        return ERR_INVALID_ARGUMENT;
++    }
++    return mapRemoteRegion(*region, dest_addr, target_id,
++                           /*replace_up_to=*/UINT64_MAX);
++}
++
++void NvlinkTransport::releasePin(MappingPin *pin) {
++    if (pin && pin->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++        delete pin;
++    }
++}
++
++void NvlinkTransport::releaseSlicePin(Slice *slice) {
++    // An attempted copy that did not complete (an ambiguous submission or
++    // stream query error) may still run: keep the pin. One never attempted
++    // (stream setup failed) has nothing in flight.
++    if (slice->status == Slice::SUCCESS || !slice->local.cuda_stream) {
++        releasePin(static_cast<MappingPin *>(slice->local.mapping_pin));
++    }
++    slice->local.mapping_pin = nullptr;
++}
++
++void NvlinkTransport::takeIdleRetiredLocked(std::vector<OpenedShmEntry> *idle) {
++    // A retired mapping takes no new pin (pins are taken only on current
++    // mappings, under the shared lock), so one left with only its own
++    // reference stays unused.
++    auto &retired = retired_remap_entries_;
++    auto busy_end = std::partition(
++        retired.begin(), retired.end(), [](const OpenedShmEntry &entry) {
++            return entry.pin &&
++                   entry.pin->refs.load(std::memory_order_acquire) > 1;
++        });
++    idle->insert(idle->end(), busy_end, retired.end());
++    retired.erase(busy_end, retired.end());
++    retired_count_.store(retired.size(), std::memory_order_relaxed);
++}
++
++void NvlinkTransport::closeIdleRetired() {
++    std::vector<OpenedShmEntry> idle;
++    {
++        RWSpinlock::WriteGuard guard(remap_lock_);
++        takeIdleRetiredLocked(&idle);
++    }
++    for (auto &entry : idle) {
++        closeRemoteMapping(entry);
++        releasePin(entry.pin);
++    }
++}
++
++void NvlinkTransport::closeRemoteMapping(const OpenedShmEntry &entry) {
++    if (entry.owns_fabric_handle) {
++        cuMemUnmap((CUdeviceptr)entry.shm_addr, entry.length);
++        cuMemAddressFree((CUdeviceptr)entry.shm_addr, entry.length);
++        cuMemRelease(entry.fabric_handle);
++        return;
++    }
++    if (use_fabric_mem_) {
++        freePinnedLocalMemory(entry.shm_addr);
++        return;
++    }
++    cudaError_t close_err =
++        policy_->closeIpcMemHandle(entry.shm_addr, entry.device_id);
++    if (close_err != cudaSuccess) {
++        LOG(ERROR) << policy_->displayName()
++                   << ": cudaIpcCloseMemHandle failed: "
++                   << cudaGetErrorString(close_err);
++    }
++}
++
++int NvlinkTransport::mapRemoteRegion(const TransferMetadata::BufferDesc &entry,
++                                     uint64_t &dest_addr, uint64_t target_id,
++                                     uint64_t replace_up_to, uint64_t *mapping) {
++    // A mapping opened for an earlier registration at the same address maps
++    // that registration's memory. When the segment now registers another
++    // handle or length there, the new registration is mapped in its place.
++    // The old mapping is retired, not closed: a transfer issued before may
++    // still use it; it is closed once the slices using it are freed. A
++    // re-registration is seen
++    // when a range misses the cached descriptor and forces a refresh; with
++    // the metadata cache on, a request inside the cached extent keeps the
++    // cached registration until then (the metadata cache contract).
++    auto stale_mapping = [&](const OpenedShmEntry &opened) {
++        return opened.length != entry.length ||
++               opened.shm_name != entry.shm_name;
++    };
++    const auto key = std::make_pair(target_id, entry.addr);
++    remap_lock_.lockShared();
++    if (auto it = remap_entries_.find(key);
++        it != remap_entries_.end() && !stale_mapping(it->second)) {
++        void *shm_addr = it->second.shm_addr;
++        if (mapping) *mapping = it->second.installed_seq;
++        remap_lock_.unlockShared();
++        dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
++        return 0;
++    }
++    remap_lock_.unlockShared();
++    RWSpinlock::WriteGuard lock_guard(remap_lock_);
++    auto current = remap_entries_.find(key);
++    const bool replacing =
++        current != remap_entries_.end() && stale_mapping(current->second);
++    if (replacing) {
++        // A mapping installed after this view was fetched may be newer.
++        if (current->second.installed_seq > replace_up_to) {
++            return kMappingDiffers;
++        }
++        LOG(WARNING) << "NVLink segment " << target_id << " re-registered "
++                     << (void *)entry.addr << " (" << current->second.length
++                     << " -> " << entry.length
++                     << " bytes); mapping the new registration";
++    }
++    // The current mapping is retired only once the new one is open.
++    // Allocated before any CUDA resource is opened; owned by the new mapping.
++    auto pin = std::make_unique<MappingPin>();
++    auto install = [&](OpenedShmEntry &opened) {
++        opened.pin = pin.release();
++        if (replacing) {
++            retired_remap_entries_.push_back(current->second);
++            retired_count_.store(retired_remap_entries_.size(),
++                                 std::memory_order_relaxed);
++        }
++        opened.installed_seq = ++remap_seq_;
++        remap_entries_[key] = opened;
++    };
++    if (replacing || current == remap_entries_.end()) {
++        std::vector<unsigned char> output_buffer;
++        try {
++            deserializeBinaryData(entry.shm_name, output_buffer);
++        } catch (const std::exception &e) {
++            LOG(ERROR) << "NvlinkTransport: malformed handle for segment "
++                       << target_id << ": " << e.what();
++            return -1;
++        }
++        if (output_buffer.size() == sizeof(cudaIpcMemHandle_t) &&
++            !use_fabric_mem_) {
++            cudaIpcMemHandle_t handle;
++            memcpy(&handle, output_buffer.data(), sizeof(handle));
++            void *shm_addr = nullptr;
++            int ipc_device = -1;
++            cudaError_t err = policy_->openIpcMemHandle(&shm_addr, handle,
++                                                        entry.name, ipc_device);
++            if (err != cudaSuccess) {
++                LOG(ERROR) << policy_->displayName()
++                           << ": cudaIpcOpenMemHandle failed: "
++                           << cudaGetErrorString(err);
++                return -1;
+             }
+-            remap_lock_.unlockShared();
+-            RWSpinlock::WriteGuard lock_guard(remap_lock_);
+-            if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
+-                std::vector<unsigned char> output_buffer;
+-                deserializeBinaryData(entry.shm_name, output_buffer);
+-                if (output_buffer.size() == sizeof(cudaIpcMemHandle_t) &&
+-                    !use_fabric_mem_) {
+-                    cudaIpcMemHandle_t handle;
+-                    memcpy(&handle, output_buffer.data(), sizeof(handle));
+-                    void *shm_addr = nullptr;
+-                    int ipc_device = -1;
+-                    cudaError_t err = policy_->openIpcMemHandle(
+-                        &shm_addr, handle, entry.name, ipc_device);
+-                    if (err != cudaSuccess) {
+-                        LOG(ERROR) << policy_->displayName()
+-                                   << ": cudaIpcOpenMemHandle failed: "
+-                                   << cudaGetErrorString(err);
+-                        return -1;
+-                    }
+-                    OpenedShmEntry shm_entry;
+-                    shm_entry.shm_addr = shm_addr;
+-                    shm_entry.length = entry.length;
++            OpenedShmEntry shm_entry;
++            shm_entry.shm_addr = shm_addr;
++            shm_entry.length = entry.length;
++            shm_entry.shm_name = entry.shm_name;
+ #ifdef USE_MUSA
+-                    shm_entry.device_id = ipc_device;
++            shm_entry.device_id = ipc_device;
+ #endif
+-                    remap_entries_[std::make_pair(target_id, entry.addr)] =
+-                        shm_entry;
+-                } else if (output_buffer.size() == sizeof(CUmemFabricHandle) &&
+-                           use_fabric_mem_) {
+-                    CUmemFabricHandle export_handle;
+-                    memcpy(&export_handle, output_buffer.data(),
+-                           sizeof(export_handle));
+-                    void *shm_addr = nullptr;
+-                    CUmemGenericAllocationHandle handle;
+-                    auto result = cuMemImportFromShareableHandle(
+-                        &handle, &export_handle, CU_MEM_HANDLE_TYPE_FABRIC);
+-                    if (result != CUDA_SUCCESS) {
+-                        LOG(ERROR) << "NvlinkTransport: "
+-                                      "cuMemImportFromShareableHandle failed: "
+-                                   << result;
+-                        return -1;
+-                    }
+-                    result = cuMemAddressReserve((CUdeviceptr *)&shm_addr,
+-                                                 entry.length, 0, 0, 0);
+-                    if (result != CUDA_SUCCESS) {
+-                        LOG(ERROR)
+-                            << "NvlinkTransport: cuMemAddressReserve failed: "
+-                            << result;
+-                        return -1;
+-                    }
+-                    result = cuMemMap((CUdeviceptr)shm_addr, entry.length, 0,
+-                                      handle, 0);
+-                    if (result != CUDA_SUCCESS) {
+-                        LOG(ERROR)
+-                            << "NvlinkTransport: cuMemMap failed: " << result;
+-                        return -1;
+-                    }
++            install(shm_entry);
++        } else if (output_buffer.size() == sizeof(CUmemFabricHandle) &&
++                   use_fabric_mem_) {
++            CUmemFabricHandle export_handle;
++            memcpy(&export_handle, output_buffer.data(), sizeof(export_handle));
++            void *shm_addr = nullptr;
++            CUmemGenericAllocationHandle handle;
++            auto result = cuMemImportFromShareableHandle(
++                &handle, &export_handle, CU_MEM_HANDLE_TYPE_FABRIC);
++            if (result != CUDA_SUCCESS) {
++                LOG(ERROR) << "NvlinkTransport: "
++                              "cuMemImportFromShareableHandle failed: "
++                           << result;
++                return -1;
++            }
++            result = cuMemAddressReserve((CUdeviceptr *)&shm_addr, entry.length,
++                                         0, 0, 0);
++            if (result != CUDA_SUCCESS) {
++                LOG(ERROR) << "NvlinkTransport: cuMemAddressReserve failed: "
++                           << result;
++                cuMemRelease(handle);
++                return -1;
++            }
++            result =
++                cuMemMap((CUdeviceptr)shm_addr, entry.length, 0, handle, 0);
++            if (result != CUDA_SUCCESS) {
++                LOG(ERROR) << "NvlinkTransport: cuMemMap failed: " << result;
++                cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
++                cuMemRelease(handle);
++                return -1;
++            }
+ 
+-                    int device_count;
+-                    cudaGetDeviceCount(&device_count);
+-                    CUmemAccessDesc accessDesc[device_count];
+-                    for (int device_id = 0; device_id < device_count;
+-                         ++device_id) {
+-                        accessDesc[device_id].location.type =
+-                            CU_MEM_LOCATION_TYPE_DEVICE;
+-                        accessDesc[device_id].location.id = device_id;
+-                        accessDesc[device_id].flags =
+-                            CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-                    }
+-                    result = cuMemSetAccess((CUdeviceptr)shm_addr, entry.length,
+-                                            accessDesc, device_count);
+-                    if (result != CUDA_SUCCESS) {
+-                        LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
+-                                   << result;
+-                        return -1;
+-                    }
+-                    OpenedShmEntry shm_entry;
+-                    shm_entry.shm_addr = shm_addr;
+-                    shm_entry.length = entry.length;
+-                    remap_entries_[std::make_pair(target_id, entry.addr)] =
+-                        shm_entry;
+-                } else {
+-                    LOG(ERROR) << "Mismatched NVLink data transfer method";
+-                    return -1;
++            int device_count = 0;
++            if (cudaGetDeviceCount(&device_count) != cudaSuccess ||
++                device_count <= 0) {
++                LOG(ERROR) << "NvlinkTransport: cudaGetDeviceCount failed";
++                result = CUDA_ERROR_NO_DEVICE;
++            } else {
++                std::vector<CUmemAccessDesc> accessDesc(device_count);
++                for (int device_id = 0; device_id < device_count;
++                     ++device_id) {
++                    accessDesc[device_id].location.type =
++                        CU_MEM_LOCATION_TYPE_DEVICE;
++                    accessDesc[device_id].location.id = device_id;
++                    accessDesc[device_id].flags =
++                        CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++                }
++                result = cuMemSetAccess((CUdeviceptr)shm_addr, entry.length,
++                                        accessDesc.data(), device_count);
++                if (result != CUDA_SUCCESS) {
++                    LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
++                               << result;
+                 }
+             }
+-            auto shm_addr =
+-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
+-            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
+-            return 0;
++            if (result != CUDA_SUCCESS) {
++                cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
++                cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
++                cuMemRelease(handle);
++                return -1;
++            }
++            OpenedShmEntry shm_entry;
++            shm_entry.shm_addr = shm_addr;
++            shm_entry.length = entry.length;
++            shm_entry.shm_name = entry.shm_name;
++            // The imported handle is released when the mapping is closed.
++            shm_entry.fabric_handle = handle;
++            shm_entry.owns_fabric_handle = true;
++            install(shm_entry);
++        } else {
++            LOG(ERROR) << "Mismatched NVLink data transfer method";
++            return -1;
+         }
+-        index++;
+     }
+-    LOG(ERROR) << "Requested address " << (void *)dest_addr << " to "
+-               << (void *)(dest_addr + length) << " not found!";
+-    return ERR_INVALID_ARGUMENT;
++    void *shm_addr = remap_entries_[key].shm_addr;
++    if (mapping) *mapping = remap_entries_[key].installed_seq;
++    dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
++    return 0;
+ }
+ 
+ int NvlinkTransport::registerLocalMemoryBatch(
+diff --git a/mooncake-transfer-engine/tests/CMakeLists.txt b/mooncake-transfer-engine/tests/CMakeLists.txt
+index 2a3292e4..c47bc6a3 100644
+--- a/mooncake-transfer-engine/tests/CMakeLists.txt
++++ b/mooncake-transfer-engine/tests/CMakeLists.txt
+@@ -337,7 +337,7 @@ if(USE_MNNVL)
+       NAME nvlink_host_numa_registration_test
+       COMMAND
+         ${CMAKE_COMMAND} -E env --unset=MC_USE_NVLINK_IPC
+-        GTEST_FILTER=NvlinkHostNumaRegistrationTest.*
++        GTEST_FILTER=NvlinkHostNumaRegistrationTest.*:NvlinkRelocationTest.*
+         $<TARGET_FILE:nvlink_transport_test>)
+     set_tests_properties(nvlink_host_numa_registration_test
+                          PROPERTIES LABELS "nvlink_vmm_unit")
+diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
+index 8ff0c4e5..1ec4ed2f 100644
+--- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
++++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
+@@ -8,6 +8,7 @@
+ #include <condition_variable>
+ #include <future>
+ 
++#include "config.h"
+ #include "cuda_alike.h"
+ #include "transfer_engine.h"
+ #include "transfer_metadata.h"
+@@ -39,6 +40,122 @@ class NvlinkTransportTestPeer {
+     using RemoveLocalMemoryBufferOp =
+         NvlinkTransport::RemoveLocalMemoryBufferOp;
+     using UpdateLocalSegmentDescOp = NvlinkTransport::UpdateLocalSegmentDescOp;
++    using BatchDesc = NvlinkTransport::BatchDesc;
++    static constexpr int kMappingDiffers = NvlinkTransport::kMappingDiffers;
++
++    static int MapRegion(NvlinkTransport& transport,
++                         const TransferMetadata::BufferDesc& entry,
++                         uint64_t target_id, uint64_t replace_up_to) {
++        uint64_t dest_addr = entry.addr;
++        return transport.mapRemoteRegion(entry, dest_addr, target_id,
++                                         replace_up_to);
++    }
++    // A fake mapping, never opened: DropMappings removes it before teardown.
++    static void InstallMapping(NvlinkTransport& transport, uint64_t target_id,
++                               const TransferMetadata::BufferDesc& entry,
++                               uint64_t installed_seq) {
++        NvlinkTransport::OpenedShmEntry opened{};
++        opened.length = entry.length;
++        opened.shm_name = entry.shm_name;
++        opened.installed_seq = installed_seq;
++        transport.remap_entries_[{target_id, entry.addr}] = opened;
++    }
++    static std::string MappedHandle(NvlinkTransport& transport,
++                                    uint64_t target_id, uint64_t addr) {
++        auto it = transport.remap_entries_.find({target_id, addr});
++        return it == transport.remap_entries_.end() ? "" : it->second.shm_name;
++    }
++    static void DropMappings(NvlinkTransport& transport) {
++        for (auto& [_, entry] : transport.remap_entries_) {
++            NvlinkTransport::releasePin(entry.pin);
++        }
++        for (auto& entry : transport.retired_remap_entries_) {
++            NvlinkTransport::releasePin(entry.pin);
++        }
++        transport.remap_entries_.clear();
++        transport.retired_remap_entries_.clear();
++    }
++    // Gives a fake mapping a pin; closing it then only fails CUDA calls on a
++    // null address and handle (owns_fabric_handle).
++    static void PinMapping(NvlinkTransport& transport, uint64_t target_id,
++                           uint64_t addr) {
++        auto& entry = transport.remap_entries_[{target_id, addr}];
++        entry.pin = new NvlinkTransport::MappingPin();
++        entry.owns_fabric_handle = true;
++    }
++    // Records the mappings closed through the IPC policy (fake mappings are
++    // never opened, so nothing is really closed).
++    struct ClosePolicy : GpuIpcTransportPolicy {
++        std::shared_ptr<GpuIpcTransportPolicy> inner;
++        mutable std::vector<void*> closed;
++        const char* protocol() const override { return inner->protocol(); }
++        const char* displayName() const override {
++            return inner->displayName();
++        }
++        int selectStreamDevice(const void* local, const void* src,
++                               const void* dst) const override {
++            return inner->selectStreamDevice(local, src, dst);
++        }
++        cudaError_t openIpcMemHandle(void** address, cudaIpcMemHandle_t handle,
++                                     const std::string& location,
++                                     int& device) const override {
++            return inner->openIpcMemHandle(address, handle, location, device);
++        }
++        cudaError_t closeIpcMemHandle(void* address, int) const override {
++            closed.push_back(address);
++            return cudaSuccess;
++        }
++    };
++    // Routes the mapping at `addr` through the IPC close path, at `shm_addr`.
++    static std::shared_ptr<ClosePolicy> RecordCloses(
++        NvlinkTransport& transport) {
++        auto policy = std::make_shared<ClosePolicy>();
++        policy->inner = transport.policy_;
++        transport.policy_ = policy;
++        transport.use_fabric_mem_ = false;
++        return policy;
++    }
++    static void UseIpcClose(NvlinkTransport& transport, uint64_t target_id,
++                            uint64_t addr, void* shm_addr) {
++        auto& entry = transport.remap_entries_[{target_id, addr}];
++        entry.owns_fabric_handle = false;
++        entry.shm_addr = shm_addr;
++    }
++    static size_t RetiredCount(NvlinkTransport& transport) {
++        return transport.retired_remap_entries_.size();
++    }
++    static Status Relocate(NvlinkTransport& transport,
++                           const std::vector<const Transport::TransferRequest*>&
++                               requests,
++                           std::vector<uint64_t>& dest_addrs,
++                           std::vector<void*>& pins) {
++        return transport.relocateRequests(requests, dest_addrs, pins);
++    }
++    static void* MappingPinOf(NvlinkTransport& transport, uint64_t target_id,
++                              uint64_t addr) {
++        return transport.remap_entries_[{target_id, addr}].pin;
++    }
++    static int64_t PinRefs(void* pin) {
++        return static_cast<NvlinkTransport::MappingPin*>(pin)->refs.load();
++    }
++    // Retires the mapping as a re-registration would.
++    static void Retire(NvlinkTransport& transport, uint64_t target_id,
++                       uint64_t addr) {
++        auto it = transport.remap_entries_.find({target_id, addr});
++        transport.retired_remap_entries_.push_back(it->second);
++        transport.retired_count_ = transport.retired_remap_entries_.size();
++        transport.remap_entries_.erase(it);
++    }
++    // Frees a finished slice that holds `pin`, as freeing its task does.
++    static void FreeSliceWithPin(void* pin, bool succeeded) {
++        auto* slice = NvlinkTransport::getSliceCache().allocate();
++        slice->status = succeeded ? Transport::Slice::SUCCESS
++                                  : Transport::Slice::FAILED;
++        slice->local.mapping_pin = pin;
++        slice->local.cuda_stream = reinterpret_cast<void*>(1);  // was posted
++        slice->cleanup_callback = NvlinkTransport::releaseSlicePin;
++        NvlinkTransport::getSliceCache().deallocate(slice);
++    }
+ 
+     static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
+         void* base, size_t length, const DriverApi& api, bool mapped = false) {
+@@ -959,6 +1076,178 @@ TEST(NvlinkHostNumaRegistrationTest,
+     EXPECT_TRUE(ob->Release().ok());
+ }
+ 
++TEST(NvlinkRelocationTest, FailedRelocationLeavesNoPendingSlice) {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        GTEST_SKIP() << "needs a CUDA device";
++    }
++    NvlinkTransport transport;
++    auto metadata = NvlinkTransportTestPeer::Configure(transport);
++    // A peer that registers nothing and cannot be reached: the descriptor
++    // refresh finds no region for the second request.
++    const std::string peer_name = "127.0.0.1:1";
++    auto peer = std::make_shared<TransferMetadata::SegmentDesc>();
++    peer->name = peer_name;
++    peer->protocol = "nvlink";
++    constexpr SegmentID kPeerId = 1;
++    ASSERT_EQ(metadata->addLocalSegment(kPeerId, peer_name, std::move(peer)),
++              0);
++
++    char source[64] = {};
++    char local_target[64] = {};
++    std::vector<Transport::TransferRequest> entries(2);
++    entries[0].opcode = Transport::TransferRequest::WRITE;
++    entries[0].source = source;
++    entries[0].target_id = LOCAL_SEGMENT_ID;
++    entries[0].target_offset = reinterpret_cast<uint64_t>(local_target);
++    entries[0].length = sizeof(source);
++    entries[1] = entries[0];
++    entries[1].target_id = kPeerId;
++    entries[1].target_offset = 0x1000;
++
++    BatchID batch = transport.allocateBatchID(entries.size());
++    // The relocation failure, not an earlier CUDA synchronization error.
++    Status status = transport.submitTransfer(batch, entries);
++    EXPECT_TRUE(status.IsMemory()) << status.ToString();
++    auto& batch_desc =
++        *reinterpret_cast<NvlinkTransportTestPeer::BatchDesc*>(batch);
++    // The first request was resolvable, but no task or slice of the batch
++    // may be left pending once the second one fails.
++    EXPECT_TRUE(batch_desc.task_list.empty());
++    EXPECT_TRUE(transport.freeBatchID(batch).ok());
++
++    // Task path (MultiTransport, scatter): the tasks exist before the
++    // submission, so each one must read FAILED, not a zero-slice COMPLETED.
++    std::vector<Transport::TransferTask> tasks(entries.size());
++    std::vector<Transport::TransferTask*> task_ptrs;
++    for (size_t i = 0; i < entries.size(); ++i) {
++        tasks[i].request = &entries[i];
++        task_ptrs.push_back(&tasks[i]);
++    }
++    status = transport.submitTransferTask(task_ptrs);
++    EXPECT_TRUE(status.IsMemory()) << status.ToString();
++    for (const auto& task : tasks) {
++        EXPECT_EQ(static_cast<uint64_t>(task.slice_count), 1U);
++        EXPECT_EQ(static_cast<uint64_t>(task.failed_slice_count), 1U);
++        EXPECT_EQ(static_cast<uint64_t>(task.success_slice_count), 0U);
++    }
++}
++
++TEST(NvlinkRelocationTest, ReplacesOnlyAMappingOlderThanTheView) {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        GTEST_SKIP() << "needs a CUDA device";
++    }
++    NvlinkTransport transport;
++    NvlinkTransportTestPeer::Configure(transport);
++    constexpr SegmentID kPeerId = 1;
++    auto region = [](const std::string& handle) {
++        TransferMetadata::BufferDesc buffer;
++        buffer.addr = 0x10000;
++        buffer.length = 0x1000;
++        buffer.shm_name = handle;  // one hex byte: never a valid handle
++        return buffer;
++    };
++    // Another submission mapped "bb" as the 5th installation. A view fetched
++    // before that ("aa", fetched at sequence 4) must not replace it.
++    NvlinkTransportTestPeer::InstallMapping(transport, kPeerId, region("bb"), 5);
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("aa"), kPeerId, 4),
++        NvlinkTransportTestPeer::kMappingDiffers);
++    EXPECT_EQ(NvlinkTransportTestPeer::MappedHandle(transport, kPeerId, 0x10000),
++              "bb");
++    // A view fetched after it may replace it; the fake handle fails to open,
++    // so the current mapping (and its sequence) stays.
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("cc"), kPeerId, 5),
++        -1);
++    EXPECT_EQ(NvlinkTransportTestPeer::MappedHandle(transport, kPeerId, 0x10000),
++              "bb");
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("aa"), kPeerId, 4),
++        NvlinkTransportTestPeer::kMappingDiffers);
++    NvlinkTransportTestPeer::DropMappings(transport);
++}
++
++TEST(NvlinkRelocationTest, RetiredMappingClosesOnceItsSlicesAreFreed) {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        GTEST_SKIP() << "needs a CUDA device";
++    }
++    // The fake peer exists only in the metadata cache.
++    struct ScopedMetacache {
++        bool old = globalConfig().metacache;
++        ScopedMetacache() { globalConfig().metacache = true; }
++        ~ScopedMetacache() { globalConfig().metacache = old; }
++    } metacache;
++    NvlinkTransport transport;
++    auto metadata = NvlinkTransportTestPeer::Configure(transport);
++    auto peer = std::make_shared<TransferMetadata::SegmentDesc>();
++    peer->name = "127.0.0.1:1";
++    peer->protocol = "nvlink";
++    constexpr SegmentID kPeerId = 1;
++    std::vector<Transport::TransferRequest> requests(3);
++    for (uint64_t r = 0; r < 2; ++r) {  // regions A (0x10000) and B (0x20000)
++        TransferMetadata::BufferDesc buffer;
++        buffer.addr = 0x10000 * (r + 1);
++        buffer.length = 0x1000;
++        buffer.shm_name = r ? "bb" : "aa";
++        peer->buffers.push_back(buffer);
++        // Current (fake, never opened) mappings, each with its pin.
++        NvlinkTransportTestPeer::InstallMapping(transport, kPeerId, buffer,
++                                                r + 1);
++        NvlinkTransportTestPeer::PinMapping(transport, kPeerId, buffer.addr);
++        NvlinkTransportTestPeer::UseIpcClose(
++            transport, kPeerId, buffer.addr,
++            reinterpret_cast<void*>(buffer.addr));
++    }
++    auto closes = NvlinkTransportTestPeer::RecordCloses(transport);
++    const std::vector<void*> closed_a{reinterpret_cast<void*>(0x10000)};
++    const std::string peer_name = peer->name;
++    ASSERT_EQ(metadata->addLocalSegment(kPeerId, peer_name, std::move(peer)),
++              0);
++    // Two requests use region A, one region B.
++    for (size_t i = 0; i < requests.size(); ++i) {
++        requests[i].opcode = Transport::TransferRequest::WRITE;
++        requests[i].target_id = kPeerId;
++        requests[i].target_offset = (i < 2 ? 0x10000 : 0x20000) + 0x10 * i;
++        requests[i].length = 0x10;
++    }
++    std::vector<uint64_t> dest_addrs;
++    std::vector<void*> pins;
++    ASSERT_TRUE(NvlinkTransportTestPeer::Relocate(
++                    transport, {&requests[0], &requests[1], &requests[2]},
++                    dest_addrs, pins)
++                    .ok());
++    // Each request pins the mapping it resolved to.
++    ASSERT_EQ(pins.size(), 3U);
++    EXPECT_EQ(pins[0], pins[1]);
++    EXPECT_EQ(NvlinkTransportTestPeer::PinRefs(pins[0]), 3);
++    EXPECT_EQ(NvlinkTransportTestPeer::PinRefs(pins[2]), 2);
++    // Re-registrations retire both. A retired mapping stays open while a
++    // slice uses it, and the next submission closes it once its slices are
++    // freed; a failed slice's copy may still run, so it keeps its mapping.
++    NvlinkTransportTestPeer::Retire(transport, kPeerId, 0x10000);
++    NvlinkTransportTestPeer::Retire(transport, kPeerId, 0x20000);
++    auto sweep = [&] {
++        std::vector<uint64_t> d;
++        std::vector<void*> p;
++        EXPECT_TRUE(NvlinkTransportTestPeer::Relocate(transport, {}, d, p).ok());
++        return NvlinkTransportTestPeer::RetiredCount(transport);
++    };
++    EXPECT_EQ(sweep(), 2U);
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[0], true);
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[2], false);
++    EXPECT_EQ(sweep(), 2U);
++    EXPECT_TRUE(closes->closed.empty());
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[1], true);
++    EXPECT_EQ(sweep(), 1U);  // A closed; B kept for its failed slice
++    EXPECT_EQ(closes->closed, closed_a);
++    EXPECT_EQ(sweep(), 1U);  // closed once
++    EXPECT_EQ(closes->closed, closed_a);
++    NvlinkTransportTestPeer::DropMappings(transport);
++}
++
+ }  // namespace
+ #endif
+ 
