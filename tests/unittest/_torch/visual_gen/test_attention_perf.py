@@ -92,15 +92,18 @@ def _require_attention_backend(backend: str) -> None:
 try:
     import nvtx
 
+    range_start = getattr(nvtx, "range_start", None)
+    range_end = getattr(nvtx, "range_end", None)
     NVTX_AVAILABLE = True
     if hasattr(nvtx, "annotate"):
         NVTX_METHOD = "annotate"
-    elif hasattr(nvtx, "range_start") and hasattr(nvtx, "range_end"):
+    elif callable(range_start) and callable(range_end):
         NVTX_METHOD = "range"
     else:
         NVTX_METHOD = None
         NVTX_AVAILABLE = False
 except ImportError:
+    range_start = range_end = None
     NVTX_AVAILABLE = False
     NVTX_METHOD = None
 
@@ -159,12 +162,12 @@ def nvtx_range(name: str):
         if NVTX_METHOD == "annotate":
             with nvtx.annotate(name):
                 yield
-        elif NVTX_METHOD == "range":
-            range_id = nvtx.range_start(name)
+        elif range_start is not None and range_end is not None:
+            range_id = range_start(name)
             try:
                 yield
             finally:
-                nvtx.range_end(range_id)
+                range_end(range_id)
         else:
             yield
     else:
@@ -781,6 +784,12 @@ class WanAttentionPerformanceBenchmark:
 # ============================================================================
 
 
+# Pytest checks backend selection and timing sanity. The standalone benchmarks
+# use longer runs for performance measurements.
+_TEST_WARMUP_ITERATIONS = 2
+_TEST_BENCHMARK_ITERATIONS = 5
+
+
 class TestWanAttentionPerformance:
     """Pytest test class for WAN attention performance."""
 
@@ -788,8 +797,8 @@ class TestWanAttentionPerformance:
     def setup(self):
         """Setup test environment."""
         self.benchmark = WanAttentionPerformanceBenchmark(
-            warmup_iterations=5,
-            benchmark_iterations=20,
+            warmup_iterations=_TEST_WARMUP_ITERATIONS,
+            benchmark_iterations=_TEST_BENCHMARK_ITERATIONS,
         )
 
     @pytest.mark.parametrize("head_dim", [64, 128])
@@ -878,8 +887,8 @@ class TestFlashAttn4Performance:
         if not _flash_attn4_available:
             pytest.fail("FlashAttention 4 backend is required for TestFlashAttn4Performance")
         self.benchmark = WanAttentionPerformanceBenchmark(
-            warmup_iterations=5,
-            benchmark_iterations=20,
+            warmup_iterations=_TEST_WARMUP_ITERATIONS,
+            benchmark_iterations=_TEST_BENCHMARK_ITERATIONS,
         )
         # Override backends so benchmark_comparison covers VANILLA and FA4
         self.benchmark.backends = ["VANILLA", "FA4"]
@@ -950,8 +959,8 @@ class TestFlashAttn4CrossAttnPerformance:
         if not _flash_attn4_available:
             pytest.fail("FlashAttention 4 backend is required for TestFlashAttn4Performance")
         self.benchmark = WanAttentionPerformanceBenchmark(
-            warmup_iterations=5,
-            benchmark_iterations=20,
+            warmup_iterations=_TEST_WARMUP_ITERATIONS,
+            benchmark_iterations=_TEST_BENCHMARK_ITERATIONS,
         )
         self.device = self.benchmark.device
         self.dtype = self.benchmark.dtype
@@ -1063,8 +1072,8 @@ class TestVsaVsFa4KernelPerformance:
             pytest.skip("cuda-bindings or cutlass-dsl not importable (VSA CuTe path)")
         self.device = torch.device("cuda")
         self.dtype = torch.bfloat16
-        self.warmup = 10
-        self.iters = 50
+        self.warmup = _TEST_WARMUP_ITERATIONS
+        self.iters = _TEST_BENCHMARK_ITERATIONS
         self._cute_fn = block_sparse_attn_from_indices_cute
         self._is_cute_supported = is_cute_supported
 
@@ -1208,7 +1217,8 @@ class TestVsaVsVanillaWan22T2v14bModulePerformance:
             pytest.skip("cuda-bindings or cutlass-dsl not importable (VSA CuTe path)")
         self._is_cute_supported = is_cute_supported
         self.benchmark = WanAttentionPerformanceBenchmark(
-            warmup_iterations=5, benchmark_iterations=20
+            warmup_iterations=_TEST_WARMUP_ITERATIONS,
+            benchmark_iterations=_TEST_BENCHMARK_ITERATIONS,
         )
 
     @pytest.mark.parametrize(
@@ -1310,8 +1320,8 @@ class TestSageAttentionPerformance:
     @pytest.fixture(autouse=True)
     def setup(self):
         self.benchmark = WanAttentionPerformanceBenchmark(
-            warmup_iterations=5,
-            benchmark_iterations=20,
+            warmup_iterations=_TEST_WARMUP_ITERATIONS,
+            benchmark_iterations=_TEST_BENCHMARK_ITERATIONS,
         )
 
     def _bench(

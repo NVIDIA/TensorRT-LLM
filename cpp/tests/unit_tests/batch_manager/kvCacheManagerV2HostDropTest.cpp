@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// Host-drop hand-off of the last host-memory cache level: the synchronous hook and the pinned ring.
+// Host-drop hand-off of the last host-memory cache level through the pinned ring.
 
 #include "kvCacheManagerV2TestUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
@@ -33,8 +33,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -60,6 +58,37 @@ bool allBytesEqual(void const* data, size_t size, uint8_t expected)
 {
     auto const* bytes = static_cast<uint8_t const*>(data);
     return std::all_of(bytes, bytes + size, [expected](uint8_t byte) { return byte == expected; });
+}
+
+//! The pages the ring has finished copying, waiting (bounded) for at least `expected` records.
+std::vector<HostDropRingRecord> drainAtLeast(StorageManager& storage, size_t expected)
+{
+    std::vector<HostDropRingRecord> out;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (out.size() < expected && std::chrono::steady_clock::now() < deadline)
+    {
+        auto batch = storage.drainHostDrops(4096);
+        if (batch.empty())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (auto& record : batch)
+        {
+            out.push_back(std::move(record));
+        }
+    }
+    return out;
+}
+
+//! Releases the ring slots of `records`, so teardown does not wait for them.
+void releaseAll(StorageManager& storage, std::vector<HostDropRingRecord> const& records)
+{
+    std::vector<int32_t> slots;
+    for (auto const& record : records)
+    {
+        slots.push_back(record.slot);
+    }
+    storage.releaseHostDropSlots(slots);
 }
 
 //! A worker that polls `stop`: on every exit path, a failed assertion or an exception included, it is told to stop
@@ -168,25 +197,9 @@ protected:
         return keys;
     }
 
-    //! The pages the async ring has finished copying, waiting (bounded) for at least `expected` records.
     std::vector<HostDropRingRecord> drainAtLeast(size_t expected)
     {
-        auto& storage = mManager->storage();
-        std::vector<HostDropRingRecord> out;
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (out.size() < expected && std::chrono::steady_clock::now() < deadline)
-        {
-            auto batch = storage.drainHostDrops(4096);
-            if (batch.empty())
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            for (auto& record : batch)
-            {
-                out.push_back(std::move(record));
-            }
-        }
-        return out;
+        return ::drainAtLeast(mManager->storage(), expected);
     }
 
     std::shared_ptr<KvCacheManager> mManager;
@@ -197,116 +210,32 @@ protected:
     std::map<std::string, uint8_t> mPatterns; // radix key -> fill byte
 };
 
-TEST_F(HostDropTest, HookReceivesEachDroppedPageWithItsHostBytes)
-{
-    auto& storage = mManager->storage();
-    std::vector<HostDropRecord> seen;
-    std::vector<bool> contentMatches;
-    size_t hostBytes = 0;
-    (void) storage.setHostDropHook(
-        [&](std::vector<HostDropRecord> const& records)
-        {
-            for (auto const& record : records)
-            {
-                seen.push_back(record);
-                // The address is valid only during the call: check the host copy's bytes here.
-                auto const it = mPatterns.find(record.key);
-                contentMatches.push_back(it != mPatterns.end()
-                    && allBytesEqual(reinterpret_cast<void const*>(record.address), mHotBytes, it->second));
-            }
-        });
-    ASSERT_TRUE(storage.hasHostDropHook());
-    hostBytes = storage.slotSize(kHostLevel, storage.getPoolGroupIndex(kHostLevel, kLifeCycle)).at(PoolIndex{0});
-
-    auto const first = commitRound();
-    commitRound();
-    EXPECT_TRUE(seen.empty()) << "nothing drops while the host level has room";
-    commitRound(); // the second round moves to the host level, which drops the first
-    ASSERT_EQ(seen.size(), 2U);
-    std::vector<std::string> keys;
-    for (size_t i = 0; i < seen.size(); ++i)
-    {
-        keys.push_back(seen[i].key);
-        EXPECT_EQ(seen[i].lifeCycle, kLifeCycle.value());
-        EXPECT_EQ(seen[i].numTokens, mManager->tokensPerBlock());
-        EXPECT_EQ(seen[i].bytes, hostBytes);
-        EXPECT_NE(seen[i].address, 0U);
-        EXPECT_TRUE(contentMatches[i]) << "record " << i << " does not point at its page's host copy";
-    }
-    std::sort(keys.begin(), keys.end());
-    auto expected = first;
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(keys, expected);
-    // A page handed off on eviction is not handed off again when it is destroyed.
-    EXPECT_EQ(storage.hostDropStats().handed.load(), 2);
-
-    EXPECT_EQ(storage.hostDropStats().errors.load(), 0);
-}
-
-TEST_F(HostDropTest, HookExceptionIsCountedAndEvictionContinues)
-{
-    auto& storage = mManager->storage();
-    int calls = 0;
-    (void) storage.setHostDropHook(
-        [&](std::vector<HostDropRecord> const&)
-        {
-            ++calls;
-            throw std::runtime_error("consumer failure");
-        });
-    for (int round = 0; round < 4; ++round)
-    {
-        commitRound();
-    }
-    EXPECT_EQ(calls, 2);
-    EXPECT_EQ(storage.hostDropStats().errors.load(), 2);
-    EXPECT_EQ(storage.hostDropStats().handed.load(), 0);
-    // Eviction went on: the host level holds the last round, and the dropped pages' slots were reused for it.
-    auto const hostStats = storage.getStatistics(kHostLevel);
-    EXPECT_EQ(hostStats.evictable, 2);
-    EXPECT_EQ(hostStats.free, 0);
-}
-
-TEST_F(HostDropTest, ShutdownReleasesTheHook)
-{
-    // A hook that refers back to its owner forms a cycle through the manager; shutdown() must break it.
-    auto owner = std::make_shared<int>(0);
-    std::weak_ptr<int> const watch = owner;
-    (void) mManager->storage().setHostDropHook([owner](std::vector<HostDropRecord> const&) {});
-    owner.reset();
-    ASSERT_FALSE(watch.expired());
-    mManager->shutdown();
-    EXPECT_TRUE(watch.expired());
-    EXPECT_FALSE(mManager->storage().hasHostDropHook());
-}
-
 TEST_F(HostDropTest, PagesPrunedWithADroppedParentAreHandedOff)
 {
     auto& storage = mManager->storage();
-    std::vector<std::string> handedKeys;
-    (void) storage.setHostDropHook(
-        [&](std::vector<HostDropRecord> const& records)
-        {
-            for (auto const& record : records)
-            {
-                handedKeys.push_back(record.key);
-            }
-        });
+    (void) storage.setUpHostDropRing(/*ringBytes=*/0);
     auto first = commitRound();
     commitRound(); // moves `first` down to the host level
     // A one-page round moves one page down, so the host level drops one page. Dropping the parent of `first` removes
     // its block's subtree, which frees the child too: it must be handed off with the parent, not lost silently.
     commitChain(1);
-    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto const records = drainAtLeast(2);
+    std::vector<std::string> handedKeys;
+    for (auto const& record : records)
+    {
+        handedKeys.push_back(record.key);
+    }
     std::sort(handedKeys.begin(), handedKeys.end());
     std::sort(first.begin(), first.end());
     EXPECT_EQ(handedKeys, first);
     EXPECT_EQ(storage.hostDropStats().handed.load(), 2);
+    releaseAll(storage, records);
 }
 
 TEST_F(HostDropTest, TeardownClosesTheRing)
 {
     auto& storage = mManager->storage();
-    (void) storage.setUpHostDropRing(/*ringBytes=*/0, /*preferKernel=*/false);
+    (void) storage.setUpHostDropRing(/*ringBytes=*/0);
     commitRound();
     commitRound();
     commitRound(); // the first round dropped into the ring
@@ -418,25 +347,22 @@ private:
 TEST_F(HybridHostDropTest, PagesOfEveryPoolGroupAreHandedOffBeforeAnyIsCleared)
 {
     auto& storage = mManager->storage();
-    std::vector<std::pair<std::string, int32_t>> handed;
-    (void) storage.setHostDropHook(
-        [&](std::vector<HostDropRecord> const& records)
-        {
-            for (auto const& record : records)
-            {
-                handed.emplace_back(record.key, record.lifeCycle);
-            }
-        });
+    (void) storage.setUpHostDropRing(/*ringBytes=*/0);
     // Chain A (two attention pages, an SSM page on its child) goes down to the host level, filling both of its pools.
     auto const chainA = commitChain(2);
     commitChain(4);
-    ASSERT_TRUE(handed.empty());
+    ASSERT_TRUE(storage.drainHostDrops(4096).empty());
     ASSERT_EQ(storage.getStatistics(kHostLevel, storage.getPoolGroupIndex(kHostLevel, kSsm)).free, 0);
     // One more page of each life cycle comes down, so one eviction drops an attention page of chain A and its SSM
     // page together, from two pool groups. Clearing the attention group first prunes chain A's subtree, which would
     // unlink the SSM page already popped for the other group: every page of chain A must still be handed off.
     commitChain(1);
-    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto const records = drainAtLeast(storage, 3);
+    std::vector<std::pair<std::string, int32_t>> handed;
+    for (auto const& record : records)
+    {
+        handed.emplace_back(record.key, record.lifeCycle);
+    }
     std::sort(handed.begin(), handed.end());
     std::vector<std::pair<std::string, int32_t>> const expected{
         {chainA[0], kAttention.value()}, {chainA[1], kAttention.value()}, {chainA[1], kSsm.value()}};
@@ -444,33 +370,18 @@ TEST_F(HybridHostDropTest, PagesOfEveryPoolGroupAreHandedOffBeforeAnyIsCleared)
     std::sort(sortedExpected.begin(), sortedExpected.end());
     EXPECT_EQ(handed, sortedExpected);
     EXPECT_EQ(storage.hostDropStats().handed.load(), 3);
+    releaseAll(storage, records);
 }
 
-class HostDropRingTest : public HostDropTest, public ::testing::WithParamInterface<bool>
+TEST_F(HostDropTest, RingCopiesDroppedPagesAndRecyclesSlots)
 {
-};
-
-TEST_P(HostDropRingTest, RingCopiesDroppedPagesAndRecyclesSlots)
-{
-    bool const preferKernel = GetParam();
     auto& storage = mManager->storage();
-    auto const info = storage.setUpHostDropRing(/*ringBytes=*/0, preferKernel);
-    if (preferKernel && !info.kernelCopy)
-    {
-        GTEST_SKIP() << "the batched page-copy kernel is not available on this device";
-    }
+    auto const info = storage.setUpHostDropRing(/*ringBytes=*/0);
     EXPECT_TRUE(storage.hostDropAsync());
     EXPECT_NE(info.address, 0U);
     EXPECT_EQ(info.numSlots, 16) << "the ring has at least 16 slots";
     EXPECT_GE(info.slotBytes, mHotBytes);
     EXPECT_EQ(info.slotBytes % 4096, 0U);
-    if (!preferKernel)
-    {
-        EXPECT_FALSE(info.kernelCopy);
-    }
-    // The synchronous hook is not called once the ring is up.
-    int hookCalls = 0;
-    (void) storage.setHostDropHook([&](std::vector<HostDropRecord> const&) { ++hookCalls; });
 
     auto const first = commitRound();
     commitRound();
@@ -479,7 +390,6 @@ TEST_P(HostDropRingTest, RingCopiesDroppedPagesAndRecyclesSlots)
 
     auto records = drainAtLeast(2);
     ASSERT_EQ(records.size(), 2U);
-    EXPECT_EQ(hookCalls, 0);
     std::vector<int32_t> slots;
     for (auto const& record : records)
     {
@@ -537,131 +447,5 @@ TEST_P(HostDropRingTest, RingCopiesDroppedPagesAndRecyclesSlots)
     }
     storage.releaseHostDropSlots(lastSlots);
 }
-
-TEST_F(HostDropTest, LosslessRingWaitsForReleasedSlotsInsteadOfDropping)
-{
-    auto& storage = mManager->storage();
-    auto const info = storage.setUpHostDropRing(/*ringBytes=*/0, /*preferKernel=*/false,
-        HostDropLosslessConfig{.enabled = true, .maxWaitS = 10.0, .minChunk = 2});
-    ASSERT_EQ(info.numSlots, 16);
-
-    // A consumer that gives slots back only once eviction is waiting for them, like the pool's put threads in a burst,
-    // so the wait is certain. It records each slot's fill byte before releasing the slot (-1: not one pattern); the
-    // patterns are checked after it stops.
-    std::atomic<bool> stop{false};
-    std::mutex recordsMutex;
-    std::vector<std::pair<std::string, int>> seen;
-    StoppingThread consumer(stop,
-        [&]
-        {
-            while (!stop.load())
-            {
-                auto batch = storage.drainHostDrops(4096);
-                if (batch.empty())
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    continue;
-                }
-                while (!stop.load() && storage.hostDropStats().waits.load() == 0)
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                std::vector<int32_t> slots;
-                {
-                    std::lock_guard<std::mutex> lock(recordsMutex);
-                    for (auto& record : batch)
-                    {
-                        auto const* data = reinterpret_cast<uint8_t const*>(
-                            info.address + static_cast<uint64_t>(record.slot) * info.slotBytes);
-                        seen.emplace_back(record.key, allBytesEqual(data, mHotBytes, data[0]) ? int{data[0]} : -1);
-                        slots.push_back(record.slot);
-                    }
-                }
-                storage.releaseHostDropSlots(slots);
-            }
-        });
-    constexpr int kRounds = 14; // 2 drops per round after the first two: 24 drops through a 16-slot ring
-    for (int round = 0; round < kRounds; ++round)
-    {
-        commitRound();
-    }
-    int64_t const drops = 2 * (kRounds - 2);
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        {
-            std::lock_guard<std::mutex> lock(recordsMutex);
-            if (static_cast<int64_t>(seen.size()) >= drops)
-            {
-                break;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    consumer.stopAndJoin();
-    for (auto const& [key, fill] : seen)
-    {
-        EXPECT_EQ(fill, int{mPatterns.at(key)}) << "the ring slot held the dropped page's bytes";
-    }
-    auto const& stats = storage.hostDropStats();
-    EXPECT_EQ(stats.ringFull.load(), 0) << "no page is dropped without a hand-off";
-    EXPECT_EQ(stats.handed.load(), drops);
-    EXPECT_EQ(static_cast<int64_t>(seen.size()), drops);
-    EXPECT_GT(stats.waits.load(), 0) << "the ring filled and eviction waited for released slots";
-    EXPECT_EQ(stats.timeouts.load(), 0);
-    EXPECT_EQ(stats.errors.load(), 0);
-}
-
-TEST_F(HostDropTest, LosslessWaitIsBoundedWhenSlotsNeverComeBack)
-{
-    auto& storage = mManager->storage();
-    (void) storage.setUpHostDropRing(/*ringBytes=*/0, /*preferKernel=*/false,
-        HostDropLosslessConfig{.enabled = true, .maxWaitS = 1.0, .minChunk = 2});
-    auto const t0 = std::chrono::steady_clock::now();
-    for (int round = 0; round < 14; ++round)
-    {
-        commitRound(); // nobody releases a slot: the ring fills after 16 drops
-    }
-    auto const elapsed = std::chrono::steady_clock::now() - t0;
-    auto const& stats = storage.hostDropStats();
-    EXPECT_EQ(stats.handed.load(), 16);
-    EXPECT_EQ(stats.ringFull.load(), 2 * (14 - 2) - 16);
-    // One wait spends the budget and pauses waiting; the remaining rounds, well within the pause, drop without one.
-    EXPECT_EQ(stats.waits.load(), 1);
-    EXPECT_EQ(stats.timeouts.load(), 1);
-    EXPECT_LT(elapsed, std::chrono::seconds(5));
-}
-
-TEST_F(HostDropTest, LosslessBudgetHoldsOverAnySlidingInterval)
-{
-    auto& storage = mManager->storage();
-    constexpr double kMaxWaitS = 0.5;
-    (void) storage.setUpHostDropRing(/*ringBytes=*/0, /*preferKernel=*/false,
-        HostDropLosslessConfig{.enabled = true, .maxWaitS = kMaxWaitS, .minChunk = 2});
-    for (int round = 0; round < 2 + 8; ++round)
-    {
-        commitRound(); // 16 drops fill the ring; nobody releases a slot
-    }
-    ASSERT_EQ(storage.hostDropStats().waits.load(), 0);
-    // A wait that spends the whole budget ...
-    auto const t0 = std::chrono::steady_clock::now();
-    commitRound();
-    auto const& stats = storage.hostDropStats();
-    ASSERT_EQ(stats.timeouts.load(), 1);
-    int64_t const firstWaitNs = stats.waitNs.load();
-    // ... then one starting 2.5 x maxWaitS after it began: half of the first lies in the interval of 2 x maxWaitS
-    // ending there, so only the other half of the budget is left. A budget reset per fixed window would grant it all.
-    std::this_thread::sleep_until(t0
-        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(2.5 * kMaxWaitS)));
-    commitRound();
-    double const secondWaitS = static_cast<double>(stats.waitNs.load() - firstWaitNs) * 1e-9;
-    EXPECT_EQ(stats.waits.load(), 2);
-    EXPECT_GT(secondWaitS, 0.3 * kMaxWaitS);
-    EXPECT_LT(secondWaitS, 0.8 * kMaxWaitS);
-}
-
-INSTANTIATE_TEST_SUITE_P(CopyPath, HostDropRingTest, ::testing::Values(true, false),
-    [](::testing::TestParamInfo<bool> const& info) { return info.param ? "PreferKernel" : "HostCallback"; });
 
 } // namespace

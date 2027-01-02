@@ -5,6 +5,7 @@ import asyncio
 import json
 
 import pytest
+from fastapi.responses import StreamingResponse
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import GenerationResultBase
@@ -233,9 +234,11 @@ def test_startup_metrics_by_server_info(
     assert first == {
         "disaggregated_params": {},
         "startup_metrics": {},
+        "supports_logical_context_cancellation": False,
     }
     expected_success = {
         "disaggregated_params": {},
+        "supports_logical_context_cancellation": False,
         "startup_metrics": {
             "model_loader": {
                 "total_model_loading_seconds": 1.5,
@@ -263,6 +266,7 @@ def test_openai_completion_list_prompt_stream_reuses_stream_metadata() -> None:
 
         request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
         response = await server.openai_completion(request, _FakeRawRequest())
+        assert isinstance(response, StreamingResponse)
         chunks = [chunk async for chunk in response.body_iterator]
         return generator, _stream_payloads_from_chunks(chunks)
 

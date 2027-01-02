@@ -35,9 +35,10 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 //   Each agent owns:
 //     - ONE ROUTER socket, bound to a tcp endpoint, ZMQ_ROUTING_ID = self name.
 //       It only RECEIVES. A peer's DEALER connects here; on recv the ROUTER yields
-//       [senderName, blob] (senderName = the peer DEALER's routing id).
-//     - ONE DEALER per peer, ZMQ_ROUTING_ID = self name, connected to that peer's
-//       ROUTER endpoint. It only SENDS. The peer's ROUTER then sees us by name.
+//       [senderName, blob] (senderName = the name in the peer DEALER's routing id).
+//     - ONE DEALER per peer, connected to that peer's ROUTER endpoint. It only SENDS.
+//       Its routing id is the self name plus a random suffix of its own, so the peer's
+//       ROUTER reports us by name while others cannot guess our routing id.
 //   So "A -> B" travels A's DEALER(B) -> B's ROUTER; "B -> A" travels B's DEALER(A)
 //   -> A's ROUTER. No request/reply coupling — purely async one-way, which is all
 //   the credit protocol needs.
@@ -48,9 +49,9 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 //   and registered with addPeer() before the first sendTo().
 //
 // Trust model
-//   Peer identity is the ZMQ routing id the connecting DEALER asserts; the control plane
-//   is unauthenticated, like the existing UCX/ZMQ disaggregation control paths, and
-//   assumes a trusted cluster network.
+//   Peer identity is the name in the ZMQ routing id the connecting DEALER asserts, which
+//   any party that can connect may claim; the channel authenticates nothing. BounceTransport
+//   authorizes each message by the tokens in its header (see BounceMsgHeader).
 //
 // Threading
 //   The ROUTER is touched only by the reactor thread (recv). DEALERs (+ the dealer
@@ -63,7 +64,7 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 class ZmqControlChannel : public ControlChannel
 {
 public:
-    /// @param selfName    this agent's name (becomes the zmq routing id).
+    /// @param selfName    this agent's name, which peers' recv() report for its messages.
     /// @param bindAddr    address pattern to bind the ROUTER ("tcp://127.0.0.1:*" by default,
     ///                    "*" picks a free port; query the chosen one via localEndpoint()).
     /// @param maxMsgBytes ZMQ_MAXMSGSIZE on the ROUTER: inbound frames above it disconnect the peer.

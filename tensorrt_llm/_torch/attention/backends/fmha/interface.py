@@ -15,14 +15,12 @@
 
 import weakref
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, ClassVar, Hashable, Optional, final
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -37,19 +35,6 @@ class FmhaPhase(str, Enum):
 
     CONTEXT = "context"
     GENERATION = "generation"
-
-
-@dataclass(frozen=True)
-class FmhaPrewarmConfig:
-    """Resolved static inputs for optional FMHA module initialization."""
-
-    dtype: torch.dtype
-    kv_cache_dtype: DataType
-    tokens_per_block: int
-    extra_tokens_per_block: frozenset[int] = frozenset()
-    context: bool = True
-    generation: bool = True
-    helix: bool = False
 
 
 class Fmha(ABC):
@@ -80,14 +65,6 @@ class Fmha(ABC):
         if attn is None:
             raise RuntimeError("The owning TrtllmAttention instance has been garbage collected.")
         return attn
-
-    def can_prewarm(self, config: FmhaPrewarmConfig) -> bool:
-        """Whether this layer can use the optional module built by ``prewarm``."""
-        return False
-
-    @staticmethod
-    def prewarm() -> None:
-        """Initialize a library-wide JIT module; libraries without one do nothing."""
 
     @classmethod
     @final
@@ -136,6 +113,28 @@ class Fmha(ABC):
     def selection_cache_key(cls, metadata: "TrtllmAttentionMetadata") -> Hashable:
         """Per-step plan state ``is_supported`` depends on beyond the batch shape; part of the
         FMHA selection cache key of a layer that has the library (``FmhaManager``)."""
+        return None
+
+    def request_selection_key(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+    ) -> Hashable:
+        """Return request properties that affect selection beyond the shared key.
+
+        The manager calls only overrides. Return immutable host values without
+        retaining tensors or synchronizing the device.
+
+        Args:
+            q: Query or packed QKV rows, shaped [tokens, width].
+            k: Key rows [tokens, width], if separate.
+            v: Value rows [tokens, width], if separate.
+            metadata: Batch and cache metadata for this step.
+            forward_args: Arguments for this attention call.
+        """
         return None
 
     @classmethod

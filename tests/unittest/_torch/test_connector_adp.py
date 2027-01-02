@@ -36,7 +36,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _AdpRouting
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
+    from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import WaitingQueue
 
 pytestmark = pytest.mark.cpu_only
 CONNECTOR_MODULE = "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector"
@@ -84,6 +87,18 @@ def _failed_load_manager(
     assert stack is not None, "a tensor-parallel manager needs MPI patches for the whole test"
     stack.enter_context(connector_mpi(world_size=world_size))
     return KvCacheConnectorManager(worker, scheduler)
+
+
+def _admit_nothing(
+    executor: "PyExecutor",
+    _waiting_queue: "WaitingQueue",
+    _total_num_active: int,
+    all_rank_states: list["RankState"],
+) -> tuple[list["RequestQueueItem"], "_AdpRouting"]:
+    """``_pop_from_waiting_queue`` that admits nothing and routes under the executor's cap."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import _AdpRouting
+
+    return [], _AdpRouting(all_rank_states, executor.max_num_active_requests, {})
 
 
 def _configure_recovery_controls(executor: "PyExecutor") -> None:
@@ -186,6 +201,49 @@ def test_adp_requires_scheduler_on_every_owner(rank: int) -> None:
     with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=rank):
         with pytest.raises(AssertionError, match="every attention-DP owner"):
             KvCacheConnectorManager(ADPAdapterMock(), None, enable_attention_dp=True)
+
+
+def test_admission_query_is_off_under_attention_dp() -> None:
+    """Owners schedule independently, so no owner is asked while it admits a request."""
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=1):
+        manager = KvCacheConnectorManager(
+            ADPAdapterMock(),
+            ADPAdapterMock(),
+            enable_attention_dp=True,
+            supports_admission_query=True,
+        )
+    assert manager.admission_query_capable is False
+
+
+def test_admission_query_capability_under_tp() -> None:
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        capable = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=True
+        )
+        default = KvCacheConnectorManager(ADPAdapterMock(), ADPAdapterMock())
+        # Only an explicit True counts, like the worker's declarations.
+        truthy = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=MagicMock()
+        )
+    assert capable.admission_query_capable is True
+    assert default.admission_query_capable is False
+    assert truthy.admission_query_capable is False
+
+
+@pytest.mark.parametrize(
+    "shares, capacity_only, expected",
+    [(True, False, True), (False, False, False), (True, True, False), (None, False, False)],
+    ids=["shared", "not_shared", "capacity_only", "unset"],
+)
+def test_prefix_sharing_is_read_from_the_worker(shares, capacity_only, expected) -> None:
+    """Gates the work-aware attention-DP router; only an explicit True counts."""
+    worker = ADPAdapterMock()
+    worker.capacity_only = capacity_only
+    if shares is not None:
+        worker.shares_prefixes_across_ranks = shares
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        manager = KvCacheConnectorManager(worker, ADPAdapterMock())
+    assert manager.shares_prefixes_across_ranks is expected
 
 
 @pytest.mark.parametrize("request_counts", [(2, 2), (3, 0), (0, 4)])
@@ -357,11 +415,11 @@ def test_tp_still_waits_for_all_shards() -> None:
         req = _request(42)
         manager.request_finished(req, [5])
         worker.get_finished.return_value = ([42], [])
-        gather.return_value = [([42], []), ([], [])]
+        gather.return_value = [([42], [], False), ([], [], False)]
         assert manager.get_finished() == []
         assert manager.has_pending_transfers(42)
         worker.get_finished.return_value = ([], [])
-        gather.return_value = [([42], []), ([42], [])]
+        gather.return_value = [([42], [], False), ([42], [], False)]
         assert manager.get_finished() == [req]
 
 
@@ -1313,7 +1371,7 @@ def test_idle_fleet_polls_saves_without_new_traffic(outcome: str) -> None:
         executor.waiting_queue.__len__.return_value = 0
         executor.request_broadcaster = MagicMock()
         executor.request_broadcaster.broadcast.return_value = []
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(side_effect=partial(_admit_nothing, executor))
         executor.executor_request_queue.get_from_request_queue = MagicMock(return_value=[])
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
@@ -1462,7 +1520,7 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor.waiting_queue = MagicMock()
         executor.waiting_queue.__len__.return_value = 0
         executor.enable_iter_perf_stats = False
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(side_effect=partial(_admit_nothing, executor))
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
         executor.previous_batch = None
@@ -1612,7 +1670,6 @@ def test_prefix_load_recovery_lifetime(
     executor._prepare_and_schedule_batch = MagicMock(return_value=(batch, None))
     executor.is_benchmark_disagg = False
     executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
-    executor._terminate_requests = MagicMock()
     executor._pause_requests = MagicMock()
     executor._can_queue = can_queue
     executor._finalize_adp_dummy_allocation = finalize

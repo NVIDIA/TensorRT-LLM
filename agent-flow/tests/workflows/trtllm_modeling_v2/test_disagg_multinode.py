@@ -29,7 +29,10 @@ from agent_flow.workflows.trtllm_modeling_v2.checks import (
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import placement, provenance, sessions
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import scheduler as sched
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
-from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import resolve_environment
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import (
+    NODE_TRITON_CACHE,
+    resolve_environment,
+)
 from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets, preflight
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import contract as contract_mod
 from agent_flow.workflows.trtllm_modeling_v2.run.validation.check_runner import CheckRunner
@@ -309,7 +312,7 @@ def test_the_specs_of_the_real_cases_load_and_size_their_checks_jobs(
     task_file.write_text(yaml.safe_dump(spec))
     task = task_schema.load_and_validate_task_yaml(task_file)
     runner = CheckRunner.__new__(CheckRunner)
-    runner.workflow = SimpleNamespace(_gate_env=lambda: resolve_environment(task, world_size=4))
+    runner.workflow = SimpleNamespace(gate_env=lambda: resolve_environment(task, world_size=4))
     wide = runner._member_env(members[0]).nodes
     disagg_test = _disagg_test(task)
     boot_test = verification.Test("boot", "core", "boot", verification.RUN_DATASETS)
@@ -345,15 +348,21 @@ def test_what_is_rendered_for_a_session_of_several_nodes_and_for_a_step(site, tm
         """export PATH=/venv/bin:/opt/bin:"$PATH" && exec env "$@"' step "${MV2FLOW_SPOOL:-}" """
         """"$PWD" PYTHONPATH="${PYTHONPATH:-}" """
     ) in line
-    # Each node's own Triton cache.
+    # Explicit TRITON_CACHE_DIR is preserved and suffixed per node; unset falls back to TMPDIR.
     assert line.endswith(
-        " TMPDIR=/scratch/tmp TRITON_CACHE_DIR=/scratch/tmp/triton-cache "
-        "CUDA_VISIBLE_DEVICES=0,1,2,3 trtllm-llmapi-launch "
+        " TMPDIR=/scratch/tmp TRITON_CACHE_DIR=/shared/cache "
+        f"CUDA_VISIBLE_DEVICES=0,1,2,3 {NODE_TRITON_CACHE} trtllm-llmapi-launch "
         "/venv/bin/python driver.py --spec x.json"
+    )
+    fallback_env = replace(environment, env={"TMPDIR": "/scratch/tmp", "PATH": "/opt/bin"})
+    assert fallback_env.python_command(["driver.py"]).endswith(
+        " TMPDIR=/scratch/tmp TRITON_CACHE_DIR=/scratch/tmp/triton-cache "
+        f"CUDA_VISIBLE_DEVICES=0,1,2,3 {NODE_TRITON_CACHE} trtllm-llmapi-launch "
+        "/venv/bin/python driver.py"
     )
     one = environment.python_command(["probe.py"], single_process=True)
     assert "--mpi=none --kill-on-bad-exit=1 --nodes=1 --ntasks=1 --ntasks-per-node=1" in one
-    assert one.endswith("CUDA_VISIBLE_DEVICES= /venv/bin/python probe.py")
+    assert one.endswith(f"CUDA_VISIBLE_DEVICES= {NODE_TRITON_CACHE} /venv/bin/python probe.py")
     narrow = replace(environment, nodes=1, world_size=4).command("x")
     assert "mpirun -n 4" in narrow and "TRITON_CACHE_DIR=/shared/cache" in narrow
     told = replace(environment, world_size=16, spool="/s").describe()
@@ -424,6 +433,9 @@ def test_a_job_across_nodes_is_run_once_by_the_lead_after_its_nodes_drained(site
     # A lead holds no device: the gate pool does not take it for a free node.
     job = placement.JobNeeds.from_script("x", "#spool: gpus=all nodes=2 lead=1\n")
     assert placement.assess(spool, job, stale_s=180, now=time.time()).devices == 4
+    watchers[2].config.ends_at = time.time() + 10
+    watchers[2].heartbeat()
+    assert not placement.assess(spool, job, stale_s=180, now=time.time()).can_take
     _scheduler(tmp_path / "alone", "batch", lead=True)
     alone = placement.assess(tmp_path / "alone", job, stale_s=180, now=time.time())
     assert alone.reasons == ["no watcher has ever heart-beat there"]
@@ -712,6 +724,11 @@ def test_preflight_refuses_what_no_gates_session_holds(site):
     short = {**site, "environment": {**site["environment"], "sessions": []}}
     with pytest.raises(preflight.PreflightError, match="needs 2 nodes in one session_spool"):
         preflight.check_disagg_placement(short, 4)
+    narrow = {**held, "name": "narrow", "spool": "/narrow", "gpus_per_node": 2, "time_limit": "8h"}
+    site["environment"]["sessions"] = [{**held, "nodes": 1, "time_limit": "8h"}, narrow]
+    with pytest.raises(preflight.PreflightError, match="disagg.*no gates session fits"):
+        preflight.check_gate_budgets(site)
+    site["environment"]["sessions"] = [held]
     # Explicit wide members and oversized module tests in verification are checked too.
     wide_custom = {
         **site,
@@ -886,7 +903,8 @@ def test_e2e_and_whole_model_pytest_launch_the_engine_world_by_topology(site, tm
     ):
         assert across in cmd
         assert (
-            " CUDA_VISIBLE_DEVICES=0,1,2,3 trtllm-llmapi-launch /venv/bin/python -m pytest " in cmd
+            f" CUDA_VISIBLE_DEVICES=0,1,2,3 {NODE_TRITON_CACHE} trtllm-llmapi-launch "
+            "/venv/bin/python -m pytest " in cmd
         )
         assert "--mpi=none" not in cmd and "TLLM_WORKER_USE_SINGLE_PROCESS" not in cmd
         assert "MV2FLOW_JOB_NODE_RANK" not in cmd
@@ -1245,3 +1263,46 @@ def test_mmmu_deployment_requires_a_multimodal_pytest(task_file, tmp_path: Path)
     task["verification"]["disagg"]["e2e"] = {"pytest": "tests/test_mmmu.py::test_deployment"}
     task_schema.validate_task(task, task_file)
     assert _disagg_test(task).runner == verification.RUN_PYTEST
+
+
+def test_each_node_of_a_step_compiles_into_its_own_triton_cache(tmp_path):
+    """Two nodes sharing one TMPDIR on network storage get a Triton cache each.
+
+    The wrapper the step puts before its command narrows ``TRITON_CACHE_DIR`` to the node
+    (``SLURMD_NODENAME``, else the host name), keeps a leading assignment in the command
+    working, and runs the command itself.
+    """
+    import shlex
+    import subprocess
+
+    shared = tmp_path / "triton-cache"
+    seen = {}
+    for node in ("node-a", "node-b"):
+        script = (
+            f"env TRITON_CACHE_DIR={shlex.quote(str(shared))} {NODE_TRITON_CACHE} "
+            "MARK=ran sh -c 'echo \"$TRITON_CACHE_DIR $MARK\"'"
+        )
+        done = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "SLURMD_NODENAME": node},
+            check=True,
+        )
+        seen[node] = done.stdout.split()
+        # A narrow member on a watcher must not set the cache back to the common root.
+        env = resolve_environment(
+            {"environment": {"kind": "session_spool", "env": {"TRITON_CACHE_DIR": str(shared)}}}
+        )
+        assert f"export {env.prefix.split()[-1]}" in env.describe()
+        command = env.command(["sh", "-c", 'printf "%s" "$TRITON_CACHE_DIR"'])
+        actual = subprocess.check_output(
+            ["bash", "-c", command],
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "HOSTNAME": node, "TRITON_CACHE_DIR": str(shared / node)},
+        )
+        assert actual == str(shared / node)
+    assert seen == {
+        "node-a": [str(shared / "node-a"), "ran"],
+        "node-b": [str(shared / "node-b"), "ran"],
+    }

@@ -14,7 +14,7 @@
 """Resolve which post-merge CBTS touch DBs to use.
 
 Candidates are recent builds of `<ARTIFACT_BASE>` with a final coverage report.
-The newest complete build wins. A squashed PR commit must
+The newest complete build with `branch=main` wins. A squashed PR commit must
 cherry-pick cleanly for Tier 2's residual paths at that DB's revision;
 otherwise Tier 2 declines. Revision
 metadata comes from the forge compare API and needs `GITHUB_API_TOKEN`, the
@@ -32,6 +32,7 @@ by CBTS.
 
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import re
@@ -56,7 +57,7 @@ FULL_TARBALL_NAME = "cbts_pystart_report.tar.gz"
 # sqlite at the tar root, and the selection JSON `prepare` drops beside it.
 DB_NAME = "cbts_touchmap.sqlite"
 META_NAME = "cbts_coverage_db.json"
-# Per-build metadata carrying `commit=<sha>`; absent on some builds.
+# Per-build metadata carrying `commit=<sha>` and `branch=<name>`; absent on some builds.
 BUILD_INFO_NAME = "build_info.txt"
 
 # Stable coverage selection per PR head. Jenkins uploads newly created pin files
@@ -181,7 +182,7 @@ def _fetch_build_artifact(artifact_path: str) -> Optional[bytes]:
 
 
 def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str]:
-    """Revision a build ran, from its `build_info.txt`, or None when unavailable.
+    """Return the build revision only when `build_info.txt` identifies the coverage branch.
 
     A read that fails in transfer counts as unavailable, so `select_tarball` skips that build as it
     skips one without the file. A rejection still raises: every other build's read would be
@@ -209,11 +210,18 @@ def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str
         return None
     if not data:
         return None
+    fields = {}
     for line in data.decode("utf-8", "replace").splitlines():
         key, _, value = line.partition("=")
-        if key.strip() == "commit" and value.strip():
-            return value.strip()
-    return None
+        fields[key.strip()] = value.strip()
+    if fields.get("branch") != COVERAGE_BRANCH:
+        print(
+            f"[artifact] build {build}: built from {fields.get('branch') or 'an unknown branch'}, "
+            f"not {COVERAGE_BRANCH}",
+            file=sys.stderr,
+        )
+        return None
+    return fields.get("commit") or None
 
 
 def _coverage_archive_path(build: int, name: str, artifact_base: str = ARTIFACT_BASE) -> str:
@@ -495,6 +503,44 @@ def _run_git(
         return None
 
 
+def _collection_paths(repo: Path, db_commit: str, pr_head: str) -> dict | None:
+    """Read rename and collection evidence while the patch repository has both trees."""
+    result = _run_git(
+        [
+            "diff",
+            "--no-ext-diff",
+            "--find-renames",
+            "-l0",  # Keep inexact matches even when many Python files moved.
+            "--diff-filter=R",
+            "--name-status",
+            "-z",
+            db_commit,
+            pr_head,
+            "--",
+            "*.py",
+        ],
+        cwd=repo,
+    )
+    if result is None or result.returncode:
+        return None
+    fields = result.stdout.decode("utf-8", "surrogateescape").split("\0")
+    renames = dict(zip(fields[2::3], fields[1::3]))
+    config_path = "jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template"
+    template = _run_git(["show", f"{db_commit}:{config_path}"], cwd=repo)
+    if template is None or template.returncode:
+        return None
+    try:
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(template.stdout.decode("utf-8"))
+        include = config.get("run", "include")
+    except (UnicodeDecodeError, configparser.Error):
+        return None
+    return {
+        "renames": renames,
+        "include": [line.strip() for line in include.splitlines() if line.strip()],
+    }
+
+
 def _patch_apply_status(
     pr_base_commit: str,
     pr_head: str,
@@ -502,6 +548,8 @@ def _patch_apply_status(
     repo_root: Path = Path("."),
     upstream_url: Optional[str] = None,
     relevant_paths: Optional[list[str]] = None,
+    *,
+    selection: dict | None = None,
 ) -> _PatchApplyStatus:
     """Check the relevant paths of a squashed PR commit against the DB revision."""
     repo_source = repo_root.resolve()
@@ -544,6 +592,9 @@ def _patch_apply_status(
                 file=sys.stderr,
             )
             return "unknown"
+
+        if selection is not None:
+            selection["collection_paths"] = _collection_paths(repo, db_commit, pr_head)
 
         checked_out_db = _run_git(["checkout", "--detach", db_commit], cwd=repo)
         if checked_out_db is None or checked_out_db.returncode != 0:
@@ -610,6 +661,7 @@ def _selection_accepts_pr_diff(
         pr_head,
         sel["commit"],
         relevant_paths=relevant_paths,
+        selection=sel,
     )
     if sel["patch_apply_status"] == "clean":
         sel["coverage_decline_reason"] = ""
@@ -630,10 +682,11 @@ def select_tarball(
     jenkins_base: str = _JENKINS_BASE,
     max_probe: int = _MAX_PROBE,
 ) -> Optional[dict]:
-    """Newest final report with measurable PR-base topology.
+    """Newest main-branch final report with measurable PR-base topology.
 
     A build is skipped when one of its coverage archives is absent, or when reading one fails in
     transfer, as it is when reading its `build_info.txt` fails.
+    Missing branch metadata or a branch other than COVERAGE_BRANCH also excludes a build.
 
     Raises:
         ArtifactError: As `_coverage_archive_location` or `build_commit` raises it, except

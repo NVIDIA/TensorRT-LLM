@@ -1290,6 +1290,7 @@ def test_rubin_gvr_executor_partial_creation_cleanup(
         cause.executor.close()
         assert not cause.executor.domains and stream_destroy.call_count == 2
         cause = cause.__cause__
+    assert isinstance(cause, locality._CudaError)
     assert cause.status == cuda.CUresult.CUDA_ERROR_UNKNOWN
     assert [call.args[0] for call in context_destroy.call_args_list] == [11, 10]
 

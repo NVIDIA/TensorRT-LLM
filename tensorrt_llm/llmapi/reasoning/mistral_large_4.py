@@ -12,25 +12,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Reasoning parser for Mistral-Large-4's ``[THINK]`` sections."""
+"""Reasoning parser for Mistral Large 4 and Mistral 5 Flash ``[THINK]`` sections."""
 
 from typing import Any, Optional
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    BaseReasoningParser,
-    ReasoningParserResult,
-    _trailing_partial_marker,
-    register_reasoning_parser,
-)
+from .base import BaseReasoningParser, ReasoningParserResult, _trailing_partial_marker
+from .registry import register_reasoning_parser
 
 
-@register_reasoning_parser("mistral_large_4")
+@register_reasoning_parser("mistral_large_4", model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ReasoningParser(BaseReasoningParser):
-    """Reasoning parser for Mistral-Large-4.
+    """Reasoning parser for Mistral Large 4 and Mistral 5 Flash.
 
-    Mistral-Large-4 (mistral-common Tekken v15) writes its reasoning between
-    the control tokens ``[THINK]`` and ``[/THINK]``, and starts its tool calls
-    with ``[TOOL_CALLS]``. The rules follow vLLM's Mistral parser
+    Mistral Large 4 and Mistral 5 Flash (mistral-common Tekken v15) write their
+    reasoning between the control tokens ``[THINK]`` and ``[/THINK]``, and start
+    tool calls with ``[TOOL_CALLS]``. The rules follow vLLM's Mistral parser
     (``vllm/parser/mistral.py``):
 
     * the output starts as content; ``[THINK]`` opens reasoning and
@@ -122,3 +118,17 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
         self._held_space = combined[len(body) :]
         if body:
             reasoning.append(body)
+
+    def structured_output_format(
+        self, content: dict[str, Any], chat_template_kwargs: Optional[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """Apply the raw grammar, with no structural tag around it.
+
+        A structural tag cannot open a ``[THINK]`` block before the constraint:
+        ``[THINK]`` and ``[/THINK]`` are control tokens, which the
+        Mistral-Large-4 xgrammar vocabulary holds as empty strings. Under
+        xgrammar the raw grammar constrains the response from the first
+        generated token, so it carries no reasoning; under llguidance a JSON
+        response may open with a reasoning section.
+        """
+        return None

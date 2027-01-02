@@ -405,7 +405,11 @@ def _executor_with_real_error_path(
     executor.force_terminate_ctx_for_partial_reuse = False
     transceiver = FakeKvCacheTransceiver()
     executor.kv_cache_transceiver = transceiver
-    kv_cache_manager = Mock(spec=["store_blocks_for_reuse", "unpin_blocks_by_id"])
+    kv_cache_manager = Mock(
+        spec=["store_blocks_for_reuse", "unpin_blocks_by_id", "is_preemption_pending"]
+    )
+    kv_cache_manager.is_preemption_pending.return_value = False
+    executor.kv_cache_manager = kv_cache_manager
     transfers = AsyncTransferManager(
         SimpleNamespace(resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
     )
@@ -423,7 +427,9 @@ def _executor_with_real_error_path(
 
 
 @pytest.mark.parametrize("outcome", ["complete", "error"])
-@pytest.mark.parametrize("early_terminate", [False, True])
+@pytest.mark.parametrize(
+    "early_terminate", [False, pytest.param(True, marks=pytest.mark.post_merge)]
+)
 @pytest.mark.parametrize("owners", [1, 2])
 def test_departed_context_send_frees_resources_once_after_its_last_owner(
     monkeypatch, outcome: str, early_terminate: bool, owners: int

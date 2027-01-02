@@ -2,7 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple,
+                    Union)
 
 import numpy as np
 import torch
@@ -17,10 +18,11 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalParams, split_multimodal_embedding_items)
+    MultimodalParams, _call_hf_processor, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import (_token_id_array, _tokenize_ids,
+                                              _tokenize_text)
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -37,6 +39,14 @@ from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
                                         get_attached_multimodal_embeddings,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model, register_vision_encoder
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+    from transformers.models.llava_next.processing_llava_next import \
+        LlavaNextProcessor
+
+    class _LlavaNextProcessor(LlavaNextProcessor):
+        tokenizer: PreTrainedTokenizerBase
 
 
 class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
@@ -83,7 +93,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_LlavaNextProcessor":
         return self._processor
 
     @property
@@ -229,18 +239,29 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         num_medias = num_mm_tokens = len(mm_token_positions)
         if num_medias > 1 and isinstance(mm_features, torch.Tensor):
             mm_features = list(
-                mm_features.split(mm_features.shape[0] // num_medias))
+                mm_features.split(max(1, mm_features.shape[0] // num_medias)))
+
+        num_items = len(mm_features) if isinstance(mm_features, list) else 1
+        if num_items != num_medias:
+            raise ValueError(
+                f"Number of image placeholders ({num_medias}) "
+                f"does not match number of embeddings ({num_items})")
 
         if isinstance(mm_features, torch.Tensor):
             # 1 prompt + 1 media
             # "split" means what a single mm_token in the input_ids should represent
             # image: one split --> one frame
             # video: one split --> N frames
-            num_frames, mm_feature_length, mm_hidden_dim = mm_features.shape
+            num_frames, mm_feature_length, _ = mm_features.shape
             mm_lengths_per_split = [mm_feature_length * num_frames]
             mm_lengths_per_frame = [mm_feature_length]
+            items = [mm_features]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
+            if {f.dim() for f in mm_features} not in ({2}, {3}):
+                raise ValueError(
+                    "Multimodal features must be 2-D or 3-D tensors of the same rank"
+                )
             num_frames = len(mm_features) if mm_features[0].dim() == 2 else sum(
                 [f.shape[0] for f in mm_features])
             mm_lengths_per_split = [
@@ -250,13 +271,18 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             mm_lengths_per_frame = [
                 f.shape[0] if f.dim() == 2 else f.shape[1] for f in mm_features
             ]
-            mm_hidden_dim = mm_features[0].shape[-1]
-            mm_features = torch.cat(mm_features, dim=0)
+            items = mm_features
         else:
             raise ValueError(
                 f"Invalid multimodal features type: {type(mm_features)}")
+        for index, item in enumerate(items):
+            if item.shape[-1] != model_hidden_size:
+                raise ValueError(
+                    f"Multimodal embedding {index} width {item.shape[-1]} must "
+                    f"match model hidden size {model_hidden_size}")
+        if isinstance(mm_features, list):
+            mm_features = torch.cat(mm_features, dim=0)
         mm_total_length = sum(mm_lengths_per_split)
-        assert mm_hidden_dim == model_hidden_size, "Multimodal embedding_dim must match model hidden_size"
 
         ## split input_ids into segments by isolating mm tokens
         mm_split_positions = torch.cat(
@@ -282,6 +308,9 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         mm_split_idx = 0
         for i, split in enumerate(input_ids_splits):
             if torch.isin(split, mm_tokens).any().item():
+                if mm_split_idx >= len(mm_ids_splits):
+                    raise ValueError(
+                        "Attached embeddings do not match the prompt")
                 input_ids_splits[i] = mm_ids_splits[mm_split_idx]
                 mm_split_idx += 1
         assert mm_split_idx == len(
@@ -324,8 +353,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         text_prompt = inputs.get("prompt")
         prompt_token_ids = inputs.get("prompt_token_ids")
         if text_prompt:
-            prompt_token_ids = self.tokenizer(
-                text_prompt, return_tensors="pt").input_ids[0].tolist()
+            prompt_token_ids = _tokenize_ids(self.tokenizer, text_prompt)
         elif not prompt_token_ids:
             raise ValueError(
                 "Text prompt or token IDs are required but neither is provided")
@@ -371,10 +399,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,
             multimodal_positions=mm_token_offsets,
-            multimodal_item_run_cu_offsets=list(range(len(mm_token_length) +
-                                                      1)),
-            multimodal_run_positions=mm_token_offsets,
-            multimodal_run_lengths=mm_token_length,
         )
 
     def _attach_multimodal_embeddings_impl(
@@ -395,9 +419,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             - token_ids: List of processed token IDs with image placeholders
             - extra_processed_inputs: Optional dictionary containing multimodal embeddings
         """
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
-
         if 'image' not in multimodal_embedding:
             raise ValueError(
                 "Only image modality is supported for external multimodal embedding"
@@ -406,13 +427,15 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         prompt_token_ids = inputs.get("prompt_token_ids")
         if prompt_token_ids is not None:
             # Token IDs already provided (e.g. tokenized+MM path): use directly, skip tokenization.
-            input_ids = torch.tensor(prompt_token_ids, dtype=torch.long)
+            input_ids = torch.as_tensor(_token_id_array(prompt_token_ids),
+                                        dtype=torch.long)
         else:
             text_prompt = inputs.get("prompt")
             if not text_prompt:
                 raise ValueError(
                     "Either 'prompt' (text) or 'prompt_token_ids' is required")
-            input_ids = self.tokenizer(text_prompt,
+            input_ids = _tokenize_text(self.tokenizer,
+                                       text_prompt,
                                        return_tensors="pt").input_ids[0]
 
         mm_features = multimodal_embedding["image"]
@@ -445,15 +468,18 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         # Preprocess
         images = mm_data.get('image', [])
         if not images:
-            return self.processor.tokenizer(
-                text_prompt,
-                return_tensors="pt").input_ids[0].to(torch.int32).tolist(), {}
+            processor = self.processor
+            assert hasattr(processor, "tokenizer")
+            return _tokenize_ids(processor.tokenizer, text_prompt,
+                                 int32=True), {}
 
-        processed_values = self.processor(
-            text=text_prompt,
-            images=images,
-            do_rescale=not (images and isinstance(images[0], torch.Tensor)),
-            return_tensors="pt")
+        processed_values = _call_hf_processor(
+            self.processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                do_rescale=not (images and isinstance(images[0], torch.Tensor)),
+                return_tensors="pt"))
         # Keep image_token_index in-vocab; mm positions are located by
         # the model engine via ``torch.isin(input_ids, mm_token_ids)``.
         fused_input_ids = processed_values['input_ids'][0]
@@ -463,6 +489,20 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             "pixel_values": processed_values['pixel_values'],
             "image_sizes": processed_values['image_sizes'],
         }
+        if len(images) > 1:
+            # The HF expansion uses the original image sizes and the actual
+            # processed tile dimensions for each item's feature count.
+            height, width = processed_values["pixel_values"][0][0].shape[-2:]
+            drop_cls = int(
+                self.processor.vision_feature_select_strategy == "default")
+            counts = [
+                self.processor._get_number_of_features(h, w, height, width) -
+                drop_cls for h, w in processed_values["image_sizes"].tolist()
+            ]
+            multimodal_data[
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))],
+                    output_embedding_lengths=counts)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data
         }
@@ -683,7 +723,7 @@ class LlavaNextModel(PreTrainedModel):
         super().__init__(config)
         if hasattr(self, "llm"):
             return
-        if not _is_mm_disagg():
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = LlavaNextVisionModel(model_config)
         else:
             self.mm_encoder = None

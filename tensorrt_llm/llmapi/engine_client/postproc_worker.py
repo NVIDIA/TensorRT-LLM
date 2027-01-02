@@ -12,6 +12,7 @@ import zmq
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
 from ...executor.ipc import ZeroMqQueue
+from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
                                bucket_responses_by_frontend, is_llm_response)
@@ -50,16 +51,19 @@ class PostprocProcessor:
         post_processor_hook: Optional[str] = None,
         *,
         allow_logits: bool = False,
+        tokenizer: Optional[TransformersTokenizer] = None,
     ) -> None:
         self._records: dict[int, DetokenizedGenerationResultBase] = {}
         self._record_creator = record_creator
         self._allow_logits = allow_logits
-        # Load the tokenizer and share in all records.
-        # Guard against a None tokenizer_dir: transformers'
-        # PreTrainedConfig._get_config_dict coerces it via str(None) → "None",
-        # which then becomes a HEAD request to huggingface.co/None/...
-        self._tokenizer = load_hf_tokenizer(
-            tokenizer_dir) if tokenizer_dir is not None else None
+        # Prefer an explicitly supplied in-memory tokenizer (preserves
+        # --custom_tokenizer and trust_remote_code settings); otherwise load
+        # from tokenizer_dir. Guard against None tokenizer_dir because
+        # transformers' PreTrainedConfig._get_config_dict coerces it via
+        # str(None) -> "None" and issues a HEAD request to huggingface.co.
+        self._tokenizer = (tokenizer if tokenizer is not None else
+                           (load_hf_tokenizer(tokenizer_dir)
+                            if tokenizer_dir is not None else None))
 
         # Build the user post-processing hook once, like the
         # tokenizer above; threaded onto each record in ``_handle_record``.
@@ -108,9 +112,13 @@ class PostprocProcessor:
             perf_metrics = None
             disaggregated_params = None
             outputs = record.outputs if record.postproc_params else record._outputs
+            seq_idx = 0 if record.postproc_params else getattr(
+                result, "sequence_index", 0)
             if outputs:
-                perf_metrics = outputs[0].request_perf_metrics
-                disaggregated_params = outputs[0].disaggregated_params
+                candidate = (outputs[seq_idx]
+                             if 0 <= seq_idx < len(outputs) else outputs[0])
+                perf_metrics = candidate.request_perf_metrics
+                disaggregated_params = candidate.disaggregated_params
             if postproc_params := record.postproc_params:
                 # Internal streaming can deliver several steps for a single
                 # non-streaming result. Detokenize each step, then format once.
@@ -122,8 +130,10 @@ class PostprocProcessor:
             else:
                 # Keep the physical sequence order. record.outputs may sort
                 # and reindex best-of candidates for presentation.
-                out = (outputs[0] if len(outputs) == 1 else
-                       PostprocWorker.SequenceOutputs(tuple(outputs)))
+                active_idx = seq_idx if 0 <= seq_idx < len(outputs) else 0
+                out = (outputs[0]
+                       if len(outputs) == 1 else PostprocWorker.SequenceOutputs(
+                           tuple(outputs), active_idx))
 
             # TODO: Keep only the diff token_ids and text in streaming mode when
             # result_handler is not set
@@ -172,11 +182,20 @@ class PostprocProcessor:
             if record is not None and record._done:
                 is_final = True
             should_abort = record._aborted if record else False
+            str_stopped = (record.__dict__.get("_str_stopped_outputs")
+                           if record is not None else None)
+            stop_string_matched = isinstance(str_stopped,
+                                             dict) and bool(str_stopped)
             outputs = []
             if record is not None:
                 outputs = record.outputs if record.postproc_params else record._outputs
-            finish_reason = outputs[0].finish_reason if outputs else None
-            num_generated_tokens = outputs[0].length if outputs else None
+            seq_idx = (0 if record is None or record.postproc_params else
+                       getattr(response_result, "sequence_index", 0))
+            candidate = (outputs[seq_idx]
+                         if outputs and 0 <= seq_idx < len(outputs) else
+                         (outputs[0] if outputs else None))
+            finish_reason = candidate.finish_reason if candidate is not None else None
+            num_generated_tokens = candidate.length if candidate is not None else None
             context_logits = (record._context_logits if record is not None
                               and getattr(self, "_allow_logits", False) else
                               None)
@@ -199,6 +218,7 @@ class PostprocProcessor:
                 ctx_first_begin=getattr(response_result, "ctx_first_begin", -1),
                 ctx_num_chunks=getattr(response_result, "ctx_num_chunks", 0),
                 context_logits=context_logits,
+                stop_string_matched=stop_string_matched,
             )
             if is_final:
                 self._records.pop(client_id, None)
@@ -266,6 +286,7 @@ class PostprocWorker(PostprocProcessor):
     class SequenceOutputs(NamedTuple):
         outputs: tuple[Union["CompletionOutput",
                              "PostprocWorker.CompletionDelta"], ...]
+        active_index: int = 0
 
     class Output(NamedTuple):
         client_id: int
@@ -285,6 +306,7 @@ class PostprocWorker(PostprocProcessor):
         ctx_num_chunks: int = 0
         abort_sent: bool = False
         context_logits: Any = None
+        stop_string_matched: bool = False
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 
@@ -400,7 +422,13 @@ class PostprocWorker(PostprocProcessor):
                     self._to_stop.set()
                     yield None
                     break
-                await handle_single_input(inp, batch)
+                if isinstance(inp, PackedPostprocDelivery):
+                    for response in inp.responses():
+                        await handle_single_input(
+                            PostprocWorker.Input(response, streaming=True),
+                            batch)
+                else:
+                    await handle_single_input(inp, batch)
 
             yield batch
 

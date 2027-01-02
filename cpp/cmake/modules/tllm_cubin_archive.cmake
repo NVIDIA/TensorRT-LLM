@@ -255,3 +255,44 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
   target_include_directories(${TARGET}
                              PRIVATE "${_TLLM_CUBIN_REPO_ROOT}/cpp/include")
 endfunction()
+
+# Attach a link-time launcher on Linux x86_64 so that if (and only if) the final
+# link command resolves to LLD < 18 -- which lacks native SHF_X86_64_LARGE
+# placement -- tllm_incbin_lrodata.lds is passed to place .lrodata.tllm_incbin.*
+# after .bss. GNU ld (BFD), GNU gold, and LLD >= 18 handle SHF_X86_64_LARGE
+# natively and link with unmodified arguments.
+function(tllm_configure_cubin_lrodata_layout TARGET)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR
+                                               STREQUAL "x86_64")
+    return()
+  endif()
+  if(NOT Python3_EXECUTABLE)
+    find_package(
+      Python3
+      COMPONENTS Interpreter
+      REQUIRED)
+  endif()
+  get_filename_component(
+    _launcher_script
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tllm_link_cubin_lrodata.py" ABSOLUTE)
+  get_filename_component(
+    _lds
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../templates/tllm_incbin_lrodata.lds"
+    ABSOLUTE)
+  if(NOT EXISTS "${_launcher_script}")
+    message(FATAL_ERROR "Missing cubin link launcher: ${_launcher_script}")
+  endif()
+  if(NOT EXISTS "${_lds}")
+    message(FATAL_ERROR "Missing cubin lrodata linker script: ${_lds}")
+  endif()
+  set(_launcher "${Python3_EXECUTABLE}" "${_launcher_script}")
+  get_target_property(_existing_launcher "${TARGET}" CXX_LINKER_LAUNCHER)
+  if(_existing_launcher)
+    list(APPEND _launcher ${_existing_launcher})
+  endif()
+  set_target_properties(${TARGET} PROPERTIES CXX_LINKER_LAUNCHER "${_launcher}")
+  set_property(
+    TARGET ${TARGET}
+    APPEND
+    PROPERTY LINK_DEPENDS "${_launcher_script}" "${_lds}")
+endfunction()

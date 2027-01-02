@@ -12,6 +12,7 @@ avoid pulling in any real attention backend (and any GPU/CUDA dependency).
 
 from types import SimpleNamespace
 
+import pytest
 import torch.nn as nn
 
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import (
@@ -20,6 +21,8 @@ from tensorrt_llm._torch.models.modeling_multimodal_encoder import (
 )
 from tensorrt_llm._torch.models.modeling_pixtral import PixtralVisionModel
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VisionModel
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _StubMetadata:

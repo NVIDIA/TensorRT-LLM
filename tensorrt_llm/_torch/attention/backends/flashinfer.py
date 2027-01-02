@@ -1363,6 +1363,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 cache_name="workspace_buffer",
                 capture_graph=capture_graph,
             )
+            from tensorrt_llm._torch.memory.monitor.claims import \
+                claim_attention_metadata
+            claim_attention_metadata(self)
 
         self.paged_kv_indptr_decode = torch.empty((self.max_num_requests + 1, ),
                                                   device='cuda',
@@ -1486,9 +1489,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     key = (mgr.layer_to_pool_mapping_dict[layer_offset],
                            get_scale(layer_idx),
                            get_kv_factor(layer_idx) if get_kv_factor else None)
-                    if (self._has_mixed_precision_staging() and layer_offset
-                            in mgr.mixed_precision_high_layers):
-                        key = ("mixed_precision_staging", )
+                    if self._has_mixed_precision_staging():
+                        mixed_manager: KVCacheManagerV2 = mgr
+                        if layer_offset in mixed_manager.mixed_precision_high_layers:
+                            key = ("mixed_precision_staging", )
                     space_ids.setdefault(key, len(space_ids))
                     layer_space[layer_idx] = space_ids[key]
             if layer_space:

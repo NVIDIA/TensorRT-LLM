@@ -3,6 +3,7 @@
 
 import time
 from contextlib import ExitStack
+from typing import TYPE_CHECKING
 
 import msgspec
 import pytest
@@ -17,8 +18,13 @@ from tensorrt_llm.llmapi.llm_args import KVEventsConfig
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 from tensorrt_llm.scheduling_params import SchedulingParams
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
 
 class ResetEventsWorkerExtension(WorkerExtension):
+    engine: "PyExecutor"
+
     @control_action_decorator
     def reset_for_subscription_probe(self):
         publisher = self.engine.kv_cache_manager.event_manager._publisher

@@ -225,17 +225,16 @@ def _test_llm_generate_async(model_name=default_model_name, tp_size: int = 1, to
         tensor_parallel_size=tp_size,
     )
 
-    sampling_params = SamplingParams(max_tokens=6)
+    sampling_params = SamplingParams(max_tokens=3, ignore_eos=True)
 
     def test_async(streaming: bool):
         async def task(prompt: str):
-            outputs = []
+            num_tokens = 0
             async for output in llm.generate_async(
                 prompt, streaming=streaming, sampling_params=sampling_params
             ):
-                print("output", output)
-                outputs.append(output.outputs[0].text)
-            print(" ".join(outputs))
+                num_tokens = len(output.outputs[0].token_ids)
+            assert num_tokens == sampling_params.max_tokens
 
         async def main():
             tasks = [task(prompt) for prompt in prompts]
@@ -248,8 +247,10 @@ def _test_llm_generate_async(model_name=default_model_name, tp_size: int = 1, to
             future = llm.generate_async(
                 prompt, streaming=streaming, sampling_params=sampling_params
             )
+            num_tokens = 0
             for output in future:
-                print("wait", output)
+                num_tokens = len(output.outputs[0].token_ids)
+            assert num_tokens == sampling_params.max_tokens
 
     def test_non_streaming_usage_wait():
         for prompt in prompts:

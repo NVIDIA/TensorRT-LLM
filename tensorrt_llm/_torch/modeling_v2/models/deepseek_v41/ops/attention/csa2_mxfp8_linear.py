@@ -112,17 +112,22 @@ def _dense(m: int, n: int, k: int, graph: bool = False) -> bool:
     )
 
 
-def _backends(m: int) -> Tuple[str, ...]:
-    """The autotuned GEMM's candidates for `m` rows."""
+def _backends(m: int, n: int, k: int) -> Tuple[str, ...]:
+    """The autotuned GEMM's candidates for an M-by-N-by-K projection."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import projection_backends
     from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
+    from tensorrt_llm._torch.modules.mxfp8_swapab import CSA2_STREAMK_ROWS
 
     # A decode step streams the weight from HBM; the autotuner times the candidates with it resident in L2 and picks the
     # FlashInfer CuTe DSL GEMM, while with a cold L2 the swap-AB CuTe DSL one is faster up to 256 rows on GB300. Larger
     # steps keep the engine's candidates.
     if m <= _SWAP_AB_MAX_ROWS and "cutedsl_swap_ab" in MXFP8_DEFAULT_BACKENDS:
-        return ("cutedsl_swap_ab",)
-    return projection_backends(m, MXFP8_DEFAULT_BACKENDS)
+        backends = ("cutedsl_swap_ab",)
+    else:
+        backends = projection_backends(m, MXFP8_DEFAULT_BACKENDS)
+    if m in (*CSA2_STREAMK_ROWS, 1536) and (n, k) == (5120, 8192):
+        return (*backends, "cutedsl_sm103_ob")
+    return backends
 
 
 # Row counts whose tactics `_quantized_gemm` tunes at warm-up (`csa2_mxfp8_gemm_tune_rows`), and the weight shapes done.
@@ -186,12 +191,12 @@ def _tune_weight(weight: torch.Tensor, scale_sw: torch.Tensor) -> None:
             torch.zeros(m, k, dtype=torch.bfloat16, device=weight.device), True
         )
         mxfp8_gemm_autotuned(
-            data, a_scale, weight, scale_sw, torch.bfloat16, _backends(m), tune=True
+            data, a_scale, weight, scale_sw, torch.bfloat16, _backends(m, n, k), tune=True
         )
         inputs = [data, a_scale, weight, scale_sw]
         picks[m] = _choose_mxfp8_tactic(
             _MXFP8_GEMM_AUTOTUNED_OP,
-            MXFP8GemmUnifiedRunner(torch.bfloat16, _backends(m)),
+            MXFP8GemmUnifiedRunner(torch.bfloat16, _backends(m, n, k)),
             inputs,
             False,
         )
@@ -308,10 +313,10 @@ def _quantized_gemm(data, a_scale, weight, scale_sw, alpha, out=None, native_eag
         )
         return y if out is None else out.copy_(y)
     if _dense(m, n, k, graph=graph) and (
-        not capturing or dense_mxfp8_gemm_compiled(data.device, n, k)
+        not capturing or dense_mxfp8_gemm_compiled(data.device, n, k, m)
     ):
         return dense_mxfp8_gemm(data, a_scale, weight, scale_sw, alpha, out=out)
-    y = mxfp8_gemm_autotuned(data, a_scale, weight, scale_sw, torch.bfloat16, _backends(m))
+    y = mxfp8_gemm_autotuned(data, a_scale, weight, scale_sw, torch.bfloat16, _backends(m, n, k))
     return y if out is None else out.copy_(y)
 
 

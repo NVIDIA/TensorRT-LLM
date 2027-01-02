@@ -30,7 +30,8 @@ from tensorrt_llm._torch.speculative.utils import get_spec_metadata
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, DecodingBaseConfig, MTPDecodingConfig
 
 
-def test_enum_skip_properties():
+@pytest.mark.cpu_only
+def test_enum_skip_properties() -> None:
     """Enum members + the skip properties (single source of truth for filter skipping)."""
     M = AdvancedSamplingMode
     assert [m.value for m in M] == ["full", "no_topk", "no_topp", "no_topk_no_topp"]
@@ -40,13 +41,15 @@ def test_enum_skip_properties():
     assert (M.NO_TOPK_NO_TOPP.skips_top_k, M.NO_TOPK_NO_TOPP.skips_top_p) == (True, True)
 
 
-def test_advanced_sampling_mode_on_base_config():
+@pytest.mark.cpu_only
+def test_advanced_sampling_mode_on_base_config() -> None:
     """The field lives on DecodingBaseConfig (not MTP-specific) and defaults to FULL."""
     assert "advanced_sampling_mode" in DecodingBaseConfig.model_fields
     assert MTPDecodingConfig(max_draft_len=1).advanced_sampling_mode == AdvancedSamplingMode.FULL
 
 
-def test_all_modes_construct_regardless_of_rejection():
+@pytest.mark.cpu_only
+def test_all_modes_construct_regardless_of_rejection() -> None:
     """Every mode constructs with or without rejection sampling (no config gating)."""
     for mode in ("full", "no_topk", "no_topp", "no_topk_no_topp"):
         for rej in (False, True):
@@ -56,6 +59,7 @@ def test_all_modes_construct_regardless_of_rejection():
             assert cfg.advanced_sampling_mode.value == mode
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "mode,expect_top_k_none,expect_top_p_none",
     [
@@ -65,7 +69,9 @@ def test_all_modes_construct_regardless_of_rejection():
         ("no_topk_no_topp", True, True),
     ],
 )
-def test_resolve_advanced_sampling_filters(mode, expect_top_k_none, expect_top_p_none):
+def test_resolve_advanced_sampling_filters(
+    mode: str, expect_top_k_none: bool, expect_top_p_none: bool
+) -> None:
     """Mode resolution None-ifies disabled filters (so the op skips that kernel)
     and passes kept filters through unchanged."""
     top_k = torch.zeros(2, dtype=torch.int32)
@@ -145,7 +151,8 @@ def test_greedy_row_returns_argmax_natively(mode):
     assert tokens[1].item() == argmax[1].item()
 
 
-def test_advanced_mode_accepted_on_all_spec_paths():
+@pytest.mark.cpu_only
+def test_advanced_mode_accepted_on_all_spec_paths() -> None:
     """The MTP-one-model-only gate was removed (the field is on the base config),
     so non-FULL modes construct on any spec path instead of raising at config time."""
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs

@@ -50,6 +50,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayLayerCache, KDAVerifyMode
+
 from ..checkpoint import Checkpoint, Cut, cols, rows, share
 from ..dims import Dims
 from ..ops.gemm.low_m_bf16_gemm import low_m_bf16_gemm
@@ -177,7 +179,10 @@ def _commit_conv_window(
     """Seed the verify kernel's replay conv caches from the live conv pool, which a prefill or a
     plain decode just advanced: row ``slots[n]`` of the pool goes to replay row
     ``replay_slots[n]`` (a layer cache without replay caches has none)."""
-    if getattr(cache, "has_kda_replay_caches", False):
+    if (
+        isinstance(cache, KDAReplayLayerCache)
+        and cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+    ):
         cache.commit_conv_window(slots, conv_pool, replay_slots)
 
 
@@ -408,7 +413,10 @@ class KdaLayer:
         """The gated core ``[B * T, D]`` of ``T = tokens_per_request`` rows per request (the
         golden row, then ``T - 1`` drafts; ``x [B * T, hidden]``, ``slots`` and their replay-cache
         slots ``replay_slots`` int32 ``[B]``)."""
-        if not getattr(cache, "has_kda_replay_caches", False):
+        if (
+            not isinstance(cache, KDAReplayLayerCache)
+            or cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY
+        ):
             raise RuntimeError(
                 f"KDA layer {self.layer_idx}: a verify step needs the KDA replay caches, which the "
                 "cache manager allocates for speculative decoding the fused verify kernel supports"

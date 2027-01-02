@@ -80,15 +80,6 @@ common-files: &common_files |
         examples/quantization/quantize_mixed_precision_moe.py |
         examples/ray_orchestrator/llm_inference_async_ray.py |
         examples/ray_orchestrator/llm_inference_distributed_ray.py |
-        examples/scaffolding/contrib/AsyncGeneration/stream_generation_controller.py |
-        examples/scaffolding/contrib/DeepConf/run_generation.py |
-        examples/scaffolding/contrib/Dynasor/scaffolding_dynasor_run.py |
-        examples/scaffolding/contrib/TreeInference/run_mcts_example.py |
-        examples/scaffolding/contrib/TreeInference/run_tot_example.py |
-        examples/scaffolding/run_basic_generation.py |
-        examples/scaffolding/run_best_of_n_with_reward.py |
-        examples/scaffolding/run_majority_vote_aime24.py |
-        examples/scaffolding/token_budget_majority_vote.py |
         examples/serve/openai_chat_client.py |
         examples/serve/openai_chat_client_for_multimodal.py |
         examples/serve/openai_completion_client.py |
@@ -381,6 +372,23 @@ common-files: &common_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -404,34 +412,16 @@ common-files: &common_files |
         tensorrt_llm/quantization/utils/fp8_utils.py |
         tensorrt_llm/runtime/__init__.py |
         tensorrt_llm/runtime/memory_pools/__init__.py |
-        tensorrt_llm/scaffolding/__init__.py |
-        tensorrt_llm/scaffolding/benchmark.py |
-        tensorrt_llm/scaffolding/contrib/AsyncGeneration/stream_generation.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/__init__.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_controller.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_utils.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/__init__.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/dynasor_controller.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/evaluator.py |
-        tensorrt_llm/scaffolding/contrib/TreeInference/__init__.py |
-        tensorrt_llm/scaffolding/contrib/TreeInference/tree_controllers.py |
-        tensorrt_llm/scaffolding/contrib/__init__.py |
-        tensorrt_llm/scaffolding/contrib/mcp/__init__.py |
-        tensorrt_llm/scaffolding/contrib/mcp/chat_handler.py |
-        tensorrt_llm/scaffolding/contrib/mcp/chat_task.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_controller.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_task.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_utils.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_worker.py |
-        tensorrt_llm/scaffolding/controller.py |
-        tensorrt_llm/scaffolding/math_utils.py |
-        tensorrt_llm/scaffolding/result.py |
-        tensorrt_llm/scaffolding/scaffolding_llm.py |
-        tensorrt_llm/scaffolding/task.py |
-        tensorrt_llm/scaffolding/task_collection.py |
-        tensorrt_llm/scaffolding/worker.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/msgspec_route.py |
+        tensorrt_llm/serve/_base/serving.py |
+        tensorrt_llm/serve/_base/sse.py |
+        tensorrt_llm/serve/api/anthropic/serving.py |
+        tensorrt_llm/serve/api/visual_gen/media.py |
+        tensorrt_llm/serve/api/visual_gen/protocol.py |
+        tensorrt_llm/serve/api/visual_gen/serving_base.py |
+        tensorrt_llm/serve/api/visual_gen/serving_images.py |
         tensorrt_llm/serve/chat_utils.py |
         tensorrt_llm/serve/cluster_storage.py |
         tensorrt_llm/serve/disagg_auto_scaling.py |
@@ -440,8 +430,23 @@ common-files: &common_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |
@@ -566,19 +571,11 @@ common-files: &common_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -586,11 +583,9 @@ common-files: &common_files |
         tests/unittest/_torch/modeling/test_modeling_vila.py |
         tests/unittest/_torch/modules/test_group_rmn_norm.py |
         tests/unittest/_torch/modules/test_triton_linear.py |
+        tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
-        tests/unittest/_torch/moe/test_fused_moe.py |
-        tests/unittest/_torch/moe/test_moe_host_sharer.py |
-        tests/unittest/_torch/moe/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -706,12 +701,6 @@ common-files: &common_files |
         tests/unittest/others/test_pretrained_config.py |
         tests/unittest/others/test_time_breakdown.py |
         tests/unittest/profile_utils.py |
-        tests/unittest/scaffolding/__init__.py |
-        tests/unittest/scaffolding/test_bench.py |
-        tests/unittest/scaffolding/test_parallel_process.py |
-        tests/unittest/scaffolding/test_scaffolding.py |
-        tests/unittest/scaffolding/test_task_collection.py |
-        tests/unittest/scaffolding/test_worker.py |
         tests/unittest/tools/__init__.py |
         tests/unittest/tools/test_prepare_dataset.py |
         tests/unittest/tools/test_test_to_stage_mapping.py |
@@ -805,15 +794,6 @@ legacy-files: &legacy_files |
         examples/quantization/quantize_mixed_precision_moe.py |
         examples/ray_orchestrator/llm_inference_async_ray.py |
         examples/ray_orchestrator/llm_inference_distributed_ray.py |
-        examples/scaffolding/contrib/AsyncGeneration/stream_generation_controller.py |
-        examples/scaffolding/contrib/DeepConf/run_generation.py |
-        examples/scaffolding/contrib/Dynasor/scaffolding_dynasor_run.py |
-        examples/scaffolding/contrib/TreeInference/run_mcts_example.py |
-        examples/scaffolding/contrib/TreeInference/run_tot_example.py |
-        examples/scaffolding/run_basic_generation.py |
-        examples/scaffolding/run_best_of_n_with_reward.py |
-        examples/scaffolding/run_majority_vote_aime24.py |
-        examples/scaffolding/token_budget_majority_vote.py |
         examples/serve/openai_chat_client.py |
         examples/serve/openai_chat_client_for_multimodal.py |
         examples/serve/openai_completion_client.py |
@@ -1106,6 +1086,23 @@ legacy-files: &legacy_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -1129,34 +1126,16 @@ legacy-files: &legacy_files |
         tensorrt_llm/quantization/utils/fp8_utils.py |
         tensorrt_llm/runtime/__init__.py |
         tensorrt_llm/runtime/memory_pools/__init__.py |
-        tensorrt_llm/scaffolding/__init__.py |
-        tensorrt_llm/scaffolding/benchmark.py |
-        tensorrt_llm/scaffolding/contrib/AsyncGeneration/stream_generation.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/__init__.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_controller.py |
-        tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_utils.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/__init__.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/dynasor_controller.py |
-        tensorrt_llm/scaffolding/contrib/Dynasor/evaluator.py |
-        tensorrt_llm/scaffolding/contrib/TreeInference/__init__.py |
-        tensorrt_llm/scaffolding/contrib/TreeInference/tree_controllers.py |
-        tensorrt_llm/scaffolding/contrib/__init__.py |
-        tensorrt_llm/scaffolding/contrib/mcp/__init__.py |
-        tensorrt_llm/scaffolding/contrib/mcp/chat_handler.py |
-        tensorrt_llm/scaffolding/contrib/mcp/chat_task.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_controller.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_task.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_utils.py |
-        tensorrt_llm/scaffolding/contrib/mcp/mcp_worker.py |
-        tensorrt_llm/scaffolding/controller.py |
-        tensorrt_llm/scaffolding/math_utils.py |
-        tensorrt_llm/scaffolding/result.py |
-        tensorrt_llm/scaffolding/scaffolding_llm.py |
-        tensorrt_llm/scaffolding/task.py |
-        tensorrt_llm/scaffolding/task_collection.py |
-        tensorrt_llm/scaffolding/worker.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/msgspec_route.py |
+        tensorrt_llm/serve/_base/serving.py |
+        tensorrt_llm/serve/_base/sse.py |
+        tensorrt_llm/serve/api/anthropic/serving.py |
+        tensorrt_llm/serve/api/visual_gen/media.py |
+        tensorrt_llm/serve/api/visual_gen/protocol.py |
+        tensorrt_llm/serve/api/visual_gen/serving_base.py |
+        tensorrt_llm/serve/api/visual_gen/serving_images.py |
         tensorrt_llm/serve/chat_utils.py |
         tensorrt_llm/serve/cluster_storage.py |
         tensorrt_llm/serve/disagg_auto_scaling.py |
@@ -1165,8 +1144,23 @@ legacy-files: &legacy_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |
@@ -1291,19 +1285,11 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -1311,11 +1297,9 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/modeling/test_modeling_vila.py |
         tests/unittest/_torch/modules/test_group_rmn_norm.py |
         tests/unittest/_torch/modules/test_triton_linear.py |
+        tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
-        tests/unittest/_torch/moe/test_fused_moe.py |
-        tests/unittest/_torch/moe/test_moe_host_sharer.py |
-        tests/unittest/_torch/moe/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -1431,12 +1415,6 @@ legacy-files: &legacy_files |
         tests/unittest/others/test_pretrained_config.py |
         tests/unittest/others/test_time_breakdown.py |
         tests/unittest/profile_utils.py |
-        tests/unittest/scaffolding/__init__.py |
-        tests/unittest/scaffolding/test_bench.py |
-        tests/unittest/scaffolding/test_parallel_process.py |
-        tests/unittest/scaffolding/test_scaffolding.py |
-        tests/unittest/scaffolding/test_task_collection.py |
-        tests/unittest/scaffolding/test_worker.py |
         tests/unittest/tools/__init__.py |
         tests/unittest/tools/test_prepare_dataset.py |
         tests/unittest/tools/test_test_to_stage_mapping.py |
@@ -1471,7 +1449,7 @@ legacy-files: &legacy_files |
 # hook passes changed paths to the script's default changed-file mode.
 
 # Global exclude: vendored code + trtllm-gen FMHA artifacts (cubin pointers, export headers, cuda_ptx)
-exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/(kernels/k3r_attn_res/ull/|kernels/k3r_common/ull/|kernels/k3r_gemm/ull/|kernels/k3r_kda/ull/|kernels/k3r_moe/ull/(?!nv_experts\.py$)|kernels/k3r_oproj/ull/|kernels/k3r_comm/ull_twoshot\.py$|ops/chain/k3_ull_prefetch\.py$|ops/chain/k3_ull_providers\.py$|ops/common/k3_ull_cute_host\.py$|ops/common/k3_ull_decode_shapes\.py$)|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/(k3r_attn_res/k3_attn_res_ull|k3r_common/k3_launch_attrs|k3r_fp4_mla/fp4_mla_kernels|k3r_gemm/k3_dense0|k3r_gemm/k3_fp8w_lowm_mxfp8_ull|k3r_helix/k3_helix_tail_ull|k3r_mla_decode/cute_dsl_mla|k3r_mla_decode/mla_decode_fp8|k3r_mla_decode/mla_helpers|k3r_mla_q/k3_mla_q_fused_ull|k3r_moe/k3_moe_tail1|k3r_moe/k3_shared_persist|k3r_spec/dspark_draft3|k3r_spec/dspark_ull2|k3r_spec/spec_tail_kernels_ull|k3r_spec/vocab_parallel|k3r_step/input_commit|k3r_step/step_upload_kernels)\.py$|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
+exclude: '(^tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda/kda_chunked_bt16(_small_bh)?\.py$|^cpp/tensorrt_llm/common/sha256/|^triton_kernels/|^tensorrt_llm/_torch/attention/backends/prims_ts/|^tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/sol_attn/|^tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/|^tensorrt_llm/_torch/moe/kernels/megamoe_scheduler/|^tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk/|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/(kernels/k3r_attn_res/ull/|kernels/k3r_common/ull/|kernels/k3r_gemm/ull/|kernels/k3r_kda/ull/|kernels/k3r_moe/ull/(?!nv_experts\.py$)|kernels/k3r_oproj/ull/|kernels/k3r_comm/ull_twoshot\.py$|ops/chain/k3_ull_prefetch\.py$|ops/chain/k3_ull_providers\.py$|ops/common/k3_ull_cute_host\.py$|ops/common/k3_ull_decode_shapes\.py$)|^tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/(k3r_attn_res/k3_attn_res_ull|k3r_common/k3_launch_attrs|k3r_fp4_mla/fp4_mla_kernels|k3r_gemm/k3_dense0|k3r_gemm/k3_fp8w_lowm_mxfp8_ull|k3r_helix/k3_helix_tail_ull|k3r_mla_decode/cute_dsl_mla|k3r_mla_decode/mla_decode_fp8|k3r_mla_decode/mla_helpers|k3r_mla_q/k3_mla_q_fused_ull|k3r_moe/k3_moe_tail1|k3r_moe/k3_shared_persist|k3r_spec/dspark_draft3|k3r_spec/dspark_ull2|k3r_spec/spec_tail_kernels_ull|k3r_spec/vocab_parallel|k3r_step/step_upload_kernels)\.py$|trtllmGenKernels/fmha/cubin/kernelMetaInfo(Sm[0-9]+[a-z]?)?\.h$|cubin\.cpp$|cubin\.h$|trtllmGenKernels/fmha/trtllmGen_fmha_export/|trtllmGenKernels/fmha/cuda_ptx/|trtllmGenKernels/batchedGemm/trtllmGen_bmm_export/KernelMetaInfo\.h$|trtllmGenKernels/gemm/trtllmGen_gemm_export/KernelMetaInfo\.h$|\.cubin\.tar\.zst$)'
 
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
@@ -1630,6 +1608,11 @@ repos:
         entry: ./scripts/check_pinned_memory_usage.py
         language: script
         files: ^(tensorrt_llm|triton_backend)/.*\.py$
+    -   id: mpi pool usage policy
+        name: Disallow direct MPIPoolExecutor calls in unit tests
+        entry: ./scripts/check_mpi_pool_usage.py
+        language: script
+        files: ^tests/unittest/.*\.py$
     -   id: check-requirements
         name: Check the requirement files at the repository root
         entry: python scripts/check_requirements.py
@@ -1644,7 +1627,9 @@ repos:
         - PyYAML
         pass_filenames: false
         files: >-
-          ^(\.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
+          (?x)^(\.agents/skills/trtllm-invalid-case-cleanup/SKILL\.md|
+          \.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|
+          \.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
     -   id:  type-check
         name: Record advisory Pyrefly and mock-interface report
         entry: scripts/run_pyrefly.sh

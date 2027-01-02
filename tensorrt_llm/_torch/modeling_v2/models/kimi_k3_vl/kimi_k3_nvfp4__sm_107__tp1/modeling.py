@@ -85,6 +85,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
@@ -755,9 +756,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -1084,6 +1092,7 @@ class K3KDALinearAttention(nn.Module):
                     generation_state_indices,
                     layer_cache,
                     output=output[num_ctx_tokens:num_tokens] if output is not None else None,
+                    mamba_metadata=mamba_metadata,
                 )
                 if output is None:
                     cores.append(decode_core)
@@ -1126,7 +1135,7 @@ class K3KDALinearAttention(nn.Module):
         inputs whenever prefill or plain decode advances it. No-op without replay caches (no
         speculative decoding, or a context-only server).
         """
-        if not bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is None or layer_cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
             return
         layer_cache.commit_conv_window(slot_indices, conv_pool)
 
@@ -1402,6 +1411,7 @@ class K3KDALinearAttention(nn.Module):
         slot_indices,
         layer_cache=None,
         output: Optional[torch.Tensor] = None,
+        mamba_metadata=None,
     ) -> torch.Tensor:
         """One token per request: the QKVG GEMM (next to ``[f_a | b]`` -> ``f_b`` on the
         projection aux stream up to 128 rows in CUDA graphs), then the fused decode kernel, which
@@ -1429,14 +1439,29 @@ class K3KDALinearAttention(nn.Module):
         if output is not None:
             kda_out = output.view(B, 1, H, hd)
         else:
-            if self._o_dense is None:
+            get_shared = getattr(mamba_metadata, "get_shared_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(B, H, hd, dtype=torch.bfloat16, device=x2d.device)
+                if shared is None:
+                    raise RuntimeError(
+                        "Kimi K3 KDA decode: its output buffer is allocated by the eager forward "
+                        "that precedes CUDA graph capture"
+                    )
+                self._o_dense = shared
+            elif self._o_dense is None:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError(
                         "Kimi K3 KDA decode: its output buffer is allocated by the eager forward "
                         "that precedes CUDA graph capture"
                     )
+                meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                rows = (
+                    max(meta_rows, B)
+                    if isinstance(meta_rows, int) and meta_rows > 0
+                    else max(conv_pool.shape[0], B)
+                )
                 self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], B),
+                    rows,
                     1,
                     H,
                     hd,
@@ -1524,7 +1549,7 @@ class K3KDALinearAttention(nn.Module):
         ``forward_verify_context_only`` instead (the manager marks such a server with
         ``kda_context_only``, passed in as ``context_only``).
         """
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             return self.forward_verify_fused(
                 x2d,
                 num_steps,
@@ -3831,10 +3856,12 @@ class K3MoERuntime(nn.Module):
             )
         self.routed_experts = K3RoutedExperts(
             kernels=self._moe_backend,
-            num_experts=self.num_experts,
-            top_k=self.top_k,
+            make_weights_spec=moe_weights_spec,
             hidden_size=self.moe_hidden_size,
             intermediate_size=cfg.moe_intermediate_size,
+            launch_sm=107,
+            num_experts=self.num_experts,
+            top_k=self.top_k,
             mapping=routed_mapping,
             layer_idx=layer_idx,
             situ_beta=situ_beta,
@@ -4517,7 +4544,7 @@ class KimiK3DefaultModelingV2(DecoderModel):
 
 
 # The weight mixins: weights.py imports the blocks above from this module.
-from .weights import KimiK3DefaultTextWeights, KimiK3DefaultWeights  # noqa: E402
+from .weights import KimiK3DefaultTextWeights, KimiK3DefaultWeights, moe_weights_spec  # noqa: E402
 
 
 class KimiK3DefaultForCausalLM(
@@ -4673,6 +4700,8 @@ class ModelingV2KimiK3Nvfp4Sm107Tp1(KimiK3DefaultWeights, PreTrainedModel):
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     # Forward spec-dec / weight-loading attrs to self.llm: this wrapper is not
     # itself a spec-dec model but is the outer model that those paths see.

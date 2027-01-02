@@ -31,17 +31,27 @@ Includes:
       requests are admitted and placed by KV length
     - KVCacheAwareADPRouter: cache-aware routing that factors in
       prefix match length from the KV cache radix tree
+    - ConversationAwareADPRouter: explicit conversation-to-rank affinity
+    - WorkAwareADPRouter: balances ranks by estimated uncached prefill on
+      servers whose KV cache connector saves their prompts to a pool that
+      all ranks load from
 """
 
 from __future__ import annotations
 
+import bisect
 import heapq
 import math
 import random
+import sys
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
+from collections.abc import Callable, Hashable
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
+
+import numpy as np
 
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
@@ -54,10 +64,18 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 
+    from ..connectors.kv_cache_connector import KvCacheConnectorManager
     from ..executor_request_queue import RequestQueueItem
     from .waiting_queue import WaitingQueue
 
-HeapVal = namedtuple("HeapVal", ["num_tokens", "num_requests", "rank", "request_list"])
+# Primary key ``graph_bucket`` orders eligible attention-DP ranks by the
+# smallest captured decode CUDA graph batch size that holds one more request
+# (0 when disabled, past the largest captured size, or on rounds with
+# context-only or multi-return child requests); ties break by token load,
+# request count, and rank.
+HeapVal = namedtuple(
+    "HeapVal", ["graph_bucket", "num_tokens", "num_requests", "rank", "request_list"]
+)
 
 # KV-balanced admission chooses among this many requests at the head of the queue,
 # or among all that fit when there is room for more.
@@ -92,6 +110,28 @@ def _item_num_input_tokens(req_item: RequestQueueItem) -> int:
     return _num_input_tokens(req_item.request)
 
 
+class _PrefixProbeKVCacheManager(Protocol):
+    enable_block_reuse: bool
+
+    def probe_prefix_match_length(
+        self,
+        input_tokens: list[int] | np.ndarray,
+        lora_task_id: int | None = None,
+        cache_salt: str | None = None,
+    ) -> int: ...
+
+
+def _kv_cache_manager_accepts_ndarray(kv_cache_manager: object) -> bool:
+    """Return True when *kv_cache_manager* is a V2 manager accepting an int32 ndarray probe."""
+    if kv_cache_manager is None:
+        return False
+    # Check sys.modules to avoid an import cycle (kv_cache_manager_v2 imports scheduler)
+    # and avoid loading V2 when only V1 or lightweight mocks are in use.
+    v2_mod = sys.modules.get("tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2")
+    v2_cls = getattr(v2_mod, "KVCacheManagerV2", None) if v2_mod is not None else None
+    return v2_cls is not None and isinstance(kv_cache_manager, v2_cls)
+
+
 _NEW_CONV_PLACEMENTS = ("round_robin", "least_queued", "least_tokens", "least_prefill")
 
 
@@ -115,6 +155,17 @@ def _is_kv_balanced_request(req_item) -> bool:
         return False
     scheduling_params = getattr(request, "py_scheduling_params", None)
     return scheduling_params is None or scheduling_params.attention_dp_rank is None
+
+
+def _is_context_only_request(req_item: RequestQueueItem) -> bool:
+    """A context-only (disaggregated prefill) request: it never joins a decode batch here."""
+    request = req_item.request
+    return request is not None and request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+
+
+def _has_child_requests(req_item: RequestQueueItem) -> bool:
+    """A multi-return request whose parent and children expand onto the selected rank."""
+    return bool(getattr(req_item, "child_req_ids", None))
 
 
 def plan_kv_balanced_admission(
@@ -224,6 +275,42 @@ def plan_kv_balanced_admission(
     return plan
 
 
+def _lru_put(table: OrderedDict, key: Hashable, value: object, cap: int) -> None:
+    """Insert or refresh `key` as most recent, then evict the oldest entries above `cap`."""
+    table[key] = value
+    table.move_to_end(key)
+    while len(table) > cap:
+        table.popitem(last=False)
+
+
+def _attention_dp_relax(req_item: RequestQueueItem) -> bool:
+    """Sort key that puts requests with a strict `attention_dp_rank` first."""
+    scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
+    if scheduling_params is None or scheduling_params.attention_dp_rank is None:
+        return True
+    relax = scheduling_params.attention_dp_relax
+    return True if relax is None else relax
+
+
+def _num_sequences(req_item: RequestQueueItem) -> int:
+    """Active requests a queue item becomes: the parent and each n>1 child."""
+    return 1 + len(req_item.child_req_ids or ())
+
+
+def _parked_for_connector_load(req: LlmRequest) -> bool:
+    """A context request waiting on an asynchronous KV cache connector load.
+
+    The connector parks it in DISAGG_GENERATION_TRANS_IN_PROGRESS
+    (`KvCacheConnectorManager.take_scheduled_requests_pending_load`), and it
+    prefills the rest of its prompt once the load lands. A generation-only
+    request in that state receives its KV and prefills nothing.
+    """
+    return (
+        req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        and not req.is_generation_only_request
+    )
+
+
 def is_retiring_request(request) -> bool:
     """True if ``request`` has produced its final token and is being torn down."""
     return request.state == LlmRequestState.GENERATION_TO_COMPLETE
@@ -237,6 +324,11 @@ def build_active_requests_for_overlap(active_requests):
 def count_retiring_requests(active_requests) -> int:
     """Count the retiring requests in ``active_requests``."""
     return sum(1 for req in active_requests if is_retiring_request(req))
+
+
+def free_rank_slots(states: list[RankState], rank_cap: int) -> int:
+    """Count usable seats without letting a surplus on one rank consume another rank's seats."""
+    return sum(max(0, rank_cap - state.num_active_requests) for state in states)
 
 
 class ADPRouter(ABC):
@@ -257,7 +349,6 @@ class ADPRouter(ABC):
                         -> dict[rank, list[Request]]
     """
 
-    needs_prefix_matches: bool = False
     # Whether routing reads prompt token ids; if not, ranks receive only the prompts they own.
     reads_prompt_tokens: bool = False
 
@@ -282,6 +373,9 @@ class ADPRouter(ABC):
         attention_dp_config=None,
         async_transfer_manager=None,
         kv_balanced_admission_planner=None,
+        cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
+        kv_connector_manager: Optional["KvCacheConnectorManager"] = None,
+        prefer_cached_prefix: bool = False,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -294,33 +388,97 @@ class ADPRouter(ABC):
             async_transfer_manager: PyExecutor's AsyncTransferManager, used by
                 KVCacheAwareADPRouter to account for KV-transfer-in-progress
                 requests in per-rank load.  Ignored by DefaultADPRouter.
+            kv_balanced_admission_planner: Optional model-provided planner for
+                KV-balanced admission.
+            cuda_graph_batch_sizes: Active padded decoder CUDA graph batch sizes,
+                passed through to DefaultADPRouter when
+                ``attention_dp_config.enable_cuda_graph_bucket_routing`` is True so
+                eligible ranks are ordered by their smallest next captured batch
+                size before token load (while the round stays within the largest
+                captured size and has no context-only or multi-return child
+                requests).  None when padded CUDA graphs or the opt-in flag are
+                disabled; ignored by ConversationAwareADPRouter,
+                KVCacheAwareADPRouter and WorkAwareADPRouter.
+            kv_connector_manager: The executor's KV cache connector manager (may
+                be None). WorkAwareADPRouter needs one that saves this server's
+                prompts to storage every rank loads from
+                (`KvCacheConnectorManager.shares_prefixes_across_ranks`). A
+                conversation's earlier prompt is then restorable on any rank.
+            prefer_cached_prefix: Prefer a rank with a long prefix match when
+                the saved prefill covers its extra queued work.
 
         Returns:
-            A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
-            is set; otherwise a KVCacheAwareADPRouter if enable_kv_cache_aware_routing
-            is set, the kv_cache_manager has block reuse enabled and helix CP is
-            off; otherwise a DefaultADPRouter.
+            An ADPRouter selected in priority order. Returns a
+            ConversationAwareADPRouter when
+            kv_cache_routing_conversation_affinity is True. That router probes
+            KV prefixes for unbound requests when
+            enable_kv_cache_aware_routing and block reuse are on and helix CP
+            is off. Otherwise returns a KVCacheAwareADPRouter when
+            enable_kv_cache_aware_routing and block reuse are on and helix CP
+            is off. Otherwise returns a WorkAwareADPRouter when
+            enable_work_aware_routing is True and the connector shares prefixes
+            across ranks. Otherwise returns a DefaultADPRouter.
         """
+        bucket_routing_requested = (
+            attention_dp_config is not None and attention_dp_config.enable_cuda_graph_bucket_routing
+        )
+        if not bucket_routing_requested:
+            cuda_graph_batch_sizes = None
         if (
             attention_dp_config is not None
             and attention_dp_config.kv_cache_routing_conversation_affinity
         ):
-            # Explicit conversation_id -> rank affinity. Independent of the KV
-            # cache manager (works with or without block reuse, though it is
-            # most beneficial with reuse on), so it is checked before the
-            # KV-cache-aware path and takes precedence when both are enabled.
-            return ConversationAwareADPRouter(
+            if bucket_routing_requested:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because kv_cache_routing_conversation_affinity "
+                    "takes precedence (using ConversationAwareADPRouter).",
+                    key="adp_router.bucket_routing.conversation_affinity",
+                )
+            # Explicit conversation_id -> rank affinity. Works with or without
+            # KV block reuse. When enable_kv_cache_aware_routing is also True,
+            # pass the KV cache manager so unbound requests probe KV prefixes.
+            probe_kwargs: dict = {}
+            if getattr(attention_dp_config, "enable_kv_cache_aware_routing", False) is True:
+                probe_kwargs = {
+                    "kv_cache_manager": kv_cache_manager,
+                    "load_balance_weight": attention_dp_config.kv_cache_routing_load_balance_weight,
+                    "match_rate_threshold": (
+                        attention_dp_config.kv_cache_routing_match_rate_threshold
+                    ),
+                }
+            router = ConversationAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 max_sessions=attention_dp_config.kv_cache_routing_max_sessions,
                 fair_share_multiplier=attention_dp_config.kv_cache_routing_fair_share_multiplier,
                 new_conv_placement=attention_dp_config.kv_cache_routing_new_conv_placement,
+                cached_token_weight=attention_dp_config.kv_cache_routing_cached_token_weight,
+                cached_token_threshold=attention_dp_config.kv_cache_routing_cached_token_threshold,
                 home_wait_rounds=attention_dp_config.kv_cache_routing_home_wait_rounds,
                 strict_affinity=attention_dp_config.kv_cache_routing_strict_conversation_affinity,
                 strict_affinity_max_wait_iters=(
                     attention_dp_config.kv_cache_routing_strict_affinity_max_wait_iters
                 ),
+                **probe_kwargs,
             )
+            if router.reads_prompt_tokens:
+                ignored = [
+                    opt
+                    for opt in (
+                        "kv_cache_routing_cold_start_warmup",
+                        "kv_cache_routing_account_for_in_transfer",
+                    )
+                    if getattr(attention_dp_config, opt, False) is True
+                ]
+                if ignored:
+                    logger.warning_once(
+                        f"ConversationAwareADPRouter hybrid prefix mode ignores "
+                        f"{', '.join(ignored)}; those options apply only to "
+                        f"standalone KVCacheAwareADPRouter.",
+                        key="adp_router.conversation_hybrid.ignored_kv_options",
+                    )
+            return router
 
         if (
             attention_dp_config is not None
@@ -340,7 +498,27 @@ class ADPRouter(ABC):
                     "supported with helix context parallelism; falling back to "
                     "load-based attention-DP routing."
                 )
-                return DefaultADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
+                router = DefaultADPRouter(
+                    dist=dist,
+                    has_seq_slot_headroom=has_seq_slot_headroom,
+                    cuda_graph_batch_sizes=cuda_graph_batch_sizes,
+                )
+                if bucket_routing_requested and not router._cuda_graph_batch_sizes:
+                    logger.warning_once(
+                        "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                        "but inactive because no padded decode CUDA graph batch sizes "
+                        "are active (requires cuda_graph_config.enable_padding=True); "
+                        "falling back to token-first attention-DP routing.",
+                        key="adp_router.bucket_routing.no_padded_graphs",
+                    )
+                return router
+            if bucket_routing_requested:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because enable_kv_cache_aware_routing takes "
+                    "precedence (using KVCacheAwareADPRouter).",
+                    key="adp_router.bucket_routing.kv_cache_aware",
+                )
             return KVCacheAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
@@ -351,16 +529,61 @@ class ADPRouter(ABC):
                 cold_start_warmup=attention_dp_config.kv_cache_routing_cold_start_warmup,
                 async_transfer_manager=async_transfer_manager,
                 account_for_in_transfer=attention_dp_config.kv_cache_routing_account_for_in_transfer,
+                prefer_cached_prefix=prefer_cached_prefix,
             )
 
-        return DefaultADPRouter(
+        if attention_dp_config is not None and attention_dp_config.enable_work_aware_routing:
+            if (
+                kv_connector_manager is not None
+                and kv_connector_manager.shares_prefixes_across_ranks
+            ):
+                if bucket_routing_requested:
+                    logger.warning_once(
+                        "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                        "but inactive because enable_work_aware_routing takes "
+                        "precedence (using WorkAwareADPRouter).",
+                        key="adp_router.bucket_routing.work_aware",
+                    )
+                return WorkAwareADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
+            # The KV-cache estimation executor is built without its connector
+            # (create_py_executor); the final executor decides, so stay quiet here.
+            if not getattr(kv_cache_manager, "is_estimating_kv_cache", False):
+                logger.warning(
+                    "attention_dp_config.enable_work_aware_routing requires a KV cache "
+                    "connector that saves this server's prompts to a pool every "
+                    "attention-DP rank loads from "
+                    "(KvCacheConnectorWorker.shares_prefixes_across_ranks). For "
+                    "mooncake-store, that is role 'both' without host_tier_chain, on a "
+                    "disaggregated server. Falling back to load-based attention-DP routing."
+                )
+
+        enabled = (
+            attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
+        )
+        request_tokens = None
+        if enabled and kv_balanced_admission_planner is not None:
+            bind = getattr(kv_balanced_admission_planner, "bind_completion_budget", None)
+            if bind is not None:
+                kv_balanced_admission_planner = bind(kv_cache_manager, dist)
+                if kv_balanced_admission_planner is not None:
+                    request_tokens = kv_balanced_admission_planner.request_tokens
+        router = DefaultADPRouter(
             dist=dist,
             has_seq_slot_headroom=has_seq_slot_headroom,
-            kv_balanced_admission=(
-                attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
-            ),
+            kv_balanced_admission=enabled,
             kv_balanced_admission_planner=kv_balanced_admission_planner,
+            cuda_graph_batch_sizes=cuda_graph_batch_sizes,
         )
+        router._request_tokens = request_tokens
+        if bucket_routing_requested and not router._cuda_graph_batch_sizes:
+            logger.warning_once(
+                "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                "but inactive because no padded decode CUDA graph batch sizes "
+                "are active (requires cuda_graph_config.enable_padding=True); "
+                "falling back to token-first attention-DP routing.",
+                key="adp_router.bucket_routing.no_padded_graphs",
+            )
+        return router
 
     @abstractmethod
     def create_rank_state(
@@ -434,12 +657,15 @@ class ADPRouter(ABC):
             # The iteration payload carries a float hit rate and a KV snapshot
             # that only some ranks hold, so its width and types differ between
             # ranks; only the object gather carries that.
-            return [RankState.deserialize(data=resp) for resp in self.dist.tp_allgather(serialized)]
+            return [
+                type(local_state).deserialize(data=resp)
+                for resp in self.dist.tp_allgather(serialized)
+            ]
         # Without iteration stats the serialized RankState is a fixed-size flat
         # int list: one int64 gather instead of an object allgather's size
         # exchange plus pickling, on the per-iteration hot path.
         responses = self.dist.tp_allgather_int64(serialized)
-        return [RankState.deserialize(data=resp.tolist()) for resp in responses]
+        return [type(local_state).deserialize(data=resp.tolist()) for resp in responses]
 
     def gather_all_rank_states_with_extras(
         self,
@@ -466,7 +692,7 @@ class ADPRouter(ABC):
         state_ints = local_state.serialize(include_kv_cache_load)
         width = len(state_ints)
         rows = self.dist.allgather_ints([*state_ints, *extra_ints])
-        states = [RankState.deserialize(data=row[:width]) for row in rows]
+        states = [type(local_state).deserialize(data=row[:width]) for row in rows]
         extras = [list(row[width:]) for row in rows]
         return states, extras
 
@@ -621,6 +847,12 @@ class ADPRouter(ABC):
         )
         return min(expected, hard_cap) if hard_cap is not None else expected
 
+    def gather_prefix_matches(self, new_requests: list[RequestQueueItem]) -> None:
+        """Prepare prefix matches before routing a nonempty batch on every rank.
+
+        Only cache-aware routing needs a collective here.
+        """
+
     @abstractmethod
     def route_requests(
         self,
@@ -647,6 +879,23 @@ class ADPRouter(ABC):
         raise NotImplementedError
 
 
+@dataclass
+class _CompletionRankState(RankState):
+    """Append the completion budget only on workers that enable bounded admission."""
+
+    reserved_tokens: int = 0
+
+    def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
+        return [*super().serialize(include_kv_cache_load), self.reserved_tokens]
+
+    @classmethod
+    def deserialize(cls, data: list[int | float]) -> _CompletionRankState:
+        state = super().deserialize(data[:-1])
+        assert isinstance(state, cls)
+        state.reserved_tokens = int(data[-1])
+        return state
+
+
 class DefaultADPRouter(ADPRouter):
     """Default heap-based request router.
 
@@ -659,9 +908,14 @@ class DefaultADPRouter(ADPRouter):
         2. For each request with a target_dp_rank, assign it to that rank if
            the rank has not reached max_num_active_requests.
         3. Balance remaining unscheduled requests across ranks using a min-heap
-           keyed on (num_active_tokens, num_active_requests), so ranks with
-           fewer tokens get more requests. Requests are sorted by token count
-           (descending) for better load balancing.
+           keyed on (graph_bucket, num_active_tokens, num_active_requests, rank),
+           where ``graph_bucket`` is the smallest captured padded decode CUDA
+           graph batch size that holds one more request on that rank (0 when
+           padded CUDA graphs or ``enable_cuda_graph_bucket_routing`` are
+           disabled, the round's busiest rank exceeds the largest captured size,
+           or the round contains context-only or multi-return child requests),
+           so equal keys break by fewest tokens. Requests are sorted by token
+           count (descending) for better load balancing.
 
     With ``kv_balanced_admission`` (``AttentionDpConfig.enable_kv_balanced_admission``),
     generation-only requests are admitted by KV load: while the first
@@ -678,9 +932,11 @@ class DefaultADPRouter(ADPRouter):
         has_seq_slot_headroom: bool = False,
         kv_balanced_admission: bool = False,
         kv_balanced_admission_planner=None,
+        cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
+        self._request_tokens: Callable[[int, int], int] | None = None
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
@@ -691,6 +947,27 @@ class DefaultADPRouter(ADPRouter):
             )
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
+        self._cuda_graph_batch_sizes: tuple[int, ...] = (
+            tuple(
+                sorted(
+                    {
+                        int(b)
+                        for b in cuda_graph_batch_sizes
+                        if not isinstance(b, bool) and int(b) > 0
+                    }
+                )
+            )
+            if cuda_graph_batch_sizes
+            else ()
+        )
+
+    def _graph_bucket(self, num_requests: int) -> int:
+        """Smallest captured CUDA graph batch size >= ``num_requests`` (``num_requests`` above max; 0 if disabled)."""
+        sizes = self._cuda_graph_batch_sizes
+        if not sizes:
+            return 0
+        idx = bisect.bisect_left(sizes, num_requests)
+        return sizes[idx] if idx < len(sizes) else num_requests
 
     def create_rank_state(
         self,
@@ -701,6 +978,17 @@ class DefaultADPRouter(ADPRouter):
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
+        charge = self._request_tokens
+        if charge is not None:
+            # Warmup, benchmark fill and mixed windows still route by prompt length.
+            return _CompletionRankState(
+                rank=self.dist.tp_rank,
+                num_active_requests=len(active_requests),
+                num_active_tokens=num_active_tokens,
+                reserved_tokens=sum(
+                    charge(r.py_orig_prompt_len, r.py_max_new_tokens) for r in active_requests
+                ),
+            )
         return RankState(
             rank=self.dist.tp_rank,
             num_active_requests=len(active_requests),
@@ -724,9 +1012,7 @@ class DefaultADPRouter(ADPRouter):
             return super().pop_requests(
                 waiting_queue, all_rank_states, max_new_requests, max_num_active_requests
             )
-        free_slots = sum(
-            max(0, max_num_active_requests - s.num_active_requests) for s in all_rank_states
-        )
+        free_slots = free_rank_slots(all_rank_states, max_num_active_requests)
         planner = self._kv_balanced_admission_planner
         window = waiting_queue.peek_requests(
             planner.window(max_new_requests, free_slots)
@@ -739,12 +1025,26 @@ class DefaultADPRouter(ADPRouter):
             )
 
         skipped_rounds = self._kv_balance_skipped_rounds
+        if self._request_tokens is not None:
+            rank_tokens = []
+            for state in all_rank_states:
+                assert isinstance(state, _CompletionRankState)
+                rank_tokens.append(state.reserved_tokens)
+            tokens = []
+            for item in window:
+                assert item.request is not None
+                tokens.append(
+                    self._request_tokens(_item_num_input_tokens(item), item.request.max_tokens)
+                )
+        else:
+            rank_tokens = [s.num_active_tokens for s in all_rank_states]
+            tokens = [_item_num_input_tokens(item) for item in window]
         plan = (planner.plan if planner is not None else plan_kv_balanced_admission)(
-            candidate_tokens=[_item_num_input_tokens(item) for item in window],
+            candidate_tokens=tokens,
             candidate_forced=[
                 skipped_rounds.get(item.id, 0) >= KV_BALANCE_MAX_SKIPPED_ROUNDS for item in window
             ],
-            rank_tokens=[s.num_active_tokens for s in all_rank_states],
+            rank_tokens=rank_tokens,
             rank_num_requests=[s.num_active_requests for s in all_rank_states],
             max_requests_per_rank=max_num_active_requests,
             max_new_requests=max_new_requests,
@@ -792,14 +1092,7 @@ class DefaultADPRouter(ADPRouter):
             )
             return all_ranks_new_requests, expected_num_active_requests
 
-        def get_relax_value(req_item):
-            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
-            if scheduling_params is None or scheduling_params.attention_dp_rank is None:
-                return True
-            val = scheduling_params.attention_dp_relax
-            return True if val is None else val
-
-        sorted_requests = sorted(new_requests, key=get_relax_value)
+        sorted_requests = sorted(new_requests, key=_attention_dp_relax)
 
         remaining_unscheduled = self._assign_explicit_dp_ranks(
             sorted_requests,
@@ -838,8 +1131,12 @@ class DefaultADPRouter(ADPRouter):
     ) -> Dict[int, List]:
         """Balance requests across ranks for attention DP.
 
-        Uses a heap-based algorithm to distribute requests evenly across ranks,
-        prioritizing ranks with fewer tokens for better load balancing.
+        Uses a min-heap to distribute requests across eligible ranks. When
+        padded decode CUDA graph batch sizes are active and the round stays
+        within the largest captured size with no context-only or multi-return
+        child requests, ranks are ordered by their smallest next captured batch
+        size first, then by fewer tokens, fewer requests, and rank; otherwise
+        the bucket key is 0 (token-first).
 
         Args:
             new_requests: List of new requests to distribute.
@@ -855,8 +1152,39 @@ class DefaultADPRouter(ADPRouter):
         if not new_requests:
             return all_ranks_new_requests
 
+        sizes = self._cuda_graph_batch_sizes
+        # Without child requests the round ends with its busiest rank at
+        # max(expected, busiest rank) whatever the placement; past the largest
+        # captured size decode runs eagerly, rounds with context-only requests
+        # never join decode CUDA graphs, and multi-return child requests expand
+        # 1 + len(child_req_ids) rows onto the selected rank so counting one
+        # queue item per placement can push the shared decode bucket larger.
+        # Short-circuit on ``sizes`` and the captured-size bound first so the
+        # disabled default path avoids scanning the batch.
+        use_graph_bucket = (
+            bool(sizes)
+            and max(expected_num_active_requests, max(all_ranks_num_active_requests)) <= sizes[-1]
+            and not any(
+                _is_context_only_request(item) or _has_child_requests(item) for item in new_requests
+            )
+            and not any(
+                _is_context_only_request(item) or _has_child_requests(item)
+                for reqs in all_ranks_new_requests.values()
+                for item in reqs
+            )
+        )
+
+        def bucket(num_requests: int) -> int:
+            return self._graph_bucket(num_requests) if use_graph_bucket else 0
+
         all_ranks_new_requests_heap = [
-            HeapVal(all_ranks_num_active_tokens[tp_rank], val, tp_rank, [])
+            HeapVal(
+                bucket(val + 1),
+                all_ranks_num_active_tokens[tp_rank],
+                val,
+                tp_rank,
+                [],
+            )
             for tp_rank, val in enumerate(all_ranks_num_active_requests)
         ]
 
@@ -877,13 +1205,14 @@ class DefaultADPRouter(ADPRouter):
 
         for token_count, req_item in counted:
             val = heapq.heappop(all_ranks_new_requests_heap)
-            val = val._replace(
-                num_tokens=val.num_tokens + token_count,
-                num_requests=val.num_requests + 1,
-            )
-
             val.request_list.append(req_item)
-            if val.num_requests < expected_num_active_requests:
+            next_num_requests = val.num_requests + 1
+            if next_num_requests < expected_num_active_requests:
+                val = val._replace(
+                    graph_bucket=bucket(next_num_requests + 1),
+                    num_tokens=val.num_tokens + token_count,
+                    num_requests=next_num_requests,
+                )
                 heapq.heappush(all_ranks_new_requests_heap, val)
 
         for rank, reqs in all_ranks_new_scheduled_requests.items():
@@ -914,7 +1243,6 @@ class KVCacheAwareADPRouter(ADPRouter):
     (see ADPRouter.create).
     """
 
-    needs_prefix_matches: bool = True
     reads_prompt_tokens: bool = True
 
     def __init__(
@@ -928,9 +1256,12 @@ class KVCacheAwareADPRouter(ADPRouter):
         cold_start_warmup: bool = False,
         async_transfer_manager=None,
         account_for_in_transfer: bool = False,
+        prefer_cached_prefix: bool = False,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
+        self.prefer_cached_prefix = prefer_cached_prefix
         self.kv_cache_manager = kv_cache_manager
+        self._probe_accepts_ndarray = _kv_cache_manager_accepts_ndarray(kv_cache_manager)
         self.load_balance_weight = load_balance_weight
         self.match_rate_threshold = match_rate_threshold
         self.fair_share_multiplier = fair_share_multiplier
@@ -938,7 +1269,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         # Cold-start warmup: ranks not yet targeted through this router.
         # Empty set disables warmup; see ``route_requests``.
         self._pending_warmup_ranks: Set[int] = (
-            set(range(self.dist.mapping.dp_size)) if cold_start_warmup else set()
+            set(range(self.dist.tp_size)) if cold_start_warmup else set()
         )
         # Requests still sending KV to GEN are invisible in active_requests;
         # when ``account_for_in_transfer`` is True, fold them back in via the
@@ -981,6 +1312,63 @@ class KVCacheAwareADPRouter(ADPRouter):
             num_active_tokens=num_active_tokens,
         )
 
+    @staticmethod
+    def _probe_request_prefix_match(
+        kv_cache_manager: _PrefixProbeKVCacheManager,
+        req: object,
+        *,
+        prefer_ndarray: bool | None = None,
+    ) -> int:
+        if req is None or _prompt_trimmed_prefix(req):
+            return 0
+        if prefer_ndarray is None:
+            prefer_ndarray = _kv_cache_manager_accepts_ndarray(kv_cache_manager)
+        probe_tokens: list[int] | np.ndarray | None = None
+        fallback_arr: np.ndarray | list[int] | tuple[int, ...] | None = None
+        if prefer_ndarray:
+            get_array = getattr(req, "get_input_token_ids_array", None)
+            if callable(get_array):
+                arr = get_array()
+                if (
+                    isinstance(arr, np.ndarray)
+                    and arr.ndim == 1
+                    and arr.dtype == np.int32
+                    and arr.flags.c_contiguous
+                ):
+                    if len(arr) <= 1:
+                        return 0
+                    probe_tokens = arr[:-1]
+                elif isinstance(arr, (np.ndarray, list, tuple)):
+                    fallback_arr = arr
+        if probe_tokens is None:
+            input_tokens = getattr(req, "input_token_ids", None)
+            if input_tokens is None:
+                input_tokens = fallback_arr
+                if input_tokens is None and not prefer_ndarray:
+                    get_array = getattr(req, "get_input_token_ids_array", None)
+                    arr = get_array() if callable(get_array) else None
+                    if isinstance(arr, (np.ndarray, list, tuple)):
+                        input_tokens = arr
+            if input_tokens is None or len(input_tokens) <= 1:
+                return 0
+            sliced = input_tokens[:-1]
+            if isinstance(sliced, np.ndarray):
+                probe_tokens = sliced.tolist()
+            elif isinstance(sliced, list):
+                probe_tokens = sliced
+            else:
+                probe_tokens = list(sliced)
+        lora_config = getattr(req, "lora_config", None)
+        lora_task_id = lora_config.task_id if lora_config is not None else None
+        # cache_salt scopes block reuse on the backend; passing None for
+        # non-salted requests is a no-op.
+        cache_salt = getattr(req, "cache_salt", None)
+        return kv_cache_manager.probe_prefix_match_length(
+            probe_tokens,
+            lora_task_id,
+            cache_salt=cache_salt,
+        )
+
     def gather_prefix_matches(
         self,
         new_requests: list[RequestQueueItem],
@@ -992,21 +1380,10 @@ class KVCacheAwareADPRouter(ADPRouter):
         """
         local_matches: list[int] = []
         for req_item in new_requests:
-            req = req_item.request
-            if req is None:
-                local_matches.extend([req_item.id, 0])
-                continue
-            input_tokens = getattr(req, "input_token_ids", None) or []
-            probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
-            lora_config = getattr(req, "lora_config", None)
-            lora_task_id = lora_config.task_id if lora_config is not None else None
-            # cache_salt scopes block reuse on the backend; passing None for
-            # non-salted requests is a no-op.
-            cache_salt = getattr(req, "cache_salt", None)
-            match_len = self.kv_cache_manager.probe_prefix_match_length(
-                probe_tokens,
-                lora_task_id,
-                cache_salt=cache_salt,
+            match_len = self._probe_request_prefix_match(
+                self.kv_cache_manager,
+                req_item.request,
+                prefer_ndarray=self._probe_accepts_ndarray,
             )
             local_matches.extend([req_item.id, match_len])
 
@@ -1058,6 +1435,39 @@ class KVCacheAwareADPRouter(ADPRouter):
         matches = self._all_ranks_prefix_matches
         return matches[rank].get(req_id, 0) if rank < len(matches) else 0
 
+    def _cached_prefix_rank(
+        self,
+        item: RequestQueueItem,
+        active_requests: list[int],
+        active_tokens: list[float],
+        capacity: int,
+    ) -> Optional[int]:
+        """Balance outstanding work among ranks close to the longest prefix."""
+        if _has_child_requests(item):
+            return None
+        matches = [self._match_len(r, item.id) for r in range(len(active_requests))]
+        # Skip short shared headers. Allow a small amount of recomputation
+        # when another replica with a similar prefix has less queued work.
+        min_prefix_tokens = 1024
+        match_tolerance = 4096
+        threshold = max(min_prefix_tokens, max(matches) - match_tolerance)
+        min_match = self.match_rate_threshold * _item_num_input_tokens(item)
+        # Rotate equal-cost choices deterministically on every rank.
+        owner = min(
+            (
+                r
+                for r, match in enumerate(matches)
+                if match >= threshold and match > min_match and active_requests[r] < capacity
+            ),
+            key=lambda r: (active_tokens[r] - matches[r], (r - item.id) % len(matches)),
+            default=None,
+        )
+        if owner is None:
+            return None
+        # Bypass fair share only if the saved prefill covers the extra work on this rank.
+        least_work = min(active_tokens[r] for r, n in enumerate(active_requests) if n < capacity)
+        return owner if active_tokens[owner] - least_work <= matches[owner] else None
+
     def route_requests(
         self,
         all_rank_states: list[RankState],
@@ -1073,14 +1483,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         all_ranks_num_active_requests = [s.num_active_requests for s in all_rank_states]
         all_ranks_num_active_tokens = [float(s.num_active_tokens) for s in all_rank_states]
 
-        def get_relax_value(req_item):
-            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
-            if scheduling_params is None or scheduling_params.attention_dp_rank is None:
-                return True
-            val = scheduling_params.attention_dp_relax
-            return True if val is None else val
-
-        sorted_requests = sorted(new_requests, key=get_relax_value)
+        sorted_requests = sorted(new_requests, key=_attention_dp_relax)
 
         # Strict ``attention_dp_rank`` is honoured first; relaxed requests
         # fall back to the smallest unwarmed rank until every rank has been
@@ -1124,6 +1527,27 @@ class KVCacheAwareADPRouter(ADPRouter):
             return (self._prefix_fingerprint(tokens), -len(tokens))
 
         remaining_unscheduled = sorted(remaining_unscheduled, key=_sort_key)
+
+        if self.prefer_cached_prefix:
+            # A fair-share cap can hide the only copy of a long prefix. Reserve real
+            # slots first, then include the busiest rank in the padding bound below.
+            unplaced = []
+            for item in remaining_unscheduled:
+                owner = self._cached_prefix_rank(
+                    item,
+                    all_ranks_num_active_requests,
+                    all_ranks_num_active_tokens,
+                    max_num_active_requests,
+                )
+                if owner is None:
+                    unplaced.append(item)
+                    continue
+                all_ranks_new_requests[owner].append(item)
+                all_ranks_num_active_requests[owner] += 1
+                all_ranks_num_active_tokens[owner] += max(
+                    _item_num_input_tokens(item) - self._match_len(owner, item.id), 0
+                )
+            remaining_unscheduled = unplaced
 
         # Loose cap at fair_share_multiplier * ceil(total / tp_size): safety
         # net against runaway concentration, still loose enough that cache
@@ -1225,15 +1649,24 @@ class ConversationAwareADPRouter(ADPRouter):
     ``strict_affinity_max_wait_iters`` iterations (0: no limit).
 
     With ``least_prefill`` placement, or while long-prefill demotion is on
-    (``TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS``), every routed request gets
+    (``scheduler_config.context_demote_uncached_tokens`` or its environment fallback), every routed request gets
     ``py_uncached_prefill_tokens`` once placed: a conversation's prompt grows by
     appending, so a later turn on the rank that served its previous turn there adds
-    ``prompt_len`` minus that turn's prompt, which the rank caches; a first turn, a
-    turn on another rank or a prompt that shrank adds its whole prompt. A turn that
-    overflows off its conversation's rank leaves that rank's record unchanged.
+    ``prompt_len`` minus that turn's prompt, which the rank caches. A first turn
+    without a prefix match, a turn on another rank, or a prompt that shrank adds
+    its whole prompt. A prefix-matched first turn adds only its uncached tokens.
+    A turn that overflows off its conversation's rank leaves that rank's record
+    unchanged.
     ``least_prefill`` places by these pending-prefill tokens instead of the prompt
     lengths of ``least_tokens``, which multi-turn traffic with long cached histories
-    dominates.
+    dominates. A nonzero cached token weight also charges a fraction of the
+    estimated cached prefix for placement, including active decode requests.
+
+    Pass a ``kv_cache_manager`` with block reuse enabled and helix CP off to
+    enable hybrid prefix probing. Unbound requests (first turns and keyless
+    requests) probe KV radix trees across ranks before falling back to
+    ``new_conv_placement``. Already-bound conversations skip probing and keep
+    sticky affinity to their home rank.
     """
 
     # Default LRU cap on the conversation->rank map (entries are ~tens of
@@ -1263,7 +1696,12 @@ class ConversationAwareADPRouter(ADPRouter):
         home_wait_rounds: Optional[int] = None,
         strict_affinity: bool = False,
         strict_affinity_max_wait_iters: int = 0,
-    ):
+        cached_token_weight: float = 0.0,
+        cached_token_threshold: int = 0,
+        kv_cache_manager: Optional[_PrefixProbeKVCacheManager] = None,
+        load_balance_weight: float = 1.0,
+        match_rate_threshold: float = 0.1,
+    ) -> None:
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
         self._strict_affinity_max_wait_iters = strict_affinity_max_wait_iters
@@ -1284,14 +1722,137 @@ class ConversationAwareADPRouter(ADPRouter):
         self._max_sessions = max(1, int(max_sessions))
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._round_robin_cursor = 0
+        self._cached_token_weight = (
+            cached_token_weight if self._new_conv_placement == "least_prefill" else 0.0
+        )
+        self._cached_token_threshold = cached_token_threshold
+        reuse_on = kv_cache_manager is not None and bool(
+            getattr(kv_cache_manager, "enable_block_reuse", False)
+        )
+        has_helix = getattr(dist, "has_cp_helix", False) is True
+        if reuse_on and has_helix:
+            logger.warning(
+                "attention_dp_config.enable_kv_cache_aware_routing is not "
+                "supported with helix context parallelism; disabling KV-prefix "
+                "probing in ConversationAwareADPRouter."
+            )
+        prefix_enabled = reuse_on and not has_helix
+        self._kv_cache_manager: Optional[_PrefixProbeKVCacheManager] = (
+            kv_cache_manager if prefix_enabled else None
+        )
+        self._probe_accepts_ndarray = (
+            _kv_cache_manager_accepts_ndarray(self._kv_cache_manager) if prefix_enabled else False
+        )
+        self.reads_prompt_tokens = prefix_enabled
+        self._load_balance_weight = float(load_balance_weight)
+        self._match_rate_threshold = float(match_rate_threshold)
+        self._all_ranks_prefix_matches: list[Dict[int, int]] = []
+
+    def gather_prefix_matches(
+        self,
+        new_requests: list[RequestQueueItem],
+    ) -> None:
+        """Probe KV prefixes for unbound requests across ranks.
+
+        Skips ``tp_allgather`` when every request is already bound. This is safe
+        only because ``_conv_to_rank`` changes exclusively in ``route_requests``
+        identically across all ranks, so every rank agrees on entering the
+        collective.
+        """
+        if self._kv_cache_manager is None:
+            self._all_ranks_prefix_matches = []
+            return
+        unbound = [
+            req_item
+            for req_item in new_requests
+            if (cid := self._conversation_id(req_item)) is None or cid not in self._conv_to_rank
+        ]
+        if not unbound:
+            self._all_ranks_prefix_matches = []
+            return
+        local_matches: list[int] = []
+        for req_item in unbound:
+            match_len = KVCacheAwareADPRouter._probe_request_prefix_match(
+                self._kv_cache_manager,
+                req_item.request,
+                prefer_ndarray=self._probe_accepts_ndarray,
+            )
+            local_matches.extend([req_item.id, match_len])
+        all_data = self.dist.tp_allgather(local_matches)
+        self._all_ranks_prefix_matches = [
+            {rank_data[i]: rank_data[i + 1] for i in range(0, len(rank_data), 2)}
+            for rank_data in all_data
+        ]
+
+    def _match_len(self, rank: int, req_id: int) -> int:
+        matches = self._all_ranks_prefix_matches
+        return matches[rank].get(req_id, 0) if rank < len(matches) else 0
+
+    def _pick_prefix_matched_rank(
+        self,
+        req_item: RequestQueueItem,
+        num_active: List[int],
+        token_load: List[int],
+        expected_num_active_requests: int,
+        avoid: frozenset | tuple,
+    ) -> Optional[int]:
+        if not self._all_ranks_prefix_matches or not token_load:
+            return None
+        req_tokens = _item_num_input_tokens(req_item)
+        if req_tokens <= 0:
+            return None
+        tp_size = len(num_active)
+        cands = [
+            r
+            for r in range(tp_size)
+            if num_active[r] < expected_num_active_requests and r not in avoid
+        ]
+        if not cands:
+            return None
+        match_lens = {r: min(self._match_len(r, req_item.id), req_tokens) for r in cands}
+        max_match = max(match_lens.values(), default=0)
+        if max_match <= 0 or (max_match / req_tokens) <= self._match_rate_threshold:
+            return None
+        total_load = sum(token_load[r] for r in cands)
+        load_denom = max(float(total_load), float(req_tokens))
+        best_rank = min(
+            cands,
+            key=lambda r: (
+                (req_tokens - match_lens[r])
+                + self._load_balance_weight * (token_load[r] / load_denom * req_tokens),
+                token_load[r],
+                num_active[r],
+                (r - self._round_robin_cursor) % tp_size,
+            ),
+        )
+        self._round_robin_cursor = (best_rank + 1) % tp_size
+        return best_rank
+
+    def _prefill_load(self, pending: int, prompt_len: int) -> int:
+        """Weight prompt tokens already cached or processed, including during decode."""
+        if prompt_len <= self._cached_token_threshold:
+            return pending
+        return pending + int(max(0, prompt_len - pending) * self._cached_token_weight)
 
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self._new_conv_placement == "least_prefill":
+        if self._cached_token_weight:
+            num_active_tokens = sum(
+                self._prefill_load(_pending_prefill_tokens(req), req.prompt_len)
+                for req in active_requests
+            )
+        elif self._new_conv_placement == "least_prefill":
             num_active_tokens = sum(_pending_prefill_tokens(req) for req in active_requests)
+        elif self._kv_cache_manager is not None and self._new_conv_placement in (
+            "round_robin",
+            "least_queued",
+        ):
+            num_active_tokens = sum(
+                max(req.py_orig_prompt_len - req.cached_tokens, 0) for req in active_requests
+            )
         elif self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
@@ -1329,10 +1890,7 @@ class ConversationAwareADPRouter(ADPRouter):
 
     def _record_target_rank(self, conv_id: str, rank: int) -> None:
         """Bind/refresh the rank a conversation is pinned to (LRU-touch + evict)."""
-        self._conv_to_rank[conv_id] = rank
-        self._conv_to_rank.move_to_end(conv_id)
-        while len(self._conv_to_rank) > self._max_sessions:
-            self._conv_to_rank.popitem(last=False)
+        _lru_put(self._conv_to_rank, conv_id, rank, self._max_sessions)
 
     def set_publish_uncached_estimate(self, enabled: bool) -> None:
         """Publish py_uncached_prefill_tokens while the scheduler's long-prefill demotion uses
@@ -1361,10 +1919,11 @@ class ConversationAwareADPRouter(ADPRouter):
             if previous is not None and previous[1] == rank and previous[0] <= prompt_len:
                 estimate = prompt_len - previous[0]
             if home_rank is None or rank == home_rank:
-                self._conv_last_prompt[conv_id] = (prompt_len, rank)
-                self._conv_last_prompt.move_to_end(conv_id)
-                while len(self._conv_last_prompt) > self._max_sessions:
-                    self._conv_last_prompt.popitem(last=False)
+                _lru_put(self._conv_last_prompt, conv_id, (prompt_len, rank), self._max_sessions)
+        if home_rank is None and self._all_ranks_prefix_matches:
+            matched = min(max(self._match_len(rank, req_item.id), 0), prompt_len)
+            if matched > 0:
+                estimate = min(estimate, prompt_len - matched)
         request.py_uncached_prefill_tokens = estimate
 
     def pop_requests(
@@ -1587,6 +2146,8 @@ class ConversationAwareADPRouter(ADPRouter):
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
 
+        # Not `_attention_dp_relax`: a request with attention_dp_relax=False sorts
+        # first here even without an attention_dp_rank, and placement relies on it.
         def get_relax_value(req_item):
             scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
             if scheduling_params is None:
@@ -1619,19 +2180,35 @@ class ConversationAwareADPRouter(ADPRouter):
 
         # Only allgathered state and broadcast requests enter the estimate;
         # local KV statistics would make ranks disagree on placement.
-        by_tokens = self._new_conv_placement in ("least_tokens", "least_prefill")
+        tracks_token_load = (
+            self._new_conv_placement in ("least_tokens", "least_prefill")
+            or self._kv_cache_manager is not None
+        )
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
-                return req_item.request.py_uncached_prefill_tokens
+                pending = req_item.request.py_uncached_prefill_tokens
+                assert pending is not None
+                if self._cached_token_weight:
+                    return self._prefill_load(pending, _item_num_input_tokens(req_item))
+                return pending
             return _item_num_input_tokens(req_item)
 
+        def added_placement_tokens(req_item: RequestQueueItem, matched_len: int) -> int:
+            added = placement_tokens(req_item)
+            if matched_len > 0 and not (
+                self._new_conv_placement == "least_prefill" and req_item.request is not None
+            ):
+                added = max(added - matched_len, 0)
+            return added
+
         token_load: list[int] = []
-        if by_tokens:
+        if tracks_token_load:
             token_load = [0] * tp_size
             for state in all_rank_states:
                 token_load[state.rank] = state.num_active_tokens + sum(
-                    placement_tokens(item) for item in all_ranks_new_requests[state.rank]
+                    added_placement_tokens(item, self._match_len(state.rank, item.id))
+                    for item in all_ranks_new_requests[state.rank]
                 )
 
         # 2) Soft cap for spreading new conversations across ranks, clamped to
@@ -1669,6 +2246,15 @@ class ConversationAwareADPRouter(ADPRouter):
                 # else: target saturated this batch -> fall through to overflow
                 # WITHOUT rebinding, so the conversation returns next batch.
 
+            if rank is None and home_rank is None:
+                rank = self._pick_prefix_matched_rank(
+                    req_item,
+                    all_ranks_num_active_requests,
+                    token_load,
+                    expected_num_active_requests,
+                    avoid,
+                )
+
             if rank is None:
                 # First turn of a new conversation, sticky-overflow, or no
                 # conversation_id -> spread under the soft cap using the
@@ -1680,15 +2266,19 @@ class ConversationAwareADPRouter(ADPRouter):
                         for r, n in enumerate(counts)
                     ]
                 rank = self._pick_rank(counts, token_load, expected_num_active_requests)
-                if conv_id is not None and conv_id not in self._conv_to_rank:
-                    # Bind this new conversation to its first-turn rank.
-                    self._record_target_rank(conv_id, rank)
+            if conv_id is not None and conv_id not in self._conv_to_rank:
+                # Bind this new conversation to its first-turn rank.
+                self._record_target_rank(conv_id, rank)
 
             self._publish_uncached_prefill_estimate(req_item, rank, home_rank)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
-            if by_tokens:
-                token_load[rank] += placement_tokens(req_item)
+            if tracks_token_load:
+                token_load[rank] += added_placement_tokens(
+                    req_item, self._match_len(rank, req_item.id)
+                )
+
+        self._all_ranks_prefix_matches = []
 
         # Sticky returns use the hard cap, so a rank may now exceed the pre-loop
         # soft `expected`. Re-bump so the returned value covers the actual
@@ -1704,4 +2294,273 @@ class ConversationAwareADPRouter(ADPRouter):
             f"tracked_convs={len(self._conv_to_rank)}"
         )
 
+        return all_ranks_new_requests, expected_num_active_requests
+
+
+class WorkAwareADPRouter(ADPRouter):
+    """Balances attention-DP ranks by estimated prefill work, not prompt length.
+
+    With prefix reuse (and especially a shared KV store), most of a prompt is
+    restored rather than computed, so prompt length says little about the work a
+    request brings: two prompts of the same length can differ by 50x in the
+    tokens they actually prefill. The default router balances by prompt length,
+    which leaves one rank working through a large uncached prefill while the
+    others run padding iterations in lockstep.
+
+    The estimate for a request is how much its prompt grew over an earlier
+    request of the same conversation (the earlier prompt is the reusable part).
+    The router measures growth from the longest recorded prompt length that
+    does not exceed the new prompt's length. A request with no such length
+    counts its whole prompt. Each conversation keeps its 8 latest prompt
+    lengths (`CONVERSATION_HISTORY`). A shorter side request, such as an
+    agent's side request under one session id, therefore does not reset the
+    main thread's base. The router charges a longer side request only its growth
+    over the main thread. It can then become the base for the main thread's
+    next turn, so the router undercharges that turn.
+    A rank's load is the prefill its requests still in the context phase,
+    or parked for an asynchronous connector load, have left. Once the
+    connector answers for a request's allocation, that is its remaining
+    context; before, it is the smaller of the estimate and the remaining
+    context.
+    Each new request goes, largest first, to the least-loaded rank with room
+    for it; an n>1 request takes a slot, and adds the estimate, for each of
+    its sequences.
+
+    Every rank routes the same new requests in the same order, so the
+    conversation and per-request bookkeeping stay identical across ranks.
+    Prompt lengths are read with `_item_num_input_tokens`, because under
+    `prompts_to_owners` only rank 0 holds the prompts and the other ranks
+    route copies that carry their length instead.
+
+    Use it on context servers whose KV cache connector saves the prompts
+    they compute to a pool that every attention-DP rank loads from. A
+    conversation's earlier prompt is then restorable on whichever rank a later
+    request lands, so the estimate does not depend on the rank.
+    `ADPRouter.create` builds it only when the connector reports
+    `shares_prefixes_across_ranks`. Across routing calls, the estimate assumes
+    an earlier request's prompt is in the pool by the time a later one
+    prefills. The router therefore undercharges a follow-up that arrives
+    before its predecessor finishes prefilling and saving. It also
+    undercharges a follow-up whose predecessor never prefilled, for example
+    one that the client cancels after routing.
+
+    Only `route_requests` changes the two tables, including their LRU order,
+    and it runs on every rank with the same gathered states and broadcast
+    requests, so the tables stay identical across ranks. `create_rank_state`
+    only reads them. The estimate is also published as
+    `py_uncached_prefill_tokens` for the V2 scheduler's long-prefill demotion
+    when enabled by configuration or environment (see
+    `set_publish_uncached_estimate`).
+    """
+
+    # LRU cap on each table (entries are tens of bytes each), bounding memory on
+    # long-running servers as conversations and requests churn.
+    DEFAULT_MAX_ENTRIES = 1 << 16
+    # Prompt lengths kept per conversation.
+    CONVERSATION_HISTORY = 8
+
+    def __init__(
+        self,
+        dist: "Distributed",
+        has_seq_slot_headroom: bool = False,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+    ):
+        super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
+        self._max_entries = max(1, int(max_entries))
+        # conversation_id -> prompt lengths of its latest requests, oldest first.
+        self._conv_prompt_lens: "OrderedDict[str, Tuple[int, ...]]" = OrderedDict()
+        # request id (and n>1 child ids) -> estimated prefill tokens.
+        self._estimated_work: "OrderedDict[int, int]" = OrderedDict()
+        self._publish_uncached_estimate_enabled = False
+        logger.info(
+            "[adp_router] work-aware attention-DP routing: ranks balanced by "
+            "estimated uncached prefill tokens"
+        )
+
+    @staticmethod
+    def _conversation_id(req_item: RequestQueueItem) -> Optional[str]:
+        # The request's own conversation_id, never subagent_affinity_id: sub-agents
+        # have prompts of their own (same rule as ConversationAwareADPRouter's estimate).
+        params = getattr(req_item.request, "py_conversation_params", None)
+        return None if params is None else params.conversation_id
+
+    def set_publish_uncached_estimate(self, enabled: bool) -> None:
+        """Publish py_uncached_prefill_tokens only while the scheduler uses it.
+
+        Args:
+            enabled: Whether to set `py_uncached_prefill_tokens` on routed
+                requests.
+        """
+        self._publish_uncached_estimate_enabled = enabled
+
+    def _estimate_prefill_tokens(self, req_item: RequestQueueItem) -> int:
+        """Estimate, record and (optionally) publish a new request's uncached prefill.
+
+        Only reads the conversation history: `_record_prompt_len` adds the
+        request once every request of the pass is estimated, so a request gets
+        no credit for a sibling routed in the same pass, whose prompt is not
+        computed yet.
+
+        Args:
+            req_item: A new request being routed.
+
+        Returns:
+            The estimated prefill tokens, at least 1.
+        """
+        prompt_len = _item_num_input_tokens(req_item)
+        conv_id = self._conversation_id(req_item)
+        work = prompt_len
+        if conv_id is not None:
+            # Growth over the longest recorded prompt length that does not
+            # exceed this prompt's length.
+            base = max(
+                (n for n in self._conv_prompt_lens.get(conv_id, ()) if n <= prompt_len),
+                default=None,
+            )
+            if base is not None:
+                work = prompt_len - base
+        work = max(1, work)
+        _lru_put(self._estimated_work, req_item.id, work, self._max_entries)
+        for child_id in req_item.child_req_ids or ():
+            _lru_put(self._estimated_work, child_id, work, self._max_entries)
+        if self._publish_uncached_estimate_enabled and req_item.request is not None:
+            req_item.request.py_uncached_prefill_tokens = work
+        return work
+
+    @staticmethod
+    def _place_explicit_ranks(
+        ordered: List[RequestQueueItem],
+        all_ranks_new_requests: Dict[int, List[RequestQueueItem]],
+        counts: List[int],
+        loads: List[int],
+        work: Dict[int, int],
+        max_num_active_requests: int,
+    ) -> List[RequestQueueItem]:
+        """Place requests that carry an explicit `attention_dp_rank`, charging every sequence.
+
+        A strict request (`attention_dp_relax=False`) is checked as admission and
+        the shared `_assign_explicit_dp_ranks` count, one slot per request, so a
+        request admission let through stays on its rank. A relaxed request keeps
+        its preferred rank only while all of its sequences fit there. The others
+        go to balanced placement. Mutates the accumulators in place.
+
+        Args:
+            ordered: The new requests, strict ones first.
+            all_ranks_new_requests: Per-rank placements, appended to.
+            counts: Per-rank active requests, counting every sequence.
+            loads: Per-rank estimated prefill tokens.
+            work: Estimated prefill tokens per request id.
+            max_num_active_requests: The per-rank cap.
+
+        Returns:
+            The requests left for balanced placement, in order.
+        """
+        # One slot per request, as admission counts them.
+        request_counts = list(counts)
+        remaining: List[RequestQueueItem] = []
+        for req_item in ordered:
+            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
+            target = None if scheduling_params is None else scheduling_params.attention_dp_rank
+            if target is None:
+                remaining.append(req_item)
+                continue
+            sequences = _num_sequences(req_item)
+            if _attention_dp_relax(req_item):
+                fits = counts[target] + sequences <= max_num_active_requests
+            else:
+                fits = request_counts[target] < max_num_active_requests
+            if not fits:
+                remaining.append(req_item)
+                continue
+            all_ranks_new_requests[target].append(req_item)
+            request_counts[target] += 1
+            counts[target] += sequences
+            loads[target] += sequences * work[req_item.id]
+        return remaining
+
+    def _record_prompt_len(self, req_item: RequestQueueItem) -> None:
+        """Add a routed request's prompt length to its conversation's history."""
+        conv_id = self._conversation_id(req_item)
+        if conv_id is None:
+            return
+        prompt_len = _item_num_input_tokens(req_item)
+        history = tuple(n for n in self._conv_prompt_lens.get(conv_id, ()) if n != prompt_len)
+        history = (history + (prompt_len,))[-self.CONVERSATION_HISTORY :]
+        _lru_put(self._conv_prompt_lens, conv_id, history, self._max_entries)
+
+    def create_rank_state(
+        self,
+        active_requests: list[LlmRequest],
+        new_requests: list[RequestQueueItem],
+    ) -> RankState:
+        # Read-only on the tables (dict.get, no LRU touch): active requests are
+        # rank-local, and the tables must stay identical across ranks.
+        load = 0
+        for req in active_requests:
+            if not (req.is_context_init_state or _parked_for_connector_load(req)):
+                continue
+            remaining = req.context_remaining_length
+            if req.py_connector_allocation_reported:
+                # The connector answered for this allocation and the cursor sits
+                # at the served end, before any park, so the remainder is exact.
+                load += remaining
+            else:
+                # Not answered yet, for example a first chunk dropped after
+                # scheduling: its cursor sits at the local match, and the pool
+                # may serve more.
+                estimate = self._estimated_work.get(req.py_request_id, req.py_orig_prompt_len)
+                load += min(estimate, remaining)
+        return RankState(
+            rank=self.dist.tp_rank,
+            num_active_requests=len(active_requests),
+            num_active_tokens=load,
+        )
+
+    def route_requests(
+        self,
+        all_rank_states: list[RankState],
+        new_requests: list[RequestQueueItem],
+        max_num_active_requests: int,
+        placement: Optional[Dict[int, int]] = None,
+    ) -> Tuple[Dict[int, List[RequestQueueItem]], int]:
+        # placement is unused: this router's pop_requests plans no ranks.
+        tp_size = len(all_rank_states)
+        all_ranks_new_requests: Dict[int, List[RequestQueueItem]] = {
+            s.rank: [] for s in all_rank_states
+        }
+        counts = [s.num_active_requests for s in all_rank_states]
+        loads = [s.num_active_tokens for s in all_rank_states]
+        # Every request is estimated once and recorded in queue order, which is
+        # identical on every rank, against the conversation history from before
+        # this pass.
+        work = {req_item.id: self._estimate_prefill_tokens(req_item) for req_item in new_requests}
+        for req_item in new_requests:
+            self._record_prompt_len(req_item)
+        remaining = self._place_explicit_ranks(
+            sorted(new_requests, key=_attention_dp_relax),
+            all_ranks_new_requests,
+            counts,
+            loads,
+            work,
+            max_num_active_requests,
+        )
+        # Largest first, so big prefills spread before small ones fill in (stable sort).
+        for req_item in sorted(remaining, key=lambda item: work[item.id], reverse=True):
+            sequences = _num_sequences(req_item)
+            # Ranks with room for every sequence; else, when none has (admission
+            # checks only the total), ranks with some room; else any rank.
+            fits = [r for r in range(tp_size) if counts[r] + sequences <= max_num_active_requests]
+            open_ranks = [r for r in range(tp_size) if counts[r] < max_num_active_requests]
+            rank = min(fits or open_ranks or range(tp_size), key=lambda r: (loads[r], counts[r], r))
+            all_ranks_new_requests[rank].append(req_item)
+            loads[rank] += sequences * work[req_item.id]
+            counts[rank] += sequences
+        # Capped like the other routers; a rank already above the cap is
+        # tolerated by PyExecutor's padding check.
+        expected_num_active_requests = min(max(counts), max_num_active_requests)
+        logger.debug(
+            f"[adp_router][work] new_reqs_per_rank="
+            f"{[len(all_ranks_new_requests[r]) for r in range(tp_size)]} "
+            f"est_load_per_rank={loads}"
+        )
         return all_ranks_new_requests, expected_num_active_requests

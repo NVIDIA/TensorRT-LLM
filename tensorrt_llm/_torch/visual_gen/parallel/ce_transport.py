@@ -25,8 +25,15 @@ from tensorrt_llm.logger import logger
 from .symm_mem_pool import SymmMemPool, probe_symmetric_memory
 
 
-def _peer_atomics_error(member_ids: list[str]) -> str:
-    """Check outgoing system-scope atomics to each member using this process's CUDA ordinals."""
+class CeTransportUnrecoverableError(RuntimeError):
+    """The process group must be retired after an interrupted CE exchange."""
+
+
+def _peer_atomics_error(member_ids: list[str], ranks: list[int] | None = None) -> str:
+    """Check outgoing system-scope atomics to each member using this process's CUDA ordinals.
+
+    ``ranks`` names the members in messages (group ranks); by default their list positions.
+    """
     if not all(member_ids) or len(set(member_ids)) != len(member_ids):
         return "the group does not identify distinct CUDA devices"
     try:
@@ -38,7 +45,7 @@ def _peer_atomics_error(member_ids: list[str]) -> str:
         }
         # The pool probe requires the target device to be this rank's current CUDA device.
         src = torch.cuda.current_device()
-        for rank, uuid in enumerate(member_ids):
+        for rank, uuid in zip(ranks if ranks is not None else range(len(member_ids)), member_ids):
             dst = visible.get(uuid)
             if dst is None:
                 return f"rank {rank} GPU is not visible locally; CE requires single-node peer visibility"
@@ -46,7 +53,9 @@ def _peer_atomics_error(member_ids: list[str]) -> str:
                 err, supported = cudart.cudaDeviceGetP2PAttribute(
                     cudart.cudaDeviceP2PAttr.cudaDevP2PAttrNativeAtomicSupported, src, dst
                 )
-                if int(err) != 0 or not supported:
+                if int(err) != 0:
+                    return f"cannot query native peer atomics for rank {rank}: {err}"
+                if not supported:
                     return f"native peer atomics unavailable to rank {rank}"
     except (ImportError, AttributeError, RuntimeError, ValueError) as e:
         return f"cannot query native peer atomics: {e}"
@@ -90,7 +99,7 @@ class CeTransport:
             transport = None
             if not error:
                 try:
-                    transport = cls(SymmMemPool(group, device))
+                    transport = cls(SymmMemPool(group, device, probe_fused_waits=True))
                 except RuntimeError as exc:
                     error = str(exc)
             jit_error = ""
@@ -134,6 +143,21 @@ class CeTransport:
         self._can_drain = True
         self._enabled = True
         self._fused_waits = False
+
+    @property
+    def fused_waits(self) -> bool:
+        """Whether this pool allocation passed setup and the peer signal-word probe."""
+        return self._fused_waits and self.pool.fused_wait_compatible
+
+    @property
+    def interrupted(self) -> bool:
+        """Whether this rank has an unfinished boundary; recovery must be agreed by all ranks."""
+        return self._unfinished
+
+    @property
+    def can_start_boundary(self) -> bool:
+        """Whether this transport can begin another exchange without recovery."""
+        return self._enabled and not self._unfinished and self._expected is None
 
     @property
     def _completion_channel(self) -> int:
@@ -206,12 +230,15 @@ class CeTransport:
         copy_to: Callable[[int], None],
         *,
         destinations: Iterable[int] | None = None,
-    ) -> None:
+        record_publication: bool = False,
+    ) -> tuple[torch.cuda.Event, ...]:
         """Run copy_to(peer) and signal on each peer's stream after preceding compute.
 
         Keep each source alive and unmodified until its copies complete. For a temporary source,
-        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on the ordered compute
-        stream only after normal boundary exit or successful collective eager recovery.
+        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on
+        the ordered compute stream only after normal boundary exit or successful collective eager
+        recovery. When requested, return one event per destination recorded immediately after its
+        signal.
         """
         if self._expected is None:
             raise RuntimeError("A CE push requires an active boundary.")
@@ -223,6 +250,7 @@ class CeTransport:
             dst not in self._streams or (dst, channel) in self._sent for dst in peers
         ):
             raise ValueError(f"Invalid or duplicate CE destination on channel {channel}.")
+        published = []
         ready = torch.cuda.current_stream(self.pool.device).record_event()
         for dst in peers:
             stream = self._streams[dst]
@@ -233,6 +261,9 @@ class CeTransport:
                 with self._record_launch():
                     self.pool.signal(dst, channel)
                     self._sent.add((dst, channel))
+                if record_publication:
+                    published.append(stream.record_event())
+        return tuple(published)
 
     def wait_ready(self, src: int, channel: int) -> None:
         """Order subsequent compute after one sender's data. Each flag is consumed once."""
@@ -259,7 +290,7 @@ class CeTransport:
         if not signals.issubset(self._expected):
             raise ValueError("CE waits must be declared in the active boundary.")
         outstanding = tuple(sorted(signals - self._received))
-        if len(outstanding) > 1 and self._fused_waits:
+        if len(outstanding) > 1 and self.fused_waits:
             with self._record_launch():
                 if self.pool.try_wait_many(outstanding):
                     self._received.update(outstanding)
@@ -302,7 +333,9 @@ class CeTransport:
             (src, rank, ch) for rank, peer_state in enumerate(states) for src, ch in peer_state[4]
         }
         if received - sent:
-            raise RuntimeError("A CE wait lacks a matching signal. Restart the process group.")
+            raise CeTransportUnrecoverableError(
+                "A CE wait lacks a matching signal. Restart the process group."
+            )
         self._can_drain = False  # An interrupted recovery cannot safely be retried.
         for src, dst, channel in sorted(sent - received):
             if dst == self.pool.rank:

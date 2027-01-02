@@ -142,6 +142,49 @@ class TestIterationStatsTopLevel:
             "trtllm_multimodal_encoder_gpu_time_seconds_sum", labels
         ) == pytest.approx(0.006)
 
+    def test_encoder_cache_counters_advance_by_the_change_between_snapshots(
+        self, collector: MetricsCollector
+    ) -> None:
+        def samples(*names: str) -> list[float | None]:
+            return [
+                REGISTRY.get_sample_value(
+                    f"trtllm_multimodal_encoder_cache_{name}", collector.labels
+                )
+                for name in names
+            ]
+
+        def log(
+            hits: int, misses: int, evictions: int, current_bytes: int, item_count: int
+        ) -> None:
+            cache = {
+                "hits": hits,
+                "misses": misses,
+                "evictions": evictions,
+                "currentBytes": current_bytes,
+                "itemCount": item_count,
+                "maxBytes": 64,
+            }
+            collector.log_iteration_stats(
+                {"multimodalEncoderStats": {"gpuTimesMS": [], "cache": cache}}
+            )
+
+        counters = ("hits_total", "misses_total", "evictions_total")
+        gauges = ("bytes", "items", "max_bytes")
+        # A row without the cache totals, as with reuse off, exports no series.
+        collector.log_iteration_stats({"multimodalEncoderStats": {"gpuTimesMS": [2.0]}})
+        assert samples(*counters, *gauges) == [None] * 6
+
+        log(0, 2, 0, 32, 2)
+        log(3, 4, 1, 48, 3)
+        collector.log_iteration_stats({})
+        log(3, 4, 1, 48, 3)  # A repeated snapshot adds nothing.
+        assert samples(*counters) == [3, 4, 1]
+        assert samples(*gauges) == [48, 3, 64]
+
+        log(1, 4, 0, 16, 1)  # A total went down: a new cache, counted from zero.
+        assert samples(*counters) == [4, 8, 1]
+        assert samples(*gauges) == [16, 1, 64]
+
     def test_input_processing_separates_stages_and_worker_queue(self, collector):
         collector.log_input_processing("media_load", 0.25)
         collector.log_input_processing("processor", 0.04)
@@ -205,12 +248,14 @@ class TestRequestTransferMetrics:
         self, collector, scrape, request_type
     ):
         from tensorrt_llm.disaggregated_params import DisaggregatedParams
-        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.executor.request import GenerationRequest
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResult
         from tensorrt_llm.sampling_params import SamplingParams
 
-        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
-        result._disaggregated_params = DisaggregatedParams(request_type=request_type)
-        result.prompt_token_ids = [1, 2]
+        request = GenerationRequest([1, 2], SamplingParams()).set_id(1)
+        result = GenerationResult(
+            request, disaggregated_params=DisaggregatedParams(request_type=request_type)
+        )
         output = SimpleNamespace(
             finish_reason="end_id",
             token_ids=[3, 4],
@@ -1123,13 +1168,14 @@ class TestCollectedRequestRecords:
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
 
-        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+        from tensorrt_llm.executor.request import GenerationRequest
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResult
         from tensorrt_llm.metrics.perf import PerfMetricsCollector, PerfMetricsRecord
         from tensorrt_llm.sampling_params import SamplingParams
 
-        result = GenerationResultBase(id=1, sampling_params=SamplingParams())
-        result.finished = True
-        result.prompt_token_ids = [1, 2]
+        request = GenerationRequest([1, 2], SamplingParams()).set_id(1)
+        result = GenerationResult(request)
+        result._done = True
         result.per_pos_drafted = [4, 2]
         result.per_pos_accepted = [3, 1]
         output = SimpleNamespace(

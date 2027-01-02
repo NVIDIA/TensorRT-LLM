@@ -52,6 +52,7 @@ from ...accuracy_core import (
     assert_acceptance_length,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 from . import llguidance_panel, multimodal
 
 # Certification is per GPU architecture, and a receipt from another one says nothing here:
@@ -69,10 +70,9 @@ skip_not_sm107 = pytest.mark.skipif(
 REASONING_PARSER = "mistral_large_4"
 
 
-# The eight-rank deployments: eight ranks over two nodes of four (one NVL72 segment). Each node
-# sees four devices, so the gate is the MPI world the launcher started (one node of eight,
-# unlaunched, counts its devices); the tests' four-device gate holds on every node.
+# Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
+_SIXTEEN_RANKS = pytest.mark.skip_less_mpi_world_size(16)
 
 # The engine bounds every target serves (per rank under attention DP): 16 sequences, unchunked
 # steps of up to 32768 tokens (a whole 32K prompt in one step), CUDA graphs padded over batches
@@ -106,18 +106,21 @@ PROFILES_WITHOUT_DSPARK = ["full"]
 def pytest_generate_tests(metafunc):
     """Run each gate test at every deployment its target serves.
 
-    A deployment is the target's layout on four ranks of one node or on eight over two nodes of
-    four, at the 32K recipe or at the 1M envelope: ``tep4``, ``tep8``, ``tep4_1m``, ``tep8_1m``.
+    A deployment is the target's layout on four, eight or sixteen ranks, at the 32K recipe or
+    at the 1M envelope: e.g. ``tp4``, ``tp8``, ``tp16``, ``tp4_1m``, ``tp8_1m``, ``tp16_1m``.
     """
     if "deployment" not in metafunc.fixturenames:
         return
-    metafunc.parametrize(
-        "deployment",
-        [
-            pytest.param(name, marks=_EIGHT_RANKS) if name.split("_")[0].endswith("8") else name
-            for name in metafunc.cls.deployments()
-        ],
-    )
+    params = []
+    for name in metafunc.cls.deployments():
+        base = name.split("_")[0]
+        if base.endswith("16"):
+            params.append(pytest.param(name, marks=_SIXTEEN_RANKS))
+        elif base.endswith("8"):
+            params.append(pytest.param(name, marks=_EIGHT_RANKS))
+        else:
+            params.append(name)
+    metafunc.parametrize("deployment", params)
 
 
 @contextlib.contextmanager
@@ -125,7 +128,7 @@ def _iteration_coverage(llm: LLM, path: Path, coverage: dict):
     """One stats consumer for raw evidence, rank coverage and this workload's AL."""
     stop = threading.Event()
     errors, spec_stats = [], []
-    llm.get_stats(timeout=0.1)
+    llm.get_stats(timeout=5.0)
 
     def drain(stream):
         for item in llm.get_stats(timeout=0.1):
@@ -203,7 +206,10 @@ class _Nvfp4Target(LlmapiAccuracyTestHarness):
     def serving(cls, deployment):
         """A deployment's parallel arguments and engine bounds."""
         name, _, ctx = deployment.partition("_")
-        layout = cls.LAYOUTS[int(name.removeprefix(cls.LAYOUT))]
+        ranks = int(name.removeprefix(cls.LAYOUT))
+        if ranks == 8 and cls.LAYOUT in ("tp", "tep"):
+            skip_unsupported_peer_placement(ranks, "Mistral Large 4 Lamport")
+        layout = cls.LAYOUTS[ranks]
         return layout, (_BOUNDS_1M if ctx == "1m" else _BOUNDS)
 
     def _test_gsm8k(self, deployment):

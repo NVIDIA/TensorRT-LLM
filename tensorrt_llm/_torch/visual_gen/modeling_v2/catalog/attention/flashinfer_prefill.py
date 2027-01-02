@@ -4,11 +4,11 @@
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, true_fp32_matmul
 
 from . import _flashinfer_runtime
 from ._flashinfer_runtime import FlashInferPrefillRunner
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper, KeyPadding
 
 
 def _validate_inputs(
@@ -54,7 +54,7 @@ def _validate_inputs(
         )
 
 
-class FlashInferPrefill(OpWrapper):
+class FlashInferPrefill(AttentionOpWrapper):
     """FP16/BF16 prefill over [batch, rows, heads, dim] queries, keys and values.
 
     qk_dtype and v_dtype select dynamic quantization. Omit both to use the input precision.

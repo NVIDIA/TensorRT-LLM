@@ -37,7 +37,6 @@ from ...agents.prompts.tags import tag_section, task_tags
 from ...checks import check_config, e2e, gate_cli
 from ...infra.compute.scheduler import WATCHER_STALE_S, watcher_records
 from ...infra.git import CommitPolicy
-from ...operators import survey_review
 from ...operators.coverage import QueueItem, VocabularyError, load_vocabulary, queue_item_from_ref
 from ...spec import sizing
 from ...spec import variants as variants_mod
@@ -52,13 +51,11 @@ from ..orchestrator import (
     PlannerAnswer,
     PlannerTurn,
     Services,
-    seed,
 )
 from ..records.state import WorkflowState
 from ..validation import completion as deliver
 from ..validation import contract as contract_mod
 from ..validation.check_runner import CheckRunner
-from ..workspace import snapshots as snapshots_mod
 from ..workspace.integration import (
     INTEGRATED_KINDS,
     REBASE_RETRIES,
@@ -85,8 +82,6 @@ from .handoff import (
     uncertified_report,
 )
 from .kernel_task import FAILED_RECEIPT
-
-SURVEY_TASK_ID = "survey"
 
 PLANNER_ROLE = "planner"
 PROPOSED_GRAPH = "graph.proposed.yaml"
@@ -125,40 +120,39 @@ class ExecutionStage:
     # ------------------------------------------------------------------ entry
     def run_execution(self, state: WorkflowState, log) -> bool:
         print_rule("[bold magenta]execution stage[/bold magenta]", log)
-        contract = self.workflow._contract
+        contract = self.workflow.contract
         self.state = state
         units = assembly_units(self.workflow.task_data)
         # What shows the core runs: any of its checks (a pass, or a benchmark's score).
         core_checks = [c.key for c in contract.required() if units and c.unit == units[0]]
         feature_refs = [*units[1:], *variants_mod.variants(self.workflow.task_data)]
-        total = max(len(state.devices), self.workflow._gate_env().world_size, 1)
+        total = max(len(state.devices), self.workflow.gate_env().world_size, 1)
         self._integration = self._make_integration(state)
-        self.workflow._snapshots = self._make_snapshots()
-        self.checks = CheckRunner(self.workflow)
+        self.checks = CheckRunner.for_execution(self.workflow.ctx)
         services = Services(
             plan=lambda turn: self._planner_turn(turn, contract),
             work=self._work_task,
             check=lambda check: self.checks._prioritized_check(check, log),
             free_gpus=lambda: total,
-            checkpoint=lambda: self.workflow._checkpoint(state),
+            checkpoint=lambda: self.workflow.checkpoint(state),
             log=lambda message: self.workflow.journal.event("execution", message),
-            marker=self.workflow._target_marker,
+            marker=self.workflow.target_marker,
             finished=self._task_finished,
             landed=self._landed_unfinished,
-            correct=self._mark_correct,
-            bringup=getattr(self.workflow, "_mark_bringup", None),
-            cells=getattr(self.workflow, "_mark_cells", None),
-            delivery_files=lambda: deliver.delivery_failures(self.workflow),
+            correct=self.workflow.mark_correct,
+            bringup=getattr(self.workflow, "mark_bringup", None),
+            delivery_files=lambda: deliver.delivery_failures(self.workflow.ctx),
             stage_notes=self._take_stage_notes,
-            narrow=getattr(self.workflow, "_narrowed", None),
-            holds=getattr(self.workflow, "_verdict_holds", None),
-            judge_digest=getattr(self.workflow, "_judge_digest", None),
+            validate_plan=self._dispatch_problems,
+            narrow=getattr(self.workflow, "narrowed", None),
+            holds=getattr(self.workflow, "verdict_holds", None),
+            judge_digest=getattr(self.workflow, "judge_digest", None),
         )
         self._own_paths = self._target_paths()
         orchestrator = GraphOrchestrator(
             services,
             contract,
-            self.workflow._contract_status(),
+            self.workflow.contract_status(),
             self.workflow.workspace,
             allowed_paths=CommitPolicy.from_task(
                 self.workflow.task_data, workspace=self.workflow.workspace
@@ -167,15 +161,13 @@ class ExecutionStage:
             max_parallel=self.workflow.max_parallel_tasks,
             max_parallel_checks=(
                 MAX_PARALLEL_CHECKS
-                if self.workflow._gate_env().kind == "session_spool"
+                if self.workflow.gate_env().kind == "session_spool"
                 else DEFAULT_MAX_PARALLEL_CHECKS
             ),
             revision_cap=self.workflow.revision_cap,
             max_attempts=getattr(self.workflow, "max_attempts", graph_mod.MAX_ATTEMPTS),
             event_window_s=self.workflow.event_window_s,
             after_core=(feature_refs, core_checks),
-            own_paths=self._own_paths,
-            repo_root=self.workflow.task_data.get("trtllm_repo_path") or "",
         )
 
         def held(task: graph_mod.Task) -> int:
@@ -190,25 +182,14 @@ class ExecutionStage:
         services.held_gpus = held
         self._soft_dependencies = orchestrator.soft_dependencies
         self._mark_integrated = orchestrator.mark_integrated
-        # The side turns take only the agent slots the required work leaves idle.
-        gate = getattr(self.workflow, "_agent_gate", None)
-        if gate is not None:
-            gate.side_limit = orchestrator.idle_agent_slots
-        # Beside the planner's first turn, as the run's other early work is.
-        self.workflow._start_primers()
-        try:
-            verdict = orchestrator.run()
-        finally:
-            # No required work is left to yield to: the closing turns run at once.
-            if gate is not None:
-                gate.side_limit = None
-        marker = self.workflow._target_marker()
-        judge_fn = getattr(self.workflow, "_judge_digest", None)
+        verdict = orchestrator.run()
+        marker = self.workflow.target_marker()
+        judge_fn = getattr(self.workflow, "judge_digest", None)
         evaluation = contract_mod.evaluate(
             contract,
-            self.workflow._contract_status(),
+            self.workflow.contract_status(),
             marker=marker,
-            holds=getattr(self.workflow, "_verdict_holds", None),
+            holds=getattr(self.workflow, "verdict_holds", None),
             judge_digest=(lambda c: judge_fn(c)) if judge_fn is not None else None,
         )
         self.workflow.journal.section(
@@ -216,9 +197,12 @@ class ExecutionStage:
             contract_mod.standing(evaluation, self.workflow.workspace, marker),
         )
         if verdict not in ("delivered", "delivery-blocked"):
-            self.workflow._close_run(state, log, verdict=verdict)
+            self.workflow.close_run(state, log, verdict=verdict)
             return False
-        return deliver.run_deliver_phase(self.workflow, state, log, orchestrator.completion)
+        return (
+            deliver.run_deliver_phase(self.workflow.ctx, state, log, orchestrator.completion)
+            is not None
+        )
 
     # --------------------------------------------------------------- dispatch
     def _next_turn(self, role: str, unit: str) -> int:
@@ -317,7 +301,7 @@ class ExecutionStage:
         prompt = f"{prompt}\n\n{decision_file_instruction(target)}"
         report = self.workflow.journal.record_dispatch(role, label or what, prompt)
         result = self.workflow._run_turn(
-            role, label or what, prompt, iteration=turn, unit=unit, work=what
+            role, label or what, prompt, decision_file=target, work=what
         )
         self.workflow.journal.record_result(report, result)
         return TaskResult.answered(role, Path(target), report)
@@ -330,7 +314,7 @@ class ExecutionStage:
             self.workflow.journal.event("integration", f"tasks share the checkout {repo}")
             return None
         policy = CommitPolicy.from_task(self.workflow.task_data, workspace=self.workflow.workspace)
-        preflight = getattr(self.workflow, "_preflight", None)
+        preflight = getattr(self.workflow, "preflight", None)
         if preflight is not None and getattr(preflight, "target_rel", ""):
             policy = replace(
                 policy,
@@ -348,28 +332,6 @@ class ExecutionStage:
             log=lambda message: self.workflow.journal.event("integration", message),
             policy=policy,
         )
-
-    def _make_snapshots(self) -> snapshots_mod.Snapshots | None:
-        """Snapshots of the checkout's commits for the checks to measure; on a git checkout only.
-
-        Each is sparse with a task worktree's cone and the directories of the
-        files the gates read. What an earlier process left that no check
-        needs any more goes now.
-        """
-        repo = Path(str(self.workflow.task_data.get("trtllm_repo_path") or ""))
-        if not (repo / ".git").exists():
-            self.workflow.journal.event(
-                "snapshots", f"checks measure {repo} as it is: not a git checkout"
-            )
-            return None
-        snapshots = snapshots_mod.Snapshots(
-            repo,
-            self.workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
-            cone_paths=self.workflow._gate_inputs(repo),
-            log=lambda message: self.workflow.journal.event("snapshots", message),
-        )
-        snapshots.prune()
-        return snapshots
 
     def _task_capacity(
         self,
@@ -390,7 +352,7 @@ class ExecutionStage:
 
     def _spool_capacity(self) -> int | None:
         """Devices in service on the live spool schedulers, or None without a live one."""
-        env = self.workflow._gate_env()
+        env = self.workflow.gate_env()
         spools = {env.spool, *(session.spool for session in env.sessions)} - {None, ""}
         capacity, live, now = 0, False, time.time()
         for spool in spools:
@@ -420,7 +382,7 @@ class ExecutionStage:
     # ---------------------------------------------------------------- planner
     def _target_paths(self) -> tuple[str, ...]:
         """The target's own paths (:func:`~..graph.own_paths`); none before preflight names it."""
-        preflight = getattr(self.workflow, "_preflight", None)
+        preflight = getattr(self.workflow, "preflight", None)
         return graph_mod.own_paths(str(getattr(preflight, "target_rel", "") or ""))
 
     def _assembler_prompt(self, unit: str) -> str:
@@ -432,10 +394,10 @@ class ExecutionStage:
         return (
             f"Workspace: {self.workflow.workspace}\n"
             f"Repository: {self.workflow.task_data['trtllm_repo_path']}\n"
-            f"Target: {self.workflow._preflight.target_rel}\n"
+            f"Target: {self.workflow.preflight.target_rel}\n"
             f"Unit: **{unit}**\n\n"
-            f"Read `{self.workflow.task_path}` (the spec), `{self.workflow.plan_path}` (the plan) and "
-            f"`{self.workflow.vocabulary_path}` (the computation-step list you derive against). "
+            f"Read `{self.workflow.task_path}`. Use `{self.workflow.plan_path}` and "
+            f"`{self.workflow.vocabulary_path}` if a survey produced them. "
             f"Earlier turns on this unit, if any, left their decision files in "
             f"`{self.workflow.workspace / DECISIONS_DIRNAME}` and their reports in "
             f"`{self.workflow.journal.reports_dir}`: build on them rather than starting over.\n\n"
@@ -459,7 +421,7 @@ class ExecutionStage:
         return (
             f"Workspace: {self.workflow.workspace}\n"
             f"Repository: {self.workflow.task_data['trtllm_repo_path']}\n"
-            f"Target: {self.workflow._preflight.target_rel}\n"
+            f"Target: {self.workflow.preflight.target_rel}\n"
             f"Unit: **{base}**, configuration variant **{name}**\n\n"
             f"{variants_mod.describe(self.workflow.task_data, name)}\n\n"
             f"The `{base}` target exists. Make it serve this configuration as well, without "
@@ -492,7 +454,7 @@ class ExecutionStage:
         first = assembly_units(task)[0]
         members = check_config.order_members_by_cost(
             list(dict.fromkeys(c.member for c in contract.checks if c.unit == first))
-            or members_for(task, first, self.workflow._gate_env().world_size)
+            or members_for(task, first, self.workflow.gate_env().world_size)
         )
         weights = sizing.checkpoint_weight_bytes(task.get("checkpoint_path"))
         memory = (task.get("environment") or {}).get("gpu_memory_gib")
@@ -520,6 +482,9 @@ class ExecutionStage:
         # Each turn writes its own proposal: a stale one would read as this turn's.
         proposed.unlink(missing_ok=True)
         attempts = getattr(self.workflow, "max_attempts", graph_mod.MAX_ATTEMPTS)
+        units = assembly_units(self.workflow.task_data) + list(
+            variants_mod.variants(self.workflow.task_data)
+        )
         lines = [
             f"Task: `{self.workflow.task_path}`",
             f"Contract: `{self.workflow.workspace / contract_mod.CONTRACT_FILENAME}`",
@@ -527,6 +492,8 @@ class ExecutionStage:
             f"Current graph: `{current}`" if current.exists() else "There is no graph yet.",
             f"Write the next graph to `{proposed}`.",
             f"Worker runs per task: {attempts}.",
+            "Unit and variant refs: " + ", ".join(units),
+            "Contract keys for satisfies: " + ", ".join(c.key for c in contract.checks),
             "",
             "## Contract standing",
             "",
@@ -568,15 +535,52 @@ class ExecutionStage:
         result = self._dispatch_task(PLANNER_ROLE, "plan", "planner", "\n".join(lines))
         decision = result.decision
         summary = str(result.data.get("summary") or "").strip()
-        if not proposed.exists():
-            return PlannerAnswer(decision or "", summary, None)
+        if not decision:
+            return PlannerAnswer(
+                "", "", None, f"Missing or invalid planner decision at {result.decision_file}"
+            )
+        if decision != "GRAPH_UPDATED" or not proposed.exists():
+            return PlannerAnswer(decision, summary, None)
         try:
-            graph = graph_mod.Graph.load(proposed)
+            graph = graph_mod.Graph.load(proposed, strict=True)
         except (yaml.YAMLError, TypeError, ValueError, KeyError, AttributeError) as exc:
             # The planner's own mistake: refused and sent back, like an inadmissible graph.
             problem = f"{proposed.name} could not be read: {type(exc).__name__}: {exc}"
             return PlannerAnswer(decision or "", summary, None, problem=problem)
         return PlannerAnswer(decision or "", summary, graph)
+
+    def _dispatch_problems(self, graph: graph_mod.Graph) -> list[str]:
+        """Check the refs that would actually start, including survey rows."""
+        units = assembly_units(self.workflow.task_data) + list(
+            variants_mod.variants(self.workflow.task_data)
+        )
+        rows = None
+        problems = []
+        for task in graph.tasks:
+            if task.status != "pending":
+                continue
+            if task.kind in ("assemble", "feature") and (task.ref or task.id) not in units:
+                problems.append(f"{task.id}: ref must name a unit or variant: {units}")
+            if task.kind != "kernel":
+                continue
+            try:
+                if task.ref.isdecimal() and rows is None:
+                    rows = self._survey_rows()
+                item = self._queue_item(task, rows)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                problems.append(f"{task.id}: {exc}")
+                continue
+            if item is None:
+                problems.append(
+                    f"{task.id}: no survey row {task.ref!r}; use an existing row or a direct ref"
+                )
+            elif item.mode == "onboard":
+                _, paths = kernel_writer._landing(self, item, task)
+                if paths and (not task.touches or not graph_mod.inside(paths[0], task.touches)):
+                    problems.append(
+                        f"{task.id}: {task.ref} writes {paths[0]}; correct ref or touches"
+                    )
+        return problems
 
     # ---------------------------------------------------------------- workers
     def _envelope(self, task: graph_mod.Task, receipts: list[dict] | None = None) -> Path:
@@ -619,7 +623,7 @@ class ExecutionStage:
         does not hold runs nothing, and the planner hears it.
         """
         named = result.data.get("satisfies")
-        contract = getattr(self.workflow, "_contract", None)
+        contract = getattr(self.workflow, "contract", None)
         if not isinstance(named, list) or contract is None:
             return
         known = {c.key for c in contract.checks}
@@ -674,7 +678,7 @@ class ExecutionStage:
             outcome = integration.integrate(task.id)
             self.workflow.journal.event("integration", f"{task.id}: {outcome.detail}")
             if outcome.merged:
-                preflight = getattr(self.workflow, "_preflight", None)
+                preflight = getattr(self.workflow, "preflight", None)
                 if preflight is not None and getattr(preflight, "target_rel", "") and outcome.files:
                     extra_files = set(e2e.extra_check_files(preflight.family, preflight.target_rel))
                     edited_judges = sorted(p for p in outcome.files if p in extra_files)
@@ -812,55 +816,17 @@ class ExecutionStage:
             result.annotate(self._blocked_report(result.data))
         if role == "assembler" and result.decision == "UNIT_READY":
             result.annotate(uncertified_report(result.data.get("uncertified")))
-        if task.kind == "survey":
-            result = self._checked_survey(result, role, unit, task.id, dispatch)
+        if task.kind == "survey" and result.decision == "DRAFT_READY":
+            try:
+                rows = self._survey_rows()
+            except VocabularyError as exc:
+                result.decision = f"vocabulary.yaml does not validate: {exc}"
+            else:
+                if rows:
+                    result.annotate(
+                        f"{len(rows)} proposed kernel row(s) in {self.workflow.vocabulary_path}"
+                    )
         return result
-
-    def _checked_survey(
-        self, result: TaskResult, role: str, unit: str, task_id: str, dispatch: str
-    ) -> TaskResult:
-        """A drafted survey, validated, then reviewed; sent back once with what the review found.
-
-        The review (``operators/survey_review.py``) holds the vocabulary to the
-        prior art and engine limits the dispatch carried. Its findings go back
-        to the surveyor once per run (``survey_review.md`` records it); after
-        that they stand in the journal and the draft is taken as it is.
-        """
-        if result.decision != "DRAFT_READY":
-            return result
-        try:
-            load_vocabulary(
-                self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
-            )
-        except VocabularyError as exc:
-            result.decision = f"vocabulary.yaml does not validate: {exc}"
-            return result
-        try:
-            plan = self.workflow.plan_path.read_text(encoding="utf-8")
-        except OSError:
-            plan = ""
-        findings = survey_review.review_survey(
-            yaml.safe_load(self.workflow.vocabulary_path.read_text(encoding="utf-8")) or {},
-            plan,
-            getattr(self.workflow, "_prior_art", None),
-            getattr(self.workflow, "_engine_limits", None) or (),
-        )
-        record = self.workflow.workspace / survey_review.REVIEW_FILENAME
-        if not findings:
-            return result
-        if record.exists():
-            self.workflow.journal.section(
-                f"survey review: {len(findings)} finding(s) stand after the re-draft",
-                "\n".join(f"- {f}" for f in findings),
-            )
-            return result
-        review = survey_review.render_review(findings)
-        record.write_text(review + "\n", encoding="utf-8")
-        self.workflow.journal.section(
-            f"survey review: sent back with {len(findings)} finding(s)", review
-        )
-        again = self._dispatch_task(role, unit, task_id, f"{dispatch}\n\n{review}", fresh=True)
-        return self._checked_survey(again, role, unit, task_id, dispatch)
 
     def _engine_defect_said(self, result: TaskResult) -> str:
         """What the planner hears of the engine defect a failed receipt reports; ``""`` without one.
@@ -901,18 +867,23 @@ class ExecutionStage:
         )
         return f"its constituents, a kernel task each (`onboard:<entry>`): {rows}"
 
-    def _queue_item(self, task: graph_mod.Task) -> QueueItem | None:
+    def _survey_rows(self) -> dict[int, QueueItem]:
+        queue = load_vocabulary(
+            self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
+        )
+        return {q.n: q for q in queue}
+
+    def _queue_item(
+        self, task: graph_mod.Task, rows: dict[int, QueueItem] | None = None
+    ) -> QueueItem | None:
         """The kernel writer dispatch a kernel task names.
 
         ``ref`` is a vocabulary queue row number, ``<mode>:<entry>[@<site>]``
         for an entry the planner adds itself (a MACRO's constituents, say)
         (:func:`~...operators.coverage.queue_item_from_ref`).
         """
-        if task.ref.isdigit():
-            queue = load_vocabulary(
-                self.workflow.vocabulary_path, units=assembly_units(self.workflow.task_data)
-            )
-            return next((q for q in queue if str(q.n) == task.ref), None)
+        if task.ref.isdecimal():
+            return (self._survey_rows() if rows is None else rows).get(int(task.ref))
         return queue_item_from_ref(task.ref, task.id, task.goal)
 
     # ------------------------------------------------------------- receipts
@@ -1020,28 +991,11 @@ class ExecutionStage:
         count = outcome.commits if outcome is not None else 0
         if outcome is not None and count == 0:
             return []
-        log = self.workflow._git(
+        log = self.workflow.git(
             str(integration.repo), "log", f"-{count or 1}", "--format=%h %s", str(tip)
         )
         lines = [line for line in (log or "").splitlines() if line.strip()]
         return lines if count else [f"{line} (the branch tip)" for line in lines[:1]]
-
-    # ------------------------------------------------------------ correctness
-    def _mark_correct(
-        self, marker: str, evaluation: contract_mod.Evaluation
-    ) -> contract_mod.Milestone | None:
-        """Every required check passed and the final tree is confirmed: name its commit, record it.
-
-        The branch is ``<target branch>-correct`` (:meth:`_deliver_milestone`).
-        """
-        return self.workflow._deliver_milestone(
-            contract_mod.MILESTONE_CORRECTNESS,
-            marker,
-            evaluation,
-            self.workflow._contract.required(),
-            f"all {len(evaluation.passed)} required checks of the contract passed, the "
-            "delivery stage's included, and a check that passed on it confirms it",
-        )
 
     def _take_stage_notes(self) -> list[str]:
         """The operator's messages since the orchestrator last asked (``run/inbox.py``)."""
@@ -1068,49 +1022,18 @@ def _newest(items: list[str], what: str) -> list[str]:
 __all__ = ["PLANNER_ROLE", "PROPOSED_GRAPH", "ExecutionStage", "ROLE_BY_KIND"]
 
 
-def _start_with_the_survey(self) -> bool:
-    """Put the survey in a new run's graph, beside the planner's first turn; whether it did.
-
-    A run with a graph already, or with a vocabulary, has had its survey.
-    The task's ``ref`` is the target's directory, where the orchestrator
-    places the target's own entries when it adds the kernel tasks.
-    """
-    if not self.survey_first or self.vocabulary_path.exists():
-        return False
-    survey = graph_mod.Task(
-        id=SURVEY_TASK_ID,
-        kind="survey",
-        goal=(
-            "map the checkpoint's computation steps onto the catalog: write plan.md and "
-            "vocabulary.yaml"
-        ),
-        gpus=1,
-        est_minutes=120,
-        ref=str(getattr(self._preflight, "target_rel", "") or ""),
-    )
-    seeded = seed(
-        self.workspace,
-        [survey],
-        "the run starts with the survey",
-        f"the run started with the survey (task `{SURVEY_TASK_ID}`), which runs beside "
-        "this turn; keep it in your graph as it is. When it lands, the orchestrator adds "
-        "one kernel task per vocabulary queue row (`k<row>-<entry>`) and they start at "
-        "once. Write the first graph: the work that needs no queue row, such as the "
-        "engine's configuration and cache work, starts now beside the survey",
-    )
-    if seeded:
-        self.journal.event("phase 0", "the survey starts beside the planner's first turn")
-    return seeded
-
-
 def _surveyor_prompt(self) -> str:
     """The survey task: map the checkpoint onto the catalog."""
+    repo = str(self.task_data.get("trtllm_repo_path") or "")
+    repo_line = f"Repository: {repo}\n" if repo else ""
     return (
-        f"Workspace: {self.workspace}\n\n"
+        f"Workspace: {self.workspace}\n"
+        f"{repo_line}\n"
         f"Read `{self.task_path}` for the run's spec: the checkpoint, the "
-        f"architecture, the parallel segment, the features and the accuracy anchor.\n\n"
-        f"{self._surface_block}\n"
-        f"{getattr(self, '_prior_art_block', '')}\n"
+        f"architecture, the parallel segment, the features and the accuracy anchor. "
+        f"Inspect the checkout and the run's build directly for existing catalog "
+        f"entries, same-family targets and `ops/`, attention backends, custom ops "
+        f"and kernels.\n\n"
         f"{capture_lists_block(self.task_data)}\n"
         f"Write `{self.plan_path}` and `{self.vocabulary_path}` as the `survey` "
         f"section specifies. The orchestrator parses `vocabulary.yaml` and refuses "

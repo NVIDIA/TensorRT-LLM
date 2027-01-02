@@ -132,6 +132,11 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
+    KVScaleRing,
+    fence_tma_readers,
+    sync_tmem_users,
+)
 from tensorrt_llm._torch.kernels.blackwell.utils import griddepcontrol_launch_dependents
 
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
@@ -260,7 +265,7 @@ class FP8MQALogitsCPZ14Kernel:
         num_sms: int = 148,
         remove_kv_wait_in_epilogue: bool = False,
         early_tmem_copy: bool = False,
-        smem_subpartition_opt: bool = False,
+        smem_subpartition_opt: bool | None = None,
         max_kv_pipeline: bool = False,
         max_umma_pipeline: bool = False,
         num_epi_subtiles: int = 1,
@@ -295,7 +300,6 @@ class FP8MQALogitsCPZ14Kernel:
         )
         self.remove_kv_wait_in_epilogue = remove_kv_wait_in_epilogue
         self.early_tmem_copy = early_tmem_copy
-        self.smem_subpartition_opt = smem_subpartition_opt
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.next_n = next_n
@@ -366,6 +370,10 @@ class FP8MQALogitsCPZ14Kernel:
         # Pad SMEM to push sW/sScales into sub-partition 1 (>= 128KB),
         # avoiding sub-bank conflicts with UMMA reading sKV.
         # Layout: barriers(~256B) | sKV_0 | sKV_1 | sQ | [pad] | sW | sScales
+        self.scale_ring = KVScaleRing(self.num_kv_stages, block_kv, head_dim, self.N)
+        if smem_subpartition_opt is None:
+            smem_subpartition_opt = self.scale_ring.fence_interval > 1
+        self.smem_subpartition_opt = smem_subpartition_opt
         if self.smem_subpartition_opt:
             BOUNDARY = 128 * 1024
             used = (
@@ -560,7 +568,7 @@ class FP8MQALogitsCPZ14Kernel:
         # TMA for Scales — [phys_block_kv, num_phys_blocks], tile [phys_block_kv]
         # SMEM holds compute_block_kv scales per stage; filled by
         # num_blocks_per_mma sub-block TMAs at consecutive offsets.
-        self.s_smem_layout_staged = cute.make_layout((self.block_kv, self.num_kv_stages))
+        self.s_smem_layout_staged = cute.make_layout((self.block_kv, self.scale_ring.num_stages))
         s_smem_per_subblock = cute.make_layout((phys_block_kv,))
         tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
             tma_load_op,
@@ -699,6 +707,7 @@ class FP8MQALogitsCPZ14Kernel:
         # Q pipeline: TMA producer → Math consumer (8 math warps)
         # PipelineTmaAsync: consumer_release uses is_signalling_thread
         # (lane 0 per warp). 8 math warps × 1 lane-0 = 8 arrives.
+        # The producer never reuses the last Q slot. Release Q only on a query change.
         q_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 8)
         q_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.q_mbar.data_ptr(),
@@ -727,7 +736,7 @@ class FP8MQALogitsCPZ14Kernel:
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
 
-        # Merged KV+Scale pipelines (per-group, 3 stages each)
+        # Each group shares barriers between KV and scale loads.
         # Like DeepGEMM: KV data and scales share one barrier.
         # TMA loads both under one barrier. Math is consumer (releases).
         # UMMA also waits on this barrier (for KV GEMM) but does NOT release.
@@ -813,6 +822,9 @@ class FP8MQALogitsCPZ14Kernel:
         # because math warps are the last TMEM consumers (epilogue reads).
         tmem_alloc_num_threads = 320  # 10 warps: warp 0-7 (math) + warp 10-11 (umma)
         tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=tmem_alloc_num_threads)
+        tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=2, num_threads=self.num_math_threads
+        )
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -852,7 +864,7 @@ class FP8MQALogitsCPZ14Kernel:
             layout=w_smem_layout_staged,
             byte_alignment=128,
         )
-        # Scales SMEM: [block_kv, num_kv_stages] float32, per group
+        # Each group stores one FP32 scale per token in each scale slot.
         sScales_0 = smem.allocate_tensor(
             element_type=cutlass.Float32,
             layout=s_smem_layout_staged,
@@ -928,7 +940,7 @@ class FP8MQALogitsCPZ14Kernel:
         # Partition Scales: explicit sub_blocks + stages dims.
         # Layout (phys_block_kv, num_sub, stages) K-major with custom strides.
         s_tma_view_layout = cute.make_layout(
-            (self.phys_block_kv, self.num_blocks_per_mma, self.num_kv_stages),
+            (self.phys_block_kv, self.num_blocks_per_mma, self.scale_ring.num_stages),
             stride=(1, self.phys_block_kv, self.block_kv),
         )
         sScales_0_for_tma = cute.make_tensor(sScales_0.iterator, s_tma_view_layout)
@@ -1155,7 +1167,7 @@ class FP8MQALogitsCPZ14Kernel:
                     cute.copy(
                         tma_atom_s,
                         tSgS_0[(None, 0, phys_blks[i])],
-                        tSsS_0[(None, i, stage)],
+                        tSsS_0[(None, i, self.scale_ring.index(kv_prod_state_0))],
                         tma_bar_ptr=bar,
                     )
                 kv_prod_state_0.advance()
@@ -1225,7 +1237,7 @@ class FP8MQALogitsCPZ14Kernel:
                     cute.copy(
                         tma_atom_s,
                         tSgS_1[(None, 0, phys_blks[i])],
-                        tSsS_1[(None, i, stage)],
+                        tSsS_1[(None, i, self.scale_ring.index(kv_prod_state_1))],
                         tma_bar_ptr=bar,
                     )
                 kv_prod_state_1.advance()
@@ -1249,7 +1261,7 @@ class FP8MQALogitsCPZ14Kernel:
             cute.arch.warpgroup_reg_dealloc(24)
 
             # TMEM: wait for math warp 0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -1317,7 +1329,7 @@ class FP8MQALogitsCPZ14Kernel:
             cute.arch.warpgroup_reg_dealloc(24)
 
             # TMEM: wait for umma_warp_0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -1382,7 +1394,7 @@ class FP8MQALogitsCPZ14Kernel:
             # (with wait_at_entry the allocation was issued before the wait).
             if cutlass.const_expr(not self.wait_at_entry):
                 tmem.allocate(num_tmem_alloc_cols_total)
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -1424,6 +1436,7 @@ class FP8MQALogitsCPZ14Kernel:
                     # Q pipeline consumer: wait for Q+Weights SMEM
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
+                            fence_tma_readers()
                             q_pipeline.consumer_release(q_cons_state)
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
@@ -1448,7 +1461,7 @@ class FP8MQALogitsCPZ14Kernel:
                         # Default: wait KV first to overlap lds with
                         # UMMA computation.
                         kv_pipeline_0.consumer_wait(kv_cons_state_math_0)
-                        sc_stage_0 = kv_cons_state_math_0.index
+                        sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                         scale_val = sScales_0[(m_coord, sc_stage_0)]
                         umma_pipeline_0.consumer_wait(umma_cons_state_0)
 
@@ -1468,16 +1481,18 @@ class FP8MQALogitsCPZ14Kernel:
                         cute.copy(tc_0, tTR_0[(None, None, None, 0, 0)], tTR_rAcc)
                         # Scale LDS + KV release fill latency
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                            sc_stage_0 = kv_cons_state_math_0.index
+                            sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                             scale_val = sScales_0[(m_coord, sc_stage_0)]
+                        self.scale_ring.fence_readers(kv_cons_state_math_0.count)
                         kv_pipeline_0.consumer_release(kv_cons_state_math_0)
                         kv_cons_state_math_0.advance()
                         cute.arch.fence_view_async_tmem_load()
                     else:
                         # Default: scale LDS + KV release first
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                            sc_stage_0 = kv_cons_state_math_0.index
+                            sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                             scale_val = sScales_0[(m_coord, sc_stage_0)]
+                        self.scale_ring.fence_readers(kv_cons_state_math_0.count)
                         kv_pipeline_0.consumer_release(kv_cons_state_math_0)
                         kv_cons_state_math_0.advance()
                         cute.copy(tc_0, tTR_0[(None, None, None, 0, 0)], tTR_rAcc)
@@ -1619,11 +1634,6 @@ class FP8MQALogitsCPZ14Kernel:
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                # Release last Q stage (WG 0)
-                if q_idx < batch_size:
-                    q_pipeline.consumer_release(q_cons_state)
-                    q_cons_state.advance()
-
             else:
                 # Math WG 1: process group 1
                 tAcc_1_ref = tCtAcc_base_1[(None, None, None, 0)][((None, None), 0, 0)]
@@ -1655,6 +1665,7 @@ class FP8MQALogitsCPZ14Kernel:
                     # Q pipeline consumer: wait for Q+Weights SMEM
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
+                            fence_tma_readers()
                             q_pipeline.consumer_release(q_cons_state)
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
@@ -1676,7 +1687,7 @@ class FP8MQALogitsCPZ14Kernel:
                         umma_pipeline_1.consumer_wait(umma_cons_state_1)
                     else:
                         kv_pipeline_1.consumer_wait(kv_cons_state_math_1)
-                        sc_stage_1 = kv_cons_state_math_1.index
+                        sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                         scale_val = sScales_1[(m_coord, sc_stage_1)]
                         umma_pipeline_1.consumer_wait(umma_cons_state_1)
 
@@ -1692,15 +1703,17 @@ class FP8MQALogitsCPZ14Kernel:
                     if cutlass.const_expr(self.early_tmem_copy):
                         cute.copy(tc_1, tTR_1[(None, None, None, 0, 0)], tTR_rAcc)
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                            sc_stage_1 = kv_cons_state_math_1.index
+                            sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                             scale_val = sScales_1[(m_coord, sc_stage_1)]
+                        self.scale_ring.fence_readers(kv_cons_state_math_1.count)
                         kv_pipeline_1.consumer_release(kv_cons_state_math_1)
                         kv_cons_state_math_1.advance()
                         cute.arch.fence_view_async_tmem_load()
                     else:
                         if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                            sc_stage_1 = kv_cons_state_math_1.index
+                            sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                             scale_val = sScales_1[(m_coord, sc_stage_1)]
+                        self.scale_ring.fence_readers(kv_cons_state_math_1.count)
                         kv_pipeline_1.consumer_release(kv_cons_state_math_1)
                         kv_cons_state_math_1.advance()
                         cute.copy(tc_1, tTR_1[(None, None, None, 0, 0)], tTR_rAcc)
@@ -1831,12 +1844,9 @@ class FP8MQALogitsCPZ14Kernel:
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                # Release last Q stage (WG 1)
-                if q_idx < batch_size:
-                    q_pipeline.consumer_release(q_cons_state)
-                    q_cons_state.advance()
-
-            # TMEM dealloc: math warps are allocator + last consumer
+            # All math warps must finish their loads before warp 0 frees TMEM.
+            cute.arch.fence_view_async_tmem_load()
+            sync_tmem_users(tmem_dealloc_barrier)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 

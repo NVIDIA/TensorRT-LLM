@@ -26,6 +26,7 @@ consumes it exactly once per verified step. These tests pin that pairing
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from tensorrt_llm import SamplingParams
@@ -42,9 +43,7 @@ from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SpecSampler,
 )
 
-# GPU-free logic, but importing py_executor is unproven on the CPU-only CI
-# stage, so this file is wired into a GPU list (l0_a10.yml) instead of
-# l0_cpu_x86.yml and left unmarked.
+pytestmark = pytest.mark.cpu_only
 
 
 def _fake_request(*, verified, accepted, draft_buffer_len):

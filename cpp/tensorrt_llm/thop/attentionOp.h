@@ -216,12 +216,24 @@ struct FmhaParams
     // per call.
     std::int64_t total_kv_len = 0;
 
-    [[nodiscard]] tensorrt_llm::DataType getType() const
+    /// The op key, preprocessing layout and dispatch use the unquantized activation type.
+    [[nodiscard]] at::ScalarType getActivationType() const
     {
-        return tensorrt_llm::runtime::TorchUtils::dataType(getQueryInput().scalar_type());
+        auto const type = getQueryInput().scalar_type();
+        if (!is_prepared_query || type != torch::kFloat8_e4m3fn)
+        {
+            return type;
+        }
+        return activation_dtype.has_value() ? tensorrt_llm::runtime::TorchUtils::dataType(*activation_dtype)
+                                            : output.value().scalar_type();
     }
 
-    /// The query-bearing input: packed QKV, or the separate query tensor MLA hands over.
+    [[nodiscard]] tensorrt_llm::DataType getType() const
+    {
+        return tensorrt_llm::runtime::TorchUtils::dataType(getActivationType());
+    }
+
+    /// The query-bearing input: packed QKV, or the separate query for MLA or prepared decode.
     [[nodiscard]] torch::Tensor const& getQueryInput() const
     {
         return qkv_input.has_value() ? qkv_input.value() : query_input.value();
@@ -378,20 +390,39 @@ struct FmhaParams
 
     [[nodiscard]] float2* getSoftmaxStatsTensor() const
     {
-        return fwd.getSoftmaxStatsTensor();
+        return fwd.softmax_stats_is_lse ? nullptr : fwd.getSoftmaxStatsTensor();
     }
+
+    [[nodiscard]] bool returnsLse() const
+    {
+        return fwd.softmax_stats_is_lse && fwd.softmax_stats_tensor.has_value();
+    }
+
+    /// Prepared queries may fold draft tokens into the head dimension.
+    [[nodiscard]] int getNumQueryHeads() const
+    {
+        return static_cast<int>(is_prepared_query ? query_input.value().size(1) : attn.num_heads);
+    }
+
+    void validateQueryAndStats(bool isGen, int64_t headSize) const;
 
     // ---- hand-written accessors: sizes, derived pointers, and anything taking an index ----
     // Sequence lengths, windows, and paged-KV metadata.
-    /// Block offsets for this phase's sequences; `seq_offset` is applied here.
+    /// A prepared call may supply a phase-local [requests, K/V, pages] table. Whole-batch
+    /// tables have a leading pool dimension and require the phase's sequence offset.
     [[nodiscard]] kernels::KVBlockArray::DataType* getKvCacheBlockOffsets(int32_t poolIndex) const
     {
         if (!meta.kv_cache_block_offsets.has_value())
         {
             return nullptr;
         }
+        auto const& offsets = meta.kv_cache_block_offsets.value();
+        if (is_prepared_query && offsets.dim() == 3)
+        {
+            return static_cast<kernels::KVBlockArray::DataType*>(offsets.data_ptr());
+        }
         return detail::tensorPtr2D<kernels::KVBlockArray::DataType>(
-            meta.kv_cache_block_offsets.value(), poolIndex, seq_offset, "kv_cache_block_offsets");
+            offsets, poolIndex, seq_offset, "kv_cache_block_offsets");
     }
 
     // Quantization scales and output quantization.
@@ -474,6 +505,18 @@ struct FmhaParams
     {
         return meta.kv_cache_block_offsets.has_value() && meta.host_kv_cache_pool_pointers.has_value()
             && meta.host_kv_cache_pool_mapping.has_value();
+    }
+
+    /// A Q-only self-attention layer reads K/V that another layer stored in the paged cache.
+    [[nodiscard]] bool isQOnlyCachedKv() const
+    {
+        if (is_cross || attn.is_mla_enable || fwd.update_kv_cache || fwd.is_fused_qkv || key_input.has_value()
+            || value_input.has_value() || !hasKvCache())
+        {
+            return false;
+        }
+        auto const& q = getQueryInput();
+        return q.dim() == 2 && q.size(-1) == attn.num_heads * attn.head_dim;
     }
 
     [[nodiscard]] torch::Tensor const& getHostKvCachePoolPointers() const

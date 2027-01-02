@@ -1187,6 +1187,7 @@ def test_fused_blocks_compile_once(tmp_path, monkeypatch, variant):
 
     torch._dynamo.reset()
     counter = CompileCounter()
+    first = 0
     with torch.inference_mode():
         for index, block in enumerate(blocks):
             torch.compile(block, backend=counter)(hidden, rope, mod)
@@ -1201,6 +1202,7 @@ def test_prims_ts_autotune_is_opt_in(monkeypatch):
     """Pinned tiles by default; TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1 leaves the FP8 tiles to FlashInfer
     once this process has tuned or loaded tactics, and keeps the pinned ones until then."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.setattr(prims_ts.common, "clc_scheduler_supported", lambda: True)
     monkeypatch.delenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", raising=False)
     monkeypatch.setattr(prims_ts.common, "_tactics_ready", False)
     monkeypatch.setattr(prims_ts.common, "_kept_pinned", False)
@@ -1271,6 +1273,7 @@ def test_prims_ts_tactics_ready_only_after_tune_or_accepted_load(
     monkeypatch.setattr(
         prims_ts.common.logger, "warning_once", lambda *args, **kwargs: warnings.append(args)
     )
+    monkeypatch.setattr(prims_ts.common, "clc_scheduler_supported", lambda: True)
     monkeypatch.setenv("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "1")
     device = torch.device("cuda")
     with prims_ts.autotune_context(device, tune=tune, load=load):
@@ -1341,6 +1344,8 @@ def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeyp
     The NVFP4 Q/K/V planes keep their pinned tile under the same contexts.
     """
     _assert_prims_ts_installed()
+    if not prims_ts.common.clc_scheduler_supported():
+        pytest.skip("FlashInfer's CLC GEMM scheduler does not run with this CuTe DSL")
     from flashinfer.autotuner import AutoTuner
     from flashinfer.prims_ts.gemm.runner import PrimsTsGemmRunner
 
