@@ -16,6 +16,7 @@
 
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cub/cub.cuh>
 #include <cute/arch/cluster_sm90.hpp>
@@ -877,30 +878,96 @@ void gemm_dispatch(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d, in
     }
 }
 
-void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b, uint32_t shape_m,
-    uint32_t shape_n, uint32_t shape_k, cudaStream_t stream, int num_device_sms = kNumDeviceSMs)
+enum class Sm89BlockwiseConfig
 {
-    if (num_device_sms < 0)
+    kTile32x128Stages3, // 61,952 B SMEM -> 1 CTA/SM on SM89
+    kTile64x128Stages3, // 74,624 B SMEM -> 1 CTA/SM, 2x TileM (halves B traffic)
+    kTile64x128Stages2, // 49,792 B SMEM -> 2 CTA/SM on SM89 (100 KiB opt-in SMEM)
+};
+
+inline int get_sm89_device_sm_count()
+{
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0)
     {
-        num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+        return tensorrt_llm::common::getMultiProcessorCount();
     }
+    constexpr int kMaxCachedDevices = 64;
+    static std::atomic<int> cached_sms[kMaxCachedDevices]{};
+    if (device < kMaxCachedDevices)
+    {
+        int sms = cached_sms[device].load(std::memory_order_relaxed);
+        if (sms <= 0)
+        {
+            sms = tensorrt_llm::common::getMultiProcessorCount();
+            cached_sms[device].store(sms, std::memory_order_relaxed);
+        }
+        return sms;
+    }
+    return tensorrt_llm::common::getMultiProcessorCount();
+}
+
+inline Sm89BlockwiseConfig select_sm89_blockwise_config(
+    uint32_t shape_m, uint32_t shape_n, uint32_t num_problems, int num_device_sms)
+{
+    constexpr uint32_t kTileM32 = 32;
+    constexpr uint32_t kTileM64 = 64;
+    constexpr uint32_t kTileN = 128;
+
+    if (shape_m <= kTileM32 || num_device_sms <= 0)
+    {
+        return Sm89BlockwiseConfig::kTile32x128Stages3;
+    }
+
+    uint64_t const sms = static_cast<uint64_t>(num_device_sms);
+    uint64_t const tiles_n = (static_cast<uint64_t>(shape_n) + kTileN - 1) / kTileN;
+    uint64_t const ctas_32 = ((static_cast<uint64_t>(shape_m) + kTileM32 - 1) / kTileM32) * tiles_n * num_problems;
+    uint64_t const ctas_64 = ((static_cast<uint64_t>(shape_m) + kTileM64 - 1) / kTileM64) * tiles_n * num_problems;
+
+    uint64_t const waves_32s3 = (ctas_32 + sms - 1) / sms;
+    uint64_t const waves_64s3 = (ctas_64 + sms - 1) / sms;
+    uint64_t const waves_64s2 = (ctas_64 + 2 * sms - 1) / (2 * sms);
+
+    // Relative per-wave cost weights (x10) reflecting 2x rows/CTA for TileM=64 (~1.4x throughput)
+    // and 2 CTA/SM occupancy for Stages=2 (~1.45x throughput), with conservative tail-wave margin.
+    constexpr uint64_t kWaveCost32x128S3 = 10;
+    constexpr uint64_t kWaveCost64x128S3 = 17;
+    constexpr uint64_t kWaveCost64x128S2 = 31;
+
+    uint64_t const cost_32s3 = waves_32s3 * kWaveCost32x128S3;
+    uint64_t const cost_64s3 = waves_64s3 * kWaveCost64x128S3;
+    uint64_t const cost_64s2 = waves_64s2 * kWaveCost64x128S2;
+
+    if (cost_64s2 < cost_32s3 && cost_64s2 <= cost_64s3)
+    {
+        return Sm89BlockwiseConfig::kTile64x128Stages2;
+    }
+    if (cost_64s3 < cost_32s3)
+    {
+        return Sm89BlockwiseConfig::kTile64x128Stages3;
+    }
+    return Sm89BlockwiseConfig::kTile32x128Stages3;
+}
+
+template <int TileM, int TileN, int NumStages>
+void launch_sm89_gemm_kernel(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b, uint32_t shape_m,
+    uint32_t shape_n, uint32_t shape_k, cudaStream_t stream)
+{
     using ElementInput = cute::float_e4m3_t;
     using ElementOutput = cute::bfloat16_t;
     using ElementAccum = float;
     using ElementBlockScale = float;
-    static constexpr int Stages = 3;
-    using TileShape = cutlass::gemm::GemmShape<32, 128, 128>;
+    using TileShape = cutlass::gemm::GemmShape<TileM, TileN, 128>;
     using KT = ada_blockwise_gemm::AdaBlockwiseGemmTraits<ElementInput, ElementOutput, ElementAccum, ElementBlockScale,
-        Stages, TileShape::kM, TileShape::kN, TileShape::kK>;
+        NumStages, TileShape::kM, TileShape::kN, TileShape::kK>;
     using GemmKernel = ada_blockwise_gemm::AdaBlockwiseGemmKernel<KT>;
 
     static constexpr int kSmemSize = KT::kSmemSize;
     static constexpr int kThreadCount = KT::kThreadCount;
-    int grid_m = (shape_m + KT::kTileM - 1) / KT::kTileM;
-    int grid_n = (shape_n + KT::kTileN - 1) / KT::kTileN;
-    int grid_k = 1;
-    dim3 grid = dim3(grid_m, grid_n, grid_k);
-    dim3 block = dim3(kThreadCount, 1, 1);
+    uint32_t const grid_m = (shape_m + KT::kTileM - 1) / KT::kTileM;
+    uint32_t const grid_n = (shape_n + KT::kTileN - 1) / KT::kTileN;
+    dim3 const grid(grid_m, grid_n, 1);
+    dim3 const block(kThreadCount, 1, 1);
 
     auto result = cudaFuncSetAttribute(ada_blockwise_gemm::sm89_fp8_gemm_1d1d_impl<GemmKernel>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize);
@@ -911,6 +978,28 @@ void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, 
 
     result = cudaGetLastError();
     TLLM_CHECK_WITH_INFO(result == cudaSuccess, "sm89 gemm kernel runtime error: %s", cudaGetErrorString(result));
+}
+
+void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b, uint32_t shape_m,
+    uint32_t shape_n, uint32_t shape_k, cudaStream_t stream, int num_device_sms = -1)
+{
+    if (num_device_sms < 0)
+    {
+        num_device_sms = get_sm89_device_sm_count();
+    }
+
+    switch (select_sm89_blockwise_config(shape_m, shape_n, /*num_problems=*/1, num_device_sms))
+    {
+    case Sm89BlockwiseConfig::kTile64x128Stages2:
+        launch_sm89_gemm_kernel<64, 128, 2>(mat_a, mat_b, mat_d, scales_a, scales_b, shape_m, shape_n, shape_k, stream);
+        return;
+    case Sm89BlockwiseConfig::kTile64x128Stages3:
+        launch_sm89_gemm_kernel<64, 128, 3>(mat_a, mat_b, mat_d, scales_a, scales_b, shape_m, shape_n, shape_k, stream);
+        return;
+    case Sm89BlockwiseConfig::kTile32x128Stages3:
+        launch_sm89_gemm_kernel<32, 128, 3>(mat_a, mat_b, mat_d, scales_a, scales_b, shape_m, shape_n, shape_k, stream);
+        return;
+    }
 }
 
 template <int TileM, int TileN, int NumStages>
@@ -1278,46 +1367,69 @@ void strided_batch_gemm_dispatch(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, _
         static_cast<uint32_t>(best_smem_size));
 }
 
-void strided_batch_gemm_dispatch_sm89(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b,
-    int stride_b, __nv_bfloat16* mat_d, int ld_d, int stride_d, float* scales_a, int stride_scales_a, float* scales_b,
-    uint32_t num_problems, uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, cudaStream_t stream,
-    int num_device_sms = kNumDeviceSMs)
+template <int TileM, int TileN, int NumStages>
+void launch_sm89_bmm_kernel(__nv_fp8_e4m3* mat_a, int stride_a, __nv_fp8_e4m3* mat_b, int stride_b,
+    __nv_bfloat16* mat_d, int stride_d, float* scales_a, int stride_scales_a, float* scales_b, uint32_t num_problems,
+    uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, cudaStream_t stream)
 {
-
-    if (num_device_sms < 0)
-    {
-        num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-    }
     using ElementInput = cute::float_e4m3_t;
     using ElementOutput = cute::bfloat16_t;
     using ElementAccum = float;
     using ElementBlockScale = float;
-    static constexpr int Stages = 3;
-    using TileShape = cutlass::gemm::GemmShape<32, 128, 128>;
+    using TileShape = cutlass::gemm::GemmShape<TileM, TileN, 128>;
     using KT = ada_blockwise_gemm::AdaBlockwiseGemmTraits<ElementInput, ElementOutput, ElementAccum, ElementBlockScale,
-        Stages, TileShape::kM, TileShape::kN, TileShape::kK>;
+        NumStages, TileShape::kM, TileShape::kN, TileShape::kK>;
     using GemmKernel = ada_blockwise_gemm::AdaBlockwiseGemmKernel<KT>;
 
     static constexpr int kSmemSize = KT::kSmemSize;
     static constexpr int kThreadCount = KT::kThreadCount;
-    int grid_m = (shape_m + KT::kTileM - 1) / KT::kTileM;
-    int grid_n = (shape_n + KT::kTileN - 1) / KT::kTileN;
-    int grid_k = num_problems;
-    dim3 grid = dim3(grid_m, grid_n, grid_k);
-    dim3 block = dim3(kThreadCount, 1, 1);
+    uint32_t const grid_m = (shape_m + KT::kTileM - 1) / KT::kTileM;
+    uint32_t const grid_n = (shape_n + KT::kTileN - 1) / KT::kTileN;
+    dim3 const grid(grid_m, grid_n, num_problems);
+    dim3 const block(kThreadCount, 1, 1);
 
-    int stride_scales_b = ((shape_n + 128 - 1) / 128) * ((shape_k + 128 - 1) / 128);
+    uint64_t const stride_scales_b
+        = ((static_cast<uint64_t>(shape_n) + 128 - 1) / 128) * ((static_cast<uint64_t>(shape_k) + 128 - 1) / 128);
 
     if (kSmemSize > (48 << 10))
     {
-        cudaFuncSetAttribute(ada_blockwise_gemm::sm89_fp8_bmm_1d1d_impl<GemmKernel>,
+        auto result = cudaFuncSetAttribute(ada_blockwise_gemm::sm89_fp8_bmm_1d1d_impl<GemmKernel>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize);
-        auto result = cudaGetLastError();
-        TLLM_CHECK_WITH_INFO(result == cudaSuccess, "sm89 gemm kernel cannot launch: %s", cudaGetErrorString(result));
+        TLLM_CHECK_WITH_INFO(result == cudaSuccess, "sm89 bmm kernel cannot launch: %s", cudaGetErrorString(result));
     }
     ada_blockwise_gemm::sm89_fp8_bmm_1d1d_impl<GemmKernel><<<grid, block, kSmemSize, stream>>>(shape_m, shape_n,
         shape_k, mat_a, mat_b, mat_d, scales_a, scales_b, stride_a, stride_b, stride_d, stride_scales_a,
         stride_scales_b);
+
+    auto const result = cudaGetLastError();
+    TLLM_CHECK_WITH_INFO(result == cudaSuccess, "sm89 bmm kernel runtime error: %s", cudaGetErrorString(result));
+}
+
+void strided_batch_gemm_dispatch_sm89(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b,
+    int stride_b, __nv_bfloat16* mat_d, int ld_d, int stride_d, float* scales_a, int stride_scales_a, float* scales_b,
+    uint32_t num_problems, uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, cudaStream_t stream,
+    int num_device_sms = -1)
+{
+    if (num_device_sms < 0)
+    {
+        num_device_sms = get_sm89_device_sm_count();
+    }
+
+    switch (select_sm89_blockwise_config(shape_m, shape_n, num_problems, num_device_sms))
+    {
+    case Sm89BlockwiseConfig::kTile64x128Stages2:
+        launch_sm89_bmm_kernel<64, 128, 2>(mat_a, stride_a, mat_b, stride_b, mat_d, stride_d, scales_a, stride_scales_a,
+            scales_b, num_problems, shape_m, shape_n, shape_k, stream);
+        return;
+    case Sm89BlockwiseConfig::kTile64x128Stages3:
+        launch_sm89_bmm_kernel<64, 128, 3>(mat_a, stride_a, mat_b, stride_b, mat_d, stride_d, scales_a, stride_scales_a,
+            scales_b, num_problems, shape_m, shape_n, shape_k, stream);
+        return;
+    case Sm89BlockwiseConfig::kTile32x128Stages3:
+        launch_sm89_bmm_kernel<32, 128, 3>(mat_a, stride_a, mat_b, stride_b, mat_d, stride_d, scales_a, stride_scales_a,
+            scales_b, num_problems, shape_m, shape_n, shape_k, stream);
+        return;
+    }
 }
 
 void strided_batch_gemm_dispatch_sm120(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b,
