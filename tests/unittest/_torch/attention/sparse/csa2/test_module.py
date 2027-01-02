@@ -891,6 +891,7 @@ def test_module_ordinary_fp8_publication_and_attention(
 def _native_model(
     *,
     grouped_block: int = 32,
+    o_lora_rank: int = 128,
     fused: bool = False,
     aux_stream: torch.cuda.Stream | None = None,
     layout: CSA2Layout | None = None,
@@ -931,7 +932,7 @@ def _native_model(
             hidden_size=hidden_size,
             num_heads=attention_heads,
             q_lora_rank=q_lora_rank,
-            o_lora_rank=128,
+            o_lora_rank=o_lora_rank,
             num_groups=num_groups,
             index_heads=32,
             mapping=mapping,
@@ -5550,6 +5551,56 @@ def test_small_m_warp_mma_o_a_matches_reference(rows, groups, heads):
     output.normal_(generator=gen)
     graph.replay()
     check(captured)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+@torch.inference_mode()
+def test_deferred_ob_projection(monkeypatch):
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObLatent, Csa2ObMhc
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    # One TP8 shard has one group of eight heads. No collective runs before O-B.
+    model, _ = _native_model(
+        grouped_block=128,
+        hidden_size=5120,
+        num_groups=1,
+        attention_heads=8,
+        o_lora_rank=1024,
+        q_lora_rank=1280,
+    )
+    model.o_b_proj.reduce_output = False
+    output = torch.randn(6, 8, 512, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(6, device="cuda", dtype=torch.int32)
+    with flashinfer_mxfp8_decode_graph_capture():
+        for rotated in (False, True):
+            expected = model._project_output_small_m(
+                output, positions, rotated, streamk_mhc=Csa2ObMhc(1e-6, True, False)
+            )
+            assert isinstance(expected, torch.Tensor)
+            deferred = model._project_output_small_m(
+                output,
+                positions,
+                rotated,
+                streamk_mhc=Csa2ObMhc(1e-6, True, False, defer_lowm=True),
+            )
+            assert isinstance(deferred, Csa2ObLatent)
+            projected = mxfp8_lowm_linear(deferred.latent, deferred.weight, deferred.scales)
+            torch.testing.assert_close(projected, expected, rtol=0, atol=0)
+            with monkeypatch.context() as disabled:
+                disabled.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+                fallback = model._project_output_small_m(
+                    output,
+                    positions,
+                    rotated,
+                    streamk_mhc=Csa2ObMhc(1e-6, True, False, defer_lowm=True),
+                )
+                assert isinstance(fallback, torch.Tensor)
+                torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
 
 
 @skip_pre_blackwell

@@ -510,15 +510,17 @@ class BaseLLM:
                 if kwargs.get("gen_prompt_tail_tokens") is not None:
                     raise ValueError("gen_prompt_tail_tokens is not supported "
                                      "with TLLM_ENGINE_ENDPOINT.")
-            if (self._is_remote_engine_frontend
-                    or supervised) and kwargs.get("gpus_per_node") is None:
+            if (self._is_remote_engine_frontend or supervised or
+                (attach_env and kwargs.get("moe_replica_size", 1)
+                 != 1)) and kwargs.get("gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes
                 # GPUs; invalid sizes are still rejected by the args validators.
                 try:
                     world_size = (
                         int(tensor_parallel_size) *
                         int(kwargs.get("pipeline_parallel_size") or 1) *
-                        int(kwargs.get("context_parallel_size") or 1))
+                        int(kwargs.get("context_parallel_size") or 1) *
+                        int(kwargs.get("moe_replica_size") or 1))
                 except (TypeError, ValueError):
                     world_size = 1
                 kwargs["gpus_per_node"] = max(1, world_size)
@@ -594,6 +596,19 @@ class BaseLLM:
                                      revision=revision,
                                      tokenizer_revision=tokenizer_revision,
                                      **kwargs)
+            if self.args.moe_replica_size != 1:
+                from .._torch.pyexecutor.config_utils import \
+                    validate_moe_replica_layout
+
+                # Encoders construct their own executor, even with supervised attach info.
+                if self.args.mm_encoder_only or self.args.encode_only:
+                    raise ValueError("MoE replicas require a decoder engine")
+                # Attached clients may have MPI disabled and synthetic GPU counts.
+                # Metadata-only clients never download or revalidate draft weights.
+                validate_moe_replica_layout(
+                    self.args,
+                    allow_unresolved_hub=not self._is_remote_engine_frontend,
+                    attached_frontend=self._is_attached_frontend)
             self.args._enable_routing_load = enable_routing_load
             self.args._openengine_discovery = openengine_discovery
             from tensorrt_llm.executor.checkpoint import (
@@ -682,7 +697,24 @@ class BaseLLM:
             # Raw JSON preserves explicit keys; GenerationConfig fills defaults.
             self._generation_config_explicit_values: dict[str, Any] = {}
 
-            self._build_model()
+            if (self._owns_mpi_session and self.mpi_session is not None
+                    and getattr(self.args, "moe_replica_size", 1) == 3):
+                from tensorrt_llm._startup import startup_owner
+
+                # The proxy borrows our session. Abort before its error path
+                # releases the exit joins, and do not shut down twice.
+                def abort_startup(reason):
+                    session, self.mpi_session = self.mpi_session, None
+                    if session is not None:
+                        session.shutdown_abort(reason=reason)
+
+                token = startup_owner.set((self.mpi_session, abort_startup))
+                try:
+                    self._build_model()
+                finally:
+                    startup_owner.reset(token)
+            else:
+                self._build_model()
 
             # Only the selected IPC proxy knows the effective wire mode.
             # Strict protobuf cannot carry the torch.dtype fields in

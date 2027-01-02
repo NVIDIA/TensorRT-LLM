@@ -82,6 +82,7 @@ from ..modules.mhc.mhc_lowm import (
     MoeCombinePlane,
     MoeSharedAdd,
     MoeUnfinalized,
+    ReplicaLamportWorkspace,
     mhc_allreduce_post_collapse_norm,
     mhc_lamport_allreduce,
     mhc_post_collapse_norm,
@@ -94,7 +95,7 @@ from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cu
 from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import SpecMetadata
 from ..speculative.dspark import DSparkSpecMetadata
-from ..utils import AuxStreamType, MxFp8QuantizedTensor, decode_stream_priority
+from ..utils import AuxStreamType, Fp4QuantizedTensor, MxFp8QuantizedTensor, decode_stream_priority
 from .checkpoints.base_weight_loader import ConsumableWeightsDict
 from .deepseekv41_decoder_graph import (
     ENCODER_MAX_PAD,
@@ -286,7 +287,11 @@ class DeepseekV41Attention(CSA2Attention):
         self.o_b_proj.reduce_output = False
         try:
             return super().forward(
-                hidden_states, positions, attn_metadata, hidden_states_mxfp8=hidden_states_mxfp8
+                hidden_states,
+                positions,
+                attn_metadata,
+                hidden_states_mxfp8=hidden_states_mxfp8,
+                streamk_mhc=streamk_mhc,
             )
         finally:
             self.o_b_proj.reduce_output = True
@@ -1316,6 +1321,28 @@ def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     )
 
 
+def _replica_moe_input(
+    x: torch.Tensor | Fp4QuantizedTensor, rows: slice
+) -> torch.Tensor | Fp4QuantizedTensor:
+    """Slice all views of the split boundary output with the same row ownership."""
+    if not isinstance(x, Fp4QuantizedTensor):
+        return x[rows]
+    bf16 = x.unquantized_hidden_states
+    if (
+        x.is_sf_swizzled
+        or bf16 is None
+        or x.reciprocal_scale is not None
+        or x.fp8_1x128 is not None
+    ):
+        raise ValueError("The replica FFN requires linear NVFP4 scales and BF16 router rows")
+    return Fp4QuantizedTensor(
+        x.fp4_tensor[rows],
+        x.scaling_factor.view(6, -1)[rows].reshape(-1),
+        is_sf_swizzled=False,
+        unquantized_hidden_states=bf16[rows],
+    )
+
+
 class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     """V4 decoder scaffolding with CSA2 attention and lagged mHC coefficients.
 
@@ -1326,6 +1353,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
 
     attention_cls = DeepseekV41Attention
     _v41_next_engram = False
+    _replica_workspace: ReplicaLamportWorkspace | None = None
 
     def _make_mhc(self) -> mHC:
         """Use hc_eps for sigmoid/Sinkhorn and rms_norm_eps for mixer statistics.
@@ -1526,7 +1554,12 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             return ()
         return tuple(
             t
-            for t in (linear.weight, linear.weight_scale)
+            # Before projection dispatch only the weight is shared by both paths.
+            for t in (
+                (linear.weight,)
+                if self._replica_workspace is not None
+                else (linear.weight, linear.weight_scale)
+            )
             if t.is_contiguous() and t.data_ptr() % 16 == 0 and t.nbytes % 16 == 0
         )
 
@@ -1933,13 +1966,27 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
+        replica_step = (
+            self._replica_workspace is not None
+            and ffn_split
+            and lamport is not None
+            and num_rows == 6
+            and attn_metadata.num_contexts == 0
+            and attn_metadata.num_seqs == 1
+            and getattr(attn_metadata, "csa2_replay_mode", None) is None
+            and capture_rows is None
+            and kwargs.get("live_rows") is None
+            and kwargs.get("row_split") is None
+        )
+        defer_ob = replica_step and attn_coeff_event is not None and self._moe_nvfp4_input
         streamk_mhc = (
             Csa2ObMhc(
                 self.post_attention_layernorm.variance_epsilon,
                 residual_after_wait=attn_coeff_event is None,
                 nvfp4=self._moe_nvfp4_input,
+                defer_lowm=defer_ob,
             )
-            if ffn_split and lamport is None and residual.shape[0] == 64
+            if defer_ob or (ffn_split and lamport is None and residual.shape[0] == 64)
             else None
         )
         x_attn = self.self_attn(
@@ -2044,6 +2091,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not is_in_breakable_cuda_graph()
             and engram_functional.engram_sm103_supported()
         )
+        # The final close consumes a full TP partial. All other decode boundaries
+        # can exchange two complete rows per replica while keeping the residual full.
+        workspace = (
+            self._replica_workspace
+            if replica_step and moe_unfinalized and not self._v41_is_last_layer
+            else None
+        )
+        if workspace is not None:
+            rows = workspace.rows
+            layer_input = _replica_moe_input(layer_input, rows)
+            if input_ids is not None:
+                input_ids = input_ids[rows]
+            if image_mask is not None:
+                image_mask = image_mask[rows]
+            if unrouted_rows is not None:
+                unrouted_rows = unrouted_rows[rows]
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
@@ -2064,6 +2127,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 fc2=fc2_out,
                 scales=expert_scales.view(shared_out.shape[0], -1),
                 perm=permuted_idx.view(shared_out.shape[0], -1),
+                replica_workspace=workspace,
             )
         if self._v41_defer_post_mapping:
             # Defer hc_ffn.post_mapping into the next layer's fused entry boundary; the
@@ -4779,30 +4843,110 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         # which the FFN boundary can produce alongside the BF16 router input. An AWQ/ARC
         # pre-quant scale must apply before that quantization, so those MoEs take BF16.
         nvfp4_moe = self.model_config.moe_backend in ("CUTEDSL", "TRTLLM")
-        for idx, layer in enumerate(layers):
-            layer._moe_nvfp4_input = (
-                nvfp4_moe
-                and layer.mlp.experts.has_nvfp4
-                and getattr(layer.mlp.experts.backend, "fc31_act_scale", None) is None
-            )
-            layer._shared_fp8_1x128 = layer._moe_nvfp4_input and _shared_expert_takes_fp8_1x128(
-                layer.mlp
-            )
-            layer._v41_defer_post_mapping = defer_ok and (
-                idx + 1 < len(layers) or not self.model.disagg_context_only
-            )
-            layer._v41_is_last_layer = idx + 1 == len(layers)
-            layer._v41_next_engram = (
-                layer._v41_defer_post_mapping
-                and idx + 1 < len(layers)
-                and layers[idx + 1].engram is not None
-            )
-            layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
-                (idx + 1 < len(layers) and layers[idx + 1].engram is None)
-                or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
-            )
-            # Look up the all-reduce workspace now rather than during CUDA-graph capture.
-            layer._mhc_fused_allreduce()
+        mapping = self.model_config.mapping
+        replicated = getattr(mapping, "moe_replica_size", 1) == 3
+        refit = replicated and bool(layers) and layers[0]._replica_workspace is not None
+        from contextlib import nullcontext
+
+        from ..distributed.communicator import replica_setup
+
+        # Admission is a cold-path decision. Keep the graph's deferral and
+        # projection flags on refit, even if the process environment changed.
+        with (
+            replica_setup(mapping, "decoder layers") if replicated and not refit else nullcontext()
+        ):
+            for idx, layer in enumerate(() if refit else layers):
+                layer._moe_nvfp4_input = (
+                    nvfp4_moe
+                    and layer.mlp.experts.has_nvfp4
+                    and getattr(layer.mlp.experts.backend, "fc31_act_scale", None) is None
+                )
+                layer._shared_fp8_1x128 = layer._moe_nvfp4_input and _shared_expert_takes_fp8_1x128(
+                    layer.mlp
+                )
+                layer._v41_defer_post_mapping = defer_ok and (
+                    idx + 1 < len(layers) or not self.model.disagg_context_only
+                )
+                layer._v41_is_last_layer = idx + 1 == len(layers)
+                layer._v41_next_engram = (
+                    layer._v41_defer_post_mapping
+                    and idx + 1 < len(layers)
+                    and layers[idx + 1].engram is not None
+                )
+                layer._v41_next_consumes_folded_moe = layer._v41_defer_post_mapping and (
+                    (idx + 1 < len(layers) and layers[idx + 1].engram is None)
+                    or (layer._v41_is_last_layer and self.model_config.mapping.enable_attention_dp)
+                )
+                if not replicated:
+                    layer._mhc_fused_allreduce()
+        if replicated and not refit:
+            from ..modules.mhc.mhc_lowm import force_mhc_deterministic, validate_replica_transport
+
+            with replica_setup(mapping, "V1 prerequisites"):
+                validate_replica_transport(
+                    mapping, self.model_config.allreduce_strategy, require_mnnvl=True
+                )
+                spec = self.model_config.spec_config
+                if (
+                    not defer_ok
+                    or force_mhc_deterministic()
+                    or is_in_breakable_cuda_graph()
+                    or self.model.disagg_context_only
+                    or spec is None
+                    or not spec.spec_dec_mode.is_dspark()
+                    or spec.max_draft_len != 5
+                    or not layers
+                    or any(
+                        layer.hidden_size != 5120
+                        or not layer._moe_nvfp4_input
+                        or not layer._moe_supports_unfinalized()
+                        for layer in layers
+                    )
+                ):
+                    raise ValueError(
+                        "MoE replicas require Flash NVFP4, TP8 MNNVL, deferred mHC and DSpark K=5"
+                    )
+            with replica_setup(mapping, "TP Lamport"):
+                for layer in layers:
+                    if not getattr(layer._mhc_fused_allreduce(), "mnnvl", False):
+                        raise ValueError("MoE replicas require a TP8 MNNVL workspace")
+
+                # Finish all TP probes before the local scale allocations. A failed
+                # conversion must reach the session vote before multicast or Engram.
+                from ..attention.backends.sparse.csa2.sm103_support import sm103_ob_supported
+                from ..modules.low_m_gemm import mxfp8_linear_scale
+
+                for layer in layers:
+                    linear = layer.self_attn.o_b_proj
+                    if (
+                        linear.weight.dtype == torch.float8_e4m3fn
+                        and linear.weight.shape == (5120, 1024)
+                        and linear.weight_scale.dim() == 1
+                        and sm103_ob_supported(linear.weight.device)
+                    ):
+                        mxfp8_linear_scale(linear)
+            workspace = ReplicaLamportWorkspace(mapping)
+            for layer in layers:
+                layer._replica_workspace = workspace
+        if refit:
+            from ..utils import unswizzle_sf
+
+            # Captured O-B kernels keep the original address across refits.
+            with torch.inference_mode():
+                for layer in layers:
+                    linear = layer.self_attn.o_b_proj
+                    cached = getattr(linear, "_lowm_scale_lin", None)
+                    if cached is None or linear.weight_scale.dim() != 1:
+                        continue
+                    n, k = linear.weight.shape
+                    updated = unswizzle_sf(linear.weight_scale, n, k, 32)[:n, : k // 32]
+                    if (cached.shape, cached.dtype, cached.device) != (
+                        updated.shape,
+                        updated.dtype,
+                        updated.device,
+                    ):
+                        raise ValueError("Replica O-B scale layout changed during refit")
+                    cached.copy_(updated)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ep2_p2p()
         self._prepare_engram_ll_allgather()
@@ -4837,6 +4981,10 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             and not engram.enable_attention_dp
         ]
         if not engrams:
+            return
+        if getattr(self.model_config.mapping, "moe_replica_size", 1) == 3:
+            # The optional gather would allocate another peer window after the
+            # mandatory workspaces. Use NCCL and replicated WKV on every group.
             return
         if engrams[0]._ll_allgather is None:
             from ..distributed.ll_allgather import LowLatencyAllGather

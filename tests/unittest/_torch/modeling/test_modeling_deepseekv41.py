@@ -4656,6 +4656,25 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_partial_attention_preserves_deferred_ob(monkeypatch):
+    attn = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    attn.o_b_proj = SimpleNamespace(reduce_output=True)
+    request = v41.Csa2ObMhc(1e-6, True, False, defer_lowm=True)
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+
+    def project(self, *args, streamk_mhc, **kwargs):
+        assert not self.o_b_proj.reduce_output
+        assert streamk_mhc is request
+        return request
+
+    monkeypatch.setattr(v41.CSA2Attention, "forward", project)
+    params = SimpleNamespace(enable_allreduce=False)
+    result = attn._forward(torch.arange(6), None, None, params, None, None, None, None, request)
+    assert result is request and attn.o_b_proj.reduce_output
+
+
+@pytest.mark.cpu_only
 def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
     from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObPartials
 
@@ -4686,3 +4705,103 @@ def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
         pre = layer.hc_attn.hc_coeffs(residual)[0]
         state = layer(torch.arange(rows), HCState.resolved(residual, pre_mix=pre), None)
         torch.testing.assert_close(state.x_prev, residual[:, 0])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "field", ["is_sf_swizzled", "unquantized_hidden_states", "reciprocal_scale", "fp8_1x128"]
+)
+def test_v41_replica_rejects_incompatible_fp4(field):
+    data = torch.zeros(6, 8, dtype=torch.uint8)
+    scales = torch.ones(6, dtype=torch.uint8)
+    x = v41.Fp4QuantizedTensor(data, scales, False, torch.zeros(6, 16, dtype=torch.bfloat16))
+    invalid = {
+        "is_sf_swizzled": True,
+        "unquantized_hidden_states": None,
+        "reciprocal_scale": torch.ones(1),
+        "fp8_1x128": (data, scales),
+    }
+    with pytest.raises(ValueError, match="linear NVFP4 scales and BF16 router rows"):
+        v41._replica_moe_input(dataclasses.replace(x, **{field: invalid[field]}), slice(0, 2))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("replica", [0, 1, 2])
+def test_v41_replica_rows(monkeypatch, replica):
+    """Keep packed, scale, router and routing rows aligned without shortening the residual."""
+    layer, _ = _build_layer(monkeypatch, tp_size=8, attention_dp=False, eager_fusion=True)
+    rows = slice(2 * replica, 2 * replica + 2)
+    workspace = SimpleNamespace(rows=rows)
+    layer._replica_workspace = workspace
+    layer._v41_defer_post_mapping = True
+    layer._mhc_split = lambda *args, **kwargs: True
+    layer._mhc_fused_allreduce = lambda: object()
+    layer._moe_supports_unfinalized = lambda: True
+    layer.mlp.allreduce = lambda x: x
+    layer.self_attn.reduce_output = False
+    layer.self_attn.takes_mxfp8_input_for = lambda n: False
+    layer._ob_weights = lambda: ()
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+    ids = torch.arange(6)
+    residual = torch.randn(6, 4, 8)
+    pre, post, comb = layer.hc_attn.hc_coeffs(residual)
+    packed = torch.arange(24, dtype=torch.uint8).view(6, 4)
+    sf = torch.arange(12, dtype=torch.uint8)
+    router = residual[:, 0].contiguous()
+    fp4 = v41.Fp4QuantizedTensor(packed, sf, False, router)
+
+    layer.mlp.experts = SimpleNamespace(backend=SimpleNamespace(fc31_input_scale=torch.ones(1)))
+    attention = Mock(wraps=layer.self_attn.forward)
+    monkeypatch.setattr(layer.self_attn, "forward", attention)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=Mock()))
+    event = object()
+
+    def entry(x, r, *args, **kwargs):
+        return r, pre, post, comb, router, coeff_event
+
+    def ffn(x, r, *args, **kwargs):
+        return r, pre, post, comb, fp4, None
+
+    def moe(**kwargs):
+        x = kwargs["hidden_states"]
+        assert kwargs["unfinalized"]
+        torch.testing.assert_close(x.fp4_tensor, packed[expected])
+        torch.testing.assert_close(x.scaling_factor, sf.view(6, -1)[expected].flatten())
+        torch.testing.assert_close(x.unquantized_hidden_states, router[expected])
+        torch.testing.assert_close(kwargs["input_ids"], ids[expected])
+        torch.testing.assert_close(kwargs["unrouted_rows"], ids[expected, None] == 2)
+        return router[expected], router, pre[expected], ids[expected]
+
+    monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", entry, raising=False)
+    monkeypatch.setattr(layer.hc_ffn, "split_hc_lagged", ffn, raising=False)
+    layer.forward_MoE = moe
+    # The last layer can defer O-B, but must keep all FFN rows.
+    for last, contexts, requests, replay, coeff_event, nvfp4, split, defer in (
+        (False, 0, 1, None, event, True, True, True),
+        (False, 0, 1, None, None, True, True, False),
+        (False, 0, 1, None, event, False, True, False),
+        (True, 0, 1, None, event, True, False, True),
+        (False, 1, 1, None, event, True, False, False),
+        (False, 0, 2, None, event, True, False, False),
+        (False, 0, 1, "decoder", event, True, False, False),
+    ):
+        layer._moe_nvfp4_input = nvfp4
+        layer._v41_is_last_layer = last
+        expected = rows if split else slice(None)
+        metadata = SimpleNamespace(
+            num_contexts=contexts, num_seqs=requests, csa2_replay_mode=replay
+        )
+        state = layer(
+            ids,
+            HCState.resolved(residual, pre_mix=pre),
+            metadata,
+            input_ids=ids,
+            unrouted_rows=ids[:, None] == 2,
+        )
+        request = attention.call_args.kwargs["streamk_mhc"]
+        if defer:
+            assert isinstance(request, v41.Csa2ObMhc) and request.defer_lowm
+        else:
+            assert request is None
+        assert state.x_prev.replica_workspace is (workspace if split else None)
+        torch.testing.assert_close(state.residual, residual)

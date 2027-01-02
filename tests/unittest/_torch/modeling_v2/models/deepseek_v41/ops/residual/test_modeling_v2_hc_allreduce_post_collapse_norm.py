@@ -5,9 +5,12 @@
 rank order, one bf16 rounding), eager and replayed from a CUDA graph, for a bf16 partial and for an unfinalized
 MoE partial (exact inputs, so any finalize summation order gives the same bits).
 
-Needs `world` visible GPUs of one tray; run under the repo's `mpi_pool_executor` fixture.
+The certified cells use four GPUs via `mpi_pool_executor`. Run the fabric checks separately
+with four ranks per GB300 node in one NVLink domain. Launch this file as a Python script
+with 24 MPI ranks for RSAR or eight for DKG/ObAR.
 """
 
+import os
 import pickle
 import sys
 import traceback
@@ -31,12 +34,6 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 
 pytestmark = [
     pytest.mark.threadleak(enabled=False),
-    pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.device_count() < 4
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-        reason="needs 4 SM100/SM103/SM107 GPUs",
-    ),
 ]
 
 D, EPS = 5120, 1e-6
@@ -157,6 +154,12 @@ _WORLDS = {c.spec["world"] for c in hc_allreduce_post_collapse_norm.CELLS}
 assert _WORLDS == {4}, _WORLDS
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.device_count() < 4
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="needs 4 SM100/SM103/SM107 GPUs",
+)
 @pytest.mark.parametrize(
     "cell",
     hc_allreduce_post_collapse_norm.CELLS,
@@ -171,3 +174,262 @@ def test_certified_cells(mpi_pool_executor, cell):
     results = mpi_pool_executor.map(_rank_body, *zip(*[(world, s["n"], s["moe"])] * world))
     for r in results:
         assert r is True
+
+
+def _replica_boundary_graph():
+    """Run under 24 MPI ranks. Compare all 39 inter-layer launches with the full-row TP8 kernel."""
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
+        MnnvlLamportAllReduce,
+        ReplicaLamportWorkspace,
+    )
+
+    world = MPI.COMM_WORLD
+    mapping = Mapping(
+        world_size=24, tp_size=8, rank=world.rank, gpus_per_node=4, moe_replica_size=3
+    )
+    torch.cuda.set_device(mapping.local_rank)
+    regular = MnnvlLamportAllReduce(mapping)
+    replica = ReplicaLamportWorkspace(mapping)
+    rows = replica.rows
+    full, res, post, comb, pre, norm, eps = _operands(6, 47, mapping.tp_rank, True)
+    # Vary a non-owned row across receivers, but preserve TP agreement.
+    res[(rows.stop % 6)].add_(1 + mapping.moe_replica_rank)
+    args = (res, post, comb, pre, norm, eps)
+    shard = MoeUnfinalized(full.shared[rows], full.fc2, full.scales[rows], full.perm[rows], replica)
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_allreduce_post_collapse_norm
+
+    hints = (full.shared,)
+
+    def quantized(partial):
+        # V1 consumes MXFP8 at the next attention and prefetches O-B weights.
+        return mhc_allreduce_post_collapse_norm(
+            partial, *args, regular, mxfp8=True, l2_prefetch=hints
+        )[2]
+
+    def check_quantized(actual):
+        for x, y in zip(actual, quantized(full)):
+            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+    check_quantized(quantized(shard))
+    op = hc_allreduce_post_collapse_norm
+    op.is_valid(shard, *args, regular)
+    # Independent reference collectives use host tensors and run outside capture.
+    tp = world.Split(mapping.moe_replica_rank, mapping.tp_rank)
+    peers = world.Split(mapping.tp_rank, mapping.moe_replica_rank)
+
+    def reference_sum(t):
+        return torch.stack(tp.allgather(t.float().cpu())).sum(0).to(t)
+
+    def reference_gather(t):
+        return torch.cat(peers.allgather(t.cpu())).to(t)
+
+    regular.reference_sum = reference_sum
+    regular.reference_gather = reference_gather
+    full_ref = op.reference(full, *args, regular)
+    shard_ref = op.reference(shard, *args, regular)
+    assert shard.replica_workspace is replica
+    for actual, expected in zip(shard_ref, full_ref):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # Warm the BF16 mode too. Change capacity and prefetch on just the
+    # middle replica, and make a selected expert read beyond the original end.
+    for got, want in zip(op(shard, *args, regular), shard_ref, strict=True):
+        torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
+    capacity = full.fc2.shape[0]
+    expanded = torch.cat((full.fc2, full.fc2[:1].clone()))
+    full.perm[2, 0] = capacity
+    full = MoeUnfinalized(full.shared, expanded, full.scales, full.perm)
+    if replica.replica == 1:
+        hints = ()
+    local_fc2 = expanded if replica.replica == 1 else expanded[:capacity]
+    shard = MoeUnfinalized(shard.shared, local_fc2, shard.scales, shard.perm, replica)
+    peers.Free()
+    tp.Free()
+    expected = op(full, *args, regular)
+    actual = op(shard, *args, regular)
+    for x, y in zip(actual, expected):
+        assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+    # Each Lamport slot must see different data on successive uses within a replay.
+    other, *_ = _operands(6, 84, mapping.tp_rank, True)
+    other_shard = MoeUnfinalized(
+        other.shared[rows], other.fc2, other.scales[rows], other.perm[rows], replica
+    )
+    shards = (shard, other_shard)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [op(shards[i % 2], *args, regular) for i in range(39)]
+        packed = quantized(shard)
+    for step in range(4):
+        # Keep the captured views alive and change the payload on each replay.
+        new, *_ = _operands(6, 51 + step, mapping.tp_rank, True)
+        full.fc2[:capacity].copy_(new.fc2)
+        full.fc2[capacity].copy_(new.fc2[step])
+        full.shared.copy_(new.shared)
+        other.fc2.copy_(new.fc2.flip(0))
+        other.shared.copy_(-new.shared)
+        references = (op(full, *args, regular), op(other, *args, regular))
+        assert not torch.equal(references[0][0], references[1][0])
+        graph.replay()
+        check_quantized(packed)
+        for i, actual in enumerate(outputs):
+            for x, y in zip(actual, references[i % 2], strict=True):
+                assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+
+def _check_pdl_edges(launch, count):
+    """Only the first edge may be programmatic. DKG must publish before polling."""
+    from cuda.bindings import driver
+
+    marker = torch.zeros(1024, device="cuda")
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        marker.add_(1)
+        launch()
+    raw = graph.raw_cuda_graph()
+    err, _, _, _, n = driver.cuGraphGetEdges(raw, 0)
+    assert err == driver.CUresult.CUDA_SUCCESS and n == count, (err, n)
+    err, src, dst, data, _ = driver.cuGraphGetEdges(raw, n)
+    assert err == driver.CUresult.CUDA_SUCCESS
+    targets = {int(node) for node in dst}
+    programmatic = int(driver.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC)
+    # These SM103 launches re-read the native PDL setting on every capture.
+    # Only an exact "0" disables PDL there. Even "false" keeps the default on.
+    pdl = os.environ.get("TRTLLM_ENABLE_PDL")
+    for node, edge in zip(src, data, strict=True):
+        expected = programmatic if pdl != "0" and int(node) not in targets else 0
+        assert int(edge.type) == expected, (edge.type, expected, pdl)
+
+
+def _dkg_obar_interleaved():
+    """Alternate DKG and the split TP8 boundary on the same MNNVL workspace, including replay."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_lowm import hc_dkg_obar
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MnnvlLamportAllReduce
+
+    rank = MPI.COMM_WORLD.rank
+    mapping = Mapping(world_size=8, tp_size=8, rank=rank, gpus_per_node=4)
+    torch.cuda.set_device(mapping.local_rank)
+    workspace = MnnvlLamportAllReduce(mapping)
+    _, res, post, comb, pre, norm, eps = _operands(6, 11, rank, False)
+    gen = torch.Generator(device="cuda").manual_seed(191 + rank)
+    latent = torch.randn(6, 1024, generator=gen, device="cuda").bfloat16()
+    weight = torch.randn(D, 1024, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.randint(121, 127, (D, 32), generator=gen, device="cuda", dtype=torch.uint8)
+    global_scale = torch.tensor([256.0], device="cuda")
+
+    original = os.environ.get("TRTLLM_ENABLE_PDL")
+    try:
+        for setting in ("0", "1", "false"):
+            os.environ["TRTLLM_ENABLE_PDL"] = setting
+            _check_pdl_edges(
+                lambda: hc_dkg_obar(
+                    latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
+                ),
+                2,
+            )
+    finally:
+        if original is None:
+            os.environ.pop("TRTLLM_ENABLE_PDL", None)
+        else:
+            os.environ["TRTLLM_ENABLE_PDL"] = original
+
+    # A contiguous offset view and a genuinely strided coefficient view.
+    res = torch.cat((res.new_zeros(1), res.flatten()))[1:].view_as(res)
+    post = torch.stack((post, post), dim=-1)[..., 0]
+
+    def run():
+        partial = mxfp8_lowm_linear(latent, weight, scales)
+        reference = hc_allreduce_post_collapse_norm(
+            partial, res, post, comb, pre, norm, eps, workspace, nvfp4_scale=global_scale
+        )
+        actual = hc_dkg_obar(
+            latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
+        )
+        return reference, actual
+
+    def check(reference, actual):
+        for x, y in zip((*reference[:2], *reference[2]), (*actual[:2], *actual[2])):
+            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+    check(*run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run()
+    # Grow the workspace between captures. Both reductions must keep the same
+    # flag buffer within each graph, including when the older graph runs again.
+    old_flags = workspace.dkg_buffers()[2]
+    workspace.prepare(int(old_flags[2].item()) + 1)
+    new_flags = workspace.dkg_buffers()[2]
+    assert old_flags.data_ptr() != new_flags.data_ptr()
+    check(*run())
+    new_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(new_graph):
+        new_outputs = run()
+
+    graphs = ((graph, outputs), (new_graph, new_outputs))
+    flags = (old_flags, new_flags)
+    for index in (0, 1, 0, 1, 0, 1):
+        active, inactive = flags[index], flags[1 - index]
+        slot = active[0].item()
+        saved = inactive.clone()
+        latent.normal_(generator=gen)
+        captured, result = graphs[index]
+        captured.replay()
+        check(*result)
+        # The reference and DKG each advance the active triple buffer once.
+        assert active[0].item() == (slot + 2) % 3
+        assert torch.equal(inactive, saved)
+
+    # Normal BF16 operands cancel to the smallest BF16 subnormal. Test
+    # both the TP sum and the two K halves, independently of the reference.
+    res.zero_()
+    post.fill_(1)
+    comb.zero_()
+    weight.copy_(torch.ones_like(weight, dtype=torch.bfloat16))
+    scales.fill_(127)
+    latent.zero_()
+    info = torch.finfo(latent.dtype)
+    if rank == 0:
+        latent[:2, 0] = info.tiny * (1 + info.eps)  # BF16 bits 0x0081
+        latent[1, 512] = -info.tiny  # BF16 bits 0x8080
+    if rank == 1:
+        latent[0, 0] = -info.tiny
+    graph.replay()
+    bits = outputs[1][0][:2].view(torch.int16)
+    torch.testing.assert_close(bits, torch.ones_like(bits), rtol=0, atol=0)
+
+
+def _run_fabric(size):
+    """The controller and the standalone MPI launch use the same fail-fast driver."""
+    world = MPI.COMM_WORLD
+    try:
+        assert size in (8, 24) and world.size == size
+        assert torch.cuda.device_count() == 4
+        device = world.rank % 4
+        torch.cuda.set_device(device)
+        assert torch.cuda.get_device_capability() == (10, 3)
+        ids = world.allgather(
+            (MPI.Get_processor_name(), str(torch.cuda.get_device_properties(device).uuid))
+        )
+        assert len(set(ids)) == size
+        assert len({host for host, _ in ids}) == size // 4
+        assert all(host == ids[i - i % 4][0] for i, (host, _) in enumerate(ids))
+
+        if size == 24:
+            _replica_boundary_graph()
+        else:
+            _dkg_obar_interleaved()
+        torch.cuda.synchronize()
+        world.Barrier()
+        return world.rank
+    except BaseException:
+        traceback.print_exc(file=sys.__stderr__)
+        sys.__stderr__.flush()
+        world.Abort(1)
+        raise
+
+
+if __name__ == "__main__":
+    world = MPI.COMM_WORLD
+    if _run_fabric(world.size) == 0:
+        print(f"PASSED {world.size}")

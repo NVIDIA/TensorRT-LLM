@@ -806,8 +806,7 @@ class GenerationExecutor(ABC):
             raise ConfigInputError(
                 "Cannot instantiate an executor requiring "
                 f"{model_world_size} ranks, while currently running "
-                f"on {world_size} ranks. Launch tensor_parallel_size x "
-                "pipeline_parallel_size x context_parallel_size MPI ranks "
+                f"on {world_size} ranks. Launch {model_world_size} MPI ranks "
                 "(srun -n / mpirun -np), or lower the parallel sizes.")
 
         worker_kwargs = {

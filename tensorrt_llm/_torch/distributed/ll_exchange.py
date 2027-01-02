@@ -1890,6 +1890,20 @@ _ALLGATHER_DTYPES = (
 )
 
 
+def _exchange_cache(mapping, default):
+    """Keep replica successes and refusals local to the same borrowed TP session."""
+    if getattr(mapping, "moe_replica_size", 1) != 3:
+        return default
+    from .communicator import Distributed, MPIDist
+
+    dist = Distributed.get(mapping)
+    if not isinstance(dist, MPIDist):
+        return default
+    # Refresh the session before looking up a cached decision, including None.
+    _ = dist.tp_comm
+    return dist.replica_exchanges.setdefault(id(default), {})
+
+
 def get_tp_group_exchange(
     mapping,
     group_size: int,
@@ -1909,7 +1923,8 @@ def get_tp_group_exchange(
         gather_head_dim,
         torch.cuda.current_device(),
     )
-    if key not in _GROUP_EXCHANGES:
+    cache = _exchange_cache(mapping, _GROUP_EXCHANGES)
+    if key not in cache:
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
@@ -1919,12 +1934,12 @@ def get_tp_group_exchange(
         except (RuntimeError, ValueError) as e:  # callers keep their path without the exchange
             logger.warning(f"[TPGroupExchange] setup failed: {e}")
             ex = None
-        _GROUP_EXCHANGES[key] = ex
+        cache[key] = ex
         logger.info(
             f"[TPGroupExchange] tp_size={mapping.tp_size} group_size={group_size} rank={mapping.tp_rank}: "
             f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable'}"
         )
-    return _GROUP_EXCHANGES[key]
+    return cache[key]
 
 
 _EXCHANGES: Dict[tuple, Optional[TPKeyExchange]] = {}
@@ -1970,7 +1985,8 @@ def create_tp_key_exchange(
         fast_gumbel,
         argmax_row_split,
     )
-    if key not in _EXCHANGES:
+    cache = _exchange_cache(mapping, _EXCHANGES)
+    if key not in cache:
         try:
             ex = TPKeyExchange.create(
                 mapping, max_rows, fast_gumbel=fast_gumbel, argmax_row_split=argmax_row_split
@@ -1979,9 +1995,9 @@ def create_tp_key_exchange(
             logger.warning(f"[TPKeyExchange] setup failed, keeping NCCL all-gather: {e}")
             ex = None
         ex = _agree_on_key_exchange(mapping, ex)
-        _EXCHANGES[key] = ex
+        cache[key] = ex
         logger.info(
             f"[TPKeyExchange] tp_size={mapping.tp_size} rank={mapping.tp_rank}: "
             f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable (NCCL)'}"
         )
-    return _EXCHANGES[key]
+    return cache[key]

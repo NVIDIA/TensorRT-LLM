@@ -157,3 +157,51 @@ def test_sm103_fast_shared_fc2_ab_fake():
         assert out.dtype == hidden.dtype
         assert out.device == hidden.device
         assert out.is_contiguous()
+
+
+def _dkg_inputs(device):
+    latent = torch.empty((6, 1024), dtype=torch.bfloat16, device=device)
+    residual = latent.new_empty((6, 4, 5120))
+    workspace = latent.new_empty((3 * 8 * 6 * 5120 // 2,), dtype=torch.float32)
+    return (
+        latent,
+        latent.new_empty((5120, 1024), dtype=torch.float8_e4m3fn),
+        latent.new_empty((5120, 32), dtype=torch.uint8),
+        residual,
+        latent.new_empty((6, 4), dtype=torch.float32),
+        latent.new_empty((6, 4, 4), dtype=torch.float32),
+        latent.new_empty((6, 4), dtype=torch.float32),
+        latent.new_empty((5120,)),
+        latent.new_empty((1,), dtype=torch.float32),
+        workspace,
+        torch.empty_like(workspace),
+        latent.new_empty((9,), dtype=torch.uint32),
+    )
+
+
+def test_dkg_rejects_workspace_functionalization():
+    def run(*inputs):
+        return torch.ops.trtllm.mhc_dkg_obar_sm103(*inputs, 1e-6, 0)
+
+    compiled = torch.compile(run, backend="aot_eager", fullgraph=True)
+    with pytest.raises(RuntimeError, match="mhc_dkg_obar_sm103 does not support functionalization"):
+        compiled(*_dkg_inputs("cpu"))
+
+
+def test_sm103_mhc_dkg_obar_fake():
+    with FakeTensorMode():
+        inputs = _dkg_inputs("cuda:0")
+        latent, residual = inputs[0], inputs[3]
+        outputs = torch.ops.trtllm.mhc_dkg_obar_sm103(*inputs, 1e-6, 0)
+        assert outputs[0] is not residual
+        expected = (
+            (residual.shape, residual.dtype),
+            ((6, 5120), torch.bfloat16),
+            ((6, 2560), torch.uint8),
+            ((1920,), torch.uint8),
+        )
+        for out, (shape, dtype) in zip(outputs, expected, strict=True):
+            assert out.shape == shape
+            assert out.dtype == dtype
+            assert out.device == latent.device
+            assert out.is_contiguous()

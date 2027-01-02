@@ -1400,6 +1400,132 @@ def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
 
 
 @pytest.mark.cpu_only
+def test_moe_replica_telemetry_exclusion():
+    from tensorrt_llm._torch.pyexecutor.config_utils import \
+        validate_moe_replica_layout
+    from tensorrt_llm.usage.llmapi_config import collect_llm_api_config_payloads
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        gpus_per_node=4,
+        cache_transceiver_config=llm_args_mod.CacheTransceiverConfig(
+            backend="NIXL"))
+    validate_moe_replica_layout(args)
+    for config in (args, args.model_copy(update={"moe_replica_size": 3})):
+        payload, metadata = collect_llm_api_config_payloads(config)
+        assert json.loads(metadata)["capture_succeeded"]
+        assert "moe_replica_size" not in json.loads(payload)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["off", "require"])
+def test_moe_replica_mapping(mode):
+    options = dict(model="/tmp/dummy_model",
+                   tensor_parallel_size=8,
+                   moe_expert_parallel_size=1,
+                   modeling_v2=mode,
+                   disable_mm_encoder=True,
+                   gpus_per_node=4)
+    assert TorchLlmArgs(**options).parallel_config.world_size == 8
+    args = TorchLlmArgs(**options, moe_replica_size=3)
+    assert args.parallel_config.world_size == 24
+    assert args.parallel_config.world_size_per_node == 4
+    with patch.object(llm_args_mod, "mpi_rank", return_value=17):
+        mapping = args.parallel_config.to_mapping()
+    assert mapping.moe_replica_rank == 2
+    assert mapping.tp_group == list(range(16, 24))
+    from tensorrt_llm._torch.pyexecutor.config_utils import \
+        validate_moe_replica_layout
+    with pytest.raises(ValueError, match="DSpark"):
+        validate_moe_replica_layout(args)
+    spec = llm_args_mod.DSparkDecodingConfig(max_draft_len=5)
+    args.speculative_config = spec
+    with pytest.raises(ValueError, match="embedded"):
+        validate_moe_replica_layout(args)
+    spec.__dict__["draft_is_embedded_in_target"] = True
+    validate_moe_replica_layout(args)
+    guided = args.model_copy(update={"guided_decoding_backend": "xgrammar"})
+    validate_moe_replica_layout(guided)
+    split = guided.model_copy(update={"guided_decoding_rank_split": True})
+    with pytest.raises(ValueError, match="guided_decoding_rank_split=False"):
+        validate_moe_replica_layout(split)
+    if mode == "require":
+        with pytest.raises(ValueError,
+                           match="guided_decoding_rank_split=False"):
+            validate_moe_replica_layout(
+                split.model_copy(update={"gpus_per_node": 24}))
+    validate_moe_replica_layout(
+        split.model_copy(update={"moe_replica_size": 1}))
+    for tp in (-1, 8):
+        with patch.object(args, "moe_expert_parallel_size",
+                          -1), patch.object(args, "moe_tensor_parallel_size",
+                                            tp):
+            validate_moe_replica_layout(args)
+    with patch.object(args, "moe_expert_parallel_size",
+                      2), pytest.raises(ValueError, match="EP1"):
+        validate_moe_replica_layout(args)
+    with patch.object(args, "cache_transceiver_config",
+                      llm_args_mod.CacheTransceiverConfig(backend=None)):
+        validate_moe_replica_layout(args)
+    with patch.object(
+            args, "cache_transceiver_config",
+            llm_args_mod.CacheTransceiverConfig(backend="NIXL")), pytest.raises(
+                ValueError, match="Disaggregated serving"):
+        validate_moe_replica_layout(args)
+    for field, value, message in (
+        ("max_draft_len", 4, "five draft"),
+        ("use_ancestral_draft_sampling", True, "ancestral"),
+        ("enable_confidence_scheduling", True, "confidence"),
+    ):
+        with patch.object(spec, field, value), pytest.raises(ValueError,
+                                                             match=message):
+            validate_moe_replica_layout(args)
+    with patch.object(args, "moe_cluster_parallel_size",
+                      2), pytest.raises(ValueError, match="one MoE cluster"):
+        validate_moe_replica_layout(args)
+    if mode == "off":
+        with patch.object(args, "gpus_per_node",
+                          24), pytest.raises(ValueError,
+                                             match="multiple nodes"):
+            validate_moe_replica_layout(args)
+    for change in (dict(modeling_v2="auto"), dict(enable_attention_dp=True),
+                   dict(tensor_parallel_size=4),
+                   dict(moe_expert_parallel_size=2)):
+        unsupported = TorchLlmArgs(**{**options, **change}, moe_replica_size=3)
+        with pytest.raises(ValueError, match="moe_replica_size"):
+            validate_moe_replica_layout(unsupported)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("count", [0, -1, True, 1.5])
+def test_moe_replica_count_must_be_positive_integer(count):
+    with pytest.raises(ValidationError, match="moe_replica_size"):
+        TorchLlmArgs(model="/tmp/dummy_model",
+                     moe_replica_size=count,
+                     gpus_per_node=4)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("count", [2, 4, 6])
+def test_moe_replica_count_checked_before_launch(count):
+    options = dict(model="/tmp/dummy_model",
+                   tensor_parallel_size=8,
+                   moe_replica_size=count,
+                   moe_expert_parallel_size=1,
+                   gpus_per_node=4,
+                   modeling_v2="require",
+                   skip_tokenizer_init=True)
+    args = TorchLlmArgs(**options)
+    assert args.parallel_config.world_size == 8 * count
+    with patch("tensorrt_llm.llmapi.llm.check_visible_gpus",
+               side_effect=AssertionError) as check_gpus:
+        with pytest.raises(ValueError,
+                           match=f"moe_replica_size={count} is unsupported"):
+            TorchLLM(**options)
+        check_gpus.assert_not_called()
+
+
+@pytest.mark.cpu_only
 def test_context_parallelism_mapping_keeps_cp_config():
     args = TorchLlmArgs(model="/tmp/dummy_model",
                         context_parallel_size=2,

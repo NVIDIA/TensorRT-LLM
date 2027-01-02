@@ -173,6 +173,13 @@ def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
         llm_cls = PyTorchLLM
 
     llm = llm_cls(**kwargs)
+    # The YAML overrides can change the rank count after CLI parsing.
+    parallel = llm.args.parallel_config
+    runtime_config.mapping.update(tp_size=parallel.tp_size,
+                                  pp_size=parallel.pp_size,
+                                  moe_ep_size=None if parallel.moe_ep_size == -1
+                                  else parallel.moe_ep_size,
+                                  world_size=parallel.world_size)
     return llm
 
 

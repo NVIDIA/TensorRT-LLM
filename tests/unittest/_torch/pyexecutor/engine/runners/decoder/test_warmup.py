@@ -542,6 +542,89 @@ def test_compiled_mxfp8_warmup_backend_selection(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["unavailable", "inconsistent", "mandatory", "unselected"])
+def test_replica_flashinfer_policy_disagreement(case):
+    methods = [Mock(backend="auto", tune_mxfp8_backends=True) for _ in range(2)]
+    auto = ("auto", True, True)
+    votes = [((auto, auto), True)] * 24
+    if case == "unavailable":
+        votes[-1] = ((auto, auto), False)
+    elif case == "inconsistent":
+        votes[-1] = ((auto, ("auto", True, False)), True)
+    elif case == "mandatory":
+        votes[-1] = ((auto, ("flashinfer", True, False)), True)
+    else:
+        # Keep the TP group consistent and one method enabled on every rank.
+        votes[-8:] = [((auto, ("flashinfer", False, False)), True)] * 8
+    dist = Mock()
+    dist.allgather.return_value = votes
+    if case in ("mandatory", "unselected"):
+        with pytest.raises(RuntimeError, match="Incompatible mandatory FlashInfer"):
+            warmup_module._replica_flashinfer_policy(dist, methods, methods, True)
+    else:
+        assert warmup_module._replica_flashinfer_policy(dist, methods, methods, True) == ([], False)
+        for method in methods:
+            method.disable_flashinfer_auto.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("repeat", [False, True])
+def test_replica_mandatory_flashinfer_warmup(monkeypatch, repeat):
+    from tensorrt_llm._torch.modules import linear
+
+    # This TP group uses auto. A different group makes the second pass mandatory.
+    method = MXFP8LinearMethod.__new__(MXFP8LinearMethod)
+    method.backend = "auto"
+    method._flashinfer_mxfp8 = Mock()
+    method.use_cutlass = True
+    method._native_autotuned = repeat
+    method._flashinfer_autotuned = repeat
+    dist = Mock()
+    fixed = ((("flashinfer", True, False),), True)
+    dist.allgather.side_effect = lambda local: [local] * 16 + [fixed] * 8
+    forward = Mock()
+    engine = decoder_warmup(
+        decoder_config(max_num_tokens=16, max_batch_size=16),
+        mapping=Mapping(world_size=24, tp_size=8, moe_replica_size=3),
+        model=SimpleNamespace(modules=lambda: [SimpleNamespace(quant_method=method)]),
+        agreement=SimpleNamespace(
+            dist=dist,
+            agree_flag=lambda flag: flag,
+            should_run_warmup_batch=Mock(side_effect=[True, repeat]),
+        ),
+        dummy_requests=SimpleNamespace(
+            create_warmup_request=Mock(return_value=object()),
+            release_batch_context=lambda batch, resources: contextlib.nullcontext(batch),
+        ),
+        graphs=SimpleNamespace(no_cuda_graph=contextlib.nullcontext, enabled=False),
+        forward_warmup=forward,
+    )
+    engine._release_megamoe_profiling_scratch = Mock()
+    if repeat:
+        engine._completed_autotuner_warmup_num_tokens = 16
+    monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.custom_ops.torch_custom_ops.IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE",
+        True,
+    )
+    monkeypatch.setattr(linear, "flashinfer_mxfp8_autotune", contextlib.nullcontext)
+    monkeypatch.setattr(warmup_module.AutoTuner, "get", Mock(return_value=Mock(profiling_cache={})))
+    monkeypatch.setattr(warmup_module, "autotune", lambda **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(warmup_module, "clear_memory_buffers", Mock())
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+    mode = AutotunerWarmupMode.GENERATION_ONLY
+    if repeat:
+        engine._run_autotuner_warmup(Mock(), mode)
+        assert forward.call_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="Mandatory FlashInfer"):
+            engine._run_autotuner_warmup(Mock(), mode)
+        forward.assert_called_once()
+    dist.allgather.assert_called_once_with(((("auto", True, True),), True))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("completed_num_tokens", "peers_skip", "expect_skip"),
     [

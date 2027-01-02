@@ -14569,7 +14569,9 @@ class PyExecutor:
                         any(progress for _, progress in votes))
                 votes = self.dist.pp_allgather(
                     vote) if self.dist.pp_size > 1 else [vote]
-            elif self.dist.pp_size > 1:
+            elif self.dist.pp_size > 1 or getattr(self.dist, "moe_replica_size",
+                                                  1) > 1:
+                # Each TP replica must retire the same requests before the next step.
                 votes = self.dist.allgather(vote)
             elif self.dist.cp_size > 1:
                 votes = self.dist.tp_cp_allgather(vote)

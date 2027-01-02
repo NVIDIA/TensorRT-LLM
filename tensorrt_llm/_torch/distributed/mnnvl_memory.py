@@ -272,6 +272,7 @@ class _MnnvlAllocationRecord:
     comm_signature: tuple[int, ...] = ()
     state: _MnnvlAllocationState = _MnnvlAllocationState.MAPPED
     pending_comm: Any = None
+    borrowed_tp: bool = False
 
 
 class MnnvlMemory:
@@ -395,6 +396,7 @@ class MnnvlMemory:
             mapping.moe_tp_size,
             mapping.moe_ep_size,
             mapping.moe_cluster_size,
+            mapping.moe_replica_size,
         )
 
     @classmethod
@@ -404,10 +406,9 @@ class MnnvlMemory:
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+CP+MOE_TP, ordering each group by TP rank."""
+        """Group ranks by replica, PP, CP and MoE TP, ordered by TP rank."""
         return (
-            (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
-            + mapping.moe_tp_rank,
+            mapping.tp_group_index * mapping.moe_tp_size + mapping.moe_tp_rank,
             mapping.tp_rank,
         )
 
@@ -423,6 +424,14 @@ class MnnvlMemory:
         as a shape check failing inside a kernel instead of being caught at its source.
         Rebuild the communicator whenever the layout changes.
         """
+        if cls is TpMnnvlMemory and mapping.moe_replica_size == 3 and not mpi_disabled():
+            # Only one TP group may need fabric. Never evict the ordinary
+            # session-wide Split cache on that subset, even during restore.
+            from .communicator import Distributed, MPIDist
+
+            dist = Distributed.get(mapping)
+            assert isinstance(dist, MPIDist)
+            return dist.tp_comm
         signature = cls.comm_layout_signature(mapping)
         if cls.comm is not None:
             if cls.comm_signature == signature:
@@ -727,20 +736,38 @@ class MnnvlMemory:
 
     @classmethod
     def open_mnnvl_memory(cls, mapping: Mapping, size: int):
-        # Ensure MnnvlMemory is initialized (for dev_id and allocation_granularity)
-        MnnvlMemory.initialize()
+        borrowed = cls is TpMnnvlMemory and mapping.moe_replica_size == 3 and not mpi_disabled()
+        comm = cls.get_comm(mapping) if borrowed else None
+        device_error = None
+        dev_id = None
+        try:
+            MnnvlMemory.initialize()
+            dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
+            if MnnvlMemory.dev_id is None:
+                MnnvlMemory.dev_id = dev_id
+            if dev_id != MnnvlMemory.dev_id:
+                raise RuntimeError(f"Different dev_id found {dev_id=} but {MnnvlMemory.dev_id=}")
+        except Exception as exc:
+            if not borrowed:
+                raise
+            device_error = exc
 
-        dev = _check_cu_result(cuda.cuCtxGetDevice())
-        dev_id = int(dev)
-        if MnnvlMemory.dev_id is None:
-            MnnvlMemory.dev_id = dev_id
-        assert dev_id == MnnvlMemory.dev_id, (
-            f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
-        )
-        comm = cls.get_comm(mapping)
+        if comm is not None:
+            reports = comm.allgather(
+                (mapping.rank, None if device_error is None else repr(device_error))
+            )
+            for rank, failure in reports:
+                if failure is not None:
+                    raise RuntimeError(
+                        f"MNNVL device check failed on rank {rank}: {failure}"
+                    ) from device_error
+            comm_membership = tuple(int(rank) for rank, _ in reports)
+        else:
+            comm = cls.get_comm(mapping)
+            comm_membership = tuple(int(rank) for rank in comm.allgather(mapping.rank))
+        assert dev_id is not None
         comm_rank = comm.Get_rank()
         comm_size = comm.Get_size()
-        comm_membership = tuple(int(rank) for rank in comm.allgather(mapping.rank))
         if len(comm_membership) != comm_size:
             raise RuntimeError(
                 "MNNVL communicator membership size does not match its rank count: "
@@ -749,22 +776,40 @@ class MnnvlMemory:
         all_rank_allocate_sizes = comm.allgather(size)
         assert len(all_rank_allocate_sizes) == comm_size
         assert all(x == size for x in all_rank_allocate_sizes), "Not all rank allocating same size."
-        granularity = cls.get_allocation_granularity(dev_id)
-        aligned_size = (size + granularity - 1) // granularity * granularity
-
         previous_address_state = (
             cls.current_start_address,
             cls.current_rank_stride,
             cls.current_mem_offset,
             cls.current_address_comm_size,
         )
-        reserved_new_address = not cls._address_window_fits(aligned_size, comm_size)
-        if reserved_new_address:
-            cls.new_mnnvl_memory_address(mapping, aligned_size)
-
-        assert cls._address_window_fits(aligned_size, comm_size)
-
+        reserved_new_address = False
         try:
+            reservation_error = None
+            aligned_size = None
+            try:
+                granularity = cls.get_allocation_granularity(dev_id)
+                aligned_size = (size + granularity - 1) // granularity * granularity
+                if not cls._address_window_fits(aligned_size, comm_size):
+                    cls.new_mnnvl_memory_address(mapping, aligned_size)
+                    reserved_new_address = True
+                assert cls._address_window_fits(aligned_size, comm_size)
+            except Exception as exc:
+                if not borrowed:
+                    raise
+                reservation_error = exc
+            if borrowed:
+                # No rank can begin handle export until every peer has a window.
+                reports = _checkpoint_allgather(
+                    comm,
+                    None if reservation_error is None else repr(reservation_error),
+                    operation="TP replica window reservation",
+                )
+                for rank, failure in enumerate(reports):
+                    if failure is not None:
+                        raise RuntimeError(
+                            f"MNNVL reservation failed on TP rank {rank}: {failure}"
+                        ) from reservation_error
+            assert aligned_size is not None
             mem_handles = cls._create_and_map_handles(
                 comm,
                 aligned_size,
@@ -796,6 +841,7 @@ class MnnvlMemory:
             comm_size=comm_size,
             comm_rank=comm_rank,
             comm_membership=comm_membership,
+            borrowed_tp=borrowed,
             comm_signature=cls.comm_layout_signature(mapping),
             aligned_size=aligned_size,
             mem_handles=mem_handles,
@@ -986,8 +1032,9 @@ class MnnvlMemory:
         # clears the cache signature so the next get_comm() splits again rather than
         # matching anything. The displaced communicator is dropped without Free(),
         # because MPI_Comm_free is collective and this path is per-allocation.
-        type(self).comm = record.comm
-        type(self).comm_signature = record.comm_signature or None
+        if not record.borrowed_tp:
+            type(self).comm = record.comm
+            type(self).comm_signature = record.comm_signature or None
         record.pending_comm = None
         record.state = _MnnvlAllocationState.MAPPED
 
@@ -1142,9 +1189,10 @@ class HelixCpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+TP, ordering each group by CP rank."""
+        """Group ranks by replica, PP and TP, ordered by CP rank."""
         return (
-            mapping.pp_rank * mapping.tp_size + mapping.tp_rank,
+            (mapping.moe_replica_rank * mapping.pp_size + mapping.pp_rank) * mapping.tp_size
+            + mapping.tp_rank,
             mapping.cp_rank,
         )
 
@@ -1162,11 +1210,8 @@ class TpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP+CP, ordering each group by TP rank."""
-        return (
-            mapping.pp_rank * mapping.cp_size + mapping.cp_rank,
-            mapping.tp_rank,
-        )
+        """Group ranks by replica, PP and CP, ordered by TP rank."""
+        return mapping.tp_group_index, mapping.tp_rank
 
 
 class EpMnnvlMemory(MnnvlMemory):
@@ -1182,8 +1227,8 @@ class EpMnnvlMemory(MnnvlMemory):
 
     @classmethod
     def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
-        """Group ranks by PP, CP, MoE TP and MoE cluster, ordering each group by EP rank."""
-        color = (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
+        """Keep EP groups within one replica, PP stage, CP rank, MoE TP rank and cluster."""
+        color = mapping.tp_group_index * mapping.moe_tp_size
         color = (color + mapping.moe_tp_rank) * mapping.moe_cluster_size + mapping.moe_cluster_rank
         return color, mapping.moe_ep_rank
 

@@ -108,6 +108,12 @@ void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bf
     uint8_t* swaPool, int64_t const* swaSlots, int32_t M, int64_t combinedStride, int64_t swaCapacity,
     int64_t swaPoolStride, int64_t swaSlotStride, float qEps, float kvEps, bool usePdl, cudaStream_t stream);
 
+//! Six-row TP8 projection and MNNVL mHC boundary. The TP workspace owns the three buffers.
+void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t const* scales, uint8_t const* residual,
+    float const* post, float const* comb, float const* pre, uint8_t const* norm, uint8_t* residualOut, uint8_t* out,
+    uint8_t* quant, uint8_t* sf, float const* globalScale, float* local, float* multicast, uint32_t* flags, float eps,
+    int rank, cudaStream_t stream);
+
 } // namespace kernels::mhc::sm103
 
 TRTLLM_NAMESPACE_END

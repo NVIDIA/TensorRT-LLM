@@ -107,6 +107,31 @@ def _dsa_metadata(attn_metadata: Any, legacy_dsa_type: type) -> Any:
     return attn_metadata if isinstance(attn_metadata, legacy_dsa_type) else None
 
 
+def _replica_flashinfer_policy(dist, methods, selected, available):
+    """Agree on pass entry across the session and on tactic keys within each TP group."""
+    local = tuple(
+        (method.backend, method in selected, method.tune_mxfp8_backends) for method in methods
+    )
+    votes = dist.allgather((local, available))
+    required = any(backend == "flashinfer" for group, _ in votes for backend, _, _ in group)
+    ready = all(
+        supported
+        and any(enabled for _, enabled, _ in group)
+        and all(enabled for backend, enabled, _ in group if backend == "flashinfer")
+        for group, supported in votes
+    )
+    # Fixed and automatic methods can coexist in different replicas. A TP
+    # group must profile the same methods and merge the same tactic keys.
+    consistent = all(votes[i][0] == votes[i - i % 8][0] for i in range(len(votes)))
+    if not ready or not consistent:
+        if required:
+            raise RuntimeError("Incompatible mandatory FlashInfer MXFP8 settings across replicas")
+        for method in methods:
+            method.disable_flashinfer_auto()
+        return [], False
+    return selected, required
+
+
 class WarmupAgreement:
     """Keeps every rank of a warmup forward on the same shapes and phases."""
 
@@ -1568,7 +1593,15 @@ class DecoderWarmup:
 
         # Every TP and PP rank must make the same backend decision before any
         # rank returns or enters a tuning forward with model collectives.
-        if self.mapping.tp_size > 1 or self.mapping.has_pp():
+        replica_required = False
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            flashinfer_mxfp8_methods, replica_required = _replica_flashinfer_policy(
+                self.dist,
+                mxfp8_methods,
+                flashinfer_mxfp8_methods,
+                IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
+            )
+        elif self.mapping.tp_size > 1 or self.mapping.has_pp():
             local_flashinfer_enabled = int(bool(flashinfer_mxfp8_methods))
             all_flashinfer_enabled = [local_flashinfer_enabled]
             if self.mapping.tp_size > 1:
@@ -1752,6 +1785,8 @@ class DecoderWarmup:
             ran_flashinfer_forward = run_autotuner_pass(
                 flashinfer_mxfp8_autotune(), synchronize_trtllm_cache=False
             )
+        if replica_required and not ran_flashinfer_forward:
+            raise RuntimeError("Mandatory FlashInfer MXFP8 warmup could not run on replicas")
         # The model's declared hooks (the all-off default when it declares none): the warmup passes also run on
         # engines built without the runner's constructor.
         if runtime_hooks_of(self.model).merge_tuned_tactics_across_ranks:

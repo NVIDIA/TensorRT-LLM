@@ -42,6 +42,207 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("availability", ["all", "none", "mixed", "error", "penalty", "rejection"])
+def test_replica_vocab_sampler_agreement(monkeypatch, availability):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+    from tensorrt_llm._torch.speculative.sharded_sampling import VocabShardedSampler
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+    worker._vocab_sharded_sampler = None
+    worker.spec_config = SimpleNamespace(
+        enable_penalty=availability == "penalty", use_rejection_sampling=availability == "rejection"
+    )
+    capture = Mock(return_value=False)
+    monkeypatch.setattr(worker, "_can_capture_fused_target_gumbel", capture)
+    head = Mock(
+        spec=LMHead,
+        mapping=worker.mapping,
+        tp_mode=TensorParallelMode.COLUMN,
+        gather_output=True,
+        tp_size=8,
+        out_features=128,
+        num_embeddings=1024,
+    )
+    sampler = None if availability == "none" else sentinel.sampler
+    create = Mock(return_value=sampler)
+    monkeypatch.setattr(VocabShardedSampler, "create", create)
+    choices = [sampler is not None] * 24
+    if availability == "mixed":
+        choices[8] = False
+    dist = Mock()
+    dist.allgather.side_effect = [[None] * 24, choices]
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: dist))
+    if availability in ("penalty", "rejection"):
+        worker.prepare_vocab_sharded_sampling(head)
+        create.assert_not_called()
+        dist.allgather.assert_not_called()
+        capture.assert_called_once_with(head)
+        assert worker._vocab_sharded_sampler is None
+        assert not worker.samples_from_vocab_shards
+        return
+    if availability == "error":
+        create.side_effect = ValueError("allocation failed")
+        dist.allgather.side_effect = lambda status: [None] * 19 + [status] + [None] * 4
+        with pytest.raises(RuntimeError, match="Replica vocabulary sampler failed on rank 19"):
+            worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is None
+        dist.allgather.assert_called_once_with("ValueError: allocation failed")
+        return
+    if availability == "mixed":
+        with pytest.raises(RuntimeError, match="Inconsistent DSpark sampler"):
+            worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is None
+    else:
+        worker.prepare_vocab_sharded_sampling(head)
+        assert worker._vocab_sharded_sampler is sampler
+    assert dist.allgather.call_args_list == [call(None), call(sampler is not None)]
+
+
+@pytest.mark.cpu_only
+def test_replica_nonfinite_flags_include_other_tp_groups(monkeypatch):
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.speculative.interface import _flag_nonfinite_rows
+    from tensorrt_llm.mapping import Mapping
+
+    mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+
+    def gather_tp(flags, mapping, dim):
+        assert dim == 0
+        votes = flags.repeat(mapping.tp_size, 1)
+        votes[0, 1] = True
+        return votes.flatten()
+
+    def gather_replicas(flags, sizes, ranks):
+        assert ranks == [3, 11, 19] and sizes is None
+        assert flags.flatten().tolist() == [True, True, False, False]
+        votes = flags.repeat(3, 1)
+        votes[2] = True
+        return votes
+
+    monkeypatch.setattr(ops, "allgather", gather_tp)
+    monkeypatch.setattr(torch.ops.trtllm, "allgather", gather_replicas)
+    rows = torch.tensor([[torch.nan], [0.0], [1.0], [2.0]])
+    assert _flag_nonfinite_rows(rows, mapping).tolist() == [True, True, True, False]
+
+
+@pytest.mark.cpu_only
+def test_replica_forward_synchronizes_before_advancing(monkeypatch):
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+    worker.spec_config = SimpleNamespace(max_draft_len=5)
+    worker._output_verify_lens = None
+    worker._lazy_init = Mock()
+    worker._execute_guided_decoder_if_present = Mock()
+    worker._all_rank_draft_tokens = Mock(return_value=None)
+    worker._can_reuse_draft_tokens = Mock(return_value=True)
+    worker._join_prep_fork = Mock()
+    worker._rollback_guided_decoder_after_verify = Mock()
+    worker.write_context_onehot_draft_probs = Mock()
+    attn = SimpleNamespace(num_contexts=0, num_seqs=1)
+    meta = SimpleNamespace(
+        runtime_draft_len=5,
+        verify_lens=None,
+        enable_penalty=False,
+        batch_indices_cuda=torch.arange(1),
+        get_hidden_states=lambda n: torch.zeros(n, 1),
+    )
+    tokens = torch.arange(6, dtype=torch.int32).view(1, 6)
+    length = torch.ones(1, dtype=torch.int32)
+    proposals = tokens[:, 1:] + 10
+    worker._fused_accept = Mock(return_value=(tokens, length, sentinel.local_state))
+    worker._draft_gen_block_batched = Mock(return_value=proposals)
+    worker._prepare_next_new_tokens = lambda ids, draft, *args: torch.cat((ids[:, 1:2], draft), 1)
+
+    def gather(values, sizes, ranks):
+        return [torch.cat((x + 1, x, x)) for x in values]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather)
+    ids = torch.arange(6)
+    out = worker._forward_impl(ids, ids, None, torch.zeros(6, 20), attn, meta, None)
+    assert worker._fused_accept.call_args.kwargs["prepare"] is None
+    call_args = worker._draft_gen_block_batched.call_args
+    assert call_args.kwargs["prepared"] is None and not call_args.kwargs["next_tokens"]
+    assert torch.equal(call_args.args[3], tokens + 1)
+    assert torch.equal(call_args.args[4], length + 1)
+    assert torch.equal(out["next_new_tokens"][:, 1:], proposals + 1)
+
+    meta.runtime_draft_len = 0
+    worker.skip_drafting = Mock(
+        return_value=dict(
+            new_tokens=tokens[:, :1],
+            new_tokens_lens=length,
+            next_draft_tokens=tokens[:, :0],
+            next_new_tokens=tokens[:, :1],
+        )
+    )
+    worker._follow_target_step = Mock()
+    out = worker._forward_impl(ids[:1], ids[:1], None, torch.zeros(1, 20), attn, meta, None)
+    assert torch.equal(out["next_new_tokens"], tokens[:, :1] + 1)
+    assert torch.equal(worker._follow_target_step.call_args.args[3], out["next_new_tokens"])
+
+
+@pytest.mark.cpu_only
+def test_replica_decisions_use_the_same_draft_and_accepted_length(monkeypatch):
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+
+    def gather(values, sizes, ranks):
+        assert sizes is None and ranks == [3, 11, 19]
+        return [torch.cat((value + 2, value + 1, value)) for value in values]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather)
+    tokens = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    lengths = torch.tensor([1, 1], dtype=torch.int32)
+    from tensorrt_llm._torch.speculative.interface import logit_edits, penalty_ops
+
+    metadata = SimpleNamespace(
+        enable_penalty=True, batch_slot_ids=torch.arange(2), logit_edit_state=object()
+    )
+    recorded = []
+
+    def record(state, slots, accepted, counts):
+        recorded.append((accepted.clone(), counts.clone()))
+
+    monkeypatch.setattr(penalty_ops, "update_penalty_counts", record)
+    monkeypatch.setattr(logit_edits, "advance_tails", record)
+    accepted, counts = worker._commit_accepted_tokens((tokens, lengths), 2, metadata)
+    assert len(recorded) == 2
+    for history, committed in recorded:
+        assert torch.equal(history, tokens + 2)
+        assert torch.equal(committed, lengths + 2)
+    (draft,) = worker._replica_decisions(tokens[:, 1:])
+    assert torch.equal(accepted, tokens + 2)
+    assert torch.equal(counts, lengths + 2)
+    assert torch.equal(draft, accepted[:, 1:])
+
+    # Without drafts, each rank commits one token and must also return it as the next input.
+    def gather_one(values, sizes, ranks):
+        token, count = values
+        return [torch.cat((token + 2, token + 1, token)), count.repeat(3)]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather_one)
+    worker._execute_guided_decoder_if_present = lambda logits: None
+    worker._edit_target_logits = lambda logits, *args: logits
+    worker._sample_tokens_for_batch = lambda logits, *args: tokens[:, 0]
+    attn = SimpleNamespace(num_contexts=0, num_seqs=2, kv_cache_manager=None)
+    out = worker.skip_drafting(None, None, None, torch.zeros(2, 32), attn, metadata, None)
+    assert torch.equal(out["new_tokens"], tokens[:, :1] + 2)
+    assert torch.equal(out["next_new_tokens"], out["new_tokens"])
+    assert len(recorded) == 4
+    for history, committed in recorded[2:]:
+        assert torch.equal(history, out["new_tokens"])
+        assert torch.equal(committed, lengths)
+
+
 @pytest.mark.parametrize("layer_ids", [None, []])
 def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
     spec = SimpleNamespace(

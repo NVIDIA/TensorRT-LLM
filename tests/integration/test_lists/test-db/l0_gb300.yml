@@ -66,6 +66,8 @@ l0_gb300:
   - unittest/_torch/modules/test_engram_decode_hash.py
   - unittest/_torch/modules/test_engram_history_uploads.py
   - unittest/_torch/modules/test_engram_replay.py
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mhc_replica_watchdog_ptx
+  - unittest/_torch/modules/test_mhc.py::test_sm103_dkg_obar_rejects_invalid_workspace
   - unittest/_torch/modules/test_mhc.py::test_fused_hc_lagged_matches_eager_composition
   - unittest/_torch/modules/test_mhc.py::test_hi768_sinkhorn_capture_isolation
   - unittest/_torch/modules/test_mhc.py::test_single_pass_boundary_side_stream_sinkhorn_cuda_graph
@@ -78,6 +80,7 @@ l0_gb300:
   - unittest/_torch/attention/sparse/csa2/test_kernel.py::test_native_fp8_staging_exact_bytes
   - unittest/_torch/attention/sparse/csa2/test_indexer.py::test_native_paged_owner_indexer_and_graph
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_native_chunked_compression
+  - unittest/_torch/attention/sparse/csa2/test_module.py::test_deferred_ob_projection
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_prefix_reuse_preserves_combined_records
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_partial_page_copy_on_write_and_state
   # PrimTS generation: NVFP4 MAIN read in the kernel, staging-group reuse of MAIN compaction and bank.

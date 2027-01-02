@@ -66,12 +66,16 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Default(
         return step_hooks(getattr(self, "spec_config", None))
 
     def __init__(self, model_config: ModelConfig):
-        refused = default_refused(model_config)
-        if refused:
-            raise NoTarget(
-                f"the deepseek_v41 default target does not implement: {'; '.join(refused)}"
-            )
-        require_peer_memory(model_config)
+        from tensorrt_llm._torch.distributed.communicator import replica_setup
+
+        with replica_setup(model_config.mapping, "target"):
+            refused = default_refused(model_config)
+            if refused:
+                raise NoTarget(
+                    f"the deepseek_v41 default target does not implement: {'; '.join(refused)}"
+                )
+        with replica_setup(model_config.mapping, "placement"):
+            require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         core = _path(model_config.mapping)
         cfg = model_config.pretrained_config

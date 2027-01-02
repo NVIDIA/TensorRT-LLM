@@ -4917,3 +4917,12 @@ def test_supervised_worker_exit_and_live_lanes_teardown(session, monkeypatch):
     for lane in worker2.frontend_result_queues:
         lane.close()
     worker_bridge.reset_worker_wire_state()
+
+
+def test_replicas_need_supervised_startup_timeout(session):
+    controller = EngineController(mpi_session=session)
+    session.submit = Mock()
+    with pytest.raises(ValueError, match="startup_timeout_s"):
+        controller.start(llm_args=Mock(moe_replica_size=3))
+    session.submit.assert_not_called()
+    assert not Path(controller.config.ipc_dir).exists()

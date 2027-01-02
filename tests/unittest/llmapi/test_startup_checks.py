@@ -87,6 +87,14 @@ def test_too_few_gpus_for_local_ranks(fake_gpus):
     assert classify_startup_error(e.value).category == "resource"
 
 
+def test_too_few_gpus_for_replicated_tp8(fake_gpus) -> None:
+    fake_gpus(count=2)
+    config = _ParallelConfig(tp_size=8, gpus_per_node=4, moe_replica_size=3)
+    with pytest.raises(ResourceError, match="4 are required on this node") as error:
+        startup_checks.check_visible_gpus(config, all_ranks_local=False)
+    assert "moe_replica_size = 8 x 1 x 1 x 3 = 24 ranks over 6 node(s)" in str(error.value)
+
+
 def test_too_few_gpus_for_this_nodes_share(fake_gpus):
     fake_gpus(count=2)
 

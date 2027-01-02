@@ -6,11 +6,50 @@
 import os
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from contextvars import ContextVar
+from typing import Callable, Iterator
 
 from tensorrt_llm._startup_errors import mark_startup_stage
 from tensorrt_llm._startup_events import publish_phase_completion
 from tensorrt_llm.logger import logger
+
+# A private pool may be owned by LLM rather than its proxy. Keep both
+# callbacks local to initialization, never pickle them into the model args.
+MULTICAST_STATUS = b"replica-multicast"
+multicast_notifier: ContextVar[Callable | None] = ContextVar("multicast_notifier", default=None)
+startup_owner: ContextVar[tuple[object, Callable] | None] = ContextVar(
+    "startup_owner", default=None
+)
+
+
+def replica_ack(status: tuple) -> tuple[str, bytes]:
+    """Match a worker reply to its startup phase, including errors before admission."""
+    signal = status[0]
+    return ("ACK", signal if isinstance(signal, bytes) else b"ERROR")
+
+
+def notify_replica_proxy(queue, status: tuple) -> bool:
+    """Wait for a matching acknowledgment before each startup step except END."""
+    if status[0] == MULTICAST_STATUS and not status[1]:
+        import zmq
+
+        # All ranks have left the last agreement. A missing END must not
+        # independently fail the leader. READY or the owner timeout settles startup.
+        try:
+            queue.put_nowait(status)
+        except (zmq.ZMQError, OSError, RuntimeError) as exc:
+            logger.warning(f"Could not report multicast completion: {exc}")
+        return True
+    expected = replica_ack(status)
+    delivered, _ = queue.notify_with_retry_reply(status, match=lambda reply: reply == expected)
+    return delivered
+
+
+def notify_multicast(active: bool) -> None:
+    """Rank zero arms the proxy before admission releases the other ranks."""
+    notify = multicast_notifier.get()
+    if notify is not None and not notify((MULTICAST_STATUS, active)):
+        raise RuntimeError("Could not report replica multicast state to the proxy")
 
 
 class _StartupTimer:

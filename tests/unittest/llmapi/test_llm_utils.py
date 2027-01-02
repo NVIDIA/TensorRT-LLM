@@ -80,6 +80,70 @@ def test_cached_model_loader_returns_model_dir(tmp_path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case", ["embedded", "standalone", "ancestral", "metadata_only"])
+def test_moe_replica_hub_draft_checked_after_download(monkeypatch, tmp_path,
+                                                      case):
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.flashinfer_utils.IS_FLASHINFER_AVAILABLE", True)
+    repo = "example/replica-draft"
+    draft = tmp_path / "draft"
+    draft.mkdir()
+    key = "model.layers.0.weight" if case == "standalone" else "mtp.0.weight"
+    (draft / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {
+            key: "model.safetensors"
+        }}))
+    download = MagicMock(return_value=draft)
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
+                        download)
+    monkeypatch.setattr(llm_module, "mpi_disabled", lambda: False)
+    # Use the real constructor and loader without creating an MPI pool.
+    if case == "metadata_only":
+        monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:8000")
+    else:
+        monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+        monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "attached")
+
+    class Loaded(Exception):
+        pass
+
+    def stop_after_loading(llm):
+        assert llm.args.speculative_config.draft_is_embedded_in_target
+        raise Loaded
+
+    monkeypatch.setattr(_TorchLLM, "_try_load_tokenizer", stop_after_loading)
+    spec = DSparkDecodingConfig(
+        max_draft_len=5,
+        speculative_model=repo,
+        use_rejection_sampling=case == "ancestral",
+        use_ancestral_draft_sampling=case == "ancestral")
+    errors = {
+        "standalone": "embedded DSpark",
+        "ancestral": "ancestral draft sampling",
+        "metadata_only": "resolved local DSpark",
+    }
+    with pytest.raises(Loaded if case == "embedded" else ValueError,
+                       match=errors.get(case)):
+        llm_module.LLM(model=str(tmp_path),
+                       gpus_per_node=4,
+                       tensor_parallel_size=8,
+                       moe_expert_parallel_size=1,
+                       moe_replica_size=3,
+                       modeling_v2="off",
+                       disable_mm_encoder=True,
+                       skip_tokenizer_init=True,
+                       speculative_config=spec)
+    if case in ("ancestral", "metadata_only"):
+        download.assert_not_called()
+    else:
+        download.assert_called_once_with(repo, None)
+
+
+@pytest.mark.cpu_only
 def test_attached_model_loader_resolves_hub_on_nonzero_device(
         monkeypatch, tmp_path):
     args = TorchLlmArgs(model="example/model", gpus_per_node=1)
@@ -139,6 +203,71 @@ def test_download_hf_model_keeps_whole_repo_download(monkeypatch, tmp_path):
     assert snapshot.call_args.args == ("owner/repo", )
     assert snapshot.call_args.kwargs["ignore_patterns"] == ["original/**/*"]
     assert "allow_patterns" not in snapshot.call_args.kwargs
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["off", "require"])
+@pytest.mark.parametrize("client", ["classic", "supervised", "remote", "owner"])
+@pytest.mark.parametrize("gpus", [None, 4])
+def test_replica_frontend_does_not_create_engine_mesh(monkeypatch, tmp_path,
+                                                      mode, client, gpus):
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.flashinfer_utils.IS_FLASHINFER_AVAILABLE", True)
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setattr(llm_module, "mpi_disabled", lambda: True)
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setattr(llm_module, "external_mpi_comm_available",
+                        lambda size: False)
+    monkeypatch.setattr(llm_module, "create_input_processor",
+                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+    for method in ("_try_load_hf_model_config", "_try_load_generation_config",
+                   "_try_load_generation_config_explicit_values"):
+        monkeypatch.setattr(_TorchLLM, method, lambda self: None)
+    extra = {}
+    if client == "classic":
+        monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", "attached")
+    elif client == "supervised":
+        extra["_supervised_attach_info"] = {"address": "test"}
+    elif client == "remote":
+        monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:8000")
+    if gpus is not None:
+        extra["gpus_per_node"] = gpus
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {
+            "mtp.0.weight": "model.safetensors"
+        }}))
+    download = MagicMock(return_value=tmp_path)
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm_utils.download_hf_model",
+                        download)
+
+    class ProxyCreated(Exception):
+        pass
+
+    create = MagicMock(side_effect=ProxyCreated)
+    monkeypatch.setattr(llm_module.GenerationExecutor, "create", create)
+    hub = client in ("classic", "supervised") and gpus is None
+    spec = DSparkDecodingConfig(
+        max_draft_len=5,
+        speculative_model="example/draft" if hub else str(tmp_path))
+    with pytest.raises(ValueError if client == "owner" else ProxyCreated,
+                       match="requires MPI" if client == "owner" else None):
+        _TorchLLM(model=str(tmp_path),
+                  tensor_parallel_size=8,
+                  moe_replica_size=3,
+                  modeling_v2=mode,
+                  disable_mm_encoder=True,
+                  skip_tokenizer_init=True,
+                  speculative_config=spec,
+                  **extra)
+    if client == "owner":
+        create.assert_not_called()
+    else:
+        assert create.call_args.kwargs["model_world_size"] == 24
+        assert create.call_args.kwargs["mpi_session"] is None
+    assert download.call_count == int(hub)
 
 
 @pytest.mark.cpu_only

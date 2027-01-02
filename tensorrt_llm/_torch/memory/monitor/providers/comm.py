@@ -38,7 +38,36 @@ from ..schema import Basis, Category, Entry, Placement, Source
 from .components import ComponentProvider
 from .native import optional_trtllm_op
 
-__all__ = ["IpcMemoryProvider", "McastAllReduceProvider", "NcclWindowProvider", "SymmMemProvider"]
+__all__ = [
+    "ReplicaMulticastProvider",
+    "IpcMemoryProvider",
+    "McastAllReduceProvider",
+    "NcclWindowProvider",
+    "SymmMemProvider",
+]
+
+
+class ReplicaMulticastProvider(ComponentProvider[torch.Tensor]):
+    """Count the local allocation once. The multicast view aliases it."""
+
+    name = "comm.replica_multicast"
+    category = Category.COMM_NVLS
+
+    def collect(self) -> list[Entry]:
+        sizes = {view.data_ptr(): view.nbytes for view in self.members()}
+        if not sizes:
+            return []
+        return [
+            Entry(
+                category=self.category,
+                size_bytes=sum(sizes.values()),
+                source=Source.COMPONENT,
+                placement=Placement.NON_TORCH,
+                basis=Basis.REQUESTED,
+                owner="ReplicaLamportWorkspace",
+                note="Local multicast storage excluding allocator rounding",
+            )
+        ]
 
 
 class SymmMemProvider(ComponentProvider[object]):

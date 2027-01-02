@@ -553,6 +553,57 @@ void mhcMxfp8QuantizeV256Sm103Op(torch::Tensor x, torch::Tensor quantOut, torch:
         x.stride(0), usePdl, stream);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> mhcDkgObarSm103Op(torch::Tensor const& latent,
+    torch::Tensor const& weight, torch::Tensor const& scales, torch::Tensor const& residual, torch::Tensor const& post,
+    torch::Tensor const& comb, torch::Tensor const& pre, torch::Tensor const& norm, torch::Tensor const& globalScale,
+    torch::Tensor const& local, torch::Tensor const& multicast, torch::Tensor const& flags, double eps, int64_t rank)
+{
+    TORCH_CHECK(latent.is_cuda() && rank >= 0 && rank < 8, "mhc_dkg_obar_sm103 requires CUDA and a TP8 rank");
+    c10::cuda::CUDAGuard const guard(latent.device());
+    TORCH_CHECK(sm103::isSupported(), "mhc_dkg_obar_sm103 requires SM103");
+    auto const check = [&](torch::Tensor const& input, at::ScalarType type, at::IntArrayRef shape, uintptr_t alignment)
+    {
+        TORCH_CHECK(input.device() == latent.device() && input.is_contiguous() && input.scalar_type() == type
+                && input.sizes() == shape && reinterpret_cast<uintptr_t>(input.data_ptr()) % alignment == 0,
+            "mhc_dkg_obar_sm103 expected a contiguous ", type, " tensor of shape ", shape, " with ", alignment,
+            "-byte alignment on ", latent.device(), ", got ", input.sizes());
+    };
+    check(latent, at::kBFloat16, {6, 1024}, 32);
+    check(weight, at::kFloat8_e4m3fn, {5120, 1024}, 16);
+    check(scales, at::kByte, {5120, 32}, 16);
+    check(residual, at::kBFloat16, {6, 4, 5120}, 16);
+    check(post, at::kFloat, {6, 4}, 16);
+    check(comb, at::kFloat, {6, 4, 4}, 16);
+    check(pre, at::kFloat, {6, 4}, 16);
+    check(norm, at::kBFloat16, {5120}, 16);
+    check(globalScale, at::kFloat, {1}, 4);
+    // Each of the three stages holds one BF16 contribution per TP rank.
+    constexpr int64_t kMinElements = 3 * 8 * 6 * 5120 / 2;
+    check(local, at::kFloat, {local.numel()}, 16);
+    check(multicast, at::kFloat, {local.numel()}, 16);
+    check(flags, at::kUInt32, {9}, 4);
+    TORCH_CHECK(local.numel() >= kMinElements && local.data_ptr() != multicast.data_ptr(),
+        "mhc_dkg_obar_sm103 expected separate unicast and multicast mappings for three TP8 stages");
+    auto residualOut = torch::empty_like(residual);
+    auto out = torch::empty({6, 5120}, latent.options());
+    auto quant = torch::empty({6, 2560}, latent.options().dtype(at::kByte));
+    auto sf = torch::empty({6 * 320}, quant.options());
+    sm103::launchDkgObarSm103(static_cast<uint8_t const*>(latent.data_ptr()),
+        static_cast<uint8_t const*>(weight.data_ptr()), scales.data_ptr<uint8_t>(),
+        static_cast<uint8_t const*>(residual.data_ptr()), post.data_ptr<float>(), comb.data_ptr<float>(),
+        pre.data_ptr<float>(), static_cast<uint8_t const*>(norm.data_ptr()),
+        static_cast<uint8_t*>(residualOut.data_ptr()), static_cast<uint8_t*>(out.data_ptr()), quant.data_ptr<uint8_t>(),
+        sf.data_ptr<uint8_t>(), globalScale.data_ptr<float>(), local.data_ptr<float>(), multicast.data_ptr<float>(),
+        flags.data_ptr<uint32_t>(), static_cast<float>(eps), static_cast<int>(rank), at::cuda::getCurrentCUDAStream());
+    return {residualOut, out, quant, sf};
+}
+
+void rejectDkgFunctionalization(c10::OperatorHandle const&, torch::jit::Stack*)
+{
+    TORCH_CHECK(false,
+        "mhc_dkg_obar_sm103 does not support functionalization because cloning the workspace loses its multicast "
+        "mapping");
+}
 } // anonymous namespace
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
@@ -608,6 +659,11 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def("low_m_router_sm103(Tensor x, Tensor weight) -> Tensor");
     m.def("mhc_sm103_supported() -> bool");
     m.def(
+        "mhc_dkg_obar_sm103(Tensor latent, Tensor weight, Tensor scales, Tensor residual, Tensor post, "
+        "Tensor comb, Tensor pre, Tensor norm, Tensor global_scale, Tensor(a!) local, "
+        "Tensor(b!) multicast, Tensor(c!) flags, float eps, int rank) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
+    m.def(
         "mhc_coef_sm103("
         "Tensor residual, Tensor weight, Tensor scale, Tensor base, "
         "Tensor(a!) pre_out, Tensor(b!) post_out, Tensor(c!) comb_out, "
@@ -638,6 +694,11 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor x, Tensor(a!) quant_out, Tensor(b!) scale_out, bool use_pdl=True) -> ()");
 }
 
+TORCH_LIBRARY_IMPL(trtllm, Functionalize, m)
+{
+    m.impl("mhc_dkg_obar_sm103", torch::CppFunction::makeFromBoxedFunction<&rejectDkgFunctionalization>());
+}
+
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
     m.impl("mhc_big_fuse", &mhcBigFuseOp);
@@ -650,6 +711,7 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("mhc_post_collapse_norm_sm103", &mhcPostCollapseNormSm103Op);
     m.impl("mhc_rms_norm_mxfp8_1280_sm103", &mhcRmsNormMxfp81280Sm103Op);
     m.impl("mhc_fused_qnorm_mxfp8_swa_scatter_sm103", &mhcFusedQNormMxfp8SwaScatterSm103Op);
+    m.impl("mhc_dkg_obar_sm103", &mhcDkgObarSm103Op);
     m.impl("mhc_mxfp8_quantize_v256_sm103", &mhcMxfp8QuantizeV256Sm103Op);
 }
 

@@ -156,6 +156,11 @@ class EngineController:
         )
         config = self.config
         try:
+            if (
+                getattr(worker_kwargs.get("llm_args"), "moe_replica_size", 1) == 3
+                and deadline is None
+            ):
+                raise ValueError("Supervised MoE replicas require startup_timeout_s")
             with closing(
                 IpcQueue(is_server=True, socket_type=zmq.ROUTER, name="engine_init_status")
             ) as status:

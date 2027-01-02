@@ -183,7 +183,7 @@ _ROLE_RE = re.compile(r"/(mpi-rank=(\d+)|mpi-coordinator),world=(\d+),nodes=(\d+
 
 
 def functional_topology(stage: str) -> tuple[int, int] | None:
-    """Return the expected topology for the twelve functional multi-node shards."""
+    """Return the expected topology for functional multi-node shards."""
     if re.fullmatch(r"GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])", stage):
         return 8, 2
     match = re.fullmatch(
@@ -192,6 +192,8 @@ def functional_topology(stage: str) -> tuple[int, int] | None:
     )
     if match:
         return (16, 4) if match[1].startswith("16_") else (8, 2)
+    if stage == "GB300-24_GPUs-6_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-1":
+        return 24, 6
     if stage == "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1":
         return 2, 2
     return None

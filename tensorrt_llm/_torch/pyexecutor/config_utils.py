@@ -15,7 +15,8 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
-                                          SparseAttentionConfig,
+                                          DSparkDecodingConfig,
+                                          SparseAttentionConfig, _ModelWrapper,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
 from tensorrt_llm.logger import logger
@@ -34,6 +35,67 @@ class _NamedLayerType(Protocol):
 
 
 _LayerType = Union[str, _NamedLayerType]
+
+
+def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
+                                *,
+                                allow_unresolved_hub: bool = False,
+                                attached_frontend: bool = False) -> None:
+    """Only defer draft validation if CachedModelLoader will download and check it."""
+    replicas = llm_args.moe_replica_size
+    if replicas == 1:
+        return
+    from ._util import is_disagg_enabled
+    if is_disagg_enabled(llm_args.cache_transceiver_config):
+        raise ValueError("Disaggregated serving requires moe_replica_size=1")
+    if replicas != 3:
+        raise ValueError(
+            f"moe_replica_size={replicas} is unsupported by the PyTorch backend. "
+            "Use 1 for a single group or 3 for DeepSeek-V4.1 Flash on SM103.")
+    if (llm_args.tensor_parallel_size != 8
+            or llm_args.pipeline_parallel_size != 1
+            or llm_args.context_parallel_size != 1
+            or llm_args.enable_attention_dp or
+        (not attached_frontend and llm_args.orchestrator_type is not None)
+            or llm_args.moe_expert_parallel_size not in (-1, 1)
+            or llm_args.moe_cluster_parallel_size not in (-1, 1)
+            or llm_args.moe_tensor_parallel_size not in (-1, 8)):
+        raise ValueError(
+            "moe_replica_size=3 requires MPI, TP8, MoE EP1, one MoE cluster, PP1, CP1 and attention TP"
+        )
+    if llm_args.guided_decoding_rank_split:
+        raise ValueError(
+            "moe_replica_size=3 requires guided_decoding_rank_split=False "
+            "because rank-split guidance needs a single TP group")
+    if llm_args.modeling_v2 not in ("off", "require") or (
+            llm_args.modeling_v2 == "off" and not llm_args.disable_mm_encoder):
+        raise ValueError("moe_replica_size=3 requires modeling_v2='require' or "
+                         "modeling_v2='off' with disable_mm_encoder=True")
+    if (not attached_frontend and llm_args.modeling_v2 == "off"
+            and llm_args.gpus_per_node is not None
+            and llm_args.gpus_per_node >= llm_args.parallel_config.world_size):
+        raise ValueError(
+            "moe_replica_size=3 with modeling_v2='off' requires multiple nodes for MNNVL"
+        )
+    spec = llm_args.speculative_config
+    if not isinstance(spec, DSparkDecodingConfig) or spec.max_draft_len != 5:
+        raise ValueError(
+            "moe_replica_size=3 requires DSpark with five draft tokens")
+    # Replica-local readiness can select different verification widths before RSAR.
+    if spec.enable_confidence_scheduling:
+        raise ValueError(
+            "moe_replica_size=3 requires enable_confidence_scheduling=False")
+    if spec.use_ancestral_draft_sampling:
+        raise ValueError(
+            "Embedded DSpark drafts do not support ancestral draft sampling")
+    if spec.speculative_model and _ModelWrapper(
+            spec.speculative_model).is_hub_model:
+        if allow_unresolved_hub:
+            return
+        raise ValueError(
+            "moe_replica_size=3 requires a resolved local DSpark checkpoint")
+    if not spec.draft_is_embedded_in_target:
+        raise ValueError("moe_replica_size=3 requires an embedded DSpark draft")
 
 
 def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:
