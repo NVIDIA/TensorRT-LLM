@@ -29,6 +29,12 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_qwen3-235b-fp4_8k1k_con1024_ctx1_tp1_gen1_dep8_eplb0_mtp0_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_qwen3-235b-fp4_8k1k_con1_ctx1_tp1_gen1_tep4_eplb0_mtp0_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_qwen3-235b-fp4_8k1k_con64_ctx1_tp1_gen1_tep4_eplb0_mtp0_ccb-NIXL]
+  # GB200 DeepSeek-V4.1-Flash FP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-v41-flash-fp4_8k1k_con64_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-v41-flash-fp4_8k1k_con512_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
+  # GB200 GLM-5.3-Flash FP8
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_glm-5.3-flash-fp8_8k1k_con16_ctx1_tep4_gen1_tep4_eplb0_mtp3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_glm-5.3-flash-fp8_8k1k_con128_ctx1_tep4_gen1_tep4_eplb0_mtp3_ccb-NIXL]
 
 # ===== GB300-OCI =====
 - condition:
@@ -76,8 +82,21 @@ llm_perf_multinode:
   # GB300 GLM-5.3-Flash FP8 single-node (hardware.single_node: true, #23139):
   # one-node TEP2 context + DEP2 generation, MTP3 on both workers
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con256_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
   # GB300 GLM-5.3-Flash FP8 single-node stress
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_stress-glm-5.3-flash-fp8_8k1k_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
+  # GB300 DeepSeek-V4.1-Flash FP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_deepseek-v41-flash-fp4_8k1k_con64_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_deepseek-v41-flash-fp4_8k1k_con512_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
+  # GB300 Qwen4-35B-A3B NVFP4 single-node
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_qwen4-35b-a3b-nvfp4_8k1k_con16_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_qwen4-35b-a3b-nvfp4_8k1k_con128_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL]
+  # GB300 Mistral Large 4 NVFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_mistral-large-4-nvfp4_8k1k_con64_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_mistral-large-4-nvfp4_8k1k_con1024_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
+  # GB300 Kimi-K3.1-Pro MXFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_8k1k_con2048_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL]
   # GB300 Kimi-K3
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k3-fp4_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k3-fp4-nvfp4kv_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
@@ -107,6 +126,12 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_minimax-m3-fp4_8k1k_con30_ctx1_tp4_gen2_tp4_eplb0_eagle3_ccb-NIXL]
   # VR200 Nemotron-3-Ultra
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_nemotron-ultra-v3-fp4_8k64k_con1_ctx1_dep4_gen1_tep4_eplb0_mtp5_ccb-NIXL]
+  # VR200 Kimi-K3.1-Pro MXFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k31-pro-mxfp4_8k1k_con8_ctx1_tep8_gen1_tep8_eplb0_dflash2w5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k31-pro-mxfp4_8k1k_con128_ctx1_tep8_gen1_tep8_eplb0_dflash2w5_ccb-NIXL]
+  # VR200 Mistral-Large-4 NVFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_mistral-large-4-nvfp4_8k1k_con64_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_mistral-large-4-nvfp4_8k1k_con512_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
 
 # ===== VR200-RHEA =====
 - condition:
@@ -126,6 +151,7 @@ llm_perf_multinode:
   # B200 DeepSeek-V4.1-Flash FP4 single-node (hardware.single_node: true, #23139; also supports B300):
   # one-node DEP4 context + DEP4 generation, DSpark5, bounded host KV
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-b200_deepseek-v41-flash-fp4_1k1k_con8_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-b200_deepseek-v41-flash-fp4_1k1k_con512_ctx1_dep4_gen1_dep4_eplb0_dspark5_ccb-NIXL]
   # B200 Qwen3.5-397B FP4 aggregated (migrated from Post Merge, PR #21010)
   - perf/test_perf_sanity.py::test_e2e[aggr-qwen3_5_397b_fp4_blackwell-qwen3_5_397b_fp4_dep8_8k1k]
   - perf/test_perf_sanity.py::test_e2e[aggr-qwen3_5_397b_fp4_blackwell-qwen3_5_397b_fp4_dep8_mtp3_8k1k]
