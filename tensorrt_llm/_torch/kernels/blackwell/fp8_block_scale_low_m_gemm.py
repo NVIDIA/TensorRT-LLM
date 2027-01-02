@@ -97,6 +97,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from ... import cute_dsl_utils
 from ...build_pool import process_built
@@ -588,10 +589,10 @@ def _bulk_wait_read(*, loc=None, ip=None):
 
 @dsl_user_op
 def _mbarrier_arrive_remote(local_mbar, peer, *, loc=None, ip=None):
-    """Relaxed arrive on the mbarrier at the same SMEM offset in a peer CTA.
+    """Cluster-scope release arrive on the mbarrier at the same SMEM offset in a peer CTA.
 
-    Only used to signal that reads of the local activation ring are done; those loads
-    have already returned (their values were consumed), so no release fence is needed.
+    Orders this CTA's prior shared-memory accesses to the ring being recycled as the
+    reduction mailbox before peers overwrite it.
     """
     _asm(
         None,
@@ -599,12 +600,30 @@ def _mbarrier_arrive_remote(local_mbar, peer, *, loc=None, ip=None):
         "{\n"
         ".reg .b32 rb;\n"
         "mapa.shared::cluster.u32 rb, $0, $1;\n"
-        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [rb];\n"
+        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [rb];\n"
         "}",
         "r,r",
         loc=loc,
         ip=ip,
     )
+
+
+@cute.jit
+def _mbarrier_wait_cluster(mbar_ptr: cute.Pointer, phase: Int32):
+    """Wait for ``phase`` of this CTA's mbarrier with cluster-scope acquire semantics.
+
+    Peers complete cluster-handoff mbarriers at cluster scope through ``cp.async.bulk``,
+    ``st.async``, or remote cluster ``mbarrier.arrive``. A CTA-scope wait does not
+    synchronize with those releases. This helper spins on a relaxed cluster-scope
+    ``mbarrier.try_wait`` and runs ``fence.acquire.sync_restrict::shared::cluster.cluster``.
+    That acquire pattern orders subsequent shared-memory accesses without invalidating L1
+    on each poll.
+    """
+    while not prims.mbarrier_try_wait_parity(
+        mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
+    ):
+        pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
 
 def _s2t_partition_sf(sSF: cute.Tensor, tSF: cute.Tensor):
@@ -1635,7 +1654,7 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.barrier(barrier_id=_EPI_BARRIER_ID, number_of_threads=MMA_M)
             if q == 0:
-                cute.arch.mbarrier_wait(peers_quantized, 0)
+                _mbarrier_wait_cluster(peers_quantized, 0)
                 for o in cutlass.range_constexpr(S):
                     if rank != o:
                         sent = Int32(0)
@@ -1660,7 +1679,7 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         mbox_full, my_chunks * ((S - 1) * MMA_M * 16)
                     )
-                cute.arch.mbarrier_wait(mbox_full, 0)
+                _mbarrier_wait_cluster(mbox_full, 0)
                 for c in cutlass.range_constexpr(nchunks):
                     _, col0 = tTR_cAcc[4 * c]
                     if col0 < m:
@@ -2716,7 +2735,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
             if q == 0:
                 for p in cutlass.range_constexpr(1, S):
                     _mbarrier_arrive_remote(storage.peers_done.toint(), (rank + p) % S)
-            cute.arch.mbarrier_wait(storage.peers_done, 0)
+            _mbarrier_wait_cluster(storage.peers_done, 0)
 
         mbox_base = storage.sA.data_ptr().toint()
         mbar_addr = storage.mbox_full.toint()
@@ -2793,7 +2812,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         storage.mbox_full, my_chunks * ((S - 1) * MMA_M * 16)
                     )
-                cute.arch.mbarrier_wait(storage.mbox_full, 0)
+                _mbarrier_wait_cluster(storage.mbox_full, 0)
                 for i in cutlass.range_constexpr(self.chunks_cap):
                     if i < my_chunks:
                         acc = [rOwn[i * 4 + v] for v in range(4)]
