@@ -52,7 +52,7 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
-from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferId, CacheTier
+from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle, BufferId, CacheTier
 
 pytestmark = pytest.mark.cpu_only
 
@@ -417,8 +417,10 @@ def _draft_manager(expansion):
 
     manager = object.__new__(DraftManager)
     manager.tokens_per_block = 64
+    life_cycles = {0: AttnLifeCycle(window_size=4096, num_sink_blocks=0)}
     manager.impl = SimpleNamespace(
         init_config=SimpleNamespace(tokens_per_block=64 * expansion, layers=[None] * 4),
+        get_group_life_cycle=life_cycles.__getitem__,
         pool_group_descs=[desc],
         buffer_grouping=[buffers],
     )
@@ -438,6 +440,7 @@ def test_draft_transfer_preserves_each_physical_page(expansion):
     assert isinstance(group, AttentionLayerGroup)
     assert is_standalone_draft_group(group)
     assert group.total_kv_head_num == DRAFT_HEADS
+    assert group.sliding_window_size == 4096
     assert group.draft_window_size == 2048
     assert [layer.global_layer_id for layer in group.local_layers] == [61, 62]
     # Slot 2 follows two slots of four buffers each. The last page uses slot 0.

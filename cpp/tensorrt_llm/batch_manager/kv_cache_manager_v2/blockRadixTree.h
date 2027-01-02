@@ -451,11 +451,9 @@ private:
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     std::vector<MatchResult> matchTokenPath(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest,
         bool enablePartialMatch, TypedVec<LifeCycleId, std::vector<HalfOpenRange<int>>>* optionalEndpointRanges) const;
-    // Shorten `matched` to the prefix that is actually reusable. Passing
-    // std::nullopt for `ssmLcId` skips the recurrent-snapshot constraint and
-    // yields the attention-only prefix (used for numReusableTokensBeforeHybridPruning).
+    //! An empty snapshot list gives the attention-only prefix for diagnostics.
     std::vector<MatchResult> pruneMatch(
-        std::vector<MatchResult> matched, std::optional<LifeCycleId> ssmLcId, int alignment) const;
+        std::vector<MatchResult> matched, std::vector<LifeCycleId> const& requiredSnapshots, int alignment) const;
 
     // Erase any pending empty root blocks from mRoots.
     // Const-qualified: deferred cleanup is not a logical mutation.

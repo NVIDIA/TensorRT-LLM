@@ -37,9 +37,17 @@ from tensorrt_llm._torch.attention.backends.fp4_mla import (
     _cutedsl_backend_available,
 )
 from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
+from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+    KDAReplayLayerCache,
+    KimiK3HybridCacheManager,
+)
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import LayerId
 
 NUM_LAYERS = 4
 HEAD_DIM = 576
@@ -98,6 +106,69 @@ def _create_managers(
     ]
 
 
+# Kimi K3 layer pattern: KDA layers 0 and 2, MLA layers 1 and 3. Kimi K3 keeps its last MLA layer in
+# the FP8 fallback, so layer 1 is NVFP4 and layer 3 FP8.
+K3_MAMBA_LAYER_MASK = [True, False, True, False]
+
+
+def _create_k3_managers(
+    tp: int, pp: int, enable_dp: bool, *, speculative: bool = True, draft_records: bool = False
+) -> list[KimiK3HybridCacheManager]:
+    """Kimi K3 hybrid managers, which store the MLA state in the FP4 MLA layout's regions."""
+    return [
+        KimiK3HybridCacheManager(
+            mamba_params=MambaKVCacheParams(
+                state_size=32,
+                conv_kernel=4,
+                num_heads=4,
+                n_groups=4,
+                head_dim=32,
+                num_mamba_layers=sum(K3_MAMBA_LAYER_MASK),
+                num_draft_layers=0,
+                mamba_layer_mask=K3_MAMBA_LAYER_MASK,
+                target_full_attention_layer_mask=[not value for value in K3_MAMBA_LAYER_MASK],
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.float32,
+            ),
+            kv_cache_config=KvCacheConfig(
+                max_tokens=MAX_TOKENS,
+                dtype="nvfp4",
+                enable_block_reuse=False,
+                host_cache_size=0,
+            ),
+            kv_cache_type=CacheTypeCpp.SELFKONLY,
+            layer_mask=[not is_mamba for is_mamba in K3_MAMBA_LAYER_MASK],
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=transfer_harness.MAX_SEQ_LEN,
+            max_batch_size=transfer_harness.MAX_BATCH_SIZE,
+            mapping=Mapping(
+                world_size=tp * pp,
+                rank=rank,
+                tp_size=tp,
+                pp_size=pp,
+                enable_attention_dp=enable_dp,
+            ),
+            dtype=DataType.NVFP4,
+            spec_config=MTPDecodingConfig(max_draft_len=MAX_DRAFT_LEN) if speculative else None,
+            # The small test heads need an explicit replay width to allocate draft records.
+            kda_replay_num_spec=MAX_DRAFT_LEN if draft_records else None,
+            kda_draft_records=draft_records,
+            max_num_tokens=MAX_TOKENS,
+            pretrained_config=SimpleNamespace(
+                model_type="kimi_linear",
+                num_hidden_layers=len(K3_MAMBA_LAYER_MASK),
+                kv_lora_rank=KV_LORA_RANK,
+                qk_rope_head_dim=HEAD_DIM - KV_LORA_RANK,
+                linear_attn_config={"full_attn_layers": [2, 4], "kda_layers": [1, 3]},
+            ),
+            is_disagg=True,
+        )
+        for rank in range(tp * pp)
+    ]
+
+
 def _context_without_speculation() -> transfer_harness.ManagerFactory:
     """Build the context side without speculative decoding, the generation side with it.
 
@@ -115,7 +186,7 @@ def _context_without_speculation() -> transfer_harness.ManagerFactory:
 
 
 def _initialize_cache(
-    managers: Sequence[Fp4MlaKVCacheManagerV2],
+    managers: Sequence[Fp4MlaLayoutHooks],
     _tp: int,
     seed_base: int = 0,
     fill_random: bool = True,
@@ -147,12 +218,67 @@ def _initialize_cache(
     torch.cuda.synchronize()
 
 
-def _compact_layer(manager: Fp4MlaKVCacheManagerV2, layer_idx: int) -> int:
+def _initialize_kda_state(manager: KimiK3HybridCacheManager, request_ids: list[int]) -> None:
+    """Give each request, layer and head distinct values after the manager binds the slots."""
+    assert not manager.uses_replay_slots
+    assert set(manager.mamba_layer_offsets) == {0, 2}
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    slots = manager.get_state_indices(request_ids)
+    for layer in manager.mamba_layer_offsets:
+        for slot in slots:
+            manager.get_conv_states(layer)[slot].normal_(generator=generator)
+            manager.get_ssm_states(layer)[slot].normal_(generator=generator)
+    torch.cuda.synchronize()
+
+
+def _verify_kda_transfer(
+    ctx: KimiK3HybridCacheManager,
+    gen: KimiK3HybridCacheManager,
+    ctx_request_ids: list[int],
+    gen_request_ids: list[int],
+) -> None:
+    """Check the state each GEN rank received from TP1 and the private replay windows it seeds."""
+    assert gen.uses_replay_slots
+    ctx_slots = ctx.get_state_indices(ctx_request_ids)
+    gen_slots = gen.get_state_indices(gen_request_ids)
+    replay_slots = gen.get_replay_state_indices(gen_request_ids)
+    tp, rank = gen.mapping.tp_size, gen.mapping.tp_rank
+    caches: list[KDAReplayLayerCache] = []
+    for layer in ctx.mamba_layer_offsets:
+        cache = gen.mamba_layer_cache(layer)
+        assert isinstance(cache, KDAReplayLayerCache)
+        assert cache.kda_state_tok is not None
+        # Split the SSM matrix by head and each convolution section independently.
+        ssm = ctx.get_ssm_states(layer)[ctx_slots]
+        sections = ctx.get_conv_states(layer)[ctx_slots].chunk(3, dim=1)
+        conv = torch.cat([section.chunk(tp, dim=1)[rank] for section in sections], dim=1)
+        assert torch.equal(cache.temporal[gen_slots], ssm.chunk(tp, dim=1)[rank])
+        assert torch.equal(cache.conv[gen_slots], conv)
+        # Stale values must disappear even if the destination slot was initially empty.
+        for window in (cache.kda_conv_q, cache.kda_conv_k, cache.kda_conv_v):
+            assert window is not None
+            window[replay_slots] = -1
+        assert cache.prev_num_accepted_tokens is not None
+        cache.prev_num_accepted_tokens[replay_slots] = 1
+        caches.append(cache)
+
+    gen.on_state_transfer_complete(gen_request_ids)
+    for cache in caches:
+        assert cache.prev_num_accepted_tokens is not None
+        assert not cache.prev_num_accepted_tokens[replay_slots].any()
+        windows = (cache.kda_conv_q, cache.kda_conv_k, cache.kda_conv_v)
+        for window, section in zip(windows, cache.conv[gen_slots].chunk(3, dim=1), strict=True):
+            assert window is not None
+            expected = torch.nn.functional.pad(section, (0, MAX_DRAFT_LEN))
+            assert torch.equal(window[replay_slots], expected)
+
+
+def _compact_layer(manager: Fp4MlaLayoutHooks, layer_idx: int) -> int:
     return manager.fp4_mla_layout._fp4_mla_compact_layer_idx(manager.layer_offsets[layer_idx])
 
 
 def _prompt_pages(
-    manager: Fp4MlaKVCacheManagerV2, request_id: int, layer_idx: int, prompt_len: int
+    manager: Fp4MlaLayoutHooks, request_id: int, layer_idx: int, prompt_len: int
 ) -> list[int]:
     num_blocks = math.ceil(prompt_len / TOKENS_PER_BLOCK)
     pages = manager.get_batch_cache_indices([request_id], layer_idx)[0][:num_blocks]
@@ -160,7 +286,7 @@ def _prompt_pages(
     return pages
 
 
-def _hp_pages(manager: Fp4MlaKVCacheManagerV2, request_id: int, prompt_len: int) -> list[int]:
+def _hp_pages(manager: Fp4MlaLayoutHooks, request_id: int, prompt_len: int) -> list[int]:
     """HP-tail page per prompt block ordinal, negative outside the HP window."""
     num_blocks = math.ceil(prompt_len / TOKENS_PER_BLOCK)
     hp_pool_id = manager.fp4_mla_layout.get_fp4_mla_page_table_spec().hp_pool_id
@@ -170,14 +296,26 @@ def _hp_pages(manager: Fp4MlaKVCacheManagerV2, request_id: int, prompt_len: int)
     return list(pages) + [-1] * (num_blocks - len(pages))
 
 
+def _hp_rows(
+    manager: Fp4MlaLayoutHooks, compact_layer: int, pages: list[int], positions: range
+) -> torch.Tensor:
+    """Read each position from its block's HP page and this worker's ring slot."""
+    page_ids = [pages[p // TOKENS_PER_BLOCK] for p in positions]
+    assert all(page >= 0 for page in page_ids), (positions, pages)
+    slots = manager.fp4_mla_layout.fp4_mla_hp_pool_size
+    pool = manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
+    rings = pool[:, compact_layer, 0].view(pool.shape[0], slots, -1)
+    return rings[page_ids, [p % slots for p in positions]]
+
+
 def _v_scale_pages(
-    manager: Fp4MlaKVCacheManagerV2, compact_layer: int, pages: list[int]
+    manager: Fp4MlaLayoutHooks, compact_layer: int, pages: list[int]
 ) -> torch.Tensor:
     return manager.fp4_mla_layout.get_mla_v_scale_pool().view(torch.uint8)[compact_layer][pages]
 
 
 def _v_packed_pages(
-    manager: Fp4MlaKVCacheManagerV2, compact_layer: int, pages: list[int]
+    manager: Fp4MlaLayoutHooks, compact_layer: int, pages: list[int]
 ) -> torch.Tensor | None:
     pool = manager.fp4_mla_layout.get_mla_v_packed_pool(compact_layer)
     if pool is None:
@@ -185,18 +323,34 @@ def _v_packed_pages(
     return pool.view(-1, manager.fp4_mla_layout.mla_v_head_dim, TOKENS_PER_BLOCK // 2)[pages]
 
 
+def _fp4_layers(manager) -> set[int]:
+    """Global ids of the manager's NVFP4 MLA layers."""
+    return {
+        manager.pp_layers[local_layer]
+        for local_layer in manager.fp4_mla_layout._fp4_mla_compact_to_local
+    }
+
+
+def _fp8_layers(manager) -> set[int]:
+    """Global ids of the manager's FP8 fallback MLA layers."""
+    return {
+        manager.pp_layers[int(layer_id)]
+        for layer_id in manager.fp4_mla_layout._fp8_mla_manager_layer_ids
+    }
+
+
 def _handles_request(manager, tp: int, enable_dp: bool, req_idx: int) -> bool:
     return not enable_dp or req_idx % tp == manager.mapping.tp_rank
 
 
 def _find_ctx_manager(
-    ctx_managers: Sequence[Fp4MlaKVCacheManagerV2],
+    ctx_managers: Sequence[Fp4MlaLayoutHooks],
     *,
     ctx_tp: int,
     ctx_enable_dp: bool,
     req_idx: int,
     layer_idx: int,
-) -> Fp4MlaKVCacheManagerV2:
+) -> Fp4MlaLayoutHooks:
     for manager in ctx_managers:
         if layer_idx in manager.pp_layers and _handles_request(
             manager, ctx_tp, ctx_enable_dp, req_idx
@@ -208,8 +362,8 @@ def _find_ctx_manager(
 def _verify_cache(
     *,
     request_lengths: list[int],
-    ctx_managers: Sequence[Fp4MlaKVCacheManagerV2],
-    gen_managers: Sequence[Fp4MlaKVCacheManagerV2],
+    ctx_managers: Sequence[Fp4MlaLayoutHooks],
+    gen_managers: Sequence[Fp4MlaLayoutHooks],
     ctx_tp: int,
     ctx_pp: int,
     gen_tp: int,
@@ -221,9 +375,39 @@ def _verify_cache(
 ) -> None:
     del ctx_pp, gen_pp
     torch.cuda.synchronize()
+    ctx = ctx_managers[0]
+    if isinstance(ctx, KimiK3HybridCacheManager) and ctx.fp4_mla_context_only_cache:
+        for gen in gen_managers:
+            assert isinstance(gen, KimiK3HybridCacheManager)
+            _verify_kda_transfer(ctx, gen, ctx_request_ids, gen_request_ids)
+
     # A generation worker with MTP also caches the draft layers, which a
     # context worker without speculation neither holds nor sends.
     ctx_layers = {layer_idx for manager in ctx_managers for layer_idx in manager.pp_layers}
+
+    # FP8 fallback layers arrive byte-exact too.
+    for req_idx, prompt_len in enumerate(request_lengths):
+        for gen_manager in gen_managers:
+            if not _handles_request(gen_manager, gen_tp, gen_enable_dp, req_idx):
+                continue
+            for layer_idx in _fp8_layers(gen_manager) & ctx_layers:
+                ctx_manager = _find_ctx_manager(
+                    ctx_managers,
+                    ctx_tp=ctx_tp,
+                    ctx_enable_dp=ctx_enable_dp,
+                    req_idx=req_idx,
+                    layer_idx=layer_idx,
+                )
+                gen_pages = _prompt_pages(
+                    gen_manager, gen_request_ids[req_idx], layer_idx, prompt_len
+                )
+                ctx_pages = _prompt_pages(
+                    ctx_manager, ctx_request_ids[req_idx], layer_idx, prompt_len
+                )
+                assert torch.equal(
+                    gen_manager.get_buffers(layer_idx)[gen_pages],
+                    ctx_manager.get_buffers(layer_idx)[ctx_pages],
+                )
 
     # Transferred roles arrive byte-exact; derived sidecars stay local.
     for req_idx, prompt_len in enumerate(request_lengths):
@@ -231,9 +415,7 @@ def _verify_cache(
             if not _handles_request(gen_manager, gen_tp, gen_enable_dp, req_idx):
                 continue
             gen_hp_pages = _hp_pages(gen_manager, gen_request_ids[req_idx], prompt_len)
-            for layer_idx in gen_manager.pp_layers:
-                if layer_idx not in ctx_layers:
-                    continue
+            for layer_idx in sorted(_fp4_layers(gen_manager) & ctx_layers):
                 ctx_manager = _find_ctx_manager(
                     ctx_managers,
                     ctx_tp=ctx_tp,
@@ -260,25 +442,14 @@ def _verify_cache(
                     assert not gen_v_packed.any()
 
                 ctx_hp_pages = _hp_pages(ctx_manager, ctx_request_ids[req_idx], prompt_len)
-                # The HP window always covers the last prompt block.
-                assert gen_hp_pages[-1] >= 0 and ctx_hp_pages[-1] >= 0
-                # Each ring holds global position p at slot p % ring_size of the
-                # page holding p; the two sides may size their rings
-                # differently, so compare the positions both retain.
+                # The positions both workers retain can span two HP pages.
                 gen_slots = gen_manager.fp4_mla_layout.fp4_mla_hp_pool_size
                 ctx_slots = ctx_manager.fp4_mla_layout.fp4_mla_hp_pool_size
-                gen_hp = gen_manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
-                ctx_hp = ctx_manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
-                gen_ring = gen_hp[gen_hp_pages[-1], gen_layer, 0].view(gen_slots, -1)
-                ctx_ring = ctx_hp[ctx_hp_pages[-1], ctx_layer, 0].view(ctx_slots, -1)
-                last_page_start = (prompt_len - 1) // TOKENS_PER_BLOCK * TOKENS_PER_BLOCK
-                retained = range(
-                    max(last_page_start, prompt_len - min(gen_slots, ctx_slots)), prompt_len
-                )
+                retained = range(max(0, prompt_len - min(gen_slots, ctx_slots)), prompt_len)
                 assert len(retained) > 0
                 assert torch.equal(
-                    gen_ring[[p % gen_slots for p in retained]],
-                    ctx_ring[[p % ctx_slots for p in retained]],
+                    _hp_rows(gen_manager, gen_layer, gen_hp_pages, retained),
+                    _hp_rows(ctx_manager, ctx_layer, ctx_hp_pages, retained),
                 )
 
     # Rebuilding the sidecars from the imported K and K scales reproduces what
@@ -313,9 +484,7 @@ def _verify_cache(
         for gen_manager in gen_managers:
             if not _handles_request(gen_manager, gen_tp, gen_enable_dp, req_idx):
                 continue
-            for layer_idx in gen_manager.pp_layers:
-                if layer_idx not in ctx_layers:
-                    continue
+            for layer_idx in sorted(_fp4_layers(gen_manager) & ctx_layers):
                 ctx_manager = _find_ctx_manager(
                     ctx_managers,
                     ctx_tp=ctx_tp,
@@ -484,3 +653,55 @@ def test_fp4_mla_kv_transfer_from_context_only_cache(
         verify_fn=_verify_cache,
     )
     assert created_sides == [True, False]
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "ctx_speculative", [False, True], ids=["ctx_without_spec", "ctx_with_spec"]
+)
+def test_k3_mla_regions_kv_transfer(monkeypatch, ctx_speculative: bool) -> None:
+    """Kimi K3 keeps its MLA state in token-block regions, the HP ring on the FP4 layer itself.
+
+    The generation worker receives FP4 and FP8 latents and HP positions for aligned and unaligned prompts.
+    Without context speculation, two generation ranks receive KDA shards and seed their private replay windows.
+    With speculation on both sides, the test compares the V scales that both workers rebuild.
+    """
+    _requires_fp4_mla_backend("triton")
+    monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
+    monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
+    # The harness builds the context managers first.
+    roles = iter(("context", "generation"))
+
+    def factory(tp: int, pp: int, enable_dp: bool) -> list[KimiK3HybridCacheManager]:
+        role = next(roles)
+        if ctx_speculative:
+            monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+        managers = _create_k3_managers(
+            tp,
+            pp,
+            enable_dp,
+            speculative=ctx_speculative or role == "generation",
+            draft_records=not ctx_speculative and role == "generation",
+        )
+        for manager in managers:
+            assert manager.fp4_mla_context_only_cache == (role == "context" and not ctx_speculative)
+            assert manager.fp4_mla_layout._hp_manager_layer_ids == [LayerId(1)]
+            assert _fp8_layers(manager) == {3}
+        return managers
+
+    transfer_harness.run_kv_transfer_test(
+        ctx_tp=1,
+        ctx_pp=1,
+        gen_tp=1 if ctx_speculative else 2,
+        gen_pp=1,
+        ctx_enable_dp=False,
+        gen_enable_dp=False,
+        update_before_transfer=True,
+        manager_factory=factory,
+        init_fn=_initialize_cache,
+        verify_fn=_verify_cache,
+        prepare_resources=True,
+        init_ctx_state=None if ctx_speculative else _initialize_kda_state,
+    )

@@ -427,6 +427,11 @@ Routing can query the automatic dtype before it selects a target. The loader
 validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
+The runtime resolves each rank's tensor shapes and types before the cache manager allocates storage.
+Group persistent buffers by their allocation, release and checkpoint requirements.
+See [Choosing a region](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#choosing-a-region)
+and the [declaration example](../pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#adding-a-region).
+
 If MTP layers must share the target cache, call `register_shared_mtp_kv_cache`
 in `routing.py` with the checkpoint's `model_type` values. This covers configs
 that omit `architectures`. [GLM5Next routing](models/glm5_next/routing.py)

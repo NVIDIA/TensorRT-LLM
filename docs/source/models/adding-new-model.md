@@ -24,6 +24,9 @@ For multimodal models, also follow the
 [multimodal onboarding guide](../developer-guide/multimodal.md#onboarding-a-model)
 for processor metadata, payload selection, encoder scheduling, and E/P handoff.
 
+For state that persists across forward passes, identify which buffers share allocation and release events.
+See [KV cache regions](../features/kvcache.md#kv-cache-regions) for the storage options and the declaration guide.
+
 ## Prerequisites
 
 Before you begin, ensure you have the following:
