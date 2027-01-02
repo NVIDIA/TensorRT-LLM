@@ -34,10 +34,6 @@ class H3QkvQkNormRopeP2P(H3Sm100QkvQkNormRopeP2PBase):
             "Ulysses-4 sharded MiniMax-H3 DiT fused QKV + QK-Norm + RoPE + P2P scatter",
             dict(tokens=9440, world_size=4),
         ),
-        Cell(
-            "Ulysses-8 sharded MiniMax-H3 DiT fused QKV + QK-Norm + RoPE + P2P scatter",
-            dict(tokens=4720, world_size=8),
-        ),
     )
 
     def available(self) -> bool:

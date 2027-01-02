@@ -453,12 +453,12 @@ class H3UlyssesP2PQkv(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
-            why="Ulysses-8 BF16 QKV P2P scatter into HND layout",
-            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=8, heads_first=True),
+            why="Ulysses-4 BF16 QKV P2P scatter into HND layout",
+            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=4, heads_first=True),
         ),
         Cell(
-            why="Ulysses-8 BF16 QKV P2P scatter into NHD layout",
-            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=8, heads_first=False),
+            why="Ulysses-4 BF16 QKV P2P scatter into NHD layout",
+            spec=dict(heads=56, dim=ULYSSES_P2P_HEAD_DIM, world_size=4, heads_first=False),
         ),
     )
 
@@ -620,21 +620,21 @@ class H3UlyssesP2POut(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
-            why="Ulysses-8 BF16 output P2P scatter with inline trailing zero-pad (HND)",
+            why="Ulysses-4 BF16 output P2P scatter with inline trailing zero-pad (HND)",
             spec=dict(
-                local_heads=7,
+                local_heads=14,
                 dim=ULYSSES_P2P_HEAD_DIM,
-                world_size=8,
+                world_size=4,
                 heads_first=True,
                 trimmed=True,
             ),
         ),
         Cell(
-            why="Ulysses-8 BF16 output P2P scatter (NHD)",
+            why="Ulysses-4 BF16 output P2P scatter (NHD)",
             spec=dict(
-                local_heads=7,
+                local_heads=14,
                 dim=ULYSSES_P2P_HEAD_DIM,
-                world_size=8,
+                world_size=4,
                 heads_first=False,
                 trimmed=False,
             ),
