@@ -41,7 +41,14 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.render import render_chat
 
 from .openai_server_stub import make_stub_openai_server
-from .render_helpers import KIMI_K3, chat_request, make_tokenizer, model_dir, resources
+from .render_helpers import (
+    KIMI_K3,
+    byte_level_tokenizer,
+    chat_request,
+    make_tokenizer,
+    model_dir,
+    resources,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -580,6 +587,80 @@ def test_a_real_chat_template_gets_developer_as_its_branches_allow(name, role):
 
     assert tokenizer.prompts()[0][0] == (role, BRIEF)
     assert BRIEF in text and text.index(BRIEF) < text.index(QUESTION)
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["trtllm_tokenizer", "hf_tokenizer"])
+def test_a_template_that_concatenates_a_special_token_gets_developer_as_system(wrapped):
+    """A Hugging Face tokenizer defines its special tokens for the template (zephyr's shape)."""
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    tokenizer = byte_level_tokenizer(
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}"
+        "{{ '<|system|>\n' + message['content'] + eos_token }}"
+        "{% elif message['role'] == 'user' %}"
+        "{{ '<|user|>\n' + message['content'] + eos_token }}"
+        "{% elif message['role'] == 'assistant' %}"
+        "{{ '<|assistant|>\n' + message['content'] + eos_token }}"
+        "{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}"
+    )
+    tokenizer.eos_token = "</s>"
+
+    def render(*roles_and_texts):
+        conversation = [{"role": role, "content": text} for role, text in roles_and_texts]
+        return apply_chat_template(
+            model_type="developer-role-test-model",
+            tokenizer=TransformersTokenizer(tokenizer) if wrapped else tokenizer,
+            processor=None,
+            conversation=conversation,
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{} for _ in conversation],
+        )
+
+    assert render(("developer", BRIEF), ("user", QUESTION)) == (
+        f"<|system|>\n{BRIEF}</s><|user|>\n{QUESTION}</s><|assistant|>\n"
+    )
+    # A developer message after the first turn stays in place, as a system message.
+    assert render(
+        ("system", INSTRUCTIONS),
+        ("user", "Hi."),
+        ("assistant", "Hello."),
+        ("developer", BRIEF),
+        ("user", QUESTION),
+    ) == (
+        f"<|system|>\n{INSTRUCTIONS}</s><|user|>\nHi.</s><|assistant|>\nHello.</s>"
+        f"<|system|>\n{BRIEF}</s><|user|>\n{QUESTION}</s><|assistant|>\n"
+    )
+
+
+def test_a_block_template_that_concatenates_a_special_token_keeps_plain_text_messages():
+    """The per-role block probe needs the special tokens too, or string content is not wrapped."""
+    body = (
+        "{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text + eos_token }}{%- endif -%}"
+        "{%- endfor -%}"
+    )
+    tokenizer = byte_level_tokenizer(
+        "{%- for m in messages -%}"
+        f"{{%- if m.role == 'system' -%}}<|system|>{body}"
+        f"{{%- elif m.role == 'user' -%}}<|user|>{body}"
+        "{%- endif -%}{%- endfor -%}{%- if add_generation_prompt -%}<|assistant|>{%- endif -%}"
+    )
+    tokenizer.eos_token = "</s>"
+
+    text = apply_chat_template(
+        model_type="developer-role-test-model",
+        tokenizer=tokenizer,
+        processor=None,
+        conversation=[
+            {"role": "developer", "content": BRIEF},
+            {"role": "user", "content": QUESTION},
+        ],
+        add_generation_prompt=True,
+        mm_placeholder_counts=[{}, {}],
+    )
+
+    assert text == f"<|system|>{BRIEF}</s><|user|>{QUESTION}</s><|assistant|>"
 
 
 # ---------------------------------------------------------------------------
