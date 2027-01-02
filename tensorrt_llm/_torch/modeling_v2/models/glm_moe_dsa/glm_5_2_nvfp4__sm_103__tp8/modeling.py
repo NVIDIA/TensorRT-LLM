@@ -26,9 +26,10 @@ Construction runs, in order:
 5. the adoption: ``adopt_model`` (``layers``) re-classes the decoder layers, the
    draft layer, their attention modules (``attention``) and their MoE modules as
    this target's layer classes and attaches the fast-path objects the plan
-   enables to them, then re-classes the speculative worker (``spec_worker``). The
-   attention backends build their FMHA libraries after construction, in
-   ``create_weights``, each with the libraries adoption declared on it first;
+   enables to them, then re-classes the speculative worker (``spec_worker``).
+   With ``sparse_mla_decode`` enabled, adoption puts the target's decode library
+   first in the layer's base list. The FMHA manager applies ``TLLM_FMHA_LIBS``
+   overrides when it builds the libraries.
 6. the rank-uniform check of that state (``dispatch.check_rank_uniform_adopted``).
 
 The step-loop hooks the target declares to the engine (``runtime_hooks``,

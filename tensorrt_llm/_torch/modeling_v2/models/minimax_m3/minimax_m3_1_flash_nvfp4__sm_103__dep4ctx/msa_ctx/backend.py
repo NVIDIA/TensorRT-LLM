@@ -8,6 +8,9 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+from tensorrt_llm._torch.attention.backends.fmha.msa_decode import MsaDecodeFmha
+from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import MsaPrefillFmha
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.cache_manager import (
     MiniMaxM31KVCacheManagerV2,
 )
@@ -25,6 +28,7 @@ from . import scorer
 from .prefill import Dep4ctxMsaPrefillFmha
 
 __all__ = [
+    "MINIMAX_M31_FLASH_V2_DEP4CTX_FMHA_LIBS",
     "PROXY_LADDER",
     "PROXY_RULE",
     "Dep4ctxKVCacheManagerV2",
@@ -72,11 +76,27 @@ class Dep4ctxMsaMetadata(MiniMaxM31MsaSparseAttentionMetadata):
     msa_slot_device_tables = False
 
 
+MINIMAX_M31_FLASH_V2_DEP4CTX_FMHA_LIBS: list[str | type[Fmha]] = [
+    M31MsaDecodeFmha,
+    Dep4ctxMsaPrefillFmha,
+    "fp4_mla",
+    "triton_custom_mask",
+    "prims_ts",
+    "cute_dsl_mla",
+    MsaDecodeFmha,
+    MsaPrefillFmha,
+    "flashinfer_sparse_mla",
+    "prims_ts_block_sparse",
+    "prims_ts_dsa_sparse_mla",
+    "fallback",
+]
+
+
 class Dep4ctxMsaSparseAttention(MiniMaxM31MsaSparseAttention):
     """Family MSA sparse attention with this ModelCore's context FMHA, indexer and step metadata."""
 
     Metadata = Dep4ctxMsaMetadata
-    prepended_fmha_lib_classes = (M31MsaDecodeFmha, Dep4ctxMsaPrefillFmha)
+    _default_fmha_libs = MINIMAX_M31_FLASH_V2_DEP4CTX_FMHA_LIBS
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

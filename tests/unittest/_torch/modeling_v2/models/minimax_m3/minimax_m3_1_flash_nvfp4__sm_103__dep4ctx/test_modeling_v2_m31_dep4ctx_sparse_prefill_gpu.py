@@ -18,7 +18,11 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3
 if importlib.util.find_spec("fmha_sm100") is None:
     pytest.skip("the packaged MSA kernels (fmha_sm100) are not installed", allow_module_level=True)
 
+__extra_import_path__ = [".."]
+from _m31_dep_fmha import check_default_fmha  # noqa: E402
+
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep4ctx.msa_ctx import (  # noqa: E402, E501
+    backend,
     prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_prefill import (  # noqa: E402
@@ -27,6 +31,12 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_prefill import ( 
 
 HEADS_Q, HEADS_KV, DIM, PAGE, TOPK = 64, 4, 128, 128, 16
 QO_LENS, KV_LENS = (1024, 300), (8192, 300)
+
+
+def test_dep4ctx_default_fmha(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_default_fmha(
+        monkeypatch, backend.Dep4ctxMsaSparseAttention, prefill=prefill.Dep4ctxMsaPrefillFmha
+    )
 
 
 class _Metadata:
