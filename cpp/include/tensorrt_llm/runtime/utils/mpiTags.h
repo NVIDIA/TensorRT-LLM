@@ -37,7 +37,13 @@ enum class MpiTag : int
     kNcclWindowAllocation = 1030,
 
     // NCCL communicator bootstrap.
-    kNcclUniqueId = 1031
+    kNcclUniqueId = 1031,
+
+    // NCCL communicator registration host consensus and subgroup creation.
+    kNcclWindowRegistration = 1032,
+
+    // NCCL communicator registration local peer PCI bus ID exchange.
+    kNcclWindowPeerDiscovery = 1033
 };
 
 } // namespace tensorrt_llm::mpi

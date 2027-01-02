@@ -63,6 +63,8 @@ public:
     nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int valuesCount, nvmlFieldValue_t* values) const;
     nvmlReturn_t nvmlDeviceGetMaxPcieLinkGeneration(nvmlDevice_t device, unsigned int* maxLinkGen) const;
     nvmlReturn_t nvmlDeviceGetMaxPcieLinkWidth(nvmlDevice_t device, unsigned int* maxLinkWidth) const;
+    nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t device1, nvmlDevice_t device2, nvmlGpuP2PCapsIndex_t p2pIndex,
+        nvmlGpuP2PStatus_t* p2pStatus) const;
 
     // Runtime availability checks
     bool hasGpuFabricInfoV() const;
@@ -90,6 +92,7 @@ private:
     nvmlReturn_t (*_nvmlDeviceGetFieldValues)(nvmlDevice_t, int, nvmlFieldValue_t*);
     nvmlReturn_t (*_nvmlDeviceGetMaxPcieLinkGeneration)(nvmlDevice_t, unsigned int*);
     nvmlReturn_t (*_nvmlDeviceGetMaxPcieLinkWidth)(nvmlDevice_t, unsigned int*);
+    nvmlReturn_t (*_nvmlDeviceGetP2PStatus)(nvmlDevice_t, nvmlDevice_t, nvmlGpuP2PCapsIndex_t, nvmlGpuP2PStatus_t*);
 };
 
 // RAII class that initializes NVML on construction and shuts down on destruction.

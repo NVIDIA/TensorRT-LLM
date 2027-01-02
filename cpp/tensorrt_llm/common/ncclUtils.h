@@ -74,14 +74,17 @@ TRTLLM_NAMESPACE_BEGIN
 namespace common::nccl_util
 {
 
-// Associate comm with ranks in an existing host communicator without taking ownership.
+// Blocking collective over ranks: every member of comm must call this together to associate comm with
+// hostComm (without taking ownership) and collectively vote on NCCL symmetric window capability.
 // The caller must keep hostComm valid until comm is destroyed.
 void registerHostCommunicator(ncclComm_t comm, MPI_Comm hostComm, std::vector<int> const& ranks);
 
-// Associate comm with a weak reference to hostComm. Empty ranks selects the entire group.
-// Consensus fails if hostComm has expired.
-void registerHostCommunicator(
-    ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm, std::vector<int> ranks = {});
+// Blocking collective over ranks: every member of comm must call this together to associate comm with
+// a weak reference to hostComm and collectively vote on NCCL symmetric window capability.
+// Empty ranks selects the entire group; localRanks provides authoritative same-host world ranks
+// (required for multi-rank communicators). Consensus fails if hostComm has expired.
+void registerHostCommunicator(ncclComm_t comm, c10::intrusive_ptr<c10d::ProcessGroup> const& hostComm,
+    std::vector<int> ranks, std::vector<int> localRanks);
 
 // Blocking host consensus: returns true only if every participating rank votes true.
 // Votes on overlapping groups sharing a host communicator must run in matching order across ranks.
@@ -129,8 +132,14 @@ private:
     ~NcclCommResourceManager();
 
     friend void registerHostCommunicator(ncclComm_t, MPI_Comm, std::vector<int> const&);
-    friend void registerHostCommunicator(ncclComm_t, c10::intrusive_ptr<c10d::ProcessGroup> const&, std::vector<int>);
+    friend void registerHostCommunicator(
+        ncclComm_t, c10::intrusive_ptr<c10d::ProcessGroup> const&, std::vector<int>, std::vector<int>);
     friend bool hostAllTrue(ncclComm_t, bool);
+    friend class NCCLWindowAllocator;
+    friend class NCCLWindowAllocatorTestAccess;
+
+    using CommCountFunc = ncclResult_t (*)(ncclComm_t const, int*);
+    using CommCuDeviceFunc = ncclResult_t (*)(ncclComm_t const, int*);
 
     struct MpiHostGroup
     {
@@ -145,9 +154,21 @@ private:
     };
 
     using HostCommunicator = std::variant<MpiHostGroup, PgHostGroup>;
-    void registerHostCommunicator(ncclComm_t comm, HostCommunicator hostComm, int size, int rank);
+
+    struct HostCommRecord
+    {
+        HostCommunicator hostComm;
+        bool windowSupported{true};
+    };
+
+    void registerHostCommunicator(ncclComm_t comm, HostCommunicator hostComm, bool windowSupported);
     HostCommunicator lookupHostCommunicator(ncclComm_t comm) const;
-    std::unordered_map<ncclComm_t, HostCommunicator> mHostCommunicators;
+    CommCountFunc getCommCountFunc() const;
+    CommCuDeviceFunc getCommCuDeviceFunc() const;
+    bool isCommWindowSupported(ncclComm_t comm) const;
+    std::unordered_map<ncclComm_t, HostCommRecord> mHostCommunicators;
+    CommCountFunc mCommCountFunc{&ncclCommCount};
+    CommCuDeviceFunc mCommCuDeviceFunc{&ncclCommCuDevice};
 
     using ResourceEntry = std::pair<ResourceCleanupFunc, std::string>;
 
@@ -442,7 +463,26 @@ private:
     bool markFallbackWarningLogged(ncclComm_t comm, FallbackWarning warning);
     bool markFallbackWarningLoggedLocked(ncclComm_t comm, FallbackWarning warning);
 
+    friend void registerHostCommunicator(ncclComm_t, MPI_Comm, std::vector<int> const&);
+    friend void registerHostCommunicator(
+        ncclComm_t, c10::intrusive_ptr<c10d::ProcessGroup> const&, std::vector<int>, std::vector<int>);
+
+    struct PeerDeviceInfo
+    {
+        char pciBusId[32]{};
+        uint8_t valid{0};
+    };
+
+    PeerDeviceInfo queryLocalDeviceInfo(ncclComm_t comm, int commDevice) const noexcept;
+    bool checkLocalPeersP2p(ncclComm_t comm, int myDevice, PeerDeviceInfo const& myInfo,
+        std::vector<PeerDeviceInfo> const& localPeers) const noexcept;
+
     using CudaGetLastErrorFunc = cudaError_t (*)();
+    using CudaDeviceGetPciBusIdFunc = cudaError_t (*)(char*, int, int);
+    using CudaDeviceGetByPciBusIdFunc = cudaError_t (*)(int*, char const*);
+    using CudaDeviceCanAccessPeerFunc = cudaError_t (*)(int*, int, int);
+    using NvmlPeerAccessFunc = bool (*)(char const*, char const*);
+    using WindowRegisterFunc = ncclResult_t (*)(ncclComm_t, void*, size_t, ncclWindow_t*, int);
 
     // Drain a sticky CUDA error when capture state cannot be queried. Registration is unsafe when
     // the capture state is unknown, so the caller must use an unregistered buffer.
@@ -522,6 +562,14 @@ private:
     // Requests below the recorded size may still succeed and already-pooled buffers are always
     // reused before consulting this cache.
     std::unordered_map<ncclComm_t, size_t> mMinSymmetricFailureSize;
+    // Guards capability-probe hooks independently of mMutex so communicator registration never blocks
+    // on an in-flight window allocation holding mMutex across a host collective.
+    mutable std::mutex mCapabilityHooksMutex;
+    CudaDeviceGetPciBusIdFunc mDevicePciBusIdFunc{&cudaDeviceGetPCIBusId};
+    CudaDeviceGetByPciBusIdFunc mDeviceByPciBusIdFunc{&cudaDeviceGetByPCIBusId};
+    CudaDeviceCanAccessPeerFunc mCanAccessPeerFunc{&cudaDeviceCanAccessPeer};
+    NvmlPeerAccessFunc mNvmlPeerAccessFunc{nullptr};
+    WindowRegisterFunc mWindowRegisterFunc{&ncclCommWindowRegister};
     // Bitset of fallback warnings already emitted for each live communicator.
     std::unordered_map<ncclComm_t, uint8_t> mLoggedFallbackWarnings;
     std::unordered_map<c10::StorageImpl const*, TensorLease> mTensorLeases;
