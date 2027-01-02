@@ -34,6 +34,7 @@ called out in the refactor commit message.
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
@@ -177,9 +178,11 @@ def _rank_info(
     )
 
 
-def _registrar(self_pt, **kwargs):
+def _registrar(self_pt, pool_role_mismatch_hint=None, **kwargs):
     self_ri = _rank_info(name="self", page_table=self_pt, **kwargs)
-    return PeerRegistrar(self_ri, KVRegionExtractorV1(self_pt))
+    return PeerRegistrar(
+        self_ri, KVRegionExtractorV1(self_pt), pool_role_mismatch_hint=pool_role_mismatch_hint
+    )
 
 
 def _kv_pool_view(pool_idx, local_layer_ids):
@@ -319,6 +322,94 @@ def test_mismatched_view_kinds_raise():
 
     with pytest.raises(ValueError, match="incompatible mapper"):
         reg.get_pool_mapping(peer_ri)
+
+
+def test_role_mismatch_refusal_ends_with_the_cache_managers_hint():
+    """A role-mismatch refusal ends with the KV cache manager's hint for those layers.
+
+    Self holds the layers as key-only rows, the peer as key + value planes. Without a hint
+    (no callable, or one that returns None) the message is unchanged.
+    """
+    self_lg = _attn_lg(0, [(0, 10), (1, 11)], [_key_only_pool_view(0, [0, 1])])
+    peer_lg = _attn_lg(0, [(0, 10), (1, 11)], [_kv_pool_view(0, [0, 1])])
+    peer_ri = _rank_info(name="peer", rank=1, page_table=_page_table([peer_lg]))
+    refusal = (
+        r"pool view \(lg=0, pool=0, role=\['key'\]\) has no peer view with the same roles; "
+        r"the peer holds those layers as \[\['key', 'value'\]\]"
+    )
+    asked = []
+
+    def hint(global_layer_ids):
+        asked.append(sorted(global_layer_ids))
+        return "Set DRAFT_ROWS=1 on the context server"
+
+    reg = _registrar(_page_table([self_lg]), pool_role_mismatch_hint=hint)
+    with pytest.raises(ValueError, match=refusal + r"\. Set DRAFT_ROWS=1 on the context server$"):
+        reg.get_pool_mapping(peer_ri)
+    assert asked == [[10, 11]]
+
+    for silent in (None, lambda global_layer_ids: None):
+        reg = _registrar(_page_table([self_lg]), pool_role_mismatch_hint=silent)
+        with pytest.raises(ValueError, match=refusal + "$"):
+            reg.get_pool_mapping(peer_ri)
+
+
+def _draft_lg(roles):
+    """A standalone draft layer group (global layer 10) with one view per entry of ``roles``."""
+    views = [
+        PoolView(
+            pool_idx=0,
+            buffer_entries=_entries([(0, "key")], per_buf_size=4096),
+            pool_role=frozenset(role),
+            bytes_per_layer=4096,
+            num_kv_heads=1,
+        )
+        for role in roles
+    ]
+    return AttentionLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(local_layer_id=0, global_layer_id=10)],
+        pool_views=views,
+        kv_head_num_per_rank=1,
+        cp_as_tp=True,
+        total_kv_head_num=1,
+        draft_window_size=2048,
+    )
+
+
+def test_draft_role_mismatch_at_registration_ends_with_the_cache_managers_hint():
+    """Registration refuses a draft layer whose pool roles differ between the peers, with the hint.
+
+    Registration checks the cache layout before it matches pools. Here one peer holds the draft
+    layer as rows (role key) and the other as K / V planes.
+    """
+    rows = _page_table([_draft_lg([{"key"}])])
+    planes = _page_table([_draft_lg([{"key"}, {"value"}])])
+    refusal = (
+        r"Standalone draft peers hold layer 10 under different pool roles "
+        r"\(local \['key'\], peer \['key', 'value'\]\)"
+    )
+    asked = []
+
+    def hint(global_layer_ids):
+        asked.append(sorted(global_layer_ids))
+        return "Set DRAFT_ROWS=1 on the context server"
+
+    peer_ri = _rank_info(name="peer", rank=1, page_table=planes)
+    reg = _registrar(rows, pool_role_mismatch_hint=hint)
+    with pytest.raises(ValueError, match=refusal + r"\. Set DRAFT_ROWS=1 on the context server$"):
+        reg.validate_cache_layout(peer_ri)
+    assert asked == [[10]]
+
+    for silent in (None, lambda global_layer_ids: None):
+        reg = _registrar(rows, pool_role_mismatch_hint=silent)
+        with pytest.raises(ValueError, match=refusal + "$"):
+            reg.validate_cache_layout(peer_ri)
+
+    # Peers with the same roles pass the role check, and the hint is not asked.
+    for layout in (rows, planes):
+        AttentionPolicy.validate_peer_compatible(layout, layout, 16, 16, role_mismatch_hint=hint)
+    assert asked == [[10]]
 
 
 def test_pp_partial_layer_overlap():

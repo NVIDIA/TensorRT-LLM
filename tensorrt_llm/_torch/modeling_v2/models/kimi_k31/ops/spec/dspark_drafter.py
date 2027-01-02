@@ -21,7 +21,9 @@ heads out of the row. Attention DP keeps every projection whole. Under Helix (TP
 by page over the ranks of each CP group, as the target's pages are, and every CP group holds all of them: a rank
 projects the queries of its TP rank's heads (every head's at TP 1), attends over the pages it owns
 (``ops/attention/dspark_window.helix_gqa_window_attention``, merged over its CP group) and keeps its ``1 / cp`` of
-those heads before ``o_proj``, which is row-parallel over the TP x CP group.
+those heads before ``o_proj``, which is row-parallel over the TP x CP group. A target that hands the drafter its
+Helix CP mapping (``helix_exchange_mapping``) has the ranks exchange those head shards and merge them in one kernel
+instead (``ops/attention/dspark_window.helix_gqa_window_shard_attention``).
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dspark_window
     gqa_window_attention,
     helix_gqa_window_attention,
     helix_gqa_window_plan,
+    helix_gqa_window_shard_attention,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import K31Linear
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.norm.rms_norm import K31RMSNorm
@@ -110,6 +113,30 @@ def rms_norm_rope(
     cos, sin = rotation.real, rotation.imag
     rotated = torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
     return rotated.to(x.dtype)
+
+
+def _helix_exchange_mapping(
+    helix_mapping: Optional[Mapping], exchange_mapping: Optional[Mapping]
+) -> Optional[Mapping]:
+    """``exchange_mapping`` when it can carry the block decode's partials: the Helix CP mapping of the very group
+    and rank that ``helix_mapping`` shards the context rows over. None without one."""
+    if exchange_mapping is None:
+        return None
+    if helix_mapping is None:
+        raise ValueError(
+            "The DSpark drafter exchanges Helix partials only over a page-sharded context."
+        )
+    if not exchange_mapping.has_cp_helix() or (
+        exchange_mapping.cp_size,
+        exchange_mapping.cp_rank,
+        list(exchange_mapping.cp_group),
+    ) != (helix_mapping.cp_size, helix_mapping.cp_rank, list(helix_mapping.cp_group)):
+        raise ValueError(
+            "The DSpark drafter's Helix exchange needs the CP group that shards its context rows: got CP"
+            f"{exchange_mapping.cp_size} rank {exchange_mapping.cp_rank} for a context sharded over CP"
+            f"{helix_mapping.cp_size} rank {helix_mapping.cp_rank}."
+        )
+    return exchange_mapping
 
 
 def _one_rank_groups(mapping: Mapping) -> Mapping:
@@ -326,6 +353,9 @@ class K31DSparkDraftModel(nn.Module):
         context_kv_only: a disaggregated context server's drafter, which only stores the prompt's context rows.
         helix_mapping: the drafter's own Helix mapping when its context rows are sharded by page over the CP ranks;
             ``draft_config.mapping`` is then that mapping.
+        helix_exchange_mapping: the target's Helix CP mapping, when the drafter's CP group is the target's. The
+            block decode then exchanges the ranks' partials as the target's attention layers do, over the
+            transport that mapping's ``cp_config`` picks; without it the partials are all-gathered.
     """
 
     # The engine DFlashWorker pages the context for a drafter that asks; dflash_forward reads a paged pool only.
@@ -358,6 +388,7 @@ class K31DSparkDraftModel(nn.Module):
         mask_token_id: Optional[int] = None,
         context_kv_only: bool = False,
         helix_mapping: Optional[Mapping] = None,
+        helix_exchange_mapping: Optional[Mapping] = None,
     ):
         super().__init__()
         cfg = draft_config.pretrained_config
@@ -370,6 +401,18 @@ class K31DSparkDraftModel(nn.Module):
         # The block decode is the drafter's own (the engine worker's attention op sets do not run it).
         self.dflash_attention_backend = "VANILLA"
         self._helix_mapping = helix_mapping
+        self._helix_exchange_mapping = _helix_exchange_mapping(
+            helix_mapping, helix_exchange_mapping
+        )
+        if self._helix_exchange_mapping is not None:
+            exchange_cp_config = self._helix_exchange_mapping.cp_config
+            transport = (
+                "NCCL" if exchange_cp_config.get("use_nccl_for_alltoall", True) else "MNNVL FIFO"
+            )
+            logger.info(
+                f"DSpark block decode exchanges its Helix partials by head shard over CP{helix_mapping.cp_size} "
+                f"({transport} all-to-all); rank {helix_mapping.cp_rank} merges its own heads"
+            )
         model_config = replace(draft_config, spec_config=None, lm_head_gather_output=False)
         # ModelConfig.extra_attrs is init=False, so replace() does not carry the shared custom-op registries.
         model_config.extra_attrs = draft_config.extra_attrs
@@ -726,6 +769,7 @@ class K31DSparkDraftModel(nn.Module):
         page_tables = ctx_page_table.index_select(0, ctx_cache_batch_idx.long()).long()
         page_size = ctx_kv_cache[0].shape[-2]
         helix = self._helix_mapping
+        exchange = self._helix_exchange_mapping
         if helix is None:
             block_pos = ctx_len.view(-1, 1) + torch.arange(block_size, device=device)
             block_pos = dflash2_ring_positions(block_pos, self._ctx_ring_rows)
@@ -790,7 +834,7 @@ class K31DSparkDraftModel(nn.Module):
                     attn.num_kv_heads_tp,
                 )
                 a = attn.o_proj(attn_out.reshape(num_tokens, attn.num_heads_tp * head_dim))
-            else:
+            elif exchange is None:
                 # Only the proposed block is replicated; committed history remains in CP-owned pages.
                 attn_out = helix_gqa_window_attention(
                     query,
@@ -806,6 +850,12 @@ class K31DSparkDraftModel(nn.Module):
                 # o_proj is row-parallel over the TP x CP group: this rank's heads of its TP rank's.
                 heads = attn.num_heads_tp_cp
                 attn_out = attn_out[:, helix.cp_rank * heads : (helix.cp_rank + 1) * heads]
+                a = attn.o_proj(attn_out.reshape(num_tokens, -1))
+            else:
+                # The same decode with the ranks' partials exchanged by head shard: this rank's heads come back.
+                attn_out = helix_gqa_window_shard_attention(
+                    query, pool, helix_plan, block_rows, num_kv_heads, head_dim, exchange
+                )
                 a = attn.o_proj(attn_out.reshape(num_tokens, -1))
 
             norm = layer.post_attention_layernorm

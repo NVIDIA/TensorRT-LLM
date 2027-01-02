@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Optional
 
@@ -754,11 +754,14 @@ class AttentionPolicy:
         peer_page_table: Optional[KVCachePageTable],
         self_tokens_per_block: Optional[int] = None,
         peer_tokens_per_block: Optional[int] = None,
+        role_mismatch_hint: Optional[Callable[[list[int]], Optional[str]]] = None,
     ) -> None:
         """Check the replicated roles and standalone draft storage of shared layers.
 
-        Draft peers must agree on head count, history window and bytes per token.
+        Draft peers must agree on pool roles, head count, history window and bytes per token.
         Use each peer's physical page width to compare draft buffers.
+        ``role_mismatch_hint`` maps the global layer ids of a draft layer whose pool roles
+        differ to advice for the refusal, or to None.
         """
         differing = find_replicated_role_mismatch(self_page_table, peer_page_table, CacheKind.PAGED)
         if differing:
@@ -786,6 +789,15 @@ class AttentionPolicy:
                 raise ValueError(
                     f"Attention peers disagree on standalone draft storage of layer {layer}"
                 )
+            # The roles of the views that the byte check below compares.
+            local_roles = sorted(set(AttentionPolicy._draft_roles(local)))
+            peer_roles = sorted(set(AttentionPolicy._draft_roles(peer)))
+            if local_roles != peer_roles:
+                hint = role_mismatch_hint([layer]) if role_mismatch_hint is not None else None
+                raise ValueError(
+                    f"Standalone draft peers hold layer {layer} under different pool roles "
+                    f"(local {local_roles}, peer {peer_roles})" + (f". {hint}" if hint else "")
+                )
             if local.total_kv_head_num != peer.total_kv_head_num:
                 raise ValueError(
                     f"Standalone draft peers have different global KV head counts on layer "
@@ -806,6 +818,15 @@ class AttentionPolicy:
                     f"per token (local {local_bytes}, peer {peer_bytes}). "
                     "Run the same drafter and draft KV dtype on the context and generation servers."
                 )
+
+    @staticmethod
+    def _draft_roles(layer_group: AttentionLayerGroup) -> list[str]:
+        """The pool roles of a standalone draft layer group's views that state their bytes."""
+        return [
+            "/".join(sorted(view.pool_role))
+            for view in layer_group.pool_views
+            if view.bytes_per_layer is not None
+        ]
 
     @staticmethod
     def _draft_bytes_per_token(layer_group: AttentionLayerGroup, tokens_per_block: int) -> dict:
