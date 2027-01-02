@@ -18,6 +18,7 @@ import logging
 import os
 import socket
 import threading
+from concurrent.futures import ALL_COMPLETED
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -775,21 +776,94 @@ def test_drain_uploads_waits_for_pending_deferred_uploads(tmp_path, monkeypatch)
         inline_output_max_bytes=0,
         upload_mode="deferred",
     )
+    state = threading.Condition()
+    wait_entered = False
+    wait_thread: threading.Thread | None = None
+    wait_timeouts: list[float | None] = []
+    drain_done = False
+    drain_errors: list[BaseException] = []
+
+    def run_drain() -> None:
+        nonlocal drain_done
+        try:
+            plugin.drain_uploads()
+        except BaseException as exc:
+            drain_errors.append(exc)
+        finally:
+            with state:
+                drain_done = True
+                state.notify_all()
+
+    drainer = threading.Thread(target=run_drain)
     try:
         report = Report([("Captured stdout call", "in-flight payload")], when="teardown")
         process_report(plugin, report)
         assert client.started.wait(timeout=5)
         assert len(plugin._pending_uploads) == 1
+        (pending_future,) = plugin._pending_uploads
+        original_result = pending_future.result
+        original_wait = s3_output.wait
 
-        releaser = threading.Timer(0.05, client.release.set)
-        releaser.start()
-        try:
-            plugin.drain_uploads()
-        finally:
-            releaser.join()
+        def tracked_result(timeout: float | None = None):
+            nonlocal wait_entered, wait_thread
+            with state:
+                wait_entered = True
+                wait_thread = threading.current_thread()
+                wait_timeouts.append(timeout)
+                state.notify_all()
+            return original_result(timeout=timeout)
+
+        def tracked_wait(fs, timeout=None, return_when=ALL_COMPLETED):
+            nonlocal wait_entered, wait_thread
+            fs_set = set(fs)
+            if pending_future in fs_set and return_when == ALL_COMPLETED:
+                with state:
+                    wait_entered = True
+                    wait_thread = threading.current_thread()
+                    wait_timeouts.append(timeout)
+                    state.notify_all()
+            return original_wait(fs_set, timeout=timeout, return_when=return_when)
+
+        monkeypatch.setattr(pending_future, "result", tracked_result)
+        monkeypatch.setattr(s3_output, "wait", tracked_wait)
+
+        drainer.start()
+        with state:
+            assert state.wait_for(lambda: wait_entered or drain_done, timeout=5), (
+                "drain_uploads() did not await the pending upload or finish within 5s"
+            )
+            entered = wait_entered
+            done_before_release = drain_done
+            waiting_thread = wait_thread
+            recorded_timeouts = list(wait_timeouts)
+
+        if drain_errors:
+            raise drain_errors[0]
+        assert entered and not done_before_release, (
+            "drain_uploads() returned before awaiting the pending upload"
+        )
+        assert waiting_thread is drainer
+        assert recorded_timeouts == [None], (
+            f"drain_uploads() awaited pending upload with finite timeout: {recorded_timeouts}"
+        )
+        assert not pending_future.done()
+        assert client.uploads == []
+
+        client.release.set()
+        with state:
+            assert state.wait_for(lambda: drain_done, timeout=5), (
+                "drain_uploads() did not finish after releasing the pending upload"
+            )
+        drainer.join(timeout=5)
+        assert not drainer.is_alive()
+        if drain_errors:
+            raise drain_errors[0]
 
         assert plugin._pending_uploads == {}
+        assert not plugin._upload_failed
         assert [upload[0] for upload in client.uploads] == [b"in-flight payload"]
     finally:
         client.release.set()
+        if drainer.is_alive():
+            drainer.join(timeout=5)
         plugin.pytest_sessionfinish(None, 0)
