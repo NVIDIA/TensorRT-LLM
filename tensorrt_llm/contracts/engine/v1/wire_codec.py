@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, TypeVar
 
@@ -1040,15 +1040,13 @@ def _write_all_fd(fd: int, mv: memoryview) -> None:
         written += n
 
 
-def write_shm_bytes(
-    raw: bytes | bytearray | memoryview, *, prefix: str = _SHM_DEFAULT_PREFIX
+def write_shm_byte_chunks(
+    chunks: Iterable[bytes | bytearray | memoryview],
+    *,
+    total_bytes: int | None = None,
+    prefix: str = _SHM_DEFAULT_PREFIX,
 ) -> pb.common_pb2.ShmLocation:
-    """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation.
-
-    Uses ``posix_fallocate`` + ``mmap`` on the primary path when supported, and falls back to
-    looped ``os.write`` when ``posix_fallocate`` is unavailable or unsupported (``EOPNOTSUPP`` /
-    ``ENOTSUP``) so exhausting ``/dev/shm`` raises a catchable ``OSError`` instead of ``SIGBUS``.
-    """
+    """Write sequential byte buffers directly into one shared-memory segment."""
     active_token = getattr(_SHM_PREFIX_LOCAL, "token", None)
     if prefix in (_SHM_DEFAULT_PREFIX, _SHM_OUTPUT_PREFIX) and active_token:
         name = f"/{prefix}{active_token}_{uuid.uuid4().hex}"
@@ -1058,8 +1056,13 @@ def write_shm_bytes(
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    mv = memoryview(raw).cast("B")
-    size = len(mv)
+    if total_bytes is None:
+        chunk_views = [memoryview(chunk).cast("B") for chunk in chunks]
+        size = sum(len(mv) for mv in chunk_views)
+        chunk_iter: Iterable[bytes | bytearray | memoryview] = chunk_views
+    else:
+        size = int(total_bytes)
+        chunk_iter = chunks
     fd = os.open(str(path), flags, 0o600)
     completed = False
     try:
@@ -1075,11 +1078,29 @@ def write_shm_bytes(
                         getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
                     ):
                         raise
+            written = 0
             if use_mmap:
                 with mmap.mmap(fd, size, access=mmap.ACCESS_WRITE) as mm:
-                    mm[:] = mv
+                    for chunk in chunk_iter:
+                        mv = memoryview(chunk).cast("B")
+                        n = len(mv)
+                        if n > 0:
+                            end = written + n
+                            if end > size:
+                                raise ValueError(f"SHM chunk stream exceeded declared size {size}")
+                            mm[written:end] = mv
+                            written = end
             else:
-                _write_all_fd(fd, mv)
+                for chunk in chunk_iter:
+                    mv = memoryview(chunk).cast("B")
+                    n = len(mv)
+                    if n > 0:
+                        if written + n > size:
+                            raise ValueError(f"SHM chunk stream exceeded declared size {size}")
+                        _write_all_fd(fd, mv)
+                        written += n
+            if written != size:
+                raise ValueError(f"SHM chunk stream wrote {written} bytes, expected {size}")
         completed = True
     finally:
         os.close(fd)
@@ -1089,6 +1110,18 @@ def write_shm_bytes(
             except OSError:
                 pass
     return pb.common_pb2.ShmLocation(name=name, offset=0, size=size)
+
+
+def write_shm_bytes(
+    raw: bytes | bytearray | memoryview, *, prefix: str = _SHM_DEFAULT_PREFIX
+) -> pb.common_pb2.ShmLocation:
+    """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation.
+
+    Uses ``posix_fallocate`` + ``mmap`` on the primary path when supported, and falls back to
+    looped ``os.write`` when ``posix_fallocate`` is unavailable or unsupported (``EOPNOTSUPP`` /
+    ``ENOTSUP``) so exhausting ``/dev/shm`` raises a catchable ``OSError`` instead of ``SIGBUS``.
+    """
+    return write_shm_byte_chunks((raw,), prefix=prefix)
 
 
 def sweep_shm_token(token: str, *, raise_on_error: bool = False) -> int:
