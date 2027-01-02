@@ -2143,6 +2143,11 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
             if (changedFileListStr.contains(it)) {
                 return true
             }
+        } || changedFileList.any { file ->
+            (file.startsWith("tests/unittest/_torch/visual_gen/modeling_v2/") &&
+                (file.contains("/multi_gpu/") || file.endsWith("_multi_gpu.py"))) ||
+            (file.startsWith("tests/integration/defs/visual_gen/modeling_v2/") &&
+                (file.contains("/multi_gpu/") || file.endsWith("test_parallel_quality.py")))
         }
     }
     catch (InterruptedException e)
