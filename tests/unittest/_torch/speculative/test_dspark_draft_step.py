@@ -17,6 +17,7 @@ slot-state advance in one launch, and the draft attention with its K/V half on a
 q RoPE in place."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -103,7 +104,7 @@ def _checkpoint_fp8(gen, rows, cols):
     return weight, exponents.to(torch.uint8).view(torch.float8_e8m0fnu)
 
 
-def _draft_model(gen):
+def _draft_model(gen, draft_len):
     """Stage 0 of the V4.1 draft on an attention-DP rank, loaded from FP8 checkpoint tensors."""
     from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
     from tensorrt_llm._torch.modules.rms_norm import RMSNorm
@@ -126,6 +127,7 @@ def _draft_model(gen):
     model.model_config = SimpleNamespace(
         mapping=Mapping(world_size=4, tp_size=4, rank=0, gpus_per_node=4, enable_attention_dp=True)
     )
+    model.block_size = draft_len
     model.checkpoint_fp8_block_size = BLOCK
     stage = nn.Module()
     stage.input_layernorm = RMSNorm(hidden_size=HIDDEN, eps=1e-6, dtype=torch.bfloat16)
@@ -194,9 +196,13 @@ def _accept(gen, gens, draft_len):
     return got[3]
 
 
-@pytest.mark.parametrize("gens,draft_len", [(25, 5), (320, 3)], ids=["mid", "hi"])
+@pytest.mark.parametrize(
+    "gens,draft_len,block",
+    [(25, 5, 6), (320, 3, 4), (16, 3, 3)],
+    ids=["mid", "hi", "joint-qkv"],
+)
 @torch.inference_mode()
-def test_dspark_draft_step(monkeypatch, gens, draft_len):
+def test_dspark_draft_step(monkeypatch, gens, draft_len, block):
     """Bitwise against the plain path: the one-launch acceptance and the K/V side stream with the
     in-place q RoPE."""
     from tensorrt_llm._torch.models import modeling_dspark as dspark
@@ -207,7 +213,9 @@ def test_dspark_draft_step(monkeypatch, gens, draft_len):
     all_rows = torch.arange(gens * width, device="cuda").view(gens, width)
     assert ((main_rows >= all_rows[:, 0]) & (main_rows <= all_rows[:, -1])).all()
 
-    stage = _draft_model(gen).mtp_layers[0]
+    stage = _draft_model(gen, draft_len).mtp_layers[0]
+    if block == draft_len and torch.cuda.get_device_capability() == (10, 3):
+        assert stage._dspark_wqkv is not None
 
     params = {
         "n_heads": HEADS,
@@ -223,7 +231,7 @@ def test_dspark_draft_step(monkeypatch, gens, draft_len):
         "q_b_norm_enabled": False,
         **stage._dspark_attn,
     }
-    x = (torch.randn(gens, width, HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
+    x = (torch.randn(gens, block, HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
     bonus = (torch.randn(gens, 1, HIDDEN, generator=gen, device="cuda") * 0.1).bfloat16()
     start_pos = torch.randint(5, 400, (gens,), generator=gen, device="cuda")
     slots = torch.randperm(gens, generator=gen, device="cuda")
@@ -237,10 +245,13 @@ def test_dspark_draft_step(monkeypatch, gens, draft_len):
             *inputs, start_pos, cache, slots, valid_len, **params, **kwargs
         )
 
-    out = attention(caches[0])
-    with monkeypatch.context() as patch:
-        patch.setattr(dspark, "private_stream", lambda *a: torch.cuda.current_stream())
-        patch.setattr(dspark, "_mla_rope_into", lambda *a: False)
+    with patch.object(dspark.F, "linear", wraps=dspark.F.linear) as linear:
+        out = attention(caches[0], wqkv=stage._dspark_wqkv)
+    joint_calls = [call for call in linear.call_args_list if call.args[1] is stage._dspark_wqkv]
+    assert len(joint_calls) == int(block == draft_len and stage._dspark_wqkv is not None)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(dspark, "private_stream", lambda *a: torch.cuda.current_stream())
+        ctx.setattr(dspark, "_mla_rope_into", lambda *a: False)
         serial = attention(caches[1])
     torch.cuda.synchronize()
     assert torch.equal(out, serial) and torch.equal(caches[0], caches[1])

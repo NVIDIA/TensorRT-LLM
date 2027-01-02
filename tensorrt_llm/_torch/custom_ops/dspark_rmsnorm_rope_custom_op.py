@@ -514,16 +514,23 @@ def _compile_dspark_paged_backfill(
 
 
 @functools.cache
-def _compile_dspark_rmsnorm_rope_draft_block(block_size: int, eps: float):
+def _compile_dspark_rmsnorm_rope_draft_block(
+    block_size: int, eps: float, strided_rows: bool = False
+):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "DSpark RMSNorm/RoPE draft-block must be warmed up before CUDA graph capture"
         )
     rows = cute.sym_int()
     batch = cute.sym_int()
-    x_fake = cute.runtime.make_fake_compact_tensor(
-        cutlass.BFloat16, (rows, _DSV4_DSPARK_HEAD_DIM), stride_order=(1, 0)
-    )
+    if strided_rows:
+        x_fake = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16, (rows, _DSV4_DSPARK_HEAD_DIM), stride=(cute.sym_int64(), 1)
+        )
+    else:
+        x_fake = cute.runtime.make_fake_compact_tensor(
+            cutlass.BFloat16, (rows, _DSV4_DSPARK_HEAD_DIM), stride_order=(1, 0)
+        )
     weight_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.BFloat16, (_DSV4_DSPARK_HEAD_DIM,), stride_order=(0,)
     )
@@ -758,14 +765,19 @@ def cute_dsl_dspark_rmsnorm_rope_draft_block(
     eps: float,
 ) -> torch.Tensor:
     """Prepare a zero-padded draft block after validating the fused contract."""
-    _validate_dspark_preparation(x, weight, freqs)
+    strided = not x.is_contiguous() and get_sm_version() == 103 and _has_regular_row_stride(x)
+    _validate_dspark_preparation(x, weight, freqs, strided_rows=strided)
     block_size = x.shape[1]
     if block_size not in _DSV4_DSPARK_BLOCK_SIZES:
         raise ValueError(
             f"DSpark draft block size must be 1 to {_DSV4_DSPARK_DRAFT_BLOCK_STORAGE_SIZE}, "
             f"got {block_size}"
         )
-    compiled = _compile_dspark_rmsnorm_rope_draft_block(block_size, eps)
+    compiled = (
+        _compile_dspark_rmsnorm_rope_draft_block(block_size, eps, True)
+        if strided
+        else _compile_dspark_rmsnorm_rope_draft_block(block_size, eps)
+    )
     output = x.new_empty((x.shape[0], _DSV4_DSPARK_DRAFT_BLOCK_STORAGE_SIZE, _DSV4_DSPARK_HEAD_DIM))
     compiled(
         x.view(-1, _DSV4_DSPARK_HEAD_DIM),
@@ -837,7 +849,7 @@ def _(
 
 
 def _validate_dspark_preparation(
-    x: torch.Tensor, weight: torch.Tensor, freqs: torch.Tensor
+    x: torch.Tensor, weight: torch.Tensor, freqs: torch.Tensor, *, strided_rows: bool = False
 ) -> None:
     if x.ndim != 3 or x.shape[-1] != _DSV4_DSPARK_HEAD_DIM or x.dtype != torch.bfloat16:
         raise ValueError(
@@ -864,7 +876,7 @@ def _validate_dspark_preparation(
             raise ValueError(
                 f"DSpark preparation {name} must be on {x.device}, got {tensor.device}"
             )
-        if not tensor.is_contiguous():
+        if not tensor.is_contiguous() and not (name == "input" and strided_rows):
             raise ValueError(
                 f"DSpark preparation {name} must be contiguous, got strides {tensor.stride()}"
             )

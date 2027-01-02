@@ -370,6 +370,11 @@ class DSparkRMSNormRoPEDraftBlockKernel(DSparkRMSNormRoPEKernel):
                     output[batch, pad_row, dim] = cutlass.BFloat16(0.0)
 
 
+DSparkRMSNormRoPEDraftBlockKernel.kernel.set_name_prefix(
+    DSparkRMSNormRoPEDraftBlockKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class DSparkBackfillKernel(DSparkRMSNormRoPEKernel):
     """Write each valid ``(interim token, stage)`` RMSNorm/RoPE row into its rolling-window slot."""
 
