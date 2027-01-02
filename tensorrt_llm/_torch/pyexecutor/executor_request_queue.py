@@ -542,8 +542,11 @@ class ExecutorRequestQueue:
             if self._checkpoint_session != checkpoint_session:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
-            if handler == "forward_hot_reload" and (not self.active
-                                                    or self.dist.rank != 0):
+            if not self.active:
+                raise RuntimeError(
+                    "Cannot enqueue control request on inactive or shut-down queue."
+                )
+            if handler == "forward_hot_reload" and self.dist.rank != 0:
                 raise RuntimeError(
                     "Cannot enqueue forward hot reload control request on inactive or non-leader queue."
                 )
