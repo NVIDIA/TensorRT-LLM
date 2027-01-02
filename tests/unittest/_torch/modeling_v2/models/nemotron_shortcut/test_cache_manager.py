@@ -981,6 +981,9 @@ def test_build_managers_syncs_separate_draft_gpu_split_errors_across_ranks(
                 use_kv_cache_manager_v2=True,
             )
             creator._mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+            creator._llm_args = SimpleNamespace(extra_resource_managers={})
+            creator._model_engine = SimpleNamespace()
+            creator._is_disagg = False
             creator._is_kv_cache_manager_v2 = True
             creator._remote_donor = None
             creator._handed_remote_donor = None

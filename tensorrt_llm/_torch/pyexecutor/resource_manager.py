@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
+    from ..kv_cache_compression.query_capture import QueryCapture
     from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 BlocksPerWindow = Dict[int, Tuple[
@@ -1412,7 +1413,7 @@ class KVCacheManager(BaseResourceManager):
 
         Target manager only: the rewind restores target-forward coverage for
         drafter hidden-state capture, and the V2 counterpart
-        (_spec_recompute_claim_limit) no-ops on draft pools for the same
+        (_recompute_claim_limit) no-ops on draft pools for the same
         reason. The gates run here rather than in __init__ because
         enable_chunked_prefill and the final attention windows are settled
         after construction.
@@ -3118,6 +3119,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
         self.draft_kv_cache_manager: Optional["KVCacheManagerV2"] = None
         self.kvcc_buffers: Optional[KVCCBuffers] = None
+        self.query_capture: Optional["QueryCapture"] = None
 
     def bind_kv_cache_managers(
         self,
@@ -3137,7 +3139,8 @@ class KVCacheCompressionManager(BaseResourceManager):
             self.unbind_kv_cache_managers()
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
-        self.kvcc_buffers = KVCCBuffers()
+        if self.kvcc_buffers is None:
+            self.kvcc_buffers = KVCCBuffers()
         # Direct binds finish here. The executor waits for all ranks to succeed.
         if self._binding_state != "binding":
             self._binding_state = "bound"
@@ -3155,6 +3158,11 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
+        if self.query_capture is not None:
+            cache = self.kv_cache_manager
+            if cache is not None and cache.required_prompt_tail == self.query_capture.recompute_tail:
+                cache.required_prompt_tail = None
+            self.query_capture.close()
         self.kvcc_buffers = None
         self._pending_prefills = None
         if self._binding_state != "binding":
@@ -3337,6 +3345,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         kv_cache_dtype_byte_size: Optional[float] = None,
     ) -> None:
         """Deliver live final chunks, then run the generation hook once per step."""
+        if self.query_capture is not None:
+            self.query_capture.commit_step(scheduled_batch)
         pending = self._pending_prefills
         if pending and scheduled_batch.context_requests_last_chunk:
             batch_id = id(scheduled_batch)
@@ -3353,7 +3363,10 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Fire :meth:`on_request_finish`."""
         if self._pending_prefills:
             self._pending_prefills.pop(request.py_request_id, None)
-        self.on_request_finish(request)
+        if self.query_capture is None:
+            self.on_request_finish(request)
+        else:
+            self.query_capture.finish_request(request, self.on_request_finish)
 
 
 class ResourceManager:

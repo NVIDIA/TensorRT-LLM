@@ -18,6 +18,7 @@ storage ABI, page-index lifetime, staging, and migration transaction, see the
 - [Architecture](#architecture)
 - [Configuration and construction](#configuration-and-construction)
 - [Iteration-driven methods](#iteration-driven-methods)
+- [Attention query capture](kv-cache-query-capture.md)
 - [Storage-bound methods](#storage-bound-methods)
 - [Ownership and failure boundaries](#ownership-and-failure-boundaries)
 - [Calibration and offline artifacts](#calibration-and-offline-artifacts)
@@ -181,6 +182,8 @@ Start with `super().bind_kv_cache_managers(target, draft)`.
 The base manager creates a fresh `self.kvcc_buffers` for each binding.
 Before binding and after unbinding, `self.kvcc_buffers` is `None`.
 Declare storage by name. Each binding owns one device allocation and, if needed, one persistent host allocation.
+If the policy declares [query capture](kv-cache-query-capture.md), the base manager reserves Q and its index tables in this layout.
+The policy only declares its own additional views.
 
 ```python
 buffers = self.kvcc_buffers

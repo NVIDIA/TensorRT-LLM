@@ -126,6 +126,7 @@ class CopySite(CopySiteEnum):
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
     # Attention metadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
+    KVCC_QUERY_INDICES = ("kvcc.query_indices", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     ATTN_HELIX_POSITION_OFFSETS = ("attn.helix_position_offsets", Direction.H2D)
     ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)

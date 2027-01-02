@@ -2593,7 +2593,7 @@ def _requests_prompt_logprobs(req: LlmRequest) -> bool:
     return isinstance(prompt_logprobs, int) and prompt_logprobs >= 0
 
 
-def _spec_recompute_claim_limit(
+def _recompute_claim_limit(
     req: LlmRequest,
     *,
     tail: int,
@@ -2610,7 +2610,7 @@ def _spec_recompute_claim_limit(
     endpoint whose required pages exist, whereas a post-claim rewind walks the
     cursor into spans whose pages an SWA life cycle never onboarded.
 
-    ``tail`` is the manager's ``_spec_recompute_tail`` (see __init__). Returns
+    ``tail`` combines the drafter and KVCC recompute requirements. Returns
     None for no cap, 0 for a full re-prefill (``tail`` < 0), else the
     block-aligned claim limit.
     """
@@ -3079,6 +3079,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
+    # Minimum local prompt suffix. The target uses the longer of this and the draft tail.
+    required_prompt_tail: Callable[[LlmRequest], int] | None = None
     # Set by the executor; see `set_first_token_close_out`.
     _first_token_closes_out: bool = False
     #: Whether the executor can schedule a pass before the previous one's
@@ -3634,7 +3636,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Recompute tail for hidden-state drafters with block reuse: cap the
         # reuse claim of cache-hit context requests so at least this many
         # prompt tokens pass through the target forward (see
-        # _spec_recompute_claim_limit). None on the spec config means the auto
+        # _recompute_claim_limit). None on the spec config means the auto
         # value never resolved; recompute everything rather than silently
         # serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
@@ -10586,13 +10588,14 @@ class KVCacheManagerV2(BaseResourceManager):
         committable for later requests. Plain ``return_context_logits``
         requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        Otherwise, leave the longer of the draft and KVCC tails. A negative
+        draft tail still requires a full re-prefill. The claim is
         capped rather than the cursor rewound afterwards: a capped claim is a
         shorter match, so the core materializes every page the recompute needs
         (SWA life cycles onboard only the sink and live-window pages at the
-        matched endpoint). The spec-tail check short-circuits before reading
-        any other manager fields so partially constructed managers carrying
-        only the class-level zero tail still work.
+        matched endpoint). With both tails disabled, the check short-circuits
+        before reading instance fields so partially constructed managers
+        carrying only the class-level defaults still work.
 
         A context-only (disaggregated) request is not capped for the spec
         recompute tail unless the drafter's layers share this manager: only
@@ -10602,13 +10605,16 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
             return 0
-        if not self._spec_recompute_tail:
+        tail = self._spec_recompute_tail
+        if tail and req.is_context_only_request and not self._shared_draft_block_width:
+            tail = 0
+        if self.required_prompt_tail is not None and tail >= 0 and not req.is_dummy:
+            tail = max(tail, self.required_prompt_tail(req))
+        if not tail:
             return None
-        if req.is_context_only_request and not self._shared_draft_block_width:
-            return None
-        return _spec_recompute_claim_limit(
+        return _recompute_claim_limit(
             req,
-            tail=self._spec_recompute_tail,
+            tail=tail,
             tokens_per_block=self.tokens_per_block,
             is_draft=self.is_draft,
         )
@@ -12387,7 +12393,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Startup allows a KV connector with speculative decoding only in
         # speculative-prefill-only mode and for DSpark on a context_only server
         # (py_executor.py). Of these, only DSpark sets a recompute tail
-        # (context_recompute_tail), so only it can cap an offer here today.
+        # (context_recompute_tail). KVCC can also require a local prompt suffix.
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, max(limit, local_end))
