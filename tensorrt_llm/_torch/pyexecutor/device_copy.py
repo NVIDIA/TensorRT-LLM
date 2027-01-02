@@ -130,6 +130,10 @@ class CopySite(CopySiteEnum):
     ATTN_HELIX_POSITION_OFFSETS = ("attn.helix_position_offsets", Direction.H2D)
     ATTN_HELIX_IS_INACTIVE_RANK = ("attn.helix_is_inactive_rank", Direction.H2D)
     ATTN_HELIX_GLOBAL_KV_LENS = ("attn.helix_global_kv_lens", Direction.H2D)
+    FLASHINFER_HELIX_RUNTIME = ("flashinfer.helix_runtime", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_INDICES = ("flashinfer.helix_window_indices", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK = ("flashinfer.helix_window_mask", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK_INDPTR = ("flashinfer.helix_window_mask_indptr", Direction.H2D)
     # TrtllmCoreMetadata reads the base lengths and applies offsets immediately.
     ATTN_BASE_SEQ_LENS = ("attn.base_seq_lens", Direction.H2D)
     ATTN_BASE_KV_LENS = ("attn.base_kv_lens", Direction.H2D)

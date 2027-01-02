@@ -176,7 +176,8 @@ def _construct_sparse_manager(
                     *,
                     token_num_upper_bound,
                     batch_size=1,
-                    max_num_draft_tokens=0: _MAX_SEQ_LEN
+                    max_num_draft_tokens=0,
+                    is_gen=False: _MAX_SEQ_LEN
                 ),
             )
         )
