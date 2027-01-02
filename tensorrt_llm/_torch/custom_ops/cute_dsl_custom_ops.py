@@ -14453,7 +14453,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _LSE_DTYPE_BYTES = 4  # float32
 
         _MMA_TILE_M = 128
-        _MAX_SPLIT_KV = 32
+        _MAX_SPLIT_KV = 64
+        _HALF_MAX_SPLIT_KV = 32
+        # Limit unused plan slots when multiple query tiles share the grid.
+        _MULTI_ROW_MAX_SPLIT_KV = 32
         # CTA waves the split targets: with one wave, the longest request of a
         # skewed decode batch sets the kernel time.
         _SPLIT_KV_WAVES = 8
@@ -14524,12 +14527,25 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return ceil_div(num_heads * seq_len_q, cls._MMA_TILE_M)
 
         @classmethod
+        def get_plan_split_cap(cls, query_tiles: int, is_fp8: bool) -> int:
+            if not is_fp8:
+                return cls._HALF_MAX_SPLIT_KV
+            return cls._MAX_SPLIT_KV if query_tiles == 1 else cls._MULTI_ROW_MAX_SPLIT_KV
+
+        @classmethod
         def get_default_split_kv(cls, B: int, S: int,
                                  max_active_blocks: int) -> int:
             """~_SPLIT_KV_WAVES waves of (2, B * S, split_kv) CTAs, as a power of
             two; ``S`` is the number of packed query tiles per request."""
             target = cls._SPLIT_KV_WAVES * max_active_blocks / (2 * B * S)
-            return min(cls._MAX_SPLIT_KV, 1 << max(0, round(math.log2(target))))
+            cap = cls.get_plan_split_cap(B * S, is_fp8=True)
+            return min(cap, 1 << max(0, round(math.log2(target))))
+
+        def _max_uniform_split_kv(self) -> int:
+            """Maximum explicit split count accepted by this kernel."""
+            if self.in_dtype == cutlass.Float8E4M3FN:
+                return self._MAX_SPLIT_KV
+            return self._HALF_MAX_SPLIT_KV
 
         @staticmethod
         def get_split_kv_candidates(B: int, S: int,
@@ -14548,25 +14564,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return [False]
 
         @classmethod
-        def get_max_split_kv_rows(cls, H: int, S: int,
-                                  max_batch_size: int) -> int:
+        def get_max_split_kv_rows(cls,
+                                  H: int,
+                                  S: int,
+                                  max_batch_size: int,
+                                  *,
+                                  max_split_kv: int = _MAX_SPLIT_KV) -> int:
             """Largest B * num_q_tiles(s) * split_kv over the batch buckets up
             to ``max_batch_size`` and every s <= S, so the bound never shrinks
             as S grows (the shared CUDA-graph workspace is sized once)."""
             return cls._max_split_kv_rows(H, S, max_batch_size,
-                                          cls._get_max_active_blocks())
+                                          cls._get_max_active_blocks(),
+                                          max_split_kv)
 
         @classmethod
         @functools.cache
-        def _max_split_kv_rows(cls, H: int, S: int, max_batch_size: int,
-                               max_active_blocks: int) -> int:
+        def _max_split_kv_rows(cls,
+                               H: int,
+                               S: int,
+                               max_batch_size: int,
+                               max_active_blocks: int,
+                               max_split_kv: int = _MAX_SPLIT_KV) -> int:
             rows = 0
             for s in range(1, S + 1):
                 num_q_tiles = cls.get_num_q_tiles(H, s)
                 bucket = 1
                 while bucket <= max(1, max_batch_size):
-                    split_kv = cls.get_default_split_kv(bucket, num_q_tiles,
-                                                        max_active_blocks)
+                    split_kv = min(
+                        cls.get_default_split_kv(bucket, num_q_tiles,
+                                                 max_active_blocks),
+                        max_split_kv)
                     if split_kv > 1:
                         rows = max(rows, bucket * num_q_tiles * split_kv)
                     bucket *= 2
@@ -14580,6 +14607,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             D: int,
             max_batch_size: int,
             acc_dtype: Type[cutlass.Numeric],
+            *,
+            max_split_kv: int = _MAX_SPLIT_KV,
         ) -> int:
             """Raw bytes reserved for split-KV intermediates.
 
@@ -14595,7 +14624,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # bound covers every batch size up-front; ``forward`` lowers
             # split_kv for a batch between two buckets instead. Each query tile
             # reserves _MMA_TILE_M rows, including its masked tail."""
-            return (cls.get_max_split_kv_rows(H, S, max_batch_size) *
+            return (cls.get_max_split_kv_rows(
+                H, S, max_batch_size, max_split_kv=max_split_kv) *
                     cls._MMA_TILE_M * (D + 1) * acc_dtype.width // 8)
 
         @classmethod
@@ -14606,6 +14636,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             D: int,
             max_batch_size: int,
             acc_dtype: Type[cutlass.Numeric],
+            *,
+            max_split_kv: int = _MAX_SPLIT_KV,
         ) -> Tuple[int, int, int, int, int]:
             """Return LSE/split-KV offsets and sizes, then total bytes."""
             lse_offset = 0
@@ -14613,7 +14645,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
             split_kv_offset = pad_up(lse_offset + lse_size,
                                      cls._WORKSPACE_ALIGN)
             split_kv_size = cls.get_max_split_kv_workspace_size(
-                H, seq_len_q, D, max_batch_size, acc_dtype)
+                H,
+                seq_len_q,
+                D,
+                max_batch_size,
+                acc_dtype,
+                max_split_kv=max_split_kv)
             workspace_size = split_kv_offset + pad_up(split_kv_size,
                                                       cls._WORKSPACE_ALIGN)
             return (lse_offset, lse_size, split_kv_offset, split_kv_size,
@@ -14637,10 +14674,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
             D: int,
             max_batch_size: int,
             acc_dtype: Type[cutlass.Numeric],
+            *,
+            max_split_kv: int = _MAX_SPLIT_KV,
         ) -> int:
             """Padded bytes for the max-batch LSE and split-KV regions."""
-            return cls.get_workspace_layout(H, seq_len_q, D, max_batch_size,
-                                            acc_dtype)[4]
+            return cls.get_workspace_layout(H,
+                                            seq_len_q,
+                                            D,
+                                            max_batch_size,
+                                            acc_dtype,
+                                            max_split_kv=max_split_kv)[4]
 
         def get_valid_tactics(
             self,
@@ -14671,9 +14714,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 ((128, 128), (128, 256)),
             ]
             max_active_blocks = self._get_max_active_blocks()
-            split_candidates = self.get_split_kv_candidates(
-                batch_size, self.get_num_q_tiles(h, seq_len_q),
-                max_active_blocks)
+            split_candidates = [
+                min(split, self._max_uniform_split_kv())
+                for split in self.get_split_kv_candidates(
+                    batch_size, self.get_num_q_tiles(h, seq_len_q),
+                    max_active_blocks)
+            ]
             persistent_candidates = self.get_is_persistent_candidates()
 
             valid = []
@@ -14858,10 +14904,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
             mma_pv_tiler_mn = (128, 256)
             max_active_blocks = self._get_max_active_blocks()
             bucketed_batch_size = last_positive_power_of_2(batch_size)
-            split_kv = self.get_default_split_kv(
-                bucketed_batch_size,
-                self.get_num_q_tiles(self.num_heads, self.seq_len_q),
-                max_active_blocks)
+            split_kv = min(
+                self.get_default_split_kv(
+                    bucketed_batch_size,
+                    self.get_num_q_tiles(self.num_heads, self.seq_len_q),
+                    max_active_blocks), self._max_uniform_split_kv())
             return (mma_qk_tiler_mn, mma_pv_tiler_mn, split_kv, False)
 
         # The kernel depends on the inputs' shapes alone: meta inputs compile it, from CUDA
@@ -14901,7 +14948,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         shape (B), dtype: int32.
                     inputs[6] (o): Output tensor of shape (H, D, S_q, B).
                     inputs[7] (workspace): Contiguous raw workspace with at least
-                        the workspace_size returned by get_workspace_layout.
+                        the workspace_size for the runner's split-KV cap.
                     inputs[8] (softmax_stats): Optional contiguous float32 tensor
                         of shape (B * S_q, H, 2). The kernel writes an equivalent
                         softmax (max, sum) pair for Helix reduction.
@@ -14999,10 +15046,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     batch_size, seq_len_q, self.num_heads,
                     2).permute(2, 1, 0, 3)
             max_batch_size = max(batch_size, self.max_batch_size)
+            max_split_kv = self._max_uniform_split_kv()
             (lse_offset, lse_size, split_kv_offset, split_kv_size,
              required_workspace_size) = self.get_workspace_layout(
-                 self.num_heads, seq_len_q, d_latent, max_batch_size,
-                 cutlass.Float32)
+                 self.num_heads,
+                 seq_len_q,
+                 d_latent,
+                 max_batch_size,
+                 cutlass.Float32,
+                 max_split_kv=max_split_kv)
 
             if not workspace.is_contiguous():
                 raise RuntimeError(
@@ -15032,7 +15084,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             fitting_split_kv = split_kv_rows // (
                 batch_size * self.get_num_q_tiles(self.num_heads, seq_len_q))
             use_workspace = split_kv > 1 and fitting_split_kv >= 1
-            split_kv = max(1, min(split_kv, fitting_split_kv))
+            split_kv = max(1, min(split_kv, fitting_split_kv, max_split_kv))
 
             if kv_bounds is not None and AutoTuner.get().is_tuning_mode:
                 # Profiling rebuilds cache_seqs at bucketed sizes but input 9
@@ -15096,6 +15148,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self._CLUSTER_SHAPE_MNK[0] * self._CLUSTER_SHAPE_MNK[1] *
                     self._CLUSTER_SHAPE_MNK[2])
 
+                # Compile a banded FP8 reducer for underfilled batches.
+                # The launch checks the actual batch before selecting it.
+                # The half-precision kernel keeps its single-band layout.
+                reducer_d_tiles = 1
+                if has_fp8_input and use_workspace:
+                    reducer_d_tiles = self.kernel_class.get_reducer_d_tiles(
+                        self.num_heads * seq_len_q, _get_num_sms())
                 mla = self.kernel_class(
                     cutlass.Float32,  # acc_dtype
                     cutlass.Float32,  # lse_dtype
@@ -15109,9 +15168,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     is_var_split_kv,
                     num_heads=self.num_heads,
                     seq_len_q=seq_len_q,
+                    reducer_d_tiles=reducer_d_tiles,
                     # The variable split-KV reducer needs the generic capacity.
                     reducer_max_splits=(MLA_DECODE_MAX_SPLITS
-                                        if is_var_split_kv else 32),
+                                        if is_var_split_kv else max_split_kv),
                     emit_softmax_stats=self.emit_softmax_stats,
                 )
                 q_latent_ct = cute.runtime.from_dlpack(

@@ -86,6 +86,61 @@ def test_mla_decode_split_kv_is_a_bounded_power_of_two() -> None:
 
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
+def test_mla_decode_uniform_split_cap_follows_kernel_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a single FP8 query tile can use the 64-slot default grid."""
+    import cutlass
+
+    runner_cls = _mla_decode_runner_cls()
+    monkeypatch.setattr(runner_cls, "_get_max_active_blocks", classmethod(lambda cls: 296))
+    fp8 = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=1, page_size=32)
+    bf16 = runner_cls(in_dtype=cutlass.BFloat16, num_heads=128, seq_len_q=1, page_size=32)
+    assert runner_cls._MAX_SPLIT_KV == 64
+    assert fp8._max_uniform_split_kv() == 64
+    assert bf16._max_uniform_split_kv() == 32
+    # One request, one query tile: the fp8 default fills a full wave, the
+    # bf16 default stays within its kernel's cap.
+    assert fp8.default_tactic(1)[2] == 64
+    assert bf16.default_tactic(1)[2] == 32
+    # More than one query-tile row: the default grid keeps the multi-row cap
+    # (a larger grid's empty plan slots cost more than they ever recover).
+    assert fp8.default_tactic(4)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
+    two_tiles = runner_cls(in_dtype=cutlass.Float8E4M3FN, num_heads=128, seq_len_q=2, page_size=32)
+    assert runner_cls.get_num_q_tiles(128, 2) == 2
+    assert two_tiles.default_tactic(1)[2] == runner_cls._MULTI_ROW_MAX_SPLIT_KV
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
+def test_fp8_mla_split_limits() -> None:
+    import cutlass
+
+    from tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_decode_fp8 import (
+        BlackwellMultiHeadLatentAttentionForwardFP8 as FP8,
+    )
+
+    config = dict(
+        B=1,
+        S=1,
+        K=65536,
+        H=128,
+        L=512,
+        R=64,
+        in_dtype=cutlass.Float8E4M3FN,
+        out_dtype=cutlass.BFloat16,
+        acc_dtype=cutlass.Float32,
+        lse_dtype=cutlass.Float32,
+        mma_qk_tiler_mn=(128, 128),
+        mma_pv_tiler_mn=(128, 256),
+        is_persistent=False,
+        is_var_seq=True,
+        is_var_split_kv=False,
+        page_size=64,
+    )
+    assert FP8.can_implement(**config, split_kv=64)
+    assert not FP8.can_implement(**config, split_kv=65)
+    assert [FP8.get_reducer_d_tiles(rows, 148) for rows in (32, 64, 256)] == [4, 2, 1]
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="nvidia-cutlass-dsl is not installed")
 @pytest.mark.parametrize("num_heads", [8, 128])
 def test_mla_decode_split_kv_workspace_rows_cover_every_bucket(num_heads: int) -> None:
     """The CUDA-graph workspace is sized once, so its row bound must cover every
