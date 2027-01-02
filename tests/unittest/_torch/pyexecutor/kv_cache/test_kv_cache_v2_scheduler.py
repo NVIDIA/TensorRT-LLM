@@ -2759,7 +2759,17 @@ class TestUnpairedDraftAdmission:
         ]
         draft_mgr._has_windowed_layer_groups = window_size is not None
         draft_mgr.impl.get_life_cycle_pool_group_indices.return_value = [0]
-        stats_mock = Mock(return_value={0: SimpleNamespace(total=total_blocks)})
+        stats_mock = Mock(
+            return_value=[
+                SimpleNamespace(
+                    total=total_blocks,
+                    available=total_blocks,
+                    free=total_blocks,
+                    unavailable=0,
+                    evictable=0,
+                )
+            ]
+        )
         draft_mgr._get_storage_statistics = stats_mock
 
         class _NativePoolCache:
@@ -2886,6 +2896,53 @@ class TestUnpairedDraftAdmission:
         mgr2.revert_allocate_context.assert_not_called()
         mgr2.resize_context.assert_called_once_with(reuse_req, 1536)
         assert draft_mgr2.kv_cache_map[12].capacity == 2048
+
+        # Case 3: Unpaired target prefix claim (512 reused, 1,472 remaining on 1,984-token prompt,
+        # 3 extra tokens, 64 idle blocks = 2,048 tokens) followed by transient draft admit_mirror
+        # refusal must defer without terminal rejection and schedule once pressure clears in both
+        # chunked and non-chunked modes.
+        for chunked in (True, False):
+
+            def claim_512_fit(request):
+                request.context_current_position = 512
+                request.context_remaining_length = 1472
+                return True
+
+            mgr3 = make_kv_cache_manager(
+                tokens_per_block=32,
+                enable_block_reuse=True,
+                prepare_context_fn=claim_512_fit,
+            )
+            draft_mgr3, _ = self._make_host_draft_manager(total_blocks=64, extra_tokens=3)
+            allow_mirror = {"ok": False}
+            draft_mgr3.impl.cache_tier_list = [0]
+            draft_mgr3.impl.get_storage_statistics = lambda _level: [
+                SimpleNamespace(available=64 if allow_mirror["ok"] else 0, evictable=0)
+            ]
+            orig_admit = draft_mgr3.admit_mirror
+            draft_mgr3.admit_mirror = lambda request: (
+                orig_admit(request) if allow_mirror["ok"] else False
+            )
+            sched3 = make_scheduler(
+                mgr3,
+                max_num_tokens=4096,
+                draft_kv_cache_manager=draft_mgr3,
+                ctx_chunk_config=(
+                    (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32) if chunked else None
+                ),
+            )
+            fit_req = make_ctx_request(13, context_remaining_length=1984, prompt_len=1984)
+            fit_req.is_dummy = False
+            out3_defer = sched3.schedule_request([fit_req], set())
+            assert out3_defer.context_requests == []
+            assert sched3.take_lost_kv_requests() == []
+            fit_req.context_current_position = 0
+            fit_req.context_remaining_length = 1984
+            allow_mirror["ok"] = True
+            out3_admit = sched3.schedule_request([fit_req], set())
+            assert ids(out3_admit.context_requests) == [13]
+            assert sched3.take_lost_kv_requests() == []
+            assert draft_mgr3.kv_cache_map[13].capacity == 1987
 
     def test_multimodal_chunk_with_per_pass_cap_snaps_down_within_draft_limit(
         self, monkeypatch: pytest.MonkeyPatch
@@ -11006,3 +11063,159 @@ class TestColdPrefixResumePreflight:
             assert draft_seen_specs == [None]
             assert target_mgr.prepare_context_cache.call_count == (1 if expected_ids == [] else 2)
             assert draft_mgr.free_resources.call_count >= 1
+
+    def test_joint_draft_cold_prefix_preflight_rejects_permanent_overflow_and_defers_transient_pressure(
+        self,
+    ) -> None:
+        """Cold-prefix preflight on a joint draft pool rejects permanent overflow on pass 1
+        while preserving deferral and recovery under transient pressure for fitting prompts.
+        """
+
+        def _make_joint_env(
+            *,
+            available_blocks: int,
+            cold_tokens: int,
+            chunked: bool = True,
+        ):
+            target_mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=True,
+                enable_joint_kv_cache_reuse=True,
+                enable_block_reuse=True,
+            )
+            draft_mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=True,
+                enable_joint_kv_cache_reuse=True,
+                enable_block_reuse=True,
+            )
+            host_draft, _ = TestUnpairedDraftAdmission._make_host_draft_manager(
+                total_blocks=64, extra_tokens=0
+            )
+            draft_pf = _make_preflight_manager_stub(
+                tokens_per_block=32,
+                available=available_blocks,
+                total=64,
+                max_util_for_resume=0.95,
+            )
+            draft_mgr.mapping = host_draft.mapping
+            draft_mgr._kv_alloc_extra_tokens = host_draft._kv_alloc_extra_tokens
+            draft_mgr.max_idle_gpu_pool_tokens = host_draft.max_idle_gpu_pool_tokens
+            draft_mgr.can_fit_idle_gpu_pool = host_draft.can_fit_idle_gpu_pool
+            draft_mgr.can_resume_fresh_cache.return_value = True
+            target_mgr.can_resume_fresh_cache.return_value = True
+            draft_mgr._context_preflight_spec = None
+            target_mgr._context_preflight_spec = None
+            draft_mgr.probe_context_reuse.side_effect = lambda _r: cold_tokens
+            target_mgr.probe_context_reuse.side_effect = lambda _r: cold_tokens
+            state = {"available": available_blocks}
+            draft_mgr.impl = SimpleNamespace(
+                cache_tier_list=[0, 1],
+                get_storage_statistics=lambda level: (
+                    [
+                        SimpleNamespace(
+                            total=64,
+                            available=state["available"],
+                            free=state["available"],
+                            unavailable=64 - state["available"],
+                            evictable=0,
+                        )
+                    ]
+                    if level == 0
+                    else [
+                        SimpleNamespace(total=64, available=64, free=64, unavailable=0, evictable=0)
+                    ]
+                ),
+            )
+
+            def _draft_prep(req: Mock, reuse_limit: int | None = None) -> int | None:
+                avail = state["available"]
+                draft_pf._get_storage_statistics.return_value = [
+                    SimpleNamespace(
+                        total=64,
+                        available=avail,
+                        free=avail,
+                        unavailable=64 - avail,
+                        evictable=0,
+                    )
+                ]
+                cold_cache = SimpleNamespace(
+                    is_active=False,
+                    cached_tokens_by_level=(0, cold_tokens),
+                    num_committed_tokens=cold_tokens,
+                    capacity=cold_tokens,
+                )
+                draft_pf._context_preflight_spec = draft_mgr._context_preflight_spec
+                ok = draft_pf._can_fit_context_resume(req, cold_cache)
+                draft_mgr._last_preflight_failed_chunk_tokens = (
+                    draft_pf._last_preflight_failed_chunk_tokens
+                )
+                draft_mgr._last_preflight_failed_position = draft_pf._last_preflight_failed_position
+                return cold_tokens if ok else None
+
+            draft_mgr.prepare_context_cache.side_effect = _draft_prep
+            target_mgr.prepare_context_cache.side_effect = (
+                lambda _req, reuse_limit=None: cold_tokens
+                if reuse_limit is None
+                else min(cold_tokens, reuse_limit)
+            )
+            sched = make_scheduler(
+                target_mgr,
+                max_num_tokens=4096,
+                ctx_chunk_config=(
+                    (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32) if chunked else None
+                ),
+                draft_kv_cache_manager=draft_mgr,
+            )
+            return sched, state
+
+        def _make_req(req_id: int, prompt_len: int) -> Mock:
+            req = make_ctx_request(
+                req_id, context_remaining_length=prompt_len, prompt_len=prompt_len
+            )
+            req.is_dummy = False
+            req.is_disagg_generation_init_state = False
+            return req
+
+        # 1. Permanent overflow with a 512-token cold prefix on an idle 64-block (2,048-token)
+        #    draft pool: chunk-dependent preflight fails, and the scheduler rejects on pass 1.
+        sched_over, _ = _make_joint_env(available_blocks=64, cold_tokens=512, chunked=True)
+        req_over = _make_req(1, 2112)
+        out_over = sched_over.schedule_request([req_over], set())
+        assert out_over.context_requests == []
+        assert [r.py_request_id for r, _ in sched_over.take_lost_kv_requests()] == [1]
+        assert sched_over._ctx_prepare_failed is False
+
+        # 2. Permanent overflow where resume_blocks > idle available (unconditional preflight
+        #    refusal with failed_chunk=0): rejected on pass 1 in both chunked and non-chunked modes.
+        for chunked in (True, False):
+            sched_uncond, _ = _make_joint_env(
+                available_blocks=64, cold_tokens=2080, chunked=chunked
+            )
+            req_uncond = _make_req(2, 2112)
+            out_uncond = sched_uncond.schedule_request([req_uncond], set())
+            assert out_uncond.context_requests == []
+            assert [r.py_request_id for r, _ in sched_uncond.take_lost_kv_requests()] == [2]
+
+        # 3. Fitting 1,984-token cold-prefix prompt under temporary pressure (30/64 blocks free):
+        #    defers without terminal rejection, then schedules once pressure clears (64/64 free).
+        sched_press, state_press = _make_joint_env(
+            available_blocks=30, cold_tokens=512, chunked=True
+        )
+        req_press = _make_req(3, 1984)
+        out_press_1 = sched_press.schedule_request([req_press], set())
+        assert out_press_1.context_requests == []
+        assert sched_press.take_lost_kv_requests() == []
+        assert sched_press._ctx_prepare_failed is True
+
+        state_press["available"] = 64
+        out_press_2 = sched_press.schedule_request([req_press], set())
+        assert ids(out_press_2.context_requests) == [3]
+        assert sched_press.take_lost_kv_requests() == []
+
+        # 4. Fitting 1,984-token cold-prefix control on an idle pool schedules on pass 1.
+        sched_fit, _ = _make_joint_env(available_blocks=64, cold_tokens=512, chunked=True)
+        req_fit = _make_req(4, 1984)
+        out_fit = sched_fit.schedule_request([req_fit], set())
+        assert ids(out_fit.context_requests) == [4]
+        assert sched_fit.take_lost_kv_requests() == []

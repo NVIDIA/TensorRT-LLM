@@ -3355,6 +3355,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if not self._prepare_context_pair_with_preflight(req, preflight_spec, include_draft=False):
             preflight_chunk, _ = self._consume_preflight_failure()
+            if (
+                self._short_manager is not None
+                and self._short_manager is self._joint_draft_manager
+                and req.is_first_context_chunk
+                and self._reject_unfit_draft_context(
+                    req,
+                    req.context_remaining_length + draft_len,
+                    max(0, req.context_current_position + req.context_remaining_length - 1),
+                )
+            ):
+                return ScheduleAction.SKIP, 0, False
             if preflight_chunk > 0 and self._snapshot_gpu_can_resume():
                 if self.enable_prefix_aware_scheduling and not budget.can_fit_tokens(
                     preflight_chunk + draft_len
@@ -3585,9 +3596,25 @@ class KVCacheV2Scheduler(RequestScheduler):
             draft_len=get_draft_token_length(req),
         )
         if not self._prepare_context_pair_with_preflight(req, preflight_spec):
+            failed_chunk, failed_pos = self._consume_preflight_failure()
+            if (
+                self._short_manager is not None
+                and self._short_manager is self._joint_draft_manager
+                and req.is_first_context_chunk
+                and self._draft_idle_context_limit(
+                    req,
+                    failed_chunk or req.context_remaining_length,
+                    req.context_remaining_length,
+                )
+                == 0
+            ):
+                self._reject_request(
+                    req,
+                    f"Request {req.request_id} context chunk exceeds idle draft KV cache capacity",
+                )
+                return ScheduleAction.SKIP, 0, False
             self._ctx_prepare_failed = True
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
-            failed_chunk, failed_pos = self._consume_preflight_failure()
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
             # A first chunk never preempts here (_preempt_for_resume needs a started
