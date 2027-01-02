@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
 
@@ -22,34 +23,111 @@ def _is_sm100_multi_gpu(world_size: int) -> bool:
     )
 
 
+def _collective_qkv_sdpa_reference(
+    per_rank_inputs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    weight: torch.Tensor,
+    norm_q: torch.Tensor,
+    norm_k: torch.Tensor,
+    *,
+    rank: int,
+    valid_seq_len: int,
+    scale: float,
+    rank_rows: tuple[int, ...],
+) -> torch.Tensor:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.rope import (
+        apply_minimax_h3_rotary_emb,
+    )
+
+    num_heads, head_dim = 56, 128
+    hd = num_heads * head_dim
+
+    def _rms(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        tf = t.float()
+        return (tf * torch.rsqrt(tf.pow(2).mean(-1, keepdim=True) + 1e-6) * w.float()).to(
+            torch.bfloat16
+        )
+
+    qs, ks, vs = [], [], []
+    for x_r, cos_r, sin_r in per_rank_inputs:
+        qkv = F.linear(x_r.float(), weight.float()).to(torch.bfloat16)
+        s_r = x_r.shape[0]
+        q = apply_minimax_h3_rotary_emb(
+            _rms(qkv[:, :hd].view(1, s_r, num_heads, head_dim), norm_q), cos_r, sin_r
+        )
+        k = apply_minimax_h3_rotary_emb(
+            _rms(qkv[:, hd : 2 * hd].view(1, s_r, num_heads, head_dim), norm_k), cos_r, sin_r
+        )
+        v = qkv[:, 2 * hd :].view(1, s_r, num_heads, head_dim)
+        qs.append(q)
+        ks.append(k)
+        vs.append(v)
+    q_all = torch.cat(qs, dim=1)
+    k_all = torch.cat(ks, dim=1)
+    v_all = torch.cat(vs, dim=1)
+    s_total = q_all.shape[1]
+    s_run = min(valid_seq_len, s_total)
+    out = (
+        F.scaled_dot_product_attention(
+            q_all[:, :s_run].transpose(1, 2).float(),
+            k_all[:, :s_run].transpose(1, 2).float(),
+            v_all[:, :s_run].transpose(1, 2).float(),
+            scale=scale,
+        )
+        .transpose(1, 2)
+        .to(torch.bfloat16)
+    )
+    if s_run < s_total:
+        out = F.pad(out, (0, 0, 0, 0, 0, s_total - s_run))
+    row_start = sum(rank_rows[:rank])
+    row_end = row_start + rank_rows[rank]
+    return out[:, row_start:row_end, :, :].contiguous()
+
+
 def _check_u4_multi_gpu_ops(rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.components import (
+        hetero_fmha as hetero_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.components import (
+        sequence_sharder as seq_sharder_mod,
+    )
+
+    head_cutoffs_for_layer = hetero_mod.head_cutoffs_for_layer
+    H3SequenceSharder = seq_sharder_mod.H3SequenceSharder
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.components.tiled_vae import (
+        _assign_distributed_tiles,
+        solve_minimax_tile_counts,
+    )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
         qkv_qk_rope_p2p_cute as qkv_kernel,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
         ulysses_p2p_out_overlap as overlap_kernel,
     )
-
-    HEAD_DIM, K_DIM = qkv_kernel.HEAD_DIM, qkv_kernel.K_DIM
-    N_QKV, ROT = qkv_kernel.N_QKV, qkv_kernel.ROT
-    OVERLAP_MIN_LOCAL_ROWS = overlap_kernel.OVERLAP_MIN_LOCAL_ROWS
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.ops.qkv_qk_rope import (
         h3_qkv_qk_norm_rope_p2p,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.ops.ulysses_qkv import (
         cleanup_ulysses_p2p_workspaces,
+        clear_active_ulysses_token_shard,
+        clear_active_ulysses_valid_seq_len,
         h3_ulysses_p2p_out,
         h3_ulysses_p2p_out_overlap,
         h3_ulysses_p2p_qkv,
         register_ulysses_p2p_group,
+        set_active_ulysses_token_shard,
+        set_active_ulysses_valid_seq_len,
         ulysses_qkv_all_to_all,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.runtime_state import (
         U4RuntimeState,
         u4_runtime_state_context,
     )
+
+    HEAD_DIM, K_DIM = qkv_kernel.HEAD_DIM, qkv_kernel.K_DIM
+    N_QKV, ROT = qkv_kernel.N_QKV, qkv_kernel.ROT
+    OVERLAP_MIN_LOCAL_ROWS = overlap_kernel.OVERLAP_MIN_LOCAL_ROWS
 
     world_size = 4
     dist.init_process_group(
@@ -213,6 +291,103 @@ def _check_u4_multi_gpu_ops(rank: int, init_method: str) -> None:
                         heads_first=heads_first,
                     )
                     torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+
+            # Production zero-guard slot handoff: forward_split_slot -> forward_fmha_cute_from_slot
+            # covering both uniform and heterogeneous-head + uneven-token-shard configurations.
+            scale = 1.0 / math.sqrt(HEAD_DIM)
+            for rank_rows, head_counts in (
+                ((256, 256, 256, 256), (14, 14, 14, 14)),
+                ((256, 288, 256, 320), (16, 14, 14, 12)),
+            ):
+                s_total = sum(rank_rows)
+                valid_s = s_total - 17
+                o1, o2, o3, local_h, head_off = head_cutoffs_for_layer(head_counts, rank)
+                if len(set(rank_rows)) > 1:
+                    set_active_ulysses_token_shard(
+                        group_name,
+                        rank=rank,
+                        world_size=world_size,
+                        rank_rows=rank_rows,
+                        device=device,
+                    )
+                else:
+                    clear_active_ulysses_token_shard(group_name)
+                set_active_ulysses_valid_seq_len(group_name, valid_s)
+                per_rank_inputs = []
+                for src, m_r in enumerate(rank_rows):
+                    gen_i = torch.Generator().manual_seed(80 + src + sum(head_counts[:2]))
+                    x_r = (torch.randn(m_r, K_DIM, generator=gen_i) * 0.15).to(
+                        device=device, dtype=torch.bfloat16
+                    )
+                    angles = torch.randn(m_r, ROT, generator=gen_i).to(
+                        device=device, dtype=torch.float32
+                    )
+                    per_rank_inputs.append((x_r, angles.cos(), angles.sin()))
+                x, cos, sin = per_rank_inputs[rank]
+                qkv_token = h3_qkv_qk_norm_rope_p2p.forward_split_slot(
+                    x,
+                    weight,
+                    norm_q,
+                    norm_k,
+                    cos,
+                    sin,
+                    group_name,
+                    world_size=world_size,
+                    tail_heads=2,
+                    local_heads=local_h,
+                    o1=o1,
+                    o2=o2,
+                    o3=o3,
+                )
+                out_slot = h3_ulysses_p2p_out_overlap.forward_fmha_cute_from_slot(
+                    qkv_token,
+                    x.unsqueeze(0),
+                    group_name,
+                    world_size,
+                    scale,
+                    "ce4_tailv8",
+                    head_offset=head_off,
+                    full_heads=56,
+                    valid_seq_len=valid_s,
+                )
+                out_ref = _collective_qkv_sdpa_reference(
+                    per_rank_inputs,
+                    weight,
+                    norm_q,
+                    norm_k,
+                    rank=rank,
+                    valid_seq_len=valid_s,
+                    scale=scale,
+                    rank_rows=rank_rows,
+                )
+                torch.testing.assert_close(out_slot, out_ref, rtol=3e-2, atol=3e-2)
+            clear_active_ulysses_token_shard(group_name)
+            clear_active_ulysses_valid_seq_len(group_name)
+
+            # Sequence sharder uneven 4-GPU gather round-trip.
+            from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+            vgm = VisualGenMapping(world_size=4, rank=rank, tp_size=1, ulysses_size=4)
+            sharder = H3SequenceSharder(vgm, num_attention_heads=56)
+            full_seq = torch.arange(1 * 23 * 8, device=device, dtype=torch.bfloat16).view(1, 23, 8)
+            counts = (7, 6, 5, 5)
+            r0 = sum(counts[:rank])
+            gathered_seq = sharder.gather(
+                full_seq[:, r0 : r0 + counts[rank]], dim=1, unpad_to=23, rank_rows=counts
+            )
+            torch.testing.assert_close(gathered_seq, full_seq, rtol=0, atol=0)
+
+            # Distributed VAE tile assignment + all_gather consistency across 4 ranks.
+            tile_counts = solve_minimax_tile_counts(12, [1.0, 1.05, 0.95, 1.0])
+            assert sum(tile_counts) == 12
+            assigned, _, _ = _assign_distributed_tiles(
+                12, world_size, (max(tile_counts),), rank_counts=tile_counts
+            )
+            local_ids = torch.tensor(assigned[rank], dtype=torch.int64, device=device)
+            gathered_ids: list[list[int]] = [[] for _ in range(world_size)]
+            dist.all_gather_object(gathered_ids, local_ids.tolist(), group=group)
+            assert sorted(tid for part in gathered_ids for tid in part) == list(range(12))
+
             dist.barrier()
             cleanup_ulysses_p2p_workspaces(group_name)
     finally:
