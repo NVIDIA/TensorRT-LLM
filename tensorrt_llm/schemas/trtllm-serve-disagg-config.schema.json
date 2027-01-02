@@ -11866,6 +11866,99 @@
       "title": "SparseKvCacheOffloadConfig",
       "type": "object"
     },
+    "SparseOffloadMtp": {
+      "if": {
+        "properties": {
+          "decoding_type": {
+            "const": "MTP"
+          }
+        },
+        "required": [
+          "decoding_type"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "max_total_draft_tokens": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_total_draft_tokens"
+          ]
+        },
+        "not": {
+          "allOf": [
+            {
+              "properties": {
+                "acceptance_rate_window_size": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "acceptance_rate_window_size"
+              ]
+            },
+            {
+              "properties": {
+                "acceptance_rate_threshold": {
+                  "exclusiveMinimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "acceptance_rate_threshold"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "draft_len_schedule": {
+            "type": "null"
+          },
+          "use_dynamic_tree": {
+            "const": false
+          },
+          "use_mtp_vanilla": {
+            "const": false
+          }
+        },
+        "then": {
+          "anyOf": [
+            {
+              "properties": {
+                "max_draft_len": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "max_draft_len"
+              ]
+            },
+            {
+              "not": {
+                "required": [
+                  "max_draft_len"
+                ]
+              },
+              "properties": {
+                "num_nextn_predict_layers": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "num_nextn_predict_layers"
+              ]
+            }
+          ]
+        }
+      }
+    },
     "StoreHostDonorConfig": {
       "additionalProperties": false,
       "allOf": [
@@ -13540,6 +13633,290 @@
                         "type": "string"
                       }
                     }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "enable_kv_cache_offload": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enable_kv_cache_offload"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "sparse_attention_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "context_servers"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "speculative_config": {
+                "$ref": "#/$defs/SparseOffloadMtp"
+              }
+            }
+          },
+          "speculative_config": {
+            "$ref": "#/$defs/SparseOffloadMtp"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "enable_kv_cache_offload": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enable_kv_cache_offload"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "sparse_attention_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "generation_servers"
+        ]
+      },
+      "then": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "speculative_config": {
+                "$ref": "#/$defs/SparseOffloadMtp"
+              }
+            }
+          },
+          "speculative_config": {
+            "$ref": "#/$defs/SparseOffloadMtp"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "sparse_attention_config": {
+            "properties": {
+              "enable_kv_cache_offload": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_cache_offload"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "sparse_attention_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "speculative_config": {
+                "$ref": "#/$defs/SparseOffloadMtp"
+              }
+            }
+          },
+          "generation_servers": {
+            "properties": {
+              "speculative_config": {
+                "$ref": "#/$defs/SparseOffloadMtp"
+              }
+            }
+          },
+          "speculative_config": {
+            "$ref": "#/$defs/SparseOffloadMtp"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "speculative_config": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "speculative_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "context_servers"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "kv_cache_offload_config": {
+                    "properties": {
+                      "gpu_cache_factor": {
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "sparse_attention_config": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "speculative_config": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "speculative_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "generation_servers"
+        ]
+      },
+      "then": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "kv_cache_offload_config": {
+                    "properties": {
+                      "gpu_cache_factor": {
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "sparse_attention_config": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "speculative_config": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "speculative_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "kv_cache_offload_config": {
+                    "properties": {
+                      "gpu_cache_factor": {
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "generation_servers": {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "kv_cache_offload_config": {
+                    "properties": {
+                      "gpu_cache_factor": {
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "sparse_attention_config": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "minimum": 1
                   }
                 }
               }

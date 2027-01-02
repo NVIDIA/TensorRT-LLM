@@ -3021,6 +3021,67 @@ def test_shared_sparse_offload_sizing_rule(
             config_cls(**values)
 
 
+@pytest.mark.parametrize(
+    ("options", "valid"),
+    [
+        ({"max_total_draft_tokens": 3}, False),
+        ({"max_total_draft_tokens": 3, "max_draft_len": 0}, False),
+        ({"max_total_draft_tokens": 3, "num_nextn_predict_layers": 0}, False),
+        (
+            {"max_total_draft_tokens": 3, "max_draft_len": None, "num_nextn_predict_layers": 3},
+            False,
+        ),
+        ({"max_total_draft_tokens": 3, "num_nextn_predict_layers": 3}, True),
+        ({"max_total_draft_tokens": 3, "max_draft_len": 2}, True),
+        ({"max_total_draft_tokens": None}, True),
+        ({"max_draft_len": 3, "use_mtp_vanilla": True}, False),
+        ({"max_draft_len": 3, "use_dynamic_tree": True, "dynamic_tree_max_topK": 2}, False),
+        ({"max_draft_len": 3, "draft_len_schedule": {"1": 3, "2": 1}}, False),
+        ({"acceptance_rate_window_size": 10, "acceptance_rate_threshold": 0.5}, False),
+        ({"acceptance_rate_window_size": 10, "acceptance_rate_threshold": 0}, True),
+    ],
+)
+def test_sparse_offload_mtp_options(schemas: dict[str, dict], options: dict, valid: bool) -> None:
+    sparse = {"sparse_attention_config": {"algorithm": "dsa", "enable_kv_cache_offload": True}}
+    mtp = {"speculative_config": {"decoding_type": "MTP", **options}}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(sparse | mtp) == valid
+        assert validator.is_valid(mtp)
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid(mtp | {"generation_servers": sparse}) == valid
+            assert validator.is_valid(sparse | {"context_servers": mtp}) == valid
+
+
+def test_sparse_offload_inheritance_is_per_worker(schemas: dict[str, dict]) -> None:
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    sparse = {
+        "sparse_attention_config": {"algorithm": "deepseek_v4", "enable_kv_cache_offload": True}
+    }
+    vanilla = {"speculative_config": {"decoding_type": "MTP", "use_mtp_vanilla": True}}
+    assert validator.is_valid({"context_servers": vanilla, "generation_servers": sparse})
+    assert validator.is_valid(vanilla | {"generation_servers": {"sparse_attention_config": None}})
+    assert validator.is_valid(vanilla | {"sparse_attention_config": {"algorithm": "dsa"}})
+    assert not validator.is_valid({"generation_servers": sparse | vanilla})
+    assert validator.is_valid(sparse | {"generation_servers": {"speculative_config": None}})
+    assert validator.is_valid(sparse | {"speculative_config": {"decoding_type": "AUTO"}})
+
+
+def test_inherited_single_query_offload_sizing(schemas: dict[str, dict]) -> None:
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    single_query = {"speculative_config": None}
+    for factor, valid in [(0.8, False), (1.0, True)]:
+        sparse = {
+            "sparse_attention_config": {
+                "algorithm": "dsa",
+                "enable_kv_cache_offload": True,
+                "kv_cache_offload_config": {"gpu_cache_factor": factor},
+            }
+        }
+        assert validator.is_valid(single_query | {"generation_servers": sparse}) == valid
+        assert validator.is_valid(sparse | {"generation_servers": single_query}) == valid
+
+
 def test_model_field_guard_detects_missing_fields_and_aliases() -> None:
     class Config(BaseModel):
         plain: int
