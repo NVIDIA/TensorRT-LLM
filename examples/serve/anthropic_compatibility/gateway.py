@@ -52,6 +52,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
 
 LOG = logging.getLogger("gateway")
 
@@ -76,6 +77,7 @@ STRIP_REQUEST_HEADERS = {
 
 MAX_HEAD_BYTES = 64 * 1024
 RELAY_CHUNK = 64 * 1024
+MAX_SSE_EVENT_BYTES = 1024 * 1024
 PENDING_VISIBILITY_GRACE = 60
 
 # Identity used when a client sends no key at all. It is an ordinary allowlist
@@ -466,37 +468,63 @@ def chunk_frame(payload):
 
 
 class SseTracker:
-    """Recognize terminal Anthropic events across arbitrary transport reads."""
+    """Release complete SSE events and record the terminal event."""
 
-    def __init__(self):
-        self.buffer = bytearray()
-        self.current_event = None
-        self.saw_stop = False
-        self.saw_error = False
+    _LINE_END = re.compile(rb"\r\n?|\n")
 
-    @property
-    def terminal(self):
-        return self.saw_stop or self.saw_error
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._line_start = 0
+        self._after_cr = False
+        self._event = b""
+        self.terminal = False
 
-    def feed(self, payload):
-        self.buffer.extend(payload)
-        while True:
-            newline = self.buffer.find(b"\n")
-            if newline < 0:
-                return
-            line = bytes(self.buffer[:newline]).rstrip(b"\r")
-            del self.buffer[: newline + 1]
-            if not line:
-                if self.current_event == b"message_stop":
-                    self.saw_stop = True
-                elif self.current_event == b"error":
-                    self.saw_error = True
-                self.current_event = None
-                continue
-            name, sep, value = line.partition(b":")
-            if not sep or name != b"event":
-                continue
-            self.current_event = value.lstrip(b" ")
+    def feed(self, payload: bytes) -> Iterator[bytes]:
+        """Yield complete prefixes, or fail if an unfinished event exceeds the limit."""
+        offset = 0
+        while offset < len(payload):
+            # Limit only the buffered event, not the total bytes in this read.
+            capacity = MAX_SSE_EVENT_BYTES - len(self._buffer)
+            if capacity <= 0:
+                raise ValueError("SSE event exceeds %d bytes" % MAX_SSE_EVENT_BYTES)
+            part = payload[offset : offset + capacity]
+            offset += len(part)
+            ready = self._feed(part)
+            if ready:
+                yield ready
+
+    def _feed(self, payload: bytes) -> bytes:
+        start = len(self._buffer)
+        ready = 0
+        if self._after_cr and payload.startswith(b"\n"):
+            # The previous read consumed CR. Preserve the LF of a split CRLF.
+            self._line_start += 1
+            if not self._buffer:
+                ready = 1
+            start += 1
+        self._buffer.extend(payload)
+        self._after_cr = payload.endswith(b"\r")
+
+        for end in self._LINE_END.finditer(self._buffer, start):
+            if end.start() == self._line_start:
+                ready = end.end()
+                if self._event in (b"message_stop", b"error"):
+                    self.terminal = True
+                self._event = b""
+            elif self._buffer.startswith(b"event:", self._line_start, end.start()):
+                line = bytes(self._buffer[self._line_start : end.start()])
+                self._event = line.removeprefix(b"event:").lstrip(b" ")
+            elif self._line_start == ready and self._buffer.startswith(b":", self._line_start):
+                # A standalone comment can keep the connection alive between events.
+                ready = end.end()
+            self._line_start = end.end()
+
+        if not ready:
+            return b""
+        events = bytes(self._buffer[:ready])
+        del self._buffer[:ready]
+        self._line_start -= ready
+        return events
 
 
 class BufferedUpstream:
@@ -539,12 +567,12 @@ class BufferedUpstream:
             self.buffer.extend(data)
 
 
-async def emit_sse_payload(writer, tracker, payload):
-    if not payload:
-        return
-    tracker.feed(payload)
-    writer.write(chunk_frame(payload))
-    await writer.drain()
+async def emit_sse_payload(
+    writer: asyncio.StreamWriter, tracker: SseTracker, payload: bytes
+) -> None:
+    for ready in tracker.feed(payload):
+        writer.write(chunk_frame(ready))
+        await writer.drain()
 
 
 async def relay_chunked_sse(source, writer, tracker):
@@ -834,7 +862,7 @@ class Gateway:
         if not tracker.terminal:
             ending = "clean end" if clean_end else "truncated upstream framing"
             LOG.warning("stream reached %s without message_stop or error; injecting error", ending)
-            await emit_sse_payload(writer, tracker, SSE_ROTATED)
+            writer.write(chunk_frame(SSE_ROTATED))
             status += "!"
         writer.write(b"0\r\n\r\n")
         await writer.drain()
