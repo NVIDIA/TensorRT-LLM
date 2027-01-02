@@ -24,6 +24,8 @@ All published functionality in the Release Notes has been fully tested and verif
 
 ### Infrastructure Changes
 
+- **MPI ranks on one host can transfer large CPU media tensors through shared memory.** If a receiver cannot import a tensor, the sender retries the group or pipeline hop with bytes.
+
 ### API Changes
 
 - VisualGen DeCo-Attention (`algorithm: deco_attention`) adds `q_channels`, `k_channels`, `q_sample_rate` and `k_sample_rate` to `DeCoQuantAttentionConfig`, removes the `qk_smoothing` and `min_sample_rows` config fields (Q/K smoothing is always enabled and the sample floor is fixed at 1,024 rows), and replaces the hot key tile with a fixed intra-modal random key order shared across heads. VisualGen uses one shared compensation basis. Rubin (SM107) now defaults to 64 channels per term and a 256-channel QK product. Setting both channel counts to 32 restores the 192-channel product. The default sample budget is 1/64 of the sequence with a minimum of 1,024 rows. When both groups are present, visual rows contribute 70% of each Gram matrix and pooled text/audio rows contribute 30%. End-to-end video LPIPS at the Rubin default is not yet measured. See [DeCo-Attention in the `CUTEDSL` backend](features/visualgen-quantized-attention.md#deco-attention-in-the-cutedsl-backend).

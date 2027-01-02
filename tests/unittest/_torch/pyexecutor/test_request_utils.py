@@ -2176,6 +2176,232 @@ def test_broadcaster_transports_complete_envelopes(
     assert translated.py_original_end_id is None
 
 
+def test_split_host_media_broadcast() -> None:
+    """A local peer and two remote peers must receive one byte broadcast."""
+    from tensorrt_llm._torch.distributed import MPIDist
+    from tensorrt_llm._torch.pyexecutor._media_broadcast import _broadcast_media, _Exports
+
+    dist = MPIDist(Mapping(world_size=4, rank=0, tp_size=4))
+    items = [_make_broadcast_item(1)]
+    broadcast = Mock(return_value=items)
+    with patch.object(_Exports, "prepare") as prepare:
+        assert _broadcast_media(dist, items, broadcast, local={0, 1}) is items
+    prepare.assert_not_called()
+    broadcast.assert_called_once_with(items, 0)
+
+
+def _media_export_count(case: str) -> int:
+    if case in ("small", "remote", "pp_remote", "low_space"):
+        return 0
+    return 2 if case == "partial" else 1
+
+
+def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
+    import base64
+    import os
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.distributed import MPIDist
+    from tensorrt_llm._torch.pyexecutor._media_broadcast import _MIN_BYTES, _Envelope
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.logger import logger
+
+    comm = MPI.COMM_WORLD
+    pp = case.startswith("pp")
+    async_send = case == "pp_async"
+    adp = case == "adp"
+    dist = MPIDist(
+        Mapping(
+            world_size=comm.size,
+            rank=comm.rank,
+            tp_size=1 if pp or case == "cp" else comm.size,
+            pp_size=2 if pp else 1,
+            cp_size=2 if case == "cp" else 1,
+            enable_attention_dp=adp,
+        )
+    )
+    broadcaster = RequestBroadcaster(
+        dist, SimpleNamespace(pause=nullcontext), prompts_to_owners=adp
+    )
+    size = _MIN_BYTES - int(case == "small")
+    expected = torch.arange(size, dtype=torch.uint8)
+    items = []
+    if dist.rank == 0:
+        data = {
+            "image": {"values": expected.clone()},
+            "other": torch.ones(_MIN_BYTES, dtype=torch.uint8),
+        }
+        if case == "partial":
+            data["image"]["extra"] = expected.clone()
+        request = ExecutorRequest(
+            trtllm.Request(input_token_ids=[1], max_tokens=1),
+            PythonRequestInputs(multimodal_data=data),
+        )
+        items.append(RequestQueueItem(1, request, is_canceled_request=case == "cancel"))
+
+    files = []
+    calls = []
+    broadcast = dist.broadcast
+    delta = SimpleNamespace(prefix_len=5, tail_bytes=b"tail")
+
+    def capture(obj: object, root: int = 0) -> object:
+        if case == "failed" and isinstance(obj, _Envelope):
+            obj.requests[0].control_id = lambda: None
+        result = broadcast(obj, root=root)
+        calls.append(isinstance(result, _Envelope))
+        if isinstance(result, _Envelope) and (
+            (case == "partial" and comm.rank == 1) or (case == "three_ranks" and comm.rank == 2)
+        ):
+            result.handles[-1].info["storage_size"] += 1
+        return result
+
+    send, isend, recv = dist.send_object, dist.isend_object, dist.recv_object
+    wait = Mock()
+    waited_before_reply = False
+
+    def capture_isend(obj: object, dest: int, tag: int = 0) -> SimpleNamespace:
+        calls.append(isinstance(obj, _Envelope))
+        pending = isend(obj, dest, tag)
+        assert pending is not None
+        wait.side_effect = pending.wait
+        return SimpleNamespace(wait=wait)
+
+    def capture_send(obj: object, dest: int, tag: int = 0) -> None:
+        if comm.rank == 0 and tag == dist.pp_size:
+            calls.append(isinstance(obj, _Envelope))
+        send(obj, dest, tag)
+
+    def capture_recv(src: int, tag: int = 0) -> object:
+        nonlocal waited_before_reply
+        if async_send and comm.rank == 0:
+            waited_before_reply = wait.call_count == 1
+        obj = recv(src, tag)
+        if comm.rank == 1 and tag == dist.pp_size:
+            calls.append(isinstance(obj, _Envelope))
+        return obj
+
+    dump = SharedTensorContainer.dump_to_dict
+
+    def record(container: SharedTensorContainer) -> dict:
+        info = dump(container)
+        files.append(b"/dev/shm" + base64.b64decode(info["storage_handle"]))
+        return info
+
+    with (
+        patch.object(dist, "broadcast", capture),
+        (
+            patch("tensorrt_llm._utils._local_comm", MPI.COMM_SELF)
+            if case in ("remote", "pp_remote")
+            else nullcontext()
+        ),
+        patch.object(dist, "send_object", capture_send),
+        patch.object(dist, "isend_object", capture_isend),
+        patch.object(dist, "recv_object", capture_recv),
+        patch.dict(os.environ, {"TRTLLM_PP_REQ_SEND_ASYNC": "1" if async_send else "0"}),
+        patch.object(logger, "warning_once") as warn,
+        patch.object(SharedTensorContainer, "dump_to_dict", record),
+        (
+            patch("os.statvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096))
+            if case == "low_space"
+            else nullcontext()
+        ),
+        (
+            patch.object(broadcaster, "_root_payloads", return_value=[*items, delta])
+            if case == "mixed"
+            else nullcontext()
+        ),
+        (
+            patch.object(SharedTensorContainer, "get_local_view", side_effect=ValueError)
+            if case in ("view", "pp_retry") and comm.rank == 1
+            else nullcontext()
+        ),
+    ):
+        if case == "failed":
+            with pytest.raises(RuntimeError, match="[Ss]erialization"):
+                broadcaster.broadcast(items)
+            received = []
+        else:
+            received = broadcaster.broadcast(items)
+    correct = isolated = True
+    if pp:
+        correct = warn.call_count == int(case == "pp_retry" and comm.rank == 0)
+    if received:
+        data = received[0].request.inputs.multimodal_data
+        values = data["image"]["values"]
+        correct &= (
+            torch.equal(values, expected)
+            and not values.is_shared()
+            and data["other"].eq(1).all().item()
+            and received[0].is_canceled_request == (case == "cancel")
+        )
+        if comm.rank == 1:
+            if case == "mixed":
+                correct &= received[1:] == [delta]
+            values.zero_()
+        comm.Barrier()
+        isolated = comm.rank == 1 or torch.equal(values, expected)
+    del received, items
+    gc.collect()
+    comm.Barrier()
+    clean = not any(os.path.exists(path) for path in files)
+    if comm.rank == 0:
+        correct &= len(files) == _media_export_count(case) * (comm.size - 1)
+        if async_send:
+            correct &= waited_before_reply
+        if case == "low_space":
+            correct &= warn.call_count == 1
+    return correct, isolated, clean, calls
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("media", [True]),
+        ("cp", [True]),
+        ("adp", [True]),
+        ("pp", [True]),
+        ("pp_retry", [True, False]),
+        ("mixed", [True]),
+        ("small", [False]),
+        ("remote", [False]),
+        ("low_space", [False]),
+        ("partial", [True, False]),
+        ("view", [True, False]),
+        ("cancel", [True]),
+        ("failed", []),
+        ("pp_async", [True]),
+        ("pp_remote", [False]),
+    ],
+)
+def test_local_media_broadcast(mpi_pool_executor, case: str, expected: list[bool]) -> None:
+    _check_media_broadcast(mpi_pool_executor, case, expected)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [3], indirect=True)
+def test_three_rank_media_broadcast(mpi_pool_executor) -> None:
+    """Only rank one consumes the export before the group retries with bytes."""
+    _check_media_broadcast(mpi_pool_executor, "three_ranks", [True, False])
+
+
+def _check_media_broadcast(mpi_pool_executor, case: str, expected: list[bool]) -> None:
+    """Exercise the real MPI transport and check each export before the next request."""
+    import os
+
+    from tensorrt_llm._torch.pyexecutor._media_broadcast import _MIN_BYTES, _SHM_DIR
+
+    if exports := _media_export_count(case):
+        space = os.statvfs(_SHM_DIR)
+        required = exports * (_MIN_BYTES + space.f_frsize)
+        available = space.f_bavail * space.f_frsize
+        if available < required:
+            pytest.skip(f"{case} needs {required} bytes in /dev/shm, only {available} available")
+
+    mpi_pool_size = mpi_pool_executor.num_workers
+    results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * mpi_pool_size))
+    assert results == [(True, True, True, expected)] * mpi_pool_size, case
+
+
 def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
     """One rank of the attention-DP fetch: broadcast, wait/route, deliver prompts, merge."""
     from contextlib import nullcontext
