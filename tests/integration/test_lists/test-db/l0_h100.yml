@@ -80,6 +80,7 @@ l0_h100:
   # Kimi K3 routing, shared experts, MLPs and SiTU activation.
   - unittest/_torch/moe/models/kimi_k3/general
   - unittest/_torch/modules/test_gated_mlp.py::TestGatedMLPSiTU
+  - unittest/_torch/modules/test_fp8_linear_refit.py
   - unittest/_torch/modeling/test_kimi_linear_modeling.py::test_kimi_k3_dense_layer_uses_gated_mlp
   - unittest/_torch/multimodal -k "not nemotron_nano_v2_vl_fp8"
   # Qwen3.5 4B dense watermarking runs on Hopper pre-merge; the 68 GB
