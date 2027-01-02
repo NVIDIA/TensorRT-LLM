@@ -816,6 +816,60 @@ Property ```max_attention_window``` specifies the maximum attention window size 
 
 In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger `max_attention_window` does not widen the model's window. The executor rejects a value below `min(2047, max_seq_len)` in any layer at startup.
 
+### Generation Recompute-Pause Waiting (V2)
+
+When a generation request cannot allocate KV pages, `KVCacheV2Scheduler` first
+tries ordinary suspension where it can reclaim GPU pages. If that is not enough
+and another generation request has already been scheduled in the same pass, the
+blocked request can wait for pages rather than discard a started victim's KV and
+re-prefill it. Earlier in-flight pipeline micro-batches do not count as scheduled
+generation work in this pass. The first blocked generation request of a pass can
+still recompute-pause a victim when needed. Context-path preemption is unchanged.
+
+`TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS` controls this wait:
+
+- **Unset:** at each allocation failure, wait without a limit when the pool
+  that ran out of pages has a currently usable cache tier below GPU
+  and attention DP is disabled. Attention-DP pools use immediate recompute-pause
+  to avoid withholding reclaim that would restore the decode batch. In a GPU-only
+  pool, do not wait: suspension cannot reclaim GPU pages there.
+  This includes `host_cache_size=0` with no disk or usable remote tier,
+  GPU-only aggregated Helix, and connectors
+  whose page-address registration requires a GPU-only pool. Target and draft
+  pools are checked separately; a retired remote-only tier no longer permits
+  waiting by default.
+- **Negative integer:** explicitly wait without a limit, including in attention-DP
+  and GPU-only pools. This can reduce the decode batch when suspended requests
+  retain their pages, so use it only after measuring the workload.
+- **`0`:** do not wait; use the previous recompute-pause behavior immediately.
+  Unlike `TLLM_V2_CTX_DEMOTE_MAX_ITERS`, zero does not mean unbounded here.
+- **Positive integer `k`:** allow `k` consecutive passes as the first blocked
+  generation request before trying to recompute-pause a victim. There is one
+  waiter slot, not a per-request deadline: another blocked request taking the
+  slot or a pass in which the waiter does not qualify restarts the count.
+  Scheduling the waiter or giving up its KV, including
+  a preemption deferred for connector saves, ends that wait.
+
+The setting is parsed once when the scheduler is constructed. Empty or
+non-integer values raise an error naming the variable. The startup log reports
+`auto` when unset or the explicit bound (`unbounded` for negative values), and debug logs report each
+wait and its count. Disabling recompute pause also disables this wait.
+
+Waiting or suspending KV does not release a resident LoRA adapter. Its pages
+remain reserved before context admission, without consuming forward-pass token
+or request budgets; contexts using the same adapter can share that reservation.
+
+Waiting trades less re-prefill work for potentially smaller decode batches.
+Attention-DP/MTP workloads can prefer earlier recompute-pause even with a host
+tier; attention DP therefore defaults to `0`, restoring the previous behavior.
+A small positive bound is an intermediate option. Measure throughput and
+scheduled generation requests per iteration for the target workload rather than
+assuming that less re-prefill is
+always faster. Aggregated Helix without a lower tier skips ordinary suspension
+and relies on recompute-pause for reclaiming pages; it therefore defaults to `0`
+as well. A disaggregated generation server cannot replay its prefill and keeps
+its existing no-recompute behavior.
+
 ### Debugging Aids
 
 Two opt-in environment variables help when a result looks like it came from KV
