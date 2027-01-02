@@ -44,9 +44,9 @@ from typing_extensions import TypeAlias
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.sampling_params import (SamplingParams,
                                           validate_thinking_token_budget)
-from tensorrt_llm.serve.openai_protocol.common import (ConversationParams,
-                                                       DisaggregatedParams,
-                                                       OpenAIBaseModel)
+from tensorrt_llm.serve.openai_protocol.common import (
+    ConversationParams, DisaggregatedParams, OpenAIBaseModel,
+    _materialize_validator_iterators)
 from tensorrt_llm.serve.openai_protocol.sampling import (
     StructuredOutputFormat, _record_sampling_params_request_fields,
     _response_format_text_config_to_guided_decoding_params)
@@ -93,25 +93,6 @@ def _drop_explicit_nulls(value, _depth=0):
         }
     if isinstance(value, list):
         return [_drop_explicit_nulls(v, _depth + 1) for v in value]
-    return value
-
-
-def _materialize_validator_iterators(value, _depth=0):
-    """Recursively replace pydantic ValidatorIterator objects with lists.
-
-    Matched by type name rather than by import: the class lives in the
-    pydantic_core extension module and is not part of its public API.
-    """
-    if _depth > 12:
-        return value
-    if type(value).__name__ == "ValidatorIterator":
-        return [_materialize_validator_iterators(v, _depth + 1) for v in value]
-    if isinstance(value, dict):
-        for key, item in value.items():
-            value[key] = _materialize_validator_iterators(item, _depth + 1)
-        return value
-    if isinstance(value, list):
-        return [_materialize_validator_iterators(v, _depth + 1) for v in value]
     return value
 
 
