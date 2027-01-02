@@ -179,8 +179,7 @@ def route(
         )
     if _moe_finalize_fusion_disabled(model_config, llm_args):
         raise NoTarget(
-            "the qwen4_exp targets do not support moe_disable_finalize_fusion / "
-            "FORCE_DETERMINISTIC"
+            "the qwen4_exp targets do not support moe_disable_finalize_fusion / FORCE_DETERMINISTIC"
         )
     if quant_algo is None:
         from .common.deployment import is_qwen4_35b_a3b

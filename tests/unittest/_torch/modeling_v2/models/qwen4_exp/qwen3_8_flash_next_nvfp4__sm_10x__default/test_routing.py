@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Qwen3.8-Flash-Next-NVFP4 routing at its layouts, driven by synthetic configs on CPU.
 
@@ -842,7 +842,7 @@ def test_deterministic_and_disable_finalize_fusion_decline(
         llm_kwargs["moe_config"] = MoeConfig(backend=backend, disable_finalize_fusion=True)
     elif source in ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"):
         monkeypatch.setenv(source, "1")
-        config = replace(_model_config(), moe_backend_requested=backend)
+        _claimed(base, env_overrides={source: "0"}, **llm_kwargs)
     elif source == "env_overrides":
         llm_kwargs["env_overrides"] = {"FORCE_DETERMINISTIC": "1"}
 
