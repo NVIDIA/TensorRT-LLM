@@ -18,10 +18,12 @@ from collections.abc import Callable
 import pytest
 from tokenizers import Tokenizer
 from tokenizers.decoders import ByteFallback, ByteLevel, Fuse, Sequence, Strip
-from tokenizers.models import BPE, WordLevel
+from tokenizers.decoders import WordPiece as WordPieceDecoder
+from tokenizers.models import BPE, WordLevel, WordPiece
 from tokenizers.pre_tokenizers import ByteLevel as ByteLevelPreTokenizer
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
+import tensorrt_llm.tokenizer.tokenizer as tokenizer_module
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
 # Pure-Python tokenizer checks with no GPU dependency. The l0_cpu stage runs pytest
@@ -215,6 +217,66 @@ def test_num_special_tokens_to_add_delegates_to_the_wrapped_tokenizer() -> None:
     assert tokenizer.num_special_tokens_to_add(
         pair=True
     ) == tokenizer.tokenizer.num_special_tokens_to_add(True)
+
+
+# ---------------------------------------------------------------------------
+# clean_up_tokenization_spaces
+# ---------------------------------------------------------------------------
+
+
+def _bpe_tokenizer_with_clean_up_flag() -> TransformersTokenizer:
+    pieces = ["git", "Ġadd", "Ġ.", "Ġ&&", "Ġ[", "Ġx", "Ġ!=", "Ġ'", "s", "'", "Ġ]"]
+    backend = Tokenizer(BPE(vocab={piece: i for i, piece in enumerate(pieces)}, merges=[]))
+    backend.decoder = ByteLevel()
+    return TransformersTokenizer(
+        PreTrainedTokenizerFast(tokenizer_object=backend, clean_up_tokenization_spaces=True)
+    )
+
+
+def _decode_whole(tokenizer: TransformersTokenizer, token_ids: list[int]) -> str:
+    return tokenizer.decode(token_ids)
+
+
+def _stream_hf(tokenizer: TransformersTokenizer, token_ids: list[int]) -> str:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tokenizer_module, "TLLM_INCREMENTAL_DETOKENIZATION_BACKEND", "HF")
+        patch.setattr(tokenizer_module, "TLLM_STREAM_INTERVAL_THRESHOLD", 24)
+        return _stream(tokenizer, token_ids)
+
+
+def _stream_trtllm(tokenizer: TransformersTokenizer, token_ids: list[int]) -> str:
+    return _stream(tokenizer, token_ids, spaces_between_special_tokens=False)
+
+
+@pytest.mark.parametrize("decode", [_decode_whole, _stream_hf, _stream_trtllm])
+def test_bpe_ignores_clean_up_tokenization_spaces(
+    decode: Callable[[TransformersTokenizer, list[int]], str],
+) -> None:
+    """Llama 3 checkpoints set the flag, but the spaces are text the model generated."""
+    tokenizer = _bpe_tokenizer_with_clean_up_flag()
+    assert decode(tokenizer, list(range(11))) == "git add . && [ x != 's' ]"
+
+
+def test_bpe_decode_cleans_up_only_when_asked() -> None:
+    tokenizer = _bpe_tokenizer_with_clean_up_flag()
+    token_ids = [0, 1, 2]
+    assert tokenizer.decode(token_ids, clean_up_tokenization_spaces=None) == "git add ."
+    assert tokenizer.decode(token_ids, clean_up_tokenization_spaces=True) == "git add."
+
+
+@pytest.mark.parametrize("decode", [_decode_whole, _stream_hf, _stream_trtllm])
+def test_word_piece_applies_clean_up_tokenization_spaces(
+    decode: Callable[[TransformersTokenizer, list[int]], str],
+) -> None:
+    pieces = ["hello", ",", "world", ".", "[UNK]"]
+    backend = Tokenizer(
+        WordPiece(vocab={piece: i for i, piece in enumerate(pieces)}, unk_token="[UNK]")
+    )
+    backend.decoder = WordPieceDecoder(cleanup=False)
+    tokenizer = TransformersTokenizer(
+        PreTrainedTokenizerFast(tokenizer_object=backend, clean_up_tokenization_spaces=True)
+    )
+    assert decode(tokenizer, [0, 1, 2, 3]) == "hello, world."
 
 
 # ---------------------------------------------------------------------------

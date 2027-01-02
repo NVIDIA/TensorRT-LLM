@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from tokenizers.models import BPE
 from transformers import (AutoTokenizer, PreTrainedTokenizerBase,
                           PreTrainedTokenizerFast)
 
@@ -332,6 +333,9 @@ class TransformersTokenizer(TokenizerBase):
         return self.tokenizer.num_special_tokens_to_add(pair)
 
     def decode(self, token_ids: List[int], *args, **kwargs) -> str:
+        if self._is_bpe and kwargs.get("clean_up_tokenization_spaces") is None:
+            # Without a value, the inner tokenizer applies its own flag.
+            kwargs["clean_up_tokenization_spaces"] = False
         return self.tokenizer.decode(token_ids, *args, **kwargs)
 
     def convert_tokens_to_ids(self, tokens, *args, **kwargs):
@@ -400,9 +404,23 @@ class TransformersTokenizer(TokenizerBase):
     def clean_up_tokenization(self, out_string: str) -> str:
         return self.tokenizer.clean_up_tokenization(out_string)
 
+    @functools.cached_property
+    def _is_bpe(self) -> bool:
+        """Whether the inner tokenizer is a fast tokenizer with a BPE model."""
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        return isinstance(getattr(backend, "model", None), BPE)
+
     @property
-    def clean_up_tokenization_spaces(self):
-        return self.tokenizer.clean_up_tokenization_spaces
+    def clean_up_tokenization_spaces(self) -> bool:
+        """Whether decoding removes spaces before punctuation and contractions.
+
+        The cleanup is for WordPiece, which decodes to "Hello , world .".
+        BPE tokens contain their own spaces, so the cleanup would delete text
+        that the model generated: "x != y" would become "x!= y". Llama 3
+        checkpoints set the flag, so BPE tokenizers ignore it.
+        """
+        return (not self._is_bpe
+                and self.tokenizer.clean_up_tokenization_spaces)
 
     @property
     def is_fast(self) -> bool:
