@@ -148,7 +148,9 @@ class _ReceiveCase:
             ),
             setup_session=Mock(),
             clear_session=Mock(),
-            send_cancel_to_senders=Mock(side_effect=lambda _rid, endpoints: set(endpoints)),
+            send_cancel_to_senders=Mock(
+                side_effect=lambda _rid, endpoints, *, nonblocking: set(endpoints)
+            ),
             dispatch_task=self._publish,
         )
         self.session = RxSession(
@@ -233,7 +235,9 @@ class _ReceiveCase:
             assert self.request.py_kv_transfer_timed_out
         assert not self.coordinator.request_cancellation(self.request)
         if self.session._enforce_physical_ownership:
-            self.receiver.send_cancel_to_senders.assert_any_call(_OLD_REQUEST, {"ctx"})
+            self.receiver.send_cancel_to_senders.assert_any_call(
+                _OLD_REQUEST, {"ctx"}, nonblocking=True
+            )
         self.assert_cancelled()
 
     def poll_and_cleanup(self) -> None:
@@ -261,8 +265,10 @@ class _ReceiveCase:
         self.receiver.clear_session.assert_not_called()
         if self.session._enforce_physical_ownership:
             notifications = self.receiver.send_cancel_to_senders.call_args_list
-            assert notifications[0] == call(_OLD_REQUEST, {"ctx"})
-            assert all(item == call(_OLD_REQUEST, set()) for item in notifications[1:])
+            assert notifications[0] == call(_OLD_REQUEST, {"ctx"}, nonblocking=True)
+            assert all(
+                item == call(_OLD_REQUEST, set(), nonblocking=True) for item in notifications[1:]
+            )
         self.assert_cancelled()
 
     def complete(self, resource: Literal["kv", "aux"]) -> None:

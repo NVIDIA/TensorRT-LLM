@@ -145,6 +145,8 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 # an overall deadline. KvCacheTransceiverV2 requires a configured transfer
 # timeout before it creates either sender or receiver sessions.
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
+# Standalone receives can omit the transfer timeout.
+_FALLBACK_RX_AUX_TIMEOUT_S = 60.0
 # Consecutive failed metadata loads for one peer before the local agent is rebuilt.
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
 _PEER_DISCONNECT_BACKOFF_INITIAL_S = 1.0
@@ -6713,10 +6715,13 @@ class RxSession(RxSessionBase):
     ) -> None:
         """Notify writers after publication, retaining unsent endpoints for retry.
 
+        Generation-first receives must keep polling for AUX retirement under backpressure.
+
         Args:
             sender_endpoints: Explicit targets or the session's published writers.
             nonblocking: Do not wait for publication serialization or socket capacity.
         """
+        nonblocking = nonblocking or self._need_aux
         if not self._publication_lock.acquire(blocking=not nonblocking):
             return
         try:
@@ -6724,7 +6729,7 @@ class RxSession(RxSessionBase):
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
-            if self._enforce_physical_ownership:
+            if self._enforce_physical_ownership or self._need_aux:
                 sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
                 sent = self._receiver.send_cancel_to_senders(
@@ -6764,7 +6769,7 @@ class RxSession(RxSessionBase):
     def cancel(self, by_peer: bool = False) -> bool:
         """Cancel locally, then notify every writer without holding the lock.
 
-        ``True`` if the ask went out; ``False`` means the session had already ended.
+        Return True for a new local cancellation. Delivery and writer retirement can still be pending.
         """
         if not self.cancel_local(by_peer=by_peer):
             return False
@@ -6778,7 +6783,7 @@ class RxSession(RxSessionBase):
         """
         return not self.resources_drained() or self.failed_receive_awaits_writers()
 
-    # A failed receive waits at most this many transfer timeouts for its remaining writers.
+    # Limit the legacy failure wait when the destination can be quarantined.
     _WRITER_WAIT_TIMEOUT_MULTIPLIER = 2
 
     def failed_receive_awaits_writers(self) -> bool:
@@ -6794,7 +6799,8 @@ class RxSession(RxSessionBase):
         receive timeout. The hold covers cancellation too: a client abort or a timeout that
         cancels the receive after it failed must not free it early either (``cancel_request``
         refuses while ``has_transferring_tasks``). A receive cancelled before it failed is
-        not held. Polled from the executor thread.
+        not held by this check. A local AUX timeout still requires writer evidence.
+        The executor thread polls this method.
         """
         # A deadline cannot prove that a failed bounce writer stopped scattering.
         if self._bounce_writers_pending():
@@ -6802,8 +6808,8 @@ class RxSession(RxSessionBase):
         if self._enforce_physical_ownership or not self._logical_outcomes.failed:
             return False
         aux_outstanding = self._terminal_aux_awaits_writers()
-        # A bounce AUX writer reports only after its scatter drained.
-        if aux_outstanding and self._uses_legacy_bounce:
+        # Neither a local AUX timeout nor a pending bounce scatter proves writer retirement.
+        if aux_outstanding and (self._uses_legacy_bounce or self.timed_out):
             return True
         if self._writer_wait_expired:
             return False
@@ -6846,8 +6852,8 @@ class RxSession(RxSessionBase):
 
         With blocking=False (default): polls non-blockingly; returns None if
         any KV task or aux is not yet done — caller should re-poll next cycle.
-        With blocking=True: waits up to _timeout_s for each task.
-        Returns WaitResult.COMPLETED on full success, WaitResult.FAILED on error/timeout.
+        With blocking=True: bound each KV wait and the final AUX wait.
+        A timeout ends the wait, not ownership. Return None while retirement is pending.
         """
         if self.has_failed() and self._enforce_physical_ownership:
             return self._failed_wait_result()
@@ -6871,6 +6877,12 @@ class RxSession(RxSessionBase):
                 if task.status == TaskStatus.ERROR:
                     return self._failed_wait_result()
         if self._need_aux:
+            deadline = None
+            if blocking:
+                timeout = self._timeout_s
+                if timeout is None or not math.isfinite(timeout):
+                    timeout = _FALLBACK_RX_AUX_TIMEOUT_S
+                deadline = time.monotonic() + timeout
             while True:
                 status = self.status
                 if status == SessionStatus.TRANSFERRED:
@@ -6881,9 +6893,19 @@ class RxSession(RxSessionBase):
                     )
                 elif status in (SessionStatus.ERROR, SessionStatus.CANCELLED):
                     return self._failed_wait_result()
-                if not blocking:
+                if deadline is None:
                     return None  # KV done, aux still in flight; re-poll next cycle
-                time.sleep(0.001)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # Serialize timeout with the final AUX result or a concurrent cancellation.
+                    with self.lock:
+                        if self.status != status:
+                            continue
+                        self._logical_outcomes.timeout()
+                        self._terminal_status = SessionStatus.ERROR
+                    self.notify_cancel(nonblocking=True)
+                    return self._failed_wait_result()
+                time.sleep(min(0.001, remaining))
         return self._failed_wait_result() if self.has_failed() else self._completed_wait_result()
 
     def close(self) -> bool:
