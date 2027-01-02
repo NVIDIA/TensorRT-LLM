@@ -1136,6 +1136,7 @@ class TgvGemmKernel:
         # ---- Wait for MMA to finish ----
         # Initial phase=0, it flips to 1 when MMA warp is done
         cute.arch.mbarrier_wait(mma_epilog_full_bar, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # Copy the accumulator from tensor memory to the epilogue registers.
         cute.copy(tiled_copy_t2r, tDtAcc, tDrAcc)
@@ -1143,6 +1144,7 @@ class TgvGemmKernel:
         # ---- Signal MMA warp that TMEM read is done ----
         # Wait for asynchronous tensor-memory reads before releasing the allocation.
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
         # Empty K partitions contribute zero to the split-K reduction.
         if cutlass.const_expr(self.split_k > 1):
@@ -1204,7 +1206,6 @@ class TgvGemmKernel:
             ):
                 pass
             prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
-
             # reduce: accumulate received shards with our own partial
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
@@ -1227,6 +1228,13 @@ class TgvGemmKernel:
             acc_vec = tDrAcc.load().to(self.c_dtype)
             tDrC.store(acc_vec)
             cute.basic_copy_if(tDpC, tDrC, tDgC)
+
+
+TgvGemmKernel.kernel.set_name_prefix(
+    TgvGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ============================================================

@@ -46,9 +46,10 @@ from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import (
     _struct,
     _unpack,
 )
-from tensorrt_llm._torch.kernels.blackwell.moe_router_gemm import (
-    _ld_shared_v4_b32,
-    _tcgen05_after_sync,
+from tensorrt_llm._torch.kernels.blackwell.moe_router_gemm import _ld_shared_v4_b32
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    mbarrier_wait_acquire_cluster,
+    mbarrier_wait_relaxed_cluster,
 )
 from tensorrt_llm.logger import logger
 
@@ -296,11 +297,6 @@ def _atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Non
         loc=loc,
         ip=ip,
     )
-
-
-@dsl_user_op
-def _tcgen05_before_sync(*, loc=None, ip=None) -> None:
-    _asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -956,7 +952,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                 for kt in cutlass.range(K_TILES, unroll=1):
                     # Always wait with parity ``ph ^ 1``: returns immediately on fresh barriers
                     # in tile 0 and drains the previous tile's final STAGES commits on later tiles.
-                    cute.arch.mbarrier_wait(mma_empty + st, ph ^ Int32(1))
+                    # The leader multicasts MMA completion. Quantization signals locally.
+                    mbarrier_wait_acquire_cluster(mma_empty + st, ph ^ Int32(1))
                     cute.arch.mbarrier_wait(quant_empty + st, ph ^ Int32(1))
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(full_a_mbar + st, tx_a)
@@ -1010,18 +1007,11 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                         cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
                         # Only the peer's shared A/B tiles cross this barrier. Acquire them
                         # once after the successful cluster wait, before issuing the MMA.
-                        while not prims.mbarrier_try_wait_parity(
-                            peer_b_ready + st,
-                            ph,
-                            scope=prims.MBarrierScope.CLUSTER,
-                            order=prims.MemOrder.RELAXED,
-                        ):
-                            pass
+                        mbarrier_wait_acquire_cluster(peer_b_ready + st, ph)
                         # The peer signals via the generic proxy. Order the async MMA
                         # reads after the handoff without fencing unrelated global stores.
-                        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
                         prims.fence_proxy_sync_restrict(prims.MemOrder.ACQUIRE)
-                        _tcgen05_after_sync()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         for kb in cutlass.range_constexpr(self.BK // mma_inst_k):
                             cute.gemm(
                                 tiled_mma0,
@@ -1200,8 +1190,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             sf_buf[7],
                         )
 
-            cute.arch.mbarrier_wait(acc_mbar, tile_iter & Int32(1))
-            _tcgen05_after_sync()
+            mbarrier_wait_relaxed_cluster(acc_mbar, tile_iter & Int32(1))
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             cute.arch.sync_threads()
 
             # Stage TMEM logits [128, 384] into XOR-swizzled shared memory in one pass.
@@ -1221,7 +1211,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             words[q * 4 + 3],
                         )
                 # Finish all TMEM reads before the next persistent tile reuses these columns.
-                _tcgen05_before_sync()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.sync_threads()
 
             # All 16 compute warps route 8 rows each directly from shared memory.
@@ -1412,7 +1402,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         # Producer tail: drain final-tile mma_empty/quant_empty commits before exit.
         if warp == 16 and tile_iter > Int32(0):
             for st in cutlass.range_constexpr(STAGES):
-                cute.arch.mbarrier_wait(mma_empty + st, Int32(1))
+                mbarrier_wait_acquire_cluster(mma_empty + st, Int32(1))
                 cute.arch.mbarrier_wait(quant_empty + st, Int32(1))
 
         if warp == 17:

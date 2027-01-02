@@ -64,6 +64,7 @@ from cutlass.pipeline import (
 from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
 from tensorrt_llm._torch.moe.kernels.rubin import manual_mma_128dp
 
 # ============================================================================
@@ -808,7 +809,7 @@ by scheduler metadata rather than mapping values.
 """
 
 
-class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
+class Sm107KimiK31FusedFc12Kernel:
     """Rubin (SM107) fused FC1+FC2 persistent MoE kernel.
 
     The initial executable skeleton retains the proven 128dp FC1 data path.
@@ -2272,7 +2273,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -3989,7 +3990,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -4061,8 +4062,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             )
                         cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -4734,6 +4734,13 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         )
 
 
+Sm107KimiK31FusedFc12Kernel.kernel.set_name_prefix(
+    Sm107KimiK31FusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def fc12_counter_layout(num_tiles: int, die_sched: bool = False) -> Tuple[int, int, int]:
     """Int32 word layout of the fused FC12 kernel's atomic counters for ``num_tiles`` M tiles.
 
@@ -4747,3 +4754,6 @@ def fc12_counter_layout(num_tiles: int, die_sched: bool = False) -> Tuple[int, i
     fc1_at = (num_tiles + ints_per_line - 1) // ints_per_line * ints_per_line
     fc2_at = fc1_at + lines_per_phase * ints_per_line
     return fc1_at, fc2_at, fc2_at + lines_per_phase * ints_per_line
+
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel = Sm107KimiK31FusedFc12Kernel

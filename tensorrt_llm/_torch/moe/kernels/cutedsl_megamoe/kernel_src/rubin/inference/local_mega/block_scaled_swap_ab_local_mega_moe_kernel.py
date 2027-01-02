@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Local MegaMoE kernel composition for Rubin."""
 
 import hashlib
@@ -41,7 +43,6 @@ from ..mega.block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Exte
 from .block_scaled_swap_ab_fc12_mainloop import BlockScaledSwapAbFc12Mainloop
 from .local_routing import LocalRouting, LocalRoutingArgs
 
-
 _aot_symbol_prefix = "rubin_local_mega_moe_aot"
 
 
@@ -64,7 +65,6 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
     gather_b_warp_ids: ClassVar[Tuple[int, int, int, int]] = (12, 13, 14, 15)
     scheduler_consumer_thread_count: ClassVar[int] = 11 * 32
     epilogue_register_count: ClassVar[int] = 256
-    scheduler_register_count: ClassVar[int] = 72
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, object]:
@@ -1076,8 +1076,11 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
         )
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
+        # Each non-epilogue warpgroup must execute the same aligned setmaxnreg before splitting roles.
+        if warp_idx >= len(self.epilogue_warp_ids):
+            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+
         if warp_idx == self.scheduler_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.scheduler_register_count)
             iket.range_push("local_mega.scheduler")
             iket.range_push("scheduler.wait_sizes_ready")
             self.local_routing.wait_for_sizes_ready(self._device_workspace)
@@ -1105,7 +1108,6 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_a_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("local_mega.tma_a")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_tma_a(
@@ -1125,7 +1127,6 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_b_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("local_mega.tma_b")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_tma_b(
@@ -1147,7 +1148,6 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.mma_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("local_mega.mma")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_mma(
@@ -1182,13 +1182,14 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
                 token_src_metadata,
                 optional_epilogue_args,
                 ring_retire_counter=ring_retire_counter,
+                metadata_router=self.local_routing._router,
+                device_workspace=self._device_workspace,
             )
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
             iket.range_pop()
 
         if warp_idx >= Int32(self.transfer_warp_idx_start):
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             if warp_idx < Int32(self.token_in_end_warp_idx):
                 iket.range_push("local_mega.token_in")
                 self.local_routing.token_in(self._smem_workspace, smem_base)
@@ -1219,3 +1220,8 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             iket.range_pop()
         self.local_routing.remove_device_members()
         self._device_workspace.remove_device_members()
+
+
+BlockScaledSwapAbLocalMegaMoeKernel._kernel.set_name_prefix(
+    BlockScaledSwapAbLocalMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

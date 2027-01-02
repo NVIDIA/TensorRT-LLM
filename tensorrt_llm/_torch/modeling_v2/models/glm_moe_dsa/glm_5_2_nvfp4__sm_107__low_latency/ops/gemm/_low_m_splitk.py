@@ -488,16 +488,7 @@ def _store_shared_remote_v4(
 
 @cute.jit
 def _mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: cutlass.Constexpr[int]) -> None:
-    """Spin until ``phase`` of a local mbarrier completes and acquire the peers' payload at cluster scope.
-
-    ``cute.arch.mbarrier_wait`` acquires at CTA scope. A barrier completed by peer CTAs'
-    ``st.async ... mbarrier::complete_tx`` (``_store_shared_remote_v4``) is released at
-    cluster scope, so the wait has to synchronize at cluster scope before the reads that
-    follow it. A ``.acquire.cluster`` wait makes ptxas invalidate L1 after every poll; a
-    relaxed cluster-scope wait followed by ``fence.acquire.sync_restrict::shared::cluster``
-    is the PTX ISA's acquire pattern for shared memory published through the generic proxy
-    and costs no extra instruction.
-    """
+    """Wait for the local barrier phase and acquire peer writes at cluster scope."""
     while not prims.mbarrier_try_wait_parity(
         mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
     ):
@@ -1351,9 +1342,11 @@ class SplitKDenseGemmKernel:
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
         # Peers publish FP32 partials; only rank 0 reduces and stores.
@@ -1451,6 +1444,13 @@ class SplitKDenseGemmKernel:
                         _store_global_v4(
                             lamport_buffer + offset, words[0], words[1], words[2], words[3]
                         )
+
+
+SplitKDenseGemmKernel.kernel.set_name_prefix(
+    SplitKDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)

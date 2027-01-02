@@ -36,8 +36,10 @@ import torch
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
+from cutlass.experimental import primitives as prims
 from flashinfer.gemm.kernels import tgv_gemm_cute_ext as _tgv
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_relaxed_cluster
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.tgv_gemm import TgvGemmKernel
 
 HIDDEN = 7168
@@ -399,10 +401,12 @@ class MoeHeadGemm(TgvGemmKernel):
             )
             thr0 = copy0.get_slice(epi_tid)
             thr1 = copy1.get_slice(epi_tid)
-            cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+            mbarrier_wait_relaxed_cluster(bar_mma_epilog, 0)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             cute_ext.partition_and_copy(thr0, acc0, r0)
             cute_ext.partition_and_copy(thr1, acc1, r1)
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.mbarrier_arrive(bar_tmem_alloc)
             r0.store(r0.load() + r1.load())
             cute_ext.partition_and_copy(thr0, r0, gD_epi[None, None, 0, 0])
@@ -420,7 +424,8 @@ class MoeHeadGemm(TgvGemmKernel):
                 cutlass.BFloat16, cute.AddressSpace.rmem, rmem_layout, alignment=32
             )
             thr0 = copy0.get_slice(epi_tid)
-            cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+            mbarrier_wait_relaxed_cluster(bar_mma_epilog, 0)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             cute_ext.partition_and_copy(thr0, acc0, r0)
             if cutlass.const_expr(self.latent_split):
                 copy1 = tcgen05.make_tmem_copy(atom, acc1)
@@ -429,11 +434,19 @@ class MoeHeadGemm(TgvGemmKernel):
                 )
                 cute_ext.partition_and_copy(copy1.get_slice(epi_tid), acc1, r1)
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.mbarrier_arrive(bar_tmem_alloc)
             if cutlass.const_expr(self.latent_split):
                 r0.store(r0.load() + r1.load())
             rD.store(r0.load().to(cutlass.BFloat16))
             cute_ext.partition_and_copy(thr0, rD, gD_epi[None, None, 0, 0])
+
+
+MoeHeadGemm.kernel.set_name_prefix(
+    MoeHeadGemm.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.experimental.jit

@@ -84,6 +84,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+from tensorrt_llm._torch.kernels.tmem_pipeline import release_accumulator_warp
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
@@ -1085,6 +1086,7 @@ class _MidMm:
             ab_consumer.reset()
             peek = ab_consumer.try_wait()
             acc_pipeline.producer_acquire(acc_producer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             num_kblocks = cute.size(tCrA, mode=[2])
             for k_tile in cutlass.range(0, self.k_tiles, 1, unroll=1):
                 handle = ab_consumer.wait_and_advance(peek)
@@ -1225,6 +1227,7 @@ class _MidMm:
                 if tidx == 0:
                     _mbar_expect_tx(red_bar, n_own * (ks - 1) * 512)
             acc_pipeline.consumer_wait(acc_consumer_state)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             if const_expr(ks > 1 and self.alias_mbox):
                 cute.arch.cluster_arrive_relaxed()
                 cute.arch.cluster_wait()
@@ -1267,8 +1270,7 @@ class _MidMm:
                                         tTR_rAcc[4 * q + 2],
                                         tTR_rAcc[4 * q + 3],
                                     )
-            with cute.arch.elect_one():
-                acc_pipeline.consumer_release(acc_consumer_state)
+            release_accumulator_warp(acc_pipeline, acc_consumer_state)
             acc_consumer_state.advance()
             cute.arch.barrier(
                 barrier_id=self.epilog_sync_bar_id,
@@ -1496,6 +1498,13 @@ class _MidMm:
                                     * 4,
                                     _add_rn(_add_rn(p4[0], p4[1]), _add_rn(p4[2], p4[3])),
                                 )
+
+
+_MidMm.kernel.set_name_prefix(
+    _MidMm.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ------------------------------------------------------------------------------------------

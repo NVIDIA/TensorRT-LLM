@@ -12,6 +12,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.experimental import primitives as prims
 
 from .....api import ImplDesc, ProblemDesc
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
@@ -269,7 +270,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
             tmem_acc_tensor, (self._EpilogueFc2HiddenTileSize, self._EpilogueTokenTileSize)
         )[None, None, 0, None]
         acc_pipeline.consumer_wait(acc_consumer_state, acc_ready)
-        # Read the metadata only after the accumulator wait: under PDL the router may still be pushing records.
+        # The epilogue acquired the router metadata before processing its first routed tile.
         router = router.prefetch()
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         # Overlapping accumulator stages: rotate the subtile order and release early, as the base epilogue does.
@@ -298,6 +299,7 @@ class SwapABFc2EpilogueDedup(SwapABFc2Epilogue):
                 release_after_ldtm = False
         if cutlass.const_expr(not self.overlapping_accum):
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
 

@@ -29,6 +29,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Int32, Int64
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -744,6 +745,7 @@ class MoeLowMFc2:
         acc_st = make_pipeline_state(PipelineUserType.Producer, NUM_ACC)
         for _t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tCtAcc = cute.make_tensor(tmem_ptr + acc_st.index * TILE_N, tCtAcc_fake.layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for kt in cutlass.range_constexpr(self.k_tiles):
@@ -826,6 +828,7 @@ class MoeLowMFc2:
             if cutlass.const_expr(not self.mx):
                 s = _ld_nc_f32(scale_addr + Int64(ey) * 4)
             cute.arch.mbarrier_wait(acc_full + acc_st.index, acc_st.phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tAcc = cute.flat_divide(
                 cute.make_tensor(tmem_ptr + acc_st.index * TILE_N, tCtAcc_fake.layout)[
                     ((None, None), 0, 0)
@@ -836,6 +839,7 @@ class MoeLowMFc2:
                 tiled_copy_t2r, thr_copy_t2r.partition_S(tAcc)[(None, None, None, 0, 0)], rAcc
             )
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.mbarrier_arrive(acc_empty + acc_st.index)
             acc_st.advance()
             col = Int64(mt * TILE_M + hcol)

@@ -1924,6 +1924,7 @@ class W4A8MoeKernel:
                             tcgen05.commit(st.sfb_empty.data_ptr())
                     last_c = c
                 self._wait_mbar(acc_empty + a, acc_empty_phase, False)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 tAcc = tAcc_base[(None, None, None, a)]
                 b_slot0 = bs * Int32(2)
                 b_slot1 = b_slot0 + Int32(1)
@@ -3233,6 +3234,7 @@ class W4A8MoeKernel:
                                 )
                         last_c = c
                     self._wait_mbar(acc_empty + a, acc_empty_phase, False)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     for kk in cutlass.range_constexpr(self.kt):
@@ -3351,6 +3353,7 @@ class W4A8MoeKernel:
                     else:
                         u_dp = u_dp + g_step
                     self._wait_mbar(acc_empty + a, acc_empty_phase, False)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     for _kk in cutlass.range(0, k_cnt, 1, unroll=1):
@@ -3428,6 +3431,7 @@ class W4A8MoeKernel:
                     u_step = g_step
                 while u < u_end:
                     self._wait_mbar(acc_empty + a, acc_empty_phase, False)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     if cutlass.const_expr(self.tail_sub == 0):
@@ -4450,6 +4454,7 @@ class W4A8MoeKernel:
                             )
                         last_c = c
                     _mbarrier_test_wait_cta(acc_empty + a, acc_empty_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     for kk in cutlass.range_constexpr(self.kt):
@@ -4535,6 +4540,7 @@ class W4A8MoeKernel:
                     else:
                         u_dp = u_dp + g_step
                     _mbarrier_test_wait_cta(acc_empty + a, acc_empty_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     for _kk in cutlass.range(0, k_cnt, 1, unroll=1):
@@ -4578,6 +4584,7 @@ class W4A8MoeKernel:
                 acc_empty_phase = Int32(1)
                 while u < u_end:
                     _mbarrier_test_wait_cta(acc_empty + a, acc_empty_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     if cutlass.const_expr(self.tail_k == 0):
@@ -4710,12 +4717,14 @@ class W4A8MoeKernel:
                 lim = Int32(tile_limit[c])
                 while u < u_end:
                     self._wait_mbar(acc_full + a, acc_full_phase, True)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     for ch in cutlass.range_constexpr(n_chunks):
                         n0 = ch * epi_n
                         live = row0 + n0 < lim
                         if cutlass.const_expr(ch == n_chunks - 1):
                             cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, ch, a)], rAcc)
                             cute.arch.fence_view_async_tmem_load()
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             cute.arch.sync_warp()
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4782,8 +4791,10 @@ class W4A8MoeKernel:
                     lim = Int32(tile_limit[c])
                     last_c = c
                 self._wait_mbar(acc_full + a, acc_full_phase, True)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4850,12 +4861,14 @@ class W4A8MoeKernel:
                     row0 = c * n_tile
                     lim = Int32(tile_limit[c])
                     _mbarrier_test_wait_cta(acc_full + a, acc_full_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     for ch in cutlass.range_constexpr(n_chunks):
                         n0 = ch * epi_n
                         live = row0 + n0 < lim
                         if cutlass.const_expr(ch == n_chunks - 1):
                             cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, ch, a)], rAcc)
                             cute.arch.fence_view_async_tmem_load()
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             cute.arch.sync_warp()
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive(acc_empty + a)
@@ -5170,6 +5183,23 @@ class W4A8MoeKernel:
         sig = _rcp_approx(Float32(1.0) + _ex2_approx(gate * Float32(-1.4426950408889634)))
         right = alpha * _tanh_approx(gate * Float32(1.0 / self.gate_cap)) * sig
         return left * right
+
+
+W4A8MoeKernel.kernel.set_name_prefix(
+    W4A8MoeKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+W4A8MoeKernel.kernel_dual_tma.set_name_prefix(
+    W4A8MoeKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+W4A8MoeKernel.kernel_packed.set_name_prefix(
+    W4A8MoeKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _s2t_copy_and_partition(sSF: cute.Tensor, tSF: cute.Tensor):
