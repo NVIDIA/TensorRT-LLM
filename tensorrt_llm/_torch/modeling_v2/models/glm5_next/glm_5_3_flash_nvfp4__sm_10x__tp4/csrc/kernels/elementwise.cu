@@ -1553,7 +1553,9 @@ __device__ __forceinline__ void hc_mb_wait(uint32_t mb)
     do
     {
         asm volatile(
-            "{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0;\nselp.u32 %0, 1, 0, p;\n}\n"
+            "{\n.reg .pred p;\n"
+            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], 0;\n"
+            "selp.u32 %0, 1, 0, p;\n}\n"
             : "=r"(done)
             : "r"(mb)
             : "memory");

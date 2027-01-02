@@ -165,7 +165,7 @@ __global__ void __cluster_dims__(kRmCluster, 1, 1) __launch_bounds__(kRmThreads)
     if (tid < 16)
     { // (outputs (l = c + 8 m, j): thread (m, j); the sums in (CTA, warp) order)
         asm volatile(
-            "{\n.reg .pred p;\nRF_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n"
+            "{\n.reg .pred p;\nRF_WAIT:\nmbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n"
             "@!p bra RF_WAIT;\n}\n" ::"r"(rf_smem(&xbar))
             : "memory");
         int const m = (tid >> 2) & 3, j = tid & 3, l = c + 8 * m;

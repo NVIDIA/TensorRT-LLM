@@ -144,10 +144,13 @@ __device__ __forceinline__ void q_bar_wait(uint64_t* b, uint32_t ph)
 {
     uint32_t ok = 0;
     while (!ok)
-        asm volatile("{ .reg .pred P; mbarrier.try_wait.parity.shared.b64 P, [%1], %2; selp.u32 %0, 1, 0, P; }\n"
-                     : "=r"(ok)
-                     : "r"(q_s32(b)), "r"(ph)
-                     : "memory");
+        asm volatile(
+            "{ .reg .pred P;\n"
+            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P, [%1], %2;\n"
+            "selp.u32 %0, 1, 0, P; }\n"
+            : "=r"(ok)
+            : "r"(q_s32(b)), "r"(ph)
+            : "memory");
 }
 
 // (QX) a 32-bit value to cluster CTA q's shared memory at local address a's offset, completing 4 bytes on that CTA's

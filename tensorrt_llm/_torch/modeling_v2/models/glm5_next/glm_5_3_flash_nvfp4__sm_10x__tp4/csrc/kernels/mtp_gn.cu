@@ -266,8 +266,9 @@ __global__ void __cluster_dims__(kSrCluster, 1, 1) __launch_bounds__(kSrThreads)
                          : "memory");
         }
         asm volatile(
-            "{\n.reg .pred p;\nSR_SWAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n@!p bra "
-            "SR_SWAIT;\n}\n" ::"r"(gn_s32(&sbar))
+            "{\n.reg .pred p;\nSR_SWAIT:\n"
+            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n"
+            "@!p bra SR_SWAIT;\n}\n" ::"r"(gn_s32(&sbar))
             : "memory");
         float const rr = rsqrtf(warp_sum(lane < kSrCluster ? ssx[t][lane] : 0.f) / H + g.eps);
 #pragma unroll
@@ -301,8 +302,9 @@ __global__ void __cluster_dims__(kSrCluster, 1, 1) __launch_bounds__(kSrThreads)
     if (tid < 16)
     { // outputs (m, j), l = c + 8 m
         asm volatile(
-            "{\n.reg .pred p;\nSR_XWAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n@!p bra "
-            "SR_XWAIT;\n}\n" ::"r"(gn_s32(&xbar))
+            "{\n.reg .pred p;\nSR_XWAIT:\n"
+            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n"
+            "@!p bra SR_XWAIT;\n}\n" ::"r"(gn_s32(&xbar))
             : "memory");
         int const m = (tid >> 2) & 3, j = tid & 3, l = c + 8 * m;
         float v = 0.f;
