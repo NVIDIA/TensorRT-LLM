@@ -3863,8 +3863,21 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
     server_cfg = disagg_config.server_configs[int(instance_idx)]
 
     # Set disagg role for telemetry (server_cfg.type is 'ctx' or 'gen')
-    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = _DISAGG_SERVER_ROLES.get(
-        server_cfg.type, "")
+    role = _DISAGG_SERVER_ROLES.get(server_cfg.type, "")
+    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
+    if role:
+        # The model ranks run under the existing MPI communicator and do not
+        # get this process's environment. Forward the role through the
+        # workers' environment overrides, as launch_server does for
+        # --server_role.
+        llm_args = {
+            **llm_args,
+            "env_overrides": {
+                **(llm_args.get("env_overrides") or {}),
+                DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
+                role,
+            },
+        }
 
     logger.info(
         f"rank {mpi_rank()} for index {instance_idx} launch the disagg server")

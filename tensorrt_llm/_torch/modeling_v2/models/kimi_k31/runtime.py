@@ -947,11 +947,13 @@ K31_RUNTIME_HOOKS = RuntimeHooks(
     kv_balanced_admission_planner=K31CountFirstAdmission(),
 )
 
-# SM103 perf targets run GQADSparkForCausalLM with TRTLLM paged draft KV: they use the engine's
-# separate draft KV cache manager in aggregated mode (and unified_draft_cache_kwargs in disagg mode),
-# so standalone_dspark_owns_context stays False. Delta prompt broadcasting, conversation-prefix ADP
-# routing, and SM103 executor prewarm events stay scoped to SM103 perf targets so SM107 Rubin and
-# sm_10x__default targets inherit zero runtime-hook behavior changes.
+# The SM103 tep and dep perf targets run GQADSparkForCausalLM with TRTLLM paged draft KV by default. They
+# use the engine's separate draft KV cache manager in aggregated mode (and unified_draft_cache_kwargs in
+# disagg mode), so standalone_dspark_owns_context stays False. A tep context server with
+# TRTLLM_K31_DSPARK_CONTEXT_ROWS=1 builds the family's drafter and turns the flag off in its build. The
+# helix8 target keeps K31_RUNTIME_HOOKS because it builds the family's drafter. Delta prompt
+# broadcasting, conversation-prefix ADP routing, and SM103 executor prewarm events stay scoped to SM103
+# perf targets so SM107 Rubin and sm_10x__default targets inherit zero runtime-hook behavior changes.
 K31_SM103_PERF_RUNTIME_HOOKS = dataclasses.replace(
     K31_RUNTIME_HOOKS,
     dflash_policy=dataclasses.replace(

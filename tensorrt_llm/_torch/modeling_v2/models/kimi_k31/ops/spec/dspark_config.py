@@ -14,6 +14,16 @@ The engine's config loader flattens the speculators layout for the drafter's ``M
 window on the way, so the window and its causality are read here from the file as it ships. Routing, the KV cache
 manager's draft window and the drafter's constructor read them through this module, so they agree. It imports
 nothing heavier than ``json``: routing reads it without building a model.
+
+The family serves the drafter with two context layouts. A disaggregated context server and its generation server
+must use the same layout:
+
+* the family's drafter (``ops/spec/dspark_drafter``) keeps one ``[K | V]`` row per token and layer. The general
+  target and the Helix perf target build it.
+* the engine's GQA drafter keeps K / V planes. The ``tep`` and ``dep`` perf targets build it.
+
+``ENV_DSPARK_CONTEXT_ROWS`` asks a ``tep`` perf context server for the rows (:func:`dspark_context_rows_server`).
+``DSPARK_CONTEXT_LAYOUT_HINT`` is the advice that a registration between servers of different layouts gets.
 """
 
 from __future__ import annotations
@@ -21,10 +31,40 @@ from __future__ import annotations
 import functools
 import json
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 #: Head switches a DSpark drafter spells more than one way.
 _HEAD_KEY_ALIASES = {"use_confidence_head": ("use_confidence_head", "enable_confidence_head")}
+
+#: Opt-in switch for a disaggregated context server of the sm_103 MXFP4 ``tep`` perf target. Default: unset (off).
+#: When off, the server builds the engine's GQA drafter and stores K / V planes. A ``tep`` or ``dep`` generation server
+#: reads them. Set it to 1 when the generation server runs the general or the Helix target. The server then builds
+#: the family's drafter, context only, and stores the rows that those targets read. The switch exists because each
+#: server routes on its own and cannot see the target of its peer. Generation and aggregated servers ignore it.
+#: A context server refuses a value other than 0 or 1.
+#: Routing refuses it on a context server of another perf target.
+ENV_DSPARK_CONTEXT_ROWS = "TRTLLM_K31_DSPARK_CONTEXT_ROWS"
+
+#: What a generation server on the family's drafter logs at load: the context server it can register with.
+DSPARK_GENERATION_CONTEXT_NOTE = (
+    "K3.1 DSpark: this generation server reads the drafter's context as one [K | V] row per token and layer, so "
+    "its context server must store those rows: the general target does, and an MXFP4 tep perf context server does "
+    f"with {ENV_DSPARK_CONTEXT_ROWS}=1 (without it that server keeps K / V planes and registration is refused)"
+)
+
+#: What a disaggregated registration is told when the peers hold the DSpark drafter's layers under different roles.
+DSPARK_CONTEXT_LAYOUT_HINT = (
+    "The Kimi K3.1 DSpark drafter's context has two layouts, and both servers must hold the same one: one "
+    "[K | V] row per token and layer (role key: the general and the Helix targets, and an MXFP4 tep perf context "
+    f"server with {ENV_DSPARK_CONTEXT_ROWS}=1), or K / V planes (roles key and value: the tep and dep perf "
+    f"targets). Set {ENV_DSPARK_CONTEXT_ROWS}=1 on an MXFP4 tep perf context server whose generation server runs "
+    "the general or the Helix target, and leave it unset when the generation server runs a tep or dep perf "
+    "target. A dep or NVFP4 perf context server cannot store the rows: use an MXFP4 tep context server, or run "
+    "the generation server on a tep or dep perf target"
+)
 
 
 def is_standalone_dspark(spec_config: Any) -> bool:
@@ -36,6 +76,39 @@ def is_standalone_dspark(spec_config: Any) -> bool:
         mode.is_dspark()
         and mode.use_one_engine()
         and not bool(getattr(spec_config, "draft_is_embedded_in_target", False))
+    )
+
+
+def dspark_context_rows_requested(env_overrides: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether ``ENV_DSPARK_CONTEXT_ROWS`` is set to 1. ``env_overrides`` take precedence over the environment.
+
+    The caller checks the server's role, because only a context server honors the switch
+    (:func:`dspark_context_rows_server`).
+
+    Raises:
+        ValueError: when the value is not empty, 0 or 1.
+    """
+    value = (env_overrides or {}).get(
+        ENV_DSPARK_CONTEXT_ROWS, os.environ.get(ENV_DSPARK_CONTEXT_ROWS, "0")
+    )
+    value = str(value).strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{ENV_DSPARK_CONTEXT_ROWS} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+def dspark_context_rows_server(llm_args: Optional["TorchLlmArgs"] = None) -> bool:
+    """Whether this server is a disaggregated context server that stores the family drafter's rows.
+
+    The role is resolved as the runtime resolves it (``configured_disagg_role``). Thus ``context``, ``CONTEXT`` and
+    ``ctx0`` all name a context server. Routing passes its arguments, whose ``env_overrides`` take precedence over
+    the environment. A target passes None: the workers applied those overrides to the environment before the build.
+    """
+    from tensorrt_llm._torch.pyexecutor.config_utils import configured_disagg_role
+
+    overrides = getattr(llm_args, "env_overrides", None)
+    return configured_disagg_role(llm_args) == "context" and dspark_context_rows_requested(
+        overrides
     )
 
 
@@ -193,8 +266,13 @@ def dspark_drafter_mismatch(raw: dict) -> Optional[str]:
 
 
 __all__ = [
+    "DSPARK_CONTEXT_LAYOUT_HINT",
+    "DSPARK_GENERATION_CONTEXT_NOTE",
+    "ENV_DSPARK_CONTEXT_ROWS",
     "dspark_backbone_config",
     "dspark_checkpoint_config",
+    "dspark_context_rows_requested",
+    "dspark_context_rows_server",
     "dspark_draft_window",
     "dspark_drafter_mismatch",
     "dspark_head_setting",
