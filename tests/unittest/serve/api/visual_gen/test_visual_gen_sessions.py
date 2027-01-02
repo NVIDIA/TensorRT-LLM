@@ -34,6 +34,7 @@ from starlette.websockets import WebSocket
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import ResultType, SessionResultMessage
 from tensorrt_llm.serve.api.visual_gen.serving_sessions import (
+    _DEFAULT_CLOSE_TIMEOUT_S,
     WS_CLOSE_GOING_AWAY,
     WS_CLOSE_INTERNAL_ERROR,
     WS_CLOSE_POLICY_VIOLATION,
@@ -833,7 +834,9 @@ def test_unconfirmed_close_reports_error(failure: str) -> None:
     client = SimpleNamespace(session_close=session_close, session_keep_alive=lambda _: None)
     session = VisualGenSession(client, channel)
     handler = VisualGenSessionHandler(
-        _FakeGenerator(lambda *_: session), parse_params=lambda *_: {}, close_timeout_s=0.05
+        _FakeGenerator(lambda *_: session),
+        parse_params=lambda *_: {},
+        close_timeout_s=0.05 if failure == "timeout" else _DEFAULT_CLOSE_TIMEOUT_S,
     )
 
     async def send(frame: dict) -> None:
@@ -1280,6 +1283,7 @@ def test_overflow_json_float_is_rejected():
         (True, "done", True, 1000),
         (False, "ended", False, 1001),
         (False, "failure", True, 1011),
+        (False, "timeout", False, 1011),
     ],
 )
 def test_terminal_waits_for_submit_reply(
@@ -1288,11 +1292,16 @@ def test_terminal_waits_for_submit_reply(
     """Finish the engine on the same event loop turn as the last submit frame."""
     received = asyncio.Event()
     answer = asyncio.Event()
+    close_started = asyncio.Event()
     events = []
     incoming = asyncio.Queue()
     incoming.put_nowait({"type": "websocket.connect"})
 
     class DelayedSession(_FakeSession):
+        async def close_async(self) -> None:
+            close_started.set()
+            await super().close_async()
+
         async def submit_async(self, *inputs: Any) -> int:
             received.set()
             await answer.wait()
@@ -1300,17 +1309,22 @@ def test_terminal_waits_for_submit_reply(
                 raise SessionEnded("ended before admission")
             return 0
 
-    caps = _video_caps(inputs=(_FakeInputSpec("action", "bytes" if binary else "int"),))
+    policy = "live" if ending == "timeout" else "queued"
+    caps = _video_caps(
+        inputs=(_FakeInputSpec("action", "bytes" if binary else "int", policy=policy),)
+    )
     session = DelayedSession(31, caps)
     handler = VisualGenSessionHandler(
-        _FakeGenerator(lambda *_: session), parse_params=lambda *_: {}
+        _FakeGenerator(lambda *_: session),
+        parse_params=lambda *_: {},
+        close_timeout_s=0.05 if ending == "timeout" else _DEFAULT_CLOSE_TIMEOUT_S,
     )
     incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"open","prompt":"hi"}'})
 
     async def receive():
         frame = await incoming.get()
         if "bytes" in frame or (not binary and "submit" in frame.get("text", "")):
-            if ending == "done":
+            if ending in ("done", "timeout"):
                 session.push_result(_FakeResult(0, None, done=True))
             elif ending == "ended":
                 session._queue.put_nowait(SessionEnded("worker shutdown"))
@@ -1336,14 +1350,26 @@ def test_terminal_waits_for_submit_reply(
             )
             if binary:
                 incoming.put_nowait({"type": "websocket.receive", "bytes": b"a"})
+        if msg["type"] in ("admitted", "rejected"):
+            # The reply owns the writer. Cleanup can start before this write completes.
+            await close_started.wait()
         if msg["type"] == "error":
-            assert msg["message"] == ("worker shutdown" if ending == "ended" else "worker failed")
+            if ending == "timeout":
+                assert msg["code"] == "internal" and "submit reply" in msg["message"]
+                answer.set()  # The late admission must not follow the terminal.
+            else:
+                assert msg["message"] == (
+                    "worker shutdown" if ending == "ended" else "worker failed"
+                )
 
     async def run():
         ws = WebSocket({"type": "websocket"}, receive, send)
         task = asyncio.create_task(handler.handle(ws))
         try:
             await received.wait()
+            if ending == "timeout":
+                await task
+                return
             # The engine has delivered its terminal. Admission still has no answer.
             await (
                 session.results().done_read if ending == "done" else session.results().exited
@@ -1356,12 +1382,8 @@ def test_terminal_waits_for_submit_reply(
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(asyncio.wait_for(run(), timeout=3))
-    assert events == [
-        "opened",
-        "rejected" if reject else "admitted",
-        "done" if ending == "done" else "error",
-        close_code,
-    ]
+    reply = [] if ending == "timeout" else ["rejected" if reject else "admitted"]
+    assert events == ["opened", *reply, "done" if ending == "done" else "error", close_code]
     assert session.closed_count == 1
 
 

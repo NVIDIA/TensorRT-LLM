@@ -180,17 +180,27 @@ def test_refuse_lossy_tensor_input(dtype: str, value: float) -> None:
         _encode_step({"action": spec}, {"action": [value]})
 
 
+@pytest.mark.parametrize("integer", [2**53 + 1, -(2**53 + 1)])
+def test_mixed_integer_payload_preserves_float64_boundary(integer: int) -> None:
+    spec = {"policy": "queued", "type": "tensor", "dtype": "int64", "shape": [2]}
+    _, (payload,) = _encode_step({"x": spec}, {"x": [integer, 0.0]})
+    assert np.frombuffer(payload, dtype="<i8").tolist() == [integer, 0]
+
+
 def test_integer_and_boolean_tensor_payloads() -> None:
     mask = np.array([0, 255], dtype=np.uint8).view(np.bool_)
-    values = {"i": [2**53 + 1, 0.0], "u": [1, 2**63 + 1], "b": mask}
+    values = {
+        "u": [1, 2**63 + 1],
+        "b": mask,
+        "f": [0.0, 1.0],
+    }
     inputs = {
         key: {"policy": "queued", "type": "tensor", "dtype": dtype, "shape": [2]}
-        for key, dtype in (("i", "int64"), ("u", "uint64"), ("b", "bool"))
+        for key, dtype in (("u", "uint64"), ("b", "bool"), ("f", "bool"))
     }
-    _, (signed, unsigned, flags) = _encode_step(inputs, values)
-    assert np.frombuffer(signed, dtype="<i8").tolist() == [2**53 + 1, 0]
+    _, (unsigned, flags, numeric) = _encode_step(inputs, values)
     assert np.frombuffer(unsigned, dtype="<u8").tolist() == [1, 2**63 + 1]
-    assert flags == b"\x00\x01"
+    assert flags == numeric == b"\x00\x01"
     assert mask.tobytes() == b"\x00\xff"
 
 

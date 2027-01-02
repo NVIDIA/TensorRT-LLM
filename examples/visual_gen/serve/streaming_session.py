@@ -42,10 +42,13 @@ def _dtype(name: str) -> np.dtype:
 
 
 def _integer_array(value: object, source: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    # NumPy can promote a sequence of signed and unsigned integers to float64.
-    # Recover the original scalars before checking for an exact conversion.
+    # Float64 preserves all smaller integers. At either boundary, NumPy
+    # may have rounded a larger integer in a mixed sequence.
     if not isinstance(value, np.ndarray) and source.dtype.kind in "fc":
-        source = np.asarray(value, dtype=object)
+        if source.dtype != np.float64 or not (
+            source.min(initial=0) > -(2**53) and source.max(initial=0) < 2**53
+        ):
+            source = np.asarray(value, dtype=object)
     if source.dtype.kind == "O":
 
         def exact_integer(item: object) -> int:
@@ -61,8 +64,10 @@ def _integer_array(value: object, source: np.ndarray, dtype: np.dtype) -> np.nda
         array = source.real.astype(dtype, copy=False)
     if not np.array_equal(array, source):
         raise ValueError("Inexact integer conversion")
-    # True can have a noncanonical backing byte in a NumPy view.
-    return array.astype(np.uint8) if dtype.kind == "b" else array
+    # Only a Boolean source can pass through with noncanonical true bytes.
+    if dtype.kind == "b" and source.dtype.kind == "b":
+        return array.astype(np.uint8)
+    return array
 
 
 def _encode_step(inputs: dict, values: dict) -> tuple[str, list[bytes]]:

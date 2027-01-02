@@ -319,6 +319,9 @@ python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
   initial observation before submitting the first step. For a tensor input it
   converts a JSON array to the declared dtype and checks the exact shape
   before sending little-endian, C-order bytes.
+- For exact integer actions, use unquoted JSON integers such as `9007199254740993`.
+  The JSON parser reads numbers with a decimal point or exponent as binary64.
+  These numbers can round or underflow to zero before the client checks the tensor.
 - `--max-message-mib` sets the **client receive limit per message** before
   connecting (64 MiB in this example). The client checks each declared output
   against that limit. Size it for the largest stream in a result using
@@ -352,9 +355,10 @@ remain busy until the worker finishes cleanup. Retry later if you receive
 `unavailable`. An early `close` command causes `invalid_request` and code 1008.
 
 After `opened`, send `close` and wait for `closed` before you reuse the
-instance. A concurrent `done` can end the session first. The server waits
-up to 30 seconds for the worker to confirm that the session released the
-instance. If confirmation times out or the worker exits, the server sends
+instance. A concurrent `done` can end the session first. The server allows
+30 seconds total for any pending submit reply to become ready and for the
+worker to confirm release. Socket writes have a separate timeout.
+If the deadline expires or the worker exits, the server sends
 an `internal` error and closes the connection with code 1011. The engine
 can continue cleanup after a timeout. Another client can take the instance
 after release.

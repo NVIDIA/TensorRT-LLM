@@ -347,6 +347,7 @@ class VisualGenSessionHandler:
         """
         self._open_timeout_s = open_timeout_s
         self._close_timeout_s = close_timeout_s
+        self._closing_tasks: set[asyncio.Task[str | None]] = set()
         self._send_timeout_s = send_timeout_s
         self._generator = generator
         self._parse_params = parse_params or parse_visual_gen_params
@@ -370,6 +371,7 @@ class VisualGenSessionHandler:
         terminal_owner: Optional[str] = None
         session: Optional["VisualGenSession"] = None
         close_task: Optional[asyncio.Task[str | None]] = None
+        close_deadline: float | None = None
 
         def _claim_terminal(owner: str) -> bool:
             nonlocal terminal_owner
@@ -387,15 +389,11 @@ class VisualGenSessionHandler:
 
                 async def _do_close() -> str | None:
                     try:
-                        # The SDK shields the worker operation if we stop waiting for it.
-                        await asyncio.wait_for(target.close_async(), self._close_timeout_s)
+                        await target.close_async()
                         # SDK cleanup absorbs worker failure. The wire reply requires confirmation.
                         if target._channel.failure is not None:
                             return "The worker stopped before it confirmed session closure."
                         return None
-                    except asyncio.TimeoutError:
-                        logger.warning(f"Session {target.request_id}: close confirmation timed out")
-                        return "Timed out waiting for closure. The engine may still be busy."
                     except Exception:
                         logger.error(
                             f"Failed while closing VisualGen streaming session {target.request_id}:\n"
@@ -403,12 +401,31 @@ class VisualGenSessionHandler:
                         )
                         return "The engine failed to close the session."
 
+                # Cleanup can outlive the WebSocket after a timeout.
                 close_task = asyncio.create_task(_do_close())
+                self._closing_tasks.add(close_task)
+                close_task.add_done_callback(self._closing_tasks.discard)
             return close_task
 
-        async def _await_engine_close() -> str | None:
-            task = _start_engine_close()
-            return await asyncio.shield(task) if task is not None else None
+        async def _await_engine_close(reply_ready: asyncio.Event | None = None) -> str | None:
+            nonlocal close_deadline
+            if session is None:
+                return None
+            loop = asyncio.get_running_loop()
+            if close_deadline is None:
+                close_deadline = loop.time() + self._close_timeout_s
+            # A complete submit can still await admission when the last step ends.
+            # Share one deadline with worker cleanup, including the final join.
+            try:
+                if reply_ready is not None and not reply_ready.is_set():
+                    await asyncio.wait_for(reply_ready.wait(), close_deadline - loop.time())
+                task = _start_engine_close()
+                assert task is not None
+                return await asyncio.wait_for(asyncio.shield(task), close_deadline - loop.time())
+            except asyncio.TimeoutError:
+                waiting_for = "a submit reply" if close_task is None else "closure"
+                _start_engine_close()
+                return f"Timed out waiting for {waiting_for}. The engine may still be busy."
 
         async def _close_socket(code: int) -> None:
             try:
@@ -456,8 +473,8 @@ class VisualGenSessionHandler:
             error = SessionErrorResponse(code=code, message=message)
             await _write_terminal(error.model_dump(), close_code)
 
-        async def _confirm_engine_close() -> bool:
-            error = await _await_engine_close()
+        async def _confirm_engine_close(reply_ready: asyncio.Event | None = None) -> bool:
+            error = await _await_engine_close(reply_ready)
             if error is None:
                 return True
             await _write_error_and_close("internal", error, WS_CLOSE_INTERNAL_ERROR)
@@ -608,8 +625,8 @@ class VisualGenSessionHandler:
             admitted_cond = asyncio.Condition()
             result_send_idle = asyncio.Event()
             result_send_idle.set()
-            submit_reply_idle = asyncio.Event()
-            submit_reply_idle.set()
+            submit_reply_ready = asyncio.Event()
+            submit_reply_ready.set()
             stop_sending = asyncio.Event()
             stop_reading = asyncio.Event()
             active_read_task: Optional[asyncio.Task[Any]] = None
@@ -630,11 +647,11 @@ class VisualGenSessionHandler:
 
                 async def _run_read() -> Any:
                     value = await coro
-                    # Clear submit_reply_idle synchronously before the task
+                    # Clear submit_reply_ready synchronously before the task
                     # completes so _finish_with_done() cannot slip past the
                     # barrier between read completion and _recv_loop resumption.
                     if hold_done_on_complete:
-                        submit_reply_idle.clear()
+                        submit_reply_ready.clear()
                     return value
 
                 task = asyncio.create_task(_run_read())
@@ -646,12 +663,17 @@ class VisualGenSessionHandler:
                     if active_read_task is task:
                         active_read_task = None
 
+            async def _send_submit_reply(payload: dict[str, Any]) -> None:
+                async with send_lock:
+                    # The lock orders this write before the terminal. Socket writes
+                    # have their own timeout and need not delay worker cleanup.
+                    submit_reply_ready.set()
+                    if not ws_closing:
+                        await _send_json(payload)
+
             async def _send_rejected(reason: SessionRejectedReason, message: str) -> None:
                 payload = SessionRejectedResponse(reason=reason, message=message).model_dump()
-                async with send_lock:
-                    if ws_closing:
-                        return
-                    await _send_json(payload)
+                await _send_submit_reply(payload)
 
             def _decode_inputs(
                 submit_req: SessionSubmitRequest,
@@ -702,7 +724,7 @@ class VisualGenSessionHandler:
                                     SessionCloseRequest.model_validate(msg_obj)
                                 except ValidationError as exc:
                                     raise _ProtocolError(_format_validation_error(exc)) from exc
-                                submit_reply_idle.set()
+                                submit_reply_ready.set()
                                 if not _claim_terminal("client_close"):
                                     return
                                 stop_sending.set()
@@ -730,7 +752,7 @@ class VisualGenSessionHandler:
                                 )
                             )
                         except BaseException:
-                            submit_reply_idle.set()
+                            submit_reply_ready.set()
                             raise
 
                         binary_indices = [
@@ -743,8 +765,8 @@ class VisualGenSessionHandler:
                         if binary_indices:
                             # More binary frames still need to arrive; allow ``done``
                             # to cancel an incomplete upload until the final binary
-                            # frame completes (which re-clears submit_reply_idle).
-                            submit_reply_idle.set()
+                            # frame completes (which re-clears submit_reply_ready).
+                            submit_reply_ready.set()
                             last_binary_idx = binary_indices[-1]
                             try:
                                 for idx in binary_indices:
@@ -768,12 +790,12 @@ class VisualGenSessionHandler:
                                     binary_payloads[idx] = raw_bytes
                                     del raw_bytes
                             except asyncio.CancelledError:
-                                submit_reply_idle.set()
+                                submit_reply_ready.set()
                                 if stop_reading.is_set():
                                     return
                                 raise
                             except Exception:
-                                submit_reply_idle.set()
+                                submit_reply_ready.set()
                                 raise
                         try:
                             if frame_error is not None:
@@ -805,10 +827,7 @@ class VisualGenSessionHandler:
                             admitted_payload = SessionAdmittedResponse(
                                 advance_index=advance_index
                             ).model_dump()
-                            async with send_lock:
-                                if ws_closing:
-                                    return
-                                await _send_json(admitted_payload)
+                            await _send_submit_reply(admitted_payload)
                             if has_queued_in_submit:
                                 async with admitted_cond:
                                     queued_admitted = max(queued_admitted, advance_index + 1)
@@ -816,7 +835,7 @@ class VisualGenSessionHandler:
                         finally:
                             binary_payloads.clear()
                             del submit_req, raw_text, msg_obj
-                            submit_reply_idle.set()
+                            submit_reply_ready.set()
 
                 except WebSocketDisconnect:
                     if _claim_terminal("client_disconnect"):
@@ -854,7 +873,7 @@ class VisualGenSessionHandler:
                         await _await_engine_close()
                         await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
                 finally:
-                    submit_reply_idle.set()
+                    submit_reply_ready.set()
 
             def _copy_result(result: SessionResult) -> tuple[Dict[str, Any], List[bytes]]:
                 outputs = result.outputs
@@ -903,8 +922,7 @@ class VisualGenSessionHandler:
                         return
                     stop_reading.set()
                     _cancel_active_read()
-                    await submit_reply_idle.wait()
-                    if not await _confirm_engine_close():
+                    if not await _confirm_engine_close(submit_reply_ready):
                         return
                     if first_lost is not None:
                         lost = f"result sequence {first_lost} expired before delivery"
@@ -970,8 +988,8 @@ class VisualGenSessionHandler:
                     if _claim_terminal("worker_ended"):
                         stop_reading.set()
                         _cancel_active_read()
-                        await submit_reply_idle.wait()
-                        await _await_engine_close()
+                        if not await _confirm_engine_close(submit_reply_ready):
+                            return
                         await _write_error_and_close(
                             "unavailable", str(exc) or "session ended", WS_CLOSE_GOING_AWAY
                         )
@@ -986,8 +1004,8 @@ class VisualGenSessionHandler:
                     if _claim_terminal("worker_error"):
                         stop_reading.set()
                         _cancel_active_read()
-                        await submit_reply_idle.wait()
-                        await _await_engine_close()
+                        if not await _confirm_engine_close(submit_reply_ready):
+                            return
                         await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
 
             recv_task = asyncio.create_task(_recv_loop())
