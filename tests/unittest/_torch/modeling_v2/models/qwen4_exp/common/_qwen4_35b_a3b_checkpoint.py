@@ -170,6 +170,8 @@ def on_sm103(monkeypatch):
         "TRTLLM_USE_GDN_FLASHINFER_REPLAY",
         "TRTLLM_FORCE_COMM_METHOD",
         "TRTLLM_MODELING_V2_PLE_HOST_TABLE",
+        "FORCE_DETERMINISTIC",
+        "FORCE_MOE_KERNEL_DETERMINISTIC",
     ):
         monkeypatch.delenv(env, raising=False)
 
@@ -488,5 +490,21 @@ SHARED_DECLINED_CASES = (
         {},
         dict(enable_return_routed_experts=True),
         "enable_return_routed_experts",
+    ),
+    (
+        "force-deterministic",
+        "tp1",
+        None,
+        {"FORCE_DETERMINISTIC": "1"},
+        {},
+        "moe_disable_finalize_fusion / FORCE_DETERMINISTIC",
+    ),
+    (
+        "disable-finalize-fusion",
+        "tp1",
+        None,
+        {},
+        dict(moe_config=dict(disable_finalize_fusion=True)),
+        "moe_disable_finalize_fusion / FORCE_DETERMINISTIC",
     ),
 )

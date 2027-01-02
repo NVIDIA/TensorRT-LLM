@@ -211,3 +211,14 @@ def test_set_guided_decoder_forwards_to_spec_worker():
     shell.spec_worker = SimpleNamespace(set_guided_decoder=lambda gd: (seen.append(gd), True)[1])
     assert shell.set_guided_decoder(sentinel) is True
     assert seen == [sentinel]
+
+
+def test_deterministic_and_disable_finalize_fusion_decline(ckpt, monkeypatch):
+    """Routing declines deployments that disable MoE finalize fusion or force determinism."""
+    declined(
+        ckpt,
+        "moe_disable_finalize_fusion / FORCE_DETERMINISTIC",
+        options=dict(moe_config=dict(disable_finalize_fusion=True)),
+    )
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    declined(ckpt, "moe_disable_finalize_fusion / FORCE_DETERMINISTIC")

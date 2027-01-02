@@ -67,6 +67,24 @@ DEP32_ENV = "TRTLLM_QWEN4_EXP_DEP32"
 #: GB300 trays in one NVLink domain); read once at routing.
 TEP8_ENV = "TRTLLM_QWEN4_EXP_TEP8"
 
+# Environment switches that request deterministic MoE or full-engine execution.
+_DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC")
+
+
+def _moe_finalize_fusion_disabled(model_config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
+    """Return True when the deployment disables MoE finalize fusion or forces determinism."""
+    if getattr(model_config, "moe_disable_finalize_fusion", False):
+        return True
+    moe_config = getattr(llm_args, "moe_config", None)
+    if getattr(moe_config, "disable_finalize_fusion", False):
+        return True
+    overrides = getattr(llm_args, "env_overrides", None) or {}
+    for name in _DETERMINISM_ENV:
+        value = str(overrides[name]) if name in overrides else os.environ.get(name, "0")
+        if value == "1":
+            return True
+    return False
+
 
 def _flag_enabled(env: str) -> bool:
     """`env`: True for 1 / true / on (case-insensitive), False unset or empty."""
@@ -158,6 +176,10 @@ def route(
     if spec is not None and spec.needs_separate_draft_weights:
         raise NoTarget(
             "separate draft checkpoint (MTP weights must come from the target checkpoint)"
+        )
+    if _moe_finalize_fusion_disabled(model_config, llm_args):
+        raise NoTarget(
+            "the qwen4_exp targets do not support moe_disable_finalize_fusion / FORCE_DETERMINISTIC"
         )
     if quant_algo is None:
         from .common.deployment import is_qwen4_35b_a3b
