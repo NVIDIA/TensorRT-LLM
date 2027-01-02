@@ -49,6 +49,7 @@ from tensorrt_llm._torch.models.modeling_minimaxm3_vl import (
     merge_multimodal_embeddings,
     merge_multimodal_embeddings_inclusive,
     pad_multimodal_input_tokens,
+    prepare_multimodal_inputs_embeds,
     reanchor_multimodal_checkpoint_keys,
     split_multimodal_weights,
 )
@@ -727,6 +728,154 @@ def test_merge_multimodal_embeddings_negative_control_wrong_span():
         input_embeds, image_embeds=image_embeds, image_spans=[(3, 6)]
     )
     assert not torch.equal(correct, wrong)
+
+
+class _RecordingVisionTower(torch.nn.Module):
+    spatial_merge_size = 1
+    dtype = torch.float32
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, pixel_values, grid_thw):
+        self.calls += 1
+        return pixel_values
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "indices, error",
+    [
+        ([0, 1, 1, 3], "strictly increasing"),
+        ([0, 2, 1, 3], "strictly increasing"),
+        ([0, 1, 2, 4], "contiguous"),
+    ],
+)
+@pytest.mark.parametrize(
+    "modality, order",
+    [("image", None), ("video", None), ("image", ["image"]), ("video", ["video"])],
+)
+def test_prepare_multimodal_inputs_embeds_rejects_bad_indices(indices, error, modality, order):
+    tower = _RecordingVisionTower()
+    with pytest.raises(ValueError, match=error):
+        prepare_multimodal_inputs_embeds(
+            input_ids=torch.arange(5),
+            embed_tokens=torch.nn.Embedding(5, 2),
+            vision_tower=tower,
+            image_token_id=10,
+            video_token_id=11,
+            mm_token_indices=torch.tensor(indices),
+            mm_modality_order=order,
+            image_pixel_values=torch.ones(4, 2) if modality == "image" else None,
+            image_grid_thws=[(1, 1, 4)] if modality == "image" else None,
+            video_pixel_values=torch.ones(4, 2) if modality == "video" else None,
+            video_grid_thws=[(1, 1, 4)] if modality == "video" else None,
+        )
+    assert tower.calls == 0
+
+
+@pytest.mark.cpu_only
+def test_prepare_multimodal_inputs_embeds_rejects_overlapping_items():
+    tower = _RecordingVisionTower()
+    with pytest.raises(ValueError, match="strictly increasing"):
+        prepare_multimodal_inputs_embeds(
+            input_ids=torch.arange(4),
+            embed_tokens=torch.nn.Embedding(4, 2),
+            vision_tower=tower,
+            image_token_id=10,
+            video_token_id=11,
+            image_pixel_values=torch.ones(4, 2),
+            image_grid_thws=[(1, 1, 2), (1, 1, 2)],
+            mm_token_indices=torch.tensor([0, 1, 1, 2]),
+        )
+    assert tower.calls == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "indices, error",
+    [
+        ([-1, 0], "out-of-range"),
+        ([3, 4], "out-of-range"),
+        ([0], "length is shorter"),
+        ([0, 1, 2], "grid_thws sum"),
+    ],
+)
+def test_prepare_multimodal_inputs_embeds_preserves_index_errors(indices, error):
+    tower = _RecordingVisionTower()
+    with pytest.raises(ValueError, match=error):
+        prepare_multimodal_inputs_embeds(
+            input_ids=torch.arange(4),
+            embed_tokens=torch.nn.Embedding(4, 2),
+            vision_tower=tower,
+            image_token_id=10,
+            video_token_id=11,
+            image_pixel_values=torch.ones(2, 2),
+            image_grid_thws=[(1, 1, 2)],
+            mm_token_indices=torch.tensor(indices),
+        )
+    assert tower.calls == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [True, False])
+def test_prepare_multimodal_inputs_embeds_single_token_items(explicit):
+    tower = _RecordingVisionTower()
+    # Adjacent items of different modalities have one visual token each.
+    input_ids = torch.tensor([0, 1, 2, 0])
+    embed_tokens = torch.nn.Embedding.from_pretrained(
+        torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    )
+    image, video = torch.tensor([[100.0, 101.0]]), torch.tensor([[200.0, 201.0]])
+    expected = embed_tokens(input_ids).clone()
+    expected[1:2], expected[2:3] = image, video
+    actual = prepare_multimodal_inputs_embeds(
+        input_ids=input_ids,
+        embed_tokens=embed_tokens,
+        vision_tower=tower,
+        image_token_id=1,
+        video_token_id=2,
+        image_pixel_values=image,
+        image_grid_thws=[(1, 1, 1)],
+        video_pixel_values=video,
+        video_grid_thws=[(1, 1, 1)],
+        mm_token_indices=torch.tensor([1, 2]) if explicit else None,
+    )
+    torch.testing.assert_close(actual, expected)
+    assert tower.calls == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("order", [None, ["video", "image"]])
+def test_prepare_multimodal_inputs_embeds_preserves_text_between_items(order):
+    tower = _RecordingVisionTower()
+    input_ids = torch.arange(8)
+    embed_tokens = torch.nn.Embedding.from_pretrained(
+        torch.arange(16, dtype=torch.float32).reshape(8, 2)
+    )
+    image = torch.tensor([[100.0, 101.0], [102.0, 103.0]])
+    video = torch.tensor([[200.0, 201.0], [202.0, 203.0]])
+    expected = embed_tokens(input_ids).clone()
+    first, second = (image, video) if order is None else (video, image)
+    expected[1:3] = first
+    expected[5:7] = second
+
+    actual = prepare_multimodal_inputs_embeds(
+        input_ids=input_ids,
+        embed_tokens=embed_tokens,
+        vision_tower=tower,
+        image_token_id=10,
+        video_token_id=11,
+        image_pixel_values=image,
+        image_grid_thws=[(1, 1, 2)],
+        video_pixel_values=video,
+        video_grid_thws=[(1, 1, 2)],
+        mm_token_indices=torch.tensor([1, 2, 5, 6]),
+        mm_modality_order=order,
+    )
+    torch.testing.assert_close(actual, expected)
+    assert tower.calls == 2
 
 
 # ---------------------------------------------------------------------------
