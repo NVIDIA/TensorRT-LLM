@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -9,12 +10,14 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
-from ..attention.backends import AttentionMetadata
+from ..attention.backends import AttentionMetadata, TrtllmAttentionMetadata
+from ..attention.backends.fmha.last_query import LastQueryAttention
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.qk_norm_attention import QKNormRoPEAttention
 from ..distributed import AllReduceParams
@@ -24,7 +27,11 @@ from ..modules.embedding import Embedding
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.rms_norm import RMSNorm
+from ..pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from ..speculative import SpecMetadata
+from ..speculative.kept_rows import gather_rows2
+from ..utils import is_torch_compiling
+from ._qwen3_prefill import prefill_mlp, project_output, project_qkv
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              register_auto_model)
@@ -98,6 +105,22 @@ class Qwen3Attention(QKNormRoPEAttention):
             context_last_rows_only=context_last_rows_only,
         )
 
+        self.last_query: Optional[LastQueryAttention] = None
+
+    def forward_chunked(self, hidden_states: torch.Tensor,
+                        residual: torch.Tensor, position_ids: torch.Tensor,
+                        metadata: TrtllmAttentionMetadata,
+                        unfinished: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append the unfinished prefix and run attention for the decode suffix."""
+        assert self.last_query is not None
+        qkv = project_qkv(self, hidden_states, metadata.num_ctx_tokens)
+        qkv, _, _ = self.apply_qk_norm_rope(qkv, position_ids)
+        output, residual = self.last_query.forward(self.attn, metadata, qkv,
+                                                   residual, unfinished)
+        if not output.shape[0]:
+            return hidden_states[:0], residual
+        return project_output(self, output, metadata.num_tokens), residual
+
 
 class Qwen3DecoderLayer(DecoderLayer):
 
@@ -167,6 +190,7 @@ class Qwen3DecoderLayer(DecoderLayer):
         spec_metadata: Optional[SpecMetadata] = None,
         mrope_config: Optional[dict] = None,
         deepstack_embeds: Optional[list[torch.Tensor]] = None,
+        num_unfinished: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
         if residual is None:
@@ -176,23 +200,52 @@ class Qwen3DecoderLayer(DecoderLayer):
             hidden_states, residual = self.input_layernorm(
                 hidden_states, residual)
 
-        # Self Attention
-        hidden_states = self.self_attn(
-            position_ids=position_ids,
-            hidden_states=hidden_states,
-            attn_metadata=attn_metadata,
-            all_reduce_params=AllReduceParams(
-                enable_allreduce=not self.disable_attn_allreduce),
-            mrope_config=mrope_config,
-            **kwargs,
-        )
-        residual = maybe_slice_for_helix_cp(residual, attn_metadata,
-                                            self.mapping_with_cp,
-                                            self.layer_idx)
+        # None keeps all rows. Zero keeps the last row of every request.
+        # A finishing prompt needs context attention to preserve BF16 rounding.
+        if num_unfinished and num_unfinished == attn_metadata.num_contexts:
+            hidden_states, residual = self.self_attn.forward_chunked(
+                hidden_states, residual, position_ids, attn_metadata,
+                num_unfinished)
+            if hidden_states.shape[0] == 0:
+                return hidden_states, residual
+        else:
+            # Self Attention
+            hidden_states = self.self_attn(
+                position_ids=position_ids,
+                hidden_states=hidden_states,
+                attn_metadata=attn_metadata,
+                all_reduce_params=AllReduceParams(
+                    enable_allreduce=not self.disable_attn_allreduce),
+                mrope_config=mrope_config,
+                **kwargs,
+            )
+            residual = maybe_slice_for_helix_cp(residual, attn_metadata,
+                                                self.mapping_with_cp,
+                                                self.layer_idx)
+
+            if num_unfinished is not None:
+                # Attention has written all keys and values. Keep the same
+                # packed rows from the attention output and the residual.
+                if attn_metadata.num_contexts - num_unfinished == 1:
+                    # The finishing prompt ends just before the one-token decode rows.
+                    start = num_unfinished - attn_metadata.num_seqs
+                    hidden_states = hidden_states[start:]
+                    residual = residual[start:]
+                else:
+                    rows = attn_metadata.seq_lens_cuda.cumsum(
+                        0, dtype=torch.long) - 1
+                    hidden_states, residual = gather_rows2(
+                        hidden_states, residual, rows[num_unfinished:])
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(
             hidden_states, residual)
+        if num_unfinished is not None:
+            # The wrapper restricts compaction to a single rank without LoRA,
+            # speculative decoding or deep stack embeddings.
+            hidden_states = prefill_mlp(self.mlp, self.self_attn, hidden_states,
+                                        attn_metadata, **kwargs)
+            return hidden_states, residual
         hidden_states = self.mlp(
             hidden_states,
             all_rank_num_tokens=attn_metadata.all_rank_num_tokens,
@@ -262,6 +315,8 @@ class Qwen3Model(DecoderModel):
         mrope_config: Optional[dict] = None,
         # args for deepstack
         deepstack_embeds: Optional[list[torch.Tensor]] = None,
+        num_unfinished: Optional[int] = None,
+        prefill_graph_prefix: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -275,7 +330,16 @@ class Qwen3Model(DecoderModel):
         hidden_states = inputs_embeds
 
         residual = None
+        select_last = prefill_graph_prefix or num_unfinished is not None
+        last = self.layers[-1] if select_last else None
         for decoder_layer in self.layers:
+            if decoder_layer is last:
+                if prefill_graph_prefix:
+                    # All graph buckets share one output sliced along dim 0.
+                    # Keep each state contiguous for the eager final layer.
+                    return torch.cat((hidden_states, residual),
+                                     dim=0).view(hidden_states.shape[0], -1)
+                kwargs["num_unfinished"] = num_unfinished
             hidden_states, residual = decoder_layer(
                 position_ids=position_ids,
                 hidden_states=hidden_states,
@@ -287,6 +351,8 @@ class Qwen3Model(DecoderModel):
                 **kwargs,
             )
 
+        if num_unfinished and hidden_states.shape[0] == 0:
+            return hidden_states
         hidden_states, _ = self.norm(hidden_states, residual)
         hidden_states = maybe_allgather_for_helix_cp(hidden_states,
                                                      attn_metadata,
@@ -324,6 +390,195 @@ class Qwen3ForCausalLM(SpecDecOneEngineForCausalLM[Qwen3Model, Qwen3Config]):
             model_config._frozen = False
             model_config.mapping = self.mapping_with_cp
             model_config._frozen = True
+
+        self._last_rows_enabled = (
+            os.environ.get("TRTLLM_QWEN3_LAST_ROWS") == "1"
+            and type(self) is Qwen3ForCausalLM
+            and model_config.pretrained_config.model_type == "qwen3"
+            and model_config.mapping.world_size == 1
+            and not model_config.mapping.enable_attention_dp
+            and model_config.torch_dtype == torch.bfloat16
+            and model_config.lora_config is None
+            and model_config.kv_cache_compression_config is None
+            and model_config.sparse_attention_config is None
+            and not model_config.quant_config_dict
+            and model_config.quant_config.quant_algo is None
+            and model_config.quant_config.kv_cache_quant_algo is None
+            and self.spec_config is None and self.spec_worker is None
+            and self.model.layers[-1].self_attn.attn_backend == "TRTLLM"
+            and (get_sm_version() == 90 or is_blackwell_datacenter()))
+
+        # Capture and replay must always use the same decoder boundary,
+        # including batches that need every logit or cannot use the KV path.
+        self._split_prefill_graph = (self._last_rows_enabled
+                                     and len(self.model.layers) > 1
+                                     and model_config.pretrained_config.head_dim
+                                     == 128)
+
+        if self._last_rows_enabled:
+            self.model.layers[-1].self_attn.last_query = LastQueryAttention()
+
+    @property
+    def needs_context_requests(self) -> bool:
+        return self._last_rows_enabled
+
+    def _unfinished_prefix(self, metadata: TrtllmAttentionMetadata,
+                           requests) -> int:
+        """Only skip scheduler-confirmed non-final chunks in packed order."""
+        if not requests or len(requests) != metadata.num_contexts:
+            return 0
+        attn = self.model.layers[-1].self_attn
+        if (attn.last_query is None or not attn.fuse_qk_norm_rope
+                or attn._forward_hooks or attn._forward_pre_hooks
+                or nn.modules.module._global_forward_hooks
+                or nn.modules.module._global_forward_pre_hooks
+                or attn.attn_output_gate or attn.sparse_params is not None
+                or attn.sparse_attn_hooks is not None
+                or attn.attention_chunk_size is not None
+                or not attn.last_query.prepare(attn.attn, metadata)):
+            return 0
+        # ScheduledRequests packs unfinished contexts, final contexts, then decodes.
+        # Verify the host-side descriptors before touching any cache state.
+        count = 0
+        cached = metadata.kv_cache_params.num_cached_tokens_per_seq
+        if (metadata.request_ids is None
+                or len(metadata.request_ids) < len(requests) or cached is None
+                or len(cached) < len(requests) or metadata.seq_lens is None
+                or not metadata.seq_lens.is_cpu
+                or metadata.seq_lens.numel() != metadata.num_seqs):
+            return 0
+        sizes = metadata.seq_lens.tolist()
+        if (min(sizes) < 1 or sum(sizes) != metadata.num_tokens
+                or any(size != 1 for size in sizes[len(requests):])):
+            return 0
+        for i, req in enumerate(requests):
+            if (req.is_dummy or req.py_return_context_logits
+                    or req.py_request_id != metadata.request_ids[i]
+                    or req.context_chunk_size != sizes[i]
+                    or req.context_current_position != cached[i]):
+                return 0
+            if not req.is_last_context_chunk:
+                if i != count:
+                    return 0
+                count += 1
+        return count
+
+    @staticmethod
+    def _can_select_last_rows(metadata: AttentionMetadata,
+                              trim_padding: bool = False) -> bool:
+        # Keep one row per request. Each generation request must have
+        # one token in a batch that also contains context requests.
+        return (isinstance(metadata, TrtllmAttentionMetadata)
+                and metadata.num_contexts > 0
+                and metadata.num_tokens > metadata.num_seqs
+                and metadata.num_tokens - metadata.num_ctx_tokens
+                == metadata.num_generations and metadata.beam_width == 1
+                and not metadata.use_spec_decoding
+                and not metadata.is_cuda_graph
+                and (metadata.padded_num_tokens is None or trim_padding)
+                and metadata.multi_item_part_lens is None
+                and not metadata.is_cross
+                and getattr(metadata, "csa2_remote_tail_mode", None) is None)
+
+    def _forward_prefill_tail(
+        self,
+        pair: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        position_ids: Optional[torch.Tensor],
+        last_rows_only: bool,
+        unfinished: int,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Run the last layer outside capture with this step's unpadded inputs."""
+        n = attn_metadata.num_tokens
+        hidden, residual = pair.view(2, pair.shape[0], -1).unbind()
+        hidden, residual = self.model.layers[-1](
+            position_ids=position_ids[..., :n]
+            if position_ids is not None else None,
+            hidden_states=hidden[:n],
+            residual=residual[:n],
+            attn_metadata=attn_metadata,
+            num_unfinished=unfinished if last_rows_only else None,
+            **kwargs,
+        )
+        if unfinished and not hidden.shape[0]:
+            return hidden
+        return self.model.norm(hidden, residual)[0]
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.LongTensor | None = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        return_context_logits: bool = False,
+        spec_metadata: Optional[SpecMetadata] = None,
+        resource_manager=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        # Keep the capture boundary fixed. Only the eager tail uses the
+        # scheduler's current request order and chunk decisions.
+        kwargs.pop("num_unfinished", None)
+        kwargs.pop("prefill_graph_prefix", None)
+        enabled = self._last_rows_enabled or self._split_prefill_graph
+        requests = kwargs.pop("context_requests", None) if enabled else None
+        eager = (enabled and not is_torch_compiling()
+                 and not torch.compiler.is_compiling())
+        in_graph = eager and is_in_breakable_cuda_graph()
+        graph = in_graph and self._split_prefill_graph
+        compact = (
+            self._last_rows_enabled and eager and (not in_graph or graph)
+            and torch.is_inference_mode_enabled()
+            and not torch.is_autocast_enabled("cuda")
+            and not return_context_logits and spec_metadata is None
+            and self._can_select_last_rows(attn_metadata, trim_padding=graph)
+            and inputs_embeds is None and input_ids is not None
+            and input_ids.shape[0] == (attn_metadata.padded_num_tokens
+                                       or attn_metadata.num_tokens)
+            and all(value is None or key in ("is_dummy", "multimodal_params")
+                    for key, value in kwargs.items()))
+        if not graph and not compact:
+            return super().forward(attn_metadata, input_ids, position_ids,
+                                   inputs_embeds, return_context_logits,
+                                   spec_metadata, resource_manager, **kwargs)
+
+        unfinished = 0
+        if compact and requests and position_ids is not None and not kwargs.get(
+                "is_dummy"):
+            unfinished = self._unfinished_prefix(attn_metadata, requests)
+        if graph:
+            pair = self.model(input_ids=input_ids,
+                              position_ids=position_ids,
+                              inputs_embeds=inputs_embeds,
+                              attn_metadata=attn_metadata,
+                              spec_metadata=spec_metadata,
+                              prefill_graph_prefix=True,
+                              **kwargs)
+            hidden = self._forward_prefill_tail(pair,
+                                                attn_metadata,
+                                                position_ids,
+                                                compact,
+                                                unfinished,
+                                                spec_metadata=spec_metadata,
+                                                **kwargs)
+        else:
+            hidden = self.model(input_ids=input_ids,
+                                position_ids=position_ids,
+                                attn_metadata=attn_metadata,
+                                num_unfinished=unfinished,
+                                **kwargs)
+        # The sampler indexes but discards non-final context rows.
+        if unfinished and unfinished == attn_metadata.num_seqs:
+            vocab = self.model_config.pretrained_config.vocab_size
+            return hidden.new_zeros((unfinished, vocab), dtype=torch.float32)
+        if unfinished:
+            # Keep the original GEMM shape and request order. The bias-free
+            # LM head maps each zero placeholder to zero logits.
+            hidden = torch.nn.functional.pad(hidden, (0, 0, unfinished, 0))
+        # Compaction already selected the rows that the logits processor needs.
+        project_all = compact or return_context_logits
+        return self.logits_processor.forward(hidden, self.lm_head,
+                                             attn_metadata, project_all)
 
 
 @register_auto_model("Qwen3ForTextEmbedding")

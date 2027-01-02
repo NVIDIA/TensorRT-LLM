@@ -72,6 +72,7 @@ add_th_common_family(
   th_common_attention
   SOURCES
   mlaPreprocessOp.cpp
+  appendKvSelectLastOp.cu
   attentionOp.cpp
   dsparkStage0Op.cpp
   phasedFmha.cpp

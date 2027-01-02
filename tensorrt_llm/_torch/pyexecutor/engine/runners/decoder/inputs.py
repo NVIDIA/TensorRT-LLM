@@ -1877,6 +1877,11 @@ class DecoderInputPreparer:
                 self._config.enable_attention_dp
                 and getattr(self.model, "prepare_adp_inputs", None) is not None
             )
+            or (
+                scheduled_requests.context_requests_chunking
+                and not runtime_draft_len
+                and getattr(self.model, "needs_context_requests", False)
+            )
             or uses_private_decoder_cache(getattr(self.model, "model", None), kv_cache_manager)
             or any(encoder_replay_tokens(req) for req in scheduled_requests.context_requests)
         ):

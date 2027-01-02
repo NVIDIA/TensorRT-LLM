@@ -71,6 +71,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/csa2/test_block_select.py
   - unittest/_torch/attention/sparse/csa2/test_gen_fmha.py
   - unittest/_torch/modeling/test_qsa_runtime_wiring.py
+  - unittest/_torch/modeling/test_modeling_qwen3.py::test_qwen3_unfinished_context_with_finished_context_and_decode
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
   - unittest/_torch/moe/kernels/parallel
