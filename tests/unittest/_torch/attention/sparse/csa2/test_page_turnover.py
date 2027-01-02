@@ -153,10 +153,13 @@ def _free(manager: CSA2CacheManager) -> list[int]:
 @skip_pre_blackwell
 @pytest.mark.parametrize("block_reuse", [False, True], ids=["gen", "prefix_reuse"])
 def test_shuffled_turnover_keeps_pages_and_returns_to_baseline(
-    monkeypatch, block_reuse: bool
+    monkeypatch, request: pytest.FixtureRequest, block_reuse: bool
 ) -> None:
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
     monkeypatch.setenv("TRTLLM_V41_ENCODER_REPLAY", "1")
+    upload_plugin = request.config.pluginmanager.getplugin("upload_log_plugin")
+    if upload_plugin is not None and hasattr(upload_plugin, "drain_uploads"):
+        upload_plugin.drain_uploads()
     rng = random.Random(7)
     manager = _manager(block_reuse)
     assert manager._encoder_replay_enabled
@@ -168,6 +171,7 @@ def test_shuffled_turnover_keeps_pages_and_returns_to_baseline(
     try:
         torch.cuda.synchronize()
         free_before = _free(manager)
+        slab_before = manager.host_slab_bytes()
         next_id = 0
         for round_index in range(4):
             for _ in range(8):
@@ -205,14 +209,16 @@ def test_shuffled_turnover_keeps_pages_and_returns_to_baseline(
                 del live[request_id]
                 if position == len(order) // 2:
                     _check_live(manager, live, shared_blocks)
+            del tail, tokens
             torch.cuda.synchronize()
             if block_reuse:
                 manager.reset_reuse_state()
             assert _free(manager) == free_before, f"round {round_index}"
+            assert manager.host_slab_bytes() == slab_before, f"round {round_index}"
             heap_after_round.append(_heap_in_use())
         # Retired requests' page objects are freed with them.
         assert heap_after_round[-1] - heap_after_round[0] < 1 << 20, heap_after_round
     finally:
-        for request in requests.values():
-            manager.free_resources(request)
+        for pending in requests.values():
+            manager.free_resources(pending)
         manager.shutdown()
