@@ -1687,6 +1687,7 @@ def _capturable_req(
 
 @needs_gpu
 @pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("isolate_guided_decoder")
 def test_capturable_execute_draft_batch_rolls_back_at_runtime_draft_len(backend: str) -> None:
     """execute_draft_batch rolls back draft advances at runtime_draft_len - 1 when lower than max_num_draft_tokens."""
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -1743,6 +1744,7 @@ def test_capturable_execute_draft_batch_rolls_back_at_runtime_draft_len(backend:
 
 @needs_gpu
 @pytest.mark.parametrize("backend", _BACKENDS)
+@pytest.mark.usefixtures("isolate_guided_decoder")
 def test_capturable_draft_terminated_resets_across_steps_and_slot_reuse(backend: str) -> None:
     """Draft termination resets at runtime_draft_len - 1 and when a slot is reused via _start_request."""
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -1801,14 +1803,15 @@ def test_capturable_draft_terminated_resets_across_steps_and_slot_reuse(backend:
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_init_disagg_gen_requests_resets_draft_slot_state(backend: str) -> None:
     """Disaggregated generation-only first iteration resets stale draft counters on slot reuse."""
-    decoder = GuidedDecoder(
-        _byte_vocab_config(backend),
-        max_num_sequences=4,
-        vocab_size_padded=_VOCAB,
-        max_num_draft_tokens=4,
-    )
-    decoder.is_draft_terminated[0] = True
-    decoder.num_advanced_draft_tokens[0] = 3
+    from tensorrt_llm._torch.pyexecutor.grammar_matcher import XGrammarMatcherFactory
+
+    factory_cls = XGrammarMatcherFactory if backend == "xgrammar" else LLGuidanceMatcherFactory
+    decoder = object.__new__(GuidedDecoder)
+    decoder.grammar_matcher_factory = factory_cls(_byte_vocab_config(backend), _VOCAB)
+    decoder.grammar_matchers = [None] * 4
+    decoder.num_advanced_tokens = [0] * 4
+    decoder.num_advanced_draft_tokens = [3, 0, 0, 0]
+    decoder.is_draft_terminated = [True, False, False, False]
 
     req = GuidedRequest(
         request_id=200,
@@ -1823,3 +1826,4 @@ def test_init_disagg_gen_requests_resets_draft_slot_state(backend: str) -> None:
     )
     assert decoder.is_draft_terminated[0] is False
     assert decoder.num_advanced_draft_tokens[0] == 0
+    assert decoder.grammar_matchers[0] is not None
