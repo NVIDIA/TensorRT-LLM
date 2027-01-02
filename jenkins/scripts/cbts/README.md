@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps eligible residual Python changes to tests using the touch DB. `SELECTION_PATTERNS` limits ordinary Python selection. Mapped vendor updates use separate checks. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -409,7 +409,7 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
-- Tier 2 declines unmapped non-Python files and uncovered paths outside collection.
+- Tier 2 declines ordinary Python files outside `SELECTION_PATTERNS` and unmapped non-Python files.
   Missing patches, invalid Python, and unreadable pytest dependencies can also stop selection.
   Import effects require a bound or a sanity suite. See [selection gates](cbts/coverage/selection/SELECTION.md#3-the-decline-gates).
 - No touch DB artifact could be resolved — Tier 2 never runs

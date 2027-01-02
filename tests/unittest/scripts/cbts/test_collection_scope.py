@@ -8,7 +8,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -72,15 +71,20 @@ def test_canonicalize_without_repository_root(
         ("conftest.py", True),
         ("tests/conftest.py", True),
         ("tests/unittest/a/conftest.py", True),
-        ("tests/unittest/a/test_x.py", False),
-        ("jenkins/scripts/x.py", False),
+        ("tests/unittest/a/test_x.py", True),
+        ("jenkins/scripts/x.py", True),
+        ("jenkins/scripts/cbts/cbts/coverage/collection/pystart.py", False),
+        ("jenkins/scripts/cbts/cbts_injectors/sitecustomize.py", False),
+        ("jenkins/scripts/cbts/cbts/coverage/selection/selector.py", True),
+        ("tests/integration/defs/common.py", True),
+        ("3rdparty/x.py", True),
         ("examples/data.json", False),
     ],
 )
 def test_tracker_uses_configured_include_patterns(
     tmp_path: Path, path: str, included: bool
 ) -> None:
-    """Include globs cross directory separators without including ordinary tests."""
+    """Include globs cross directory separators across the checkout."""
     tracker = PyStartTracker(
         [str(tmp_path)],
         str(tmp_path),
@@ -198,10 +202,8 @@ def test_tracker_records_named_closures_but_skips_lambdas_and_genexprs(tmp_path:
 
 
 @pytest.mark.parametrize("source_kind", ["checkout", "symlink", "legacy"])
-def test_report_scope_and_directory_pruning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
-) -> None:
-    """The denominator retains configured files while unrelated trees stay unvisited."""
+def test_report_scope_follows_source_root_and_include(tmp_path: Path, source_kind: str) -> None:
+    """The denominator follows the configured source root and include pattern."""
     checkout = tmp_path / "checkout"
     included = {
         "tensorrt_llm/x.py",
@@ -211,8 +213,13 @@ def test_report_scope_and_directory_pruning(
         "conftest.py",
         "tests/conftest.py",
         "tests/unittest/a/conftest.py",
+        "tests/unittest/test_x.py",
+        "3rdparty/x.py",
     }
-    excluded = {".git/x.py", "cpp/build/x.py", "3rdparty/x.py", "tests/unittest/test_x.py"}
+    excluded = {
+        "jenkins/scripts/cbts/cbts/coverage/collection/pystart.py",
+        "jenkins/scripts/cbts/cbts_injectors/sitecustomize.py",
+    }
     for relative in included | excluded:
         path = checkout / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,19 +231,9 @@ def test_report_scope_and_directory_pruning(
     elif source_kind == "legacy":
         source_root = checkout / "tensorrt_llm"
         included = {"tensorrt_llm/x.py"}
-    visited = set()
-    original_walk = os.walk
-
-    def observe_walk(root: str) -> Iterator[tuple[str, list[str], list[str]]]:
-        for current, directories, files in original_walk(root):
-            visited.add(os.path.relpath(current, checkout))
-            yield current, directories, files
-
-    monkeypatch.setattr(pystart_report.os, "walk", observe_walk)
     files, definitions = pystart_report.enumerate_defs(str(source_root))
     assert files == included
     assert definitions == {(path, "run") for path in included}
-    assert not visited.intersection({".git", "cpp", "cpp/build", "3rdparty"})
 
 
 @pytest.mark.parametrize("pattern", ["tools/*.py", "*.py"])

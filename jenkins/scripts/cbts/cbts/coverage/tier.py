@@ -45,7 +45,7 @@ from cbts.coverage.selection.selector import (  # noqa: F401
     NO_DATA_POLICIES,
     CoverageSelector,
 )
-from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
+from cbts.coverage.selection.touch_db import TouchDB, db_key, selection_decline, stage_family
 from cbts.repository_reference import RepositoryReferenceIndex
 from cbts.rules.base import PRInputs, RuleResult
 
@@ -187,8 +187,17 @@ def coverage_preflight(
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
     metadata = {path for _, rule in pairs for path in rule.vendor_metadata}
     for path in residual:
-        if not path.endswith(".py") and path not in metadata:
-            return residual, f"coverage tier declined: non-Python residual file: {path}"
+        if path in metadata:
+            continue
+        if path.endswith(".py") and any(
+            scope.matches(path)
+            for _, rule in pairs
+            for pair in rule.vendor_scopes
+            for scope in pair
+        ):
+            continue
+        if reason := selection_decline(path):
+            return residual, f"coverage tier declined: {reason}"
     return residual, ""
 
 

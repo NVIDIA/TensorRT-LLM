@@ -56,7 +56,7 @@ def _vendor_pr(
     return PRInputs([scope + p for p in (_LOCK, _PATCH, _SOURCE)], {scope + _LOCK: diff})
 
 
-def test_vendor_keeps_sources_in_coverage_across_lock_scopes(tmp_path: Path) -> None:
+def test_vendor_digest_edits_do_not_expand_selection_scope(tmp_path: Path) -> None:
     root = _vendor_pr(tmp_path)
     nested = _vendor_pr(tmp_path, "subproject/", include="nested/kernel.py")
     pr = PRInputs(root.changed_files + nested.changed_files, root.diffs | nested.diffs)
@@ -65,7 +65,7 @@ def test_vendor_keeps_sources_in_coverage_across_lock_scopes(tmp_path: Path) -> 
     assert decision.scope is None
     assert coverage_preflight(pr, selector.pairs, selector.handled) == (
         [_SOURCE, "subproject/" + _SOURCE],
-        "",
+        f"coverage tier declined: non-core-Python residual file: {_SOURCE}",
     )
     pr.changed_files.remove("subproject/" + _SOURCE)
     result = VendorRule(tmp_path).apply(pr)
@@ -145,7 +145,7 @@ def _select(
         filters = {(stage.yaml_stem, 0): {keep: {keep}}}
         selector.pairs.append((object(), RuleResult(set(), {name}, "testdefonly", "test", filters)))
     # Give each test enough rows to pass the incomplete-capture check.
-    common = {("src/other.py", f"other{i}") for i in range(30)}
+    common = {("tensorrt_llm/other.py", f"other{i}") for i in range(30)}
     path = tmp_path / "coverage.sqlite"
     rows = {}
     for test, row in touches.items():
@@ -191,9 +191,10 @@ def test_metadata_alone_selects_import_and_runtime_tests(
 @pytest.mark.parametrize("new_rows", [True, False])
 def test_vendor_unions_moved_sources_with_other_changes(tmp_path: Path, new_rows: bool) -> None:
     pr = _vendor_pr(tmp_path, destination="src/new")
-    other = "src/consumer.py"
+    other = "scripts/consumer.py"
     (tmp_path / _SOURCE).parent.mkdir(parents=True)
     (tmp_path / _SOURCE).write_text("pass\n")
+    (tmp_path / other).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / other).write_text("def run():\n    return 2\n")
     pr.changed_files.append(other)
     pr.diffs[other] = "@@ -1,2 +1,2 @@\n def run():\n-    return 1\n+    return 2\n"

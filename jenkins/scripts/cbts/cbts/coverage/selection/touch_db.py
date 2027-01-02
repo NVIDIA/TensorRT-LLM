@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Iterable
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Optional
 
@@ -55,6 +56,26 @@ _QUALIFIED_TEST_SQL = (
     "WHEN stage.name='' THEN case_stage.test "
     "ELSE stage.name || '/' || case_stage.test END"
 )
+
+
+SELECTION_PATTERNS = (
+    "tensorrt_llm/*.py",
+    "examples/*.py",
+    "scripts/*.py",
+    "tests/test_common/*.py",
+    "conftest.py",
+    "tests/conftest.py",
+    "tests/*/conftest.py",
+)
+
+
+def selection_decline(path: str) -> str:
+    """Return the reason a residual path cannot enter Tier 2."""
+    if not path.endswith(".py"):
+        return f"non-Python residual file: {path}"
+    if not any(fnmatchcase(path, pattern) for pattern in SELECTION_PATTERNS):
+        return f"non-core-Python residual file: {path}"
+    return ""
 
 
 def canon(path: str) -> str:
@@ -251,14 +272,18 @@ class TouchDB:
         }
 
     def per_test_footprint(self) -> dict[str, int]:
-        """`{test -> functions entered}` over all stage-prefixed tests."""
+        """`{test -> library functions entered}` over all stage-prefixed tests."""
+        # Keep zero counts for tests with only fixture or tool touches.
         return {
             row[0]: row[1]
             for row in self._conn.execute(
-                f"SELECT {_QUALIFIED_TEST_SQL}, COUNT(*) "
+                f"SELECT {_QUALIFIED_TEST_SQL}, SUM(touch.symbol_id IN ("
+                "SELECT symbol.id FROM symbol JOIN file ON file.id=symbol.file_id "
+                "WHERE file.path GLOB ?)) "
                 "FROM touch JOIN case_stage ON case_stage.id=touch.case_stage_id "
                 "JOIN stage ON stage.id=case_stage.stage_id "
-                "WHERE case_stage.test!='' GROUP BY case_stage.id"
+                "WHERE case_stage.test!='' GROUP BY case_stage.id",
+                ("tensorrt_llm/*",),
             )
         }
 
@@ -393,17 +418,7 @@ class TouchDB:
                 )
             }
         missing_worker = drove_execution - self.tests_touching_file(worker_file)
-        tiny = {
-            row[0]
-            for row in self._conn.execute(
-                f"SELECT {_QUALIFIED_TEST_SQL} "
-                "FROM touch JOIN case_stage ON case_stage.id=touch.case_stage_id "
-                "JOIN stage ON stage.id=case_stage.stage_id "
-                "WHERE case_stage.test!='' "
-                "GROUP BY case_stage.id HAVING COUNT(*) < ?",
-                (min_funcs,),
-            )
-        }
+        tiny = {test for test, count in self.per_test_footprint().items() if count < min_funcs}
         on_untrusted_stage: set[str] = set()
         if untrusted_stage_markers:
             on_untrusted_stage = {
