@@ -208,6 +208,8 @@ def get_test_quant_params(quant_algo, x, backend_type=None):
         # MXFP8 uses dynamic activation quantization in the kernel; group_size=32
         # matches the UE8M0 1x32 block convention emitted by quant_bf16_to_mxfp8.
         quant_config = QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=32)
+        if _normalize_backend_name(backend_type) == "CUTEDSL":
+            quant_kwargs["ref_cls"] = MXFP8RefCuteDslFusedFc12
     elif quant_algo == QuantAlgo.W4A16_MXFP4:
         quantize_util_cls = WFP4A16QuantizeUtil
         quant_config = QuantConfig(quant_algo=QuantAlgo.W4A16_MXFP4)
@@ -1224,6 +1226,72 @@ class MXFP8RefGatedMLPFusedMoE(RefMLPFusedMoE):
 
     def check_accuracy(self, output, ref_output):
         check_accuracy(output, ref_output, rtol=0.10, atol=0.2, percent=0.85)
+
+
+class MXFP8RefCuteDslFusedFc12(MXFP8RefGatedMLPFusedMoE):
+    """Reference for every CUTEDSL MXFP8 fused FC1+FC2 MoE case.
+
+    The kernel keeps the FC1+SwiGLU intermediate in FP32 before MXFP8
+    requantization and finalizes with unordered BF16 bulk reduce-adds (twice as
+    many per output element under the locality-domain split). Against GatedMLP,
+    whose FC1 intermediate is BF16, about 15% of elements can fall outside
+    rtol=0.10 under unscaled test weights, so this class allows up to 18%
+    elementwise mismatch (percent=0.82) while also requiring finite tensors,
+    global relative RMS error <= 0.03, and cosine similarity >= 0.999.
+    MXFP8RefGatedMLPFusedMoE (percent=0.85) serves the CUTLASS backend.
+    """
+
+    MAX_REL_RMS = 0.03
+    MIN_COSINE_SIMILARITY = 0.999
+
+    def check_accuracy(self, output: torch.Tensor, ref_output: torch.Tensor) -> None:
+        assert output.shape == ref_output.shape, (
+            f"Output shape {output.shape} != ref shape {ref_output.shape}"
+        )
+        assert output.dtype == ref_output.dtype, (
+            f"Output dtype {output.dtype} != ref dtype {ref_output.dtype}"
+        )
+        assert torch.isfinite(output).all(), "CuteDSL MXFP8 output contains non-finite values"
+        assert torch.isfinite(ref_output).all(), (
+            "CuteDSL MXFP8 reference contains non-finite values"
+        )
+
+        out_flat = output.float().reshape(-1)
+        ref_flat = ref_output.float().reshape(-1)
+        if torch.all(ref_flat == 0):
+            assert torch.all(out_flat == 0), (
+                "Expected all-zero output for all-zero reference, "
+                f"got max_abs={out_flat.abs().max().item():.6g}"
+            )
+        else:
+            ref_exp = torch.frexp(ref_flat.abs().max()).exponent
+            ref_unit = torch.ldexp(ref_flat, -ref_exp)
+            ref_unit_norm = torch.linalg.vector_norm(ref_unit)
+            if torch.all(out_flat == 0):
+                rms_rel = 1.0
+                cos = 0.0
+            else:
+                out_exp = torch.frexp(out_flat.abs().max()).exponent
+                out_unit = torch.ldexp(out_flat, -out_exp)
+                out_unit_norm = torch.linalg.vector_norm(out_unit)
+                cos = torch.dot(out_unit / out_unit_norm, ref_unit / ref_unit_norm).item()
+
+                common_exp = torch.maximum(out_exp, ref_exp)
+                diff_scaled = torch.ldexp(out_flat, -common_exp) - torch.ldexp(
+                    ref_flat, -common_exp
+                )
+                diff_norm = torch.linalg.vector_norm(diff_scaled)
+                rms_rel = torch.ldexp(diff_norm / ref_unit_norm, common_exp - ref_exp).item()
+            assert rms_rel <= self.MAX_REL_RMS, (
+                f"CuteDSL MXFP8 relative RMS error {rms_rel:.6f} exceeds "
+                f"{self.MAX_REL_RMS} (cos={cos:.6f})"
+            )
+            assert cos >= self.MIN_COSINE_SIMILARITY, (
+                f"CuteDSL MXFP8 cosine similarity {cos:.6f} is below "
+                f"{self.MIN_COSINE_SIMILARITY} (rms_rel={rms_rel:.6f})"
+            )
+
+        check_accuracy(output, ref_output, rtol=0.10, atol=0.2, percent=0.82)
 
 
 class MXFP8QuantizeUtil(BaseQuantizeUtil):
