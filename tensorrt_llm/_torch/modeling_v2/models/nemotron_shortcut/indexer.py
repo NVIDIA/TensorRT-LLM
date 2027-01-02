@@ -283,17 +283,6 @@ def _run_unsorted_topk(
     return index_topk_rows_unsorted(logits, lengths, indices, row_starts=row_starts)
 
 
-def _run_sorted_topk(
-    logits: torch.Tensor,
-    lengths: torch.Tensor,
-    indices: torch.Tensor,
-) -> torch.Tensor:
-    """Dispatch ascending causal top-k to the single-format FP16 or FP32 OpWrapper."""
-    if logits.dtype == torch.float16:
-        return index_topk_rows_fp16(logits, lengths, indices, sorting="ascending")
-    return index_topk_rows(logits, lengths, indices)
-
-
 class IndexPlan:
     """One step shared by the attention layers. Each row names a request and an absolute position."""
 
@@ -318,6 +307,8 @@ class IndexPlan:
         enable_pdl: bool = True,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        index_scores_op: Any = index_scores,
+        index_topk_op: Any = index_topk_rows,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -336,6 +327,8 @@ class IndexPlan:
         self.enable_pdl = enable_pdl
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
+        self._index_scores = index_scores_op
+        self._index_topk = index_topk_op
         self.causal_indices = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
@@ -407,7 +400,8 @@ class IndexPlan:
                 is_decode=is_decode,
             )
             return
-        index_scores(
+        # BF16 index keys take the decoder's op.
+        self._index_scores(
             q,
             self.layout.views[layer],
             self.offsets[:, 0],
@@ -469,7 +463,11 @@ class IndexPlan:
                 work.block_m,
                 is_decode=work.is_decode,
             )
-            _run_sorted_topk(logits, self.lengths[rows], indices[rows])
+            # FP16 logits take `index_topk_rows_fp16`; FP32 logits take the decoder's op.
+            if logits.dtype == torch.float16:
+                index_topk_rows_fp16(logits, self.lengths[rows], indices[rows], sorting="ascending")
+            else:
+                self._index_topk(logits, self.lengths[rows], indices[rows])
             if out is not None:
                 index_pool_rows(
                     indices[rows],
@@ -898,6 +896,8 @@ class IndexState:
         bf16_triton_kv: bool = False,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        index_scores_op: Any = index_scores,
+        index_topk_op: Any = index_topk_rows,
     ) -> None:
         if topk <= 0 or topk % 4:
             raise ValueError("Token-sparse attention requires a positive top-k divisible by four")
@@ -925,6 +925,10 @@ class IndexState:
         self.item_rows = 0
         if self.union and _context_kernel.supports(heads_per_kv, head_dim):
             self.item_rows = _context_kernel.rows_per_item(heads_per_kv)
+        # Scores BF16 index keys with `index_scores`' arguments.
+        self.index_scores_op = index_scores_op
+        # Keeps each row's top-k positions in ascending order with `index_topk_rows`' arguments.
+        self.index_topk_op = index_topk_op
         self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
         self._decode_tiles: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -1327,6 +1331,8 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            index_scores_op=self.index_scores_op,
+            index_topk_op=self.index_topk_op,
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -1443,4 +1449,6 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            index_scores_op=self.index_scores_op,
+            index_topk_op=self.index_topk_op,
         )
