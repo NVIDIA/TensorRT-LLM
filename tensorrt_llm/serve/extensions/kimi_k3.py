@@ -16,17 +16,22 @@
 
 Implements the Kimi/Moonshot API semantics layered on the OpenAI chat surface:
 message-level (dynamic) tool validation, the optional pinned sampling-parameter
-policy, default streaming usage, request-field to chat-template-kwarg
-derivation.
+policy, default streaming usage, and request-field to chat-template-kwarg
+derivation. On the Responses surface it derives the same chat-template kwargs
+from the Responses request fields and adapts a replayed conversation to the way
+the K3 renderer binds tool results to their calls.
 """
 
 import re
-from typing import Any, Dict, List, Optional
+from itertools import groupby
+from typing import Any, Dict, List, Optional, Union
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam,
     ChatCompletionRequest,
+    ResponsesRequest,
     StreamOptions,
 )
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
@@ -36,13 +41,15 @@ from tensorrt_llm.serve.serving_extensions import ServingExtension, register_ser
 _DYNAMIC_TOOL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]{0,255}\Z")
 
 
-def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
+def enforce_kimi_param_policy(request: Union[ChatCompletionRequest, ResponsesRequest]) -> None:
     """Enforce Kimi's pinned sampling-parameter policy when opted in.
 
     Kimi's API pins top_p, the penalties, and n, and bounds temperature to
     [0, 1]; out-of-policy values fail fast with HTTP 400 rather than generate.
     top_p unset or the OpenAI-default 1.0 is coerced to the pinned 0.95 instead
-    of rejected. Off unless ``TRTLLM_KIMI_PARAM_POLICY=1``, so deployments keep
+    of rejected. Each rule applies to the sampling fields the request type
+    declares: a chat request has them all, a Responses request only temperature
+    and top_p. Off unless ``TRTLLM_KIMI_PARAM_POLICY=1``, so deployments keep
     accepting the requests they accept without the policy.
     """
     if not envs.TRTLLM_KIMI_PARAM_POLICY:
@@ -58,6 +65,8 @@ def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
         )
     if request.top_p is not None and request.top_p != 0.95:
         raise ValueError(f"top_p is fixed at 0.95 for this model; got {request.top_p}.")
+    if not isinstance(request, ChatCompletionRequest):
+        return
     if request.presence_penalty:
         raise ValueError(
             f"presence_penalty is fixed at 0 for this model; got {request.presence_penalty}."
@@ -68,6 +77,231 @@ def enforce_kimi_param_policy(request: ChatCompletionRequest) -> None:
         )
     if request.n != 1:
         raise ValueError(f"n is fixed at 1 for this model; got {request.n}.")
+
+
+# OpenAI's Responses `reasoning.effort` levels on the three the kimi_k3 template
+# accepts for `thinking_effort` (low/high/max). Each level maps to the nearest K3
+# level at or above it, so a request never gets less thinking than it asked for.
+# "none" is not a level: it turns thinking off (see apply_responses_extensions).
+# No effort at all leaves the template default (max).
+_THINKING_EFFORT_BY_RESPONSES_EFFORT = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+
+
+def _joined_tool_content(first: Any, second: Any) -> Any:
+    """Two segments of one call's result, in order, as one content value."""
+    if isinstance(first, str) and isinstance(second, str):
+        if not first or first.endswith("\n"):
+            return first + second
+        return first + "\n" + second
+
+    def parts(content: Any) -> list:
+        if isinstance(content, list):
+            return list(content)
+        return [{"type": "text", "text": content or ""}]
+
+    return parts(first) + parts(second)
+
+
+def _merge_split_tool_results(
+    messages: List[ChatCompletionMessageParam],
+) -> List[ChatCompletionMessageParam]:
+    """Give each call at most one result message within a run of results.
+
+    A client can return one call's result in more than one item, all with the
+    same ``call_id``. The K3 renderer sorts a run of results by the position of
+    the call each one names but numbers them by counting result messages, so a
+    second segment of one call takes the next call's index and every later
+    result in the turn names the wrong call. Within each run of consecutive
+    tool messages, the segments of one call are joined into its first message
+    in the order they came; calls keep the order of their first segment.
+    Nothing is dropped and nothing moves out of its run, so a result that
+    arrived in a later turn stays there.
+    """
+    merged: List[ChatCompletionMessageParam] = []
+    first_index_by_call: Dict[str, int] = {}
+    joined = 0
+    for message in messages:
+        if message.get("role") != "tool":
+            first_index_by_call = {}
+            merged.append(message)
+            continue
+        call_id = message.get("tool_call_id")
+        key = None if call_id is None else str(call_id)
+        if key is not None and key in first_index_by_call:
+            first = merged[first_index_by_call[key]]
+            merged[first_index_by_call[key]] = {
+                **first,
+                "content": _joined_tool_content(first.get("content"), message.get("content")),
+            }
+            joined += 1
+            continue
+        if key is not None:
+            first_index_by_call[key] = len(merged)
+        merged.append(message)
+    if joined:
+        logger.warning_once(
+            "Responses API: a tool call came back with its result split across several "
+            "items; kimi_k3 numbers results by count, so the segments are joined into one "
+            "result per call.",
+            key="kimi_k3_responses_split_tool_results",
+        )
+    return merged
+
+
+def _tool_result_note(
+    message: ChatCompletionMessageParam, header: str
+) -> ChatCompletionMessageParam:
+    """Wrap a tool result that cannot bind positionally as a plain user note."""
+    content = message.get("content")
+    parts = (
+        list(content) if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+    )
+    return {"role": "user", "content": [{"type": "text", "text": header}, *parts]}
+
+
+def _orphan_tool_result_note(message: ChatCompletionMessageParam) -> ChatCompletionMessageParam:
+    """A tool result no call claims, as a plain user note carrying its output."""
+    return _tool_result_note(
+        message,
+        f"[Output of tool call {message.get('tool_call_id')!r}, which matches no tool call "
+        "before it:]",
+    )
+
+
+def _late_tool_result_note(message: ChatCompletionMessageParam) -> ChatCompletionMessageParam:
+    """A tool result whose call slot already passed in an earlier run, as a user note."""
+    return _tool_result_note(
+        message,
+        f"[Output of tool call {message.get('tool_call_id')!r}, whose call slot was already "
+        "passed in an earlier tool-result run:]",
+    )
+
+
+def _is_synthetic_gap_placeholder(message: ChatCompletionMessageParam) -> bool:
+    """Whether ``message`` is a stored id-less empty tool placeholder."""
+    return (
+        message.get("role") == "tool"
+        and message.get("tool_call_id") is None
+        and message.get("content") == ""
+        and set(message).issubset({"role", "content", "tool_call_id"})
+    )
+
+
+def _settle_orphan_tool_results(
+    messages: List[ChatCompletionMessageParam],
+) -> List[ChatCompletionMessageParam]:
+    """Preserve the call index of each result when replaying a K3 conversation.
+
+    K3 sorts each contiguous tool run by the position of the call matched by ID,
+    but numbers results monotonically by counting tool messages since the last
+    assistant turn (even across intervening user messages). Fill any skipped
+    slots up to the run's highest matched call position with empty tool results
+    so every emitted tool message receives its exact 1-based call index. Leave
+    trailing calls open, and replay unmatched results or later-run results whose
+    call slot already passed (delayed out-of-order arrivals or cross-run
+    duplicates) as user notes after their run so they neither swap indices nor
+    exceed ``len(tool_calls)``.
+    """
+    settled: list[ChatCompletionMessageParam] = []
+    call_ids: list[Optional[str]] = []
+    positions: dict[str, int] = {}
+    next_pos = 0
+    orphans = 0
+    late_results = 0
+    for role, group in groupby(messages, key=lambda message: message.get("role")):
+        run = list(group)
+        if role != "tool":
+            settled.extend(run)
+            if role == "assistant":
+                next_pos = 0
+                positions = {}
+                call_ids = []
+                for call in settled[-1].get("tool_calls") or []:
+                    call_id = call.get("id") if isinstance(call, dict) else None
+                    key = str(call_id) if call_id is not None else None
+                    if key is not None and key not in positions:
+                        positions[key] = len(call_ids)
+                        call_ids.append(key)
+                    else:
+                        # Id-less or duplicate-id call: placeholders for this slot
+                        # must omit tool_call_id so the native encoder keeps our
+                        # sorted positional order instead of re-sorting to the
+                        # first occurrence of the duplicated id.
+                        call_ids.append(None)
+            continue
+
+        matched: dict[int, ChatCompletionMessageParam] = {}
+        replayed_gaps = False
+        notes: list[ChatCompletionMessageParam] = []
+        max_matched_pos = max(
+            (
+                position
+                for message in run
+                if (call_id := message.get("tool_call_id")) is not None
+                and (position := positions.get(str(call_id))) is not None
+                and position >= next_pos
+            ),
+            default=-1,
+        )
+        for run_idx, message in enumerate(run):
+            call_id = message.get("tool_call_id")
+            position = positions.get(str(call_id)) if call_id is not None else None
+            if position is None:
+                slot = next_pos + run_idx
+                if (
+                    slot < max_matched_pos
+                    and call_ids[slot] is None
+                    and list(matched) == list(range(next_pos, slot))
+                    and _is_synthetic_gap_placeholder(message)
+                ):
+                    matched[slot] = {"role": "tool", "content": ""}
+                    replayed_gaps = True
+                else:
+                    notes.append(_orphan_tool_result_note(message))
+                    orphans += 1
+            elif position < next_pos:
+                notes.append(_late_tool_result_note(message))
+                late_results += 1
+            else:
+                matched[position] = message
+
+        if matched:
+            max_pos = max(matched)
+            missing = [position for position in range(next_pos, max_pos) if position not in matched]
+            if missing:
+                for position in missing:
+                    placeholder: ChatCompletionMessageParam = {"role": "tool", "content": ""}
+                    if call_ids[position] is not None:
+                        placeholder["tool_call_id"] = call_ids[position]
+                    matched[position] = placeholder
+                settled.extend(matched[position] for position in sorted(matched))
+            elif replayed_gaps:
+                settled.extend(matched[position] for position in sorted(matched))
+            else:
+                settled.extend(matched.values())
+            next_pos = max_pos + 1
+        settled.extend(notes)
+    if orphans:
+        logger.warning_once(
+            "Responses API: a tool result matched no tool call in the conversation; "
+            "kimi_k3 cannot render that, so it is replayed as a user note carrying the output.",
+            key="kimi_k3_responses_orphan_tool_results",
+        )
+    if late_results:
+        logger.warning_once(
+            "Responses API: a tool result arrived in a later run after higher-index calls were "
+            "already emitted; kimi_k3 numbers tool messages monotonically, so it is replayed as a "
+            "user note carrying the output.",
+            key="kimi_k3_responses_late_tool_results",
+        )
+    return settled
 
 
 def _derive_from_reasoning_effort(kwargs: dict[str, Any], effort: object) -> None:
@@ -136,9 +370,9 @@ def validate_kimi_dynamic_tools(request: ChatCompletionRequest) -> None:
 
 @register_serving_extension(model_types=("kimi_k3",))
 class KimiK3ServingExtension(ServingExtension):
-    """Kimi/Moonshot API semantics for kimi_k3 chat requests."""
+    """Kimi/Moonshot API semantics for kimi_k3 chat and Responses requests."""
 
-    render_version = 3
+    render_version = 5
 
     # The reference renderer keeps unparsable tool-call argument strings verbatim and renders a
     # system message's tools as an in-conversation tool declaration.
@@ -281,3 +515,65 @@ class KimiK3ServingExtension(ServingExtension):
             )
         if derived or translated:
             request.chat_template_kwargs = chat_template_kwargs
+
+    def apply_responses_extensions(self, request: ResponsesRequest) -> None:
+        """Derive chat-template kwargs from a Responses request and apply the sampling policy.
+
+        The kimi_k3 template reads thinking effort, tool_choice and
+        response_format only from chat-template kwargs, so they are derived
+        from the request's own fields: ``reasoning.effort`` becomes
+        ``thinking_effort`` on K3's low/high/max scale (``"none"`` turns
+        thinking off; no effort leaves the template default), ``tool_choice``
+        ``"required"`` or ``"none"`` with tools declared becomes
+        ``tool_choice``, and ``text.format`` of type json_object or json_schema
+        becomes ``response_format`` (with ``response_schema`` for a schema).
+        Explicit client-supplied ``chat_template_kwargs``, an accepted extra
+        field on this endpoint, win over derived values, as on chat. The same
+        kwargs steer the kimi_k3 reasoning parser's initial channel, so the
+        parser starts in the channel the prompt opened. The sampling-parameter
+        policy applies to the fields this endpoint has (temperature, top_p).
+        """
+        enforce_kimi_param_policy(request)
+        derived: dict[str, Any] = {}
+        effort = request.reasoning.effort if request.reasoning is not None else None
+        if effort == "none":
+            derived["thinking"] = False
+        elif effort in _THINKING_EFFORT_BY_RESPONSES_EFFORT:
+            derived["thinking_effort"] = _THINKING_EFFORT_BY_RESPONSES_EFFORT[effort]
+        if request.tools and request.tool_choice in ("required", "none"):
+            from tensorrt_llm.serve.responses_utils import _get_chat_completion_function_tools
+
+            if _get_chat_completion_function_tools(request.tools):
+                derived["tool_choice"] = request.tool_choice
+        text_format = request.text.format if request.text is not None else None
+        if text_format is not None and text_format.type in ("json_object", "json_schema"):
+            derived["response_format"] = text_format.type
+            if text_format.type == "json_schema":
+                derived["response_schema"] = text_format.schema_
+        if derived:
+            explicit = getattr(request, "chat_template_kwargs", None)
+            explicit_dict = explicit if isinstance(explicit, dict) else {}
+            injected = {key for key in derived if key not in explicit_dict}
+            if injected:
+                existing_injected = getattr(request, "injected_chat_template_kwargs", None)
+                existing_keys = (
+                    existing_injected
+                    if isinstance(existing_injected, (list, tuple, set, frozenset))
+                    else ()
+                )
+                setattr(
+                    request, "injected_chat_template_kwargs", sorted({*existing_keys, *injected})
+                )
+            setattr(request, "chat_template_kwargs", {**derived, **explicit_dict})
+
+    def prepare_responses_history(
+        self, messages: List[ChatCompletionMessageParam]
+    ) -> List[ChatCompletionMessageParam]:
+        """Adapt a replayed conversation to how the K3 renderer binds tool results.
+
+        The renderer numbers a run of tool results by counting result messages
+        and rejects a result it cannot bind to a call, so each call gets at
+        most one result message per run. Empty results preserve gaps in call
+        order and a result no call claims becomes a user note carrying its output.
+        """
+        return _settle_orphan_tool_results(_merge_split_tool_results(messages))
