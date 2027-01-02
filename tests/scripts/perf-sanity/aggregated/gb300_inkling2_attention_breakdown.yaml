@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+metadata:
+  architecture: Inkling2ForConditionalGeneration
+  model_name: inkling_2_small_nvfp4
+  precision: fp4
+  supported_gpus: [GB300]
+hardware:
+  gpus_per_node: 4
+server_configs:
+- name: inkling2_tep4_decode
+  model_name: inkling_2_small_nvfp4
+  gpus: 4
+  modeling_v2: require
+  load_format: auto
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  max_seq_len: 32768
+  max_batch_size: 64
+  max_num_tokens: 16384
+  kv_cache_config:
+    dtype: auto
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.6
+    use_kv_cache_manager_v2: true
+    enable_swa_scratch_reuse: false
+  cuda_graph_config: null
+  disable_overlap_scheduler: true
+  enable_chunked_prefill: false
+  breakdown_configs:
+  - name: inkling2_tep4_decode
+    batch_size: 8
+    kv_len: 8191
+    input_len: 1
+    cache_fill: prefill
+    iterations: 20

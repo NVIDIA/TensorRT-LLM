@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Match the single-token Module Perf decode shape per attention-DP rank.
+# Each rank prefills the checkpoint's KV cache before the timed graph replays.
+metadata:
+  model_name: kimi_k3.1_pro_mxfp4
+  supported_gpus:
+  - GB300
+hardware:
+  gpus_per_node: 4
+server_configs:
+- name: kimi_k31_dep16_decode
+  model_name: kimi_k3.1_pro_mxfp4
+  gpus: 16
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True NCCL_GRAPH_MIXING_SUPPORT=0 CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1
+  modeling_v2: require
+  trust_remote_code: true
+  tensor_parallel_size: 16
+  moe_expert_parallel_size: 16
+  pipeline_parallel_size: 1
+  enable_attention_dp: true
+  enable_chunked_prefill: true
+  disable_mm_encoder: true
+  max_batch_size: 8
+  max_num_tokens: 8192
+  max_seq_len: 1048576
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+  moe_config:
+    max_num_tokens: 32768
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    dtype: fp8
+    tokens_per_block: 64
+    enable_block_reuse: false
+    enable_swa_scratch_reuse: false
+    mamba_ssm_cache_dtype: float32
+    free_gpu_memory_fraction: 0.65
+  sparse_attention_config:
+    algorithm: dsa
+    indexer_k_dtype: fp8
+  breakdown_configs:
+  - name: decode_b8_kv8191
+    batch_size: 8
+    input_len: 1
+    kv_len: 8191
+    cache_fill: prefill
+    iterations: 20
+  load_format: auto
