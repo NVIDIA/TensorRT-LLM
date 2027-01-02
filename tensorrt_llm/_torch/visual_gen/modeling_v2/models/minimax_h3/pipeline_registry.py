@@ -3,12 +3,48 @@
 
 import os
 
+import torch
+
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from .checkpoint import load_fasth3_manifest
 from .fasth3.pipeline import FastH3Pipeline, configure_checkpoint
+from .h3_bf16__sm_100__u8.pipeline import H3BF16SM100U8Pipeline
 from .h3_pipeline.pipeline import MiniMaxH3Pipeline
+
+
+def _uses_bf16_sm100_u8_target(config) -> bool:
+    """Rank-invariant load-time routing check for the SM100 BF16 Ulysses-8 target."""
+    if os.environ.get("TLLM_H3_DISABLE_U8_TARGET", "0") == "1":
+        return False
+    vgm = getattr(config, "visual_gen_mapping", None)
+    mapping = getattr(config, "mapping", None)
+    if vgm is None or getattr(vgm, "ulysses_size", 1) != 8:
+        return False
+    if getattr(vgm, "cfg_size", 1) != 1 or getattr(vgm, "ring_size", 1) != 1:
+        return False
+    if mapping is not None and getattr(mapping, "tp_size", 1) != 1:
+        return False
+    if getattr(config, "extra_attrs", {}).get("workflow") == "ref2va":
+        return False
+    primary = getattr(config, "primary_model_config", None)
+    quant = getattr(primary, "quant_config", None) if primary is not None else None
+    if quant is not None and getattr(quant, "quant_algo", None) is not None:
+        return False
+    attn = getattr(config, "attention", None)
+    if attn is not None and (
+        getattr(attn, "sparse_attention_config", None) is not None
+        or getattr(attn, "quant_attention_config", None) is not None
+    ):
+        return False
+    device = getattr(config, "device", None)
+    if device is not None and str(device).startswith("cpu"):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return int(get_sm_version()) in (100, 103)
 
 
 def route(config, checkpoint_dir):
@@ -28,6 +64,8 @@ def route(config, checkpoint_dir):
     if manifest:
         configure_checkpoint(config, manifest)
         return FastH3Pipeline
+    if _uses_bf16_sm100_u8_target(config):
+        return H3BF16SM100U8Pipeline
     return MiniMaxH3Pipeline
 
 
