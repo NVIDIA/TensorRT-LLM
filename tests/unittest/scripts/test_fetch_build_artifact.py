@@ -1449,6 +1449,11 @@ EXIT_CODE_READERS = [
         lambda text: _between(text, "def tarStage =", "'''.stripIndent()"),
     ),
     ExitCodeReader(
+        "jenkins/scripts/reuse_plan.py",
+        _PYTHON_DEFINITION,
+        lambda text: _python_definitions(text, {"_read_waives"}),
+    ),
+    ExitCodeReader(
         "jenkins/scripts/cbts/cbts/command/coverage/selection/artifact.py",
         _PYTHON_DEFINITION,
         lambda text: _python_definitions(

@@ -2390,6 +2390,9 @@ def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
     }
+    if (reuseActions[stageName]?.filter) {
+        prefetchBuildArtifact(pipeline, prefetched, testFilter[REUSE_PLAN].artifact, dir, 2)
+    }
     if (testFilter[(REUSE_TEST)] != false) {
         priorAttemptTags(postTag).each { priorTag ->
             prefetchBuildArtifact(pipeline, prefetched,
@@ -3875,29 +3878,31 @@ def preserveCbtsShardScope() {
 // Keep config tuples shared with the stage closures so splits can be resized
 // after command-stage selection, without moving work outside the selected scope.
 @Field
-def cbtsStageConfigs = [:]
+def testStageConfigs = [:]
 
 // Rename narrowed stages for reuse safety; defer split sizing until scope is known.
 def cbtsResizeSplits(configs) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null || !cbts.cbts_test_db_artifact_path) {
+        testStageConfigs.putAll(configs)
         return configs
     }
     def kByStage = cbts.affected_stage_split_counts ?: [:]
     return configs.collectEntries { key, values ->
         if (!kByStage.containsKey(key) || isExtraStage(key, testFilter)) {
+            testStageConfigs[key] = values
             return [(key): values]
         }
         def stageName = key + CBTS_STAGE_SUFFIX
         def config = values.collect()
-        cbtsStageConfigs[stageName] = config
+        testStageConfigs[stageName] = config
         return [(stageName): config]
     }
 }
 
 // Groovy's native sort must not call a CPS-transformed key closure.
 @NonCPS
-def sortCbtsStageNames(List names, Map configs) {
+def sortShardNames(List names, Map configs) {
     return names.sort { configs[it][2] as int }
 }
 
@@ -3923,23 +3928,116 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     // Full-scope runs can rebalance. Explicit stage selections keep their
     // original group IDs and split counts, then intersect after pytest-split.
     def narrowedJobs = filtered.findAll { key, _ ->
-        !preserveCbtsShardScope() && cbtsStageConfigs.containsKey(key)
+        !preserveCbtsShardScope() && key.endsWith(CBTS_STAGE_SUFFIX) && testStageConfigs.containsKey(key)
     }
     narrowedJobs.keySet().groupBy { it.replaceFirst(/-\d+-cbts$/, "") }.each { _, names ->
-        def ordered = sortCbtsStageNames(names, cbtsStageConfigs)
+        def ordered = sortShardNames(names, testStageConfigs)
         def original = ordered.first() - CBTS_STAGE_SUFFIX
         int splits = Math.min(ordered.size(), Math.max(1, cbts.affected_stage_split_counts[original] as int))
         ordered.eachWithIndex { name, index ->
             if (index >= splits) {
                 filtered.remove(name)
             } else {
-                cbtsStageConfigs[name][2] = index + 1
-                cbtsStageConfigs[name][3] = splits
+                testStageConfigs[name][2] = index + 1
+                testStageConfigs[name][3] = splits
             }
         }
     }
     echo "CBTS [${cbts.scope}]: limiting command-selected scope to ${filtered.size()} stages"
     return filtered
+}
+
+// The parent selects the mode once for all test jobs and retries.
+@Field
+def reuseActions = [:]
+
+boolean isResidualStage(String stageName) {
+    return testFilter[REUSE_PLAN]?.mode == "residual" && testStageConfigs.containsKey(stageName)
+}
+
+boolean canReuseHistoricalPasses(String stageName) {
+    if (!isResidualStage(stageName)) {
+        return true
+    }
+    // An old wrapper pass can hide an unwaived inner test. Same-build attempts remain valid.
+    def plan = testFilter[REUSE_PLAN]
+    def family = stageName.replaceFirst(/-\d+(-cbts)?$/, "")
+    return plan.families && !(family in (plan.unwaived ?: []))
+}
+
+def applyReusePlan(Map jobs) {
+    reuseActions.clear()
+    def plan = testFilter[REUSE_PLAN]
+    if (!plan?.families || !(plan.mode in ["shadow", "residual"]) || isInfraDryRun() ||
+        testFilter[REUSE_TEST] == false || plan.artifact != "${UPLOAD_PATH}/reuse_plan/plan.json" ||
+        preserveCbtsShardScope()) {
+        return
+    }
+    boolean residual = plan.mode == "residual"
+    def legacy = testFilter[REUSE_STAGE_LIST] ?: []
+    def selected = jobs.keySet().findAll { testStageConfigs.containsKey(it) && !it.contains("_of_") }
+    selected.groupBy { it.replaceFirst(/-\d+(-cbts)?$/, "") }.each { family, names ->
+        if (!plan.families.containsKey(family)) {
+            return
+        }
+        def ordered = sortShardNames(names as List, testStageConfigs)
+        int k = testStageConfigs[ordered.first()][3]
+        int splits = plan.families[family]
+        if (ordered.size() != k || splits < 0 || splits > k) {
+            return
+        }
+        def skipped = ordered.findAll { it in legacy }.size()
+        echo "[REUSE-PLAN] family=${family} legacy_skipped=${skipped}/${k} plan=${splits == 0 ? 'skip' : splits}"
+        ordered.eachWithIndex { name, index ->
+            if (residual && index >= splits) {
+                def counts = plan.counts[family]
+                def reason = "${counts[0] - counts[1] - counts[2]}/${counts[0]} remaining; " +
+                    "${counts[1]} done, ${counts[2]} waived; using ${splits}/${k} shards"
+                reuseActions[name] = [skip: reason]
+            } else {
+                if (residual) {
+                    testStageConfigs[name][2] = index + 1
+                    testStageConfigs[name][3] = splits
+                }
+                reuseActions[name] = [filter: true, shadow: !residual, splits: splits]
+            }
+        }
+    }
+}
+
+def reuseSkipReason(String stageName) {
+    // A previous success can refer to a different split, even when planning fails.
+    if (isResidualStage(stageName)) {
+        return reuseActions[stageName]?.skip
+    }
+    return stageName in testFilter[REUSE_STAGE_LIST] ? "Passed in the previous pipelines." : null
+}
+
+def filterReusePlan(pipeline, String llmSrc, String stageName, String testList, Map prefetched) {
+    def action = reuseActions[stageName]
+    if (!action?.filter) {
+        return
+    }
+    def plan = testFilter[REUSE_PLAN]
+    def localPlan = "${pipeline.pwd(tmp: true)}/reuse-${UUID.randomUUID()}.json"
+    try {
+        LocalTimeout.run(pipeline, 2, "test reuse plan") {
+            fetchOrUsePrefetched(pipeline, prefetched, plan.artifact, localPlan)
+            sh(label: "Check test reuse plan for ${stageName}", script:
+                "python3 -B '${llmSrc}/jenkins/scripts/reuse_plan.py' filter " +
+                "--plan='${localPlan}' --stage='${stageName}' " +
+                "--list='${testList}' ${action.shadow ? '--shadow' : ''}")
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        if (!action.shadow && action.splits > 1) {
+            // Mixing the full and residual lists would move tests between shards.
+            throw new InfraFailure("Cannot apply the frozen test reuse plan for ${stageName}: ${e.message}",
+                e, InfraFailure.TRANSIENT, stageInfraScope[stageName], "<typed:test-reuse-plan>")
+        }
+        echo "[REUSE-PLAN] ${stageName}: keeping the rendered list: ${e.message}"
+    }
 }
 
 // True when an exception indicates the K8s dispatcher pod this SLURM stage runs
@@ -4248,6 +4346,8 @@ def REUSE_TEST = "reuse_test"
 @Field
 def REUSE_STAGE_LIST = "reuse_stage_list"
 @Field
+def REUSE_PLAN = "reuse_plan"
+@Field
 def ENABLE_SKIP_TEST = "skip_test"
 @Field
 def TEST_STAGE_LIST = "stage_list"
@@ -4300,6 +4400,7 @@ def CBTS_STAGE_SUFFIX = "-cbts"
 def testFilter = [
     (REUSE_TEST): null,
     (REUSE_STAGE_LIST): null,
+    (REUSE_PLAN): null,
     (ENABLE_SKIP_TEST): false,
     (TEST_STAGE_LIST): null,
     (GPU_TYPE_LIST): null,
@@ -5826,6 +5927,7 @@ CBTS_PY
               "context=${testContext} test-db=${testDBLabel}. Match query: ${makoOpts}.${hint}")
     }
     recordRenderedStageAttemptEstimate(pipeline, llmSrc, testList, stageName, testCount, clusterName)
+    filterReusePlan(pipeline, llmSrc, stageName, testList, prefetched)
 
     return testList
 }
@@ -5998,19 +6100,19 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
         //    are merged only at testcase granularity.
         def passedTestListFile = "${workDir}/passed_test_list.txt"
         def stageNamePattern = getTestReuseStagePattern(stageName)
-        def queryStatus = sh(returnStatus: true, script: """
+        def queryStatus = canReuseHistoricalPasses(stageName) ? sh(returnStatus: true, script: """
             python3 ${llmSrc}/jenkins/scripts/open_search_query.py \
             --commit-id ${env.gitlabCommit} \
             --stage-name-pattern '${stageNamePattern}' \
             --output-file ${passedTestListFile}
-        """)
+        """) : null
         // Exit code 3 indicates validated partial output from an incomplete query.
         if (queryStatus in [0, 3] && fileExists(passedTestListFile)) {
             if (queryStatus == 3) {
                 echo "OpenSearch passed-test lookup incomplete; reusing only results from successful pages"
             }
             reusedTests += readFile(file: passedTestListFile).readLines().collect { it.trim() }.findAll { it }
-        } else if (queryStatus != 0) {
+        } else if (queryStatus != null && queryStatus != 0) {
             echo "OpenSearch passed-test lookup failed; ignoring DB reuse results and continuing with prior-attempt recovery"
         }
 
@@ -7922,7 +8024,7 @@ def infraDeferPredicate(def pipeline, Map stageScopes) {
 
 def launchTestJobs(pipeline, testFilter, globalVars)
 {
-    cbtsStageConfigs.clear()
+    testStageConfigs.clear()
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
     def boltTriples = (globalVars[BOLT_CONSUME_TRIPLES] ?: "").toString()
         .split(",").collect { it.trim() }.findAll { it }
@@ -7940,8 +8042,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // platform, testDB, splits, gpuCount, nodeCount, runWithSbatch,
     // modelExpressSidecar) must be mirrored there.
     //
-    // Other stage maps further below (e.g. multiNodesSBSAConfigs,
-    // agentFlowTestConfigs, the sanity-check configs) are still literal
+    // Other stage maps further below (e.g. agentFlowTestConfigs,
+    // the sanity-check configs) are still literal
     // "Stage-Name": ["platform", "yaml_file", splitId, split_count,
     // gpu_count, ...] entries. scripts/test_to_stage_mapping.py only reads
     // jenkins/scripts/test_stage_configs.json -- it does not parse this
@@ -8373,6 +8475,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     if (globalVars[RUN_MODE] == "nightly_release") {
         parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
+    applyReusePlan(parallelJobsFiltered)
 
     echo "Check the passed GitLab bot testFilter parameters."
     def keysStr = parallelJobsFiltered.keySet().join(",\n")
@@ -8390,9 +8493,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         stageInfraScope[key] = (stageOpts.slurmDispatcher || key in slurmSanityStages) ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            if (key in testFilter[REUSE_STAGE_LIST]) {
+            def reuseReason = reuseSkipReason(key)
+            if (reuseReason) {
                 stage("Skip - Reused") {
-                    echo "Skip - Passed in the previous pipelines."
+                    echo "Skip - ${reuseReason}"
                 }
             } else if (values instanceof List) {
                 // parallelJobs entries are either [podSpec, runner] or
