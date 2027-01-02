@@ -199,15 +199,20 @@ def finalize_top16_bf16(
     route_indices: cute.Pointer,
     route_weights: cute.Pointer,
     *,
+    side_effects: cutlass.Constexpr[bool] = False,
     loc=None,
     ip=None,
 ):
-    """Finalize one Kimi K3 top-16 vector with wide metadata loads."""
+    """Finalize one Kimi K3 top-16 vector with wide metadata loads.
+
+    ``side_effects`` marks the asm side-effecting, which keeps its loads where they are written (a kernel
+    that does work in front of its grid-dependency wait, as ``moe_tail_wave`` does, needs that).
+    """
     addresses = [
         pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
         for pointer in (gemm2_vector, route_indices, route_weights)
     ]
-    return _finalize_top16(addresses, preloaded=False, loc=loc, ip=ip)
+    return _finalize_top16(addresses, preloaded=False, side_effects=side_effects, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -219,13 +224,13 @@ def finalize_prerouted_top16_bf16(data: Int64, routes, *, loc=None, ip=None):
     return _finalize_top16(args, preloaded=True, loc=loc, ip=ip)
 
 
-def _finalize_top16(args, *, preloaded: bool, loc=None, ip=None):
+def _finalize_top16(args, *, preloaded: bool, side_effects: bool = False, loc=None, ip=None):
     out = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         args,
         _TOP16_BF16_PRELOADED_ASM if preloaded else _TOP16_BF16_FINALIZE_ASM,
         "=r,=r,=r,=r,l" + (",r" * 24 if preloaded else ",l,l"),
-        has_side_effects=preloaded,
+        has_side_effects=preloaded or bool(side_effects),
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,

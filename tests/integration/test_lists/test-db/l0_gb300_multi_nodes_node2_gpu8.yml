@@ -23,6 +23,7 @@ l0_gb300_multi_nodes_node2_gpu8:
   - accuracy/test_kimi3.py::TestKimiK3DSpark::test_gsm8k_tep8 TIMEOUT (60)
   - accuracy/test_kimi3.py::TestKimiK3DSpark::test_prims_ts_fp8_tep8 TIMEOUT (60)
   - test_e2e.py::test_ergo_collective_joins[tp8] TIMEOUT (20)
+  - test_e2e.py::test_k31_latent_moe_tail_wave TIMEOUT (20)
   - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__tep8/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Tep8::test_gsm8k TIMEOUT (90)
   - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__dep8/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Dep8::test_gsm8k TIMEOUT (90)
   # The MiniMax-M3 modeling_v2 tp8 target (two trays): GSM8K, and with Eagle3 GSM8K plus a chat acceptance gate.

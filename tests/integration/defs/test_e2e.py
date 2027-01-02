@@ -1285,6 +1285,28 @@ def test_ergo_collective_joins(world_size: int) -> None:
     assert not failures, "\n".join(failures)
 
 
+def test_k31_latent_moe_tail_wave() -> None:
+    """Compare the Kimi K3.1 one-kernel MoE tail and its publishing experts with their references on two GB300 trays."""
+    from defs.common import get_free_port_in_ci
+
+    from tensorrt_llm.executor.mpi_session import (RemoteMpiCommSessionClient,
+                                                   get_mpi_world_size)
+    from tensorrt_llm.executor.utils import create_mpi_comm_session
+
+    assert get_mpi_world_size() == 8
+    session = create_mpi_comm_session(8)
+    assert isinstance(session, RemoteMpiCommSessionClient)
+    script = unittest_path() / ("_torch/modeling_v2/models/kimi_k31/ops/moe/"
+                                "_latent_moe_tail_wave_op_matrix.py")
+    results = session.submit_sync(_run_ergo_collective_rank, str(script),
+                                  get_free_port_in_ci())
+    if isinstance(results, BaseException):
+        raise results
+    assert sorted(rank for rank, _ in results) == list(range(8))
+    failures = [f"rank {rank}: {err}" for rank, err in results if err]
+    assert not failures, "\n".join(failures)
+
+
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.skip_less_mpi_world_size(2)
 @pytest.mark.parametrize("tp_size,pp_size", [(2, 1), (1, 2)],
