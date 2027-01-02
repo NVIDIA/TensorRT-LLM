@@ -1816,6 +1816,11 @@ class ShortConv(nn.Module):
         return y
 
 
+# Above this token count, Engram.precompute runs on the caller stream to avoid
+# cross-stream allocator retention during large prefills.
+_ENGRAM_PRECOMPUTE_STREAM_MAX_TOKENS = 2048
+
+
 class Engram(nn.Module):
     """Engram module for n-gram based context augmentation.
 
@@ -1939,8 +1944,8 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """Pre-compute embeddings from hash indices.
 
-        With an auxiliary stream, the caller must wait on ``sync_event`` before
-        consuming the result. Otherwise, lookup runs on the current stream.
+        With an auxiliary stream and small batches, lookup runs on that stream
+        and records ``sync_event``. Larger batches run on the current stream.
 
         Args:
             hash_indices: Hash indices of shape ``[T, num_heads]`` on GPU.
@@ -1951,26 +1956,32 @@ class Engram(nn.Module):
         Returns:
             Embedding tensor of shape ``[T, num_heads * embed_dim_per_head]``.
         """
-        if self.stream is not None:
+        num_tokens = hash_indices.shape[0]
+        if self.stream is not None and 0 < num_tokens <= _ENGRAM_PRECOMPUTE_STREAM_MAX_TOKENS:
             # Wait for caller-stream hash production before lookup.
             caller_stream = torch.cuda.current_stream()
             self.stream.wait_stream(caller_stream)
-            # Ordering does not prevent allocator reuse after the caller drops
-            # its reference; keep the input alive through the side-stream read.
-            hash_indices.record_stream(self.stream)
+            capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                # Keep the input alive through the side-stream read.
+                hash_indices.record_stream(self.stream)
             with torch.cuda.stream(self.stream):
                 embeddings = self.multi_head_embedding(hash_indices)
                 embeddings = embeddings.flatten(start_dim=-2)
                 if dtype is not None:
                     embeddings = embeddings.to(dtype)
-                self.sync_event.record()
-            # Keep side-stream output alive through the caller's pending reads.
-            embeddings.record_stream(caller_stream)
+                if self.sync_event is not None:
+                    self.sync_event.record()
+            if not capturing:
+                # Keep the side-stream output alive through pending caller reads.
+                embeddings.record_stream(caller_stream)
         else:
             embeddings = self.multi_head_embedding(hash_indices)
             embeddings = embeddings.flatten(start_dim=-2)
             if dtype is not None:
                 embeddings = embeddings.to(dtype)
+            if self.sync_event is not None:
+                self.sync_event.record()
 
         return embeddings
 

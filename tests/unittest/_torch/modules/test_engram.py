@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -1847,3 +1848,144 @@ def test_ep2_p2p_wait_release_fake_and_record_stream_external() -> None:
             torch.ops.trtllm.record_stream(ext_view, 0)
     finally:
         cudart.cudaFree(ptr)
+
+
+@torch.inference_mode()
+def test_engram_precompute_graph_replay() -> None:
+    config = EngramConfig(
+        max_ngram_size=2,
+        n_embed_per_ngram=8,
+        n_head_per_ngram=2,
+        hidden_size=8,
+        hc_mult=1,
+        dtype=torch.float32,
+    )
+    mod = engram_module.Engram(
+        1, config, vocab_sizes_flat=[4, 4], stream=torch.cuda.Stream()
+    ).cuda()
+    ids = torch.zeros((2, 2), dtype=torch.int64, device="cuda")
+    assert mod.sync_event is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        mod.precompute(ids)
+        stream.wait_event(mod.sync_event)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        embeddings = mod.precompute(ids)
+        stream.wait_event(mod.sync_event)
+        result = embeddings.clone()
+    for index in (1, 2):
+        ids.fill_(index)
+        graph.replay()
+        torch.testing.assert_close(result, mod.multi_head_embedding(ids).flatten(-2))
+
+
+@pytest.mark.cpu_only
+def test_engram_precompute_stream_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Engram.precompute gates side-stream execution and record_stream calls."""
+
+    class _TrackedTensor:
+        def __init__(self, data: torch.Tensor):
+            self.data = data
+            self.shape = data.shape
+            self.recorded_streams: list[object] = []
+
+        def record_stream(self, stream: object) -> None:
+            self.recorded_streams.append(stream)
+
+        def flatten(self, start_dim: int = 0) -> "_TrackedTensor":
+            return _TrackedTensor(self.data.flatten(start_dim=start_dim))
+
+        def to(self, dtype: torch.dtype) -> "_TrackedTensor":
+            return _TrackedTensor(self.data.to(dtype))
+
+    caller_stream = Mock(name="caller_stream")
+    side_stream = Mock(name="side_stream")
+    sync_event = Mock(name="sync_event")
+    entered_streams: list[object] = []
+    active_stream = caller_stream
+    operations: list[tuple[str, object]] = []
+    sync_event.record.side_effect = lambda: operations.append(("record", active_stream))
+    capturing = False
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(stream: object):
+        nonlocal active_stream
+        entered_streams.append(stream)
+        previous, active_stream = active_stream, stream
+        try:
+            yield
+        finally:
+            active_stream = previous
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    mod: Any = engram_module.Engram.__new__(engram_module.Engram)
+    torch.nn.Module.__init__(mod)
+    mod.stream = side_stream
+    mod.sync_event = sync_event
+
+    def lookup(ids: _TrackedTensor) -> _TrackedTensor:
+        operations.append(("lookup", active_stream))
+        return _TrackedTensor(torch.zeros((ids.shape[0], 2, 4), dtype=torch.float32))
+
+    mod.multi_head_embedding = lookup
+
+    cap = engram_module._ENGRAM_PRECOMPUTE_STREAM_MAX_TOKENS
+
+    # Large prefill batches run synchronously on the caller stream without record_stream.
+    large_ids = _TrackedTensor(torch.zeros((cap + 1, 2), dtype=torch.int64))
+    large_out = mod.precompute(large_ids, dtype=torch.bfloat16)
+    assert entered_streams == []
+    side_stream.wait_stream.assert_not_called()
+    assert large_ids.recorded_streams == []
+    assert large_out.recorded_streams == []
+    sync_event.record.assert_called_once()
+    assert large_out.shape == (cap + 1, 8)
+    assert large_out.data.dtype == torch.bfloat16
+
+    # Empty batches also run synchronously without touching the side stream.
+    sync_event.reset_mock()
+    empty_ids = _TrackedTensor(torch.zeros((0, 2), dtype=torch.int64))
+    empty_out = mod.precompute(empty_ids)
+    assert entered_streams == []
+    side_stream.wait_stream.assert_not_called()
+    assert empty_ids.recorded_streams == []
+    assert empty_out.recorded_streams == []
+    sync_event.record.assert_called_once()
+    assert empty_out.shape == (0, 8)
+
+    # Small eager batches overlap on the side stream and record both streams.
+    sync_event.reset_mock()
+    small_ids = _TrackedTensor(torch.zeros((cap, 2), dtype=torch.int64))
+    small_out = mod.precompute(small_ids, dtype=torch.bfloat16)
+    assert entered_streams == [side_stream]
+    side_stream.wait_stream.assert_called_once_with(caller_stream)
+    assert small_ids.recorded_streams == [side_stream]
+    assert small_out.recorded_streams == [caller_stream]
+    sync_event.record.assert_called_once()
+    assert small_out.shape == (cap, 8)
+    assert small_out.data.dtype == torch.bfloat16
+
+    # Captured small batches still fork onto the side stream but skip record_stream.
+    entered_streams.clear()
+    side_stream.reset_mock()
+    sync_event.reset_mock()
+    capturing = True
+    cap_ids = _TrackedTensor(torch.zeros((16, 2), dtype=torch.int64))
+    cap_out = mod.precompute(cap_ids)
+    assert entered_streams == [side_stream]
+    side_stream.wait_stream.assert_called_once_with(caller_stream)
+    assert cap_ids.recorded_streams == []
+    assert cap_out.recorded_streams == []
+    sync_event.record.assert_called_once()
+    assert cap_out.shape == (16, 8)
+    assert operations == [
+        (op, stream)
+        for stream in (caller_stream, caller_stream, side_stream, side_stream)
+        for op in ("lookup", "record")
+    ]
