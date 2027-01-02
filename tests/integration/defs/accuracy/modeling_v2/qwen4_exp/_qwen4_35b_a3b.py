@@ -251,13 +251,16 @@ def passkey_max_tokens() -> int:
 def _passkey_acceptance(llm: LLM, prompts: list[tuple[str, str]], label: str) -> float:
     """Pass-key retrieval on ``llm`` and the requests' mean acceptance length.
 
-    Every key must be stated back. The middle prompt is sent twice; when every request fits
-    one batch, the two copies must give the same tokens, which fails if a request's selection
-    leaks into another slot.
+    Every key must be stated back (including the duplicate copy of the middle prompt) without
+    leaking another prompt's key into that slot. When every request runs together in one
+    non-chunked batch without prefix reuse, the two copies must also produce bitwise-identical
+    tokens.
     """
     nvfp4 = _nvfp4_accuracy_helpers()
     max_tokens = nvfp4._PASSKEY_MAX_TOKENS
-    texts = [prompt for prompt, _ in prompts] + [prompts[len(prompts) // 2][0]]
+    mid = len(prompts) // 2
+    expected = list(prompts) + [prompts[mid]]
+    texts = [prompt for prompt, _ in expected]
     outputs = llm.generate(
         texts,
         SamplingParams(max_tokens=max_tokens, temperature=0, return_perf_metrics=True),
@@ -265,15 +268,41 @@ def _passkey_acceptance(llm: LLM, prompts: list[tuple[str, str]], label: str) ->
     )
     missed = [
         key
-        for (_, key), output in zip(prompts, outputs)
+        for (_, key), output in zip(expected, outputs)
         if key not in output.outputs[0].text[:max_tokens]
     ]
     assert not missed, (
-        f"{label}: pass keys not stated back: {missed} of {[key for _, key in prompts]}"
+        f"{label}: pass keys not stated back: {missed} of {[key for _, key in expected]}"
     )
-    # Requests past max_batch_size run in later batches, at other step row counts and kernels.
-    if len(texts) <= (llm.args.max_batch_size or len(texts)):
-        twins = outputs[len(prompts) // 2], outputs[-1]
+    all_keys = {key for _, key in prompts}
+    leaked = [
+        (idx, key, sorted(found))
+        for idx, ((_, key), output) in enumerate(zip(expected, outputs))
+        if (
+            found := {
+                other for other in all_keys if other != key and other in output.outputs[0].text
+            }
+        )
+    ]
+    assert not leaked, f"{label}: pass key from another slot leaked into output: {leaked}"
+    # Requests split across batches or steps (past max_batch_size, past max_num_tokens, or under
+    # chunked prefill), or reusing target KV blocks with an unpaired MTP draft KV cache
+    # (enable_block_reuse), execute at different step row counts, targets, or draft acceptance
+    # splits, where small BF16 numerical differences can produce different greedy tokens.
+    max_batch_size = llm.args.max_batch_size or len(texts)
+    max_num_tokens = getattr(llm.args, "max_num_tokens", None)
+    prompt_tokens = [getattr(output, "prompt_token_ids", None) for output in outputs]
+    fits_token_budget = (
+        max_num_tokens is None
+        or any(ids is None for ids in prompt_tokens)
+        or sum(len(ids) for ids in prompt_tokens) <= max_num_tokens
+    )
+    chunked = bool(getattr(llm.args, "enable_chunked_prefill", False))
+    block_reuse = bool(
+        getattr(getattr(llm.args, "kv_cache_config", None), "enable_block_reuse", False)
+    )
+    if len(texts) <= max_batch_size and fits_token_budget and not chunked and not block_reuse:
+        twins = outputs[mid], outputs[-1]
         assert twins[0].outputs[0].token_ids == twins[1].outputs[0].token_ids, (
             f"{label}: the same prompt in two slots gave different tokens"
         )
@@ -288,8 +317,9 @@ def passkeys(check: Check, llm: LLM, label: str, acceptance_key: str) -> None:
 
     The prompts are past the QSA indexer's budget, so the decode steps of the model and of its
     draft layer take the sparse attention path, which GSM8K never leaves. Every key must be
-    stated back, and, when all the requests fit one batch, the same prompt in two slots must give
-    the same tokens.
+    stated back without cross-slot key leakage, and, when all requests run together in one
+    non-chunked batch without prefix reuse, the same prompt in two slots must give
+    bitwise-identical tokens.
     """
     prompts = passkey_prompts(llm.tokenizer, LONG_CONTEXT_LENGTHS)
     value = check(f"{label} pass keys", _passkey_acceptance, llm, prompts, f"{label} pass keys")
