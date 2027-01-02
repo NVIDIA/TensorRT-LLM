@@ -37,6 +37,7 @@ _FINISH_TO_STR: dict[int, str | None] = {
     pb.common_pb2.FINISH_REASON_CANCELLED: "cancelled",
     pb.common_pb2.FINISH_REASON_ERROR: None,
     pb.common_pb2.FINISH_REASON_CONTEXT_DONE: "length",
+    pb.common_pb2.FINISH_REASON_ENCODER_DONE: "stop",
 }
 
 _VALID_FINISHES: frozenset[int] = frozenset(_FINISH_TO_STR)
@@ -270,6 +271,9 @@ class DecodedRow:
     error: ProtoMessage | None = None
     handoff: pb.disagg_pb2.SignedHandoff | None = dataclasses.field(default=None, repr=False)
     raw_handoff_bytes: bytes | None = dataclasses.field(default=None, repr=False)
+    encoder_handoff: pb.disagg_pb2.SignedEncoderHandoff | None = dataclasses.field(
+        default=None, repr=False
+    )
 
     @property
     def is_first_row(self) -> bool:
@@ -289,14 +293,21 @@ class FrameDecoder:
 
     def __init__(self, *, accumulate_tokens: bool = True) -> None:
         self._states: dict[int, dict[int, SequenceAssemblyState]] = {}
+        self._beam_handles: set[int] = set()
         self._accumulate_tokens = bool(accumulate_tokens)
+
+    def register_beam_handle(self, handle: int) -> None:
+        """Allow beam-history ``replace_from`` rewrites for ``handle``."""
+        self._beam_handles.add(int(handle))
 
     def clear_handle(self, handle: int) -> None:
         """Drop state for all sequences of a finished handle."""
         self._states.pop(handle, None)
+        self._beam_handles.discard(int(handle))
 
     def clear_all(self) -> None:
         self._states.clear()
+        self._beam_handles.clear()
 
     def get_state(self, handle: int, seq: int = 0) -> SequenceAssemblyState | None:
         seqs = self._states.get(handle)
@@ -421,9 +432,23 @@ class FrameDecoder:
             st_lp_topk = [None, *row_lp_topk] if omit_first_logprob else list(row_lp_topk)
 
         if row.replace_from != wire_codec.NO_REPLACE_FROM:
-            raise EngineProtocolError(
-                f"Unexpected beam replace_from={row.replace_from} on non-beam client"
-            )
+            if int(row.handle) not in self._beam_handles:
+                raise EngineProtocolError(
+                    f"Unexpected beam replace_from={row.replace_from} on non-beam client"
+                )
+            if self._accumulate_tokens:
+                rep = int(row.replace_from)
+                if rep < 0 or rep > len(st.token_ids):
+                    raise EngineProtocolError(
+                        f"Invalid beam replace_from={rep} for accumulated len={len(st.token_ids)}"
+                    )
+                del st.token_ids[rep:]
+                if st.lp_sampled is not None:
+                    del st.lp_sampled[rep:]
+                if st.lp_rank is not None:
+                    del st.lp_rank[rep:]
+                if st.lp_topk is not None:
+                    del st.lp_topk[rep:]
 
         if self._accumulate_tokens:
             prev_len = len(st.token_ids)
@@ -465,6 +490,7 @@ class FrameDecoder:
         error_info: ProtoMessage | None = synth_error
         handoff: pb.disagg_pb2.SignedHandoff | None = None
         raw_handoff_bytes: bytes | None = None
+        encoder_handoff: pb.disagg_pb2.SignedEncoderHandoff | None = None
 
         try:
             extra = row.parsed_extra()
@@ -498,8 +524,15 @@ class FrameDecoder:
             if extra.HasField("handoff"):
                 handoff = extra.handoff
                 raw_handoff_bytes = extra.handoff.SerializeToString()
+            if extra.HasField("encoder_handoff"):
+                encoder_handoff = extra.encoder_handoff
 
         if finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
+            if encoder_handoff is not None:
+                raise EngineProtocolError(
+                    f"CONTEXT_DONE must not carry encoder_handoff "
+                    f"(seq={frame_seq}, handle={row.handle})"
+                )
             if handoff is None and row.seq == 0:
                 raise EngineProtocolError(
                     f"CONTEXT_DONE row 0 missing handoff (seq={frame_seq}, handle={row.handle})"
@@ -507,6 +540,31 @@ class FrameDecoder:
             if handoff is not None and not handoff.handoff_bytes:
                 raise EngineProtocolError(
                     f"CONTEXT_DONE empty handoff_bytes (seq={frame_seq}, handle={row.handle})"
+                )
+        elif finish == pb.common_pb2.FINISH_REASON_ENCODER_DONE:
+            if row.tokens:
+                raise EngineProtocolError(
+                    f"ENCODER_DONE requires empty tokens (seq={frame_seq}, handle={row.handle})"
+                )
+            if handoff is not None:
+                raise EngineProtocolError(
+                    f"ENCODER_DONE must not carry handoff (seq={frame_seq}, handle={row.handle})"
+                )
+            if encoder_handoff is not None and not encoder_handoff.handoff_bytes:
+                raise EngineProtocolError(
+                    f"ENCODER_DONE empty encoder_handoff handoff_bytes "
+                    f"(seq={frame_seq}, handle={row.handle})"
+                )
+            has_legacy_handles = extra is not None and (
+                bool(extra.mm_embedding_handles)
+                or bool(extra.has_empty_mm_embedding_handles)
+                or extra.HasField("mrope_position_ids_handle")
+                or extra.HasField("mrope_position_deltas_handle")
+            )
+            if encoder_handoff is None and not has_legacy_handles and row.seq == 0:
+                raise EngineProtocolError(
+                    f"ENCODER_DONE row 0 missing encoder_handoff "
+                    f"(seq={frame_seq}, handle={row.handle})"
                 )
 
         is_seq_final = bool(row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
@@ -558,6 +616,7 @@ class FrameDecoder:
             error=error_info,
             handoff=handoff,
             raw_handoff_bytes=raw_handoff_bytes,
+            encoder_handoff=encoder_handoff,
         )
 
     def _apply_prompt_logprobs(

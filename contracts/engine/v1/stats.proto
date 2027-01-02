@@ -12,6 +12,8 @@ syntax = "proto3";
 
 package trtllm.engine.v1;
 
+import "engine/v1/common.proto";
+
 // ============================================================================
 // Iteration statistics
 // ============================================================================
@@ -91,6 +93,11 @@ message DisServingRequestStats {
   double kv_transfer_ms = 1;
   // Total KV cache transfer size (bytes).
   uint64 kv_size_bytes = 2;
+
+  // Disaggregated serving request-stats diagnostics (observation direction; ext_namespace = "disagg.*").
+  // Unknown observation keys are ignored or passed through safely.
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }
 
 // Per-iteration, per-request statistics (mirrors native RequestStats).

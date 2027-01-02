@@ -43,6 +43,8 @@ constexpr size_t kMaxCacheSaltBytes = 256U;
 constexpr size_t kDefaultMaxKvHintsBytes = 65536U;
 constexpr size_t kMaxUnknownWalkDepth = 32U;
 constexpr int32_t kNoStopTokenId = -1;
+constexpr std::string_view kDisaggExtPrefix = "disagg.";
+constexpr size_t kHmacSha256Bytes = 32U;
 constexpr double kFloatRelTol = 1e-6;
 constexpr double kFloatAbsTol = 1e-9;
 
@@ -319,6 +321,26 @@ std::optional<ValidationError> checkMinorVersionAllowlist(
         if (!req.stop().suppress_token_ids().empty())
         {
             return rejectMinor("stop.suppress_token_ids", 4U);
+        }
+    }
+
+    if (effectiveMinor < 5U)
+    {
+        if (req.has_prompt_embeds())
+        {
+            return rejectMinor("prompt_embeds", 5U);
+        }
+        if (req.has_encoder_handoff())
+        {
+            return rejectMinor("encoder_handoff", 5U);
+        }
+        if (req.phase() == pbv1::PHASE_ENCODER_ONLY)
+        {
+            return rejectMinor("phase", 5U);
+        }
+        if (req.has_disagg() && req.disagg().has_extra())
+        {
+            return rejectMinor("disagg.extra", 5U);
         }
     }
 
@@ -619,6 +641,139 @@ std::optional<ValidationError> validateStop(
     if (auto err = validateSuppressTokens(st.suppress_token_ids(), "stop.suppress_token_ids"))
     {
         return err;
+    }
+    return std::nullopt;
+}
+
+pbv1::TypedValueKind typedValueKindOf(pbv1::TypedValue const& val) noexcept
+{
+    switch (val.value_case())
+    {
+    case pbv1::TypedValue::kBoolValue: return pbv1::TYPED_VALUE_KIND_BOOL;
+    case pbv1::TypedValue::kI64Value: return pbv1::TYPED_VALUE_KIND_I64;
+    case pbv1::TypedValue::kF64Value: return pbv1::TYPED_VALUE_KIND_F64;
+    case pbv1::TypedValue::kStringValue: return pbv1::TYPED_VALUE_KIND_STRING;
+    case pbv1::TypedValue::kBytesValue: return pbv1::TYPED_VALUE_KIND_BYTES;
+    case pbv1::TypedValue::kI64List: return pbv1::TYPED_VALUE_KIND_I64_LIST;
+    case pbv1::TypedValue::kF64List: return pbv1::TYPED_VALUE_KIND_F64_LIST;
+    case pbv1::TypedValue::kJson: return pbv1::TYPED_VALUE_KIND_JSON;
+    default: return pbv1::TYPED_VALUE_KIND_UNSPECIFIED;
+    }
+}
+
+std::optional<ValidationError> validateDisaggExtra(
+    pbv1::TypedExtension const& ext, pbv1::Capabilities const& caps, uint32_t index, uint64_t handle)
+{
+    std::string_view const nsName = ext.ext_namespace();
+    if (!nsName.starts_with(kDisaggExtPrefix) || nsName.size() <= kDisaggExtPrefix.size())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "disagg.extra",
+            "DisaggParams.extra requires a non-empty 'disagg.*' namespace");
+    }
+    pbv1::ExtensionNamespaceSpec const* nsSpec = nullptr;
+    if (caps.has_ext())
+    {
+        for (auto const& candidate : caps.ext().namespaces())
+        {
+            if (candidate.ext_namespace() == nsName)
+            {
+                nsSpec = &candidate;
+                break;
+            }
+        }
+    }
+    if (nsSpec == nullptr)
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "disagg.extra",
+            "Unregistered disaggregated extension namespace");
+    }
+    if (caps.ext().max_bytes() > 0U && ext.ByteSizeLong() > caps.ext().max_bytes())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "disagg.extra",
+            "DisaggParams.extra exceeds Capabilities.ext.max_bytes");
+    }
+    std::unordered_set<std::string_view> seenKeys;
+    seenKeys.reserve(static_cast<size_t>(ext.entries_size()));
+    for (auto const& entry : ext.entries())
+    {
+        if (!seenKeys.insert(entry.key()).second)
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
+                std::string(nsName) + "." + truncateForError(entry.key()), "Duplicate key in DisaggParams.extra");
+        }
+        pbv1::ExtensionKeySpec const* keySpec = nullptr;
+        for (auto const& candidate : nsSpec->keys())
+        {
+            if (candidate.key() == entry.key())
+            {
+                keySpec = &candidate;
+                break;
+            }
+        }
+        pbv1::TypedValueKind const actualKind = typedValueKindOf(entry.value());
+        if (keySpec == nullptr || actualKind == pbv1::TYPED_VALUE_KIND_UNSPECIFIED || keySpec->kind() != actualKind)
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
+                std::string(nsName) + "." + truncateForError(entry.key()),
+                "Unregistered key or value kind in DisaggParams.extra");
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<ValidationError> validateEncoderHandoff(
+    pbv1::Request const& req, pbv1::Capabilities const& caps, uint32_t index, uint64_t handle)
+{
+    if (req.phase() != pbv1::PHASE_AGGREGATED && req.phase() != pbv1::PHASE_CONTEXT_ONLY)
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+            "Request.encoder_handoff is only valid for PHASE_AGGREGATED or PHASE_CONTEXT_ONLY");
+    }
+    if (!caps.has_disagg() || !caps.disagg().encoder_handoff_consumer())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+            "encoder_handoff is not supported by this engine");
+    }
+    auto const& signedEnc = req.encoder_handoff();
+    if (caps.disagg().max_handoff_bytes() > 0U && signedEnc.ByteSizeLong() > caps.disagg().max_handoff_bytes())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED_IN_DISAGG, pbv1::RETRY_SCOPE_NONE,
+            "encoder_handoff", "SignedEncoderHandoff exceeds Capabilities.disagg.max_handoff_bytes");
+    }
+    if (!signedEnc.key_id().empty() && signedEnc.mac().empty())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_HANDOFF_INVALID, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+            "SignedEncoderHandoff carries key_id with empty mac");
+    }
+    pbv1::IntegrityScheme const scheme
+        = caps.disagg().has_integrity() ? caps.disagg().integrity().scheme() : pbv1::INTEGRITY_SCHEME_NONE;
+    switch (scheme)
+    {
+    case pbv1::INTEGRITY_SCHEME_NONE:
+        if (!signedEnc.mac().empty())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_HANDOFF_INVALID, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+                "SignedEncoderHandoff must have empty mac when IntegrityScheme is NONE");
+        }
+        break;
+    case pbv1::INTEGRITY_SCHEME_HMAC_SHA256:
+    {
+        if (signedEnc.mac().size() != kHmacSha256Bytes || signedEnc.key_id().empty())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_HANDOFF_INVALID, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+                "SignedEncoderHandoff requires a 32-byte HMAC mac and non-empty key_id");
+        }
+        auto const& keyIds = caps.disagg().integrity().key_ids();
+        if (!keyIds.empty() && std::find(keyIds.begin(), keyIds.end(), signedEnc.key_id()) == keyIds.end())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_HANDOFF_INVALID, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+                "SignedEncoderHandoff key_id is not recognized by this engine");
+        }
+        break;
+    }
+    default:
+        return makeError(index, handle, pbv1::ERROR_CODE_HANDOFF_INVALID, pbv1::RETRY_SCOPE_NONE, "encoder_handoff",
+            "Unsupported IntegrityScheme for SignedEncoderHandoff");
     }
     return std::nullopt;
 }
@@ -977,6 +1132,41 @@ std::optional<ValidationError> validateOutputAndExtras(
                 "Multimodal payload fields require a non-NONE mm.mode");
         }
     }
+
+    if (req.has_prompt_embeds())
+    {
+        if (req.phase() == pbv1::PHASE_ENCODER_ONLY)
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "prompt_embeds",
+                "prompt_embeds is not valid for PHASE_ENCODER_ONLY");
+        }
+        if (!caps.has_model() || !caps.model().prompt_embeds())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "prompt_embeds",
+                "prompt_embeds is not supported by this engine");
+        }
+        if (req.phase() != pbv1::PHASE_AGGREGATED && (!caps.has_disagg() || !caps.disagg().prompt_embeds_handoff()))
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED_IN_DISAGG, pbv1::RETRY_SCOPE_NONE,
+                "prompt_embeds", "prompt_embeds_handoff is not supported by this engine");
+        }
+    }
+
+    if (req.has_encoder_handoff())
+    {
+        if (auto err = validateEncoderHandoff(req, caps, index, handle))
+        {
+            return err;
+        }
+    }
+
+    if (req.has_disagg() && req.disagg().has_extra())
+    {
+        if (auto err = validateDisaggExtra(req.disagg().extra(), caps, index, handle))
+        {
+            return err;
+        }
+    }
     return std::nullopt;
 }
 
@@ -1060,6 +1250,48 @@ pbv1::Capabilities ProtocolValidator::filterCapabilitiesForMinor(uint32_t effect
         }
         mm->mutable_model_input_names()->Swap(&kept);
     }
+    if (effectiveMinor < 5U)
+    {
+        if (filtered.has_model())
+        {
+            filtered.mutable_model()->set_prompt_embeds(false);
+        }
+        if (filtered.has_disagg())
+        {
+            auto* d = filtered.mutable_disagg();
+            google::protobuf::RepeatedField<int> keptPhases;
+            for (int const phase : d->phases())
+            {
+                if (phase != static_cast<int>(pbv1::PHASE_ENCODER_ONLY))
+                {
+                    keptPhases.Add(phase);
+                }
+            }
+            d->mutable_phases()->Swap(&keptPhases);
+            d->set_encoder_disagg(false);
+            d->set_min_prompt_tail_tokens(0U);
+            d->set_prompt_embeds_handoff(false);
+            d->set_encoder_only(false);
+            d->set_encoder_handoff_consumer(false);
+            d->set_encoder_external_tensor_handles(false);
+            d->set_encoder_encoded_media_ref(false);
+            d->set_mrope_handoff(false);
+            d->clear_extra();
+        }
+        if (filtered.has_ext())
+        {
+            auto* ext = filtered.mutable_ext();
+            google::protobuf::RepeatedPtrField<pbv1::ExtensionNamespaceSpec> keptNs;
+            for (auto const& ns : ext->namespaces())
+            {
+                if (!ns.ext_namespace().starts_with(kDisaggExtPrefix))
+                {
+                    *keptNs.Add() = ns;
+                }
+            }
+            ext->mutable_namespaces()->Swap(&keptNs);
+        }
+    }
     return filtered;
 }
 
@@ -1126,20 +1358,33 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
     }
 
     pbv1::Phase const phase = request.phase();
-    if (phase != pbv1::PHASE_AGGREGATED && phase != pbv1::PHASE_CONTEXT_ONLY && phase != pbv1::PHASE_GENERATION_ONLY)
+    switch (phase)
     {
-        return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "phase",
-            "Unknown Request.phase enum value");
-    }
-    if (phase == pbv1::PHASE_AGGREGATED)
-    {
+    case pbv1::PHASE_AGGREGATED:
         if (request.has_disagg())
         {
             return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "disagg",
                 "Request.disagg must not be set for PHASE_AGGREGATED");
         }
+        break;
+    case pbv1::PHASE_ENCODER_ONLY:
+    {
+        auto const& phases = mCaps.disagg().phases();
+        if (!mCaps.has_disagg() || !mCaps.disagg().encoder_only()
+            || std::find(phases.begin(), phases.end(), phase) == phases.end())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_PHASE_NOT_SUPPORTED, pbv1::RETRY_SCOPE_NONE, "phase",
+                "Requested encoder disagg phase is not supported by this engine");
+        }
+        if (request.has_disagg() && request.disagg().has_handoff())
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "disagg.handoff",
+                "disagg.handoff must not be set for PHASE_ENCODER_ONLY");
+        }
+        break;
     }
-    else
+    case pbv1::PHASE_CONTEXT_ONLY:
+    case pbv1::PHASE_GENERATION_ONLY:
     {
         if (!mCaps.has_disagg() || mCaps.disagg().transfer_backend().empty())
         {
@@ -1152,6 +1397,11 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
             return makeError(index, handle, pbv1::ERROR_CODE_PHASE_NOT_SUPPORTED, pbv1::RETRY_SCOPE_NONE, "phase",
                 "Requested disagg phase is not supported by this engine");
         }
+        break;
+    }
+    default:
+        return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "phase",
+            "Unknown Request.phase enum value");
     }
 
     if (auto err = validateStop(request, mCaps, index, handle))

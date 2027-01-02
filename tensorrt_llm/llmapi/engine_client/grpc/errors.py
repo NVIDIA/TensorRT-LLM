@@ -88,6 +88,7 @@ def _collect_proto_field_paths(
 # request-direction TypedExtension grammars documented in contracts/engine/v1/common.proto:
 # - ``mm.io.<modality>.<kwarg>`` (modality in image|video|audio, single identifier kwarg)
 # - ``mm.processor.<kwarg>`` (single identifier kwarg)
+# - ``disagg.<namespace>`` / ``disagg.<namespace>.<key>`` (includes ``disagg.handoff.extra``)
 # Bounded segment counts reject dotted internal DNS hostnames (both bare like
 # "internal.corp.example" and prefixed like "mm.io.internal.corp.example") without maintaining
 # hostname blacklists.
@@ -97,6 +98,8 @@ _REMOTE_REQUEST_FIELD_PATHS: frozenset[str] = _collect_proto_field_paths(
 _REMOTE_EXTENSION_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^mm\.io\.(?:image|video|audio)\.[A-Za-z_][A-Za-z0-9_]*$"),
     re.compile(r"^mm\.processor\.[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^disagg\.[A-Za-z_][A-Za-z0-9_]*$"),
+    re.compile(r"^disagg\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$"),
 )
 
 # Additional frontend-only logical field names raised by local pre-submit validation

@@ -13,12 +13,17 @@ from typing import TypeGuard
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
-from .capabilities import CapabilityCache, param_domain_accepts
+from .capabilities import CapabilityCache, param_domain_accepts, prompt_tail_exclusion_reason
 from .errors import EngineValidationError
 from .handoff import (
+    PROMPT_EMBEDS_DTYPE_NAME_TO_PROTO,
     GenerationRequestHandoff,
     apply_context_request_disagg,
+    apply_encoder_request_disagg,
     apply_generation_request_disagg,
+    encode_disagg_extra,
+    encode_prompt_embeds_input,
+    encode_signed_encoder_handoff,
 )
 
 __all__ = [
@@ -53,6 +58,73 @@ class MappedRequest:
     phase: int = int(pb.common_pb2.PHASE_AGGREGATED)
     disagg_request_id: int | None = None
     handoff_key: tuple[str, int] | None = None
+
+
+_VALID_REQUEST_PHASES: frozenset[int] = frozenset(
+    (
+        int(pb.common_pb2.PHASE_AGGREGATED),
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        int(pb.common_pb2.PHASE_GENERATION_ONLY),
+        int(pb.common_pb2.PHASE_ENCODER_ONLY),
+    )
+)
+_REQ_TYPE_TO_EXPECTED_PHASE: dict[str, int] = {
+    "context_and_generation": int(pb.common_pb2.PHASE_AGGREGATED),
+    "context_only": int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+    "generation_only": int(pb.common_pb2.PHASE_GENERATION_ONLY),
+    "encoder_only": int(pb.common_pb2.PHASE_ENCODER_ONLY),
+}
+
+
+def _require_positive_int(val: object, *, name: str, field: str, max_val: int = _UINT32_MAX) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > max_val:
+        raise EngineValidationError(
+            f"{name} must be an integer in [1, {max_val}], got {val!r}",
+            field=field,
+        )
+    return int(val)
+
+
+def _coerce_disagg_extra(
+    disagg_extra: Mapping[str, object]
+    | tuple[str, Mapping[str, object]]
+    | pb.common_pb2.TypedExtension
+    | None,
+    *,
+    registered_keys: Mapping[str, Mapping[str, int]] | None = None,
+) -> pb.common_pb2.TypedExtension | None:
+    """Coerce optional ``disagg_extra`` input into ``common_pb2.TypedExtension``."""
+    if disagg_extra is None:
+        return None
+    if isinstance(disagg_extra, pb.common_pb2.TypedExtension):
+        return disagg_extra
+    if isinstance(disagg_extra, tuple) and len(disagg_extra) == 2:
+        ns, entries = disagg_extra
+        if not isinstance(ns, str) or not isinstance(entries, Mapping):
+            raise EngineValidationError(
+                "disagg_extra tuple must be (ext_namespace: str, entries: Mapping)",
+                field="disagg.extra",
+            )
+        expected = registered_keys.get(ns.strip()) if registered_keys is not None else None
+        return encode_disagg_extra(ns, entries, expected_kinds=expected)
+    if isinstance(disagg_extra, Mapping):
+        ns_obj = disagg_extra.get("namespace")
+        entries_obj = disagg_extra.get("entries")
+        if (
+            set(disagg_extra) == {"namespace", "entries"}
+            and isinstance(ns_obj, str)
+            and isinstance(entries_obj, Mapping)
+        ):
+            expected = registered_keys.get(ns_obj.strip()) if registered_keys is not None else None
+            return encode_disagg_extra(ns_obj, entries_obj, expected_kinds=expected)
+        raise EngineValidationError(
+            "disagg_extra mapping must have {'namespace': str, 'entries': Mapping}",
+            field="disagg.extra",
+        )
+    raise EngineValidationError(
+        f"Unsupported disagg_extra type: {type(disagg_extra).__name__}",
+        field="disagg.extra",
+    )
 
 
 def perf_metrics_emitted(
@@ -327,6 +399,7 @@ class RequestMapper:
         default_pad_id: int | None = None,
         extra_eos_token_ids: Sequence[int] = (),
         return_perf_metrics_default: bool = False,
+        default_phase: int = int(pb.common_pb2.PHASE_AGGREGATED),
     ) -> None:
         self._caps = capabilities
         self._tokenizer = tokenizer
@@ -334,6 +407,7 @@ class RequestMapper:
         self._default_pad_id = default_pad_id
         self._extra_eos_token_ids = tuple(int(x) for x in extra_eos_token_ids)
         self._return_perf_metrics_default = bool(return_perf_metrics_default)
+        self._default_phase = int(default_phase)
 
     def _resolve_end_and_pad_id(
         self, sampling_params: object | None, tokenizer: object | None = None
@@ -391,7 +465,16 @@ class RequestMapper:
         streaming: bool = False,
         lora_request: object | None = None,
         disaggregated_params: object | None = None,
+        phase: int | None = None,
         multimodal_input: Mapping[str, object] | None = None,
+        prompt_embeds: object | None = None,
+        encoded_media_refs: Sequence[object] | None = None,
+        signed_encoder_handoff: pb.disagg_pb2.SignedEncoderHandoff | None = None,
+        disagg_extra: Mapping[str, object]
+        | tuple[str, Mapping[str, object]]
+        | pb.common_pb2.TypedExtension
+        | None = None,
+        prompt_tail_tokens: int | None = None,
         cache_salt: str | None = None,
         kv_cache_retention_config: object | None = None,
         kv_hints: object | None = None,
@@ -494,7 +577,16 @@ class RequestMapper:
 
         if not prompt_token_ids:
             raise EngineValidationError("prompt_token_ids must be non-empty", field="prompt_tokens")
+        eff_prompt_embeds = prompt_embeds
+        if eff_prompt_embeds is None and disaggregated_params is not None:
+            eff_prompt_embeds = disaggregated_params.prompt_embeds
         prompt_ids = apply_prompt_truncation(prompt_token_ids, sp)
+        was_truncated = len(prompt_ids) != len(prompt_token_ids)
+        if eff_prompt_embeds is not None and was_truncated:
+            raise EngineValidationError(
+                "truncate_prompt_tokens cannot truncate prompts with prompt_embeds",
+                field="truncate_prompt_tokens",
+            )
 
         req = pb.request_pb2.Request(
             handle=int(handle),
@@ -547,14 +639,6 @@ class RequestMapper:
             scheduling_params=scheduling_params,
             conversation_params=conversation_params,
         )
-        if cache_salt is not None:
-            s = str(cache_salt)
-            if len(s.encode("utf-8")) > 256:
-                raise EngineValidationError(
-                    "cache_salt must be <= 256 UTF-8 bytes",
-                    field="kv.cache_salt",
-                )
-            req.kv.cache_salt = s
         if trace_headers:
             tp = trace_headers.get("traceparent", "")
             ts = trace_headers.get("tracestate", "")
@@ -563,14 +647,27 @@ class RequestMapper:
                 if isinstance(ts, str) and ts and ts.isascii() and ts.isprintable():
                     req.trace.tracestate = ts
 
-        disagg_request_id: int | None = None
-        handoff_key: tuple[str, int] | None = None
-        if disaggregated_params is not None:
-            disagg_request_id, handoff_key = self._fill_disagg(
-                req,
-                disaggregated_params,
-                explicit_queue_age_us=queue_age_us,
-            )
+        extra_proto = _coerce_disagg_extra(
+            disagg_extra, registered_keys=self._caps.registered_disagg_extra_keys
+        )
+        disagg_request_id, handoff_key, gen_kv = self._fill_disagg(
+            req,
+            disaggregated_params,
+            explicit_phase=None if phase is None else int(phase),
+            explicit_queue_age_us=queue_age_us,
+            encoded_media_refs=encoded_media_refs,
+            signed_encoder_handoff=signed_encoder_handoff,
+            disagg_extra=extra_proto,
+            prompt_tail_tokens=prompt_tail_tokens,
+            has_prompt_embeds=eff_prompt_embeds is not None,
+        )
+        self._fill_prompt_embeds_and_cache_salt(
+            req,
+            eff_prompt_embeds=eff_prompt_embeds,
+            cache_salt=cache_salt,
+            gen_kv=gen_kv,
+            was_truncated=was_truncated,
+        )
 
         if validate:
             self._caps.validate_request(req, max_request_bytes=max_request_bytes)
@@ -582,28 +679,203 @@ class RequestMapper:
             handoff_key=handoff_key,
         )
 
+    def _fill_prompt_embeds_and_cache_salt(
+        self,
+        req: pb.request_pb2.Request,
+        *,
+        eff_prompt_embeds: object | None,
+        cache_salt: str | None,
+        gen_kv: pb.disagg_pb2.KvHandoff | None,
+        was_truncated: bool = False,
+    ) -> None:
+        pe_digest: str | None = None
+        is_gen_only = int(req.phase) == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+        has_signed_pe = gen_kv is not None and gen_kv.HasField("prompt_embeds_identity")
+        if has_signed_pe and was_truncated:
+            raise EngineValidationError(
+                "truncate_prompt_tokens cannot truncate prompts with prompt_embeds",
+                field="truncate_prompt_tokens",
+            )
+
+        if eff_prompt_embeds is not None:
+            from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+
+            if not isinstance(eff_prompt_embeds, PromptEmbeds):
+                raise EngineValidationError(
+                    f"prompt_embeds must be a PromptEmbeds instance, "
+                    f"got {type(eff_prompt_embeds).__name__}",
+                    field="prompt_embeds",
+                )
+            if is_gen_only:
+                if not has_signed_pe or gen_kv is None:
+                    code = (
+                        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+                        if self._caps.supports_disagg_prompt_embeds_handoff
+                        else pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+                    )
+                    raise EngineValidationError(
+                        "generation_only prompt_embeds requires signed KvHandoff.prompt_embeds_identity",
+                        code=code,
+                        field="prompt_embeds",
+                    )
+                pe_id = gen_kv.prompt_embeds_identity
+                pe_dtype = PROMPT_EMBEDS_DTYPE_NAME_TO_PROTO.get(str(eff_prompt_embeds.dtype))
+                if (
+                    str(eff_prompt_embeds.digest) != str(pe_id.digest)
+                    or bytes(eff_prompt_embeds.row_digests) != bytes(pe_id.row_digests)
+                    or [int(p) for p in eff_prompt_embeds.positions.tolist()]
+                    != [int(p) for p in pe_id.positions]
+                    or int(eff_prompt_embeds.hidden_size) != int(pe_id.hidden_size)
+                    or pe_dtype != int(pe_id.dtype)
+                ):
+                    raise EngineValidationError(
+                        "Mirror prompt_embeds conflicts with signed KvHandoff.prompt_embeds_identity",
+                        code=pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+                        field="disagg.handoff",
+                    )
+            else:
+                if eff_prompt_embeds.embeds is None:
+                    raise EngineValidationError(
+                        "prompt_embeds requires embedding rows on non-generation requests",
+                        field="prompt_embeds",
+                    )
+                req.prompt_embeds.CopyFrom(encode_prompt_embeds_input(eff_prompt_embeds))
+                pe_digest = str(eff_prompt_embeds.digest)
+
+        if has_signed_pe and gen_kv is not None:
+            pe_digest = str(gen_kv.prompt_embeds_identity.digest)
+
+        if pe_digest is not None:
+            if cache_salt is not None or self._caps.supports_cache_salt:
+                from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_cache_salt
+
+                eff_cache_salt: str | None = prompt_embeds_cache_salt(
+                    str(cache_salt) if cache_salt is not None else None,
+                    pe_digest,
+                )
+                if (
+                    has_signed_pe
+                    and gen_kv is not None
+                    and gen_kv.prompt_embeds_identity.HasField("derived_cache_salt")
+                    and eff_cache_salt != gen_kv.prompt_embeds_identity.derived_cache_salt
+                ):
+                    raise EngineValidationError(
+                        "Derived cache_salt mismatches signed KvHandoff.prompt_embeds_identity",
+                        code=pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+                        field="kv.cache_salt",
+                    )
+            else:
+                eff_cache_salt = None
+        elif cache_salt is not None:
+            raw_salt = str(cache_salt)
+            if raw_salt.startswith("prompt_embeds."):
+                from tensorrt_llm.inputs.prompt_embeds import plain_cache_salt
+
+                eff_cache_salt = plain_cache_salt(raw_salt)
+            else:
+                eff_cache_salt = raw_salt
+        else:
+            eff_cache_salt = None
+
+        if eff_cache_salt is not None:
+            if len(eff_cache_salt.encode("utf-8")) > 256:
+                raise EngineValidationError(
+                    "cache_salt must be <= 256 UTF-8 bytes",
+                    field="kv.cache_salt",
+                )
+            req.kv.cache_salt = eff_cache_salt
+
     def _fill_disagg(
         self,
         req: pb.request_pb2.Request,
-        dp: DisaggregatedParams,
+        dp: DisaggregatedParams | None,
         *,
+        explicit_phase: int | None,
         explicit_queue_age_us: int | None,
-    ) -> tuple[int | None, tuple[str, int] | None]:
-        req_type = dp.request_type
+        encoded_media_refs: Sequence[object] | None = None,
+        signed_encoder_handoff: pb.disagg_pb2.SignedEncoderHandoff | None = None,
+        disagg_extra: pb.common_pb2.TypedExtension | None = None,
+        prompt_tail_tokens: int | None = None,
+        has_prompt_embeds: bool = False,
+    ) -> tuple[int | None, tuple[str, int] | None, pb.disagg_pb2.KvHandoff | None]:
+        eff_phase = self._default_phase if explicit_phase is None else explicit_phase
+        if eff_phase not in _VALID_REQUEST_PHASES:
+            raise EngineValidationError(
+                f"phase={eff_phase} is not supported",
+                code=pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED,
+                field="phase",
+            )
+        req_type = dp.request_type if dp is not None else None
+        if req_type is None:
+            if eff_phase == int(pb.common_pb2.PHASE_ENCODER_ONLY):
+                req_type = "encoder_only"
+            elif explicit_phase in (
+                int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+                int(pb.common_pb2.PHASE_GENERATION_ONLY),
+            ):
+                raise EngineValidationError(
+                    f"phase={explicit_phase} requires matching disaggregated_params",
+                    field="disagg",
+                )
+        elif explicit_phase is not None:
+            expected_phase = _REQ_TYPE_TO_EXPECTED_PHASE.get(req_type)
+            if expected_phase is not None and explicit_phase != expected_phase:
+                raise EngineValidationError(
+                    f"phase={explicit_phase} conflicts with disaggregated_params.request_type={req_type!r}",
+                    field="phase",
+                )
+
         if req_type is None or req_type == "context_and_generation":
-            return None, None
+            signed_enc = encode_signed_encoder_handoff(
+                dp,
+                encoded_media_refs=encoded_media_refs,
+                signed_encoder_handoff=signed_encoder_handoff,
+            )
+            if signed_enc is not None:
+                req.encoder_handoff.CopyFrom(signed_enc)
+            if disagg_extra is not None:
+                req.disagg.extra.CopyFrom(disagg_extra)
+            return None, None, None
+
         disagg_request_id: int | None = None
         handoff_key: tuple[str, int] | None = None
-        gen_handoff: GenerationRequestHandoff | None = None
+        gen_kv: pb.disagg_pb2.KvHandoff | None = None
 
-        if req_type == "context_only":
-            apply_context_request_disagg(req, dp)
+        if req_type == "encoder_only":
+            apply_encoder_request_disagg(req, dp, disagg_extra=disagg_extra)
+            if req.disagg.HasField("request_id"):
+                disagg_request_id = int(req.disagg.request_id)
+            signed_enc = encode_signed_encoder_handoff(
+                dp,
+                encoded_media_refs=encoded_media_refs,
+                signed_encoder_handoff=signed_encoder_handoff,
+            )
+            if signed_enc is not None:
+                req.encoder_handoff.CopyFrom(signed_enc)
+        elif req_type == "context_only" and dp is not None:
+            apply_context_request_disagg(
+                req,
+                dp,
+                encoded_media_refs=encoded_media_refs,
+                signed_encoder_handoff=signed_encoder_handoff,
+                disagg_extra=disagg_extra,
+            )
             if req.disagg.HasField("request_id"):
                 disagg_request_id = int(req.disagg.request_id)
                 inst_id = self._caps.disagg_instance_id
                 if inst_id:
                     handoff_key = (inst_id, disagg_request_id)
-        elif req_type == "generation_only":
+        elif req_type == "generation_only" and dp is not None:
+            # Forward explicit encoder handoff arguments so CapabilityCache fails closed
+            # (never re-encode dp's own E-P mirrors forwarded from context responses).
+            if signed_encoder_handoff is not None or encoded_media_refs:
+                signed_enc = encode_signed_encoder_handoff(
+                    None,
+                    encoded_media_refs=encoded_media_refs,
+                    signed_encoder_handoff=signed_encoder_handoff,
+                )
+                if signed_enc is not None:
+                    req.encoder_handoff.CopyFrom(signed_enc)
             caps_proto = self._caps.capabilities
             is_benchmark_gen_only = (
                 dp.opaque_state is None
@@ -626,31 +898,60 @@ class RequestMapper:
                         )
                     req.disagg.request_id = rid
                     disagg_request_id = rid
+                if disagg_extra is not None:
+                    req.disagg.extra.CopyFrom(disagg_extra)
             else:
                 max_ho = self._caps.disagg_max_handoff_bytes or None
-                gen_handoff = apply_generation_request_disagg(
+                gen_handoff: GenerationRequestHandoff = apply_generation_request_disagg(
                     req,
                     dp,
                     prompt_tail_omitted_tokens=0,
                     max_handoff_bytes=max_ho,
+                    disagg_extra=disagg_extra,
                 )
+                gen_kv = gen_handoff.kv_handoff
                 disagg_request_id = gen_handoff.disagg_request_id
-                if gen_handoff.kv_handoff.ctx_instance_id:
-                    handoff_key = (gen_handoff.kv_handoff.ctx_instance_id, disagg_request_id)
+                if gen_kv.ctx_instance_id:
+                    handoff_key = (gen_kv.ctx_instance_id, disagg_request_id)
                 if (
-                    gen_handoff.kv_handoff.HasField("expanded_prompt_tokens")
-                    and gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
+                    gen_kv.HasField("expanded_prompt_tokens")
+                    and gen_kv.expanded_prompt_tokens.tokens
                 ):
-                    req.prompt_tokens[:] = [
-                        int(t) for t in gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
-                    ]
+                    req.prompt_tokens[:] = [int(t) for t in gen_kv.expanded_prompt_tokens.tokens]
+                target_tail: int | None = None
+                if prompt_tail_tokens is not None:
+                    if (
+                        isinstance(prompt_tail_tokens, bool)
+                        or not isinstance(prompt_tail_tokens, int)
+                        or prompt_tail_tokens < 0
+                        or prompt_tail_tokens > _UINT32_MAX
+                    ):
+                        raise EngineValidationError(
+                            f"prompt_tail_tokens must be uint32, got {prompt_tail_tokens!r}",
+                            field="disagg.prompt_tail_omitted_tokens",
+                        )
+                    if prompt_tail_tokens > 0 and len(req.prompt_tokens) > prompt_tail_tokens:
+                        target_tail = prompt_tail_tokens
+                else:
+                    min_tail = self._caps.disagg_min_prompt_tail_tokens
+                    if (
+                        min_tail > 0
+                        and len(req.prompt_tokens) > min_tail
+                        and not has_prompt_embeds
+                        and prompt_tail_exclusion_reason(req, gen_kv, tail_len=min_tail) is None
+                    ):
+                        target_tail = min_tail
+                if target_tail is not None:
+                    omitted = len(req.prompt_tokens) - target_tail
+                    req.prompt_tokens[:] = list(req.prompt_tokens[-target_tail:])
+                    req.disagg.prompt_tail_omitted_tokens = omitted
         else:
             raise EngineValidationError(
                 f"Unsupported disaggregated_params.request_type: {req_type!r}",
                 field="disagg",
             )
 
-        if explicit_queue_age_us is None and dp.orig_elapsed_s is not None:
+        if explicit_queue_age_us is None and dp is not None and dp.orig_elapsed_s is not None:
             raw_elapsed = dp.orig_elapsed_s
             if (
                 isinstance(raw_elapsed, bool)
@@ -672,7 +973,7 @@ class RequestMapper:
                 age_us = max(0, min(_UINT64_MAX, int(round(float(raw_elapsed) * 1_000_000))))
                 req.queue_age_us = age_us
 
-        return disagg_request_id, handoff_key
+        return disagg_request_id, handoff_key, gen_kv
 
     def _fill_sampling(
         self,
@@ -702,50 +1003,74 @@ class RequestMapper:
 
         use_beam = bool(getattr(sp, "use_beam_search", False))
         bwa_raw = getattr(sp, "beam_width_array", None)
-        if use_beam or bwa_raw:
-            raise EngineValidationError(
-                "beam search is not supported on this engine gRPC client",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field="sampling.use_beam_search" if use_beam else "sampling.beam_width_array",
-            )
-
         provided = getattr(sp, "_request_provided_fields", None)
-        for beam_attr in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
-            beam_val = getattr(sp, beam_attr, None)
-            if beam_val is not None and (provided is None or beam_attr in provided):
-                raise EngineValidationError(
-                    f"sampling.{beam_attr} is a beam-search parameter and is not supported on this engine gRPC client",
-                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                    field=f"sampling.{beam_attr}",
-                )
 
         n_raw = getattr(sp, "n", 1)
-        if n_raw is None:
-            n = 1
-        else:
-            if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
-                raise EngineValidationError(
-                    f"n must be an integer >= 1, got {n_raw!r}",
-                    field="sampling.num_sequences",
-                )
-            n = int(n_raw)
+        n = (
+            1
+            if n_raw is None
+            else _require_positive_int(n_raw, name="n", field="sampling.num_sequences")
+        )
         best_of_raw = getattr(sp, "best_of", None)
-        if best_of_raw is None:
-            best_of = n
-        else:
-            if isinstance(best_of_raw, bool) or not isinstance(best_of_raw, int) or best_of_raw < 1:
-                raise EngineValidationError(
-                    f"best_of must be an integer >= 1, got {best_of_raw!r}",
-                    field="sampling.num_sequences",
-                )
-            best_of = int(best_of_raw)
+        best_of = (
+            n
+            if best_of_raw is None
+            else _require_positive_int(best_of_raw, name="best_of", field="sampling.num_sequences")
+        )
         if best_of < n:
             raise EngineValidationError(
                 f"best_of ({best_of}) must be >= n ({n})",
                 field="sampling.num_sequences",
             )
-        proto.num_sequences = best_of
-        proto.beam_width = 1
+
+        bwa_vals: list[int] = []
+        if bwa_raw:
+            bwa_vals = [
+                _require_positive_int(
+                    item,
+                    name="sampling.beam_width_array entry",
+                    field="sampling.beam_width_array",
+                )
+                for item in bwa_raw
+            ]
+            proto.beam_width_array.extend(bwa_vals)
+
+        nrb_raw = getattr(sp, "num_return_beams", None)
+        if use_beam:
+            proto.use_beam_search = True
+            proto.num_sequences = 1
+            proto.beam_width = max(best_of, max(bwa_vals, default=1))
+            nrb_target = n if (nrb_raw is None and n != best_of) else nrb_raw
+        else:
+            proto.num_sequences = best_of
+            bw_raw = getattr(sp, "beam_width", 1)
+            bw_val = (
+                1
+                if bw_raw is None
+                else _require_positive_int(bw_raw, name="beam_width", field="sampling.beam_width")
+            )
+            proto.beam_width = max(bw_val, max(bwa_vals, default=1)) if bwa_vals else bw_val
+            nrb_target = nrb_raw
+        if nrb_target is not None:
+            proto.num_return_beams = _require_positive_int(
+                nrb_target, name="num_return_beams", field="sampling.num_return_beams"
+            )
+
+        early_stop_val = getattr(sp, "early_stopping", None)
+        if early_stop_val is not None and (provided is None or "early_stopping" in provided):
+            if not isinstance(early_stop_val, int):
+                raise EngineValidationError(
+                    f"sampling.early_stopping must be an int or bool, got {early_stop_val!r}",
+                    field="sampling.early_stopping",
+                )
+            es_int = int(early_stop_val)
+            if es_int < _INT32_MIN or es_int > _INT32_MAX:
+                raise EngineValidationError(
+                    f"sampling.early_stopping must be in [{_INT32_MIN}, {_INT32_MAX}], "
+                    f"got {early_stop_val!r}",
+                    field="sampling.early_stopping",
+                )
+            proto.early_stopping = es_int
 
         sc = (
             self._caps.capabilities.sampling
@@ -783,6 +1108,8 @@ class RequestMapper:
             "repetition_penalty",
             "presence_penalty",
             "frequency_penalty",
+            "length_penalty",
+            "beam_search_diversity_rate",
         ):
             if _should_send(attr):
                 val = getattr(sp, attr)

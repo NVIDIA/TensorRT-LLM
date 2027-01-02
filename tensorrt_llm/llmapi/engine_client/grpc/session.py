@@ -823,6 +823,16 @@ class SessionClient:
             request.handle = h
 
         self._record_used_handle(h)
+        if (
+            self._frame_sink is None
+            and req_copy.HasField("sampling")
+            and (
+                req_copy.sampling.use_beam_search
+                or int(req_copy.sampling.beam_width) > 1
+                or bool(req_copy.sampling.beam_width_array)
+            )
+        ):
+            self._decoder.register_beam_handle(h)
         stream = RequestStream(self, h, int(req_copy.phase), max_queued_rows=self._max_queued_rows)
         self._inflight[h] = stream
         self._pending_submits.append((req_copy, stream))

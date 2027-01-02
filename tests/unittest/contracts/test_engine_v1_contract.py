@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the frozen trtllm.engine.v1 (v1.4) contract and columnar wire_codec."""
+"""CPU unit tests for the frozen trtllm.engine.v1 (v1.5) contract and columnar wire_codec."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from google.protobuf import descriptor as pb_descriptor
 from google.protobuf import descriptor_pb2
 from google.protobuf.message import Message as ProtoMessage
 
@@ -50,9 +51,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 4}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 5}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 4
+    assert pb.PROTOCOL_MINOR == 5
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()
@@ -78,6 +79,287 @@ def test_v1_4_whisper_suppression_and_runtime_metadata() -> None:
     metadata = control_service.methods_by_name["GetRuntimeMetadata"]
     assert metadata.input_type == pb.control_pb2.GetRuntimeMetadataRequest.DESCRIPTOR
     assert metadata.output_type == pb.control_pb2.GetRuntimeMetadataResponse.DESCRIPTOR
+
+
+def _assert_reserved_numbers(desc: pb_descriptor.Descriptor, numbers: Sequence[int]) -> None:
+    proto = descriptor_pb2.DescriptorProto()
+    desc.CopyToProto(proto)
+    for num in numbers:
+        assert num not in desc.fields_by_number
+        assert any(r.start <= num < r.end for r in proto.reserved_range), (
+            f"{desc.full_name} missing reserved number {num}"
+        )
+
+
+def test_v1_5_disagg_extra_slots_and_reserved_ranges() -> None:
+    extra_targets = (
+        pb.request_pb2.DisaggParams,
+        pb.disagg_pb2.KvHandoff,
+        pb.output_pb2.RequestTiming,
+        pb.capabilities_pb2.DisaggCapabilities,
+        pb.control_pb2.DisaggLoadInfo,
+        pb.stats_pb2.DisServingRequestStats,
+    )
+    typed_ext_desc = pb.common_pb2.TypedExtension.DESCRIPTOR
+    for msg_cls in extra_targets:
+        desc = msg_cls.DESCRIPTOR
+        extra_field = desc.fields_by_name["extra"]
+        assert extra_field.number == 99
+        assert extra_field.message_type is typed_ext_desc
+        _assert_reserved_numbers(desc, range(90, 99))
+
+        ext = pb.common_pb2.TypedExtension(
+            ext_namespace="disagg.experimental",
+            entries=[
+                pb.common_pb2.ExtensionEntry(
+                    key="trace_tag",
+                    value=pb.common_pb2.TypedValue(string_value="v15-check"),
+                ),
+                pb.common_pb2.ExtensionEntry(
+                    key="priority_hint",
+                    value=pb.common_pb2.TypedValue(i64_value=7),
+                ),
+            ],
+        )
+        msg = msg_cls(extra=ext)
+        parsed = msg_cls()
+        parsed.ParseFromString(msg.SerializeToString())
+        assert parsed.HasField("extra")
+        assert parsed.extra.ext_namespace == "disagg.experimental"
+        assert [e.key for e in parsed.extra.entries] == ["trace_tag", "priority_hint"]
+        assert parsed.extra.entries[0].value.string_value == "v15-check"
+        assert parsed.extra.entries[1].value.i64_value == 7
+
+    # KvHandoff.extra preserves raw SignedHandoff bytes and HMAC-SHA256 verification.
+    kh = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=0x10000000001,
+        ctx_instance_id="ctx-v15",
+        transfer_backend="nixl",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        extra=pb.common_pb2.TypedExtension(
+            ext_namespace="disagg.handoff",
+            entries=[
+                pb.common_pb2.ExtensionEntry(
+                    key="epoch",
+                    value=pb.common_pb2.TypedValue(i64_value=42),
+                )
+            ],
+        ),
+    )
+    signed = wc.sign_handoff(kh, key=b"shared-key", key_id="k-v15")
+    roundtrip = wc.verify_and_unpack_handoff(
+        signed, keys={"k-v15": b"shared-key"}, require_signature=True
+    )
+    assert roundtrip.extra.ext_namespace == "disagg.handoff"
+    assert roundtrip.extra.entries[0].value.i64_value == 42
+
+
+def test_v1_5_prompt_tail_encoder_disagg_and_prompt_embeds() -> None:
+    # Phase & FinishReason encoder disagg values unlocked.
+    assert pb.common_pb2.PHASE_ENCODER_ONLY == 3
+    assert pb.common_pb2.FINISH_REASON_ENCODER_DONE == 8
+
+    # DisaggCapabilities: min_prompt_tail_tokens=27, prompt_embeds_handoff=28, encoder bits 40..44.
+    dcap_desc = pb.capabilities_pb2.DisaggCapabilities.DESCRIPTOR
+    assert dcap_desc.fields_by_name["min_prompt_tail_tokens"].number == 27
+    assert dcap_desc.fields_by_name["min_prompt_tail_tokens"].default_value == 0
+    assert dcap_desc.fields_by_name["prompt_embeds_handoff"].number == 28
+    assert dcap_desc.fields_by_name["prompt_embeds_handoff"].default_value is False
+    for name, num in (
+        ("encoder_only", 40),
+        ("encoder_handoff_consumer", 41),
+        ("encoder_external_tensor_handles", 42),
+        ("encoder_encoded_media_ref", 43),
+        ("mrope_handoff", 44),
+    ):
+        assert dcap_desc.fields_by_name[name].number == num
+        assert dcap_desc.fields_by_name[name].default_value is False
+    _assert_reserved_numbers(dcap_desc, list(range(30, 40)) + list(range(45, 50)))
+
+    # ModelCapabilities.prompt_embeds = 18.
+    mcap_desc = pb.capabilities_pb2.ModelCapabilities.DESCRIPTOR
+    assert mcap_desc.fields_by_name["prompt_embeds"].number == 18
+    assert mcap_desc.fields_by_name["prompt_embeds"].default_value is False
+
+    # Top-level Request.encoder_handoff = 74 (SignedEncoderHandoff) + reserved 75..79.
+    req_desc = pb.request_pb2.Request.DESCRIPTOR
+    assert req_desc.fields_by_name["encoder_handoff"].number == 74
+    assert req_desc.fields_by_name["encoder_handoff"].message_type is (
+        pb.disagg_pb2.SignedEncoderHandoff.DESCRIPTOR
+    )
+    _assert_reserved_numbers(req_desc, list(range(75, 80)))
+
+    # DisaggParams keeps reserved 10..19 and 20..29 (encoder handoff is top-level on Request).
+    dp_desc = pb.request_pb2.DisaggParams.DESCRIPTOR
+    assert "encoder_handoff" not in dp_desc.fields_by_name
+    assert "encoded_media_refs" not in dp_desc.fields_by_name
+    _assert_reserved_numbers(dp_desc, list(range(10, 20)) + list(range(20, 30)))
+
+    # KvHandoff prompt_embeds_identity=23, encoder=40 + reserved 30..39, 41..49.
+    kh_desc = pb.disagg_pb2.KvHandoff.DESCRIPTOR
+    assert kh_desc.fields_by_name["prompt_embeds_identity"].number == 23
+    assert kh_desc.fields_by_name["encoder"].number == 40
+    _assert_reserved_numbers(kh_desc, list(range(30, 40)) + list(range(41, 50)))
+
+    # RowExtra.encoder_handoff = 11 (SignedEncoderHandoff).
+    re_desc = pb.output_pb2.RowExtra.DESCRIPTOR
+    assert re_desc.fields_by_name["encoder_handoff"].number == 11
+    assert re_desc.fields_by_name["encoder_handoff"].message_type is (
+        pb.disagg_pb2.SignedEncoderHandoff.DESCRIPTOR
+    )
+
+    # Dual-track SignedEncoderHandoff roundtrip (ExternalTensorHandle + EncodedMediaRef + HMAC).
+    enc_ho = pb.disagg_pb2.EncoderHandoff(
+        embedding_handles=[
+            pb.common_pb2.ExternalTensorHandle(
+                dtype=pb.common_pb2.DTYPE_BF16,
+                shape=[16, 4096],
+                strides=[4096, 1],
+                byte_size=16 * 4096 * 2,
+                nixl=pb.common_pb2.NixlTensorHandle(
+                    agent_name="enc-0",
+                    endpoint="10.0.0.1:9009",
+                    xfer_descriptor=b"meta",
+                    lease_id="lease-1",
+                ),
+            )
+        ],
+        multimodal_hashes=[b"\x01" * 32],
+        multimodal_input_layout='{"prompt_token_ids":[1,2]}',
+        encoded_media_refs=[pb.disagg_pb2.EncodedMediaRef(opaque_state=b"enc-opaque-1")],
+    )
+    signed_enc = wc.sign_encoder_handoff(enc_ho, key=b"enc-secret", key_id="k-enc")
+    assert signed_enc.key_id == "k-enc"
+    assert len(signed_enc.mac) == 32
+    unpacked_enc = wc.verify_and_unpack_encoder_handoff(
+        signed_enc, keys={"k-enc": b"enc-secret"}, require_signature=True
+    )
+    assert unpacked_enc.embedding_handles[0].WhichOneof("transport") == "nixl"
+    assert unpacked_enc.encoded_media_refs[0].opaque_state == b"enc-opaque-1"
+
+    # Tampered MAC and cross-domain replay (SignedHandoff <-> SignedEncoderHandoff) fail closed.
+    tampered = pb.disagg_pb2.SignedEncoderHandoff(
+        handoff_bytes=signed_enc.handoff_bytes,
+        mac=bytes([signed_enc.mac[0] ^ 0xFF]) + signed_enc.mac[1:],
+        key_id=signed_enc.key_id,
+    )
+    with pytest.raises(ValueError, match="HMAC verification failed"):
+        wc.verify_and_unpack_encoder_handoff(
+            tampered, keys={"k-enc": b"enc-secret"}, require_signature=True
+        )
+    replayed_as_kv = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=signed_enc.handoff_bytes,
+        mac=signed_enc.mac,
+        key_id=signed_enc.key_id,
+    )
+    with pytest.raises(ValueError, match="HMAC verification failed"):
+        wc.verify_and_unpack_handoff(
+            replayed_as_kv, keys={"k-enc": b"enc-secret"}, require_signature=True
+        )
+    with pytest.raises(ValueError, match="Empty HMAC key"):
+        wc.verify_and_unpack_encoder_handoff(
+            signed_enc, keys={"k-enc": b""}, require_signature=True
+        )
+    unsigned_enc = wc.sign_encoder_handoff(enc_ho)
+    assert unsigned_enc.mac == b"" and unsigned_enc.key_id == ""
+    assert (
+        wc.verify_and_unpack_encoder_handoff(unsigned_enc).encoded_media_refs[0].opaque_state
+        == b"enc-opaque-1"
+    )
+
+    # Top-level Request.encoder_handoff works on both PHASE_AGGREGATED (E -> PD) without
+    # Request.disagg and PHASE_CONTEXT_ONLY (E -> P -> D).
+    req = pb.request_pb2.Request(
+        handle=7,
+        prompt_tokens=[1, 2, 3],
+        phase=pb.common_pb2.PHASE_AGGREGATED,
+        encoder_handoff=signed_enc,
+        prompt_embeds=pb.request_pb2.PromptEmbedsInput(
+            embeds=pb.common_pb2.TensorRef(
+                dtype=pb.common_pb2.DTYPE_F16,
+                shape=[2, 4],
+                inline_bytes=b"\x00" * 16,
+            ),
+            positions=[0, 2],
+            hidden_size=4,
+            dtype=pb.common_pb2.DTYPE_F16,
+            row_digests=b"\xab" * 64,
+            digest="deadbeef" * 8,
+            identity_version=1,
+            prefillable=True,
+        ),
+    )
+    req_rt = pb.request_pb2.Request()
+    req_rt.ParseFromString(req.SerializeToString())
+    assert not req_rt.HasField("disagg")
+    assert req_rt.HasField("encoder_handoff")
+    enc_rt = wc.verify_and_unpack_encoder_handoff(
+        req_rt.encoder_handoff, keys={"k-enc": b"enc-secret"}, require_signature=True
+    )
+    assert enc_rt.embedding_handles[0].WhichOneof("transport") == "nixl"
+    assert enc_rt.encoded_media_refs[0].opaque_state == b"enc-opaque-1"
+    assert req_rt.prompt_embeds.WhichOneof("tensor") == "embeds"
+    assert list(req_rt.prompt_embeds.positions) == [0, 2]
+    assert req_rt.prompt_embeds.prefillable is True
+
+    # KvHandoff.prompt_embeds_identity (identity_only form) roundtrip.
+    kh = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=99,
+        prompt_embeds_identity=pb.disagg_pb2.PromptEmbedsIdentity(
+            positions=[0, 2],
+            hidden_size=4,
+            dtype=pb.common_pb2.DTYPE_BF16,
+            row_digests=b"\xcd" * 64,
+            digest="01234567" * 8,
+            identity_version=1,
+            derived_cache_salt="prompt_embeds.v1:abc",
+        ),
+    )
+    kh_rt = pb.disagg_pb2.KvHandoff()
+    kh_rt.ParseFromString(kh.SerializeToString())
+    assert kh_rt.HasField("prompt_embeds_identity")
+    assert list(kh_rt.prompt_embeds_identity.positions) == [0, 2]
+    assert kh_rt.prompt_embeds_identity.derived_cache_salt == "prompt_embeds.v1:abc"
+
+
+def test_v1_5_top_logprob_rank_presence_and_cross_minor_compat() -> None:
+    top_desc = pb.disagg_pb2.TopLogprob.DESCRIPTOR
+    rank_field = top_desc.fields_by_name["rank"]
+    assert rank_field.number == 3
+    assert rank_field.has_presence
+
+    # Distinguish unset (None), explicit 0, and non-contiguous 1-based ranks.
+    t_none = pb.disagg_pb2.TopLogprob(token_id=10, logprob=-0.5)
+    t_zero = pb.disagg_pb2.TopLogprob(token_id=11, logprob=-1.0, rank=0)
+    t_gap = pb.disagg_pb2.TopLogprob(token_id=12, logprob=-2.5, rank=7)
+    ftl = pb.disagg_pb2.FirstTokenLogprob(
+        token_id=10, logprob=-0.5, rank=1, topk=[t_none, t_zero, t_gap]
+    )
+    parsed = pb.disagg_pb2.FirstTokenLogprob()
+    parsed.ParseFromString(ftl.SerializeToString())
+    assert not parsed.topk[0].HasField("rank")
+    assert parsed.topk[1].HasField("rank") and parsed.topk[1].rank == 0
+    assert parsed.topk[2].HasField("rank") and parsed.topk[2].rank == 7
+
+    # Cross-minor wire compatibility: legacy v1.4 payload without v1.5 fields decodes cleanly
+    # with zero/absent defaults.
+    legacy_kh = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=123,
+        ctx_instance_id="legacy-v14",
+        transfer_backend="ucx",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+    )
+    legacy_rt = pb.disagg_pb2.KvHandoff()
+    legacy_rt.ParseFromString(legacy_kh.SerializeToString())
+    assert not legacy_rt.HasField("prompt_embeds_identity")
+    assert not legacy_rt.HasField("encoder")
+    assert not legacy_rt.HasField("extra")
+    legacy_caps = pb.capabilities_pb2.DisaggCapabilities()
+    legacy_caps.ParseFromString(b"")
+    assert legacy_caps.min_prompt_tail_tokens == 0
+    assert legacy_caps.prompt_embeds_handoff is False
+    assert legacy_caps.encoder_only is False
+    assert not legacy_caps.HasField("extra")
 
 
 def test_v1_2_request_fields() -> None:
@@ -3132,7 +3414,9 @@ def test_v1_3_multimodal_fields_are_additive() -> None:
     assert kinds["MODEL_INPUT_VALUE_KIND_EXTERNAL_TENSOR"].number == 11
     layout = mm.fields_by_name["multimodal_input_layout"]
     assert layout.type == layout.TYPE_STRING and layout.has_presence
-    assert not set(req.DisaggParams.DESCRIPTOR.fields_by_number).intersection(range(10, 30))
+    assert not set(req.DisaggParams.DESCRIPTOR.fields_by_number).intersection(
+        set(range(10, 20)) | set(range(22, 30))
+    )
     for name, index in {
         "cuda_ipc": 10,
         "shm_or_blob": 11,
@@ -3208,3 +3492,186 @@ def test_multimodal_contract_parses_legacy_and_current_payloads() -> None:
         mrope_position_deltas_handle=nixl,
     )
     assert pb.output_pb2.RowExtra.FromString(extra.SerializeToString()) == extra
+
+
+def _live_file_descriptor_protos() -> dict[str, descriptor_pb2.FileDescriptorProto]:
+    mods = (
+        pb.capabilities_pb2,
+        pb.common_pb2,
+        pb.control_pb2,
+        pb.disagg_pb2,
+        pb.output_pb2,
+        pb.request_pb2,
+        pb.session_pb2,
+        pb.stats_pb2,
+    )
+    out: dict[str, descriptor_pb2.FileDescriptorProto] = {}
+    for mod in mods:
+        fd_proto = descriptor_pb2.FileDescriptorProto()
+        mod.DESCRIPTOR.CopyToProto(fd_proto)
+        out[str(fd_proto.name)] = fd_proto
+    return out
+
+
+def test_disagg_surface_golden_matches_proto_descriptors() -> None:
+    gen = _load_contract_generator()
+    golden_path = _PROTO_ROOT / "engine" / "v1" / "disagg_surface_golden.json"
+    diff = gen.diff_disagg_surface_golden(golden_path, _live_file_descriptor_protos())
+    if diff is not None:
+        pytest.fail(
+            "Disaggregated contract surface drifted from contracts/engine/v1/disagg_surface_golden.json.\n"
+            "Regenerate with: python3 scripts/generate_contract_protos.py --update-disagg-surface\n"
+            f"{diff}"
+        )
+
+
+def test_disagg_surface_golden_allowlist_sensitivity_and_isolation() -> None:
+    gen = _load_contract_generator()
+    base_fds = _live_file_descriptor_protos()
+    baseline = gen.render_disagg_surface_json(base_fds)
+
+    def _clone_fds() -> dict[str, descriptor_pb2.FileDescriptorProto]:
+        cloned: dict[str, descriptor_pb2.FileDescriptorProto] = {}
+        for name, fd in base_fds.items():
+            copy = descriptor_pb2.FileDescriptorProto()
+            copy.CopyFrom(fd)
+            cloned[name] = copy
+        return cloned
+
+    def _add_optional_field(
+        fds: dict[str, descriptor_pb2.FileDescriptorProto],
+        proto_file: str,
+        msg_name: str,
+        field_name: str,
+        number: int,
+        field_type: int,
+    ) -> None:
+        msg = next(m for m in fds[proto_file].message_type if m.name == msg_name)
+        msg.field.add(
+            name=field_name,
+            number=number,
+            label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
+            type=field_type,
+        )
+
+    # Positive control 1: mutating DisaggParams triggers disagg surface drift.
+    fds_dp = _clone_fds()
+    _add_optional_field(
+        fds_dp,
+        "engine/v1/request.proto",
+        "DisaggParams",
+        "synthetic_disagg_field",
+        89,
+        descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
+    )
+    assert gen.render_disagg_surface_json(fds_dp) != baseline
+
+    # Positive control 2: mutating disagg.proto (all_symbols) triggers drift.
+    fds_kh = _clone_fds()
+    _add_optional_field(
+        fds_kh,
+        "engine/v1/disagg.proto",
+        "KvHandoff",
+        "synthetic_handoff_field",
+        89,
+        descriptor_pb2.FieldDescriptorProto.TYPE_UINT32,
+    )
+    assert gen.render_disagg_surface_json(fds_kh) != baseline
+
+    # Positive control 3: mutating RequestTiming disagg field triggers drift.
+    fds_rt = _clone_fds()
+    rt_msg = next(
+        m for m in fds_rt["engine/v1/output.proto"].message_type if m.name == "RequestTiming"
+    )
+    kv_bytes = next(f for f in rt_msg.field if f.name == "kv_transfer_bytes")
+    kv_bytes.type = descriptor_pb2.FieldDescriptorProto.TYPE_INT64
+    assert gen.render_disagg_surface_json(fds_rt) != baseline
+
+    # Positive control 4: mutating map<K, V> synthetic Entry nested_type triggers drift.
+    fds_map = _clone_fds()
+    props_msg = next(
+        m
+        for m in fds_map["engine/v1/common.proto"].message_type
+        if m.name == "ModelInputProperties"
+    )
+    entry_msg = next(nt for nt in props_msg.nested_type if nt.name == "ValuesEntry")
+    val_field = next(f for f in entry_msg.field if f.name == "value")
+    val_field.type = descriptor_pb2.FieldDescriptorProto.TYPE_STRING
+    val_field.type_name = ""
+    assert gen.render_disagg_surface_json(fds_map) != baseline
+
+    # Positive control 5: adding a nested enum or service in disagg.proto triggers drift.
+    fds_nested = _clone_fds()
+    kh_n = next(
+        m for m in fds_nested["engine/v1/disagg.proto"].message_type if m.name == "KvHandoff"
+    )
+    ne = kh_n.enum_type.add(name="SyntheticNestedEnum")
+    ne.value.add(name="SYNTHETIC_NESTED_ENUM_UNSPECIFIED", number=0)
+    assert gen.render_disagg_surface_json(fds_nested) != baseline
+
+    fds_svc = _clone_fds()
+    svc = fds_svc["engine/v1/disagg.proto"].service.add(name="SyntheticDisaggService")
+    svc.method.add(
+        name="Ping",
+        input_type=".trtllm.engine.v1.HandoffKey",
+        output_type=".trtllm.engine.v1.HandoffKey",
+    )
+    assert gen.render_disagg_surface_json(fds_svc) != baseline
+
+    # Positive control 6: mutating disagg ErrorCode value triggers drift.
+    fds_err = _clone_fds()
+    err_enum = next(e for e in fds_err["engine/v1/common.proto"].enum_type if e.name == "ErrorCode")
+    ho_invalid = next(v for v in err_enum.value if v.name == "ERROR_CODE_HANDOFF_INVALID")
+    ho_invalid.number = 149
+    assert gen.render_disagg_surface_json(fds_err) != baseline
+
+    # Negative control: adding non-disagg fields to Request and RequestTiming leaves the
+    # disagg surface golden completely untouched.
+    fds_non = _clone_fds()
+    _add_optional_field(
+        fds_non,
+        "engine/v1/request.proto",
+        "Request",
+        "synthetic_general_option",
+        88,
+        descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
+    )
+    _add_optional_field(
+        fds_non,
+        "engine/v1/output.proto",
+        "RequestTiming",
+        "synthetic_non_disagg_timing_us",
+        15,
+        descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+    )
+    assert gen.render_disagg_surface_json(fds_non) == baseline
+
+
+def test_disagg_surface_cli_flags_and_conflict_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = _load_contract_generator()
+    live_fds = _live_file_descriptor_protos()
+    monkeypatch.setattr(gen, "_compile_file_descriptor_protos", lambda *a, **kw: live_fds)
+
+    # Conflicting check + update flag combinations fail closed with exit code 2.
+    assert gen.main(["--check-disagg-surface", "--update-disagg-surface"]) == 2
+    assert gen.main(["--check", "--update-disagg-surface"]) == 2
+    assert gen.main(["--check-disagg-surface", "--update-manifest"]) == 2
+
+    # Combined --check --check-disagg-surface verifies both manifest and golden without short-circuit.
+    assert gen.main(["--check", "--check-disagg-surface"]) == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(gen, "diff_disagg_surface_golden", lambda *a, **kw: "synthetic drift")
+        assert gen.main(["--check", "--check-disagg-surface"]) == 1
+
+    # Isolated proto_root exercises --update-disagg-surface and --check-disagg-surface drift detection.
+    proto_dir = tmp_path / "engine" / "v1"
+    proto_dir.mkdir(parents=True)
+    golden = proto_dir / "disagg_surface_golden.json"
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 1
+    assert gen.main(["--proto-root", str(tmp_path), "--update-disagg-surface"]) == 0
+    assert golden.is_file()
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 0
+    golden.write_text("{}\n", encoding="utf-8")
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 1

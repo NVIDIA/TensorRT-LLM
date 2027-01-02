@@ -31,7 +31,7 @@ from tensorrt_llm.serve.openai_protocol import PromptTokensDetails, UsageInfo
 pytestmark = pytest.mark.cpu_only
 _KEY = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 _DRAFT_12B = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
-_UNK_99 = b"\x9a\x06\x04fwd1"
+_UNK_FWD = b"\xba\x0c\x04fwd1"
 _SIGNED_MAC = "8c5a66182ae6b6b7173cf9410263ffc1805f9e548b18b76862cdf7bd4f984b22"
 
 
@@ -86,7 +86,7 @@ def _signed(
         kv.ctx_dp_rank = dp_rank
     if tail is not None:
         kv.remote_tail_start = tail
-    kv_b = kv.SerializeToString() + (_UNK_99 if unk_kv else b"")
+    kv_b = kv.SerializeToString() + (_UNK_FWD if unk_kv else b"")
     kid = key_id_override if key_id_override is not None else ("k2026-01" if key else "")
     kid_b = kid.encode("utf-8")
     if mac_override is not None:
@@ -99,13 +99,13 @@ def _signed(
     else:
         mac = b""
     sh = disagg_pb2.SignedHandoff(handoff_bytes=kv_b, mac=mac, key_id=kid)
-    return sh.SerializeToString() + (_UNK_99 if unk_out else b""), kv
+    return sh.SerializeToString() + (_UNK_FWD if unk_out else b""), kv
 
 
 def test_magic_envelope_and_raw_zmq_rejection() -> None:
     assert all(hasattr(h, name) for name in h.__all__)
     assert h.SIGNED_HANDOFF_OPAQUE_MAGIC == b"\x00TRTLLM_SH1\x00"
-    non_canon = b"\x1a\x02k1\x0a\x03abc" + _UNK_99
+    non_canon = b"\x1a\x02k1\x0a\x03abc" + _UNK_FWD
     wrapped = h.wrap_signed_handoff_as_opaque_state(non_canon)
     assert wrapped == h.SIGNED_HANDOFF_OPAQUE_MAGIC + non_canon
     b64 = base64.b64encode(wrapped).decode("utf-8")
@@ -162,11 +162,14 @@ def test_context_request_validation_edges() -> None:
     assert exc.value.field == "disagg.request_id"
     req_n2 = _req()
     req_n2.sampling.num_sequences = 2
+    with pytest.raises(EngineValidationError) as exc:
+        h.apply_context_request_disagg(req_n2, c_only)
+    assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
     mm_dp = dataclasses.replace(c_only, multimodal_embedding_handles=[{"a": 1}])
-    for bad_r, bad_dp in ((req_n2, c_only), (_req(), mm_dp)):
-        with pytest.raises(EngineValidationError) as exc:
-            h.apply_context_request_disagg(bad_r, bad_dp)
-        assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    with pytest.raises(EngineValidationError) as mm_exc:
+        h.apply_context_request_disagg(_req(), mm_dp)
+    assert mm_exc.value.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert mm_exc.value.field == "encoder_handoff"
 
 
 def test_context_response_context_done_and_rich_payload() -> None:
@@ -297,8 +300,8 @@ def test_generation_request_roundtrip_and_mirror_conflicts() -> None:
     kv_v = wire_codec.verify_and_unpack_handoff(
         d_req.disagg.handoff, keys={"k2026-01": _KEY}, require_signature=True
     )
-    assert kv_v.engine_state == _DRAFT_12B and _UNK_99 in d_req.disagg.handoff.handoff_bytes
-    assert _UNK_99 in d_req.disagg.handoff.SerializeToString()
+    assert kv_v.engine_state == _DRAFT_12B and _UNK_FWD in d_req.disagg.handoff.handoff_bytes
+    assert _UNK_FWD in d_req.disagg.handoff.SerializeToString()
     gf = DisaggScheduleStyle.GENERATION_FIRST
     bad_cases: tuple[tuple[str, DisaggregatedParams], ...] = (
         ("disagg.request_id", dataclasses.replace(d_dp, disagg_request_id=999)),

@@ -144,6 +144,11 @@ message DisaggLoadInfo {
   uint64 failed_handoffs = 11;
   // Cumulative firings of the host's gen_max_wait_ms watchdog.
   uint64 gen_watchdog_fired = 12;
+
+  // Disaggregated serving load diagnostics (observation direction; ext_namespace = "disagg.*").
+  // Unknown observation keys are ignored or passed through safely.
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }
 
 // Typed load snapshot of the host and engine.

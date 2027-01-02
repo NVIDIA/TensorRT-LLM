@@ -92,6 +92,8 @@ from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
     ContextTerminalCase,
     build_generation_first_server_info_params,
     decode_context_response,
+    decode_encoder_response,
+    opaque_state_has_prompt_embeds_identity,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
     RequestMapper,
@@ -1570,7 +1572,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 raise EngineStartupError("Engine session closed during tokenizer verification")
             if self._server_role is not None:
                 validate_server_role(self._capabilities, self._server_role)
-            elif self._capabilities.supports_disagg:
+            elif (
+                self._capabilities.supports_disagg
+                or self._capabilities.supports_encoder_only
+                or self._capabilities.supports_encoder_handoff_consumer
+            ):
                 validate_disagg_integrity(self._capabilities)
             self._snapshot_verified_caps()
         except BaseException:
@@ -1654,11 +1660,17 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         return_perf_metrics_default = self._return_perf_metrics_default()
         caps = self._caps_proto()
         extra_eos = list(caps.model.eos_token_ids) if caps.HasField("model") else []
+        default_phase = (
+            int(pb.common_pb2.PHASE_ENCODER_ONLY)
+            if self._server_role in ("encoder", "encoder_only", "mm_encoder")
+            else int(pb.common_pb2.PHASE_AGGREGATED)
+        )
         self._mapper = RequestMapper(
             self._capabilities,
             tokenizer=self._tokenizer,
             extra_eos_token_ids=extra_eos,
             return_perf_metrics_default=return_perf_metrics_default,
+            default_phase=default_phase,
         )
 
     async def _wait_until_ready(self) -> None:
@@ -2605,15 +2617,20 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         n_val = int(n_raw) if n_raw is not None else 1
         best_of_raw = getattr(sp, "best_of", None)
         best_of = int(best_of_raw) if best_of_raw is not None else n_val
+        bwa = getattr(sp, "beam_width_array", None)
+        beam_w = int(getattr(sp, "beam_width", 1) or 1)
+        max_seq = max(best_of, beam_w, max((int(w) for w in bwa), default=1) if bwa else 1)
         seq = int(row.seq)
-        if seq < 0 or seq >= best_of:
+        if seq < 0 or seq >= max_seq:
             raise EngineProtocolError(
-                f"Response row seq={seq} out of range [0, {best_of}) for request {row.handle}"
+                f"Response row seq={seq} out of range [0, {max_seq}) for request {row.handle}"
             )
-        if (
-            not getattr(sp, "use_beam_search", False)
-            and int(row.replace_from) != wire_codec.NO_REPLACE_FROM
-        ):
+        is_beam = (
+            bool(getattr(sp, "use_beam_search", False))
+            or bool(bwa)
+            or (int(getattr(sp, "beam_width", 1) or 1) > 1)
+        )
+        if not is_beam and int(row.replace_from) != wire_codec.NO_REPLACE_FROM:
             raise EngineProtocolError(
                 f"Unexpected replace_from={row.replace_from} on non-beam request {row.handle}"
             )
@@ -2701,17 +2718,55 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return remapped
         return row
 
+    def _negotiated_protocol_minor(self) -> int | None:
+        session = self._session
+        state = session.state if session is not None else None
+        return int(state.version_minor) if state is not None else None
+
+    _ROW_EXTRA_SENSITIVE_FIELDS: tuple[str, ...] = (
+        "handoff",
+        "encoder_handoff",
+        "mm_embedding_handles",
+        "has_empty_mm_embedding_handles",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
+    )
+
     @staticmethod
-    def _strip_row_extra_handoff(
-        row: wire_codec.FrameRow, parsed_extra: pb.output_pb2.RowExtra | None
+    def _has_legacy_row_extra_handles(parsed_extra: pb.output_pb2.RowExtra | None) -> bool:
+        if parsed_extra is None:
+            return False
+        return bool(
+            parsed_extra.mm_embedding_handles
+            or parsed_extra.has_empty_mm_embedding_handles
+            or parsed_extra.HasField("mrope_position_ids_handle")
+            or parsed_extra.HasField("mrope_position_deltas_handle")
+        )
+
+    @classmethod
+    def _strip_row_extra_fields(
+        cls,
+        row: wire_codec.FrameRow,
+        parsed_extra: pb.output_pb2.RowExtra | None,
+        *,
+        override_finish: int | None = None,
     ) -> wire_codec.FrameRow:
-        if parsed_extra is None or not parsed_extra.HasField("handoff"):
+        needs_extra_clean = parsed_extra is not None and (
+            parsed_extra.HasField("handoff")
+            or parsed_extra.HasField("encoder_handoff")
+            or cls._has_legacy_row_extra_handles(parsed_extra)
+        )
+        if not needs_extra_clean and override_finish is None:
             return row
         stripped = _copy_frame_row(row)
-        cleaned_extra = pb.output_pb2.RowExtra()
-        cleaned_extra.CopyFrom(parsed_extra)
-        cleaned_extra.ClearField("handoff")
-        stripped.extra = cleaned_extra
+        if override_finish is not None:
+            stripped.finish = override_finish
+        if parsed_extra is not None and needs_extra_clean:
+            cleaned_extra = pb.output_pb2.RowExtra()
+            cleaned_extra.CopyFrom(parsed_extra)
+            for field_name in cls._ROW_EXTRA_SENSITIVE_FIELDS:
+                cleaned_extra.ClearField(field_name)
+            stripped.extra = cleaned_extra
         return stripped
 
     def _decode_inline_row(
@@ -2731,6 +2786,49 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 self._reassemble_step_fragments(step_rsp)
         return decoded_batch
 
+    def _decode_encoder_row(
+        self,
+        row: wire_codec.FrameRow,
+        frame_seq: int,
+        row_errors: list[tuple[int, Exception]],
+        *,
+        gen_res: GenerationResult | None = None,
+    ) -> list[ZmqStepResponse]:
+        parsed_extra = row.parsed_extra()
+        if parsed_extra is not None and parsed_extra.HasField("handoff"):
+            raise EngineProtocolError("ENCODER_DONE row must not carry RowExtra.handoff")
+        caps_proto = self._capabilities.capabilities
+        integrity_scheme: int | None = None
+        allowed_key_ids: list[str] | None = None
+        if caps_proto.HasField("disagg"):
+            integrity_scheme = int(caps_proto.disagg.integrity.scheme)
+            allowed_key_ids = list(caps_proto.disagg.integrity.key_ids)
+        enc_handoff = decode_encoder_response(
+            int(row.finish),
+            row_tokens=row.tokens,
+            row_extra=parsed_extra,
+            max_handoff_bytes=self._capabilities.disagg_max_handoff_bytes or None,
+            integrity_scheme=integrity_scheme,
+            allowed_key_ids=allowed_key_ids,
+        )
+        stripped_row = self._strip_row_extra_fields(
+            row, parsed_extra, override_finish=int(pb.common_pb2.FINISH_REASON_END_ID)
+        )
+        decoded_batch = self._decode_inline_row(stripped_row, frame_seq, row_errors)
+        if gen_res is not None:
+            gen_res.signed_encoder_handoff = enc_handoff.signed_encoder_handoff
+            gen_res.encoded_media_refs = enc_handoff.encoded_media_refs or None
+        for step_rsp in decoded_batch:
+            if step_rsp.has_error():
+                continue
+            res = step_rsp.result
+            if not isinstance(res, ZmqStepResult):
+                continue
+            res.context_phase_params = enc_handoff.disaggregated_params
+            res.output_token_ids = [[]]
+            res.log_probs = None
+        return decoded_batch
+
     def _decode_context_row(
         self,
         row: wire_codec.FrameRow,
@@ -2739,6 +2837,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         row_errors: list[tuple[int, Exception]],
     ) -> list[ZmqStepResponse]:
         parsed_extra = row.parsed_extra()
+        if parsed_extra is not None and (
+            parsed_extra.HasField("encoder_handoff")
+            or self._has_legacy_row_extra_handles(parsed_extra)
+        ):
+            raise EngineProtocolError(
+                "CONTEXT_ONLY row must not carry encoder_handoff or legacy tensor handles"
+            )
         max_ho = self._capabilities.disagg_max_handoff_bytes or None
         ctx_handoff = decode_context_response(
             int(row.finish),
@@ -2746,11 +2851,18 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             row_extra=parsed_extra,
             max_handoff_bytes=max_ho,
             prefer_torch=True,
+            peer_protocol_minor=self._negotiated_protocol_minor(),
         )
-        stripped_row = self._strip_row_extra_handoff(row, parsed_extra)
+        stripped_row = self._strip_row_extra_fields(row, parsed_extra)
         decoded_batch = self._decode_inline_row(stripped_row, frame_seq, row_errors)
         sp = getattr(gen_res, "sampling_params", None)
         length_reason = _get_finish_reason_map()[int(pb.common_pb2.FINISH_REASON_LENGTH)]
+        gen_req = getattr(gen_res, "_generation_request", None) if gen_res is not None else None
+        req_pe = getattr(gen_req, "prompt_embeds", None) if gen_req is not None else None
+        if req_pe is None and gen_req is not None:
+            req_dp = getattr(gen_req, "disaggregated_params", None)
+            if req_dp is not None:
+                req_pe = getattr(req_dp, "prompt_embeds", None)
         for step_rsp in decoded_batch:
             if step_rsp.has_error():
                 continue
@@ -2758,9 +2870,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if not isinstance(res, ZmqStepResult):
                 continue
             dp = ctx_handoff.disaggregated_params
+            if dp.prompt_embeds is not None:
+                if req_pe is None:
+                    raise EngineProtocolError(
+                        "CONTEXT_DONE returned unexpected prompt_embeds_identity"
+                    )
+                if str(dp.prompt_embeds.digest) != str(req_pe.digest):
+                    raise EngineProtocolError(
+                        "CONTEXT_DONE prompt_embeds_identity digest mismatches submitted request"
+                    )
+            elif req_pe is not None and hasattr(req_pe, "identity_only"):
+                dp = dataclasses.replace(dp, prompt_embeds=req_pe.identity_only())
             res.context_phase_params = dp
             if dp.ctx_usage is not None:
                 res.ctx_usage = dp.ctx_usage
+            if ctx_handoff.mrope_position_ids is not None:
+                res.mrope_position_ids = ctx_handoff.mrope_position_ids
+            if ctx_handoff.mrope_position_deltas is not None:
+                res.mrope_position_deltas = ctx_handoff.mrope_position_deltas
             if ctx_handoff.terminal_case in (
                 ContextTerminalCase.CONTEXT_DONE,
                 ContextTerminalCase.REMOTE_TAIL,
@@ -2770,6 +2897,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 res.remote_tail_start = dp.remote_tail_start
                 if sp is not None and getattr(sp, "max_tokens", None) == 1:
                     res.finish_reasons = [length_reason]
+        if gen_res is not None and ctx_handoff.encoded_media_refs:
+            gen_res.encoded_media_refs = ctx_handoff.encoded_media_refs
         return decoded_batch
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
@@ -2821,7 +2950,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             req_phase = frame_phases.get(cid, agg_phase)
             finish_code = int(row.finish)
             is_context_only = req_phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+            is_encoder_only = req_phase == int(pb.common_pb2.PHASE_ENCODER_ONLY)
             is_context_done = finish_code == int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE)
+            is_encoder_done = finish_code == int(pb.common_pb2.FINISH_REASON_ENCODER_DONE)
             try:
                 gen_res = results_snapshot.get(cid)
                 self._validate_frame_row_bounds(row, gen_res)
@@ -2836,21 +2967,72 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     )
                     if req_phase != agg_phase:
                         release_candidates.append((cid, "terminal", row_err_code))
-                    stripped = self._strip_row_extra_handoff(row, parsed_extra)
+                    stripped = self._strip_row_extra_fields(row, parsed_extra)
                     step_rsps.extend(self._decode_inline_row(stripped, frame_seq, row_errors))
+                elif is_encoder_done:
+                    if not is_encoder_only:
+                        raise EngineProtocolError(
+                            "Received FINISH_REASON_ENCODER_DONE for non-encoder-only request"
+                        )
+                    step_rsps.extend(
+                        self._decode_encoder_row(row, frame_seq, row_errors, gen_res=gen_res)
+                    )
+                elif is_encoder_only:
+                    raise EngineProtocolError(
+                        f"Unexpected finish={finish_code} on PHASE_ENCODER_ONLY request"
+                    )
                 elif is_context_done or (is_context_only and finish_code in _EARLY_STOP_FINISHES):
                     if is_context_done and not is_context_only:
                         raise EngineProtocolError(
                             "Received FINISH_REASON_CONTEXT_DONE for non-context-only request"
                         )
-                    if is_context_done:
-                        release_candidates.append((cid, "context_done", None))
-                    step_rsps.extend(self._decode_context_row(row, frame_seq, gen_res, row_errors))
+                    if is_context_done and int(row.seq) > 0:
+                        parsed_extra = row.parsed_extra()
+                        if row.tokens:
+                            raise EngineProtocolError(
+                                "CONTEXT_DONE sibling row requires empty tokens"
+                            )
+                        if parsed_extra is not None and (
+                            parsed_extra.HasField("handoff")
+                            or parsed_extra.HasField("encoder_handoff")
+                            or self._has_legacy_row_extra_handles(parsed_extra)
+                        ):
+                            raise EngineProtocolError(
+                                "Unexpected handoff or legacy handles on CONTEXT_DONE sibling row"
+                            )
+                        sibling_batch = self._decode_inline_row(row, frame_seq, row_errors)
+                        sp_sib = getattr(gen_res, "sampling_params", None)
+                        length_reason = _get_finish_reason_map()[
+                            int(pb.common_pb2.FINISH_REASON_LENGTH)
+                        ]
+                        for step_rsp in sibling_batch:
+                            if not step_rsp.has_error() and isinstance(
+                                step_rsp.result, ZmqStepResult
+                            ):
+                                step_rsp.result.output_token_ids = [[]]
+                                step_rsp.result.log_probs = None
+                                if sp_sib is not None and getattr(sp_sib, "max_tokens", None) == 1:
+                                    step_rsp.result.finish_reasons = [length_reason]
+                        step_rsps.extend(sibling_batch)
+                    else:
+                        if is_context_done:
+                            release_candidates.append((cid, "context_done", None))
+                        step_rsps.extend(
+                            self._decode_context_row(row, frame_seq, gen_res, row_errors)
+                        )
                 else:
                     parsed_extra = row.parsed_extra()
                     if parsed_extra is not None and parsed_extra.HasField("handoff"):
                         raise EngineProtocolError(
                             f"Unexpected RowExtra.handoff on finish={finish_code} row"
+                        )
+                    if parsed_extra is not None and parsed_extra.HasField("encoder_handoff"):
+                        raise EngineProtocolError(
+                            f"Unexpected RowExtra.encoder_handoff on finish={finish_code} row"
+                        )
+                    if self._has_legacy_row_extra_handles(parsed_extra):
+                        raise EngineProtocolError(
+                            f"Unexpected legacy tensor handles on finish={finish_code} row"
                         )
                     step_rsps.extend(self._decode_inline_row(row, frame_seq, row_errors))
             except (
@@ -3178,6 +3360,22 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if deferred_ho_key is not None:
             self._schedule_handoff_release(deferred_ho_key)
 
+    @staticmethod
+    def _reject_prompt_embeds_truncation(request: GenerationRequest, truncated_len: int) -> None:
+        if request.prompt_token_ids is None or truncated_len == len(request.prompt_token_ids):
+            return
+        req_dp = request.disaggregated_params
+        has_req_pe = (
+            request.prompt_embeds is not None
+            or (req_dp is not None and req_dp.prompt_embeds is not None)
+            or (req_dp is not None and opaque_state_has_prompt_embeds_identity(req_dp.opaque_state))
+        )
+        if has_req_pe:
+            raise EngineValidationError(
+                "truncate_prompt_tokens cannot truncate prompts with prompt_embeds",
+                field="truncate_prompt_tokens",
+            )
+
     async def _async_submit(
         self,
         client_id: int,
@@ -3202,14 +3400,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                 field="mm",
             )
-        if request.prompt_embeds is not None:
-            raise EngineValidationError(
-                "prompt_embeds is not supported on this engine gRPC client",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field="prompt_embeds",
-            )
 
         prompt_ids = apply_prompt_truncation(request.prompt_token_ids, request.sampling_params)
+        self._reject_prompt_embeds_truncation(request, len(prompt_ids))
         enc_ids = (
             [int(t) for t in request.encoder_input_token_ids]
             if request.encoder_input_token_ids is not None
@@ -3302,6 +3495,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 streaming=request.streaming,
                 lora_request=request.lora_request,
                 disaggregated_params=request.disaggregated_params,
+                prompt_embeds=request.prompt_embeds,
+                encoded_media_refs=getattr(request, "encoded_media_refs", None),
+                signed_encoder_handoff=getattr(request, "signed_encoder_handoff", None),
+                disagg_extra=getattr(request, "disagg_extra", None),
                 cache_salt=request.cache_salt,
                 kv_cache_retention_config=request.kv_cache_retention_config,
                 kv_hints=request.kv_hints,
@@ -3424,6 +3621,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 request.prompt_token_ids, request.sampling_params
             )
             if len(truncated_ids) != len(request.prompt_token_ids):
+                self._reject_prompt_embeds_truncation(request, len(truncated_ids))
                 request.prompt_token_ids = truncated_ids
 
         client_id = self._get_next_client_id()
