@@ -1,1 +1,3 @@
-aiperf
+openai>=1.108.1
+pillow
+aiperf==0.8.0; python_version < "3.14"

@@ -17,6 +17,7 @@ import gc
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing.context import BaseContext
 from queue import Queue
 from threading import Event, RLock
 from types import SimpleNamespace
@@ -153,8 +154,8 @@ class _FakeIpcQueue:
 
 
 class _FakeProcessPool:
-    def __init__(self, max_workers: int) -> None:
-        pass
+    def __init__(self, max_workers: int, *, mp_context: BaseContext) -> None:
+        assert mp_context.get_start_method() == "fork"
 
     def submit(self, *args) -> Future:
         return Future()

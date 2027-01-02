@@ -148,7 +148,9 @@ class _PreparationLease:
     async def run(self, executor: Executor | None, fn: Callable, *args: Any) -> Any:
         future = asyncio.get_running_loop().run_in_executor(executor, copy_context().run, fn, *args)
         self.track(future)
-        return await asyncio.shield(future)
+        # WAR for CPython gh-156321: shield reports handled exceptions.
+        await asyncio.wait((future,))
+        return future.result()
 
 
 class _LocalRequest:

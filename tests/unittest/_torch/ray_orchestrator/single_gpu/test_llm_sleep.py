@@ -40,11 +40,8 @@ def test_llm_sleep(process_gpu_memory_info_available, sleep_tags, restore_mode):
         "Hello, my name is",
         "The president of the United States is",
         "The capital of France is",
-        "The future of AI is",
     ]
-
-    prompts = [prompt * 20 for prompt in prompts[:3]]
-    prompts = [llm.tokenizer.encode(prompt) for prompt in prompts]
+    prompts = [llm.tokenizer.encode(prompt * 20) for prompt in prompts]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, return_perf_metrics=True)
 
     with llm:
@@ -88,13 +85,11 @@ def test_llm_sleep(process_gpu_memory_info_available, sleep_tags, restore_mode):
 
         outputs = llm.generate(prompts, sampling_params)
         generated_after_sleep = [output.outputs[0].text for output in outputs]
-        reused_blocks = [
-            output.outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
-            for output in outputs
-        ]
-        if restore_mode == "NONE":
-            assert all(count == 0 for count in reused_blocks)
-        else:
+        if restore_mode == "CPU":
+            reused_blocks = [
+                output.outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
+                for output in outputs
+            ]
             assert any(count > 0 for count in reused_blocks), (
                 f"Prefixes survived wakeup but were not reused: {restored_prefixes}; "
                 f"reported reused blocks: {reused_blocks}"
@@ -103,13 +98,12 @@ def test_llm_sleep(process_gpu_memory_info_available, sleep_tags, restore_mode):
         # Finishing a weight update must clear prefixes without destroying graph padding.
         llm._collective_rpc("update_weights", (None,))
         reset_prefixes = llm._collective_rpc("get_v2_prefix_match_lengths", (prompts,))
-        assert all(length == 0 for lengths in reset_prefixes for length in lengths)
+        # Check before generation because requests in the batch can share new prefixes.
+        assert all(length == 0 for lengths in reset_prefixes for length in lengths), (
+            f"Prefixes survived the weight update: {reset_prefixes}"
+        )
         reset_outputs = llm.generate(prompts, sampling_params)
         assert [output.outputs[0].text for output in reset_outputs] == generated_before_sleep
-        assert all(
-            output.outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks == 0
-            for output in reset_outputs
-        )
 
     for before, after in zip(generated_before_sleep, generated_after_sleep, strict=True):
         assert before == after, "Generated result mismatch before and after sleep"

@@ -45,6 +45,9 @@
 #if defined(__linux__)
 #include <elf.h>
 #endif
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
@@ -84,6 +87,15 @@ private:
 };
 
 #if !defined(_WIN32)
+bool hasLongRelativeDlopenHang()
+{
+#if defined(__GLIBC__)
+    return std::strcmp(gnu_get_libc_version(), "2.43") == 0;
+#else
+    return false;
+#endif
+}
+
 class ScopedEnvVar
 {
 public:
@@ -741,6 +753,11 @@ TEST_F(PackageLocationTest, RealLoaderAbsoluteSymlinkedLibsDirectory)
 
 TEST_F(PackageLocationTest, RealLoaderLongOriginDirectoryDoesNotOverflow)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -1652,6 +1669,11 @@ TEST_F(PackageLocationTest, BoundaryLength4093AbsoluteAndRelativeLoadsResolveAnd
 
 TEST_F(PackageLocationTest, LongPathSymlinkDotDotPreservesPhysicalPackageIdentity)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -1911,6 +1933,11 @@ TEST_F(PackageLocationTest, LongPathReleaseImageLibSymlinkAndDeepBuildTreeResolv
 
 TEST_F(PackageLocationTest, ForkedWorkerUsesCachedFmhaExecPathAfterParentExit)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -2495,6 +2522,11 @@ struct ScopedDeepLockedPackage
 
 TEST_F(PackageLocationTest, DeepRelativeLoadUnderSearchOnlyAncestorSurvivesGetcwdEacces)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -2658,6 +2690,11 @@ TEST_F(PackageLocationTest, DeepAliasToShortInstallReturnsUsableShortHeaderPaths
 
 TEST_F(PackageLocationTest, DeepRelativeLoadFromLibsDirWithExternalSymlinkUnderSearchOnlyAncestor)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -2835,6 +2872,11 @@ TEST_F(PackageLocationTest, ClosedStdoutDoesNotCollideWithInheritedDirFd)
 
 TEST_F(PackageLocationTest, DeepRelativeLoadUnderSearchOnlyAncestorPrefersWheelOverCheckoutBuild)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -2970,6 +3012,11 @@ TEST_F(PackageLocationTest, DeepRelativeLoadUnderSearchOnlyAncestorPrefersWheelO
 
 TEST_F(PackageLocationTest, DeepRelativeLoadLibsSymlinkFromPackageDirUnderSearchOnlyAncestor)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -3021,6 +3068,11 @@ TEST_F(PackageLocationTest, DeepRelativeLoadLibsSymlinkFromPackageDirUnderSearch
 
 TEST_F(PackageLocationTest, ClosedStdoutDuringDlopenUnderSearchOnlyAncestorSurvivesStdoutRestore)
 {
+    if (hasLongRelativeDlopenHang())
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 

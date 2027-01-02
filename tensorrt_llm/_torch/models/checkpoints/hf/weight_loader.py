@@ -20,11 +20,13 @@ import os
 import re
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pickle import UnpicklingError  # nosec B403
 from typing import Any, Callable, List
 
 import safetensors
@@ -1385,19 +1387,26 @@ class HfWeightLoader(BaseWeightLoader):
     @staticmethod
     def _load_bin_or_path_file(file):
         try:
-            part_weights = torch.load(file,
-                                      weights_only=True,
-                                      map_location='cpu',
-                                      mmap=True)
-        except Exception:
+            return torch.load(file,
+                              weights_only=True,
+                              map_location='cpu',
+                              mmap=True)
+        except (OSError, RuntimeError):
             logger.warning(
                 f"Failed to load {file} with mmap=True, fallback to mmap=False")
-            part_weights = torch.load(file,
-                                      weights_only=True,
-                                      map_location='cpu',
-                                      mmap=False)
-        finally:
-            return part_weights
+
+        try:
+            return torch.load(file,
+                              weights_only=True,
+                              map_location='cpu',
+                              mmap=False)
+        except (UnpicklingError, RuntimeError) as error:
+            if zipfile.is_zipfile(file):
+                raise
+            raise ModelLoadError(
+                f"Cannot load non-ZIP checkpoint {file} with weights_only=True. "
+                "Use a ZIP-format PyTorch checkpoint or safetensors."
+            ) from error
 
     def _prefetch_one_file(
             self,

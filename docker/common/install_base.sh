@@ -146,6 +146,17 @@ init_ubuntu() {
       openmpi-bin \
       libopenmpi-dev
   fi
+  if [ "${version_id}" = "26.04" ]; then
+    # On Ubuntu 26.04, libstdc++-13-dev ships a standalone GCC 13 libstdc++.so
+    # without CXXABI_1.3.15. Point it to the system libstdc++.so.6 so g++-13 can
+    # link against system C++ shared libraries built with GCC 15.
+    local multiarch
+    multiarch="$(uname -m)-linux-gnu"
+    local gcc13_libstdcxx="/usr/lib/gcc/${multiarch}/13/libstdc++.so"
+    if [ -f "${gcc13_libstdcxx}" ] && [ ! -L "${gcc13_libstdcxx}" ] && [ -e "/usr/lib/${multiarch}/libstdc++.so.6" ]; then
+      ln -sf "../../../${multiarch}/libstdc++.so.6" "${gcc13_libstdcxx}"
+    fi
+  fi
 
   # PEP 668: Allow break system packages for ubuntu24.04,
   # and ubuntu22.04 (currently not used) shouldn't be affected.

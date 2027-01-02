@@ -16,12 +16,15 @@
 import json
 import mmap
 import os
+import pickle
 import threading
 from pathlib import Path
 from unittest import mock
 
 import pytest
+import torch
 
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.models.checkpoints import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.hf import weight_loader as wl
@@ -40,6 +43,40 @@ def clean_weight_cache():
     HfWeightLoader._clear_weight_cache()
     yield
     HfWeightLoader._clear_weight_cache()
+
+
+def test_load_zip_checkpoint_from_bin_file(tmp_path):
+    weight = torch.tensor([1.0])
+    torch.save({"weight": weight}, tmp_path / "pytorch_model.bin")
+
+    weights = HfWeightLoader().load_weights(str(tmp_path), Mapping())
+
+    torch.testing.assert_close(weights["weight"], weight)
+
+
+@pytest.mark.parametrize("supports_legacy", [True, False])
+def test_load_legacy_bin_checkpoint(tmp_path, supports_legacy):
+    checkpoint = tmp_path / "pytorch_model.bin"
+    weights = {"weight": torch.tensor([1.0])}
+    torch.save(weights, checkpoint, _use_new_zipfile_serialization=False)
+    unsupported = pickle.UnpicklingError("Non-ZIP checkpoint is unsupported")
+    mmap_error = RuntimeError("Memory mapping requires a ZIP checkpoint")
+    fallback = weights if supports_legacy else unsupported
+    with mock.patch.object(torch, "load", side_effect=[mmap_error, fallback]) as load:
+        if supports_legacy:
+            actual = HfWeightLoader().load_weights(str(tmp_path), Mapping())
+            torch.testing.assert_close(actual["weight"], weights["weight"])
+        else:
+            with pytest.raises(
+                ModelLoadError, match="Use a ZIP-format PyTorch checkpoint or safetensors"
+            ) as exc:
+                HfWeightLoader().load_weights(str(tmp_path), Mapping())
+            assert exc.value.__cause__ is unsupported
+
+    assert load.call_args_list == [
+        mock.call(str(checkpoint), weights_only=True, map_location="cpu", mmap=True),
+        mock.call(str(checkpoint), weights_only=True, map_location="cpu", mmap=False),
+    ]
 
 
 @pytest.mark.parametrize(

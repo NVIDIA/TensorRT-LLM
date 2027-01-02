@@ -155,7 +155,7 @@ TENSORRT_PYPI_CREDENTIALS_ID = LLM_ARTIFACTS_CREDENTIALS_ID
 NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
 
 // DLFW torch image
-DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.11-py3"
+DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.12-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
 MODEL_EXPRESS_SERVER_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
@@ -6876,7 +6876,7 @@ def checkPipInstall(pipeline, String wheelFile)
 
 
 // The Python tag of the wheel that the package sanity stage with this key builds. The key's
-// first part names the Python version, as in "PY312-UB2404" and "PY312-DLFW".
+// first part names the Python version, as in "PY312-UB2404" and "PY314-DLFW".
 def cpverFromSanityCheckKey(String key)
 {
     def cpvers = [
@@ -6893,7 +6893,7 @@ def cpverFromSanityCheckKey(String key)
 
 // The name of the CUDA package repository for the Ubuntu release that the package sanity stage
 // with this key installs the wheel on. The key's second part names the release, as in
-// "PY312-UB2404"; a key without an Ubuntu release, such as "PY312-DLFW", has no repository.
+// "PY312-UB2404"; a key without an Ubuntu release, such as "PY314-DLFW", has no repository.
 def cudaRepoFromSanityCheckKey(String key)
 {
     def cudaRepos = [
@@ -8114,13 +8114,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Python version and OS for sanity check
     // Slots: [gpuType, cpuArch, isDlfw, pipInstallImage, extraPytorchInstall, platName, slurmPlatform?]
     x86SanityCheckConfigs = [
-        "PY312-DLFW": [
+        "PY314-DLFW": [
             "B200_PCIe",
             X86_64_TRIPLE,
             true,
             DLFW_IMAGE,
             false,
-            'manylinux_2_39_x86_64',
+            'manylinux_2_43_x86_64',
         ],
         "PY312-UB2404": [
             "A100X",
@@ -8159,13 +8159,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             'manylinux_2_43_aarch64',
             "auto:gb200-x4",
         ],
-        "PY312-DLFW": [
+        "PY314-DLFW": [
             "GB200-4_GPUs",
             AARCH64_TRIPLE,
             true,
             DLFW_IMAGE,
             false,
-            'manylinux_2_39_aarch64',
+            'manylinux_2_43_aarch64',
             "auto:gb200-x4",
         ],
     ]

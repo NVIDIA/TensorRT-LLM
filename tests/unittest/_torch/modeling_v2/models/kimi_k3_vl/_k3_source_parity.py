@@ -37,6 +37,9 @@ def function_dump(path: Path, name: str, edits: Iterable[Tuple[str, str]] = ()) 
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
             body = ast.Module(body=_strip_docstring(node.body), type_ignores=[])
+            # Keep empty fields in the dump across Python versions.
+            if sys.version_info >= (3, 13):
+                return ast.dump(node.args, show_empty=True) + ast.dump(body, show_empty=True)
             return ast.dump(node.args) + ast.dump(body)
     raise KeyError(f"{name} is not a top-level function of {path}")
 

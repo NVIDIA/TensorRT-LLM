@@ -296,7 +296,7 @@ if(BUILD_DEEP_EP
 endif()
 
 FetchContent_MakeAvailable(nanobind)
-include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
+include_directories(SYSTEM "${nanobind_SOURCE_DIR}/include")
 
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
 # The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).

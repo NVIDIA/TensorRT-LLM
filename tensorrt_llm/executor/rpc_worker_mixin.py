@@ -25,7 +25,7 @@ from ..llmapi.utils import logger_debug, logger_debug_enabled
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
-from .utils import ErrorResponse, RequestError, RequestRejectedError
+from .utils import ErrorResponse, RequestError, RequestRejectedError, _postproc_pool_context
 
 if TYPE_CHECKING:
     from .base_worker import BaseWorker as _WorkerBase
@@ -124,10 +124,9 @@ class RpcWorkerMixin(_WorkerBase):
         # queues are live on this worker — see set_postproc_queues docstring.
         self.set_postproc_queues(self._postproc_input_queues, coexist_with_result_queue=True)
 
-        # fork (default), matching the classic path. spawn is NOT usable
-        # here: the spawn bootstrap re-imports the Ray worker's __main__,
-        # which deadlocks inside a Ray actor (verified empirically).
-        self._postproc_pool = ProcessPoolExecutor(max_workers=num)
+        self._postproc_pool = ProcessPoolExecutor(
+            max_workers=num, mp_context=_postproc_pool_context()
+        )
 
         def _make_on_postproc_worker_done(shard: int):
             def _on_postproc_worker_done(fut) -> None:

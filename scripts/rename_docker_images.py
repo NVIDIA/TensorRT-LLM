@@ -77,22 +77,19 @@ def parse_arguments() -> _ap.Namespace:
         help=
         "The new stage part of the destination image name (default: tritondevel)."
     )
-    source_group = parser.add_mutually_exclusive_group()
-    source_group.add_argument(
+    parser.add_argument(
         "--commit",
         type=str,
         default=None,
-        help=
-        "GitHub mode: short commit SHA embedded in the source image tag (default: `git rev-parse --short HEAD`)."
-    )
-    source_group.add_argument(
+        help="Commit SHA embedded in the source image tag. Uses the first seven "
+        "characters (default: current Git HEAD).")
+    parser.add_argument(
         "--src-branch",
         dest="src_branch",
         type=str,
         default=None,
-        help="GitLab mode: source branch name embedded in the source image tag. "
-        "When set, the tag is built as `<prefix>-<src_branch>-<src_build_id>` instead of the GitHub-PR layout."
-    )
+        help="Use a GitLab branch in the source tag. The tag ends with "
+        "`<commit>-<src_branch>-<src_build_id>`.")
     return parser.parse_args()
 
 
@@ -294,14 +291,14 @@ def rename_images(*,
                   timestamp: str | None = None,
                   dry_run: bool = False,
                   use_docker: bool = False) -> None:
+    commit = (commit or get_current_commit())[:7]
     if src_branch is not None:
         src_branch_sanitized = src_branch.replace("/", "_")
-        src_suffix = f"{src_branch_sanitized}-{src_build_id}"
+        src_suffix = f"{commit}-{src_branch_sanitized}-{src_build_id}"
         print(
             f"Renaming images (GitLab mode) from branch {src_branch} build id {src_build_id} to MR {dst_mr}"
         )
     else:
-        commit = (commit or get_current_commit())[:7]
         src_suffix = f"{commit}-github-pr-{dst_mr}-{src_build_id}"
         print(
             f"Renaming images (GitHub mode) at commit {commit} build id {src_build_id} to MR {dst_mr}"

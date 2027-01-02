@@ -17,6 +17,7 @@ import asyncio
 import concurrent.futures
 import ctypes
 import hashlib
+import multiprocessing
 import os
 import re
 import secrets
@@ -138,6 +139,16 @@ def create_mpi_comm_session(
             f"Using MpiCommSession to bind to external MPI processes\n",
             "yellow")
         return MpiCommSession(n_workers=n_workers)
+
+
+def _postproc_pool_context() -> multiprocessing.context.BaseContext:
+    """Use fork so postprocess workers inherit the parent process state."""
+    try:
+        return multiprocessing.get_context("fork")
+    except ValueError as error:
+        raise RuntimeError(
+            "Postprocess workers require the multiprocessing fork start method"
+        ) from error
 
 
 def has_event_loop() -> bool:

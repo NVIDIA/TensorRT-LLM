@@ -487,7 +487,9 @@ class ImageServing(VisualGenBaseServing):
                 task.add_done_callback(
                     functools.partial(self._on_image_edit_task_done,
                                       submission=submission))
-                output = await asyncio.shield(task)
+                # WAR for CPython gh-156321: shield reports handled exceptions.
+                await asyncio.wait((task, ))
+                output = task.result()
             except ValidationError as exc:
                 return render_visual_gen_validation_error(
                     exc, self.create_error_response)

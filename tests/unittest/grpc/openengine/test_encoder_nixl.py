@@ -239,12 +239,15 @@ def test_real_grpc_marked_rejection_releases_receiver_and_allows_a_fresh_referen
 
 
 @pytest.mark.asyncio
-async def test_cancelled_encoder_transfer_keeps_native_work_alive():
+async def test_cancelled_encoder_transfer_keeps_native_work_alive(monkeypatch):
+    reports = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", reports.append)
     started, finish = threading.Event(), threading.Event()
 
     def transfer(cache, destination):
         started.set()
         assert finish.wait(10)
+        raise RuntimeError("late transfer failure")
 
     inference = SimpleNamespace(_encoder_cleanup_tasks=set())
     inference.encoder_role = "encode"
@@ -264,8 +267,9 @@ async def test_cancelled_encoder_transfer_keeps_native_work_alive():
         assert not next(iter(inference._encoder_cleanup_tasks)).done()
     finally:
         finish.set()
-        await asyncio.gather(*tuple(inference._encoder_cleanup_tasks))
+        await asyncio.gather(*tuple(inference._encoder_cleanup_tasks), return_exceptions=True)
     assert not inference._encoder_cleanup_tasks
+    assert reports == []
 
 
 @pytest.mark.asyncio

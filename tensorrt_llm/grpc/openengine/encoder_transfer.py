@@ -37,7 +37,9 @@ class EncoderTransferServicer(encoder_transfer_pb2_grpc.EncoderTransferServicer)
 
         task.add_done_callback(completed)
         try:
-            await asyncio.shield(task)
+            # WAR for CPython gh-156321: shield reports handled exceptions.
+            await asyncio.wait((task,))
+            task.result()
         except EncoderTransferRejected as error:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,

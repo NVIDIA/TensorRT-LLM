@@ -2003,19 +2003,23 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
 
 @pytest.mark.parametrize(
     "initial_ld_mode",
-    ["unset", "prefix-collision", "trailing-colon"],
+    ["unset", "prefix-collision", "trailing-colon", "image-ucx"],
 )
-def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
-    tmp_path: Path, initial_ld_mode: str
-) -> None:
+def test_slurm_env_setup_selects_ucx_installation(tmp_path: Path, initial_ld_mode: str) -> None:
     site_dir = tmp_path / "site"
     libs_dir = site_dir / "tensorrt_llm" / "libs"
     ucx_dir = libs_dir / "ucx"
     ucx_dir.mkdir(parents=True)
+    image_ucx = tmp_path / "image" / "ucx" / "lib"
+    image_nixl_plugins = tmp_path / "image" / "nixl" / "plugins"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
-    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("LD_LIBRARY_PATH", "UCX_MODULE_DIR", "UCX_NET_DEVICES")
+    }
     expected_extra: str | None = None
     if initial_ld_mode == "prefix-collision":
         expected_extra = str(libs_dir / "ucx-extra")
@@ -2023,6 +2027,11 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
     elif initial_ld_mode == "trailing-colon":
         expected_extra = str(tmp_path / "existing")
         env["LD_LIBRARY_PATH"] = f"{expected_extra}:"
+    elif initial_ld_mode == "image-ucx":
+        (image_ucx / "ucx").mkdir(parents=True)
+        image_nixl_plugins.mkdir(parents=True)
+        env["LD_LIBRARY_PATH"] = f"{ucx_dir}:{image_ucx}"
+        env["UCX_MODULE_DIR"] = str(ucx_dir / "ucx")
     env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
     env["UCX_TLS"] = "tcp"
     env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
@@ -2032,9 +2041,13 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
             "-euo",
             "pipefail",
             "-c",
-            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
-            "&& slurm_setup_runtime_env >/dev/null "
-            '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
+            f'source "{env_setup}" && slurm_setup_runtime_env "$@" >/dev/null '
+            '&& slurm_setup_runtime_env "$@" >/dev/null '
+            '&& printf "LD_LIBRARY_PATH=%s\nUCX_TLS=%s\nUCX_MODULE_DIR=%s\n" '
+            '"$LD_LIBRARY_PATH" "${UCX_TLS:-}" "${UCX_MODULE_DIR:-}"',
+            "bash",
+            str(image_ucx),
+            str(image_nixl_plugins),
         ],
         env=env,
         capture_output=True,
@@ -2045,9 +2058,14 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
     values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
     parts = values["LD_LIBRARY_PATH"].split(":")
     assert "" not in parts
-    assert parts.count(str(ucx_dir)) == 1
     assert parts.count(str(libs_dir)) == 1
-    assert parts[0] == str(ucx_dir)
+    if initial_ld_mode == "image-ucx":
+        assert parts[0] == str(image_ucx)
+        assert values["UCX_MODULE_DIR"] == str(image_ucx / "ucx")
+    else:
+        assert parts.count(str(ucx_dir)) == 1
+        assert parts[0] == str(ucx_dir)
+        assert values["UCX_MODULE_DIR"] == ""
     if expected_extra is not None:
         assert expected_extra in parts
     assert values["UCX_TLS"] == ""
