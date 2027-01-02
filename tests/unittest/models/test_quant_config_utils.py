@@ -66,15 +66,23 @@ def test_update_quant_config_from_compressed_tensors_parses_nvfp4():
     assert set(quant_config.exclude_modules) == {gate_exclude, "lm_head"}
 
 
-def test_update_quant_config_from_compressed_tensors_parses_fp8_block_scales():
+@pytest.mark.parametrize(
+    "block_structure",
+    [[128, 128], None],
+    ids=["llm_compressor_default", "missing_block_structure"],
+)
+def test_update_quant_config_from_compressed_tensors_parses_fp8_block_scales(block_structure):
+    weights = {
+        "num_bits": 8,
+        "strategy": "block",
+    }
+    if block_structure is not None:
+        weights["block_structure"] = block_structure
     quant_config = QuantConfig()
     update_quant_config_from_compressed_tensors(
         quant_config,
         _compressed_tensors_config(
-            weights={
-                "num_bits": 8,
-                "strategy": "block",
-            },
+            weights=weights,
             input_activations={
                 "num_bits": 8,
                 "strategy": "group",
@@ -87,6 +95,26 @@ def test_update_quant_config_from_compressed_tensors_parses_fp8_block_scales():
     assert quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
     assert quant_config.group_size == 128
     assert quant_config.exclude_modules == ["lm_head"]
+
+
+@pytest.mark.parametrize("block_structure", [[64, 64], [128, 64]])
+def test_update_quant_config_from_compressed_tensors_rejects_fp8_block_structure(block_structure):
+    with pytest.raises(ValueError, match="Unsupported block_structure"):
+        update_quant_config_from_compressed_tensors(
+            QuantConfig(),
+            _compressed_tensors_config(
+                weights={
+                    "num_bits": 8,
+                    "strategy": "block",
+                    "block_structure": block_structure,
+                },
+                input_activations={
+                    "num_bits": 8,
+                    "strategy": "group",
+                    "group_size": 128,
+                },
+            ),
+        )
 
 
 def test_update_quant_config_from_compressed_tensors_parses_fp8_channel():

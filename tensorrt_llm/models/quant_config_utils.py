@@ -89,6 +89,13 @@ def update_quant_config_from_compressed_tensors(
         elif weights_quant_strategy == "block":
             if inputs_quant_strategy != "group":
                 raise ValueError(f"Unsupported inputs_quant_strategy: {inputs_quant_strategy}.")
+            # FP8_BLOCK_SCALES hard-codes 128x128 weight blocks (scale shape and sharding).
+            block_structure = weights_quant_config.get("block_structure")
+            if block_structure is not None and list(block_structure) != [128, 128]:
+                raise ValueError(
+                    f"Unsupported block_structure: {block_structure}. "
+                    "Supported: [128, 128] for FP8_BLOCK_SCALES."
+                )
             quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
             group_size = inputs_quant_config["group_size"]
 
