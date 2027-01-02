@@ -50,9 +50,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 4}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 5}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 4
+    assert pb.PROTOCOL_MINOR == 5
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()
@@ -66,6 +66,37 @@ def test_manifest_and_proto_tree_digest_match() -> None:
     assert manifest["files"] == per_file
     assert manifest["tree_digest"] == computed_digest
     assert pb.TREE_DIGEST == computed_digest
+
+
+def test_v1_5_prompt_embeds_and_stats_pagination_descriptors() -> None:
+    pe_id = pb.disagg_pb2.PromptEmbedsIdentity.DESCRIPTOR.fields_by_name
+    assert pe_id["positions"].number == 1 and pe_id["positions"].is_repeated
+    assert pe_id["hidden_size"].number == 2
+    assert pe_id["dtype"].number == 3
+    assert pe_id["row_digests"].number == 4
+    assert pe_id["digest"].number == 5
+
+    kv_ho = pb.disagg_pb2.KvHandoff.DESCRIPTOR.fields_by_name
+    assert kv_ho["prompt_embeds"].number == 23
+    assert kv_ho["prompt_embeds"].message_type == pb.disagg_pb2.PromptEmbedsIdentity.DESCRIPTOR
+
+    pe = pb.request_pb2.PromptEmbeds.DESCRIPTOR.fields_by_name
+    assert pe["identity"].number == 1
+    assert pe["identity"].message_type == pb.disagg_pb2.PromptEmbedsIdentity.DESCRIPTOR
+    assert pe["embeds"].number == 2
+    assert pe["embeds"].message_type == pb.common_pb2.TensorRef.DESCRIPTOR
+
+    req_fields = pb.request_pb2.Request.DESCRIPTOR.fields_by_name
+    assert req_fields["prompt_embeds"].number == 72
+    assert req_fields["prompt_embeds"].message_type == pb.request_pb2.PromptEmbeds.DESCRIPTOR
+
+    stats_req = pb.control_pb2.GetIterationStatsRequest.DESCRIPTOR.fields_by_name
+    assert stats_req["consume_token"].number == 4
+    assert stats_req["consume_token"].has_presence
+
+    stats_resp = pb.control_pb2.GetIterationStatsResponse.DESCRIPTOR.fields_by_name
+    assert stats_resp["remaining_count"].number == 2
+    assert stats_resp["remaining_count"].has_presence
 
 
 def test_v1_4_whisper_suppression_and_runtime_metadata() -> None:

@@ -222,10 +222,16 @@ message GetIterationStatsRequest {
   uint32 max_count = 2;
   // Consume unread rows as in the native executor statistics API. Otherwise read the history.
   bool consume = 3;
+  // Client-generated non-zero idempotency token for consume=true calls (v1.5+). Retrying the
+  // same token after an RPC timeout replays the already-consumed page without popping new rows;
+  // advancing to a new token implicitly acknowledges the previous page.
+  optional uint64 consume_token = 4;
 }
 
 message GetIterationStatsResponse {
   repeated IterationStats stats = 1;
+  // Unread rows remaining pinned after a partial consume (consume=true, max_count>0, no since_iter).
+  optional uint64 remaining_count = 2;
 }
 
 // Subscribe to the KV cache event stream (requires Capabilities.kv.events.mode PUSH or BOTH).

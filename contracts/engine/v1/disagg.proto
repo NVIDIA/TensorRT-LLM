@@ -48,6 +48,20 @@ message MultimodalHandoff {
   InlineTensor mrope_position_deltas = 4;
 }
 
+// Identity of precomputed prompt embeddings (no embedding rows).
+message PromptEmbedsIdentity {
+  // Strictly increasing prompt positions covered by the embedding rows.
+  repeated uint32 positions = 1;
+  // Embedding hidden dimension (H > 0).
+  uint32 hidden_size = 2;
+  // Element dtype (F16, BF16, or F32).
+  DType dtype = 3;
+  // Concatenated 32-byte SHA-256 digests, one per row (len == 32 * len(positions)).
+  bytes row_digests = 4;
+  // Overall 32-byte SHA-256 digest over dtype, shape, positions, and row_digests.
+  bytes digest = 5;
+}
+
 // Effective max_tokens of the context engine (equals PromptInfo.max_tokens of its first row).
 message EffectiveMaxTokens {
   // Effective value (tokens). The generation engine must use it; if its local limit is smaller it
@@ -159,6 +173,8 @@ message KvHandoff {
   // Ticket issued by the context host that the generation-first rendezvous subset must carry verbatim.
   // Forward only.
   RendezvousTicket rendezvous_ticket = 22;
+  // Context-first prompt-embedding identity (carries no embedding rows; absent in generation-first).
+  PromptEmbedsIdentity prompt_embeds = 23;
 
   // 30-39 are reserved for disaggregated n > 1 (for example one handoff per sequence with a seq_index);
   // 40-49 for encoder disaggregation (encoder -> context handoff). To use them, remove the matching

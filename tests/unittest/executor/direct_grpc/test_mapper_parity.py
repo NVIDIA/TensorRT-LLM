@@ -246,6 +246,15 @@ def test_direct_mapper_rejects_unsupported_mm_disagg_and_external_tensors() -> N
     with pytest.raises(ValueError):
         direct_mapper.map_request_proto(req_disagg)
 
+    req_prompt_embeds = pb.request_pb2.Request(
+        handle=6,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    req_prompt_embeds.prompt_embeds.SetInParent()
+    with pytest.raises(ValueError, match="prompt_embeds"):
+        direct_mapper.map_request_proto(req_prompt_embeds)
+
     req_ext = pb.request_pb2.Request(
         handle=5,
         prompt_tokens=[10, 20],

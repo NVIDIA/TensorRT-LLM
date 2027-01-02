@@ -86,9 +86,19 @@ message Request {
   DisaggParams disagg = 70;
   // ZMQ frontends opt in to receiving v1.3 external tensor results for this request.
   bool accepts_external_tensor_results = 71;
+  // Precomputed prompt embeddings (rows + identity for prefill, or identity-only on generation-only).
+  PromptEmbeds prompt_embeds = 72;
 
   // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
   reserved 74 to 79;
+}
+
+// Precomputed prompt embeddings replacing selected prompt token positions.
+message PromptEmbeds {
+  // Position, shape, dtype, and digest identity of the embedding rows.
+  PromptEmbedsIdentity identity = 1;
+  // Contiguous [K, H] host tensor of embedding rows. Required for prefill; absent for identity-only.
+  TensorRef embeds = 2;
 }
 
 // ============================================================================

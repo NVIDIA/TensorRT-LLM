@@ -322,6 +322,11 @@ std::optional<ValidationError> checkMinorVersionAllowlist(
         }
     }
 
+    if (effectiveMinor < 5U && req.has_prompt_embeds())
+    {
+        return rejectMinor("prompt_embeds", 5U);
+    }
+
     std::string unknownPath;
     if (hasUnknownFieldsRecursive(req, unknownPath))
     {
@@ -1152,6 +1157,12 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
             return makeError(index, handle, pbv1::ERROR_CODE_PHASE_NOT_SUPPORTED, pbv1::RETRY_SCOPE_NONE, "phase",
                 "Requested disagg phase is not supported by this engine");
         }
+    }
+
+    if (request.has_prompt_embeds())
+    {
+        return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "prompt_embeds",
+            "Request.prompt_embeds is not supported on direct rank-0 serving");
     }
 
     if (auto err = validateStop(request, mCaps, index, handle))

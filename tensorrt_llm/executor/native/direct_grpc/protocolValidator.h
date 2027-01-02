@@ -84,7 +84,7 @@ using HandleSet = std::unordered_set<uint64_t, SplitMix64Hash>;
 
 //! Highest trtllm.engine.v1 protocol version supported by the native direct-rank server.
 constexpr uint32_t kDirectProtocolMajor = 1U;
-constexpr uint32_t kDirectProtocolMinor = 4U;
+constexpr uint32_t kDirectProtocolMinor = 5U;
 
 //! Maximum token IDs allowed per Whisper suppression list in StopParams.
 constexpr size_t kMaxSuppressTokenIds = 4096U;

@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 from datetime import datetime
 
-from google.protobuf.descriptor import FieldDescriptor
+from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message
 
 from ...contracts.engine.v1.bindings import stats_pb2
@@ -47,21 +49,113 @@ _NATIVE_STATS_NAMES = {
 _ENUM_PREFIX = {"stage": "REQUEST_STAGE_", "scheduler_mode": "SCHEDULER_MODE_"}
 
 
-def _native_name(msg: Message, field: FieldDescriptor) -> str:
-    return _NATIVE_STATS_NAMES.get(msg.DESCRIPTOR.name, {}).get(field.name, field.json_name)
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FieldPlan:
+    proto_name: str
+    native_name: str
+    is_message: bool
+    is_repeated: bool
+    has_presence: bool
+    default_value: object
+    is_bytes: bool
+    enum_by_str: dict[str, int] | None
+    enum_by_num: dict[int, str] | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _MessagePlan:
+    fields: tuple[_FieldPlan, ...]
+    by_field: dict[FieldDescriptor, _FieldPlan]
+
+
+_PLAN_CACHE: dict[Descriptor, _MessagePlan] = {}
+
+
+def _get_message_plan(descriptor: Descriptor) -> _MessagePlan:
+    plan = _PLAN_CACHE.get(descriptor)
+    if plan is not None:
+        return plan
+    overrides = _NATIVE_STATS_NAMES.get(descriptor.name, {})
+    fields: list[_FieldPlan] = []
+    by_field: dict[FieldDescriptor, _FieldPlan] = {}
+    for field in descriptor.fields:
+        native_name = overrides.get(field.name, field.json_name)
+        enum_by_str: dict[str, int] | None = None
+        enum_by_num: dict[int, str] | None = None
+        if field.enum_type is not None:
+            prefix = _ENUM_PREFIX[field.name]
+            enum_by_str = {}
+            enum_by_num = {}
+            for ev in field.enum_type.values:
+                short = ev.name.removeprefix(prefix)
+                enum_by_str[short] = ev.number
+                enum_by_num[ev.number] = short if field.name == "stage" else short.lower()
+        fp = _FieldPlan(
+            proto_name=field.name,
+            native_name=native_name,
+            is_message=field.message_type is not None,
+            is_repeated=field.is_repeated,
+            has_presence=field.has_presence,
+            default_value=field.default_value,
+            is_bytes=field.type == FieldDescriptor.TYPE_BYTES,
+            enum_by_str=enum_by_str,
+            enum_by_num=enum_by_num,
+        )
+        fields.append(fp)
+        by_field[field] = fp
+    plan = _MessagePlan(fields=tuple(fields), by_field=by_field)
+    _PLAN_CACHE[descriptor] = plan
+    return plan
+
+
+def _parse_wall_time_unix_ms(timestamp: object) -> int | None:
+    if not timestamp:
+        return None
+    if not isinstance(timestamp, str):
+        # Preserve exact TypeError semantics of datetime.fromisoformat(timestamp).
+        datetime.fromisoformat(timestamp)  # type: ignore[arg-type]
+    try:
+        # Fast path for the hot native format "%m-%d-%Y %H:%M:%S.%f" (requires "." + 1..6 digits).
+        if (
+            len(timestamp) >= 21
+            and timestamp[2] == "-"
+            and timestamp[5] == "-"
+            and timestamp[10] == " "
+            and timestamp[13] == ":"
+            and timestamp[16] == ":"
+            and timestamp[19] == "."
+            and 1 <= len(timestamp) - 20 <= 6
+            and timestamp[20:].isascii()
+            and timestamp[20:].isdigit()
+        ):
+            iso = f"{timestamp[6:10]}-{timestamp[0:2]}-{timestamp[3:5]}{timestamp[10:]}"
+            try:
+                dt = datetime.fromisoformat(iso)
+            except ValueError:
+                dt = datetime.strptime(timestamp, "%m-%d-%Y %H:%M:%S.%f")
+        else:
+            try:
+                dt = datetime.fromisoformat(timestamp)
+            except ValueError:
+                dt = datetime.strptime(timestamp, "%m-%d-%Y %H:%M:%S.%f")
+        wall_ms = int(dt.timestamp() * 1000)
+        return wall_ms if wall_ms >= 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _encode_stats_fields(msg: Message, row: dict) -> dict:
+    plan = _get_message_plan(msg.DESCRIPTOR)
     extras = row.copy()
-    for field in msg.DESCRIPTOR.fields:
-        key = _native_name(msg, field)
+    for fp in plan.fields:
+        key = fp.native_name
         value = row.get(key)
         if value is None:
             continue
 
-        if field.message_type is not None:
-            child = getattr(msg, field.name)
-            if field.is_repeated:
+        if fp.is_message:
+            child = getattr(msg, fp.proto_name)
+            if fp.is_repeated:
                 remainder = [_encode_stats_fields(child.add(), item) for item in value]
             else:
                 child.SetInParent()
@@ -70,17 +164,28 @@ def _encode_stats_fields(msg: Message, row: dict) -> dict:
                 extras[key] = remainder
                 continue
         else:
-            if field.enum_type is not None and isinstance(value, str):
-                enum_value = field.enum_type.values_by_name.get(
-                    _ENUM_PREFIX[field.name] + value.upper()
-                )
-                if enum_value is None:
+            if fp.enum_by_str is not None and isinstance(value, str):
+                enum_num = fp.enum_by_str.get(value.upper())
+                if enum_num is None:
                     continue
-                value = enum_value.number
-            setattr(msg, field.name, value)
-            # Native statistics include zero-valued scalars that have implicit
-            # presence on the wire. Preserve the keys for dictionary consumers.
-            if not field.has_presence and value == field.default_value:
+                value = enum_num
+            if (
+                not fp.has_presence
+                and value == fp.default_value
+                and (
+                    (
+                        type(value) is type(fp.default_value)
+                        and (not isinstance(value, float) or math.copysign(1.0, value) > 0.0)
+                    )
+                    or (isinstance(fp.default_value, float) and type(value) is int)
+                )
+            ):
+                # Native statistics include zero-valued scalars that have implicit
+                # presence on the wire. Preserve the keys for dictionary consumers
+                # without redundant protobuf setattr calls.
+                continue
+            setattr(msg, fp.proto_name, value)
+            if not fp.has_presence and value == fp.default_value:
                 continue
         extras.pop(key)
     return extras
@@ -89,14 +194,10 @@ def _encode_stats_fields(msg: Message, row: dict) -> dict:
 def iteration_stats_from_native(row: dict) -> stats_pb2.IterationStats:
     msg = stats_pb2.IterationStats()
     extras = _encode_stats_fields(msg, row)
-    timestamp = row.get("timestamp")
-    if timestamp:
+    wall_ms = _parse_wall_time_unix_ms(row.get("timestamp"))
+    if wall_ms is not None:
         try:
-            try:
-                dt = datetime.fromisoformat(timestamp)
-            except ValueError:
-                dt = datetime.strptime(timestamp, "%m-%d-%Y %H:%M:%S.%f")
-            msg.wall_time_unix_ms = int(dt.timestamp() * 1000)
+            msg.wall_time_unix_ms = wall_ms
         except (ValueError, OverflowError, OSError):
             pass
     # Older per-worker rows use attentionDpRank. Keep that key for callers.
@@ -113,23 +214,28 @@ def iteration_stats_from_native(row: dict) -> stats_pb2.IterationStats:
 
 
 def _decode_stats_fields(msg: Message, extras: dict) -> dict:
+    plan = _get_message_plan(msg.DESCRIPTOR)
+    by_field = plan.by_field
     row = extras.copy()
     for field, value in msg.ListFields():
-        key = _native_name(msg, field)
-        if field.message_type is not None:
-            if field.is_repeated:
-                items = row.get(key, [{}] * len(value))
-                row[key] = [
-                    _decode_stats_fields(child, extra) for child, extra in zip(value, items)
-                ]
+        fp = by_field[field]
+        key = fp.native_name
+        if fp.is_message:
+            if fp.is_repeated:
+                items = row.get(key)
+                if items is None:
+                    row[key] = [_decode_stats_fields(child, {}) for child in value]
+                else:
+                    row[key] = [
+                        _decode_stats_fields(child, extra) for child, extra in zip(value, items)
+                    ]
             else:
                 row[key] = _decode_stats_fields(value, row.get(key, {}))
-        elif field.enum_type is not None:
-            enum_value = field.enum_type.values_by_number.get(value)
-            if enum_value is not None:
-                name = enum_value.name.removeprefix(_ENUM_PREFIX[field.name])
-                row.setdefault(key, name if field.name == "stage" else name.lower())
-        elif field.type != FieldDescriptor.TYPE_BYTES:
+        elif fp.enum_by_num is not None:
+            name = fp.enum_by_num.get(value)
+            if name is not None:
+                row.setdefault(key, name)
+        elif not fp.is_bytes:
             row.setdefault(key, value)
     return row
 

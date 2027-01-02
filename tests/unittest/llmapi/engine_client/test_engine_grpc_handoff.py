@@ -774,3 +774,15 @@ def test_first_token_logprobs_representations(
         assert isinstance(item, dict) and set(item) == {55, 9}
         assert item[55].logprob == pytest.approx(-0.25) and item[55].rank == 1
         assert item[9].logprob == pytest.approx(-1.5) and item[9].rank == 2
+
+
+def test_context_response_rejects_prompt_embeds_in_kv_handoff() -> None:
+    _, kv = _signed(key=None, unk_kv=False)
+    kv.prompt_embeds.positions.extend([0, 1])
+    kv.prompt_embeds.hidden_size = 4
+    kv.prompt_embeds.dtype = common_pb2.DTYPE_F32
+    kv.prompt_embeds.row_digests = b"\x01" * 64
+    kv.prompt_embeds.digest = b"\x02" * 32
+    raw = disagg_pb2.SignedHandoff(handoff_bytes=kv.SerializeToString()).SerializeToString()
+    with pytest.raises(EngineProtocolError, match=r"KvHandoff\.prompt_embeds is unsupported"):
+        h.decode_context_response(common_pb2.FINISH_REASON_CONTEXT_DONE, raw_signed_handoff=raw)
