@@ -2354,3 +2354,163 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
     assert gen_item.request.context_phase_params is not None
     assert gen_item.request.context_phase_params.req_id == 7
+
+
+def _make_abort_race_worker(*, with_cancel_transfer: bool = True) -> BaseWorker:
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.rank = 0
+    worker.start = lambda: None
+    worker.tokenizer = None
+    worker.llm_args = None
+    worker._backend = "pytorch"
+    worker.proxy_holds_results = False
+    worker.postproc_queues = None
+    worker.postproc_config = SimpleNamespace(num_postprocess_workers=0)
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._results_lock = RLock()
+    worker._refused_client_ids = set()
+    worker._pending_abort_client_ids = set()
+    worker._wire_request_origins = {}
+    worker._wire_external_tensor_result_clients = set()
+    worker._error_queue = Queue()
+    engine = SimpleNamespace(
+        can_enqueue_requests=lambda: True,
+        _can_enqueue_cancellation=lambda: True,
+        cancel_request=MagicMock(),
+    )
+    if with_cancel_transfer:
+        engine._cancel_context_transfer = MagicMock()
+    worker.engine = engine
+    return worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_cancel_transfer", [True, False],
+                         ids=["with_transfer_hook", "without_transfer_hook"])
+def test_abort_during_submit_enqueue_cancels_after_registration(
+        with_cancel_transfer: bool) -> None:
+    """An abort arriving while submit() is inside _enqueue_request() cancels once request_id is registered."""
+    from threading import Thread
+
+    worker = _make_abort_race_worker(with_cancel_transfer=with_cancel_transfer)
+    entered_enqueue = Event()
+    release_enqueue = Event()
+
+    def _slow_enqueue(request, **_kwargs):
+        entered_enqueue.set()
+        assert release_enqueue.wait(timeout=5.0)
+        return 9001
+
+    worker._enqueue_request = _slow_enqueue
+    errors: list[BaseException] = []
+
+    def _run_submit():
+        try:
+            req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=16))
+            req.set_id(42)
+            worker.submit(req)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_submit = Thread(target=_run_submit, daemon=True)
+    t_submit.start()
+    assert entered_enqueue.wait(timeout=5.0)
+
+    worker.abort_request(42)
+    release_enqueue.set()
+    t_submit.join(timeout=5.0)
+    assert not t_submit.is_alive()
+    assert not errors
+
+    worker.engine.cancel_request.assert_called_once_with(9001)
+    if with_cancel_transfer:
+        worker.engine._cancel_context_transfer.assert_not_called()
+    assert worker._client_id_to_request_id[42] == 9001
+    assert 42 in worker._results
+    assert 42 not in worker._pending_abort_client_ids
+
+
+@pytest.mark.cpu_only
+def test_abort_during_failing_submit_clears_pending_abort() -> None:
+    """A failed _enqueue_request() clears any pending abort recorded during submission."""
+    from threading import Thread
+
+    worker = _make_abort_race_worker(with_cancel_transfer=True)
+    entered_enqueue = Event()
+    release_enqueue = Event()
+
+    def _failing_enqueue(request, **_kwargs):
+        entered_enqueue.set()
+        assert release_enqueue.wait(timeout=5.0)
+        raise RequestError("LoRA load failed")
+
+    worker._enqueue_request = _failing_enqueue
+    caught: list[BaseException] = []
+
+    def _run_submit():
+        try:
+            req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=16))
+            req.set_id(77)
+            worker.submit(req)
+        except BaseException as exc:
+            caught.append(exc)
+
+    t_submit = Thread(target=_run_submit, daemon=True)
+    t_submit.start()
+    assert entered_enqueue.wait(timeout=5.0)
+
+    worker.abort_request(77)
+    release_enqueue.set()
+    t_submit.join(timeout=5.0)
+    assert not t_submit.is_alive()
+
+    assert len(caught) == 1 and isinstance(caught[0], RequestError)
+    worker.engine.cancel_request.assert_not_called()
+    worker.engine._cancel_context_transfer.assert_not_called()
+    assert 77 not in worker._results
+    assert 77 not in worker._client_id_to_request_id
+    assert 77 not in worker._pending_abort_client_ids
+
+
+@pytest.mark.cpu_only
+def test_abort_and_fast_retirement_before_submit_publishes_leaves_no_leak(
+) -> None:
+    """Retiring a request before submit() publishes request_id forwards context-transfer cleanup without leaking."""
+    worker = _make_abort_race_worker(with_cancel_transfer=True)
+
+    def _enqueue_and_retire(request, **_kwargs):
+        worker.abort_request(request.id)
+        worker._pop_result(request.id)
+        return 9003
+
+    worker._enqueue_request = _enqueue_and_retire
+    req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=16))
+    req.set_id(88)
+    worker.submit(req)
+
+    worker.engine.cancel_request.assert_not_called()
+    worker.engine._cancel_context_transfer.assert_called_once_with(88)
+    assert 88 not in worker._results
+    assert 88 not in worker._client_id_to_request_id
+    assert 88 not in worker._pending_abort_client_ids
+
+
+@pytest.mark.cpu_only
+def test_abort_after_submit_and_after_finish_preserve_existing_behavior(
+) -> None:
+    """Post-submit aborts cancel immediately; post-retirement aborts delegate to _cancel_context_transfer."""
+    worker = _make_abort_race_worker(with_cancel_transfer=True)
+    worker._enqueue_request = lambda request, **_kwargs: 9004
+
+    req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=16))
+    req.set_id(99)
+    worker.submit(req)
+    worker.abort_request(99)
+    worker.engine.cancel_request.assert_called_once_with(9004)
+    worker.engine._cancel_context_transfer.assert_not_called()
+
+    worker._pop_result(99)
+    worker.abort_request(99)
+    worker.engine._cancel_context_transfer.assert_called_once_with(99)
