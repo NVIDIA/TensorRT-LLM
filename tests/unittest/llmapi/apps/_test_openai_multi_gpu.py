@@ -140,10 +140,16 @@ async def test_chat_streaming_tp2(async_client: openai.AsyncOpenAI,
         max_completion_tokens=1,
         stream=True,
     )
+    roles = []
+    finish_reasons = []
     async for chunk in stream:
-        delta = chunk.choices[0].delta
-        if delta.role:
-            assert delta.role == "assistant"
+        choice = chunk.choices[0]
+        if choice.delta.role:
+            roles.append(choice.delta.role)
+        if choice.finish_reason is not None:
+            finish_reasons.append(choice.finish_reason)
+    assert roles == ["assistant"]
+    assert finish_reasons
 
 
 @skip_single_gpu

@@ -63,7 +63,7 @@ def test_real_adapter_serializes_authoritative_trt_identity():
     ],
     ids=["transform-abi", "format", "backend", "artifact"],
 )
-def test_incompatible_identity_falls_back_before_receiver_mutation(
+def test_incompatible_identity_rejects_before_receiver_mutation(
     incompatible_identity,
 ):
     trtllm, load_strategy, rdma_strategy = _mx_modules()

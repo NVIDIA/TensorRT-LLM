@@ -364,7 +364,9 @@ def test_warm_extension_work(kind: Literal["merge", "expand"], large: bool) -> N
     query = history + "z" * delta
     assert ((len(query) - start) / ratio > 2 * run.config.checkpoint_tokens) == large
     run.encode(history)
-    run.encode(query, _extension_bound(run.reference, run.config, history, query))
+    work = run.encode(query, _extension_bound(run.reference, run.config, history, query))
+    assert work.selected_extension is True
+    assert bool(work.divergent) is large
 
 
 @pytest.mark.parametrize("phase", [-1, 0, 1], ids=["before", "at", "after"])

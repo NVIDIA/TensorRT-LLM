@@ -55,12 +55,10 @@ class TestLlmDefaultBackend:
                                    "_run_llmapi_llm.py")
         print(f"script_path: {script_path}")
 
-        # Test with pytorch backend
-        pytorch_cmd = [
-            script_path, "--model_dir", model_path, "--backend", "pytorch"
-        ]
+        # Test default PyTorch backend startup logging
+        pytorch_cmd = [script_path, "--model_dir", model_path]
 
         pytorch_output = venv_check_output(llm_venv, pytorch_cmd)
 
-        # Check that pytorch backend keyword appears in logs
+        # Check that default PyTorch backend appears in logs
         assert "Using LLM with PyTorch backend" in pytorch_output, f"Expected 'pytorch' in logs, got: {pytorch_output}"
