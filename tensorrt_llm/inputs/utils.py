@@ -82,7 +82,7 @@ def load_image(image: Union[str, Image.Image],
     assert format in ["pt", "pil"], "format must be either Pytorch or PIL"
 
     if isinstance(image, Image.Image):
-        return image.convert('RGB')
+        return convert_image_mode(image.copy(), "RGB")
 
     if isinstance(image, str) and urlparse(image).scheme in ("", "file"):
         image = _load_and_convert_image(Path(_normalize_file_uri(image)))
@@ -102,7 +102,7 @@ async def async_load_image(
     assert format in ["pt", "pil"], "format must be either Pytorch or PIL"
 
     if isinstance(image, Image.Image):
-        return image.convert('RGB')
+        return convert_image_mode(image.copy(), "RGB")
 
     if urlparse(image).scheme not in ("http", "https"):
         return await asyncio.to_thread(load_image, image, format, device)
