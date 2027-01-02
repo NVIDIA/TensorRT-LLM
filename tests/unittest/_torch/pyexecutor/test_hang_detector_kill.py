@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -141,7 +141,12 @@ def test_checkpoint_schedules_no_work_on_the_detector_loop(
         for _ in range(10):
             hd.checkpoint()
         with hd.pause():
-            hd.checkpoint()
+            with hd.pause():
+                with hd.extend(60):
+                    hd.checkpoint()
+        with hd.extend(120):
+            with hd.extend(60):
+                hd.checkpoint()
         hd.checkpoint()
         hd.disarm()
         assert woken == []
@@ -233,6 +238,162 @@ def test_pause_suppresses_detection(monkeypatch: pytest.MonkeyPatch) -> None:
         poll()
         assert fired == [1]
         assert hd.detected() is True
+    finally:
+        hd.stop()
+
+
+def _make_fake_clock_detector(monkeypatch: pytest.MonkeyPatch, timeout: int = 10):
+    """Build an active HangDetector driven by a controllable monotonic clock."""
+    clock = [1000.0]
+    fired: list[float] = []
+    hd = HangDetector(timeout=timeout, on_detected=lambda: fired.append(clock[0]))
+
+    async def stop_after_poll(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    def poll() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(hd._watch())
+
+    monkeypatch.setattr(hang_detector_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(hang_detector_module, "asyncio", SimpleNamespace(sleep=stop_after_poll))
+    hd.active = True
+    return hd, clock, fired, poll
+
+
+def test_nested_extend_preserves_outer_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        hd.checkpoint()
+        with hd.extend(3600):
+            outer_deadline = clock[0] + 3600.0
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 3600.0
+            clock[0] += 5.0
+            with hd.extend(60):
+                assert hd._deadline == outer_deadline
+                assert hd._active_budget == 3600.0
+            # Exiting the shorter inner extend must keep the outer deadline intact.
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 3600.0
+            clock[0] += 100.0
+            poll()
+            assert fired == []
+        # Exiting the outer extend resets to a fresh timeout.
+        assert hd._deadline == clock[0] + 10.0
+        assert hd._active_budget == 10.0
+        clock[0] += 10.0
+        poll()
+        assert len(fired) == 1
+    finally:
+        hd.stop()
+
+
+def test_nested_extend_restores_outer_or_fresh_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        hd.checkpoint()
+        with hd.extend(60):
+            outer_deadline = clock[0] + 60.0
+            with hd.extend(3600):
+                assert hd._deadline == clock[0] + 3600.0
+                clock[0] += 5.0
+            # Inner exited before outer expiry: restore outer deadline and budget.
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 60.0
+            with hd.extend(3600):
+                clock[0] += 100.0
+            # Outer already elapsed while inner was active: reset to fresh timeout.
+            assert hd._deadline == clock[0] + 10.0
+            assert hd._active_budget == 10.0
+            poll()
+            assert fired == []
+    finally:
+        hd.stop()
+
+
+def test_nested_pause_keeps_detector_disarmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        hd.checkpoint()
+        with hd.pause():
+            with hd.pause():
+                assert hd._deadline == math.inf
+                clock[0] += 20.0
+                poll()
+                assert fired == []
+            assert hd._deadline == math.inf
+            clock[0] += 20.0
+            poll()
+            assert fired == []
+        assert hd._deadline == clock[0] + 10.0
+        clock[0] += 10.0
+        poll()
+        assert len(fired) == 1
+    finally:
+        hd.stop()
+
+
+def test_extend_inside_pause_stays_disarmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        hd.checkpoint()
+        with hd.pause():
+            with hd.extend(60):
+                assert hd._deadline == math.inf
+                clock[0] += 120.0
+                poll()
+                assert fired == []
+            assert hd._deadline == math.inf
+            clock[0] += 120.0
+            poll()
+            assert fired == []
+        assert hd._deadline == clock[0] + 10.0
+    finally:
+        hd.stop()
+
+
+def test_pause_inside_extend_restores_outer_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        hd.checkpoint()
+        with hd.extend(3600):
+            outer_deadline = clock[0] + 3600.0
+            with hd.pause():
+                assert hd._deadline == math.inf
+                clock[0] += 20.0
+                poll()
+                assert fired == []
+            assert hd._deadline == outer_deadline
+            assert hd._active_budget == 3600.0
+            with hd.pause():
+                clock[0] += 4000.0
+            # Outer deadline elapsed during pause: reset to fresh timeout.
+            assert hd._deadline == clock[0] + 10.0
+            assert hd._active_budget == 10.0
+            poll()
+            assert fired == []
+    finally:
+        hd.stop()
+
+
+def test_standalone_extend_arms_unarmed_detector(monkeypatch: pytest.MonkeyPatch) -> None:
+    hd, clock, fired, poll = _make_fake_clock_detector(monkeypatch, timeout=10)
+    try:
+        with hd.extend(60):
+            assert hd._deadline == clock[0] + 60.0
+            assert hd._active_budget == 60.0
+            clock[0] += 30.0
+            poll()
+            assert fired == []
+        assert hd._deadline == clock[0] + 10.0
+        assert hd._active_budget == 10.0
     finally:
         hd.stop()
 

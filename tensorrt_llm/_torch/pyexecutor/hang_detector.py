@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -499,9 +499,9 @@ class HangDetector:
       healthy job, so this bound is as load-bearing as detection itself.
     - ``start()`` leaves detection disarmed; the first ``checkpoint()`` arms it,
       so the start-to-first-checkpoint window is not hang-eligible.
-    - ``pause()`` suppresses detection in scope and re-arms on exit. It does
-      not nest: leaving an inner ``pause()`` re-arms while an outer one is
-      still open.
+    - ``pause()`` and ``extend()`` nest: leaving an inner scope restores the
+      enclosing paused state or deadline (or a fresh ``timeout`` if the
+      enclosing deadline has already elapsed).
     - Detection never stops while active: not after firing, and not if
       ``on_detected`` raises an ``Exception``. ``on_detected`` is not
       idempotent, so a single lapse invokes it once.
@@ -536,6 +536,8 @@ class HangDetector:
         # A plain float store is the entire cost of ``checkpoint()``.
         self._deadline = math.inf
         self._active_budget: float = float(self.timeout)
+        self._pause_depth: int = 0
+        self._extend_stack: list[tuple[float, float]] = []
 
     def start(self):
         """Enable hang detection."""
@@ -557,6 +559,8 @@ class HangDetector:
             # Disarmed until the first checkpoint so startup does not lapse.
             # Stored before ``active`` is published so a checkpoint racing this
             # call cannot have its arm overwritten here.
+            self._pause_depth = 0
+            self._extend_stack.clear()
             self._deadline = math.inf
             self.active = True
 
@@ -669,6 +673,26 @@ class HangDetector:
         """Disarm hang detection until the next checkpoint."""
         self._deadline = math.inf
 
+    def _restore_deadline(self) -> None:
+        """Restore the enclosing pause or extend deadline after a scope exits."""
+        if not self.active:
+            return
+        if self._pause_depth > 0:
+            self.disarm()
+            return
+        if not self._extend_stack:
+            self.checkpoint()
+            return
+        base_budget = float(self.timeout)
+        base_deadline = time.monotonic() + base_budget
+        best_deadline, best_budget = max(self._extend_stack, key=lambda item: item[0])
+        if best_deadline > base_deadline:
+            self._active_budget = best_budget
+            self._deadline = best_deadline
+        else:
+            self._active_budget = base_budget
+            self._deadline = base_deadline
+
     @contextmanager
     def extend(self, seconds: float):
         """Extend the hang deadline to at least ``seconds`` in scope without tightening it."""
@@ -677,13 +701,19 @@ class HangDetector:
             return
         budget = max(float(self.timeout), float(seconds))
         new_deadline = time.monotonic() + budget
-        if self._deadline == math.inf or new_deadline > self._deadline:
+        entry = (new_deadline, budget)
+        self._extend_stack.append(entry)
+        if self._pause_depth == 0 and (self._deadline == math.inf or new_deadline > self._deadline):
             self._active_budget = budget
             self._deadline = new_deadline
         try:
             yield
         finally:
-            self.checkpoint()
+            if self._extend_stack and self._extend_stack[-1] is entry:
+                self._extend_stack.pop()
+            elif entry in self._extend_stack:
+                self._extend_stack.remove(entry)
+            self._restore_deadline()
 
     def cancel_task(self) -> None:
         """Compatibility alias for :meth:`disarm`.
@@ -698,15 +728,20 @@ class HangDetector:
     @contextmanager
     def pause(self):
         """Pause hang detection in scope."""
+        self._pause_depth += 1
         self.disarm()
         try:
             yield
         finally:
-            self.checkpoint()
+            if self._pause_depth > 0:
+                self._pause_depth -= 1
+            self._restore_deadline()
 
     def stop(self):
         """Stop hang detection."""
         self.active = False
+        self._pause_depth = 0
+        self._extend_stack.clear()
         self.disarm()
         if self.loop is not None:
             # Cancel all pending tasks before stopping the loop
