@@ -19,6 +19,7 @@ from .kv_events import data_parallel_size, events_config
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+    from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
 
 # The adapter can translate these OpenEngine fields into GuidedDecodingParams.
 ADAPTER_GUIDES = frozenset(
@@ -156,7 +157,7 @@ def resolve_kv_transfer_backend(llm: object, facts: OpenEngineFacts | None = Non
     return _kv_transfer_backend_for(getattr(llm, "args", None), remote)
 
 
-def resolve_engine_facts(llm: object) -> OpenEngineFacts:
+def resolve_engine_facts(llm: object, profile: ExecutionProfile | None = None) -> OpenEngineFacts:
     """Resolve Control and Generate inputs afresh after each capability update."""
     remote = remote_engine_capabilities(llm)
     if remote is not None:
@@ -169,16 +170,21 @@ def resolve_engine_facts(llm: object) -> OpenEngineFacts:
     model = remote.model if remote is not None else args
     kv = remote.capabilities.kv if remote is not None else getattr(args, "kv_cache_config", None)
     transfer_backend = _kv_transfer_backend_for(args, remote)
+    dp_size = topology.attention_dp_size if topology else data_parallel_size(llm)
+    if profile is not None and not profile.enable_attention_dp:
+        dp_size = 1
     return OpenEngineFacts(
         remote=remote,
         tp=topology.tp if topology else getattr(args, "tensor_parallel_size", None),
         pp=topology.pp if topology else getattr(args, "pipeline_parallel_size", None),
         cp=topology.cp if topology else getattr(args, "context_parallel_size", None),
-        dp_size=topology.attention_dp_size if topology else data_parallel_size(llm),
+        dp_size=dp_size,
         dp_targeting=topology is None or topology.dp_targeting,
         omit_dp_hints=topology is not None and topology.omit_dp_hints,
         max_seq_len=getattr(model, "max_seq_len", None),
-        max_batch_size=getattr(model, "max_batch_size", None),
+        max_batch_size=profile.max_batch_size
+        if profile
+        else getattr(model, "max_batch_size", None),
         max_num_tokens=getattr(model, "max_num_tokens", None),
         tokens_per_block=getattr(kv, "tokens_per_block", None),
         guided_modes=_guides(llm, remote),

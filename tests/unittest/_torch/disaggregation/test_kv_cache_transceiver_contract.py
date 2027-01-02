@@ -91,6 +91,8 @@ def test_v2_early_return_paths_are_typed() -> None:
     v2._ever_had_send_session = False
     v2._ctx_need_tp_sync = False
     v2._ctx_need_pp_sync = False
+    v2._mapping = SimpleNamespace(pp_size=1)
+    v2._transfer_worker = Mock()
     ctx_status = v2.check_context_transfer_status(0)
     assert isinstance(ctx_status, CtxTransferStatus)
     assert ctx_status == CtxTransferStatus([], [])

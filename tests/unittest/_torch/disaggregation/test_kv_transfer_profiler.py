@@ -708,6 +708,8 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
     owner._recv_sessions = {}
     owner._recv_reqs = {}
     owner._ever_had_send_session = False
+    owner._mapping = SimpleNamespace(pp_size=1)
+    owner._transfer_worker = Mock()
     owner._ctx_need_tp_sync = False
     owner._ctx_need_pp_sync = False
     mock_kv_transport(
@@ -749,7 +751,6 @@ def test_v2_legacy_task_failure_survives_deferred_cancellation(
     if retirement_path in ("peer_cancel", "direct_peer_cancel"):
         owner._ever_had_send_session = True
         owner._dist = Mock()
-        owner._transfer_worker = Mock()
         sender._sessions_lock = Lock()
         sender._sessions = owner._send_sessions
         sender._get_session = sender._sessions.get
@@ -2944,6 +2945,8 @@ def test_kv_hooks_follow_startup_selection(owner_type: type[KvCacheTransceiver])
     owner = object.__new__(owner_type)
     if isinstance(owner, KvCacheTransceiverV2):
         owner._ever_had_send_session = False
+        owner._mapping = SimpleNamespace(pp_size=1)
+        owner._transfer_worker = Mock()
         owner._ctx_need_tp_sync = owner._ctx_need_pp_sync = False
     else:
         assert isinstance(owner, BindKvCacheTransceiver)

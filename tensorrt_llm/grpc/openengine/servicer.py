@@ -76,6 +76,8 @@ from .streaming import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm.serve.api.ops.worker_profiles.serving import WorkerProfileServing
+
     from . import encoder_nixl
 
 
@@ -332,11 +334,17 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
         max_media_preparations: int = 4,
+        worker_profiles: "WorkerProfileServing | None" = None,
         media_io_kwargs: dict[str, Any] | None = None,
+        engine_managed_routing: bool = False,
+        fixed_role: str | None = None,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
+        self.worker_profiles = worker_profiles
+        self._fixed_role = fixed_role
+        self.engine_managed_routing = engine_managed_routing
         self._input_executor = input_executor
         self._media_executor = media_executor
         self._media_defaults = _media_options(media_io_kwargs, from_server=True)
@@ -413,6 +421,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         """Cached media modalities."""
         return self._media_capabilities.modalities
 
+    @property
+    def worker_role(self) -> str | None:
+        """Return the dedicated local role, or None for per-request routing."""
+        if self.worker_profiles is not None:
+            return self.worker_profiles.current.role
+        return self._fixed_role
+
     def active_request_count(self) -> int:
         """Requests accepted and not yet completed."""
         return len(self._active_requests)
@@ -482,11 +497,26 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         request: generation_pb2.GenerateRequest,
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[generation_pb2.GenerateResponse]:
+        request_metrics = RequestMetrics(self._metrics) if self._metrics else None
+        profiles = self.worker_profiles
+        admitted = False
         local_request = None
         registration = None
         reservation = None
-        request_metrics = RequestMetrics(self._metrics) if self._metrics else None
         try:
+            if profiles is not None:
+                assignments = [
+                    value
+                    for key, value in context.invocation_metadata()
+                    if key == "x-trtllm-worker-profile"
+                ]
+                if not assignments and self.engine_managed_routing:
+                    assignments = [profiles.assignment]
+                admitted = len(assignments) == 1 and profiles.admit(assignments[0])
+                if not admitted:
+                    await context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION, "Stale or unavailable worker profile"
+                    )
             if not request.request_id:
                 await context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT, "request_id must be non-empty"
@@ -540,6 +570,8 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                         request_metrics.observe_exception(error)
                     await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             finally:
+                if profiles is not None and admitted:
+                    profiles.release()
                 if request_metrics is not None:
                     status = context.code()
                     remaining = context.time_remaining()
@@ -582,17 +614,31 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             prepared_input = _prepare_input_from_request(
                 request, self._llm, self._media_capabilities, self._media_defaults
             )
-            facts = resolve_engine_facts(self._llm)
+            profiles = self.worker_profiles
+            facts = resolve_engine_facts(self._llm, profiles.current if profiles else None)
             sampling_params = sampling_params_from_request(
                 request,
                 self._llm.args.guided_decoding_backend,
                 allowed_guides=facts.guided_modes if facts.remote is not None else None,
             )
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
+            if self.engine_managed_routing:
+                if target_dp_rank not in (None, 0):
+                    raise ValueError("Engine-managed routing accepts only logical DP target 0")
+                # Logical target 0 addresses the worker. The engine chooses the physical rank.
+                target_dp_rank = None
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
             )
+            role = self.worker_role
+            if role is not None:
+                phase = "context_only" if role == "CONTEXT" else "generation_only"
+                if disaggregated_params is None or disaggregated_params.request_type != phase:
+                    raise ValueError("Request does not match the active worker role")
+                if profiles is not None:
+                    # Admission pins the epoch until Generate releases the stream.
+                    disaggregated_params.worker_assignment = profiles.assignment
             is_prefill = (
                 disaggregated_params is not None
                 and disaggregated_params.request_type == "context_only"

@@ -464,6 +464,8 @@ struct BaseAgentConfig
     /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
     /// agent auto-detects the host NUMA node closest to the active CUDA device.
     std::optional<int> numaNode{std::nullopt};
+    /// Keep outgoing NIXL writes on a separate UCX worker when peers can refresh KV registrations.
+    bool enableKvSleep{false};
 };
 
 class BaseTransferAgent

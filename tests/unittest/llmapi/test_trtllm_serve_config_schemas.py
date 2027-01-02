@@ -406,6 +406,7 @@ _COLD_PAGE_FORMAT_CASES = [
                 "cache_transceiver_config": {
                     "nixl_progress_thread_delay_us": 0,
                     "nixl_num_workers": 2,
+                    "enable_kv_sleep": True,
                     "enable_nixl_numa_affinity": False,
                 }
             },
@@ -424,6 +425,30 @@ _COLD_PAGE_FORMAT_CASES = [
         (
             generator.SERVE_SCHEMA,
             {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"sleep_config": None, "cache_transceiver_config": {"enable_kv_sleep": True}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"enable_kv_sleep": True, "backend": "MPI"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"enable_kv_sleep": True, "transceiver_runtime": "CPP"}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"enable_kv_sleep": "invalid"}},
             False,
         ),
         (
@@ -906,6 +931,29 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("options", "valid"),
+    [
+        ({"kv_transfer_timeout_ms": None}, False),
+        ({"transceiver_runtime": None}, False),
+        ({"transceiver_runtime": None, "enable_pipelined_transfer": True}, True),
+    ],
+)
+def test_kv_sleep_transport_matches_runtime(
+    schemas: dict[str, dict], options: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    transport = {"enable_kv_sleep": True, **options}
+    config = {"sleep_config": {}, "cache_transceiver_config": transport}
+    assert Draft202012Validator(schemas[generator.SERVE_SCHEMA]).is_valid(config) is valid
+    if valid:
+        CacheTransceiverConfig.model_validate(transport)
+    else:
+        with pytest.raises(ValueError, match="enable_kv_sleep"):
+            CacheTransceiverConfig.model_validate(transport)
 
 
 @pytest.mark.parametrize(

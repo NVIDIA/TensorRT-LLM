@@ -17,6 +17,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Optional
 
 import grpc
@@ -150,6 +151,17 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         self._llm = llm
         self._model = model
         self._inference = inference
+        self._profiles = getattr(inference, "worker_profiles", None)
+        self._routing_facts = None
+        if self._profiles is not None and inference.engine_managed_routing:
+            # A sidecar can cache discovery for the lifetime of the worker.
+            profiles = self._profiles.profiles.values()
+            self._routing_facts = replace(
+                resolve_engine_facts(llm),
+                dp_targeting=False,
+                max_batch_size=min(p.max_batch_size for p in profiles),
+                max_num_tokens=min(p.max_num_tokens for p in profiles),
+            )
         self._kv_transfer_backend = kv_transfer_backend
         self._probe: Optional[asyncio.Future] = None
         self._load_snapshot: dict = {}
@@ -199,9 +211,19 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
     # -- Runtime metadata ---------------------------------------------------
 
+    async def _check_routing_available(self, context: grpc.aio.ServicerContext) -> None:
+        if self._profiles is None or self._profiles.state == "ACTIVE":
+            return
+        if self._routing_facts is None or self._profiles.state == "FAILED":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
+
     async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
+        if self._routing_facts is not None:
+            return self._routing_facts
         try:
-            return resolve_engine_facts(self._llm)
+            return resolve_engine_facts(
+                self._llm, self._profiles.current if self._profiles else None
+            )
         except RemoteCapabilitiesUnavailable as error:
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             raise
@@ -211,9 +233,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             return facts.disagg_transfer_backend
         return self._kv_transfer_backend
 
-    @staticmethod
-    def _resolve_engine_role(encoder_role: str, facts: OpenEngineFacts) -> server_pb2.EngineRole:
-        if encoder_role == "encode":
+    def _resolve_engine_role(self, facts: OpenEngineFacts) -> server_pb2.EngineRole:
+        role = getattr(self._inference, "worker_role", None)
+        if role == "CONTEXT":
+            return server_pb2.ENGINE_ROLE_PREFILL
+        if role == "GENERATION":
+            return server_pb2.ENGINE_ROLE_DECODE
+        if getattr(self._inference, "encoder_role", "") == "encode":
             return server_pb2.ENGINE_ROLE_ENCODER
         if facts.remote is not None and facts.disagg_supported:
             supports_ctx = facts.supports_disagg_request_type("context_only")
@@ -232,20 +258,22 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     ) -> server_pb2.ServerInfo:
         facts = await self._engine_facts(context)
         kv_transfer_backend = self._live_kv_transfer_backend(facts)
+        profiles = self._profiles
+        await self._check_routing_available(context)
+        epoch = profiles.epoch if profiles is not None else None
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
-            # P/D phases remain per request for dual-phase workers; single-phase
-            # remote disagg engines and encoders advertise their dedicated role.
-            engine_role=self._resolve_engine_role(
-                getattr(self._inference, "encoder_role", ""), facts
-            ),
+            engine_role=self._resolve_engine_role(facts),
             instance_id=self._instance_id,
             supported_models=[self._model],
             schema_revision=SCHEMA_REVISION,
             minimum_client_revision=MINIMUM_CLIENT_REVISION,
             schema_release=SCHEMA_RELEASE,
         )
+
+        if profiles is not None:
+            info.extra.update({"trtllm_worker_profile_control": True})
 
         parallelism = server_pb2.ParallelismInfo()
         for field, value in (
@@ -288,7 +316,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         block_size = _positive_int(facts.tokens_per_block)
         if block_size is not None:
             capacity.kv_block_size = block_size
-        executor = getattr(self._llm, "_executor", None)
+        # Physical KV capacity and publisher endpoints can change with the layout.
+        executor = getattr(self._llm, "_executor", None) if self._routing_facts is None else None
         capacity_getter = getattr(executor, "get_kv_cache_capacity", None)
         if callable(capacity_getter):
             kv_capacity = await asyncio.to_thread(capacity_getter)
@@ -350,6 +379,14 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                     "Per-rank KV capacity is unavailable",
                 )
 
+        if (
+            profiles is not None
+            and self._routing_facts is None
+            and (profiles.state != "ACTIVE" or profiles.epoch != epoch)
+        ):
+            await context.abort(
+                grpc.StatusCode.UNAVAILABLE, "Worker profile changed during discovery"
+            )
         return info
 
     async def GetModelInfo(
@@ -432,6 +469,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         request: server_pb2.GetLoadRequest,
         context: grpc.aio.ServicerContext,
     ) -> server_pb2.LoadInfo:
+        await self._check_routing_available(context)
         snapshot = await self._get_kv_cache_load() if self._load_reporting_enabled else {}
         if self._load_reporting_enabled and not snapshot.get("ranks"):
             detail = (
@@ -441,7 +479,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
             await context.abort(grpc.StatusCode.UNAVAILABLE, detail)
         try:
-            facts_for_load = resolve_engine_facts(self._llm)
+            facts_for_load = self._routing_facts or resolve_engine_facts(
+                self._llm, self._profiles.current if self._profiles else None
+            )
             is_remote = facts_for_load.remote is not None
             logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
         except RemoteCapabilitiesUnavailable:
@@ -529,6 +569,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         ]
 
         model_ready = self._engine_is_healthy()
+        if self._profiles is not None:
+            model_ready = model_ready and self._profiles.state == "ACTIVE"
         if self._frontend is not None:
             try:
                 status = await self._frontend.request("status")
@@ -596,6 +638,16 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     async def _run_inference_probe(self, model: str) -> lifecycle_pb2.HealthCheck:
         from tensorrt_llm.sampling_params import SamplingParams
 
+        if getattr(self._inference, "worker_role", None) is not None:
+            return lifecycle_pb2.HealthCheck(
+                name="inference_probe",
+                state=(
+                    lifecycle_pb2.HEALTH_STATE_READY
+                    if self._profiles is None or self._profiles.state == "ACTIVE"
+                    else lifecycle_pb2.HEALTH_STATE_NOT_READY
+                ),
+                message="probe not applicable: this worker requires a disaggregated request",
+            )
         if getattr(self._inference, "encoder_role", "") == "encode":
             return lifecycle_pb2.HealthCheck(
                 name="inference_probe",

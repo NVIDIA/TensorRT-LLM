@@ -40,6 +40,8 @@ with warnings.catch_warnings():
         openengine_pb2,
         openengine_pb2_grpc,
         server_pb2,
+        worker_profile_pb2,
+        worker_profile_pb2_grpc,
     )
 
 
@@ -60,6 +62,8 @@ __all__ = [
     "openengine_pb2",
     "openengine_pb2_grpc",
     "server_pb2",
+    "worker_profile_pb2",
+    "worker_profile_pb2_grpc",
 ]
 
 SCHEMA_REVISION = int(_MANIFEST["schema_revision"])

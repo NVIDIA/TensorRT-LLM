@@ -8521,6 +8521,7 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     """Configuration for the cache transceiver."""
 
     _rank_info_auth_key: Optional[bytes] = PrivateAttr(default=None)
+    _track_profile_writers: bool = PrivateAttr(default=False)
 
     backend: Optional[Literal[
         "DEFAULT", "UCX", "NIXL", "MOONCAKE", "MPI"]] = Field(
@@ -8572,6 +8573,19 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         description=
         "Bounded wait interval in milliseconds for polling KV transfer "
         "progress when active transfers block disaggregated admission.")
+
+    enable_kv_sleep: bool = Field(
+        default=False,
+        status="prototype",
+        telemetry=False,
+        description=
+        "Allow the Python NIXL transceiver to release and restore KV pools. "
+        "Set backend=NIXL and sleep_config on workers that release KV. "
+        "Leave UCX_RCACHE_ENABLE unset or set it to n on those workers. "
+        "All peers need the C++ NIXL agent over UCX with handle retirement, "
+        "PACT off and TRTLLM_NIXL_NUM_THREADS=0. Enabling KV sleep pins all "
+        "outgoing writes to UCX worker 1 and can reduce throughput. "
+        "kv_transfer_timeout_ms sets the default registration timeout on wake.")
 
     kv_cache_bounce_size_mb: int = Field(
         default=0,
@@ -8659,7 +8673,10 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "(default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX "
         "worker count) if set, otherwise the backend default (1 shared "
         "worker). An explicit positive integer overrides "
-        "TRTLLM_NIXL_NUM_WORKERS.")
+        "TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent "
+        "uses at least two shared UCX workers and sends all writes through "
+        "worker 1, including bounce writes. More workers do not spread those writes."
+    )
 
     enable_nixl_numa_affinity: bool = Field(
         default=False,
@@ -8686,6 +8703,20 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
                 f"agent_bounce_params must be a dict of str to str, got "
                 f"{type(v).__name__}")
         return {str(k): str(val) for k, val in v.items()}
+
+    @model_validator(mode='after')
+    def validate_kv_sleep_transport(self) -> 'CacheTransceiverConfig':
+        if not self.enable_kv_sleep:
+            return self
+        if (self.transceiver_runtime == "CPP"
+                or (self.transceiver_runtime is None
+                    and not self.enable_pipelined_transfer)
+                or self.backend not in (None, "DEFAULT", "NIXL")):
+            raise ValueError("enable_kv_sleep requires Python NIXL")
+        if self.kv_transfer_timeout_ms is None:
+            raise ValueError(
+                "enable_kv_sleep requires a finite kv_transfer_timeout_ms")
+        return self
 
     @model_validator(mode='after')
     def validate_bounce_config(self) -> 'CacheTransceiverConfig':
@@ -10844,6 +10875,13 @@ class TorchLlmArgs(BaseLlmArgs):
     @extra_resource_managers.setter
     def extra_resource_managers(self, value: Dict[str, object]) -> None:
         self._extra_resource_managers = value
+
+    @model_validator(mode="after")
+    def validate_kv_sleep(self) -> 'TorchLlmArgs':
+        transfer = self.cache_transceiver_config
+        if transfer is not None and transfer.enable_kv_sleep and self.sleep_config is None:
+            raise ValueError("enable_kv_sleep requires sleep_config")
+        return self
 
     @model_validator(mode="after")
     def validate_gen_preemption(self) -> 'TorchLlmArgs':

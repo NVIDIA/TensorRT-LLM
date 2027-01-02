@@ -920,7 +920,8 @@ class OpenAIServer:
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            worker_profiles=None) -> None:
         if server_role is ServerRole.VISUAL_GEN:
             raise ValueError(
                 "ServerRole.VISUAL_GEN is served by VisualGenServer, "
@@ -1269,7 +1270,8 @@ class OpenAIServer:
             dialect_error_renderers=self._install_error_handlers,
             routers=[
                 functools.partial(self._install_routes,
-                                  enable_checkpoint_mode=enable_checkpoint_mode)
+                                  enable_checkpoint_mode=enable_checkpoint_mode,
+                                  worker_profiles=worker_profiles)
             ],
             middleware=self._install_middleware)
 
@@ -1295,8 +1297,11 @@ class OpenAIServer:
             del request
             return self._create_not_supported_error(str(exc))
 
-    def _install_routes(self, app: FastAPI, *,
-                        enable_checkpoint_mode: bool) -> None:
+    def _install_routes(self,
+                        app: FastAPI,
+                        *,
+                        enable_checkpoint_mode: bool,
+                        worker_profiles=None) -> None:
         # Route registration helpers still read self.app; bind it here until
         # they take app directly, and use app consistently within this method.
         self.app = app
@@ -1344,6 +1349,23 @@ class OpenAIServer:
                     render_resources=lambda: RenderResources.from_server(self))
                 app.state.anthropic_serving_batches = AnthropicBatchesServing(
                     runner=messages.run_batched_message)
+        self.worker_profiles = None
+        if worker_profiles is not None:
+            from .api.ops.worker_profiles.serving import WorkerProfileServing
+
+            if not self._runtime_control_api_key:
+                raise ValueError(
+                    "Worker profile control requires authentication")
+
+            def publish(target):
+                self.server_role = ServerRole[target.role]
+
+            self.worker_profiles = WorkerProfileServing.for_llm(self.generator,
+                                                                worker_profiles,
+                                                                publish=publish)
+            app.state.ops_serving_worker_profiles = self.worker_profiles
+            app.state.profile_admission = self.worker_profiles
+            app.state.profile_auth = self._require_runtime_control_auth
         attach_routers(app, caps)
 
         if self.server_role is ServerRole.MM_ENCODER:
@@ -2344,6 +2366,9 @@ class OpenAIServer:
             self._signal_shutdown_once()
 
     def _frontend_is_ready(self) -> bool:
+        profiles = getattr(self, "worker_profiles", None)
+        if profiles is not None and profiles.state != "ACTIVE":
+            return False
         frontend_ready = self._frontend_affinity_ready
         if self._frontend_affinity_ready_path is not None:
             frontend_ready = (frontend_ready
@@ -4823,6 +4848,12 @@ class OpenAIServer:
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
+        profiles = getattr(self, "worker_profiles", None)
+        if profiles is not None:
+            content["worker_profiles"] = profiles.info()
+            content["max_batch_size"] = profiles.current.max_batch_size
+            content[
+                "enable_attention_dp"] = profiles.current.enable_attention_dp
         reply_headers = None
         if challenge is not None:
             reply_headers = build_context_cancellation_headers(

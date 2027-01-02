@@ -34,6 +34,7 @@ from tensorrt_llm.executor.utils import RequestError, RequestRejectedError  # no
 from tensorrt_llm.executor.worker import GenerationExecutorWorker  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     generation_pb2,
+    lifecycle_pb2,
     model_pb2,
     openengine_pb2_grpc,
     server_pb2,
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
 
 class _FakeLlm:
     _executor: SimpleNamespace
+    _collective_rpc: Callable[[str, tuple], list]
     input_processor: SimpleNamespace
     llm_id: str
     check_health: Callable[[], bool]
@@ -1438,6 +1440,31 @@ def test_generate_rejects_invalid_target_dp_rank(value: str, enable_attention_dp
     assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role,expected",
+    [("CONTEXT", server_pb2.ENGINE_ROLE_PREFILL), ("GENERATION", server_pb2.ENGINE_ROLE_DECODE)],
+)
+async def test_fixed_worker_role_without_profiles(role: str, expected: int) -> None:
+    llm = _FakeLlm([])
+    llm.check_health = lambda: True
+    inference = OpenEngineInferenceServicer(llm, "test-model", fixed_role=role)
+    control = OpenEngineControlServicer(llm, "test-model", inference, kv_transfer_backend="NIXL")
+    info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
+    assert info.engine_role == expected
+    assert "trtllm_worker_profile_control" not in info.extra
+    health = await control.Health(
+        lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
+    )
+    assert health.state == lifecycle_pb2.HEALTH_STATE_READY
+    request = generation_pb2.GenerateRequest(request_id="agg", model="test-model", prompt="hi")
+    with pytest.raises(AbortError) as error:
+        async for _ in inference.Generate(request, FakeServicerContext()):
+            pass
+    assert error.value.code == grpc.StatusCode.INVALID_ARGUMENT
+    assert llm.generate_kwargs is None
+
+
 def test_generate_context_only_ends_at_prefill_ready() -> None:
     """A context request terminates with PrefillReady and no `finished` event.
 
@@ -1498,7 +1525,9 @@ def test_generate_context_only_ends_at_prefill_ready() -> None:
     metrics = SimpleNamespace(
         record_outcome=lambda *args: outcomes.append(args), record_result=lambda _: None
     )
-    servicer = OpenEngineInferenceServicer(_FakeLlm(results), model="test-model", metrics=metrics)
+    servicer = OpenEngineInferenceServicer(
+        _FakeLlm(results), model="test-model", metrics=metrics, fixed_role="CONTEXT"
+    )
     request = generation_pb2.GenerateRequest(
         request_id="request-ctx",
         model="test-model",
@@ -2221,3 +2250,287 @@ def test_generate_worker_event_loop_error_reports_internal() -> None:
 
     asyncio.run(run())
     assert outcomes == [("aggregated", "engine_error")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    "engine_routing,role,size",
+    [(False, "CONTEXT", 2), (True, "CONTEXT", 2), (True, "GENERATION", 8)],
+)
+async def test_worker_profile_control_drains_and_fences_generate(engine_routing, role, size):
+    from threading import Event
+
+    from grpc_health.v1 import health_pb2
+    from health_client import AsyncHealthStub
+
+    from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2 as pb
+    from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2_grpc
+    from tensorrt_llm.grpc.openengine.server import OpenEngineServer
+    from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
+    from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+    prefill = role == "CONTEXT"
+    profiles = [
+        ExecutionProfile("dep", role, True, 8, 1024),
+        ExecutionProfile("tep", role, False, 4, 1024),
+    ]
+    started, finish = asyncio.Event(), asyncio.Event()
+    commit = Event()
+    activations = []
+
+    class StreamingHandle(_FakeResultHandle):
+        async def __aiter__(self):
+            started.set()
+            await finish.wait()
+            async for result in super().__aiter__():
+                yield result
+
+    def collective(method, args):
+        if method == "configure_worker_profiles":
+            assert args[0] == profiles
+            return [None]
+        assert method == "switch_worker_profile"
+        name, epoch, _ = args
+        activations.append((name, epoch))
+        if epoch == 3:
+            if activations.count((name, epoch)) == 1:
+                return [None]  # No rank committed before the KV drain deadline.
+            raise RuntimeError("uncertain rank commit")
+        assert commit.wait(10)
+        return [
+            [
+                dict(
+                    rank=i,
+                    epoch=epoch,
+                    profile_name=name,
+                    role=role,
+                    enable_attention_dp=name == "dep",
+                    attention_tp=1 if name == "dep" else size,
+                    attention_dp_rank=i if name == "dep" else 0,
+                )
+                for i in range(size)
+            ]
+        ]
+
+    llm = _FakeLlm([])
+    llm.args = _fake_llm_args(
+        tensor_parallel_size=size,
+        enable_attention_dp=True,
+        cache_transceiver_config=SimpleNamespace(backend="NIXL"),
+    )
+    llm.check_health = lambda: True
+    llm._collective_rpc = collective
+    handoff = oe_disagg.DisaggregatedParams(
+        ctx_dp_rank=1,
+        request_type="context_only",
+        ctx_request_id=99,
+        ctx_info_endpoint="tcp://1.2.3.4:5555",
+        first_gen_tokens=[10],
+    )
+    output = SimpleNamespace(
+        index=0,
+        token_ids=[10],
+        text="A",
+        logprobs=[],
+        finish_reason="length",
+        stop_reason=None,
+        disaggregated_params=handoff if prefill else None,
+    )
+    llm.result_handle = StreamingHandle(
+        [SimpleNamespace(prompt_token_ids=[1], outputs=[output], cached_tokens=0, error=None)]
+    )
+    server = OpenEngineServer(
+        "127.0.0.1",
+        0,
+        llm,
+        "model",
+        worker_profiles=profiles,
+        engine_managed_routing=engine_routing,
+        runtime_control_api_key="test-control",
+    )
+    await server.start()
+
+    def signed(method, request):
+        headers = build_runtime_control_auth_headers(
+            "test-control",
+            "POST",
+            f"/trtllm.openengine.v1.WorkerProfileControl/{method}",
+            request.SerializeToString(deterministic=True),
+        )
+        return tuple(headers.items())
+
+    async def rejected(call, code):
+        with pytest.raises(grpc.aio.AioRpcError) as error:
+            await call
+        assert error.value.code() == code
+
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            rpc = worker_profile_pb2_grpc.WorkerProfileControlStub(channel)
+            control = openengine_pb2_grpc.ControlStub(channel)
+            inference = openengine_pb2_grpc.InferenceStub(channel)
+            query = pb.GetWorkerProfileRequest()
+
+            def get():
+                return rpc.GetWorkerProfile(
+                    query, metadata=signed("GetWorkerProfile", query), timeout=5
+                )
+
+            def switch(req):
+                return rpc.SwitchWorkerProfile(
+                    req, metadata=signed("SwitchWorkerProfile", req), timeout=5
+                )
+
+            await rejected(rpc.GetWorkerProfile(query), grpc.StatusCode.UNAUTHENTICATED)
+            signature = signed("GetWorkerProfile", query)
+            initial = await rpc.GetWorkerProfile(query, metadata=signature)
+            await rejected(
+                rpc.GetWorkerProfile(query, metadata=signature), grpc.StatusCode.UNAUTHENTICATED
+            )
+            assert initial.data_parallel_size == size and initial.active_profile == "dep"
+            cmd = pb.SwitchWorkerProfileRequest(
+                worker_id=initial.worker_id, target_profile="tep", operation_id="op"
+            )
+            await rejected(switch(cmd), grpc.StatusCode.INVALID_ARGUMENT)
+            cmd.expected_epoch = 0
+            await rejected(rpc.SwitchWorkerProfile(cmd), grpc.StatusCode.UNAUTHENTICATED)
+            request = generation_pb2.GenerateRequest(
+                request_id="ctx",
+                model="model",
+                prompt="hi",
+                stopping=generation_pb2.StoppingOptions(max_tokens=1),
+            )
+            if prefill:
+                request.extra.update({"request_type": "context_only"})
+            else:
+                ready = oe_disagg.prefill_ready_response("ctx", handoff, "NIXL")
+                request.kv.session.CopyFrom(ready.prefill_ready.kv_session)
+            old = (("x-trtllm-worker-profile", f"{initial.worker_id}/0"),)
+            info_req = server_pb2.GetServerInfoRequest()
+            before = await control.GetServerInfo(info_req)
+            assert before.parallelism.data_parallel_size == (1 if engine_routing else size)
+            assert before.capacity.max_running_requests == (4 if engine_routing else 8)
+            assert before.extra["trtllm_supports_dp_rank_targeting"] is (not engine_routing)
+
+            async def check_health(service, serving):
+                status = await AsyncHealthStub(channel).Check(
+                    health_pb2.HealthCheckRequest(service=service), timeout=5
+                )
+                assert status.status == (
+                    health_pb2.HealthCheckResponse.SERVING
+                    if serving
+                    else health_pb2.HealthCheckResponse.NOT_SERVING
+                )
+
+            async def check_transition(state, running):
+                async with asyncio.timeout(5):
+                    while (await get()).state != state:
+                        await asyncio.sleep(0.01)
+                await rejected(
+                    inference.Generate(request, metadata=() if engine_routing else old).read(),
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
+                if engine_routing:
+                    await server._refresh_inference_health()
+                    await check_health("liveness", True)
+                    await check_health("inference", False)
+                    assert await control.GetServerInfo(info_req) == before
+                    load = await control.GetLoad(server_pb2.GetLoadRequest(include_per_rank=True))
+                    assert load.instance_id == before.instance_id
+                    assert load.running_requests == running and not load.ranks
+                    assert load.timestamp_unix_nanos > 0
+
+            if engine_routing:
+                await rejected(
+                    inference.Generate(
+                        request, metadata=(("openengine-target-dp-rank", "1"),)
+                    ).read(),
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                )
+            else:
+                await rejected(
+                    inference.Generate(request).read(), grpc.StatusCode.FAILED_PRECONDITION
+                )
+            metadata = (("openengine-target-dp-rank", "0"),) if engine_routing else old
+            stream = inference.Generate(request, metadata=metadata, timeout=15)
+            await asyncio.wait_for(started.wait(), 5)
+            assert llm.generate_kwargs["disaggregated_params"].worker_assignment == old[0][1]
+            assert llm.generate_kwargs["scheduling_params"] is None
+            if not prefill:
+                assert llm.generate_kwargs["disaggregated_params"].ctx_dp_rank == 1
+            pending = switch(cmd)
+            await check_transition("DRAINING", running=1)
+            assert not activations
+            pending.cancel()
+            finish.set()
+            ready = [r async for r in stream][-1]
+            event = "prefill_ready" if prefill else "finished"
+            assert ready.WhichOneof("event") == event
+            if prefill:
+                assert ready.prefill_ready.kv_session.dp_rank == 1
+            await check_transition("SWITCHING", running=0)
+            commit.set()
+            result = await switch(cmd)
+            assert activations == [("tep", 1)]
+            assert result.worker == await get()
+            assert result.worker.profile_epoch == 1 and result.worker.data_parallel_size == 1
+            assert [(r.rank, r.epoch, r.attention_tp) for r in result.receipts] == [
+                (rank, 1, size) for rank in range(size)
+            ]
+            assert await switch(cmd) == result
+            info = await control.GetServerInfo(server_pb2.GetServerInfoRequest())
+            assert info.parallelism.data_parallel_size == 1
+            assert info.engine_role == (
+                server_pb2.ENGINE_ROLE_PREFILL if prefill else server_pb2.ENGINE_ROLE_DECODE
+            )
+            await rejected(
+                inference.Generate(request, metadata=old).read(),
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+            new = (("x-trtllm-worker-profile", f"{initial.worker_id}/1"),)
+            await rejected(
+                inference.Generate(
+                    request, metadata=new + (("openengine-target-dp-rank", "1"),)
+                ).read(),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            )
+            if engine_routing:
+                assert info == before
+                await server._refresh_inference_health()
+                await check_health("inference", True)
+            resumed = inference.Generate(request, metadata=() if engine_routing else new, timeout=5)
+            assert [r.WhichOneof("event") async for r in resumed][-1] == event
+            assert llm.generate_kwargs["disaggregated_params"].worker_assignment == new[0][1]
+            cmd.target_profile = "dep"
+            await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
+            cmd.operation_id = "next"
+            await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
+            cmd.expected_epoch = 1
+            restored = await switch(cmd)
+            assert restored.worker.profile_epoch == 2 and restored.worker.data_parallel_size == size
+            assert [r.attention_dp_rank for r in restored.receipts] == list(range(size))
+            assert await control.GetServerInfo(info_req) == before
+            cmd.target_profile = "tep"
+            cmd.expected_epoch = 2
+            cmd.operation_id = "drain-timeout"
+            await rejected(switch(cmd), grpc.StatusCode.DEADLINE_EXCEEDED)
+            assert await get() == restored.worker
+            cmd.operation_id = "uncertain"
+            await rejected(switch(cmd), grpc.StatusCode.INTERNAL)
+            assert (await get()).state == "FAILED"
+            if engine_routing:
+                await server._refresh_inference_health()
+                await check_health("liveness", False)
+                await rejected(control.GetServerInfo(info_req), grpc.StatusCode.UNAVAILABLE)
+                await rejected(
+                    control.GetLoad(server_pb2.GetLoadRequest()), grpc.StatusCode.UNAVAILABLE
+                )
+            await rejected(
+                inference.Generate(request, metadata=() if engine_routing else new).read(),
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+    finally:
+        commit.set()
+        finish.set()
+        await server.stop(grace=0)

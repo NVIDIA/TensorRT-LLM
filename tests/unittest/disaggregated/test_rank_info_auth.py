@@ -665,7 +665,8 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
     tc._start_async_receive.assert_not_called()
 
 
-def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
+@pytest.mark.parametrize("profile", [False, True])
+def test_agent_recovery_invalidates_local_success_before_peer_vote(profile: bool) -> None:
     receiver = _make_receiver()
     receiver._incompatible_peers = {}
     receiver._rank_info_auth_key = _AUTH_KEY
@@ -673,9 +674,13 @@ def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
     receiver._sender_ep_instance_map[_ENDPOINT] = Mock()
     tc = object.__new__(KvCacheTransceiverV2)
     tc._init_receive_cancellation_state()
-    tc._agent_recovery = True
+    tc._agent_recovery = not profile
+    tc._track_profile_writers = profile
     tc._transfer_worker = object.__new__(TransferWorker)
     tc._transfer_worker._receiver = receiver
+    tc._gen_need_sync = True
+    tc._init_rank_info_admissions(_AUTH_KEY)
+    assert receiver.require_admitted_route is profile
     tc._start_async_receive = Mock()
     req = SimpleNamespace(py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=_ENDPOINT))
     tc._pending_rank_info_admissions = {7: (req, None)}
@@ -692,6 +697,10 @@ def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
         assert tc._poll_rank_info_admissions([]) == ([], [7])
     tc._start_async_receive.assert_not_called()
     dealer.stop.assert_called_once_with()
+    tc._gen_need_sync = False
+    tc._init_rank_info_admissions(_AUTH_KEY)
+    assert tc._pending_rank_info_admissions is None
+    assert not receiver.require_admitted_route
 
 
 @pytest.mark.parametrize("prior_start_failure", [False, True])

@@ -194,7 +194,7 @@ def test_a_disaggregated_mpi_worker_takes_its_role_from_the_server_type(
     warned: bool,
 ) -> None:
     """A gen server is refused, a ctx server passes, and an unknown type has no role."""
-    server = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=0)
+    server = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=0, profiles=None)
     config = SimpleNamespace(
         server_configs=[server], allow_request_chat_template=False, internal_request_auth_key=None
     )
@@ -300,7 +300,7 @@ def test_a_disaggregated_mpi_launch_refuses_generation_servers_on_every_rank(
 def test_a_grpc_server_checks_the_role_its_environment_holds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, protocol: str, role: str, refused: bool
 ) -> None:
-    """A gRPC server takes no --server_role: TRTLLM_DISAGG_ROLE decides.
+    """Without --server_role, the gRPC server uses TRTLLM_DISAGG_ROLE.
 
     A generation server is refused before its server is launched.
     """

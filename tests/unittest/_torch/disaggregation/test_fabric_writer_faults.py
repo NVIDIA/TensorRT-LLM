@@ -316,6 +316,7 @@ def _session():
         lock=threading.Lock(),
         _closed=False,
         _routed_cancelled=False,
+        has_failed=lambda: False,
         _kv_writing_peer_ranks=set(),
         _kv_settled_peer_ranks=set(),
     )

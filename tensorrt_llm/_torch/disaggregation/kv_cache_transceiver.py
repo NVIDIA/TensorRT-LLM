@@ -3,11 +3,13 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple, Optional
+from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
+                    NamedTuple, Optional)
 
 if TYPE_CHECKING:
     import torch
 
+    from ..pyexecutor.kv_cache.memory_lifecycle import MemoryRegionParticipant
     from .profiler import KvTransferProfiler, _SendObserver
 
 import tensorrt_llm
@@ -176,6 +178,9 @@ def create_kv_cache_transceiver(
                        cache_transceiver_config.transceiver_runtime != "PYTHON")
     # Python ranks report policy errors through their startup collective.
     if bypasses_python:
+        if (cache_transceiver_config is not None
+                and cache_transceiver_config.enable_kv_sleep):
+            raise ValueError("enable_kv_sleep requires Python NIXL")
         if lifecycle_policy not in (None, "0", "1"):
             raise ValueError(f"{_KV_LIFECYCLE_ENFORCEMENT_ENV} must be 0 or 1")
         if lifecycle_policy == "1":
@@ -395,6 +400,7 @@ class KvCacheTransceiver(ABC):
     # may remain in flight indefinitely and the executor skips its
     # timeout/cancellation sweeps. Implementations must set this attribute.
     kv_transfer_timeout_ms: Optional[int]
+    sleep_participant: Optional["MemoryRegionParticipant"] = None
 
     def gen_poll_idle(self) -> bool:
         """Return true only when all receive ranks agreed that polling can wait."""
@@ -693,6 +699,13 @@ class KvCacheTransceiver(ABC):
         """Return True when a cancelled transfer may have corrupted a shared buffer."""
         return False
 
+    def set_queued_request_lookup(self, is_queued: Callable[[int],
+                                                            bool]) -> None:
+        """Keep publications for requests awaiting executor admission."""
+
+    def forget_context_prefill(self, req: LlmRequest) -> None:
+        """Drop prefill bookkeeping when a context request terminates."""
+
     @abstractmethod
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:
         """
@@ -863,12 +876,19 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
 
-        self.impl = CacheTransceiverCpp(
-            kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,
-            tokens_per_block, world_config,
-            pp_layer_num_per_pp_rank, dtype, attention_type,
-            cache_transceiver_config._to_pybind(), rnn_layer_num_per_pp_rank,
-            indexer_layer_num_per_pp_rank)
+        # AgentConnectionManager registers the staging buffers until teardown.
+        # Remapping executor_extra would leave connected peers with stale keys.
+        from .. import virtual_memory
+        resident = (cache_transceiver_config.backend in ("NIXL", "MOONCAKE")
+                    and virtual_memory.current_tag() is not None)
+        with virtual_memory.maybe_scope(resident,
+                                        "_resident_transfer_buffers") as pool:
+            self._transfer_buffer_pool = pool
+            self.impl = CacheTransceiverCpp(
+                kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,
+                tokens_per_block, world_config, pp_layer_num_per_pp_rank, dtype,
+                attention_type, cache_transceiver_config._to_pybind(),
+                rnn_layer_num_per_pp_rank, indexer_layer_num_per_pp_rank)
 
     @kv_hooks.submit("send")
     def respond_and_send_async(self, req: LlmRequest) -> None:

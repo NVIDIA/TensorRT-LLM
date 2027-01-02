@@ -84,6 +84,9 @@ from tensorrt_llm.llmapi.reasoning import (ReasoningParserFactory,
                                            detect_auto_reasoning_parser)
 from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
 from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
+from tensorrt_llm.llmapi.worker_profiles import (
+    ATTENTION_LAYOUT_START, ExecutionProfile, WorkerProfiles,
+    pop_worker_profiles, validate_engine_managed_routing)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
@@ -414,6 +417,95 @@ def _build_llm_args_from_disagg_server_cfg(other_args: Dict) -> Dict:
     return update_llm_args_with_extra_dict(llm_args, llm_args_extra_dict)
 
 
+def _resolve_worker_profiles(profiles: WorkerProfiles, role: ServerRole,
+                             llm_args: dict) -> list[ExecutionProfile]:
+    """Normalize complete alternatives separately, before allocating the engine."""
+    from copy import deepcopy
+
+    if role not in (ServerRole.CONTEXT, ServerRole.GENERATION):
+        raise ValueError("Worker profiles require a CONTEXT or GENERATION role")
+
+    def normalize(args):
+        args = deepcopy(args)
+        args.pop("build_config", None)
+        args.pop("num_serve_frontends", None)
+        return TorchLlmArgs(**args)
+
+    primary = normalize(llm_args)
+    if primary.bounded_replay_on_generation:
+        raise ValueError(
+            "Worker profiles require a complete decoder on every rank")
+    if (role == ServerRole.CONTEXT and primary.speculative_config is not None
+            and any(p.role == "GENERATION" for p in profiles.alternatives)
+            and getattr(primary.speculative_config,
+                        "draft_is_embedded_in_target", False)):
+        raise ValueError(
+            "Context-only draft weights cannot serve generation profiles")
+
+    def describe(name, role_name, args):
+        return ExecutionProfile(name, role_name, args.enable_attention_dp,
+                                args.max_batch_size, args.max_num_tokens)
+
+    resolved = [describe(profiles.initial, role.name, primary)]
+    for alt in profiles.alternatives:
+        try:
+            candidate_args = _build_llm_args_from_disagg_server_cfg({
+                "model":
+                llm_args["model"],
+                **deepcopy(alt.llm_args),
+            })
+            candidate = normalize(candidate_args)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"Invalid LLM arguments for profile {alt.name}") from exc
+        # A layout pair shares the physical EP group, token budget and KV storage.
+        # Comparing normalized values also catches differences caused by defaults.
+        conflicts = sorted(
+            key for key in TorchLlmArgs.model_fields
+            if key not in ("max_batch_size", "tokenizer", "enable_attention_dp")
+            and getattr(candidate, key) != getattr(primary, key))
+        # TorchLlmArgs materializes independent tokenizer wrappers. Compare
+        # their declared sources, keeping mode, revision and class checks above.
+        if ((candidate_args.get("tokenizer") or candidate_args["model"])
+                != (llm_args.get("tokenizer") or llm_args["model"])):
+            conflicts.append("tokenizer")
+        if candidate.max_batch_size > primary.max_batch_size:
+            conflicts.append("max_batch_size")
+        if conflicts:
+            raise ValueError(
+                f"Profile {alt.name} needs unprepared execution resources: "
+                f"{', '.join(conflicts)}")
+        resolved.append(describe(alt.name, alt.role or role.name, candidate))
+    if any(p.enable_attention_dp != primary.enable_attention_dp
+           for p in resolved):
+        kv = primary.kv_cache_config
+        xfer = primary.cache_transceiver_config
+        tp_size = primary.tensor_parallel_size
+        if (tp_size < 2 or primary.moe_expert_parallel_size != tp_size
+                or primary.pipeline_parallel_size != 1
+                or primary.context_parallel_size != 1
+                or primary.enable_lm_head_tp_in_adp
+                or primary.modeling_v2 != "off"
+                or primary.speculative_config is not None
+                or primary.lora_config is not None
+                or primary.enable_in_graph_sampling
+                or primary.torch_compile_config is not None
+                or primary.prefill_cuda_graph_backend != "disabled"
+                or kv is None or not kv.use_kv_cache_manager_v2
+                or kv.enable_block_reuse or xfer is None
+                or xfer.backend != "NIXL"
+                or xfer.transceiver_runtime != "PYTHON"):
+            raise ValueError(
+                "Changing enable_attention_dp requires native DSV4.1 with TP = EP > 1, PP1/CP1, "
+                "a replicated LM head, Python NIXL and KVCacheV2 without block reuse, "
+                "speculation, LoRA, in-graph sampling, torch.compile or prefill graphs"
+            )
+    elif not primary.enable_attention_dp:
+        raise ValueError(
+            "A TEP worker needs a DEP alternative to prepare both layouts")
+    return resolved
+
+
 def _reserve_multi_frontend_port(host: str, port: int,
                                  family: socket.AddressFamily) -> socket.socket:
     """Refuse a port another server uses; return a lock to hold while serving.
@@ -527,7 +619,8 @@ def _resolve_default_num_serve_frontends(
         grpc: bool,
         report_addr: Optional[str],
         enable_sleep_mode: bool,
-        enable_checkpoint_mode: bool = False) -> dict:
+        enable_checkpoint_mode: bool = False,
+        has_worker_profiles: bool = False) -> dict:
     """Fall back to one frontend where the default count cannot run.
 
     An explicit count (CLI, --config YAML or --set) is left alone, so the
@@ -552,6 +645,8 @@ def _resolve_default_num_serve_frontends(
         reason = "--enable_sleep_mode"
     elif enable_checkpoint_mode:
         reason = "--enable_checkpoint_mode"
+    elif has_worker_profiles:
+        reason = "worker profiles"
     else:
         return llm_args
     logger.info(
@@ -641,9 +736,9 @@ def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     Dense DWDP (``dwdp_config.enable_dense``) gathers dense weights for every
     covered layer in every forward, including decode steps, so it targets
     context servers. :func:`_serving_role` reads the role from
-    ``TRTLLM_DISAGG_ROLE``. ``launch_server`` and external gRPC servers publish
-    it from ``--server_role``; the disaggregated MPI worker publishes it from
-    the server type; a local gRPC server keeps its environment value. A server
+    ``TRTLLM_DISAGG_ROLE``. HTTP and OpenEngine servers publish the explicit
+    ``--server_role`` when supplied. The disaggregated MPI worker publishes
+    the role from the server type. Other servers keep the environment value. A server
     without the context role logs a warning naming the remedy. This check runs
     before the LLM builds, so a refused launch fails before model loading.
 
@@ -694,8 +789,38 @@ def _refuse_dense_dwdp_on_generation_servers(
                 "settings.")
 
 
-def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
-    """Provision native transfer authentication before executor workers are spawned."""
+def _prepare_worker_profiles(worker_profiles: WorkerProfiles,
+                             server_role: ServerRole, llm_args: dict,
+                             runtime_control_api_key: Optional[str]):
+    """Prepare the resident layouts before creating either serving frontend."""
+    from tensorrt_llm.executor.zmq_wire.transport import get_zmq_wire_mode
+    if get_zmq_wire_mode() == "strict":
+        raise ValueError(
+            "Worker assignments require the native request envelope")
+    runtime_control_api_key = runtime_control_api_key or envs.TRTLLM_RUNTIME_CONTROL_API_KEY
+    if not runtime_control_api_key:
+        raise ValueError(
+            "Worker profiles require TRTLLM_RUNTIME_CONTROL_API_KEY")
+    prepared_profiles = _resolve_worker_profiles(worker_profiles, server_role,
+                                                 llm_args)
+    if any(not profile.enable_attention_dp for profile in prepared_profiles):
+        # Always load the full-head weights. If the initial profile is TP,
+        # select its prepared runner before the frontend opens admission.
+        layout = "DEP" if prepared_profiles[0].enable_attention_dp else "TEP"
+        llm_args["enable_attention_dp"] = True
+        llm_args["env_overrides"] = {
+            **(llm_args.get("env_overrides") or {}),
+            ATTENTION_LAYOUT_START:
+            f"{layout}{llm_args['tensor_parallel_size']}",
+        }
+    return prepared_profiles, runtime_control_api_key
+
+
+def _set_rank_info_auth_key(llm_args: dict,
+                            key: bytes | None,
+                            *,
+                            worker_profiles: bool = False) -> None:
+    """Provision native transfer controls before executor workers are spawned."""
     config = llm_args.get("cache_transceiver_config")
     if config is None:
         return
@@ -703,7 +828,10 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
         config = CacheTransceiverConfig(**config)
     else:
         config = config.model_copy(deep=True)
-    config._rank_info_auth_key = key
+    if key is not None:
+        config._rank_info_auth_key = key
+    if worker_profiles:
+        config._track_profile_writers = True
     llm_args["cache_transceiver_config"] = config
 
 
@@ -767,7 +895,8 @@ def launch_server(
         enable_runtime_control_endpoints: bool = False,
         runtime_control_api_key: Optional[str] = None,
         enable_checkpoint_mode: bool = False,
-        enable_prompt_embeds: bool = False) -> None:
+        enable_prompt_embeds: bool = False,
+        worker_profiles: Optional[WorkerProfiles] = None) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -775,6 +904,17 @@ def launch_server(
     cuda_graph_config = llm_args.get("cuda_graph_config")
     if isinstance(cuda_graph_config, BaseCudaGraphConfig):
         llm_args["cuda_graph_config"] = cuda_graph_config.model_copy(deep=True)
+
+    prepared_profiles = None
+    if worker_profiles is not None:
+        if (llm_args.get("num_serve_frontends", 1) != 1
+                or enable_checkpoint_mode or metadata_server_cfg is not None
+                or disagg_cluster_config is not None):
+            raise ValueError(
+                "Profiles require a single frontend with static worker discovery"
+            )
+        prepared_profiles, runtime_control_api_key = _prepare_worker_profiles(
+            worker_profiles, server_role, llm_args, runtime_control_api_key)
 
     # Publish an explicit serving role before constructing/spawning the model.
     # Remote-tail context workers use it to omit generation-only weights.
@@ -792,9 +932,11 @@ def launch_server(
 
     backend = llm_args["backend"]
     model = served_model_name or llm_args["model"]
-    if internal_disagg_auth_key is not None:
+    if internal_disagg_auth_key is not None or prepared_profiles is not None:
         _set_rank_info_auth_key(llm_args,
-                                internal_disagg_auth_key.encode("utf-8"))
+                                internal_disagg_auth_key.encode("utf-8") if
+                                internal_disagg_auth_key is not None else None,
+                                worker_profiles=prepared_profiles is not None)
 
     multi_frontend = _init_multi_frontend_mode(llm_args, multi_frontend_enabled)
     if not multi_frontend_enabled:
@@ -923,6 +1065,7 @@ def launch_server(
 
                 server = OpenAIServer(
                     generator=llm,
+                    worker_profiles=prepared_profiles,
                     model=model,
                     tool_parser=tool_parser,
                     server_role=server_role,
@@ -1763,6 +1906,13 @@ def _validate_parser_choice(value: str, choices: list[str],
     help="Bind address for OpenEngine Prometheus (default: --host).",
     status="prototype")
 @stability_option(
+    "--openengine-worker-routing",
+    type=click.Choice(["explicit", "engine"]),
+    default="explicit",
+    help="Require a worker and epoch on Generate (explicit), or expose one "
+    "fixed-role worker and let the engine choose the rank (engine).",
+    status="prototype")
+@stability_option(
     "--openengine-enable-load-metrics",
     is_flag=True,
     default=False,
@@ -1878,6 +2028,7 @@ def serve(
     grpc: bool,
     grpc_protocol: str,
     openengine_enable_load_metrics: bool,
+    openengine_worker_routing: str,
     openengine_metrics_port: Optional[int],
     openengine_metrics_host: Optional[str],
     enable_visual_gen: bool,
@@ -1956,6 +2107,12 @@ def serve(
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
+    engine_managed_routing = openengine_worker_routing == "engine"
+    if engine_managed_routing and (not grpc or grpc_protocol != "openengine"
+                                   or engine_endpoint is not None):
+        raise click.UsageError(
+            "--openengine-worker-routing engine requires local --grpc --grpc-protocol openengine"
+        )
     if openengine_enable_load_metrics and (not grpc
                                            or grpc_protocol != "openengine"):
         raise click.UsageError(
@@ -2094,6 +2251,15 @@ def serve(
                 pass
         nonlocal server_role, allow_request_chat_template
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        worker_profiles = pop_worker_profiles(llm_args_extra_dict,
+                                              extra_llm_api_options)
+        if engine_managed_routing and worker_profiles is None:
+            raise ConfigInputError(
+                "--openengine-worker-routing engine requires worker profiles")
+        if worker_profiles is not None and grpc and (
+                grpc_protocol != "openengine" or engine_endpoint is not None):
+            raise ConfigInputError(
+                "gRPC worker profiles require a local OpenEngine executor")
         extra_allow_request_chat_template = _pop_bool_config_option(
             llm_args_extra_dict, "allow_request_chat_template")
         allow_request_chat_template = (allow_request_chat_template
@@ -2317,7 +2483,8 @@ def serve(
                 grpc=grpc,
                 report_addr=report_addr,
                 enable_sleep_mode=enable_sleep_mode,
-                enable_checkpoint_mode=enable_checkpoint_mode)
+                enable_checkpoint_mode=enable_checkpoint_mode,
+                has_worker_profiles=worker_profiles is not None)
 
         llm_args = _apply_effective_telemetry_config(llm_args,
                                                      telemetry=telemetry)
@@ -2363,6 +2530,25 @@ def serve(
                     "ServerRole.VISUAL_GEN is served by VisualGenServer; omit "
                     "--server_role VISUAL_GEN when serving an LLM or launch a "
                     "VisualGen model.")
+        prepared_profiles = None
+        profile_key = None
+        if grpc and worker_profiles is not None:
+            if llm_args.get("num_serve_frontends", 1) != 1:
+                raise ConfigInputError(
+                    "Worker profiles require a single OpenEngine frontend")
+            prepared_profiles, profile_key = _prepare_worker_profiles(
+                worker_profiles, server_role, llm_args, runtime_control_api_key)
+            kv_routing_enabled = (openengine_enable_load_metrics
+                                  or _kv_events_enabled(
+                                      llm_args.get("kv_cache_config")))
+            if engine_managed_routing:
+                validate_engine_managed_routing(prepared_profiles,
+                                                kv_routing=kv_routing_enabled)
+            elif kv_routing_enabled and any(not p.enable_attention_dp
+                                            for p in prepared_profiles):
+                raise ConfigInputError(
+                    "DEP/TEP switching requires KV events and OpenEngine KV load reporting to be disabled"
+                )
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:
@@ -2375,8 +2561,9 @@ def serve(
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
             # Check for unsupported arguments that are silently ignored in gRPC mode
-            allow_remote_openengine_role = (engine_endpoint is not None
-                                            and grpc_protocol == "openengine")
+            allow_openengine_role = (grpc_protocol == "openengine"
+                                     and server_role in (ServerRole.CONTEXT,
+                                                         ServerRole.GENERATION))
             unsupported_args = {
                 "tool_parser":
                 tool_parser,
@@ -2392,7 +2579,7 @@ def serve(
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                None if allow_remote_openengine_role else server_role,
+                None if allow_openengine_role else server_role,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -2402,7 +2589,10 @@ def serve(
                         f"Argument '{name}' is not supported when running in gRPC mode. "
                         f"The gRPC server is designed for use with external routers that handle "
                         f"these features (e.g., tool parsing, chat templates).")
-            if allow_remote_openengine_role and server_role is not None:
+            fixed_role = None
+            if isinstance(server_role, ServerRole):
+                if engine_endpoint is None and prepared_profiles is None:
+                    fixed_role = server_role.name
                 role = server_role.name.lower()
                 os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
                 llm_args = {
@@ -2413,9 +2603,12 @@ def serve(
                         role,
                     },
                 }
-            if internal_disagg_auth_key is not None:
+            if internal_disagg_auth_key is not None or prepared_profiles is not None:
                 _set_rank_info_auth_key(
-                    llm_args, internal_disagg_auth_key.encode("utf-8"))
+                    llm_args,
+                    internal_disagg_auth_key.encode("utf-8")
+                    if internal_disagg_auth_key is not None else None,
+                    worker_profiles=prepared_profiles is not None)
             if grpc_protocol == "smg":
                 if find_spec("smg_grpc_proto") is None:
                     raise ConfigInputError(
@@ -2466,7 +2659,11 @@ def serve(
                         metrics_host=openengine_metrics_host,
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
-                        subagent_affinity_auth_key=internal_disagg_auth_key)
+                        subagent_affinity_auth_key=internal_disagg_auth_key,
+                        worker_profiles=prepared_profiles,
+                        fixed_role=fixed_role,
+                        runtime_control_api_key=profile_key,
+                        engine_managed_routing=engine_managed_routing)
         else:
             if engine_endpoint is not None:
                 try:
@@ -2489,6 +2686,7 @@ def serve(
                 chat_template=chat_template,
                 metadata_server_cfg=metadata_server_cfg,
                 server_role=server_role,
+                worker_profiles=worker_profiles,
                 disagg_cluster_config=disagg_cluster_config,
                 multimodal_server_config=multimodal_server_config,
                 served_model_name=served_model_name,
@@ -3875,6 +4073,10 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         # Disagg ctx/gen MPI workers must not enter multi-frontend mode.
         "multi_frontend_enabled": False,
     }
+    if server_cfg.profiles is not None:
+        launch_kwargs["worker_profiles"] = server_cfg.profiles
+        launch_kwargs["server_role"] = (ServerRole.CONTEXT if server_cfg.type
+                                        == "ctx" else ServerRole.GENERATION)
     internal_disagg_auth_key = getattr(disagg_config,
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:

@@ -38,6 +38,7 @@ os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
 from typing import Dict, Iterator, List, Optional
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -631,7 +632,14 @@ def _add_sequence(
 # Transceiver creation (threaded)
 # ---------------------------------------------------------------------------
 def _create_transceiver_in_thread(
-    rank, mapping, cache_manager, dist_mock, attention_type, config, results, errors
+    rank,
+    mapping,
+    cache_manager,
+    dist_mock,
+    attention_type,
+    config,
+    results,
+    errors,
 ):
     """Thread target: create one KvCacheTransceiverV2."""
     try:
@@ -2189,3 +2197,129 @@ def test_cache_transceiver_deferred_gen_receive(
     assert sent == send
     assert gen_req.kv_cache_transfer_local_size > 0
     assert received == {**recv, "kv.transfer_bytes": gen_req.kv_cache_transfer_local_size}
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("bounce_mb", [0, 32])
+def test_kv_transfer_after_sleep_with_resident_peer(
+    monkeypatch: pytest.MonkeyPatch, bounce_mb: int
+) -> None:
+    """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
+    from tensorrt_llm._torch.disaggregation.native import transfer
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    monkeypatch.setattr(transfer, "KV_TRANSFER_NUM_THREADS", 2)
+    managers = [
+        _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
+    ]
+    config = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=bounce_mb,
+        agent_bounce_params={
+            "min_descriptor_count": "1",
+            "max_average_descriptor_size": "1MB",
+        }
+        if bounce_mb
+        else None,
+    )
+    config._rank_info_auth_key = os.urandom(32)
+    with ExitStack() as cleanup:
+        for manager in managers:
+            cleanup.callback(manager.shutdown)
+        peers = []
+        for manager in managers:
+            (peer,) = create_instance_transceivers(
+                1,
+                1,
+                False,
+                [manager],
+                config.model_copy(update={"enable_kv_sleep": bool(peers)}),
+                False,
+            )
+            cleanup.callback(peer.shutdown)
+            assert "#" not in peer._context_info_endpoint
+            peers.append(peer)
+        # Capture a read from the native V2 pool. The same graph reads remapped
+        # pages after wake and cannot be repaired by updating a Python reference.
+        pool = managers[1].get_buffers(0, kv_layout="HND")
+        scalar = pool[(0,) * pool.ndim]
+        result = torch.empty_like(scalar)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result.copy_(scalar)
+
+        receiver = peers[1]._transfer_worker._receiver
+        fetch = Mock(wraps=receiver._fetch_sender_info)
+        monkeypatch.setattr(receiver, "_fetch_sender_info", fetch)
+        # Alternate directions after wake so both sender threads write back to the resident peer.
+        for iteration, source in enumerate((0, 0, 0, 1, 0, 1)):
+            target = 1 - source
+            ctx, gen = peers[source], peers[target]
+            ctx_manager, gen_manager = managers[source], managers[target]
+            if iteration in (1, 2):
+                worker = gen._transfer_worker
+                agent = worker._agent
+                endpoint = gen._context_info_endpoint
+                sender = worker.sender_endpoint
+                participant = gen.sleep_participant
+                assert participant is not None
+                participant.prepare_sleep()
+                participant.stop_before_kv_unmap()
+                gen_manager.release_memory(RestoreMode.NONE)
+                participant.finish_kv_unmap()
+                gen_manager.materialize_memory()
+                participant.rebuild_after_kv_map()
+                participant.publish_wake_endpoints([participant.wake_endpoints()])
+                assert gen._transfer_worker is worker and worker._agent is agent
+                assert gen._context_info_endpoint == endpoint
+                assert worker.sender_endpoint == sender
+                assert fetch.call_count == iteration
+                scalar.fill_(17)
+                graph.replay()
+                assert result.item() == 17
+            unique_id = 100 + iteration
+            sampling = SamplingParams()
+            prompt_len = TOKENS_PER_BLOCK
+            ctx_req = LlmRequest(
+                request_id=1,
+                max_new_tokens=1,
+                input_tokens=list(range(prompt_len)),
+                sampling_config=tensorrt_llm.bindings.SamplingConfig(
+                    sampling._get_sampling_config()
+                ),
+                is_streaming=False,
+                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+            )
+            ctx_req.py_disaggregated_params = DisaggregatedParams(disagg_request_id=unique_id)
+            gen_req = _make_gen_request(
+                2, prompt_len, unique_id, 1, 0, ctx._context_info_endpoint, sampling
+            )
+            _add_sequence(ctx_manager, 1, prompt_len, True)
+            _add_sequence(gen_manager, 2, prompt_len, True, is_generation=True)
+            try:
+                _init_pool_data_v2([ctx_manager], 1, False, seed_base=unique_id)
+                _init_pool_data_v2([gen_manager], 1, False, fill_random=False)
+                torch.cuda.synchronize()
+                ctx_agent = ctx._transfer_worker._agent
+                before = ctx_agent.bounce_submit_count if bounce_mb else 0
+                gen.request_and_receive_async(gen_req)
+                ctx.respond_and_send_async(ctx_req)
+                sent = ctx.check_context_transfer_status(None, mark_complete=True)
+                received = gen.check_gen_transfer_status(None)
+                assert sent.completed_request_ids == [unique_id], sent
+                assert received.completed_request_ids == [unique_id], received
+                if bounce_mb:
+                    assert ctx_agent.bounce_submit_count > before, ctx_agent.bounce_reject_counts
+                # Rediscover once per binding, on first use after each remap.
+                assert fetch.call_count == min(iteration + 1, 3)
+                torch.testing.assert_close(
+                    _get_block_data_for_layer(gen_manager, 2, 0, True),
+                    _get_block_data_for_layer(ctx_manager, 1, 0, True),
+                    rtol=0,
+                    atol=0,
+                )
+            finally:
+                gen_manager._remove_kv_cache(2)
+                ctx_manager._remove_kv_cache(1)

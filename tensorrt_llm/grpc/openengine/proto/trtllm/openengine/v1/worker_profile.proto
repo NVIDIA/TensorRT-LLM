@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package trtllm.openengine.v1;
+
+// Worker-local control. The caller owns withdrawal and republication of routes.
+service WorkerProfileControl {
+  rpc GetWorkerProfile(GetWorkerProfileRequest) returns (WorkerProfile);
+  rpc SwitchWorkerProfile(SwitchWorkerProfileRequest) returns (SwitchWorkerProfileResponse);
+}
+
+message GetWorkerProfileRequest {}
+
+message ExecutionProfile {
+  string name = 1;
+  string role = 2; // CONTEXT or GENERATION
+  bool enable_attention_dp = 3;
+  uint32 max_batch_size = 4;
+  uint32 max_num_tokens = 5;
+}
+
+message WorkerProfile {
+  string worker_id = 1;
+  uint64 profile_epoch = 2;
+  string active_profile = 3;
+  string state = 4; // ACTIVE, DRAINING, SWITCHING or FAILED
+  string role = 5;
+  bool enable_attention_dp = 6;
+  uint32 data_parallel_size = 7;
+  repeated ExecutionProfile profiles = 8;
+}
+
+message SwitchWorkerProfileRequest {
+  string worker_id = 1;
+  // Required even for the initial epoch zero.
+  optional uint64 expected_epoch = 2;
+  string operation_id = 3;
+  string target_profile = 4;
+}
+
+message RankReceipt {
+  uint32 rank = 1;
+  uint64 epoch = 2;
+  string profile_name = 3;
+  string role = 4;
+  bool enable_attention_dp = 5;
+  uint32 attention_dp_rank = 6;
+  uint32 attention_tp = 7;
+}
+
+message SwitchWorkerProfileResponse {
+  string operation_id = 1;
+  WorkerProfile worker = 2;
+  // Empty when the requested profile was already active.
+  repeated RankReceipt receipts = 3;
+}

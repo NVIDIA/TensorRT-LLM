@@ -54,6 +54,10 @@ from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
+from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import (
+    MemoryRegionLifecycle,
+    MemoryRegionParticipant,
+)
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
 from tensorrt_llm._utils import (
@@ -3708,10 +3712,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     "draft-owned K/V layers with helix context parallelism."
                 )
             if mapping.enable_attention_dp and mapping.pp_size > 1:
-                # Only the pp=1 executor loops call
-                # DisaggTransferCoordinator.align_gen_admission_across_cp. Without
-                # it a CP rank can admit a gen-init request its peers did not
-                # admit and hang alone in the gen transfer status collective.
+                # First-stage PP alignment covers synchronous receives only.
+                # Asynchronous CP ranks can still enter different status collectives.
                 # KvCacheTransceiverV2._check_compatible rejects the same
                 # combination; lift both together.
                 raise ValueError(
@@ -16393,6 +16395,14 @@ class KVCacheManagerV2(BaseResourceManager):
                 success = False
         return success
 
+    memory_lifecycle: MemoryRegionLifecycle | None = None
+
+    def register_memory_consumer(self, name: str, consumer: MemoryRegionParticipant) -> None:
+        """Register a consumer for the lifetime of this executor's pool bindings."""
+        if self.memory_lifecycle is None:
+            self.memory_lifecycle = MemoryRegionLifecycle()
+        self.memory_lifecycle.register(name, consumer)
+
     def validate_sleep_config(self, mode: RestoreMode) -> None:
         """Reject unsupported ownership or backup tiers before memory dispatch.
 
@@ -16521,7 +16531,12 @@ class KVCacheManagerV2(BaseResourceManager):
             self._flush_deferred_state(req_id, self.kv_cache_map.get(req_id))
         reuse_version = self.impl.get_reuse_state_version()
         try:
-            self.impl.release_gpu_memory(discard=discard)
+            if self.memory_lifecycle is None:
+                self.impl.release_gpu_memory(discard=discard)
+            else:
+                self.impl.release_gpu_memory(
+                    discard=discard, before_unmap=self.memory_lifecycle.before_unmap
+                )
         except (
             OutOfPagesError,
             OutOfMemoryError,
@@ -16529,6 +16544,9 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError,
             MemoryError,
         ) as error:
+            if self.memory_lifecycle is not None and self.memory_lifecycle.unmapping:
+                # Restored native backing cannot revive consumers that have already stopped.
+                raise
             if not self.impl.is_memory_ready():
                 raise
             reuse_state_changed = self.impl.get_reuse_state_version() != reuse_version
@@ -16542,6 +16560,8 @@ class KVCacheManagerV2(BaseResourceManager):
             ) from error
         else:
             self._sleep_restore_mode = mode
+            if self.memory_lifecycle is not None:
+                self.memory_lifecycle.after_unmap()
             if discard:
                 self._fresh_pages_filled.clear()
                 self._clear_reuse_metadata(on_cleared)

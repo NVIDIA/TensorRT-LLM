@@ -30,7 +30,10 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     read_index_rows,
     row_bytes,
 )
-from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import load_attention_weights
+from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import (
+    bind_tp_attention_weights,
+    load_attention_weights,
+)
 from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_attn_kv_cache_manager
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
@@ -1015,6 +1018,36 @@ def test_attention_dp_loads_full_projection_weights(rank, quantization):
     torch.testing.assert_close(
         model.o_b_proj(projected), reference.o_b_proj(projected), atol=0, rtol=0
     )
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_bind_tp8_attention_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare all eight resident TP shards with the checkpoint loader on one GPU."""
+    from tensorrt_llm.mapping import Mapping
+
+    # This test only loads weights. Avoid allocating the eight-device IPC workspace.
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.get_allreduce_workspace", lambda _: None
+    )
+    full, checkpoint = _native_model(attention_heads=16, num_groups=8)
+    for key in ("wq_b.weight_scale_inv", "wo_b.weight_scale_inv", "wo_a.weight_scale_inv"):
+        checkpoint[key].random_(121, 125)
+    full.load_hf_weights(checkpoint)
+    for rank in range(8):
+        tp, _ = _native_model(
+            mapping=Mapping(world_size=8, tp_size=8, rank=rank), attention_heads=16, num_groups=8
+        )
+        tp.load_hf_weights(checkpoint)
+        expected = dict(tp.named_parameters())
+        expected_scale = tp.o_a_proj_scale
+        bind_tp_attention_weights(tp, full)
+        for name, value in tp.named_parameters():
+            assert torch.equal(value.view(torch.uint8), expected[name].view(torch.uint8)), (
+                rank,
+                name,
+            )
+        assert torch.equal(tp.o_a_proj_scale, expected_scale)
 
 
 @skip_pre_blackwell
@@ -2538,7 +2571,22 @@ def test_two_rank_module_projection_parity(monkeypatch, quantization):
         mapping=Mapping(),
         projection_quantization=quantization,
     )
+    # Use distinct tiles so that selecting the wrong half of a packed scale
+    # buffer cannot pass just because the checkpoint uses a constant exponent.
+    if quantization == "mxfp8":
+        for key in ("wq_b.weight_scale_inv", "wo_b.weight_scale_inv"):
+            checkpoint[key].random_(121, 125)
+        model.load_hf_weights(checkpoint)
     reference.load_hf_weights(checkpoint)
+    expected_params = dict(model.named_parameters())
+    bind_tp_attention_weights(model, reference)
+    for name, param in model.named_parameters():
+        assert torch.equal(param.view(torch.uint8), expected_params[name].view(torch.uint8)), name
+    for name in ("wq_b.weight", "o_a_proj", "attn_sink", "wkv.weight"):
+        assert (
+            model.get_parameter(name).untyped_storage().data_ptr()
+            == reference.get_parameter(name).untyped_storage().data_ptr()
+        )
     assert model.wq_b.out_features * 2 == reference.wq_b.out_features
     assert model.o_b_proj.in_features * 2 == reference.o_b_proj.in_features
     assert model.o_b_proj.all_reduce is not None

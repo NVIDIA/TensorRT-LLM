@@ -814,12 +814,14 @@ class Router(ABC):
     async def add_server(self,
                          server: str,
                          *,
+                         expected_profile: Optional[dict] = None,
                          registration_id: Optional[str] = None,
                          raise_on_capability_error: bool = False) -> bool:
         """Validate a worker before making it available for placement.
 
         Args:
             server: Worker address.
+            expected_profile: Required profile metadata before publishing the worker.
             registration_id: Observed process registration, if available.
             raise_on_capability_error: Distinguish permanent rejection from
                 transient preparation failure for an admission retry owner.
@@ -832,9 +834,9 @@ class Router(ABC):
                 raise_on_capability_error is enabled.
         """
         if server in self._servers:
-            if (self._require_context_cancellation
-                    and registration_id is not None
-                    and self._server_registration_ids.get(server)
+            if expected_profile is not None or (
+                    self._require_context_cancellation and registration_id
+                    is not None and self._server_registration_ids.get(server)
                     != registration_id):
                 # An observed replacement must be validated before this address is routable.
                 await self.remove_server(server)
@@ -860,6 +862,12 @@ class Router(ABC):
                 self._unstage_if_idle(server)
             raise
         async with self._lock:
+            if expected_profile is not None:
+                actual = self._server_info.get(server,
+                                               {}).get("worker_profiles", {})
+                if any(actual.get(k) != v for k, v in expected_profile.items()):
+                    self._prepared_ready_servers.discard(server)
+                    self._server_info.pop(server, None)
             if server not in self._prepared_ready_servers:
                 self._unstage_if_idle(server)
                 logger.warning(
@@ -896,13 +904,21 @@ class Router(ABC):
             self._server_registration_ids.pop(server, None)
             self._metadata_registration_keys.pop(server, None)
 
-    def retire_context_registrations(self, registrations: dict[str,
-                                                               str]) -> None:
+    def retire_context_registrations(
+        self,
+        registrations: dict[str, str],
+        *,
+        expected_profiles: Optional[dict[str, dict]] = None,
+    ) -> None:
         """Revoke departed grants on the watcher event-loop turn, before any probe can yield."""
         self._retire_servers({
             server
-            for server in self._servers if server not in registrations or
-            self._server_registration_ids.get(server) != registrations[server]
+            for server in self._servers
+            if server not in registrations or self._server_registration_ids.get(
+                server) != registrations[server] or (
+                    expected_profiles is not None
+                    and self._server_info.get(server, {}).get(
+                        "worker_profiles") != expected_profiles.get(server))
         })
 
     async def admit_context_registration(
@@ -970,12 +986,14 @@ class Router(ABC):
             if server in servers
         }
 
-    async def sync_context_grants(self,
-                                  servers: list[str],
-                                  admissions: dict[str, str],
-                                  timeout_s: float,
-                                  *,
-                                  mirror: bool = False) -> None:
+    async def sync_context_grants(
+            self,
+            servers: list[str],
+            admissions: dict[str, str],
+            timeout_s: float,
+            *,
+            mirror: bool = False,
+            expected_profiles: Optional[dict[str, dict]] = None) -> None:
         """Publish each independently verified CTX grant while this snapshot remains current."""
         self.retire_context_registrations(admissions)
         verified = self._server_registration_ids.copy()
@@ -995,6 +1013,12 @@ class Router(ABC):
                         return None
                     self._last_grant_probe = server
                     info = await self._fetch_server_info(server, timeout_s)
+                    if (expected_profiles is not None
+                            and info.get("worker_profiles")
+                            != expected_profiles.get(server)):
+                        raise ServerPreparationPending(
+                            f"CTX profile changed during the probe for {server}"
+                        )
                 async with self._lock:
                     if self._server_registration_ids is verified:
                         if mirror:

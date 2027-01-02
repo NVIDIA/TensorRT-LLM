@@ -220,6 +220,11 @@ class DisaggTransferCoordinator:
         # Gen-init requests whose receive was started and not yet finished, by request id.
         self._started_gen_receives: dict[int, LlmRequest] = {}
 
+    def set_attention_layout(self, adp: bool) -> None:
+        """After drain, TP ranks must agree on receive order before posting."""
+        self._enable_attention_dp = adp
+        self._post_ready_gen_receives_first = self._is_kv_manager_v2 and adp
+
     @property
     def transfer_outcomes(self) -> Optional[tuple[int, int, int]]:
         """Cumulative whole-request success/error/timeout counts on this rank."""
@@ -652,15 +657,16 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
+    def _gen_batch_gather(self) -> Optional[Callable[..., list]]:
+        """Select the collective over ranks sharing a generation batch."""
+        if not self._enable_attention_dp and self._dist.tp_size > 1:
+            return self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
+        return self._dist.cp_allgather if self._dist.cp_size > 1 else None
+
     def _align_gen_requests(self, requests: List[LlmRequest]) -> List[LlmRequest]:
         """Intersect request IDs over the ranks sharing a generation batch."""
-        if not self._enable_attention_dp and self._dist.tp_size > 1:
-            gather = (
-                self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
-            )
-        elif self._dist.cp_size > 1:
-            gather = self._dist.cp_allgather
-        else:
+        gather = self._gen_batch_gather()
+        if gather is None:
             return requests
         local_ids = [request.py_request_id for request in requests]
         common_ids = set(local_ids)
@@ -996,16 +1002,14 @@ class DisaggTransferCoordinator:
         self.reap_gen_receives(0)
 
     def _align_sync_receive_failures(self, admitted: List[LlmRequest]) -> None:
-        """Share blocking receive failures across the ranks of a CP generation batch.
+        """Share blocking receive failures across the ranks of a generation batch.
 
-        Without attention DP, every TP and CP rank must agree before decode.
-        Attention DP groups schedule independently, so each group gathers only across CP.
-        Skip the gather if independent first-stage schedulers can admit different requests
-        across CP ranks in the pipeline loop.
+        Pipeline stages share their schedule. Independent attention-DP schedulers
+        can admit different batches, so those stages agree within each pipeline.
         """
-        if self._dist.cp_size == 1 or (
-            self._enable_attention_dp and self._dist.tp_size > 1 and self._dist.pp_size > 1
-        ):
+        pp = self._dist.pp_size > 1
+        gather = self._gen_batch_gather()
+        if gather is None and not pp:
             return
         local_failed_ids = [
             req.py_request_id for req in admitted if req.state == LlmRequestState.DISAGG_TRANS_ERROR
@@ -1014,17 +1018,12 @@ class DisaggTransferCoordinator:
             req.py_request_id
             for req in admitted
             if req.state == LlmRequestState.DISAGG_TRANS_ERROR
-            and (
-                getattr(req, "py_kv_transfer_timed_out", False) is True
-                or getattr(req, "kv_cache_transfer_timed_out", False) is True
-            )
+            and has_observed_transfer_timeout(req)
         ]
-        gather = (
-            self._dist.tp_cp_allgather
-            if not self._enable_attention_dp and self._dist.tp_size > 1
-            else self._dist.cp_allgather
-        )
-        outcomes = gather((local_failed_ids, local_timeouts), small_payload=True)
+        local = (local_failed_ids, local_timeouts)
+        outcomes = gather(local, small_payload=True) if gather is not None else [local]
+        if pp:
+            outcomes = [item for stage in self._dist.pp_allgather(outcomes) for item in stage]
         failed_ids = {rid for peer_failed, _ in outcomes for rid in peer_failed}
         timed_out_ids = {rid for _, peer_timed_out in outcomes for rid in peer_timed_out}
         for req in admitted:

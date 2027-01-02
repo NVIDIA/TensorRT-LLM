@@ -10,7 +10,7 @@ import time
 import traceback
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Coroutine, Dict, Optional
+from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Optional
 
 import zmq
 
@@ -89,6 +89,8 @@ class RPCClient:
     An RPC Client that connects to the RPCServer.
     """
 
+    _terminal_error: Callable[[], Exception] | None = None
+    _call_error: Callable[[str], Exception | None] | None = None
     _CLOSE_TIMEOUT_SECONDS = 2.0
     _closing: bool = False
     _closed: bool = False
@@ -169,6 +171,34 @@ class RPCClient:
         logger_debug(
             f"[client] RPC Client initialized. Connected to {self._address}")
 
+    def _on_worker_error(self, error: Callable[[], Exception]) -> None:
+        """Reject new RPCs and wake callers when the remote worker exits."""
+        with self._call_lock:
+            if self._terminal_error is not None or self._closed:
+                return
+            self._terminal_error = error
+            sending = tuple(self._sending_tasks)
+
+        def cancel_send(task: asyncio.Task) -> None:
+            # The caller can continue using its task after the send returns.
+            if task in self._sending_tasks:
+                task.cancel()
+
+        for task in sending:
+            self._notify_loop(task.get_loop(), cancel_send, task)
+        self._fail_pending_futures(error())
+        self._broadcast_streaming_error(error())
+
+    @staticmethod
+    def _notify_loop(loop: asyncio.AbstractEventLoop, callback: Callable, *args:
+                     Any) -> None:
+        try:
+            loop.call_soon_threadsafe(callback, *args)
+        except RuntimeError:
+            # A remote_async caller may have closed its own event loop.
+            if not loop.is_closed():
+                raise
+
     def shutdown_server(self):
         """Shutdown the server."""
         if self._server_stopped:
@@ -188,6 +218,9 @@ class RPCClient:
             self, coro: Coroutine[Any, Any, Any]) -> concurrent.futures.Future:
         """Reject if closing; otherwise schedule ``coro`` on the owned loop."""
         with self._call_lock:
+            if self._terminal_error is not None:
+                coro.close()
+                raise self._terminal_error()
             if self._is_closing():
                 coro.close()
                 raise RPCCancelled("RPC client closed")
@@ -362,7 +395,7 @@ class RPCClient:
                             f"[client] Setting exception for request_id: {response.request_id}"
                         )
 
-                target_loop.call_soon_threadsafe(safe_set_result)
+                self._notify_loop(target_loop, safe_set_result)
         else:
             if logger_debug_enabled():
                 logger_debug(
@@ -396,7 +429,7 @@ class RPCClient:
                         # Future was cancelled or completed, this is fine
                         pass
 
-                target_loop.call_soon_threadsafe(safe_set_exception)
+                self._notify_loop(target_loop, safe_set_exception)
 
     async def _wait_for_response(self) -> RPCResponse:
         """Wait for a response from the socket.
@@ -539,6 +572,8 @@ class RPCClient:
         assert task is not None
 
         def _check_send_allowed_locked() -> None:
+            if self._terminal_error is not None:
+                raise self._terminal_error()
             if self._is_closing() or self._server_stopped:
                 raise RPCCancelled("RPC client closed")
             if deadline is not None and time.monotonic() >= deadline:
@@ -571,6 +606,8 @@ class RPCClient:
                 else:
                     await put_async(request)
             except asyncio.CancelledError:
+                if self._terminal_error is not None:
+                    raise self._terminal_error() from None
                 if self._is_closing():
                     raise RPCCancelled("RPC client closed") from None
                 raise
@@ -744,6 +781,8 @@ class RPCClient:
             if logger_debug_enabled():
                 logger_debug(f"[client] RPC Client sent request: {request}")
             with self._call_lock:
+                if self._terminal_error is not None:
+                    raise self._terminal_error()
                 if self._is_closing():
                     raise RPCCancelled("RPC client closed")
             if not need_response:
@@ -823,6 +862,9 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
                         category="RPC")
+        check_error = self._call_error
+        if check_error and (error := check_error(method_name)):
+            raise error
         rpc_params = kwargs.get("__rpc_params")
         timeout = (rpc_params.timeout if rpc_params is not None
                    and rpc_params.timeout is not None else self._timeout)
@@ -854,6 +896,10 @@ class RPCClient:
             except concurrent.futures.TimeoutError:
                 if future.done() and not future.cancelled():
                     return future.result()
+                if check_error and (error := check_error(method_name)):
+                    cancel_event.set()
+                    future.cancel()
+                    raise error
                 if deadline is not None and time.monotonic() >= deadline:
                     cancel_event.set()
                     future.cancel()

@@ -34,6 +34,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.kv_sleep import SleepWriterTracker
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -1774,11 +1775,14 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._ownership_poisoned, sender._ownership_poison_lock = None, threading.Lock()
     sender._loaded_remote_agents_lock, sender._loaded_remote_agents = threading.Lock(), set()
     sender._deferred_remote_agents = {}
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._instance_rank = 0
     sender._num_threads = 1
     sender._pending_settlements = [{}]
-    sender._pending_session_quiescence = {}
+    sender._pending_session_quiescence = set()
     sender._routed_cancels = {}
+    sender._expired_publication_fences = {}
+    sender._expired_bounce_requests = {}
     sender._send_task_queues = [queue.Queue()]
     return sender
 
@@ -1877,6 +1881,9 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         lock=threading.Lock(),
         status=SessionStatus.READY,
         set_exception=Mock(),
+        _closed=False,
+        _routed_cancelled=False,
+        has_failed=lambda: False,
         transfer_end_time=None,
     )
     sender._sessions = {rid: session}
@@ -1890,7 +1897,9 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     )
     write_meta = sender._build_kv_write_meta(task, req_info)
     req_info.slice_id = 1
+    req_info.kv_binding_version = 1
     next_meta = sender._build_kv_write_meta(task, req_info)
+    assert (write_meta.kv_binding_version, next_meta.kv_binding_version) == (0, 1)
     measured = perf_enabled or diagnostics_enabled
     assert write_meta.transfer_bytes == (0x180 if measured else None)
     assert next_meta.transfer_bytes == (0x300 if measured else None)
@@ -1998,6 +2007,7 @@ def test_writer_result_correlation_uses_session_provenance_not_wire_id(
                     disagg_request_id=rid if request_id_scope == "run" else None
                 )
             ),
+            _closed=False,
             process_kv_agent_result=Mock(),
         )
     )
@@ -2084,7 +2094,7 @@ def test_pre_cancelled_sender_settles_saved_generation_first_request(monkeypatch
     marker = sender._send_task_queues[0].get_nowait()
     assert marker == transfer_mod._SessionQuiescence(rid, 2, "receiver")
     assert sender._send_session_quiesced(marker)
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"5", b"97"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"5", b"97"])
     assert not sender._pending_session_quiescence
     assert sender._send_task_queues[0].empty()
 
@@ -2119,9 +2129,10 @@ def test_legacy_cancel_ack_outlives_parked_adp_routes_and_stays_rank_local(faile
     def deliver(message):
         assert message == [MessageType.SESSION_QUIESCED, b"1", b"97"]
         rx.process_session_quiesced(1)
+        return True
 
     dealer = Mock()
-    dealer.send.side_effect = deliver
+    dealer.try_send.side_effect = deliver
     sender._get_or_connect_thread_dealer = Mock(return_value=dealer)
     if failed:
         rx.process_kv_agent_result(0, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
@@ -2169,7 +2180,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
         marker = sender._send_task_queues[0].get_nowait()
         assert not sender._send_session_quiesced(marker)
         assert not session.close()
-        dealer.send.assert_not_called()
+        dealer.try_send.assert_not_called()
         sender._send_task_queues[0].put(marker)
         return True
 
@@ -2177,7 +2188,7 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     sender._agent.submit_transfer_requests.return_value.wait.side_effect = wait_for_write
     assert sender._submit_transfer(task, 0, request, session=session) == (True, None)
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"107"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"107"])
 
     with pytest.raises(transfer_mod._TransferNotSubmittedError):
         sender._submit_transfer(task, 1, request, session=session)
@@ -2187,6 +2198,53 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     sender.sweep_stale_req_infos()
     assert rid not in sender._routed_cancels
     assert rid not in sender._pre_cancelled_rids
+
+
+@pytest.mark.cpu_only
+def test_routed_cancel_acknowledges_only_after_local_drain() -> None:
+    rid, peer_rank = 109, 1
+    sender = _make_legacy_sender()
+    endpoint = "tcp://127.0.0.1:1234"
+    dealer = Mock()
+    sender._thread_local = threading.local()
+    sender._thread_local.dealers = {endpoint: dealer}
+    sender._registrar = SimpleNamespace(
+        get_peer_rank_info=lambda _name, _rank: SimpleNamespace(self_endpoint=endpoint)
+    )
+    params = DisaggregatedParams(disagg_request_id=rid)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
+    task = transfer_mod.SendTaskBase(params)
+    task._native_inflight = 1
+    session.kv_tasks.append(task)
+    sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"109", b"gen", b"1"])
+    marker = sender._send_task_queues[0].get_nowait()
+    assert not sender._send_session_quiesced(marker)
+    assert sender._pending_session_quiescence == {marker}
+
+    task._native_inflight = 0
+    pending = Mock(write_meta=Mock(unique_rid=rid, peer_rank=peer_rank))
+    sender._pending_settlements[0][(task, peer_rank)] = pending
+    assert not sender._send_session_quiesced(marker)
+    sender._pending_settlements[0].clear()
+    other = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=rid + 1))
+    sender._unreleased_statuses = [
+        (Mock(), other, peer_rank, threading.Event()),
+        (Mock(), task, peer_rank + 1, threading.Event()),
+        (Mock(), task, peer_rank, threading.Event()),
+    ]
+    assert not sender._send_session_quiesced(marker)
+    sender._unreleased_statuses.pop()
+
+    dealer.try_send.assert_not_called()
+    dealer.try_send.return_value = False
+    assert sender._send_session_quiesced(marker)
+    assert not sender._pending_session_quiescence
+    assert rid in sender._pre_cancelled_rids
+    assert sender._send_task_queues[0].get_nowait() == (endpoint, dealer.try_send.call_args.args[0])
+    dealer.try_send.assert_called_once_with(
+        [MessageType.SESSION_QUIESCED, str(sender._instance_rank).encode("ascii"), b"109"]
+    )
+    dealer.stop.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -2214,7 +2272,7 @@ def test_routed_cancel_preserves_fence_during_ack_registration(retired) -> None:
 
     assert session.has_failed()
     assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
-    dealer.send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"111"])
+    dealer.try_send.assert_called_once_with([MessageType.SESSION_QUIESCED, b"0", b"111"])
     assert not sender._pending_session_quiescence
 
 
@@ -2288,6 +2346,13 @@ def test_bounce_cancel_settles_parked_write_with_original_token(evict_route):
         transfer_mod._KV_RESULT_FRAME.unpack(evidence[1])[4]
         == (transfer_mod._AGENT_RESULT_CODE[AgentResult.NOT_SUBMITTED])
     )
+    if not evict_route:
+        # A routed retry still sees the parked publication as well as its saved result.
+        sender._handle_cancel_session([*message, b"gen", b"0"])
+        tasks = sender._send_task_queues[0]
+        assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+        assert tasks.get_nowait() == (endpoint, evidence)
+        assert tasks.empty()
     Receiver._process_kv_agent_result(receiver, b"", evidence)
     if evict_route:
         assert not session.close()
@@ -2365,6 +2430,7 @@ def _bounce_kv_write_meta(ctx, rid, peer, *, is_last=True, expected_transfers=2)
         is_last_slice=is_last,
         kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         requires_destination_drain=True,
+        sleep_aware=False,
         agent_generation=0,
         expected_transfers=expected_transfers,
     )
@@ -2631,16 +2697,22 @@ def test_failed_legacy_bounce_receive_keeps_waiting_after_session_ack() -> None:
 
     assert session.failed_receive_awaits_writers()
     assert KvCacheTransceiverV2._retirement_blocked(session)
-    dealer = Mock()
-    listener = SimpleNamespace(
-        _get_session=lambda _: session,
-        _get_or_connect_dealer=lambda _: dealer,
-        _registrar=SimpleNamespace(
-            self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
-        ),
+    listener = object.__new__(Receiver)
+    listener._shutdown = True
+    listener._agent = receiver._agent
+    listener._get_session = lambda _: session
+    listener._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
     )
-    Receiver.send_cancel_to_senders(listener, 112, {"sender"})
-    dealer.send.assert_called_once_with([MessageType.CANCEL_SESSION, b"112", b"gen", b"0"])
+    with ZMQMessenger("DEALER", "inproc://resident-bounce-writer") as dealer:
+        listener._get_or_connect_dealer = lambda _: dealer
+        dealer.send = Mock(side_effect=AssertionError("blocking send on a shared DEALER"))
+        for _ in range(dealer._socket.getsockopt(transfer_mod.zmq.SNDHWM) - 1):
+            assert dealer.try_send([b"queued"])
+        assert listener.send_cancel_to_senders(112, {"sender"}) == {"sender"}
+        assert not listener.send_cancel_to_senders(112, {"sender"})
+        with pytest.raises(transfer_mod._RequestNotSent, match="queue full"):
+            listener._request_sender_data("sender", b"next", _KV_RESULT_REPORT_TOKEN)
 
 
 @pytest.mark.cpu_only
@@ -2669,7 +2741,13 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         task = transfer_mod.KVSendTask(_sole_piece(), params, slice_id=0)
         task._enforce_physical_ownership = False
         sender._sessions[rid] = SimpleNamespace(
-            kv_tasks=[task], lock=threading.Lock(), status=SessionStatus.READY, set_exception=Mock()
+            kv_tasks=[task],
+            lock=threading.Lock(),
+            status=SessionStatus.READY,
+            set_exception=Mock(),
+            _closed=False,
+            _routed_cancelled=False,
+            has_failed=lambda: False,
         )
         return transfer_mod.WriteMeta(
             task=task,
@@ -3170,6 +3248,7 @@ def test_late_request_data_to_terminal_sender_settles_aux(
 
 def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
     sender = object.__new__(transfer_mod.Sender)
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._enforce_physical_ownership = False
     sender._sessions_lock, sender._sessions = threading.Lock(), {rid: object()}
     sender._retired_rids = {}
@@ -3283,6 +3362,10 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     receiver._sessions = {}
     receiver._pre_cancelled_rids = {}
     receiver._shutdown = False
+    receiver._sleep_tracker = SleepWriterTracker()
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
+    )
     aux = None
     if generation_first:
         aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
@@ -3349,6 +3432,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     )
     replies = [call.args[0] for call in dealer.send.call_args_list]
     assert len(replies) == (2 if generation_first else 1)
+    assert _kv_result_code(replies[0]) is AgentResult.FAILED
     if generation_first:
         receiver._handle_cancel_session(
             [MessageType.CANCEL_SESSION, str(gen_rid).encode("ascii"), b"FAILED"]
@@ -3375,6 +3459,11 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     assert transceiver.check_gen_transfer_status(None) == ([], [gen_rid], [])
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert gen_rid not in receiver._sessions
+    assert receiver._sleep_tracker.pending[(gen_rid, 3)].tokens == {
+        (transfer_mod.WriteMetaType.KV, _KV_RESULT_REPORT_TOKEN)
+    }
+    receiver._process_session_quiesced([MessageType.SESSION_QUIESCED, b"3", str(gen_rid).encode()])
+    assert not receiver._sleep_tracker
     assert transceiver.check_gen_transfer_status(None) == ([], [], [])
     if aux is not None:
         assert aux.alloc_slot().id == 0
@@ -3691,7 +3780,14 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
     executor.kv_cache_transceiver = gen
     executor.active_requests = [request]
     executor.canceled_req_ids = []
-    executor.dist = SimpleNamespace(cp_size=1, world_size=1)
+    # The peer completed, but this rank must retain its destination until AUX drains.
+    executor.dist = SimpleNamespace(
+        tp_size=2,
+        cp_size=1,
+        pp_size=1,
+        world_size=2,
+        tp_allgather=Mock(return_value=[([rid], []), ([], [])]),
+    )
     executor.enable_attention_dp = False
     executor._fatal_error = None
     executor._pending_transfer_responses = []
@@ -3729,6 +3825,7 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
 
     gen._open_peer_source = Mock(return_value=SimpleNamespace(session=session, fetch=fetch))
     executor.disagg.receive_gen_init([request])
+    executor.dist.tp_allgather.assert_called_once_with(([rid], []), small_payload=True)
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     executor.disagg.poll_gen_transfers()
     assert gen.has_inflight_transfer(request)
@@ -4387,9 +4484,10 @@ def test_kv_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> No
     assert task.resources_drained
     assert task.status == transfer_mod.TaskStatus.ERROR
     sender._get_result_dealer.assert_called_once_with("receiver", legacy_shared=True, owned=True)
-    dealer.send.assert_called_once()
+    dealer.send_interruptible.assert_called_once()
+    assert dealer.send_interruptible.call_args.kwargs["should_retry"] == sender._can_retry_result
     instance_rank, result_rid, result_slice, is_last, status_code, _ = (
-        transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
+        transfer_mod._KV_RESULT_FRAME.unpack(dealer.send_interruptible.call_args.args[0][1])
     )
     assert (instance_rank, result_rid, result_slice, is_last) == (
         sender._instance_rank,
@@ -5347,6 +5445,114 @@ def test_bounce_cancel_settles_unsubmitted_destination_in_either_cancel_order(ct
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("publication", ["active", "sleep", "stale_binding", "aux"])
+def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publication) -> None:
+    rid = 137
+    aux = publication == "aux"
+    if publication in ("active", "aux"):
+        sender, ctx = _make_bounce_ctx(rid, aux=aux)
+    else:
+        sender, ctx = _make_bounce_ctx_sender(), None
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=aux)
+    if aux:
+        ctx.send_aux()
+        ctx._kv_settled_peer_ranks.add(0)
+        session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session._kv_tasks[0]._writer_routes = ["ctx"]
+    session._sender_endpoints = {"ctx"}
+    sender._MAX_DEFERRED_RESULTS = 1
+    sender._thread_local = threading.local()
+    sender._context_first_ownership = False
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    tasks = sender._send_task_queues[0]
+    tasks.put(("0", sender._no_submission_msg(136, 0, _KV_RESULT_REPORT_TOKEN)))
+    full = threading.Event()
+    recovered = threading.Event()
+    flushed = threading.Event()
+    delivered = threading.Event()
+    results = []
+
+    def send(frames):
+        if not recovered.is_set():
+            return False
+        if frames[0] == MessageType.AUX_AGENT_RESULT:
+            results.append(frames)
+            delivered.set()
+        elif frames[0] == MessageType.KV_AGENT_RESULT:
+            if transfer_mod._KV_RESULT_FRAME.unpack(frames[1])[1] == rid:
+                results.append(frames)
+                delivered.set()
+            else:
+                flushed.set()
+        return True
+
+    cancel_frames = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+    if ctx is None:
+        sender._sleep_fenced = publication == "sleep"
+        sender._publication_timeout_s = 900.0
+        info = _bounce_publication(rid)
+        frames = [MessageType.REQUEST_DATA, info.to_bytes(), _KV_RESULT_REPORT_TOKEN]
+        if publication == "stale_binding":
+            sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+            sender._peer_kv_bindings.record("gen0", 1, b"new")
+            frames.append(transfer_mod.msgpack.packb(("ctx", 0)))
+            cancel_frames.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+        sender._respond_with_kv(b"peer", frames)
+        assert not sender._peer_requests
+
+    def cancel(request_id, targets, **kwargs):
+        assert request_id == rid
+        sender._handle_cancel_session(cancel_frames)
+        return targets
+
+    receiver.send_cancel_to_senders = cancel
+    sender._get_or_connect_thread_dealer = Mock(return_value=SimpleNamespace(try_send=send))
+    with monkeypatch.context() as patch:
+        if ctx is None:
+            # The first cancel can arrive after an entire GEN receive budget.
+            now = time.monotonic()
+            patch.setattr(transfer_mod.time, "monotonic", lambda: now)
+            now += 601.0
+            sender.sweep_stale_req_infos()
+            now += 299.0
+            sender.sweep_stale_req_infos()
+        assert session.cancel()
+    tasks.put(full)
+    thread = threading.Thread(target=sender._process_task_queue, args=(0,))
+    thread.start()
+    try:
+        assert full.wait(2)
+        assert not _closes_reusably(session, rid)
+        if ctx is not None:
+            assert ctx.close()
+        recovered.set()
+        assert flushed.wait(2)
+        assert not delivered.is_set()
+        session._next_cancel_retry = 0
+        transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver._init_receive_cancellation_state()
+        transceiver._transfer_worker = Mock()
+        transceiver._recv_sessions = {rid: session}
+        transceiver._recv_reqs = {rid: object()}
+        transceiver._send_sessions = {}
+        transceiver._send_reqs = {}
+        with pytest.raises(RuntimeError, match="session close refused"):
+            transceiver.prepare_shutdown()
+        assert delivered.wait(2)
+        if aux:
+            Receiver._process_aux_agent_result(receiver, b"", results.pop())
+        else:
+            Receiver._process_kv_agent_result(receiver, b"", results.pop())
+        transceiver.prepare_shutdown()
+        assert _closes_reusably(session, rid)
+    finally:
+        tasks.put(None)
+        thread.join(2)
+
+
+@pytest.mark.cpu_only
 def test_bounce_pieces_after_a_session_error_settle_once_and_admit_nothing():
     rid = 139
     sender, ctx = _make_bounce_ctx(rid)
@@ -5368,6 +5574,7 @@ def test_bounce_pieces_after_a_session_error_settle_once_and_admit_nothing():
                 peer_rank=0,
                 peer_endpoint="0",
                 requires_destination_drain=True,
+                sleep_aware=False,
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             )
         )
@@ -5430,29 +5637,45 @@ def test_unchanged_failing_descriptor_rebuilds_the_agent_once(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("aux", [False, True])
 def test_retiring_a_failed_bounce_session_settles_a_peer_whose_write_is_still_queued(
-    monkeypatch,
+    monkeypatch, aux
 ):
     rid = 301
-    sender, ctx = _make_bounce_ctx(rid, ranks=(0, 1))
+    ranks = (0, 1, 2) if aux else (0, 1)
+    sender, ctx = _make_bounce_ctx(rid, aux=aux, ranks=ranks)
     ctx.send(_sole_piece())
     sender._agent = SimpleNamespace(name="ctx", bounce_enabled=True)
     dealer = _capture_bounce_results(sender, monkeypatch)
 
-    def fail_write(task, peer_rank, *_args, **_kwargs):
+    def submit(task, peer_rank, *_args, **_kwargs):
         with ctx.lock:
             transfer_mod._admit_kv_write_locked(ctx, task, peer_rank)
-        return False, "err"
+        return (True, None) if peer_rank == 2 else (False, "err")
 
-    sender._submit_transfer = fail_write
-    sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 0))
+    sender._submit_transfer = submit
+    if aux:
+        # The first peer completed KV before another peer failed, ahead of send_aux().
+        sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 2, expected_transfers=3))
+    sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 0, expected_transfers=len(ranks)))
     assert ctx.wait_complete(blocking=False) == WaitResult.FAILED
     assert ctx.close()
     # Peer 1's write is still queued on another worker; retirement settled it.
     queued = [item for item in list(sender._send_task_queues[0].queue) if isinstance(item, tuple)]
-    assert [(endpoint, _kv_result_code(message)) for endpoint, message in queued] == [
-        ("1", AgentResult.NOT_SUBMITTED)
+    [(endpoint, unsubmitted)] = [
+        (ep, msg) for ep, msg in queued if msg[0] == MessageType.KV_AGENT_RESULT
     ]
+    assert endpoint == "1" and _kv_result_code(unsubmitted) == AgentResult.NOT_SUBMITTED
+    if aux:
+        for peer, result in zip(("2", "0"), dealer.send.call_args_list, strict=True):
+            receiver, session = _make_one_writer_bounce_rx(rid, aux=True)
+            Receiver._process_kv_agent_result(receiver, b"", result.args[0])
+            session.cancel()
+            assert not _closes_reusably(session, rid)
+            [refusal] = [msg for ep, msg in queued if ep == peer]
+            assert refusal[0] == MessageType.AUX_AGENT_RESULT and refusal[3] == b"FAILED"
+            Receiver._process_aux_agent_result(receiver, b"", refusal)
+            assert _closes_reusably(session, rid)
     dealer.reset_mock()
     sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 1))
     # The queued piece finds no session, writes nothing and repeats the evidence.
@@ -5460,8 +5683,8 @@ def test_retiring_a_failed_bounce_session_settles_a_peer_whose_write_is_still_qu
         AgentResult.NOT_SUBMITTED
     ]
 
-    receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
-    _deliver_ctx_evidence(sender, receiver)
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=aux)
+    Receiver._process_kv_agent_result(receiver, b"", unsubmitted)
     Receiver._process_kv_agent_result(receiver, b"", dealer.send.call_args.args[0])
     assert _closes_reusably(session, rid)
 
@@ -5604,6 +5827,14 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     assert not sender._agent_failed
 
     receiver._sessions.clear()
+    sender._sleep_fenced = True
+    sender._agent.load_remote_agent.reset_mock()
+    with sender._loaded_remote_agents_lock:
+        sender._load_deferred_peer_locked("a0")
+    sender._agent.load_remote_agent.assert_not_called()
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    sender._sleep_fenced = False
     with sender._loaded_remote_agents_lock:
         sender._load_deferred_peer_locked("a0")
     sender._recover_agent.assert_called_once_with(0)
@@ -5727,7 +5958,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
 
 @pytest.mark.cpu_only
 def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
-    sender = _make_owned_sender()
+    sender = _make_legacy_sender()
     sender._device_id = 0
     sender._registrar = Mock()
     sender._messenger = Mock()
@@ -5736,6 +5967,10 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._agent.peer_supports_bounce.return_value = True
     sender._loaded_remote_agents.add("gen2")
     sender._remote_agent_descriptors = {"gen2": b"descriptor"}
+    sender._peer_transfer_counts = {}
+    sender._agent_failed = False
+    sender._rank_info_auth_key = b"test-key"
+    sender._messenger.endpoint = "tcp://127.0.0.1:5555"
     peer = SimpleNamespace(
         instance_name="gen",
         instance_rank=2,
@@ -5755,25 +5990,142 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
         [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]
     )
 
+    peer.transfer_engine_info = b"remapped"
+    proof = transfer_mod.PeerBindingRefresh.proof(
+        sender._rank_info_auth_key, sender.endpoint, b"updated", 1
+    )
+    message = [transfer_mod.MessageType.REGISTER_RANK_INFO, b"updated", proof]
+    sender._register_peer_rank(b"route-2", [message[0], b"tampered", proof])
+    sender._messenger.send.assert_called_with(
+        [b"route-2", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
+    )
+    sender._register_peer_rank(b"unsupported", message)
+    sender._messenger.send.assert_called_with(
+        [b"unsupported", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
+    )
+    assert sender._registrar.register.call_count == 1
+
+    sender._peer_refresh_enabled = True
+    sender._peer_transfer_counts["gen2"] = 1
+    sender._register_peer_rank(b"route-3", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-3", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
+    sender._agent.invalidate_remote_agent.assert_not_called()
+    sender._agent.load_remote_agent.assert_not_called()
+
+    sender._peer_transfer_counts.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr("resource.getrlimit", lambda _: (32, 32))
+        sender._register_peer_rank(b"pressure", message)
+        sender._messenger.send.assert_called_with(
+            [b"pressure", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+        )
+        sender._agent.invalidate_remote_agent.assert_not_called()
+        assert sender._peer_kv_bindings.accepts("gen2", 0, b"descriptor")
+        assert sender._registrar.register.call_count == 1
+    sender._deferred_remote_agents["gen2"] = (b"descriptor", 0.0)
+    sender._register_peer_rank(b"route-4", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-4", transfer_mod.MessageType.REGISTER_RANK_INFO_REFRESH_ACK]
+    )
+    # Replaying a lost ACK needs no new connection, even under FD pressure.
+    monkeypatch.setattr("resource.getrlimit", lambda _: (32, 32))
+    sender._register_peer_rank(b"route-5", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-5", transfer_mod.MessageType.REGISTER_RANK_INFO_REFRESH_ACK]
+    )
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen2")
+    sender._agent.load_remote_agent.assert_called_once_with("gen2", b"remapped")
+    assert not sender._deferred_remote_agents
+
 
 @pytest.mark.cpu_only
-def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch):
+@pytest.mark.parametrize("tagged", [False, True])
+def test_retired_bounce_aux_skips_duplicate_but_replays_on_cancel(tagged):
+    rid = 142
+    sender, ctx = _make_bounce_ctx(rid, aux=True)
+    info = sender._get_req_info(rid)[0]
+    info.sleep_aware = tagged
+    meta = _bounce_aux_write_meta(ctx.send_aux(), rid)
+    meta.requires_destination_drain = True
+    meta.sleep_aware = tagged
+    ctx._kv_settled_peer_ranks.add(0)
+    dealer = Mock()
+    sender._get_result_dealer = Mock(return_value=dealer)
+    assert ctx.close()
+    tasks = sender._send_task_queues[0]
+    original = tasks.get_nowait()
+    assert original[1][0] == MessageType.AUX_AGENT_RESULT
+
+    sender._deliver_aux_to_agent(meta)
+    assert meta.task.is_done
+    dealer.send.assert_not_called()
+    assert tasks.empty()
+
+    cancel = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+    if tagged:
+        sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+        cancel.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+    sender._handle_cancel_session(cancel)
+    assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+    assert tasks.get_nowait() == original
+    assert tasks.empty()
+
+    # A different publication still needs the missing-session fallback.
+    meta.kv_result_report_token = b"another-token-01"
+    sender._deliver_aux_to_agent(meta)
+    dealer.send.assert_called_once()
+    assert dealer.send.call_args.args[0][4] == meta.kv_result_report_token
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("drained_failure,aux", [(False, False), (True, False), (True, True)])
+def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch, drained_failure, aux):
     rid = 141
-    sender, ctx = _make_bounce_ctx(rid)
+    sender, ctx = _make_bounce_ctx(rid, aux=aux)
     ctx.send(_sole_piece())
     dealer = _capture_bounce_results(sender, monkeypatch)
-    dealer.send.side_effect = ConnectionError("result socket closed")
+
+    sender._agent = Mock()
+    sender._fabric = None
+
+    def interrupt(message):
+        if drained_failure:
+            assert ctx.close()
+        raise ConnectionError("result socket closed")
+
+    dealer.send.side_effect = interrupt
 
     def admit(task, peer_rank, *_args, **_kwargs):
         with ctx.lock:
             transfer_mod._admit_kv_write_locked(ctx, task, peer_rank)
-        return True, None
+        return not drained_failure, None
 
     sender._submit_transfer = admit
     meta = _bounce_kv_write_meta(ctx, rid, 0, expected_transfers=1)
     with pytest.raises(ConnectionError):
         sender._deliver_kv_to_agent(meta)
     assert not ctx._kv_writing_peer_ranks
+
+    if drained_failure:
+        receiver, session = _make_one_writer_bounce_rx(rid, aux=aux)
+        assert session.cancel()
+        tasks = sender._send_task_queues[0]
+        if aux:
+            # Drop the first AUX refusal as well. Cancellation must replay both results.
+            endpoint, refusal = tasks.get_nowait()
+            assert endpoint == "0" and refusal[0] == MessageType.AUX_AGENT_RESULT
+            assert refusal[3] == b"FAILED"
+        assert tasks.empty()
+        sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
+        expected = [MessageType.SESSION_QUIESCED, MessageType.KV_AGENT_RESULT]
+        if aux:
+            expected.append(MessageType.AUX_AGENT_RESULT)
+        assert _deliver_ctx_evidence(sender, receiver) == expected
+        assert session._kv_tasks[0]._drained_writers == {0}
+        assert _closes_reusably(session, rid)
+        return
 
     ctx.kv_tasks[0].fail(RuntimeError("result delivery failed"))
     assert ctx.close()
@@ -5782,9 +6134,11 @@ def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("posted_members", [0, 1])
+@pytest.mark.parametrize(
+    "posted_members, interrupt", [(0, None), (1, None), (0, "legacy"), (0, "sleep")]
+)
 def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
-    monkeypatch, posted_members
+    monkeypatch, posted_members, interrupt
 ):
     rid = 151
     sender, ctx = _make_bounce_ctx(rid)
@@ -5803,6 +6157,35 @@ def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
     monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", lambda *_a, **_k: group)
     meta = _bounce_kv_write_meta(ctx, rid, 0, expected_transfers=1)
 
+    if interrupt:
+        meta.sleep_aware = interrupt == "sleep"
+        cancel = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+        if meta.sleep_aware:
+            sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+            cancel.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+
+        def fence_before_delivery(message):
+            assert _kv_result_code(message) == AgentResult.NOT_SUBMITTED
+            assert ctx.close()
+            sender._sleep_fenced = True
+            raise transfer_mod.zmq.Again()
+
+        dealer.send.side_effect = fence_before_delivery
+        with pytest.raises(transfer_mod.zmq.Again):
+            sender._deliver_kv_to_agent(meta)
+        sender._sleep_fenced = False
+        receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
+        assert session.cancel()
+        sender._handle_cancel_session(cancel)
+        tasks = sender._send_task_queues[0]
+        assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+        session.process_session_quiesced(0)
+        assert not _closes_reusably(session, rid)
+        endpoint, replay = tasks.get_nowait()
+        assert endpoint == "0" and replay == dealer.send.call_args.args[0]
+        Receiver._process_kv_agent_result(receiver, b"", replay)
+        assert _closes_reusably(session, rid)
+        return
     if posted_members:
         with pytest.raises(RuntimeError, match="createXferReq"):
             sender._deliver_kv_to_agent(meta)
@@ -5826,12 +6209,51 @@ def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["send", "connect"])
-def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(failure):
+def test_sleep_rollback_cannot_block_publication_on_a_full_dealer():
+    receiver = _make_owned_receiver()
+    receiver._shutdown = True
+    tracker = receiver._sleep_tracker = SleepWriterTracker()
+    # An unbound inproc peer cannot drain the queue or reconnect during the test.
+    with ZMQMessenger("DEALER", "inproc://disconnected-writer") as dealer:
+        receiver._dealers = {dealer.endpoint: dealer}
+        socket = dealer._socket
+        # Bound the regression itself if a blocking send is reintroduced.
+        socket.setsockopt(transfer_mod.zmq.SNDTIMEO, 1000)
+        tracker.track(
+            {(42, 0): {(transfer_mod.WriteMetaType.KV, b"token")}}, ("gen", 0), {dealer.endpoint}
+        )
+        for _ in range(socket.getsockopt(transfer_mod.zmq.SNDHWM)):
+            tracker.retry(receiver, force=True)
+        assert not socket.poll(0, transfer_mod.zmq.POLLOUT)
+        with pytest.raises(RuntimeError, match="retirement unconfirmed"):
+            tracker.wait_for_retirement(receiver, time.monotonic())
+        with pytest.raises(transfer_mod._RequestNotSent, match="queue full or busy"):
+            receiver._request_sender_data(dealer.endpoint, b"request", b"token", writer=("ctx", 0))
+        assert not receiver.send_cancel_to_senders(43, {dealer.endpoint})
+        assert set(tracker.pending) == {(42, 0)}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "send",
+        "connect",
+        "full_first",
+        "full_second",
+        "sleep_first",
+        "sleep_second",
+        "sleep_shutdown",
+    ],
+)
+def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure):
     rid = 152
     receiver = _make_owned_receiver()
     receiver._enforce_physical_ownership = False
-    receiver._agent = SimpleNamespace(bounce_enabled=True)
+    sleep = failure.startswith("sleep")
+    backpressure = sleep or failure.startswith("full")
+    first = failure.endswith("_first")
+    receiver._agent = SimpleNamespace(bounce_enabled=not backpressure)
     receiver._build_recv_req_info = Mock(
         return_value=SimpleNamespace(unique_rid=rid, slice_id=0, to_bytes=Mock(return_value=b""))
     )
@@ -5840,7 +6262,9 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
         self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0),
     )
     receiver._get_sender_info = Mock(
-        return_value=SimpleNamespace(sender_endpoints=["ctx0", "ctx1", "ctx2"], dp_size=1)
+        return_value=SimpleNamespace(
+            instance_name="ctx", sender_endpoints=["ctx0", "ctx1", "ctx2"], dp_size=1
+        )
     )
     asked = []
 
@@ -5851,28 +6275,114 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
                 raise transfer_mod._RequestNotSent("REQUEST_DATA send interrupted")
             raise RuntimeError("REQUEST_DATA send interrupted")
 
-    receiver._request_sender_data = request_sender_data
+    if backpressure:
+        receiver._sleep_tracker = SleepWriterTracker() if sleep else None
+        receiver._dealers = {}
+        receiver._registrations = {}
+
+        def dealer(endpoint):
+            asked.append(endpoint)
+            messenger = receiver._dealers[endpoint] = Mock()
+            if endpoint == ("ctx0" if first else "ctx1"):
+                messenger.send.side_effect = transfer_mod.zmq.Again()
+                messenger.try_send.return_value = False
+            return messenger
+
+        receiver._get_or_connect_dealer = dealer
+    else:
+        receiver._request_sender_data = request_sender_data
     session = RxSession(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
         prompt_embeds_digest=None,
     )
-    with pytest.raises(RuntimeError, match="send interrupted") as raised:
+    with pytest.raises(
+        RuntimeError, match="queue full" if backpressure else "send interrupted"
+    ) as raised:
         session.receive(_sole_piece())
     session.fail_admission(raised.value)
+    if sleep:
+        assert session.capture_cancel_targets() == (set() if first else {"ctx0"})
+        assert KvCacheTransceiverV2._retirement_blocked(session) == (not first)
+        if failure == "sleep_shutdown":
+            receiver._sender_ep_instance_map = {}
+            token = session.writer_token(0)
+            refusal = transfer_mod._make_kv_result_msg(
+                0, rid, 0, True, AgentResult.NOT_SUBMITTED, kv_result_report_token=token
+            )
+            receiver._dealers["ctx0"].try_receive.side_effect = [refusal, None]
+            transceiver = object.__new__(KvCacheTransceiverV2)
+            transceiver._agent_recovery = True
+            sender = Mock(_retirement_timeout_s=0.5)
+            transceiver._transfer_worker = SimpleNamespace(
+                _sender=sender, drain_rank_info_replies=receiver.drain_rank_info_replies
+            )
+            transceiver._close_session_or_raise(session, rid, "shutdown")
+            sender._fail_agent_recovery.assert_not_called()
+            assert not receiver._sessions and not receiver._sleep_tracker
+            return
+        if not first:
+            # Keep the live session open until its only published writer responds.
+            with ZMQMessenger("DEALER", "inproc://delayed-writer") as writer:
+                receiver._dealers["ctx0"] = writer
+                receiver._get_or_connect_dealer = receiver._dealers.__getitem__
+                # Leave exactly two slots for one cancel and the next request.
+                for _ in range(writer._socket.getsockopt(transfer_mod.zmq.SNDHWM) - 2):
+                    assert writer.try_send([b"queued"])
+                with writer._lock:
+                    session.notify_cancel()
+                assert receiver._sleep_tracker.cancels.live == {rid: {"ctx0"}}
+                writer.try_send = Mock(wraps=writer.try_send)
+                receiver.drain_rank_info_replies()
+                writer.try_send.assert_called_once_with(
+                    [
+                        MessageType.CANCEL_SESSION,
+                        b"152",
+                        b"gen",
+                        b"0",
+                        b"ctx",
+                        session._kv_tasks[0]._kv_result_report_tokens[0],
+                    ]
+                )
+                assert not receiver._sleep_tracker.cancels.live
+                session.notify_cancel()
+                assert KvCacheTransceiverV2._retirement_blocked(session)
+                receiver._request_sender_data("ctx0", b"next", b"token", writer=("ctx", 0))
+                assert not writer._socket.poll(0, transfer_mod.zmq.POLLOUT)
+                del receiver._dealers["ctx0"]
+    elif backpressure:
+        if not first:
+            receiver._get_or_connect_dealer = receiver._dealers.__getitem__
+            writer = receiver._dealers["ctx0"]
+            writer.try_send.reset_mock()
+            for _ in range(2):
+                session.notify_cancel({"ctx0"})
+            writer.try_send.assert_called_once_with(
+                [MessageType.CANCEL_SESSION, b"152", b"gen", b"0"], wait_for_lock=True
+            )
+        session.cancel_local()
+        assert session.resources_drained() == first
+        assert session.failed_receive_awaits_writers() == (not first)
 
-    assert asked == ["ctx0", "ctx1"]
+    assert asked == (["ctx0"] if first else ["ctx0", "ctx1"])
     tokens = session._kv_tasks[0]._kv_result_report_tokens
     # Rank 1's request may have been queued before its send raised; a failed
     # connection proves it was never asked.
-    awaited = (0, 1) if failure == "send" else (0,)
+    awaited = () if first else (0, 1) if failure == "send" else (0,)
     assert set(tokens) == set(awaited)
     slot = _OneSlotAllocator(rid)
     for rank in awaited:
-        slot.apply_reuse_decision(session.close())
+        slot.apply_reuse_decision(
+            not KvCacheTransceiverV2._retirement_blocked(session) if sleep else session.close()
+        )
         assert not slot.is_reusable
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
+    if sleep:
+        assert not KvCacheTransceiverV2._retirement_blocked(session)
+    elif backpressure:
+        assert session.resources_drained()
+        assert not session.failed_receive_awaits_writers()
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
 

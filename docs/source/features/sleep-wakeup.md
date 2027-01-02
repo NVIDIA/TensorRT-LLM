@@ -93,8 +93,7 @@ The MPI executor still supports blocking, all-rank
 These calls reach the same worker drain and memory-transition protocol as
 `LLM.release()` and `LLM.resume()`. Existing MPI callers need not migrate for this
 change. New integrations should use the public release/resume APIs to work with
-both MPI and Ray. This API compatibility does not enable V2 sleep with a KV
-transceiver or other unsupported external owner.
+both MPI and Ray. Multi-rank KV sleep with a transceiver requires MPI to coordinate registration and publication across ranks.
 
 Ray wakeup also requires whole-group completion. Use `LLM.resume(tags)` or
 `await AsyncLLM.resume(tags)`. A blocking, all-worker `collective_rpc("wakeup")`
@@ -114,10 +113,10 @@ deadline. A slow non-blocking weight update does not by itself terminate the gro
 Cancellation during this queue wait, before memory-operation dispatch, leaves
 the worker group running. Resuming already-active tags does not drain requests.
 Configuration validation and recovery-status checks have a 300-second deadline.
-Actual sleep and wakeup execution have no fixed completion deadline: request
-draining and reconstruction of large HOST tiers can take longer. Admission stays
-closed until all workers complete. A stalled drain or reconstruction requires
-operator action; elapsed time alone does not terminate a healthy worker group.
+Request draining and reconstruction of large HOST tiers have no fixed completion
+deadline. Admission stays closed until all workers complete. A stalled drain or
+reconstruction requires operator action. Disaggregated KV transport
+re-registration has a separate deadline and can terminate the worker group.
 MPI allows a peer to take longer than 30 seconds to rebuild native V2 KV backing.
 Other wake acknowledgements, including V1, weights-only wake and the final
 MNNVL COMMIT after reconstruction, retain their 30-second deadline. PREPARE,
@@ -179,7 +178,7 @@ first. New operations are also rejected during transitional and failed states.
 | `GUIDED_DECODER` | `guided_decoder` | Guided-decoding resources |
 | `SPEC_RESOURCES` | `spec_resource_manager` | Speculative-decoding resources |
 | `MODEL_EXTRA` | `model_extra` | Additional model resources |
-| `EXTRA_RESOURCES` | `executor_extra` | Additional executor resources |
+| `EXTRA_RESOURCES` | `executor_extra` | Additional executor resources except [resident transfer buffers](#allocation-ownership) |
 
 The enum also has `_no_capture_init_kv_cache` and
 `_no_capture_init_extra_resources`. These mark initialization stages whose
@@ -196,8 +195,9 @@ V1. Unsupported V2 KV sleep configurations fail explicitly instead. This changes
 behavior for configurations that previously used the automatic V1 fallback.
 There is no new automatic fallback for sleep.
 
-Cache transceivers, KV-moving connectors, and attached KV lenders prevent V2 KV
-release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
+The Python V2 NIXL transceiver requires [`enable_kv_sleep=True`](#disaggregated-kv-sleep)
+for KV release. Other transceivers,
+KV-moving connectors and attached KV lenders prevent V2 KV release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
 when it has optional index-V buffers. Kimi K3 and GLM5-Next reject KV release
 when their manager selects fused KDA MTP replay, not ordinary KDA replay.
 These checks apply to all restore modes. Exclude `KV_CACHE` when releasing
@@ -214,6 +214,15 @@ remains rejected during configuration validation until that combination is quali
 Release affects allocations captured by the TensorRT-LLM virtual-memory allocator
 and registered with a requested tag, plus native KV-cache manager V2 pools under
 the `KV_CACHE` tag.
+
+The C++ NIXL and Mooncake transceivers keep KV transfer buffers on the GPU
+during `release()` because peers retain their registrations. Budget for
+`max_tokens_in_buffer` per buffer and `TRTLLM_KVCACHE_SEND_MAX_CONCURRENCY_NUM`
+send buffers. With `TRTLLM_REQUEST_KV_CACHE_CONCURRENT=1`,
+`TRTLLM_KVCACHE_RECV_BUFFER_COUNT` sets the receive buffer count.
+Otherwise, the transceiver uses one receive buffer. Python NIXL also keeps
+its bounce buffer (`kv_cache_bounce_size_mb`) resident.
+With `TLLM_MEM_MONITOR=1`, check “KV cache transfer buffers” under “CUDA and library overhead”.
 
 In Modeling V1, multi-GPU MegaMoE (CuTe DSL and DeepGEMM) allocates symmetric
 communication buffers outside the tagged pools. These buffers stay on the GPU
@@ -304,6 +313,98 @@ wake, first-request latency and host residency across repeated cycles when
 varying `host_cache_size`. Large-tier refill and GPU zeroing costs remain
 performance-validation work; no latency target has been established here.
 Process restore and transport re-registration are separate capabilities.
+
+### Disaggregated KV sleep
+
+KV sleep is off by default. For a worker that releases KV memory, configure
+`SleepConfig()`, KV cache manager V2 and the Python NIXL transceiver with
+`CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON", enable_kv_sleep=True)`.
+All peers need the C++ NIXL agent over UCX with handle retirement and PACT off. Follow the
+[upgrade order and timeout rules](disagg-serving.md#trtllm-serve).
+Set `TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
+including resident peers. The sleeping worker checks its own setting at startup
+and each known context rank's progress mode before release. If a peer fails
+this check, restart it with shared UCX progress. Route a request through
+its bootstrap address before retrying release. A new bootstrap can replace
+a cached route if the writer endpoints still match. An unrelated registration
+cannot clear a failed check. If both bootstrap and writer addresses change,
+restart the generation workers after upgrading all context workers.
+
+Weights-only sleep does not require this opt-in or a change to the default
+eight UCX threads.
+
+Leave `UCX_RCACHE_ENABLE` unset or set it to `n` on workers that release KV.
+The KV-sleep agent disables its UCX registration cache so exported CUDA file
+descriptors cannot keep the old pools allocated after deregistration. An
+environment setting that enables caching overrides the agent. If any rank has
+this setting, all ranks reject startup before creating transfer workers.
+
+Drain both sides before calling `release(["kv_cache"])`. The worker fences
+transfers and keeps its agent, auxiliary registrations and listeners resident.
+A busy resource can refuse release before unmapping and reopen admission.
+A failure after unmapping begins can terminate the worker group. On `resume()`,
+each rank registers the remapped hot pools, including sparse DRAM pools.
+The transfer page table excludes the cold host tier. The registration timeout uses
+`cache_transceiver_config.kv_transfer_timeout_ms` (default 60,000 ms).
+Set it above the time needed to register the restored pools.
+Only the protobuf control client limits resume to 180 seconds.
+The worker cannot safely cancel native registration. If registration
+exceeds its deadline, Open MPI terminates the entire job, including
+other executors in a split world.
+
+After a remap, decode
+rediscovers the context endpoints and verifies each writer's instance and rank
+in its versioned refresh acknowledgement. Each destination carries the binding
+version and intended writer identity. Context checks both before submitting a
+write.
+
+KV sleep excludes PACT physical ownership, the FP4 MLA ownership bridge
+and exported KV fabric mappings. Decode retries cancellations on the same
+queue as transfer requests. If the queue fills, decode fails the affected
+request with a transfer error. PREPARE retries unresolved cancellations
+for up to five seconds and limits probes to available file descriptors.
+Decode keeps the pools mapped until the original writer confirms retirement.
+A replacement at the same endpoint can handle future requests.
+
+Decode tracks up to 4,096 unresolved request/rank pairs. A missing reply
+or tracking overflow blocks KV release, graceful shutdown, forward hot
+reload and agent recovery. This also prevents retries that require a
+quiescent agent after a peer descriptor fails to load. A send recovery
+timeout can terminate the MPI job. After overflow, receives can continue,
+but the restrictions persist even if all tracked writers reply.
+
+If an in-process worker raises `KvTransferShutdownRefused` during rank-local
+shutdown, keep the LLM alive and call `shutdown()` again after the writers
+retire. Finalizers skip this retry. Dropping the LLM can leave the registered
+pools allocated until process exit.
+
+With the MPI proxy or RPC executor, retrying `llm.shutdown()` cannot restart
+a refused drain in a remote worker. Rank-local RPC shutdown can return before
+the worker reports a refusal. After a remote refusal, overflow or permanent
+writer loss, stop the old writers and restart the generation process.
+
+With authenticated multi-rank admission, generation ranks recheck cached
+routes before voting. If a route disappears during the vote, the request
+fails admission. Without a vote, dispatch can wait for registration up to
+the transfer timeout.
+
+Shared progress can reduce split-transfer throughput. On a worker with
+`enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect
+to worker 0 and outgoing writes use worker 1, even when more workers are
+configured. This keeps reverse writes off connections a peer closed when it
+refreshed the remapped pools' access keys.
+With UCX over TCP, connections can stay open until the agent exits. Monitor
+open file descriptors on both context and decode workers. Before releasing
+KV memory, each rank checks `/proc/self/fd` against its soft `RLIMIT_NOFILE`.
+It requires 64 free descriptors for control and cleanup plus 16 per rank
+in the largest known context group for registration. A failed check stops
+sleep before unmapping. Decode checks again before opening registration
+connections, and a resident context worker can reject a refresh with a
+retryable error before replacing the peer's keys.
+
+This check does not reserve descriptors or bound socket growth. If a worker
+runs low, drain and restart it to reclaim the sockets. Raising the soft
+limit provides temporary headroom.
 
 ## Restore modes
 

@@ -808,8 +808,8 @@ readers a separate index rather than making the lock finer-grained.
   creating an `nb::object`, or changing Python reference counts.
 - **Every binding that can block on the API lock must release the GIL first.**
   This is a correctness requirement, not a throughput one. `KvCacheManager` calls
-  back into Python while holding the lock (the priority callback and the event
-  sink both do `nb::gil_scoped_acquire`), so a thread that waits for the lock
+  back into Python while holding the lock (the priority callback, event sink
+  and `beforeUnmap` hook acquire the GIL), so a thread that waits for the lock
   *while holding the GIL* deadlocks against a lock holder that is waiting for the
   GIL. A binding that blocks with the GIL held also stops every other Python
   thread for the duration of a `resize`, which is the opposite of the point.

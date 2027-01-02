@@ -695,6 +695,22 @@ def _rank_dspark_on_host_without_overlap(
         spec_config.enable_fused_confidence_scheduler = False
 
 
+def _validate_context_profile_budget(
+    manager: BaseResourceManager | None,
+    ctx_chunk_config: tuple | None,
+    max_num_tokens: int,
+) -> None:
+    """Check the V2 admission floor before submitting dummy context requests."""
+    if not isinstance(manager, KVCacheManagerV2) or ctx_chunk_config is None:
+        return
+    policy, unit = ctx_chunk_config
+    if policy != ContextChunkingPolicy.FORCE_CHUNK and max_num_tokens < unit:
+        raise ValueError(
+            f"KV cache profiling cannot schedule a context request with "
+            f"max_num_tokens={max_num_tokens} and chunk_unit_size={unit}. "
+            f"Set max_num_tokens to at least {unit}.")
+
+
 def _snapshot_ctx_chunk_config(
     ctx_chunk_config: Optional[tuple],
     kv_cache_manager: Optional[BaseResourceManager],
@@ -2041,15 +2057,19 @@ def _create_py_executor(
                 if estimating_kv_cache else ExecutorMemoryType.EXTRA_RESOURCES):
             # Reclaim unreachable allocations before warmup.
             gc.collect()
+            manager = resources.get(ResourceManagerType.KV_CACHE_MANAGER)
+            initial_chunk_config = _snapshot_ctx_chunk_config(
+                ctx_chunk_config, manager, tokens_per_block,
+                scheduler_config.context_chunking_policy)
+            if estimating_kv_cache and not profile_sparse_decode:
+                _validate_context_profile_budget(manager, initial_chunk_config,
+                                                 max_num_tokens)
             py_executor = create_py_executor_instance(
                 dist=dist,
                 resources=resources,
                 mapping=mapping,
                 llm_args=llm_args,
-                ctx_chunk_config=_snapshot_ctx_chunk_config(
-                    ctx_chunk_config,
-                    resources.get(ResourceManagerType.KV_CACHE_MANAGER),
-                    tokens_per_block, scheduler_config.context_chunking_policy),
+                ctx_chunk_config=initial_chunk_config,
                 model_engine=model_engine,
                 start_worker=False,
                 sampler=sampler,

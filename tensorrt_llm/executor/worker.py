@@ -53,9 +53,10 @@ from .packed_postproc import pack_postproc_responses, streaming_clients
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, RequestRejectedError, SupervisedWorkerConfig,
-                    WorkerCommIpcAddrs, _check_collective_rpc_guard)
+from .utils import (ErrorResponse, IntraProcessQueue, KvTransferShutdownRefused,
+                    PostprocWorkerConfig, RequestError, RequestRejectedError,
+                    SupervisedWorkerConfig, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
@@ -192,11 +193,14 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # so we only need to start the response thread
         self.start_thread(self.await_response_thread)
 
-    def shutdown(self):
+    _retry_engine_shutdown = False
 
-        if self.doing_shutdown:
+    def shutdown(self):
+        if self.doing_shutdown and not getattr(self, "_retry_engine_shutdown",
+                                               False):
             return
         if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+            self._retry_engine_shutdown = False
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True
@@ -365,7 +369,13 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 thread.stop()
                 thread.join()
 
-            self.engine.shutdown()
+            try:
+                self.engine.shutdown()
+            except KvTransferShutdownRefused:
+                # The engine can refuse to release pools with active KV writers.
+                # Keep reporting shutdown while allowing an explicit drain retry.
+                self._retry_engine_shutdown = True
+                raise
             # Call the hook without binding it to a local: a bound method
             # would keep the engine reachable through the gc.collect() below,
             # so its reference cycles, and the GPU memory they hold, would

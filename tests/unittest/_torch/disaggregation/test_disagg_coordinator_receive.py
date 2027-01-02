@@ -261,6 +261,7 @@ def _cp_dist(
         world_size=world_size,
         gathered=[],
     )
+    dist.pp_allgather = lambda outcomes: [outcomes, [([1], [])]]
     dist.cp_allgather = cp_allgather
     dist.tp_allgather = lambda obj: [obj]
     return dist
@@ -311,22 +312,25 @@ def test_sync_receive_counts_cp_timeout_on_both_ranks(sync_mode, local_timeout) 
     assert h.coordinator.transfer_outcomes == (0, 0, 1)
 
 
-def test_sync_receive_timeout_spans_tp_and_cp(sync_mode) -> None:
-    """A timeout in one CP group must stop the same request in every TP shard."""
-    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_sync_receive_failures_span_tp_and_cp(sync_mode, cp_size) -> None:
+    """One shard's publication failure or timeout must stop decode on every replica."""
+    group = FakeDistGroup(world_size=2 * cp_size, tp_size=2, cp_size=cp_size)
     ranks = [CoordinatorHarness(dist=group.rank(rank)) for rank in range(group.world_size)]
-    admitted = [[_gen_init(h, 1), _gen_init(h, 2)] for h in ranks]
+    admitted = [[_gen_init(h, rid) for rid in (1, 2, 3)] for h in ranks]
     ranks[0].transceiver.script_sync_recv(admitted[0][0], "error")
-    admitted[0][0].py_kv_transfer_timed_out = True
+    ranks[1].transceiver.script_sync_recv(admitted[1][1], "error")
+    admitted[1][1].py_kv_transfer_timed_out = True
 
     group.run(lambda rank: ranks[rank].coordinator.receive_gen_init(admitted[rank]))
 
-    for h, (failed, received) in zip(ranks, admitted, strict=True):
-        assert h.effects.failed == [(_GEN_ERROR_MSG, [failed], False)]
-        assert failed.state == LlmRequestState.DISAGG_TRANS_ERROR
-        assert failed.py_kv_transfer_timed_out
+    for h, (failed, timed_out, received) in zip(ranks, admitted, strict=True):
+        assert h.effects.failed == [(_GEN_ERROR_MSG, [failed, timed_out], False)]
+        assert failed.state == timed_out.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert not failed.py_kv_transfer_timed_out
+        assert timed_out.py_kv_transfer_timed_out
         assert received.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-        assert h.coordinator.transfer_outcomes == (1, 0, 1)
+        assert h.coordinator.transfer_outcomes == (1, 1, 1)
 
 
 def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync_mode) -> None:
@@ -346,32 +350,28 @@ def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync
     assert h.effects.failed == [(_VOTE_MSG, [req], False)]
 
 
-@pytest.mark.parametrize(
-    "tp_size,pp_size,gathers",
-    [
-        pytest.param(2, 2, False, id="tp2_pp2_skips"),
-        pytest.param(1, 2, True, id="tp1_pp2_gathers"),
-        pytest.param(2, 1, True, id="tp2_pp1_gathers"),
-    ],
-)
+@pytest.mark.parametrize("tp_size,pp_size", [(2, 2), (1, 2), (2, 1)])
 def test_sync_receive_failure_gather_under_attention_dp_follows_pp_scheduling(
-    sync_mode, tp_size, pp_size, gathers
+    sync_mode, tp_size, pp_size
 ) -> None:
-    """Under attention DP with tp_size > 1 the PP loop schedules on each first-stage
-    rank, so the CP ranks may hold different requests and cannot share one gather;
-    it is skipped there. Every other layout gives the CP ranks the same requests."""
+    """The first stage aligns CP admissions before publishing the pipeline schedule."""
     dist = _cp_dist([[1]], enable_attention_dp=True, tp_size=tp_size, pp_size=pp_size)
     h = CoordinatorHarness(dist=dist, enable_attention_dp=True)
     req = _gen_init(h, 1)
 
     h.coordinator.receive_gen_init([req])
 
-    assert dist.gathered == ([([], [])] if gathers else [])
-    assert req.state == (
-        LlmRequestState.DISAGG_TRANS_ERROR
-        if gathers
-        else LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
-    )
+    assert dist.gathered == [([], [])]
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+
+
+def test_sync_receive_pp_peer_failure_stops_decode(sync_mode: None) -> None:
+    dist = _cp_dist([], pp_size=2)
+    h = CoordinatorHarness(dist=dist)
+    req = _gen_init(h, 1)
+    h.coordinator.receive_gen_init([req])
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.effects.failed == [(_GEN_ERROR_MSG, [req], False)]
 
 
 def test_sync_receive_without_cp_does_not_gather(sync_mode) -> None:

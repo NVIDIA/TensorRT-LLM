@@ -3444,6 +3444,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
         defer_moe_fold: bool | Literal["engram_fp4"] = False,
+        moe_rank_num_tokens: Optional[list[int]] = None,
     ) -> Any:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
         output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
@@ -3461,7 +3462,11 @@ class DeepseekV4DecoderLayer(DecoderLayer):
             return self.mlp(
                 hidden_states,
                 hidden_states_fp4,
-                all_rank_num_tokens=attn_metadata.all_rank_num_tokens,
+                all_rank_num_tokens=(
+                    attn_metadata.all_rank_num_tokens
+                    if moe_rank_num_tokens is None
+                    else moe_rank_num_tokens
+                ),
                 final_all_reduce_params=AllReduceParams(
                     enable_allreduce=not (
                         self.fusion_config.POST_MOE_FUSION

@@ -252,9 +252,20 @@ worker's address and request id, which only a `KvSessionRef` carries.
 `Control.Abort` cannot yet release a prefill by `kv_session`
 (`KvSessionRef.session_id` is the engine's context request id, not a `Generate`
 `request_id`), so `GetServerInfo` reports
-`kv_connector.supports_abort_cleanup = false`. A generation leg that never
-arrives leaves its KV blocks held on the context worker until that process
-exits.
+`kv_connector.supports_abort_cleanup = false`. If the generation leg never
+arrives, the context worker can retain KV until its transport times out
+and completes cleanup. Without a timeout, the blocks can remain held until
+the worker exits.
+
+For a dedicated local worker, set `--server_role CONTEXT` or `--server_role GENERATION`.
+The server reports this role in `GetServerInfo` and accepts only the matching phase.
+Omit the flag to keep per-request routing on a local worker without profiles.
+
+A local worker with named profiles also exposes the signed TRT-LLM `WorkerProfileControl` extension.
+By default, every request must specify its worker and epoch.
+With `--openengine-worker-routing engine`, a fixed-role worker presents one logical route across layouts.
+The engine selects the rank and rejects new requests during a switch with `FAILED_PRECONDITION`.
+See [Control one OpenEngine worker](../../../docs/source/features/worker-profiles.md#control-one-openengine-worker) for startup, RPCs, request metadata and routing responsibilities.
 
 OpenEngine and SMG are independent protocol integrations. This integration does not make a replacement or convergence decision between them.
 

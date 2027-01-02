@@ -26,6 +26,7 @@ from fastapi import FastAPI
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
+from tensorrt_llm.serve.middleware.profile_admission import ProfileAdmission
 from tensorrt_llm.serve.perf_metrics import PerfMetricsJsonlWriter
 
 
@@ -57,6 +58,9 @@ def register_middlewares(
         input_processing_observer: The aggregated server's input-timing observer,
             forwarded only with its adjusted clock.
     """
+    profiles = getattr(app.state, "profile_admission", None)
+    if profiles is not None:
+        app.add_middleware(ProfileAdmission, worker=profiles)
     if adjusted_clock is None:
         if collect_perf_metrics:
             app.add_middleware(
