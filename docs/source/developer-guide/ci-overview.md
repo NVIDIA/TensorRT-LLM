@@ -174,6 +174,12 @@ originally. For example:
 /bot run --only-multi-gpu-test
 ```
 
+When the label is on the PR before the pipeline starts, the single-GPU sub-job also runs the
+multi-GPU stages, at the same time as the single-GPU stages. With fail-fast (the default), the
+first failure stops all stages. With `--disable-fail-fast`, the multi-GPU stages continue when a
+single-GPU stage fails. When the label is not on the PR at the start, the multi-GPU stages start
+only after the single-GPU stages pass.
+
 Post-merge pipelines and GitLab MR builds are exempt from this label check.
 
 ## Triggering CI Best Practices
