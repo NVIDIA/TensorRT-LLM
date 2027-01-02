@@ -53,14 +53,14 @@ NodeRef LRUEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 SharedPtr<Page> LRUEvictionPolicy::pop()
 {
     TLLM_CHECK_DEBUG(!mQueue.empty());
-    auto page = mQueue.front();
+    auto page = std::move(mQueue.front());
     mQueue.pop_front();
     return page;
 }
 
 SharedPtr<Page> LRUEvictionPolicy::remove(NodeRef node)
 {
-    auto page = *node;
+    auto page = std::move(*node);
     TLLM_CHECK_DEBUG_WITH_INFO(
         page->nodeRef.has_value() && page->nodeRef.value() == node, "node's page must reference this node");
     mQueue.erase(node);
@@ -70,6 +70,20 @@ SharedPtr<Page> LRUEvictionPolicy::remove(NodeRef node)
 // ---------------------------------------------------------------------------
 // PrioritizedEvictionPolicy
 // ---------------------------------------------------------------------------
+
+void PrioritizedEvictionPolicy::setFlatPriorityRange(Priority minPriority, Priority bucketPriority) noexcept
+{
+    TLLM_CHECK_DEBUG(mPolicies.empty());
+    mFlatMinPriority = minPriority;
+    mFlatBucketPriority = bucketPriority;
+}
+
+Priority PrioritizedEvictionPolicy::bucketKey(Priority p) const noexcept
+{
+    return (mFlatMinPriority < mFlatBucketPriority && p >= mFlatMinPriority && p < mFlatBucketPriority)
+        ? mFlatBucketPriority
+        : p;
+}
 
 LRUEvictionPolicy& PrioritizedEvictionPolicy::getOrCreate(Priority p)
 {
@@ -92,7 +106,7 @@ void PrioritizedEvictionPolicy::count(Page const& page, SlotCount delta) noexcep
 
 NodeRef PrioritizedEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 {
-    Priority p = page->priority();
+    Priority p = bucketKey(page->priority());
     LRUEvictionPolicy& policy = getOrCreate(p);
     count(*page, SlotCount{1});
     return policy.push(std::move(page), evictFirst);
@@ -114,11 +128,11 @@ SharedPtr<Page> PrioritizedEvictionPolicy::pop()
 
 SharedPtr<Page> PrioritizedEvictionPolicy::remove(NodeRef node)
 {
-    auto page = *node;
-    Priority p = page->priority();
+    auto const* pagePtr = (*node).get();
+    Priority p = bucketKey(pagePtr->priority());
     auto it = mPolicies.find(p);
     TLLM_CHECK_DEBUG(it != mPolicies.end());
-    it->second.remove(node);
+    auto page = it->second.remove(node);
     if (it->second.empty())
     {
         mPolicies.erase(it);
@@ -184,14 +198,22 @@ PrioritizedEvictionPolicy& PerLevelEvictionController::getPolicy(LifeCycleId lcI
     return mPolicies.at(pgIdx);
 }
 
+void PerLevelEvictionController::setFlatPriorityRange(Priority minPriority, Priority bucketPriority) noexcept
+{
+    for (auto& policy : mPolicies)
+    {
+        policy.setFlatPriorityRange(minPriority, bucketPriority);
+    }
+}
+
 void PerLevelEvictionController::scheduleForEviction(Page& page, bool evictFirst)
 {
     TLLM_CHECK_DEBUG(page.nodeRef == std::nullopt);
     TLLM_CHECK_DEBUG(page.cacheLevel == mCacheLevel);
     auto sharedPage = page.sharedFromThis();
-    NodeRef ref = getPolicy(page.lifeCycle).push(sharedPage, evictFirst);
+    NodeRef ref = getPolicy(page.lifeCycle).push(std::move(sharedPage), evictFirst);
     page.nodeRef = ref;
-    TLLM_CHECK_DEBUG_WITH_INFO(*ref == sharedPage, "stored iterator must dereference to this page");
+    TLLM_CHECK_DEBUG_WITH_INFO(ref->get() == &page, "stored iterator must dereference to this page");
 }
 
 TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionController::evict(
@@ -275,10 +297,10 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> PerLevelEvictionControlle
 
 void PerLevelEvictionController::remove(NodeRef node)
 {
-    auto page = *node;
-    TLLM_CHECK_DEBUG_WITH_INFO(
-        page->nodeRef.has_value() && page->nodeRef.value() == node, "page's nodeRef must match the node being removed");
-    getPolicy(page->lifeCycle).remove(node);
+    auto const* pagePtr = (*node).get();
+    TLLM_CHECK_DEBUG_WITH_INFO(pagePtr->nodeRef.has_value() && pagePtr->nodeRef.value() == node,
+        "page's nodeRef must match the node being removed");
+    auto page = getPolicy(pagePtr->lifeCycle).remove(node);
     page->nodeRef = std::nullopt;
 }
 

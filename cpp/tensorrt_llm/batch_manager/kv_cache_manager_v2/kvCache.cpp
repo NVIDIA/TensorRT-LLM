@@ -33,7 +33,6 @@
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
 #include <array>
-#include <set>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -646,6 +645,31 @@ void KvCache::activate()
 
     {
         auto locks = batchedLockPages(*this, targets);
+        if (mNeverResumed)
+        {
+            auto& storageMgr = mManager->storage();
+            if (storageMgr.hasDiskReusePromotion())
+            {
+                auto releaseOnFailure = FuncGuard(
+                    [&]()
+                    {
+                        if (locks.empty())
+                            return;
+                        if (mFinishEvent.has_value())
+                            locks.clear();
+                        else
+                        {
+                            auto scope = recordEventScope();
+                            locks.clear();
+                        }
+                    });
+                for (auto const& t : targets)
+                {
+                    storageMgr.promoteOnReuseLock(*t.page);
+                }
+                releaseOnFailure.cancel();
+            }
+        }
         size_t idx = 0;
         for (auto& t : targets)
         {
@@ -1125,18 +1149,15 @@ bool KvCache::prefetch(CacheLevel target)
 
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
-    std::set<Page*> seen;
+    uint64_t const visit = storageMgr.nextVisitStamp();
     for (auto const& activePage : _activePages())
     {
         auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId);
-        if (!page)
+        if (!page || page->cacheLevel < target || page->visitStamp == visit)
         {
             continue;
         }
-        if (page->cacheLevel < target || !seen.insert(page.get()).second)
-        {
-            continue;
-        }
+        page->visitStamp = visit;
         pagesByDestination.at(target).push_back(std::move(page));
     }
 
@@ -3017,9 +3038,22 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
         if (!reuseTasks.empty())
         {
             auto locks = batchedLockPages(*this, reuseTasks);
+            auto& storageMgr = mManager->storage();
+            bool const canPromote = storageMgr.hasDiskReusePromotion();
+            auto const& lifeCycles = mManager->lifeCycles();
             for (size_t ri = 0; ri < reuseTasks.size(); ++ri)
             {
                 LifeCycleId lc = reuseTasks[ri].lifeCycle;
+                if (canPromote)
+                {
+                    bool const isStale = !lifeCycles.isSsm(lc)
+                        && std::holds_alternative<AttnLifeCycle>(lifeCycles.getLifeCycle(lc))
+                        && _getStaleRange(mHistoryLength, lifeCycles.getLifeCycle(lc)).contains(BlockOrdinal{ord});
+                    if (!isStale)
+                    {
+                        storageMgr.promoteOnReuseLock(*reuseTasks[ri].page);
+                    }
+                }
                 sb.pages[kDefaultBeamIndex][lc] = std::move(locks[ri]);
             }
         }

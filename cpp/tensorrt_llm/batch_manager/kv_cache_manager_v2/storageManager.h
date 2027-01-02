@@ -243,7 +243,16 @@ public:
     void excludeFromEviction(Page& page);
 
     //! Change priority only while detached from its current priority queue.
-    void updatePriority(Page& page, Priority priority);
+    void updatePriority(Page& page, Priority priority, std::optional<Priority> promotedFrom = std::nullopt);
+
+    [[nodiscard]] bool hasDiskReusePromotion() const noexcept
+    {
+        return mDiskPromoteBelowPriority > 0;
+    }
+
+    //! Promote a committed host-only page in [max(coldTierOffloadMinPriority, 0), diskOffloadMinPriority)
+    //! to the promoted target priority when a cache locks it for reuse.
+    void promoteOnReuseLock(Page& page);
     void cancelRetentionExpiry(Page& page);
     void scheduleRetentionExpiry(Page& page);
     void refreshRetention();
@@ -997,6 +1006,10 @@ private:
     bool promoteIfPending(RetainedCopy const& copy) const;
     bool mColdWriteThrough{false};              // any disk or remote tier writes through
     TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk or remote tier
+    TypedVec<CacheLevel, Priority>
+        mDiskOffloadMinPriorityAt;          // per level: disk offloadMinPriority (0 if disabled or no host tier above)
+    Priority mDiskPromoteBelowPriority{0};  // max disk offloadMinPriority triggering reuse promotion (0 = off)
+    Priority mDiskPromoteTargetPriority{0}; // promoted priority and GPU flat-LRU bucket upper bound
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
