@@ -2750,10 +2750,26 @@ def _send_rsp_to_postproc(
     else:
         pid = postproc_lane(response.client_id, n_workers)
 
+    on_dispatch = getattr(worker, "_on_postproc_dispatch", None)
+    if on_dispatch is not None:
+        is_final = bool(
+            isinstance(response, ErrorResponse)
+            or (hasattr(response, "has_error") and response.has_error())
+            or (hasattr(response, "result")
+                and getattr(response.result, "is_final", False)))
+        dead_exc = on_dispatch(pid, response.client_id, is_final=is_final)
+        if dead_exc is not None:
+            return ErrorResponse(
+                response.client_id,
+                f"PostprocWorker process died: {dead_exc}",
+                -1,
+            )
+
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)
     else:
         postproc_batches[pid].append(inp)
+    return None
 
 
 def _send_rsp(
@@ -2779,7 +2795,13 @@ def _send_rsp(
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))
     if postproc_batches is not None and not _error_with_direct_route:
-        _send_rsp_to_postproc(worker, response, postproc_batches)
+        dead_err = _send_rsp_to_postproc(worker, response, postproc_batches)
+        if dead_err is not None:
+            if rsp_batch is not None:
+                rsp_batch.append(dead_err)
+            elif worker.result_queue is not None:
+                worker.result_queue.put(dead_err)
+            worker._pop_result(response.client_id)
     elif worker.frontend_result_queues is not None:
         # Route to the origin frontend's result lane; None/out-of-range ids
         # fall back to lane 0 (see frontend_lane_index).
