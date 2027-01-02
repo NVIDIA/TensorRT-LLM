@@ -35,22 +35,24 @@ from openai.types.responses import ResponseReasoningItem
 from openai.types.responses.tool import FunctionTool
 from starlette.requests import ClientDisconnect
 
-import tensorrt_llm.serve.responses_utils as responses_utils
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import EngineDeadError, RequestError
-from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-from tensorrt_llm.serve.responses_utils import (
+from tensorrt_llm.serve._base import responses_stream
+from tensorrt_llm.serve._base.responses_stream import (
     ClosingStreamingResponse,
-    ResponsesStreamingEventsHelper,
-    ResponsesStreamingProcessor,
-    _create_output_content,
-    _generate_streaming_event,
     _stamp_sequence_number,
     classify_stream_termination,
     describe_stream_termination,
     guard_responses_stream,
     keep_responses_stream_alive,
     stream_error_event,
+)
+from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+from tensorrt_llm.serve.responses_utils import (
+    ResponsesStreamingEventsHelper,
+    ResponsesStreamingProcessor,
+    _create_output_content,
+    _generate_streaming_event,
 )
 
 # The CPU-* CI stages run pytest with -m 'cpu_only'. Without this marker every
@@ -601,7 +603,7 @@ async def _collect(stream, sent=None, limit=500):
 
 
 async def _send(monkeypatch, frames, interval):
-    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", interval)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", interval)
     return await _collect(keep_responses_stream_alive(frames))
 
 
@@ -729,7 +731,7 @@ async def test_a_failure_after_keepalives_still_ends_with_error_and_response_fai
         _server_frames([(0, "Hello"), (0.3, "")], processor, fail=RuntimeError("engine failed")),
         processor.get_stream_failed_events,
     )
-    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
 
     sent = []
     with pytest.raises(RuntimeError, match="engine failed"):
@@ -743,7 +745,7 @@ async def test_a_failure_after_keepalives_still_ends_with_error_and_response_fai
 @pytest.mark.asyncio
 async def test_stopping_the_stream_cancels_its_pending_read(monkeypatch):
     """A client that goes away during a silence stops the source's read at once."""
-    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
     cancelled = []
 
     async def frames():
@@ -884,7 +886,7 @@ async def test_a_slow_client_holds_back_the_source():
 @pytest.mark.asyncio
 async def test_a_source_cancelled_on_its_own_ends_the_stream(monkeypatch):
     """A cancellation raised inside the source ends the stream instead of leaving it to keepalives."""
-    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.02)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.02)
 
     async def frames():
         for frame in _processor().get_initial_responses():
@@ -1016,7 +1018,7 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
 @pytest.mark.asyncio
 async def test_the_responses_route_keeps_a_silent_stream_alive(monkeypatch):
     """The streaming route sends in_progress again before the first token and while a call is held."""
-    monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(responses_stream, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.05)
     steps = [(0.3, "Let me run it.")] + [(0.02, "")] * 15 + [(0, " Done.")]
     server = _server_streaming(monkeypatch, steps)
     request = ResponsesRequest(model="test-model", input="hi", stream=True)

@@ -32,6 +32,16 @@ from tensorrt_llm.llmapi.disagg_utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
+from tensorrt_llm.serve._base.responses_stream import (
+    guard_responses_stream,
+    responses_done_generator,
+    stream_error_event,
+)
+from tensorrt_llm.serve._base.service_types import (
+    ResponseHooks,
+    UCompletionResponseOrGenerator,
+    done_generator,
+)
 from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -59,14 +69,6 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
-from tensorrt_llm.serve.responses_utils import (
-    ResponseHooks,
-    UCompletionResponseOrGenerator,
-    done_generator,
-    guard_responses_stream,
-    responses_done_generator,
-    stream_error_event,
-)
 from tensorrt_llm.serve.router import (
     CoordinatorDelegatingRouter,
     KvCacheAwareRouter,

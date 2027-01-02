@@ -31,6 +31,7 @@ from tensorrt_llm.serve._base.chat_backend import ChatBackend
 from tensorrt_llm.serve._base.errors import (DialectNeutralError,
                                              EngineFatalError)
 from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve._base.responses_stream import ClosingStreamingResponse
 from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError, AnthropicResponseError,
     anthropic_chat_error_response, anthropic_error_response,
@@ -52,7 +53,6 @@ from tensorrt_llm.serve.render import (HarmonyConversionError, RenderResources,
                                        UnsupportedRenderError,
                                        prompt_tokens_excluded_from_usage,
                                        render_chat, render_chat_for_length)
-from tensorrt_llm.serve.responses_utils import ClosingStreamingResponse
 
 
 def _error_type(status: int) -> str:

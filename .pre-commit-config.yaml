@@ -414,7 +414,10 @@ common-files: &common_files |
         tensorrt_llm/runtime/memory_pools/__init__.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/latency_logger.py |
         tensorrt_llm/serve/_base/msgspec_route.py |
+        tensorrt_llm/serve/_base/responses_stream.py |
+        tensorrt_llm/serve/_base/service_types.py |
         tensorrt_llm/serve/_base/serving.py |
         tensorrt_llm/serve/_base/sse.py |
         tensorrt_llm/serve/api/anthropic/serving.py |
@@ -1128,7 +1131,10 @@ legacy-files: &legacy_files |
         tensorrt_llm/runtime/memory_pools/__init__.py |
         tensorrt_llm/scheduling_params.py |
         tensorrt_llm/serve/__init__.py |
+        tensorrt_llm/serve/_base/latency_logger.py |
         tensorrt_llm/serve/_base/msgspec_route.py |
+        tensorrt_llm/serve/_base/responses_stream.py |
+        tensorrt_llm/serve/_base/service_types.py |
         tensorrt_llm/serve/_base/serving.py |
         tensorrt_llm/serve/_base/sse.py |
         tensorrt_llm/serve/api/anthropic/serving.py |

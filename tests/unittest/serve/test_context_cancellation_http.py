@@ -28,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     RouterConfig,
     ServerRole,
 )
+from tensorrt_llm.serve._base.responses_stream import ClosingStreamingResponse
 from tensorrt_llm.serve.api.anthropic.adapter import _with_ticks, reframe_openai_stream
 from tensorrt_llm.serve.disagg_auth import (
     CONTEXT_CANCELLATION_AUTH_HEADER,
@@ -54,7 +55,6 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.output_length_predictor import OutputLengthPriority
-from tensorrt_llm.serve.responses_utils import ClosingStreamingResponse
 from tensorrt_llm.serve.router import (
     ConversationRouter,
     CoordinatorDelegatingRouter,
