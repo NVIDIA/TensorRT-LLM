@@ -1180,8 +1180,12 @@ def _tree_drives_symbol_cells(
 def _owning_unit_test_files(entry: Path, v2_root: Path, unit_root: Path) -> list[Path]:
     owner = entry.parent.relative_to(v2_root)
     if owner.parts and owner.parts[0] == "catalog":
-        mirror = unit_root / owner / f"test_{entry.name}"
-        return [mirror] if mirror.is_file() else []
+        cat_dir = unit_root / owner
+        candidates = (
+            cat_dir / f"test_{entry.name}",
+            cat_dir / "multi_gpu" / f"test_{entry.name}",
+        )
+        return [path for path in candidates if path.is_file()]
     if "ops" in owner.parts:
         owner = Path(*owner.parts[: owner.parts.index("ops")])
     test_dir = unit_root / owner
