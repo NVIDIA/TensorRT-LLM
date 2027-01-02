@@ -59,12 +59,19 @@ python3 scripts/check_cpp_licenses.py --files cpp/include/tensorrt_llm/executor/
 ```
 
 The workflow runs on pull requests and supports manual runs against a specified
-ref. A license failure fails the same job as a pre-commit failure. Before replacing
-the Jenkins skip checks with GHA alone, make **Pre-commit Check** and **Check Test
-List** required checks in the repository ruleset, and ensure the Check Test List
-workflow has landed. The bot implementation in `trtllm-github-ci` must be updated
-separately to stop triggering Jenkins ReleaseCheck_PR; changing the Release Checks
-workflow does not change the bot's skip behavior.
+ref. A license failure fails the same job as a pre-commit failure. Before you
+rely on GitHub Actions alone for skipped PRs, add **Pre-commit Check** and
+**Check Test List** as required checks in the repository ruleset.
+
+### Skipping CI
+
+The **Bot-Command** GitHub Actions workflow handles `/bot skip --comment "reason"`
+without starting Jenkins. It checks the Blossom actor allowlist and marks
+`blossom-ci` as successful for the current PR head. GitHub Actions checks run
+independently. PR authors outside public NVIDIA organization membership and the
+Blossom allowlist require `--ok-to-test-commit <full PR head SHA>`. This command
+does not stop running Jenkins jobs. A running Jenkins job for the same commit
+posts its comment for reference without replacing `blossom-ci`.
 
 ## Test definitions
 

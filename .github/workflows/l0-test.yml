@@ -77,6 +77,17 @@ jobs:
               core.setFailed('test_results_url is outside the allowed Artifactory prefix.');
               return;
             }
+            const { data: combined } = await github.rest.repos.getCombinedStatusForRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: sha,
+            });
+            const current = combined.statuses.find((s) => s.context === 'blossom-ci');
+            const desc = current?.description || '';
+            if (current?.state === 'success' && desc.startsWith('Jenkins checks skipped')) {
+              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip.`);
+              return;
+            }
             const testResult = (process.env.TEST_RESULT || '').toLowerCase();
             const state = testResult === 'success' ? 'success' : 'pending';
             const description =
@@ -162,6 +173,17 @@ jobs:
               state = rawResult;
             } else {
               state = 'failure';
+            }
+            const { data: combined } = await github.rest.repos.getCombinedStatusForRef({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: sha,
+            });
+            const current = combined.statuses.find((s) => s.context === 'blossom-ci');
+            const desc = current?.description || '';
+            if (current?.state === 'success' && desc.startsWith('Jenkins checks skipped')) {
+              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip.`);
+              return;
             }
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
