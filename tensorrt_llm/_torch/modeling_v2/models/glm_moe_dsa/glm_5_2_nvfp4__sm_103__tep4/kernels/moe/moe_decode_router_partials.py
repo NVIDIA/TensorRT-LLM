@@ -272,6 +272,7 @@ def decode_router_partials_kernel(
         global_output = output.iterator.raw_ptr()
         while not prims.mbarrier_try_wait_parity(acc_full.subview(0), 0):
             pass
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         address = prims.TmemAddr.from_row_col(
             prims.TmemAddr(tmem_raw).row_id, prims.TmemAddr(tmem_raw).col_id
         ).as_ptr(cutlass.Float32)

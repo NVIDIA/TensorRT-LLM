@@ -451,3 +451,60 @@ def test_at_rows_refuses_more_rows_and_a_cell_compiled_for_one_m() -> None:
     assert at_rows(build("q_b", 128, weight), 129) is None
     assert at_rows(build("q_b", 128, weight), 0) is None
     assert at_rows(build("q_b", 64, weight), 48) is None
+
+
+@pytest.mark.parametrize(
+    ("output_dtype", "two_cta", "side_output"),
+    [
+        (torch.bfloat16, False, False),
+        (torch.bfloat16, False, True),
+        (torch.float32, True, False),
+        (torch.float8_e4m3fn, True, False),
+    ],
+)
+def test_persistent_projection_stage_reuse(
+    output_dtype: torch.dtype, two_cta: bool, side_output: bool
+) -> None:
+    """Reuse accumulator stages in one persistent cluster with exactly representable sums."""
+    import cutlass
+    import cutlass.cute as cute
+    import cutlass.torch as cutlass_torch
+    from cuda.bindings import driver
+
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.kernels.common import (
+        self_attn_prefill_act_quant_mxf8 as mxf8,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.kernels.gemm import (
+        dense_gemm_persistent as dense,
+    )
+
+    rows, cols, k = 512, 512, 256
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    x, weight = [
+        torch.randint(-1, 2, (size, k), generator=generator, device="cuda", dtype=torch.bfloat16)
+        for size in (rows, cols)
+    ]
+    out = torch.empty((rows, cols), device="cuda", dtype=output_dtype)
+    cluster = 2 if two_cta else 1
+    gemm = dense.PersistentDenseGemmKernel(
+        cutlass.Float32, two_cta, (128 * cluster, 128), (cluster, 1), use_tma_store=True
+    )
+    gemm.glm_fp8_single_round = output_dtype == torch.float8_e4m3fn
+    if side_output:
+        codes = torch.empty_like(out, dtype=torch.uint8)
+        scales = torch.empty(mxf8.sf_bytes(rows, cols), device="cuda", dtype=torch.uint8)
+        gemm.glm_mxf8_side = dense.Mxf8SideOutput(
+            codes.data_ptr(), scales.data_ptr(), cols, cols, rows
+        )
+    args = [
+        cutlass_torch.from_dlpack(t.unsqueeze(-1), assumed_align=16) for t in (weight, x, out.T)
+    ]
+    stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled = cute.compile(gemm, *args, 1, stream)
+    compiled(*args, stream)
+    expected = (x.float() @ weight.float().T).to(output_dtype)
+    assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+    if side_output:
+        ref_codes, ref_scales = mxf8.reference(expected)
+        assert torch.equal(codes, ref_codes)
+        assert torch.equal(scales, ref_scales)

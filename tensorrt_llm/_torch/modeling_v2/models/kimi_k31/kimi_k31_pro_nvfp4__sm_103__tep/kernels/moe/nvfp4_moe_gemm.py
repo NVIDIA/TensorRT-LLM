@@ -2084,6 +2084,7 @@ class Nvfp4MoeKernel:
             for i in cutlass.range(0, rem, 1, unroll=1):
                 if acc_warmed != Int32(0):
                     _mbarrier_try_wait_cta(acc_empty + a, acc_empty_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 is_first_of_c = (i == Int32(0)) | (mi_u == Int32(0))
                 is_last_of_c = (i + Int32(1) == rem) | (mi_u + Int32(1) == Int32(self.mt))
                 if is_first_of_c:
@@ -2203,10 +2204,12 @@ class Nvfp4MoeKernel:
                     row0 = c * Int32(n_tile)
                     lim = Int32(tile_limit[c])
                 _mbarrier_try_wait_cta(acc_full + a, acc_phase)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if row0 < lim:
                     if cutlass.const_expr(n_chunks == 1):
                         cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
                         cute.arch.fence_view_async_tmem_load()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(acc_empty + a)
@@ -2218,6 +2221,7 @@ class Nvfp4MoeKernel:
                                 cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, ch, a)], rAcc)
                                 if (ch == Int32(n_chunks - 1)) | (row0 + n0 + Int32(epi_n) >= lim):
                                     cute.arch.fence_view_async_tmem_load()
+                                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                                     cute.arch.sync_warp()
                                     with cute.arch.elect_one():
                                         cute.arch.mbarrier_arrive(acc_empty + a)
@@ -2235,6 +2239,7 @@ class Nvfp4MoeKernel:
                                     lane,
                                 )
                 else:
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     cute.arch.sync_warp()
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive(acc_empty + a)
@@ -3339,6 +3344,7 @@ class Nvfp4MoeKernel:
                 for idx in cutlass.range(0, n_tiles, 1, unroll=1):
                     if acc_warmed != Int32(0):
                         cute.arch.mbarrier_wait(acc_empty + a, acc_phase ^ Int32(1))
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     tAcc = tAcc_base[(None, None, None, a)]
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     missing_lo = (idx == Int32(0)) & (start_odd != Int32(0))
@@ -3394,6 +3400,7 @@ class Nvfp4MoeKernel:
                     u_dp = u_dp + g_step
                 if acc_warmed != Int32(0):
                     cute.arch.mbarrier_wait(acc_empty + a, acc_phase ^ Int32(1))
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if cutlass.const_expr(self.local_streamk):
                     unit = u_dp - g_step
                     cut = self._streamk_prefix_steps(nt, unit)
@@ -3498,6 +3505,7 @@ class Nvfp4MoeKernel:
                     for i in cutlass.range(0, rem, 1, unroll=1):
                         if acc_warmed != Int32(0):
                             cute.arch.mbarrier_wait(acc_empty + a, acc_phase ^ Int32(1))
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         is_first_of_c = (i == Int32(0)) | (mi_u == Int32(0))
                         is_last_of_c = (i + Int32(1) == rem) | (
                             mi_u + Int32(1) == Int32(self.mt_units)
@@ -3581,6 +3589,7 @@ class Nvfp4MoeKernel:
                     for _i in cutlass.range(0, rem, 1, unroll=1):
                         if acc_warmed != Int32(0):
                             cute.arch.mbarrier_wait(acc_empty + a, acc_phase ^ Int32(1))
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         tAcc = tAcc_base[(None, None, None, a)]
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                         for _kk in cutlass.range(0, self.kt, 1, unroll=1):
@@ -3736,9 +3745,11 @@ class Nvfp4MoeKernel:
                         row0 = c * Int32(n_tile)
                         lim = Int32(tile_limit[c])
                     cute.arch.mbarrier_wait(acc_full + a, acc_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     if row0 < lim:
                         cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
                         cute.arch.fence_view_async_tmem_load()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(acc_empty + a)
@@ -3777,6 +3788,7 @@ class Nvfp4MoeKernel:
                                 lane,
                             )
                     else:
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(acc_empty + a)
@@ -3844,6 +3856,7 @@ class Nvfp4MoeKernel:
                 if cutlass.const_expr(self.local_streamk):
                     split = self._streamk_prefix_steps(nt, u) < Int32(14)
                 cute.arch.mbarrier_wait(acc_full + a, acc_phase)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if cutlass.const_expr(n_chunks == 1):
                     if row0 < lim:
                         if cutlass.const_expr(self.local_streamk):
@@ -3854,6 +3867,7 @@ class Nvfp4MoeKernel:
                                 )
                         cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
                         cute.arch.fence_view_async_tmem_load()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     cute.arch.sync_warp()
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive(acc_empty + a)
@@ -3943,6 +3957,7 @@ class Nvfp4MoeKernel:
                                                 + Int64((n0 + nk) * Int32(MMA_M) + r) * Int64(4),
                                                 rAcc[k],
                                             )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive(acc_empty + a)
@@ -3970,6 +3985,7 @@ class Nvfp4MoeKernel:
                                         row0 + n0 + Int32(epi_n) >= lim
                                     ):
                                         cute.arch.fence_view_async_tmem_load()
+                                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                                         cute.arch.sync_warp()
                                         with cute.arch.elect_one():
                                             cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4001,6 +4017,7 @@ class Nvfp4MoeKernel:
                                         lane,
                                     )
                         else:
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             cute.arch.sync_warp()
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4075,6 +4092,7 @@ class Nvfp4MoeKernel:
                                 tidx,
                             )
                     cute.arch.mbarrier_wait(acc_full + a, acc_phase)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     for sub in cutlass.range_constexpr(self.m_group):
                         mi = mi_u * Int32(self.m_group) + Int32(sub)
                         acc_slot = a * Int32(self.m_group) + Int32(sub)
@@ -4086,6 +4104,7 @@ class Nvfp4MoeKernel:
                                 )
                                 if cutlass.const_expr(is_last_sub):
                                     cute.arch.fence_view_async_tmem_load()
+                                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                                     cute.arch.sync_warp()
                                     with cute.arch.elect_one():
                                         cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4149,6 +4168,9 @@ class Nvfp4MoeKernel:
                                                 row0 + n0 + Int32(epi_n) >= lim
                                             ):
                                                 cute.arch.fence_view_async_tmem_load()
+                                                prims.tcgen05_fence(
+                                                    prims.Tcgen05Fence.BEFORE_THREAD_SYNC
+                                                )
                                                 cute.arch.sync_warp()
                                                 with cute.arch.elect_one():
                                                     cute.arch.mbarrier_arrive(acc_empty + a)
@@ -4202,6 +4224,7 @@ class Nvfp4MoeKernel:
                                             )
                         else:
                             if cutlass.const_expr(is_last_sub):
+                                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                                 cute.arch.sync_warp()
                                 with cute.arch.elect_one():
                                     cute.arch.mbarrier_arrive(acc_empty + a)

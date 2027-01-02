@@ -1379,8 +1379,11 @@ def mtp_moe_gather_grouped_gemm_act_fusion_kernel(
                     acc_empty_mbar_ptr.subview(acc_stage_idx),
                     acc_empty_phase_bit,
                     time_limit=10_000_000,
+                    scope=prims.MBarrierScope.CLUSTER,
+                    order=prims.MemOrder.RELAXED,
                 ):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 base_col_id = tmem_base_col + acc_stage_idx * cols_per_acc_stage
                 # Update acc_tmem_ptr for MMA output
                 acc_tmem_ptr = prims.make_tmem_ptr(
@@ -1562,9 +1565,13 @@ def mtp_moe_gather_grouped_gemm_act_fusion_kernel(
 
             # Wait for acc ready from MMA warp
             while not prims.mbarrier_try_wait_parity(
-                acc_full_mbar_ptr.subview(acc_stage_idx), acc_full_phase_bit
+                acc_full_mbar_ptr.subview(acc_stage_idx),
+                acc_full_phase_bit,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.RELAXED,
             ):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
             # Per-stage TMEM col offset for T2R reads
             base_col_id = tmem_base_col + acc_stage_idx * cols_per_acc_stage
@@ -1598,6 +1605,7 @@ def mtp_moe_gather_grouped_gemm_act_fusion_kernel(
                 # last pair for non-overlap).
                 if pair_idx == release_idx:
                     prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     if cutlass.const_expr(USE_2CTA):
                         # Peer-drain, not a local release. Both CTAs' epilogues read the
                         # same collective accumulator, so the leader must not start the
@@ -1612,9 +1620,11 @@ def mtp_moe_gather_grouped_gemm_act_fusion_kernel(
                             if prims.elect_sync():
                                 prims.mbarrier_arrive(
                                     prims.mapa(acc_empty_mbar_ptr.subview(acc_stage_idx), 0),
-                                    scope=prims.MemScope.CTA,
+                                    scope=prims.MemScope.CLUSTER,
+                                    relaxed=True,
                                 )
                     else:
+                        prims.bar_warp_sync(0xFFFFFFFF)
                         if prims.elect_sync():
                             prims.mbarrier_arrive(acc_empty_mbar_ptr.subview(acc_stage_idx))
                     if cutlass.const_expr(HAS_BIAS and mma_tiler_mnk[1] < 256):

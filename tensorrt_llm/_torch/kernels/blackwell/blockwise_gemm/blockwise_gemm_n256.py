@@ -41,6 +41,7 @@ from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
+from tensorrt_llm._torch.kernels.tmem_pipeline import release_accumulator_warp
 
 from ..utils import wait_for_tmem_alloc
 from .blockwise_gemm import Sm100BlockwiseGemmKernel
@@ -1135,9 +1136,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     if is_leader_cta:
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                        if cutlass.const_expr(self.use_2cta_instrs):
-                            # Order both the accumulator and the input stages after successful probes.
-                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                        # Order both the accumulator and the input stages after successful probes.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         num_kblocks = cute.size(tCrA, mode=[2])
                         for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
                             kblock_coord = (
@@ -1312,9 +1312,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     scale_pair = _pack_f32x2(scale, scale)
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
-                    if cutlass.const_expr(self.use_2cta_instrs):
-                        # A successful probe skips the blocking wait and its TMEM fence.
-                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                    # A successful probe skips the blocking wait and its TMEM fence.
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     for subtile_idx in cutlass.range_constexpr(num_subtiles):
                         cute.copy(
@@ -1337,9 +1336,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                             scale_consumer_state
                         )
 
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
                     peek_acc_full_status = cutlass.Boolean(1)
                     if acc_consumer_state.count < k_tile_cnt:
@@ -1509,3 +1506,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                 ],
             )
             cute.arch.cp_async_bulk_commit_group()
+
+
+Sm100BlockwiseGemmMxfp8N256Kernel.kernel.set_name_prefix(
+    Sm100BlockwiseGemmMxfp8N256Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

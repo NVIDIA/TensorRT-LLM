@@ -41,6 +41,7 @@ from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32
 
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from .....helpers.cluster_pipeline import make_accumulator_pipeline
 from .....helpers.ptx_helpers import barrier_sync_unaligned
 from .....helpers.cute_py_helpers import (
     Tcgen05MmaInstruction,
@@ -1038,7 +1039,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         consumer_thread_count = self.num_accumulator_consumer_warps_per_cta * 32 * self.mma_cta_count
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, consumer_thread_count)
-        return pipeline.PipelineUmmaAsync.create(
+        return make_accumulator_pipeline(
             barrier_storage=smem_workspace.ptr(self.acc_pipeline_mbarriers_region, smem_base),
             num_stages=self.num_accumulator_pipeline_stages,
             producer_group=producer_group,

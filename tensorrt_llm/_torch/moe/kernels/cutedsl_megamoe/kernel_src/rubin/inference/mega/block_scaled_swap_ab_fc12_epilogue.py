@@ -10,12 +10,12 @@ evaluated at runtime to drive metadata lookup and destination pointer math.
 """
 
 import dataclasses
-import math
 from typing import Any, Callable, ClassVar, List, Literal, Optional, Tuple, Type, Union
 
 import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int64, T
+from cutlass.experimental import primitives as prims
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import AddressSpace
 import cutlass.utils as utils
@@ -1386,9 +1386,13 @@ class SwapABGatedActEpilogue(KernelComponent):
         optional_epi_args: Optional[GatedActEpilogueArgs] = None,
         shared: Optional[SharedEpilogueBindings] = None,
         routed_ready_flag: Optional[ReadyFlag] = None,
+        metadata_router=None,
+        device_workspace=None,
     ):
-        """Drive the epilogue warps; ``shared`` adds the shared phases, ``routed_ready_flag`` defers the routing wait
-        to the first routed tile."""
+        """Acquire the router metadata on the first routed tile, after any initial shared tiles.
+
+        Generic kernels use the router's scope. The generation kernel supplies its ready flag.
+        """
         if cutlass.const_expr(not smem_workspace.finalized):
             raise RuntimeError("SwapABGatedActEpilogue.run requires a finalized SmemWorkspace.")
         if cutlass.const_expr(optional_epi_args is None):
@@ -1502,13 +1506,16 @@ class SwapABGatedActEpilogue(KernelComponent):
         while work_tile_info.is_valid_tile:
             tmem_acc_current = tmem_acc[None, None, acc_consumer_state.index]
             cur_phase = work_tile_info.phase
-            if cutlass.const_expr(routed_ready_flag is not None):
+            if cutlass.const_expr(metadata_router is not None or routed_ready_flag is not None):
                 if routed_ready == cutlass.Int32(0):
                     if (cur_phase == cutlass.Int32(BlockPhase.Linear1)) | (
                         cur_phase == cutlass.Int32(BlockPhase.Linear2)
                     ):
                         iket.range_push("epilogue.wait_metadata_ready")
-                        wait_ready(routed_ready_flag)
+                        if cutlass.const_expr(metadata_router is not None):
+                            metadata_router.wait_for_metadata_ready(device_workspace)
+                        else:
+                            wait_ready(routed_ready_flag)
                         iket.range_pop()
                         routed_ready = cutlass.Int32(1)
             is_fc1 = cur_phase == cutlass.Int32(BlockPhase.Linear1)
@@ -1764,6 +1771,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     )
 
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
@@ -2665,6 +2673,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             else:
                 self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
