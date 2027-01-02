@@ -72,6 +72,7 @@ from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
     SpecWorkerBase,
     get_force_num_accepted_tokens_float,
+    tracks_draft_prob_lens,
 )
 from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_lists
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
@@ -403,10 +404,12 @@ class HostLists:
     gen_request_seq_slots: list[int] = field(default_factory=list)  # per generation request
     # One-model rejection: slots of gen requests that produced 0 real draft
     # tokens this step (marked in _handle_dynamic_draft_len); their stale
-    # draft_probs rows are one-hot'd after spec_metadata.prepare().
+    # draft_probs rows are one-hot'd after spec_metadata.prepare(), unless the
+    # pass records draft widths instead (_track_draft_prob_lens).
     padding_gen_slots: list[int] = field(default_factory=list)
-    # Forced acceptance: whether each generation request, in batch order,
-    # verifies drafts the drafter made (see _mark_real_draft_rows).
+    # Forced acceptance, or rejection that records draft widths: whether each
+    # generation request, in batch order, verifies drafts the drafter made, and
+    # how many of its leading drafts have a proposal row (see _mark_real_draft_rows).
     real_draft_rows: list[bool] = field(default_factory=list)
     draft_prob_lens: list[int] = field(default_factory=list)
     multimodal_params_list: list[MultimodalParams] = field(default_factory=list)
@@ -646,6 +649,15 @@ class DecoderInputPreparer:
         # Forced acceptance applies only to the generation rows that verify drafts the drafter
         # made, so each pass marks those rows while the variable is set.
         self._mark_real_drafts = is_spec_decode and get_force_num_accepted_tokens_float() != 0.0
+        # Rejection sampling with a draft length schedule, in a model that opts in: each pass
+        # records the draft width of each row's previous step, and acceptance verifies the
+        # drafts past it against a one-hot proposal at the submitted token.
+        self._track_draft_prob_lens = False
+        if self.runtime_hooks.rejection_fixed_proposals:
+            self._track_draft_prob_lens = is_spec_decode and tracks_draft_prob_lens(
+                config.spec_config
+            )
+        self._records_draft_widths = self._mark_real_drafts or self._track_draft_prob_lens
         # Reuse device indices while the scheduled batch stays unchanged.
         self._staged_previous_batch_indices: list[int] | None = None
         self._staged_previous_pos_indices: list[int] | None = None
@@ -1345,8 +1357,9 @@ class DecoderInputPreparer:
                 request.py_batch_idx = request.py_seq_slot
         elif record.has_placeholder_drafts:
             # All rows now verify device drafts. Update the captured mask once per batch.
-            assert spec_metadata.real_draft_rows is not None
-            spec_metadata.real_draft_rows[: len(requests)].fill_(True)
+            if self._mark_real_drafts:
+                assert spec_metadata.real_draft_rows is not None
+                spec_metadata.real_draft_rows[: len(requests)].fill_(True)
             if spec_metadata.draft_prob_lens is not None:
                 # Repeated graph padding rows keep the zero probability length from the full pass.
                 spec_metadata.draft_prob_lens[: len(record.slots)].fill_(runtime_draft_len)
@@ -1448,7 +1461,7 @@ class DecoderInputPreparer:
                 extend_requests=requests,
             ),
         )
-        if (admit or dynamic is not None) and self._mark_real_drafts:
+        if (admit or dynamic is not None) and self._records_draft_widths:
             assert self._config.spec_config is not None
             self._mark_real_draft_rows(
                 host, scheduled_requests, self._config.spec_config, runtime_draft_len
@@ -1723,7 +1736,7 @@ class DecoderInputPreparer:
             next_draft_tokens_device,
             enable_spec_decode,
         )
-        if self._mark_real_drafts and spec_config is not None:
+        if self._records_draft_widths and spec_config is not None:
             self._mark_real_draft_rows(host, scheduled_requests, spec_config, runtime_draft_len)
         self._prepare_helix_state(host, kv_cache_manager)
 
@@ -2348,7 +2361,9 @@ class DecoderInputPreparer:
         """Force a row only when its previous draft width covers this step.
 
         Extend rows precede generation rows. A wider step must not force padding.
-        Parallel drafters supply placeholders for context rows.
+        Parallel drafters supply placeholders for context rows. Rejection sampling
+        without forced acceptance reads only ``draft_prob_lens``: the leading drafts
+        that the row's previous step drafted.
         """
         rows = host.lists.real_draft_rows
         for requests in (host.lists.extend_requests, host.lists.generation_requests):
@@ -4102,6 +4117,12 @@ class DecoderInputPreparer:
                 spec_metadata.write_real_draft_rows(
                     host.lists.real_draft_rows, host.lists.draft_prob_lens
                 )
+            elif self._track_draft_prob_lens:
+                # Each width is the draft length of the row's previous step, recorded when that
+                # step was prepared (_mark_real_draft_rows), so the overlap scheduler cannot make
+                # it late. Acceptance verifies the drafts past it against a one-hot proposal at
+                # the submitted token, so no slot row gets a padding one-hot.
+                spec_metadata.write_draft_prob_lens(host.lists.draft_prob_lens)
             else:
                 spec_metadata.write_padding_onehot_draft_probs(
                     host.lists.padding_gen_slots, runtime_draft_len

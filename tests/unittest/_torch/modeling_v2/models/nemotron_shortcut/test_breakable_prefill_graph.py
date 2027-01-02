@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,10 +16,14 @@ import tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder as decod
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import moe as moe_mod
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
     ShortcutDecoder,
     ShortcutForCausalLM,
+    ShortcutSm90ForCausalLM,
+    Sm90ShortcutDecoder,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import grouped_experts
 from tensorrt_llm._torch.utils import model_extra_attrs
 
 
@@ -34,16 +39,14 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
         lambda md, n_rows, decode: attn_step_calls.append((n_rows, decode)) or {"n_rows": n_rows},
     )
     monkeypatch.setattr(decoder_mod, "prepare_gdp_step", lambda md, n_rows: ("gdp", n_rows))
-    monkeypatch.setattr(
-        decoder_mod,
-        "gdp_mixer",
-        lambda core, p, x, md, layer_idx, step, **kw: torch.full(
-            (x.shape[0], 4), float(layer_idx + 1)
-        ),
-    )
 
     core = ShortcutDecoder.__new__(ShortcutDecoder)
     core._init_bcg_state()
+    # The GDP break mixes through the decoder's override point. A break that calls gdp_mixer
+    # itself runs the family mixer on this bare decoder and fails.
+    core._gdp_mixer = lambda p, x, md, layer_idx, step, **kw: torch.full(
+        (x.shape[0], 4), float(layer_idx + 1)
+    )
     core._kv_layer = {}
     core._cache_bound = False
     core._bind_cache_layout = lambda md: (
@@ -271,6 +274,14 @@ class _Nvfp4KvTestForCausalLM(ShortcutForCausalLM):
     decoder_cls = _Nvfp4KvTestDecoder
 
 
+class _Sm90Nvfp4KvTestDecoder(_Nvfp4KvTestDecoder, Sm90ShortcutDecoder):
+    """The NVFP4 KV test decoder with the SM90 ops and the SM90 expert binding."""
+
+
+class _Sm90Nvfp4KvTestForCausalLM(ShortcutSm90ForCausalLM):
+    decoder_cls = _Sm90Nvfp4KvTestDecoder
+
+
 class _Bf16TestForCausalLM(ShortcutForCausalLM):
     decoder_cls = ShortcutDecoder
 
@@ -420,6 +431,7 @@ def _build_tiny_decoder(
     nvfp4_kv: bool = True,
     head_dim: int = 64,
     index_topk: int = 32,
+    sm90: bool = False,
 ) -> ShortcutForCausalLM:
     from tensorrt_llm.mapping import Mapping
 
@@ -449,7 +461,11 @@ def _build_tiny_decoder(
         moe_router_bias_space="logit",
         gdp_g_clamp_value=20.0,
     )
-    model_cls = _Nvfp4KvTestForCausalLM if nvfp4_kv else _Bf16TestForCausalLM
+    if sm90:
+        assert nvfp4_kv, "the SM90 test decoder stores NVFP4 KV pages"
+        model_cls = _Sm90Nvfp4KvTestForCausalLM
+    else:
+        model_cls = _Nvfp4KvTestForCausalLM if nvfp4_kv else _Bf16TestForCausalLM
     holder = model_cls(ModelConfig(pretrained_config=cfg, mapping=Mapping(world_size=1)))
     holder.to("cuda")
     gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -776,6 +792,61 @@ def _assert_bf16_caches_match(
                     )
 
 
+def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Assert the same shape, dtype and bits. Unlike torch.equal, -0.0 differs from +0.0."""
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    bits = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[actual.element_size()]
+    assert torch.equal(actual.contiguous().view(bits), expected.contiguous().view(bits))
+
+
+class _ExpertCalls:
+    """Copy the inputs and the output of each MoE layer's expert op into fixed buffers.
+
+    Wrap the ops, then run the warmup and the capture. The first call allocates the buffers, and
+    the copies of a captured call run again at each replay. The rows of each activation call in
+    the last call of each layer are recorded too. A replay runs the activations of the capture.
+    """
+
+    def __init__(self, core: ShortcutDecoder, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.layers = [p for p in core._layers if "expert_op" in p]
+        self.ops = [p["expert_op"] for p in self.layers]
+        self.seen: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.activations: dict[int, list[int]] = {}
+        self._active: int | None = None
+        activate = moe_mod.clamped_relu2
+
+        def record_activation(
+            x: torch.Tensor, clamp: float, row_scale: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            if self._active is not None:
+                self.activations[self._active].append(x.shape[0])
+            return activate(x, clamp, row_scale)
+
+        monkeypatch.setattr(moe_mod, "clamped_relu2", record_activation)
+        for index, p in enumerate(self.layers):
+            p["expert_op"] = partial(self._record, index)
+
+    def _record(self, index: int, *args: Any, **kwargs: Any) -> torch.Tensor:
+        latent, ids, weights = args[:3]
+        self.activations[index] = []
+        self._active = index
+        try:
+            out = self.ops[index](*args, **kwargs)
+        finally:
+            self._active = None
+        if index not in self.seen:
+            self.seen[index] = tuple(t.clone() for t in (latent, ids, weights, out))
+        else:
+            for buf, t in zip(self.seen[index], (latent, ids, weights, out)):
+                buf.copy_(t)
+        return out
+
+    def restore(self) -> None:
+        """Bind the ops again. A captured graph keeps the copies."""
+        for p, op in zip(self.layers, self.ops):
+            p["expert_op"] = op
+
+
 def _capture_bucket(
     holder: ShortcutForCausalLM,
     cache: _MiniCacheManager,
@@ -812,19 +883,55 @@ def _capture_bucket(
     return graph, captured_out
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.sm10x_names()}",
+#: Expert rows per activation block of the SM90 decoder in the replay test. A bucket of 8 tokens
+#: routes 8 x 2 slots + 1 spare row. Some blocks of 5 rows then hold the rows of two experts.
+_BCG_ACT_ROWS = 5
+
+
+def _publish_padding(mask: torch.Tensor, live: int) -> None:
+    """Mark the rows after ``live`` as graph padding in place, as the runner does for a BCG step."""
+    mask[:live].fill_(False)
+    mask[live:].fill_(True)
+
+
+@pytest.mark.parametrize(
+    "sm90",
+    [
+        pytest.param(
+            False,
+            id="sm10x",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available()
+                or not archs.sm10x_served(torch.cuda.get_device_capability()),
+                reason=f"requires {archs.sm10x_names()}",
+            ),
+        ),
+        pytest.param(
+            True,
+            id="sm90",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_90,
+                reason="the SM90 decoder bounds the BF16 expert activation on SM90",
+            ),
+        ),
+    ],
 )
 def test_breakable_prefill_graph_capture_and_replay_matches_eager(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, sm90: bool
 ) -> None:
-    """Capture one bucket on a 2-layer GDP+attention decoder and verify live replays vs eager."""
+    """Capture one bucket on a 2-layer GDP+attention decoder and verify live replays vs eager.
+
+    On SM90 the capture and each replay use the runner's padding mask, and the decoder computes
+    the expert activation in blocks of `_BCG_ACT_ROWS` rows. Each SM90 replay changes the tokens
+    and the routing. Its experts are bitwise equal to the unbounded experts on the same inputs."""
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    if sm90:
+        # The SM90 decoder binds the bound when it builds its layer views.
+        monkeypatch.setattr(decoder_mod, "_ACT_ROWS", _BCG_ACT_ROWS)
 
-    holder = _build_tiny_decoder(seed=17)
+    holder = _build_tiny_decoder(seed=17, sm90=sm90)
     core = holder.model
     cache = _MiniCacheManager(core, num_slots=6, page_size=32, max_batch=4, verify_width=2)
     base_snapshot = cache.snapshot()
@@ -842,10 +949,39 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
     )
 
     stream = torch.cuda.Stream()
-    graph, captured_out = _capture_bucket(
-        holder, cache, base_snapshot, cap_md, static_input_ids, stream
-    )
+    # The runner publishes one padding mask for the BCG steps of a bucket. It updates the mask in
+    # place for each step. The SM10x case runs without it.
+    padding = torch.zeros(bucket_tokens, dtype=torch.bool, device="cuda")
+
+    def step_attrs() -> Any:
+        if sm90:
+            return model_extra_attrs({"moe_graph_padding": padding})
+        return contextlib.nullcontext()
+
+    experts = _ExpertCalls(core, monkeypatch) if sm90 else None
+    _publish_padding(padding, cap_md.num_tokens)
     try:
+        with step_attrs():
+            graph, captured_out = _capture_bucket(
+                holder, cache, base_snapshot, cap_md, static_input_ids, stream
+            )
+    finally:
+        if experts is not None:
+            experts.restore()
+    try:
+        if experts is not None:
+            assert len(experts.layers) == 2
+            for rows in experts.activations.values():
+                # MV2-EXCEPTION(unit-test): act_rows bounds the activation temporaries; the rows
+                # of each activation call are that bound.
+                assert len(rows) > 1 and max(rows) <= _BCG_ACT_ROWS
+                assert sum(rows) == bucket_tokens * core.topk + 1
+            # The warmup of the capture left the routing of the captured step in the buffers.
+            captured_ids = [experts.seen[i][1].clone() for i in range(len(experts.layers))]
+            # The router bias selects the experts of this decoder. Each replay rolls it, so every
+            # token takes other experts than in the captured step.
+            router_biases = [p["router_bias"] for p in experts.layers]
+            base_biases = [bias.clone() for bias in router_biases]
         assert graph.num_breaks == 2
         assert graph.num_segments == 3
 
@@ -881,8 +1017,9 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
                 has_initial_states=[True],
             ),
         ]
+        full_bucket_crossed = False
 
-        for case in replays:
+        for replay, case in enumerate(replays):
             live = len(case["live_ids"])
             md = _make_step_metadata(
                 cache,
@@ -897,11 +1034,21 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
                 case["live_ids"] + case["pad_ids"], dtype=torch.int32, device="cuda"
             )
             live_ids = padded[:live].contiguous()
+            if experts is not None:
+                with torch.inference_mode():
+                    for bias, base in zip(router_biases, base_biases):
+                        bias.copy_(base.roll(3 * (replay + 1)))
+            _publish_padding(padding, live)
 
             cache.restore(base_snapshot)
             static_input_ids.copy_(padded)
             stream.wait_stream(torch.cuda.current_stream())
-            with torch.inference_mode(), enable_breakable_cuda_graph(), torch.cuda.stream(stream):
+            with (
+                torch.inference_mode(),
+                enable_breakable_cuda_graph(),
+                torch.cuda.stream(stream),
+                step_attrs(),
+            ):
                 try:
                     holder._prepare_bcg_step(md)
                     graph.replay()
@@ -910,6 +1057,29 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
             torch.cuda.current_stream().wait_stream(stream)
             bcg_out = captured_out[:live].clone()
             bcg_caches = cache.snapshot()
+            if experts is not None:
+                for index, p in enumerate(experts.layers):
+                    latent, ids, weights, routed = experts.seen[index]
+                    # The live rows of both steps route to other experts.
+                    common = min(live, cap_md.num_tokens)
+                    assert not torch.equal(ids[:common], captured_ids[index][:common])
+                    # The mask drops the padding rows from the routing.
+                    assert int((ids >= 0).sum()) == live * core.topk
+                    assert bool((ids[live:] == -1).all())
+                    with torch.inference_mode():
+                        unbounded = grouped_experts(
+                            latent,
+                            ids,
+                            weights,
+                            p["experts_up"],
+                            p["experts_down"],
+                            core.moe_ep_rank,
+                            core.clamp,
+                        )
+                    _assert_bitwise(routed, unbounded)
+                if live == bucket_tokens:
+                    # The live rows of the full bucket cross several block boundaries.
+                    full_bucket_crossed = live * core.topk > 2 * _BCG_ACT_ROWS
 
             cache.restore(base_snapshot)
             with torch.inference_mode():
@@ -927,6 +1097,7 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
                 past_lens=case["past_lens"],
                 num_contexts=case["num_contexts"],
             )
+        assert full_bucket_crossed or experts is None
 
         # Idle rank (live == 0) must leave every cache buffer untouched.
         md0 = _make_step_metadata(
@@ -938,9 +1109,15 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
             has_initial_states=[],
             padded_num_tokens=bucket_tokens,
         )
+        _publish_padding(padding, 0)
         cache.restore(base_snapshot)
         stream.wait_stream(torch.cuda.current_stream())
-        with torch.inference_mode(), enable_breakable_cuda_graph(), torch.cuda.stream(stream):
+        with (
+            torch.inference_mode(),
+            enable_breakable_cuda_graph(),
+            torch.cuda.stream(stream),
+            step_attrs(),
+        ):
             try:
                 holder._prepare_bcg_step(md0)
                 graph.replay()
@@ -950,6 +1127,9 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
         idle_caches = cache.snapshot()
         for key in base_snapshot:
             assert torch.equal(idle_caches[key], base_snapshot[key])
+        if experts is not None:
+            for index in range(len(experts.layers)):
+                assert bool((experts.seen[index][1] == -1).all())
     finally:
         stream.synchronize()
         graph.reset()

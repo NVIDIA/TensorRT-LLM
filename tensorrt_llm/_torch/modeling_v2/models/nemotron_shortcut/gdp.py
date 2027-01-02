@@ -344,7 +344,7 @@ def _recurrent_rows(
     if decodes:
         tail = raw[ctx_tokens:]
         if tokens_per_decode > 1:
-            tail = _verify_conv(
+            tail = core.gdp_verify_conv(
                 tail,
                 layer["gdp_conv"],
                 cache,

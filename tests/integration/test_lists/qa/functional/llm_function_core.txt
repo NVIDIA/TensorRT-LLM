@@ -640,6 +640,7 @@ accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::T
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp8]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp4]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp8]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k_tp4_mtp4_rejection
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode[tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation[nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_decoded_video_frames[nvfp4]

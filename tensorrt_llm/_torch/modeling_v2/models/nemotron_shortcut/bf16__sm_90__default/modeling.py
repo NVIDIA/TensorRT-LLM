@@ -13,6 +13,10 @@ from .weights import load
 class ShortcutBf16Sm90ForCausalLM(ShortcutSm90ForCausalLM):
     decoder_cls = Sm90ShortcutDecoder
     weight_loader = staticmethod(load)
+    # No model-level run has validated MTP rejection sampling with this checkpoint.
+    mtp_rejection_sampling_refusal = (
+        "SM90 MTP rejection sampling does not support the BF16 checkpoint."
+    )
 
     @classmethod
     def get_model_defaults(cls, llm_args: Any) -> dict[str, Any]:

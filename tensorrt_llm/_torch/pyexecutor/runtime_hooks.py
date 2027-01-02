@@ -626,6 +626,16 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - context_onehot_index_fill: the engine's input preparation writes
     # the context one-hot draft-prob rows with index_fill_ (no host sync); model code is not on that path.
     context_onehot_index_fill: bool = False
+    # One-model rejection sampling with a variable draft length (draft_len_schedule; max_concurrency becomes one).
+    # On: a draft position that the row's previous step did not draft is verified against a one-hot proposal at
+    # the submitted draft token, not against the stale proposal row of the slot buffer, so acceptance stays
+    # lossless. The input preparation records the draft width of each row's previous step
+    # (SpecMetadata.draft_prob_lens) and writes no padding one-hot rows. Declare it only for a worker that verifies
+    # through the shared one-model acceptance (SpecWorkerBase), which reads those widths. Off: every path is as
+    # without this field.
+    # MV2-EXCEPTION(modelcore): engine input preparation - rejection_fixed_proposals: the engine records the draft
+    # widths and the shared acceptance reads them; model code is not on that path.
+    rejection_fixed_proposals: bool = False
     # The model's DSpark worker draws sampled Markov-head drafts through the installed ancestral block or glue
     # override even when ``use_ancestral_draft_sampling`` is unset (DSparkWorker.enable_ancestral_override, called by
     # the decoder runner on this model's spec worker only). An explicit False keeps it off.

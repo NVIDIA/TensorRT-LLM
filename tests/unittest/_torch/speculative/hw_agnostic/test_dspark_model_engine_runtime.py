@@ -759,6 +759,8 @@ def test_overlap_offsets_follow_the_packed_prefix(
         model_config=SimpleNamespace(pretrained_config=SimpleNamespace())
     )
     decoder._mark_real_drafts = False
+    decoder._track_draft_prob_lens = False
+    decoder._records_draft_widths = False
     decoder._dspark_trims_submitted_tokens = trims
     decoder._dspark_device_windows = False
     decoder._prepare_inputs_fast_path = lambda *_args, **_kwargs: None

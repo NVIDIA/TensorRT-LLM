@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import nn
@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -47,14 +48,16 @@ from tensorrt_llm.logger import logger
 
 from . import archs
 from .attention_metadata import attention_step_args
-from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
+from .gdp import GdpStep, _verify_conv, gdp_mixer, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
 from .indexer import IndexPlan, IndexState
 from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
 from .kernels.moe.router import supports_fused_router
 from .lora import ShortcutLoraOwner
-from .moe import clamped_relu2_q, grouped_experts, routing_weights
+from .moe import _ACT_ROWS, clamped_relu2_q, grouped_experts, routing_weights
+from .ops.attention.index_scores import index_scores
+from .ops.attention.index_topk_rows import index_topk_rows
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -371,6 +374,28 @@ class ShortcutDecoder(DecoderModel):
     bf16_triton_kv = False
     nvfp4_kv_store = qsa_paged_kv_store_nvfp4
     nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4
+    #: Scores the BF16 index keys of a score pass, with the arguments and result of
+    #: `index_scores`. Each score pass of an index plan calls it, and a plan without a score pass
+    #: does not. NVFP4 index keys take `index_scores_nvfp4`. A target can bind a faster op of
+    #: that contract and keeps its inputs in the domain of that op. Bind an op instance or a
+    #: `functools.partial`, not a plain function.
+    index_scores_op: ClassVar[Callable[..., Any]] = index_scores
+    #: Keeps the top-k positions of each FP32 logits row in ascending order, with the arguments
+    #: and result of `index_topk_rows`. `IndexPlan.select` calls it for each pass after it scores
+    #: the keys. FP16 logits take `index_topk_rows_fp16`. The union attention of NVFP4 KV pages
+    #: selects with `_run_unsorted_topk` and does not call it. The attention layers and the MTP
+    #: layer share the op. A target can bind an op of that contract with a bitwise equal result,
+    #: such as the SM90 op `index_topk_rows_sm90`. The target keeps the inputs in the domain of
+    #: that op. Bind an op instance, not a plain function.
+    index_topk_op: ClassVar[Callable[..., torch.Tensor]] = index_topk_rows
+    #: Convolves the candidates of an MTP verify step, with the arguments and result of
+    #: `gdp._verify_conv`. The GDP mixer calls it only when `tokens_per_decode > 1`. Plain decode
+    #: rows take `causal_conv_update`, and prefill rows take the prefill convolution. The default
+    #: calls the C++ convolution once per candidate position. A target can bind an op of that
+    #: contract with a bitwise equal result, such as the SM90 op `causal_conv_verify`. That op
+    #: convolves every candidate in one launch. The target keeps the inputs in the domain of that
+    #: op. Bind an op instance, or a function as a staticmethod.
+    gdp_verify_conv: ClassVar[Callable[..., torch.Tensor]] = staticmethod(_verify_conv)
 
     def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
@@ -594,6 +619,8 @@ class ShortcutDecoder(DecoderModel):
                 bf16_triton_kv=self.bf16_triton_kv,
                 nvfp4_kv_store=self.nvfp4_kv_store,
                 nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+                index_scores_op=self.index_scores_op,
+                index_topk_op=self.index_topk_op,
             )
             if (self.index_topk is not None and attention_layers)
             else None
@@ -692,13 +719,12 @@ class ShortcutDecoder(DecoderModel):
                 out_buf.zero_()
                 return
             p = self._layer_by_id[layer_idx]
-            out_live = gdp_mixer(
-                self,
+            out_live = self._gdp_mixer(
                 p,
                 proj[:live],
                 bcg.md,
                 layer_idx,
-                step=bcg.gdp_step,
+                bcg.gdp_step,
                 projection=proj[:live],
                 out_buf=out_buf[:live],
             )
@@ -1201,6 +1227,42 @@ class ShortcutDecoder(DecoderModel):
             x,
             lora_params,
             layer,
+        )
+
+    def _gdp_mixer(
+        self,
+        p: Mapping[str, Any],
+        x: torch.Tensor,
+        md: Any,
+        layer_idx: int,
+        step: GdpStep | None,
+        *,
+        projection: torch.Tensor | None = None,
+        out_buf: torch.Tensor | None = None,
+        x_q: Any = None,
+    ) -> torch.Tensor:
+        """Mix the T rows ``x`` through GDP block ``layer_idx``; returns [T, gdp_v] in ``x.dtype``.
+
+        The Targets call it for each GDP block of each step, with the [T, hidden] block input as
+        ``x``. The GDP break of the breakable CUDA graph passes the projected live rows as ``x``
+        and as ``projection``. The mixer also advances the block's convolution and recurrent
+        state in the cache. A target's decoder can override it, for example to run a fused kernel
+        on decode steps and call super() on prefill steps. The override calls super() for each
+        step outside the domain of its kernel. The Targets also call it inside CUDA graph
+        capture, so an override keeps the shapes and dtypes of gdp_mixer. The default is
+        gdp_mixer with the same arguments. A given ``projection`` replaces the input projection
+        of ``x``, ``out_buf`` receives the output, and ``x_q`` is the quantized form of ``x``.
+        """
+        return gdp_mixer(
+            self,
+            p,
+            x,
+            md,
+            layer_idx,
+            step=step,
+            projection=projection,
+            out_buf=out_buf,
+            x_q=x_q,
         )
 
     def attention(
@@ -1754,12 +1816,17 @@ class Sm90ShortcutDecoder(ShortcutDecoder):
 
     def _moe_views(self, prefix: str) -> dict:
         views = super()._moe_views(prefix)
-        if self.batch_invariant:
+        if isinstance(views["experts_up"], torch.Tensor):
+            # A prefill step can route many more expert rows than a decode graph. The bound keeps
+            # the activation temporaries of such a step to _ACT_ROWS rows, with a bitwise equal
+            # result. The SM90 quantized experts bound theirs in grouped_chunked_experts.
             views["expert_op"] = (
-                partial(grouped_experts, mm_fn=grouped_mm_sm90)
-                if isinstance(views["experts_up"], torch.Tensor)
-                else partial(views["expert_op"], batch_invariant=True)
+                partial(grouped_experts, mm_fn=grouped_mm_sm90, act_rows=_ACT_ROWS)
+                if self.batch_invariant
+                else partial(grouped_experts, act_rows=_ACT_ROWS)
             )
+        elif self.batch_invariant:
+            views["expert_op"] = partial(views["expert_op"], batch_invariant=True)
         return views
 
     def _read_streams(
@@ -1959,7 +2026,7 @@ class _DecoderTarget:
                     else:
                         u = tp_reduce(
                             core.mm(
-                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                 p["gdp_out"],
                             )
                         )
@@ -2014,7 +2081,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2061,7 +2128,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2182,7 +2249,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2513,6 +2580,10 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    #: The reason why routing refuses MTP rejection sampling for this target, or None. Routing
+    #: raises it before any weights load (`routing._check_rejection_proposals`). A composite
+    #: takes the value of its `llm_class`.
+    mtp_rejection_sampling_refusal: ClassVar[str | None] = None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> str:
@@ -2631,7 +2702,12 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             from .mtp import DraftModel
 
             spec = model_config.spec_config
-            self.draft_model = DraftModel(self.model, self.lm_head, self.logits_processor)
+            self.draft_model = DraftModel(
+                self.model,
+                self.lm_head,
+                self.logits_processor,
+                sanitize_rejected_rows=getattr(spec, "use_rejection_sampling", False),
+            )
             self.spec_worker = get_spec_worker(
                 spec,
                 model_config,
@@ -2870,6 +2946,12 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
 
 class ShortcutSm90ForCausalLM(ShortcutForCausalLM):
     """Shared Hopper (SM90) CausalLM base reserving HBM headroom for scratch and CUDA graphs."""
+
+    # With MTP rejection sampling and a draft length schedule, a step can draft more tokens than
+    # the step before. Acceptance then verifies the added draft positions against a one-hot
+    # proposal at the submitted token, not against stale proposal rows (rejection_fixed_proposals).
+    # Routing refuses rejection sampling with a draft length schedule on a target without it.
+    runtime_hooks = RuntimeHooks(rejection_fixed_proposals=True)
 
     def _bind_lm_head_linear(
         self,

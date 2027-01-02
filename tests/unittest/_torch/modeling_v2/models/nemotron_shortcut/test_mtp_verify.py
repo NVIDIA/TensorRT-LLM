@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import gdp_mixer
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import _verify_conv, gdp_mixer
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -41,6 +41,7 @@ def test_gdp_verify_promotes_each_requests_accepted_prefix():
         gdp_eps=1e-5,
         gdp_g_clamp_value=20.0,
         mm=F.linear,
+        gdp_verify_conv=_verify_conv,
     )
 
     def rand(*shape):

@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Block verification (Sun et al., 2024): vLLM parity, losslessness on prefix-dependent targets, degenerate rows."""
+"""Block verification (Sun et al., 2024): vLLM parity, losslessness on prefix-dependent targets, degenerate rows.
+
+Widened blocks also check the token-level rule, whose law the chain kernel implements.
+"""
 
 import math
 
@@ -312,6 +315,137 @@ def test_regression_independent_draws_from_mismatched_rows_are_not_lossless() ->
     counts, _ = _verify_and_complete(target, draft, 200_000, generator, stored_draft=wrong)
     stat, critical = chi_square(counts, exact_sequence_probs(target, _BLOCK + 1))
     assert stat > critical
+
+
+# Widened blocks: a step drafts more tokens than the step before. The drafter drew only the
+# drafts of the previous step's width and wrote no proposal row for the others, which carry
+# a padding id.
+
+
+def _widened_block(
+    target: torch.Tensor,
+    draft: torch.Tensor,
+    num_samples: int,
+    generator: torch.Generator,
+    *,
+    drafted: int,
+    stale: torch.Tensor | None = None,
+    pad: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Draft ``drafted`` tokens from ``draft`` and pad the block with ``pad``.
+
+    The stored proposal of a padding position is a one-hot at ``pad``, the distribution the
+    padding was drawn from, or with ``stale`` the row of an unrelated table, as a slot row
+    left over from an earlier step. Returns drafts ``[N, K]``, stored proposals ``[N, K, V]``
+    and target rows ``[N, K + 1, V]``.
+    """
+    drafts = torch.empty(num_samples, 0, dtype=torch.int64)
+    rows = []
+    for position in range(_BLOCK):
+        ids = prefix_ids(drafts, _VOCAB)
+        if position < drafted:
+            rows.append(draft[ids])
+            drawn = torch.multinomial(draft[ids], 1, generator=generator)
+        else:
+            padding = torch.full((num_samples,), pad, dtype=torch.int64)
+            rows.append(
+                torch.nn.functional.one_hot(padding, _VOCAB).double()
+                if stale is None
+                else stale[ids]
+            )
+            drawn = padding.unsqueeze(1)
+        drafts = torch.cat([drafts, drawn], dim=1)
+    targets = [target[prefix_ids(drafts[:, :j], _VOCAB)] for j in range(_BLOCK + 1)]
+    return drafts, torch.stack(rows, dim=1).float(), torch.stack(targets, dim=1).float()
+
+
+def _token_level_verify(
+    drafts: torch.Tensor,
+    proposals: torch.Tensor,
+    targets: torch.Tensor,
+    uniforms: torch.Tensor,
+    resample_uniforms: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Token-level rejection sampling, the law of ``trtllm::chain_speculative_sampling``.
+
+    A draft ``x`` is accepted when ``u * q(x) < p(x)``: a proposal row without mass on ``x``
+    accepts it whenever ``p(x) > 0``. The first rejected position draws from
+    ``max(p - q, 0)`` renormalized (from ``p`` when that is empty); a fully accepted block
+    draws the bonus from the last target row. Returns the layout of ``block_verify``.
+    """
+    num, width = drafts.shape
+    tokens = torch.full((num, width + 1), -1, dtype=torch.int64)
+    lengths = torch.full((num,), width + 1, dtype=torch.int64)
+    active = torch.ones(num, dtype=torch.bool)
+    for position in range(width + 1):
+        p = targets[:, position].double()
+        if position < width:
+            q = proposals[:, position].double()
+            x = drafts[:, position : position + 1]
+            accept = active & (uniforms[:, position] * q.gather(1, x)[:, 0] < p.gather(1, x)[:, 0])
+            tokens[:, position] = torch.where(accept, x[:, 0], tokens[:, position])
+            residual = (p - q).clamp_min(0)
+            residual = torch.where(residual.sum(-1, keepdim=True) > 0, residual, p)
+        else:
+            accept = torch.zeros_like(active)
+            residual = p
+        rejected = active & ~accept
+        emitted = sample_from_weights(residual, resample_uniforms)
+        tokens[:, position] = torch.where(rejected, emitted, tokens[:, position])
+        lengths = torch.where(rejected, position + 1, lengths)
+        active = accept
+    return tokens, lengths
+
+
+@pytest.mark.parametrize("pad_ruled_out", [False, True], ids=["pad_allowed", "pad_ruled_out"])
+@pytest.mark.parametrize("drafted", [2, 1], ids=["one_padded", "two_padded"])
+@pytest.mark.parametrize("rule", ["block", "token_level"])
+@pytest.mark.cpu_only
+def test_widened_block_is_lossless_with_one_hot_padding_proposals(
+    rule: str, drafted: int, pad_ruled_out: bool
+) -> None:
+    """A one-hot at the padding id keeps both rules lossless; a stale proposal row does not.
+
+    ``pad_ruled_out``: the target gives the padding id no mass past the drafted prefix, as a
+    top-p filter does for a rare token.
+    """
+    generator = torch.Generator().manual_seed(40 + 4 * drafted + pad_ruled_out)
+    target, draft = _tables(generator)
+    stale = random_prefix_table(generator, _VOCAB, _BLOCK, sharpness=2.0)
+    if pad_ruled_out:
+        lengths = torch.arange(_BLOCK + 1).repeat_interleave(_VOCAB ** torch.arange(_BLOCK + 1))
+        target[lengths >= drafted, 0] = 0
+        target /= target.sum(-1, keepdim=True)
+    exact = exact_sequence_probs(target, _BLOCK + 1)
+    verify = block_verify if rule == "block" else _token_level_verify
+    for stored, lossless in ((None, True), (stale, False)):
+        drafts, proposals, targets = _widened_block(
+            target, draft, 100_000, generator, drafted=drafted, stale=stored
+        )
+        uniforms = torch.rand(drafts.shape, generator=generator, dtype=torch.float64)
+        resample_uniforms = torch.rand(drafts.shape[0], generator=generator, dtype=torch.float64)
+        tokens, num_accepted = verify(drafts, proposals, targets, uniforms, resample_uniforms)
+        counts = complete_and_count(target, tokens, num_accepted, generator)
+        stat, critical = chi_square(counts, exact)
+        assert (stat < critical) == lossless, (stored is None, stat, critical)
+
+
+@pytest.mark.cpu_only
+def test_token_level_rule_accepts_a_padding_id_that_its_stale_row_misses() -> None:
+    """Guard for the test above: with no mass on the padding id, a stale proposal row accepts the
+    padding at every draw the target allows, whereas a one-hot at it accepts at rate p(pad)."""
+    vocab, p_pad = 4, 0.3
+    grid = (torch.arange(1000, dtype=torch.float64) + 0.5) / 1000
+    drafts = torch.tensor([1, 0]).expand(grid.numel(), 2)
+    targets = torch.zeros(grid.numel(), 3, vocab)
+    targets[:, 0, 1] = 1.0
+    targets[:, 1, 0], targets[:, 1, 2] = p_pad, 1 - p_pad
+    targets[:, 2] = 1.0 / vocab
+    one_hot = torch.eye(vocab)
+    for padding_row, rate in ((one_hot[2], 1.0), (one_hot[0], p_pad)):
+        proposals = torch.stack([one_hot[1], padding_row]).expand(grid.numel(), 2, vocab)
+        tokens, _ = _token_level_verify(drafts, proposals, targets, grid.repeat(2, 1).T, grid)
+        assert (tokens[:, 1] == 0).double().mean().item() == pytest.approx(rate, abs=1e-3)
 
 
 # Output layout, degenerate rows, uniforms
