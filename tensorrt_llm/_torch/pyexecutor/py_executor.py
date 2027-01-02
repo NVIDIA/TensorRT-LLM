@@ -17,6 +17,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
+from functools import partial
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
                     Literal, NamedTuple, NoReturn, Optional, Sequence, Set,
@@ -56,7 +57,10 @@ from tensorrt_llm.bindings.executor import (ContextPhaseParams,
 # yapf: enable
 from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
                                                           ReqIdsSet)
+from tensorrt_llm.disaggregated_params import (_REMOTE_TAIL_SAMPLING_ERROR,
+                                               _uses_kv_handoff)
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.executor.utils import RequestRejectedError
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
 # yapf: disable
@@ -158,6 +162,7 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
+from .kv_cache.host_helper import RELEASE, KvHostHelper
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
@@ -212,7 +217,8 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
+from .scheduler.scheduler import (RemoteTailPhase, get_llm_scheduler,
+                                  request_lifetime)
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 from .scheduler.waiting_queue import AgingPriorityWaitingQueue
 
@@ -224,6 +230,7 @@ if TYPE_CHECKING:
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
     from .checkpoint import NativeCheckpoint
+    from .scheduler import SchedulerOutput
     from .store_host_donor import StoreHostDonor
 
 _UNBOUNDED_STATS_MAX_LEN = -1
@@ -1168,6 +1175,11 @@ class _ExecutorExecutionConfig:
     transfer_budget_is_explicit: bool = False
     # kv_cache_config.defer_generation_only_release.
     defer_generation_only_release: bool = False
+    # kv_cache_config.defer_context_only_release, deferred_release_thread
+    # and context_prefetch_blocks.
+    defer_context_only_release: bool = False
+    deferred_release_thread: bool = False
+    context_prefetch_blocks: int = 0
 
 
 def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
@@ -1252,8 +1264,13 @@ class PyExecutor:
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
     # Whether the overlap loop defers the KV cache close of finished
-    # generation-only requests (kv_cache_config.defer_generation_only_release).
+    # generation-only or context-only requests
+    # (kv_cache_config.defer_generation_only_release / defer_context_only_release).
     _defer_generation_only_release = False
+    # The KV cache manager's host helper (kv_cache_config.deferred_release_thread,
+    # context_prefetch_blocks), started by the overlap loop.
+    _kv_host_helper = None
+    _record_completed_prefills = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1263,6 +1280,7 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    _csa2_remote_tail = False
     # Device memory in use as read for the last measured record, or at startup
     # before the first one. Zero-duration records (idle heartbeats, queue
     # snapshots) report it instead of querying CUDA, which can be unavailable
@@ -1368,6 +1386,9 @@ class PyExecutor:
         gen_preemption: Optional[GenPreemptionConfig] = None,
         transfer_budget_is_explicit: bool = False,
         defer_generation_only_release: bool = False,
+        defer_context_only_release: bool = False,
+        deferred_release_thread: bool = False,
+        context_prefetch_blocks: int = 0,
     ) -> None:
         if kv_pool_rebalance_check_interval <= 0:
             raise ValueError(
@@ -1468,6 +1489,9 @@ class PyExecutor:
             enable_kv_pool_rebalance=enable_kv_pool_rebalance,
             transfer_budget_is_explicit=transfer_budget_is_explicit,
             defer_generation_only_release=defer_generation_only_release,
+            defer_context_only_release=defer_context_only_release,
+            deferred_release_thread=deferred_release_thread,
+            context_prefetch_blocks=context_prefetch_blocks,
         )
         self._resources_released = False
         self._kv_cache_managers_preserved = False
@@ -1556,6 +1580,10 @@ class PyExecutor:
             and model_engine.mm_encoder_collective_required)
         self._mm_encoder_work_possible = True
         self.scheduler = scheduler
+        v2 = self._find_kv_cache_v2_scheduler()
+        self._record_completed_prefills = (
+            v2.record_completed_prefills
+            if v2 is not None and v2.tracks_completed_prefills else None)
         # Warmup finalization checks disaggregation before request queues and
         # the hang-detector status provider are initialized.
         self.kv_cache_transceiver = kv_cache_transceiver
@@ -1804,9 +1832,10 @@ class PyExecutor:
         for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
             if isinstance(manager, KVCacheManagerV2):
                 manager.set_first_token_close_out(first_token_close_out)
-        self._defer_generation_only_release = (
-            self._is_kv_manager_v2
-            and self._execution_config.defer_generation_only_release)
+        execution_config = self._execution_config
+        self._defer_generation_only_release = self._is_kv_manager_v2 and (
+            execution_config.defer_generation_only_release
+            or execution_config.defer_context_only_release)
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -2031,6 +2060,17 @@ class PyExecutor:
                 and getattr(self.llm_args,
                             "enable_speculative_beam_history_d2h", False)):
             self._beam_relay_stream = torch.cuda.Stream()
+        # Mixed CSA2 peers can independently select a source replay or
+        # ordinary work. All ranks must use the same admission vote format,
+        # including a peer with an empty local batch.
+        backbone = getattr(self.model_engine.model, "model", None)
+        self._csa2_remote_tail = self.kv_cache_transceiver is not None and getattr(
+            backbone, "disagg_remote_tail_replay", False)
+        self._check_csa2_schedule = (
+            self._is_kv_manager_v2 and self._csa2_remote_tail
+            and not self.enable_attention_dp and self.dist.pp_size == 1
+            and self.dist.tp_size > 1
+            and not getattr(backbone, "disagg_context_only", False))
         # Debug: compare each aggregated helix CP rank's schedule every
         # iteration; see _check_helix_schedule_consistency.
         check_requested = os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE",
@@ -2259,6 +2299,12 @@ class PyExecutor:
         # GEN slot preemption (scheduler_config.gen_preemption).
         self._gen_preemption = create_gen_preemption(
             self, getattr(self, "_gen_preemption_settings", None))
+        if v2 is not None and self._gen_preemption is not None:
+            self._note_decode_forward = v2.note_decode_forward
+            if not v2.recover_lost_kv_per_rank:
+                v2.decode_retry_votes = self._context_votes
+        else:
+            self._note_decode_forward = None
 
         self.control_request_barrier = threading.Event()
         self.control_action_done = threading.Event()
@@ -2366,6 +2412,7 @@ class PyExecutor:
         if model_hooks.disagg_gen_overlap_prefetch is not None:
             self._configure_overlap_prefetch(
                 model_hooks.disagg_gen_overlap_prefetch)
+        self._configure_decode_drafts(v2)
         # True while the benchmark disagg fill phase is in progress (waiting
         # for all benchmark requests to complete KV transfer before the first
         # forward pass).  Cleared by _check_benchmark_disagg_gate when the
@@ -3827,6 +3874,21 @@ class PyExecutor:
                 self.control_request_barrier.set()
             return error
 
+    def _check_enqueue_request(self, request: ExecutorRequest) -> None:
+        """Reject unsupported sampling groups before they can block the queue."""
+        if (self._benchmark_sweep and self.is_benchmark_disagg
+                and get_num_child_requests(request) > 0):
+            raise ValueError(
+                f"{BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME} schedules count "
+                "requests and require n=1")
+
+        # Sampling siblings copy the handoff ID but need separate destination KV.
+        if (self._csa2_remote_tail and get_num_child_requests(request)
+                and _uses_kv_handoff(request.request_type)):
+            raise RequestRejectedError(
+                f"{_REMOTE_TAIL_SAMPLING_ERROR} Cancel any separately started context request."
+            )
+
     def enqueue_requests(
             self,
             requests: List[ExecutorRequest],
@@ -3835,7 +3897,7 @@ class PyExecutor:
         Enqueue new requests
         """
         for request in requests:
-            self._check_benchmark_schedule_request(request)
+            self._check_enqueue_request(request)
         waiter = None if result_wait_queue is None else (self._response_channel,
                                                          result_wait_queue)
         return self.executor_request_queue.enqueue_requests(requests,
@@ -4073,9 +4135,17 @@ class PyExecutor:
                 preserve_kv_cache_managers=preserve_kv_cache_managers):
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
+        if preserve_kv_cache_managers and getattr(self, "_is_kv_manager_v2",
+                                                  False):
+            # A failed deferred close still owns its handle. Keep the
+            # manager attached for shutdown rather than handing it to serving.
+            self.kv_cache_manager.drain_host_helper_work()
         self._on_context_chunk_end = None
         self.resource_manager = None
         self.scheduler = None
+        self._record_completed_prefills = None
+        self._note_decode_forward = None
+        self._draft_owner = None
         self.kv_cache_manager = None
         self.draft_kv_cache_manager = None
         self.kv_cache_transceiver = None
@@ -4343,6 +4413,20 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            # Drain remaining KV work before tearing down its resources, even
+            # when profiling keeps the manager for in-place expansion. This
+            # also stops the helper when the overlap loop exits on a raise.
+            # Log errors so KV connector shutdown still runs. A failed deferred
+            # close stays in _failed_deferred_closes for _shutdown_caches to
+            # retry and raise.
+            if getattr(self, "_is_kv_manager_v2",
+                       False) and self.kv_cache_manager is not None:
+                try:
+                    self._stop_kv_host_helper()
+                except Exception as e:
+                    logger.error(
+                        f"Error stopping KV host helper during teardown: "
+                        f"{e}\n{traceback.format_exc()}")
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -4854,11 +4938,15 @@ class PyExecutor:
             released = []
             route_capture = getattr(getattr(self, "model_engine", None),
                                     "route_capture", None)
+            on_target_cleared = self._build_v2_reuse_clear_callback(
+                getattr(route_capture, "clear_shared", None))
             try:
                 for manager in self._kv_memory_resources():
-                    if route_capture is not None and manager is self.kv_cache_manager:
-                        manager.release_memory(
-                            mode, on_cleared=route_capture.clear_shared)
+                    if (on_target_cleared is not None
+                            and manager is self.kv_cache_manager
+                            and isinstance(manager, KVCacheManagerV2)):
+                        manager.release_memory(mode,
+                                               on_cleared=on_target_cleared)
                     else:
                         manager.release_memory(mode)
                     released.append(manager)
@@ -5092,7 +5180,7 @@ class PyExecutor:
         """
         Enqueue a new request.
         """
-        self._check_benchmark_schedule_request(request)
+        self._check_enqueue_request(request)
         waiter = None if result_wait_queue is None else (self._response_channel,
                                                          result_wait_queue)
         return self.executor_request_queue.enqueue_request(request,
@@ -8025,6 +8113,8 @@ class PyExecutor:
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Update self, draft, and cross caches after a context forward."""
         self.kv_cache_manager.update_context_resources(scheduled_batch)
+        if self._record_completed_prefills is not None:
+            self._record_completed_prefills(scheduled_batch.context_requests)
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
@@ -8174,6 +8264,7 @@ class PyExecutor:
             admission_controller=getattr(
                 self, "_disagg_transfer_admission_controller", None),
             is_kv_manager_v2=is_kv_manager_v2,
+            check_csa2_schedule=getattr(self, "_check_csa2_schedule", False),
             skip_gen_sync=ctx_only_skip_gen_sync_enabled(
                 configured_disagg_role(getattr(self, "llm_args", None))),
             defer_unready_gen_receives=defer_unready_gen_receives,
@@ -8248,9 +8339,13 @@ class PyExecutor:
                               for req in self.active_requests)
         local_all_fetched = (self._benchmark_stage_fetched()
                              >= self.benchmark_req_queues_size)
+        # A release guard can defer INIT for one pass even when KV fits.
+        scheduler = self._find_kv_cache_v2_scheduler()
+        release_paused = scheduler is not None and scheduler.gen_init_paused
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
-                        and not wait_for_disagg_gen_transfer_progress)
+                        and not wait_for_disagg_gen_transfer_progress
+                        and not release_paused)
         # Allow every rank's receives to settle before failing the fill, so
         # error cleanup can respond and release KV even on a fitting peer.
         # A live vote also owes a poll even if it never acquired local pages.
@@ -8409,9 +8504,16 @@ class PyExecutor:
             # receive_gen_init enters the gen transfer status collective only
             # on ranks that admitted something. All CP peers, and TP peers
             # without attention DP, must start the same receives.
-            admitted_disagg_gen_init_requests = (
-                self.disagg.align_gen_admission_across_cp(
-                    admitted_disagg_gen_init_requests))
+            if getattr(self, "_check_csa2_schedule",
+                       False) and not self.disagg.skips_gen_sync:
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        admitted_disagg_gen_init_requests,
+                        forward_batch=scheduled_batch))
+            else:
+                admitted_disagg_gen_init_requests = (
+                    self.disagg.align_gen_admission_across_cp(
+                        admitted_disagg_gen_init_requests))
             # Prepare KV cache manager resources only for requests admitted
             # into the transfer window this iteration.
             if self._postlaunch_genprep and self._postlaunch_in_loop:
@@ -10739,7 +10841,12 @@ class PyExecutor:
         underneath whatever holds them.
         """
         mgr = self.kv_cache_manager
-        if self._defer_generation_only_release:
+        # Prefetch can run independently of deferred closes. Neither may
+        # retain or acquire pages while adjust() moves them.
+        drain_host_helper = getattr(mgr, "drain_host_helper_work", None)
+        if drain_host_helper is not None:
+            drain_host_helper()
+        elif self._defer_generation_only_release:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
@@ -11094,18 +11201,19 @@ class PyExecutor:
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         if self._executor_events is not None:
             self._executor_events.before_overlap_loop()
-        # A finished generation-only request's KV cache close (a host-side page
-        # release) runs after the next forward is queued instead of before the
-        # next batch's preparation.
+        # The manager selects completed context or generation requests for
+        # deferred close. Queue the next forward before flushing their pages.
         defer_kv_close = self._defer_generation_only_release
         io_gate = self._r0_io_gate
-        if defer_kv_close:
-            self.kv_cache_manager.enable_deferred_close(True)
+        # Deferred closes the helper has not started by the end of a forward run
+        # here instead once this many are queued.
+        helper_release_backlog = 8
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
         multistep = self._multistep
-        with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
+        with self._kv_host_helper_scope() as helper, \
+                self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
             iter_stats = None
@@ -11362,7 +11470,16 @@ class PyExecutor:
 
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
-                    self.kv_cache_manager.flush_deferred_closes()
+                    # Drain even a single close if the helper has no GPU wait
+                    # in which to release it.
+                    has_helper_window = can_queue or (
+                        self.previous_batch is not None
+                        and should_process_previous_batch)
+                    if (not has_helper_window or helper is None
+                            or not self.kv_cache_manager._helper_releases
+                            or helper.num_pending(RELEASE)
+                            > helper_release_backlog):
+                        self.kv_cache_manager.flush_deferred_closes()
 
                 if io_gate is not None:
                     io_gate.resume()
@@ -11378,9 +11495,13 @@ class PyExecutor:
                 if self.previous_batch is not None and should_process_previous_batch:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
+                    if helper is not None:
+                        helper.begin_wait()
                     try:
                         self._commit_overlap_samples(self.previous_batch)
                     finally:
+                        if helper is not None:
+                            helper.end_wait()
                         if not self.is_shutdown:
                             self._intake_window.clear()
                     # Turning off speculative decoding when Acceptance Rate is low.
@@ -11587,9 +11708,13 @@ class PyExecutor:
                 if not self.enable_attention_dp:
                     self._kv_connector_terminate_requests()
 
-                if defer_kv_close and not self.active_requests:
+                if defer_kv_close and (not self.active_requests or
+                                       (not can_queue
+                                        and self.previous_batch is None)):
                     # Requests terminated since the flush above: do not hold
-                    # their pages while the next fetch may block.
+                    # their pages while idle or when a waiting request (e.g.
+                    # DISAGG_GENERATION_INIT) has no forward in flight to open a
+                    # helper wait window.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 if not can_queue:
@@ -12513,6 +12638,9 @@ class PyExecutor:
         if idle:
             # The fetch below may block until a request arrives.
             self._flush_staged_responses()
+            # Loop-head transfer failures can queue closes after the last tail drain.
+            if getattr(self, "_defer_generation_only_release", False):
+                self.kv_cache_manager.flush_deferred_closes()
             # In Ray path (TLLM_DISABLE_MPI=1), use a periodic heartbeat timeout so rank 0
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
             timeout = datetime.timedelta(
@@ -12993,15 +13121,6 @@ class PyExecutor:
                     f"exceeds the executor request admission capacity {admission_capacity}; "
                     f"using effective fill target {effective.fill_target}.")
 
-    def _check_benchmark_schedule_request(self,
-                                          request: ExecutorRequest) -> None:
-        """Reject n > 1 requests, which a request-counting schedule can't fit."""
-        if (self._benchmark_sweep and self.is_benchmark_disagg
-                and get_num_child_requests(request) > 0):
-            raise ValueError(
-                f"{BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME} schedules count "
-                "requests and require n=1")
-
     def _benchmark_stage_fetched(self) -> int:
         """Count admitted requests relative to the current measurement."""
         return self.num_fetch_requests - self._benchmark_stage_base_fetch
@@ -13461,12 +13580,15 @@ class PyExecutor:
         # ones for at-risk waiting requests.
         preemption = getattr(self, "_gen_preemption", None)
         if preemption is not None:
-            total_num_active_requests = preemption.step(
-                active_requests, self.request_broadcaster.rank0_now,
-                self._get_request_admission_capacity(),
-                total_num_active_requests, waiting_queue)
             scheduler = cast(KVCacheV2Scheduler,
                              get_llm_scheduler(self.scheduler))
+            total_num_active_requests = preemption.step(
+                active_requests,
+                self.request_broadcaster.rank0_now,
+                self._get_request_admission_capacity(),
+                total_num_active_requests,
+                waiting_queue,
+                retry_paused=scheduler.retry_paused_decode)
             scheduler.set_gen_paused_ids(preemption.paused_ids,
                                          preemption.resumed_ids)
             if self.dist.rank == 0:
@@ -14267,6 +14389,94 @@ class PyExecutor:
             return encoder_requests[:i]
         return encoder_requests
 
+    def _configure_decode_drafts(self,
+                                 v2: Optional[KVCacheV2Scheduler]) -> None:
+        # Slot-owning drafts must outlive both request and token budget turns.
+        spec = self.model_engine.spec_config
+        self._draft_owner: Optional[KVCacheV2Scheduler] = None
+        self._retain_displaced_drafts = False
+        if (v2 is not None and spec is not None and
+            (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())):
+            self._draft_owner = v2
+            self._retain_displaced_drafts = self.disagg_gen_prefetch_requests > 0
+        self._kv_blocked_drafts: dict[int, object] = {}
+
+    def _retained_decode_ids(self, output: "SchedulerOutput",
+                             excluded_ids: set[int]) -> frozenset[int]:
+        """Keep live drafts across KV stalls, missed seats and policy pauses."""
+        policy = self._gen_preemption
+        if policy is None:
+            paused = forced = frozenset()
+        else:
+            paused = policy.paused_ids
+            forced = policy.forced_resumed_ids
+        previous = self._kv_blocked_drafts
+        # An early resume can exceed the forward limit even without a
+        # transfer seat. A later transfer can displace that decode again.
+        owner = self._draft_owner
+        track_missed = self._retain_displaced_drafts or (
+            policy is not None and owner is not None and
+            (len(self.active_requests) > owner.max_num_requests
+             or owner.has_decode_turns))
+        if not (output.kv_blocked_ids or previous or forced):
+            if not track_missed:
+                return paused
+            # A policy snapshot can outlive a cancelled request. Only pauses
+            # still resident can account for a missing generation this pass.
+            missing = len(self.active_requests) - len(
+                output.generation_requests)
+            if missing == len(paused) and (not paused or sum(
+                    r.py_request_id in paused
+                    for r in self.active_requests) == missing):
+                return paused
+        scheduled = {req.py_request_id for req in output.generation_requests}
+        released = {
+            req.py_request_id
+            for group in (output.paused_requests,
+                          output.recompute_paused_requests,
+                          output.failed_requests)
+            for req in group
+        }
+        retained = set(paused) - released
+        displaced = len(scheduled & forced)
+        owners = {}
+        for req in self.active_requests:
+            rid = req.py_request_id
+            blocked = rid in output.kv_blocked_ids or rid in previous
+            if not (blocked or displaced or track_missed):
+                continue
+            if (rid in released or rid in excluded_ids
+                    or rid in self.canceled_req_ids
+                    or req.py_request_termination_requested or req.state
+                    not in (LlmRequestState.GENERATION_IN_PROGRESS,
+                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)):
+                continue
+            if blocked:
+                # ADP can veto a scheduled retry. Only forward or loss of
+                # ownership ends protection, even if a later pass skips it.
+                token = request_lifetime(req)
+                if rid in output.kv_blocked_ids or previous.get(rid) is token:
+                    owners[rid] = token
+            if rid in scheduled or rid in retained:
+                continue
+            if rid in owners:
+                retained.add(rid)
+                continue
+            if (req.state != LlmRequestState.GENERATION_IN_PROGRESS
+                    or rid in self.inflight_req_ids):
+                continue
+            if displaced and policy is not None and req.py_batch_idx is not None:
+                # Preserve the draft even when the displaced decode cannot
+                # take a policy pause. Harvest its sample without a new forward.
+                req.py_batch_idx = None
+                policy.record_displaced(req)
+                retained.add(rid)
+                displaced -= 1
+            elif track_missed:
+                retained.add(rid)
+        self._kv_blocked_drafts = owners
+        return frozenset(retained)
+
     @nvtx_range("_schedule")
     @record_workflow_scope("trtllm::schedule")
     def _schedule(self):
@@ -14307,10 +14517,14 @@ class PyExecutor:
             # Filtered requests can still pin an adapter in the previous batch
             # or until a queued terminal response is flushed. Keep LoRA admission
             # closed until normal cleanup; non-PEFT work can still progress.
-            scheduling_requests = [
-                request for request in scheduling_requests
-                if request.lora_task_id is None
-            ]
+            scheduler = self._find_kv_cache_v2_scheduler()
+            if scheduler is not None:
+                scheduling_requests = scheduler.filter_lora_cleanup(
+                    scheduling_requests, set(self.canceled_req_ids))
+            else:
+                scheduling_requests = [
+                    r for r in scheduling_requests if r.lora_task_id is None
+                ]
         batcher = self.ctx_decoder_batcher
         prefill_sync = self.adp_prefill_sync
         adp_cadence_active = False
@@ -14455,33 +14669,14 @@ class PyExecutor:
         scheduled_requests.scheduled_mm_encoder_items = (
             scheduler_output.scheduled_mm_encoder_items)
         scheduled_requests.recompute_paused_requests = scheduler_output.recompute_paused_requests
-        if getattr(self, "_gen_preemption", None) is not None:
-            retained_ids = set(self._gen_preemption.paused_ids)
-            scheduled_ids = {
-                req.py_request_id
-                for req in scheduled_requests.generation_requests
-            }
-            evicted_ids = {
-                req.py_request_id
-                for req in (scheduled_requests.paused_requests +
-                            scheduled_requests.recompute_paused_requests)
-            }
-            num_displaced = len(scheduled_ids
-                                & self._gen_preemption.forced_resumed_ids)
-            for req in self.active_requests:
-                if (num_displaced > 0
-                        and req.state == LlmRequestState.GENERATION_IN_PROGRESS
-                        and req.py_batch_idx is not None
-                        and req.py_request_id not in scheduled_ids
-                        and req.py_request_id not in retained_ids
-                        and req.py_request_id not in evicted_ids):
-                    # Forced resumes may displace another live decode request.
-                    # Its previous sample is harvested without a new forward.
-                    req.py_batch_idx = None
-                    self._gen_preemption.record_displaced(req)
-                    retained_ids.add(req.py_request_id)
-                    num_displaced -= 1
-            scheduled_requests.paused_in_place_ids = frozenset(retained_ids)
+        scheduled_requests.context_prefetch_candidates = (
+            scheduler_output.context_prefetch_candidates)
+        if (scheduler_output.kv_blocked_ids
+                or getattr(self, "_kv_blocked_drafts", None)
+                or getattr(self, "_retain_displaced_drafts", False)
+                or getattr(self, "_gen_preemption", None) is not None):
+            scheduled_requests.paused_in_place_ids = self._retained_decode_ids(
+                scheduler_output, excluded_model_ids)
         scheduled_requests.failed_requests = scheduler_output.failed_requests
 
         self._maybe_record_hang_diagnostic_phase("scheduled",
@@ -15975,6 +16170,149 @@ class PyExecutor:
             new_tensors_device: Optional[SampleStateTensors] = None,
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
+        notify = getattr(self, "_note_decode_forward", None)
+        if notify is not None and scheduled_requests.generation_requests:
+            notify(scheduled_requests.generation_requests)
+        # A scheduled retry can still be vetoed by an ADP peer. Only a
+        # request entering the forward can stop relying on its saved slot.
+        if getattr(self, "_kv_blocked_drafts", None):
+            for req in scheduled_requests.generation_requests:
+                self._kv_blocked_drafts.pop(req.py_request_id, None)
+        helper = self._kv_host_helper
+        if helper is None:
+            return self._forward_step_impl(scheduled_requests,
+                                           new_tensors_device,
+                                           microbatch_id=microbatch_id)
+        # Decode replays existing graphs. It does not enable graph capture,
+        # so an outstanding prefetch can finish alongside it.
+        generation = bool(scheduled_requests.generation_requests)
+        may_capture = self.is_warmup or self._uses_torch_compile
+        try:
+            helper.begin_forward(may_capture, generation=generation)
+            if not (may_capture or generation):
+                self.kv_cache_manager.offer_context_prefetch(
+                    self._context_prefetch_candidates(scheduled_requests))
+            return self._forward_step_impl(scheduled_requests,
+                                           new_tensors_device,
+                                           microbatch_id=microbatch_id)
+        finally:
+            helper.end_forward()
+
+    def _build_v2_reuse_clear_callback(
+        self,
+        clear_routes: Optional[Callable[[],
+                                        None]]) -> Optional[Callable[[], None]]:
+        """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
+        v2_scheduler = self._find_kv_cache_v2_scheduler()
+        clear_records = (v2_scheduler.clear_demote_prompt_records
+                         if v2_scheduler is not None
+                         and v2_scheduler.caches_prefill_estimates else None)
+        if clear_records is None:
+            return clear_routes
+        if clear_routes is None:
+            return clear_records
+
+        def _on_cleared() -> None:
+            clear_records()
+            clear_routes()
+
+        return _on_cleared
+
+    def _context_prefetch_candidates(
+            self,
+            scheduled_requests: ScheduledRequests) -> Iterator[LlmRequest]:
+        """Waiting first context chunks outside this batch: the ones the scheduler picked
+        (scheduler_config.context_prefetch_hold), else all of them in arrival order."""
+        scheduled = {
+            req.py_request_id
+            for req in scheduled_requests.context_requests
+        }
+        context_init = LlmRequestState.CONTEXT_INIT
+        picked = scheduled_requests.context_prefetch_candidates
+        requests = self.active_requests if picked is None else picked
+        for req in requests:
+            if (req.state == context_init and req.is_first_context_chunk
+                    and not req.is_dummy_request
+                    and req.py_request_id not in scheduled):
+                yield req
+
+    @contextmanager
+    def _kv_host_helper_scope(self) -> Iterator[Optional[KvHostHelper]]:
+        """Keep deferred closes and background KV work inside the overlap loop.
+
+        Stops the helper here only on a normal exit. On an exception,
+        ``_release_execution_resources`` stops the helper so
+        ``_event_loop_wrapper`` arms the crash-kill watchdog first and keeps
+        the loop error.
+        """
+        if self._defer_generation_only_release:
+            config = getattr(self, "_execution_config", None)
+            self.kv_cache_manager.enable_deferred_close(
+                True,
+                context_only=(config.defer_context_only_release
+                              if config is not None else False),
+                generation_only=(config.defer_generation_only_release
+                                 if config is not None else True))
+        yield self._start_kv_host_helper()
+        self._stop_kv_host_helper()
+
+    def _stop_kv_host_helper(self) -> None:
+        try:
+            if self._is_kv_manager_v2:
+                stop_host_helper = getattr(self.kv_cache_manager,
+                                           "stop_host_helper", None)
+                if stop_host_helper is not None:
+                    stop_host_helper()
+        finally:
+            self._kv_host_helper = None
+            if self._defer_generation_only_release:
+                self.kv_cache_manager.enable_deferred_close(False)
+
+    def _start_kv_host_helper(self) -> Optional[KvHostHelper]:
+        """Start the KV cache manager's host helper for the overlap loop, or None."""
+        if not self._is_kv_manager_v2:
+            return None
+        config = getattr(self, "_execution_config", None)
+        if config is None:
+            self._kv_host_helper = None
+            return None
+        releases = (config.deferred_release_thread
+                    and self._defer_generation_only_release)
+        # torch.compile forwards never open a prefetch window (may_capture=True),
+        # so keep effective prefetch capacity at 0 while preserving deferred releases.
+        prefetch_blocks = config.context_prefetch_blocks
+        if prefetch_blocks and self._uses_torch_compile:
+            logger.warning(
+                "torch.compile disables context_prefetch_blocks and context_prefetch_hold"
+            )
+            prefetch_blocks = 0
+        if not (releases or prefetch_blocks):
+            self._kv_host_helper = None
+            return None
+        mapping = self.dist.mapping
+        if mapping.has_cp() or (mapping.has_tp()
+                                and mapping.tp_group_shares_requests):
+            # Ranks that schedule the same requests in lock step need the same
+            # free pages and reuse matches at every pass. The helper's timing
+            # differs between ranks, so their schedules could diverge.
+            logger.warning(
+                "kv_cache_config.deferred_release_thread and "
+                "context_prefetch_blocks and context_prefetch_hold are ignored on ranks that schedule "
+                "in lock step (tensor parallelism without attention DP, "
+                "context parallelism)")
+            self._kv_host_helper = None
+            return None
+        helper = self.kv_cache_manager.enable_host_helper(
+            self.device_id, releases=releases, prefetch_blocks=prefetch_blocks)
+        self._kv_host_helper = helper
+        return helper
+
+    def _forward_step_impl(
+            self,
+            scheduled_requests: ScheduledRequests,
+            new_tensors_device: Optional[SampleStateTensors] = None,
+            *,
+            microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
         track_gate_widths = (
             getattr(self, "speculation_gate", None) is not None
@@ -16892,8 +17230,19 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        scheduler = (self._find_kv_cache_v2_scheduler() if not for_recompute
+                     and request.py_request_termination_requested
+                     and request.is_generation_only_request
+                     and not request.is_dummy_request else None)
+        track_release = (scheduler is not None
+                         and scheduler.tracks_generation_releases
+                         and request.py_request_id
+                         in self.kv_cache_manager.kv_cache_map)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
+        if (track_release and scheduler is not None and request.py_request_id
+                not in self.kv_cache_manager.kv_cache_map):
+            scheduler.note_generation_release()
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 if request.is_context_only_request:
@@ -16908,6 +17257,8 @@ class PyExecutor:
                         source_kv_request_owned=False,
                     )
         self._prefetched_request_ids.discard(request.py_request_id)
+        if getattr(self, "_kv_blocked_drafts", None):
+            self._kv_blocked_drafts.pop(request.py_request_id, None)
         self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
             release = getattr(getattr(engine, "model", None),
@@ -17955,8 +18306,7 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
-                is_cancelled = self.disagg.request_cancellation(request,
-                                                                failed=True)
+                is_cancelled = self.disagg.cancel_timed_out_transfer(request)
                 if is_cancelled:
                     # _handle_errors enters response collectives under ADP.
                     # Defer it until the rank-uniform vote below.
@@ -18314,22 +18664,48 @@ class PyExecutor:
         scheduled_requests.added_inflight_req_ids = []
 
     def reset_prefix_cache(self):
-        # Invalidate routes after the native V2 clear returns, even when a
-        # later reset step fails. A precondition rejection keeps them intact.
+        # Invalidate routes and scheduler prompt records after the native V2
+        # clear returns, even when a later reset step fails. A precondition
+        # rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),
                                 "route_capture", None)
-        clear_routes_in_manager = (route_capture is not None and isinstance(
-            self.kv_cache_manager, KVCacheManagerV2))
-        if clear_routes_in_manager:
-            open_ids = list(getattr(self.kv_cache_manager, "kv_cache_map", ()))
-            self.kv_cache_manager.reset_reuse_state(
-                on_cleared=lambda: route_capture.clear_shared(open_request_ids=
-                                                              open_ids))
+        manager = self.kv_cache_manager
+        if isinstance(manager, KVCacheManagerV2):
+            clear_routes = None
+            if route_capture is not None:
+                open_ids = list(getattr(manager, "kv_cache_map", ()))
+                clear_routes = partial(route_capture.clear_shared,
+                                       open_request_ids=open_ids)
+            invalidate = self._build_v2_reuse_clear_callback(clear_routes)
+            target_cleared = False
+
+            def on_cleared() -> None:
+                nonlocal target_cleared
+                target_cleared = True
+                if invalidate is not None:
+                    invalidate()
+
+            try:
+                manager.reset_reuse_state(on_cleared=on_cleared)
+            except Exception as target_error:
+                # A late helper or event error does not undo the native clear.
+                if target_cleared and self.enable_joint_kv_cache_reuse:
+                    from tensorrt_llm.runtime.kv_cache_manager_v2 import \
+                        CorruptedError
+
+                    try:
+                        self.draft_kv_cache_manager.reset_reuse_state()
+                    except CorruptedError:
+                        raise
+                    except Exception as draft_error:
+                        raise target_error from draft_error
+                raise
+            route_capture = None
         else:
-            self.kv_cache_manager.reset_reuse_state()
+            manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.reset_reuse_state()
-        if route_capture is not None and not clear_routes_in_manager:
+        if route_capture is not None:
             route_capture.clear_shared()
 
     def invalidate_v1_prefix_cache_for_sleep(

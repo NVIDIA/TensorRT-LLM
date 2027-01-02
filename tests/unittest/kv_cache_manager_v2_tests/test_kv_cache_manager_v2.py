@@ -74,6 +74,7 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -140,6 +141,7 @@ else:
         RemoteMemError,  # noqa: F401 - for test_remote_level
         RemoteTransferConfig,  # noqa: F401 - for test_remote_level
         RemoteTransport,  # noqa: F401 - for test_remote_level
+        ResourceBusyError,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -8435,9 +8437,19 @@ class TestNoBatching(_NoBatchingWorkload):
         self.prepare(2 << 20, 2 << 20, 0, 1, None, 0, tokens_per_block=4)
         if release_cache:
             cache = self.manager.create_kv_cache()
+            tokens = list(range(12))
+            if target == GPU_LEVEL:
+                with TemporaryCudaStream([]) as stream:
+                    self.assertTrue(cache.resume(cast(CudaStream, stream.handle)))
+                    self.assertTrue(cache.resize(len(tokens)))
+                    cache.commit(tokens)
+                    cache.stop_committing()
             cache.close()
             del cache
             gc.collect()
+            if target == GPU_LEVEL:
+                self.assertTrue(self.manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
+                self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), len(tokens))
 
         # Each call releases its temporary cache, so the next call must also
         # work without a persistent cache keeping the manager's owner alive.
@@ -12311,7 +12323,11 @@ class TestInitRatioConfig(unittest.TestCase):
                 KVCacheDesc(capacity=0, history_length=0),
             ]
         )
-        slots = _introspection.compute_slots_for_batch(manager, batch, self.TOKENS_PER_BLOCK, None)
+        slots = manager.compute_slots_for_batch(batch)
+        self.assertEqual(
+            slots,
+            _introspection.compute_slots_for_batch(manager, batch, self.TOKENS_PER_BLOCK, None),
+        )
         self.assertEqual(slots[ssm_pg], 2)
         self.assertEqual(slots[attn_pg], 2)
         manager.shutdown()

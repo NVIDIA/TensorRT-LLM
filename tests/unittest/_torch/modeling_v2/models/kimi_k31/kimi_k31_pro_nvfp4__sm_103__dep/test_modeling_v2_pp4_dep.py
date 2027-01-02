@@ -1030,6 +1030,8 @@ def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failu
         _ctx_starvation_iterations = None
         _prefix_wait_planner = None
         _DEADLOCK_STALL_ITERS = 4
+        _retry_after_prefetch = False
+        _gen_init_paused = False
         has_cp_helix = False
         enable_recompute_pause = False
         _lost_kv_requests = ()

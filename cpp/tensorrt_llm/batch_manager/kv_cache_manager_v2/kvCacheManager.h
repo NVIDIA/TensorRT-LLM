@@ -222,7 +222,8 @@ public:
     void refreshRetention();
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
-    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
+    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest,
+        std::optional<LocalityDomainId> localityDomainId = std::nullopt, BackgroundPrefetch* background = nullptr);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
@@ -422,6 +423,11 @@ public:
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------
+
+    //! GPU slots per pool group for this batch without scratch reuse. Reads only the fixed
+    //! layout, so concurrent cache operations are safe. Keep the manager alive and batch
+    //! unchanged throughout the call. The returned counts do not reserve any slots.
+    TypedVec<PoolGroupIndex, SlotCount> computeSlotsForBatch(BatchDesc const& batch) const;
 
     // Independent per-pool values sampled together under the shared API lock.
     TypedVec<PoolGroupIndex, StorageStatistics> getStorageStatistics(CacheLevel cacheLevel = kHotLevel) const;

@@ -220,7 +220,8 @@ class MockBenchmarkExecutor:
     _allgather_model_parallel_status = PyExecutor._allgather_model_parallel_status
     _get_request_admission_capacity = PyExecutor._get_request_admission_capacity
     _benchmark_stage_fetched = PyExecutor._benchmark_stage_fetched
-    _check_benchmark_schedule_request = PyExecutor._check_benchmark_schedule_request
+    _check_enqueue_request = PyExecutor._check_enqueue_request
+    _csa2_remote_tail = False
     _maybe_advance_benchmark_stage = PyExecutor._maybe_advance_benchmark_stage
     _log_benchmark_stage = PyExecutor._log_benchmark_stage
     _configure_benchmark_req_queues_size = PyExecutor._configure_benchmark_req_queues_size

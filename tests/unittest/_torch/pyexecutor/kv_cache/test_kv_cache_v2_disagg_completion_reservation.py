@@ -26,6 +26,7 @@ Tests that build a manager without `__init__` assign both reservation dicts when
 assign either, so each test owns its reservation state.
 """
 
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -720,6 +721,23 @@ def test_helix_padding_step_is_sized_in_ledger_blocks() -> None:
         SimpleNamespace(py_request_id=99), kv_cache, is_gen=True
     )
     assert manager._completion_dummy_limits == {99: 1}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "defer_ctx, released, admitted", [(False, 1, False), (True, 1, True), (True, 0, False)]
+)
+def test_context_reservation_reclaims_only_with_context_deferral(defer_ctx, released, admitted):
+    manager = _context_reservation_manager(available=3)
+    manager.enable_deferred_close(True, context_only=defer_ctx)
+    pool = manager._get_storage_statistics.return_value[0]
+    cache = Mock()
+    cache.close.side_effect = lambda: setattr(pool, "available", pool.available + released)
+    manager._deferred_closes = deque([cache])
+
+    assert manager.reserve_context_completion(_first_chunk()) is admitted
+    assert manager._completion_waiter == (None if admitted else 7)
+    assert cache.close.call_count == int(defer_ctx)
 
 
 @pytest.mark.cpu_only

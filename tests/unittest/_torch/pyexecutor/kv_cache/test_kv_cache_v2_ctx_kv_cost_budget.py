@@ -596,7 +596,8 @@ def test_custom_context_chunk_cost_policy_protocol() -> None:
     ]
 
 
-def test_oop_retry_gate_reattempts_at_recorded_position_after_rewind() -> None:
+@pytest.mark.parametrize("fit_limit", [6000, 0])
+def test_oop_retry_gate_reattempts_at_recorded_position_after_rewind(fit_limit: int) -> None:
     """_oop_gate_check prices a rewound first chunk at the position of its failed attempt."""
     prepare_calls: list[int] = []
 
@@ -613,7 +614,7 @@ def test_oop_retry_gate_reattempts_at_recorded_position_after_rewind() -> None:
     )
     orig_resize = mgr.resize_context.side_effect
     mgr.resize_context.side_effect = lambda req, n: (
-        False if (req.py_request_id == 7 and n > 6000) else orig_resize(req, n)
+        False if (req.py_request_id == 7 and n > fit_limit) else orig_resize(req, n)
     )
     mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
 
@@ -629,8 +630,9 @@ def test_oop_retry_gate_reattempts_at_recorded_position_after_rewind() -> None:
     assert ids(out1.context_requests) == []
     assert req7.context_current_position == 0
     assert 7 not in mgr.kv_cache_map
-    assert sched._oop_gate_fail[7][1] == 7589
-    assert sched._oop_gate_fail[7][3] == 450_000
+    failure = sched._oop_gate_fail[req7.py_scheduler_lifetime]
+    assert failure[2][0] == 7584  # Aligned grow.
+    assert failure[3] == (450_000, 7589)  # Price before rewind and alignment.
     assert prepare_calls == [7]
 
     # Pass 2: id 7 first again -> gate prices at recorded C=450k (cap 7589 >= 7589) -> replays SKIP.
@@ -639,9 +641,15 @@ def test_oop_retry_gate_reattempts_at_recorded_position_after_rewind() -> None:
     assert prepare_calls == [7]
 
     # Pass 3: a deeper request commits first -> cost_cap at recorded C=450k drops below 7589 even
-    # though req7.context_current_position is 0 -> gate re-attempts and schedules 5088 tokens.
+    # though req7.context_current_position is 0. Retry the smaller 5088-token chunk.
     req8 = _make_ctx_req(8, c_cur=600_000, remaining=2048)
     out3 = sched.schedule_request([req8, req7], set())
-    assert ids(out3.context_requests) == [8, 7]
-    assert req7.context_chunk_size == 5088
     assert prepare_calls == [7, 8, 7]
+    if fit_limit:
+        assert ids(out3.context_requests) == [8, 7]
+        assert req7.context_chunk_size == 5088
+    else:
+        assert ids(out3.context_requests) == [8]
+        # A larger cost allowance cannot fit a grow that just failed.
+        assert not sched.schedule_request([req7], set()).context_requests
+        assert prepare_calls == [7, 8, 7]

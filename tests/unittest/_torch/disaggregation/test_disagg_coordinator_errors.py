@@ -26,6 +26,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfi
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 
@@ -365,8 +366,10 @@ def test_single_rank_poison_needs_no_collective(inflight_cancel) -> None:
 
 def _executor_with_real_error_path(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    csa2_dist=None,
 ) -> tuple[PyExecutor, DisaggTransferCoordinator, FakeKvCacheTransceiver]:
-    """Bare single-rank executor whose ``_handle_errors`` and
+    """Bare executor whose ``_handle_errors`` and
     ``_terminate_request`` run for real behind the production adapters, over
     a coordinator on the contract fake transceiver.
 
@@ -385,7 +388,7 @@ def _executor_with_real_error_path(
     executor.is_shutdown = False
     executor.enable_attention_dp = False
     executor.gather_all_responses = False
-    executor.dist = SimpleNamespace(
+    executor.dist = csa2_dist or SimpleNamespace(
         rank=0, world_size=1, tp_size=1, pp_size=1, mapping=SimpleNamespace(tp_group=[0])
     )
     executor._response_channel = ResponseChannel()
@@ -403,7 +406,7 @@ def _executor_with_real_error_path(
     executor.disable_overlap_scheduler = True
     executor.stream_interval = 1
     executor.force_terminate_ctx_for_partial_reuse = False
-    transceiver = FakeKvCacheTransceiver()
+    transceiver = FakeKvCacheTransceiver(consumes_transfer_buffer=csa2_dist is None)
     executor.kv_cache_transceiver = transceiver
     kv_cache_manager = Mock(
         spec=["store_blocks_for_reuse", "unpin_blocks_by_id", "is_preemption_pending"]
@@ -421,6 +424,9 @@ def _executor_with_real_error_path(
         effects=PyExecutorEffects(executor),
         registry=PyExecutorRequestRegistry(executor),
         enable_attention_dp=False,
+        is_kv_manager_v2=csa2_dist is not None,
+        check_csa2_schedule=csa2_dist is not None,
+        enable_transfer_metrics=csa2_dist is not None,
     )
     executor._disagg_coordinator = coordinator
     return executor, coordinator, transceiver
@@ -675,6 +681,163 @@ def test_idle_legacy_gen_timeout_retries_then_frees_once_without_a_model_batch(m
         2 not in executor._response_channel.responses
         and 3 not in executor._response_channel.responses
     )
+
+
+def test_csa2_timeout_keeps_kv_until_both_receivers_drain(monkeypatch, clock):
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = [_executor_with_real_error_path(monkeypatch, csa2_dist=group.rank(i)) for i in range(2)]
+    requests = [_receiving_gen(7) for _ in ranks]
+    for (executor, _, transceiver), request in zip(ranks, requests):
+        executor.dist.mapping = SimpleNamespace(tp_group=[0, 1])
+        executor._is_kv_manager_v2 = True
+        executor.kv_cache_manager.has_pending_preemption = Mock(return_value=False)
+        executor.active_requests.append(request)
+        transceiver.kv_transfer_timeout_ms = 1000
+        transceiver.request_and_receive_async(request)
+        request.py_kv_transfer_start_time = clock["t"]
+    clock["t"] += 2
+    requests[1].py_kv_transfer_start_time = clock["t"]
+
+    # The response pass observes the first timeout. The other rank still has a writer.
+    ranks[0][1].check_transfer_timeouts()
+    assert ranks[0][0]._handle_responses() == []
+    peer = ranks[1][2]
+    cancel = peer.cancel_request
+    peer.cancel_request = Mock(return_value=False)
+
+    def poll(rank):
+        coordinator = ranks[rank][1]
+        coordinator.poll_gen_transfers()
+        coordinator.align_gen_admission_across_cp([], forward_batch=ScheduledRequests())
+        coordinator.poll_progress_when_idle(batch_is_empty=True)
+
+    group.run(poll)
+    assert requests[1].py_kv_transfer_timed_out
+    group.run(poll)  # The peer cannot release its pages yet.
+    for (executor, _, _), request in zip(ranks, requests):
+        assert executor.active_requests == [request]
+        executor.resource_manager.free_resources.assert_not_called()
+        assert executor._response_channel.responses == {}
+
+    peer.cancel_request.side_effect = cancel
+    group.run(poll)  # Idle retry pacing.
+    group.run(poll)  # Both ranks can now retire the receive.
+    group.run(poll)  # No duplicate response on the next idle pass.
+    for (executor, coordinator, transceiver), request in zip(ranks, requests):
+        assert coordinator.transfer_outcomes == (0, 0, 1)
+        assert executor.active_requests == []
+        executor.resource_manager.free_resources.assert_called_once_with(request)
+        assert transceiver.call_log.count("cancel_request:7") == 1
+    (response,) = ranks[0][0]._response_channel.responses[7]
+    assert response.error_msg == "Request 7 timed out"
+    assert ranks[1][0]._response_channel.responses == {}
+
+
+@pytest.mark.parametrize("disagg_id", [0, None])
+def test_csa2_sampling_admits_one_owner_per_wire(monkeypatch, disagg_id):
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = [_executor_with_real_error_path(monkeypatch, csa2_dist=group.rank(i)) for i in range(2)]
+
+    def admit(rank):
+        executor, coordinator, _ = ranks[rank]
+        executor._revert_ctx_alloc = Mock()
+        parent, child = (
+            TransferRequest(
+                i, is_context_only_request=False, state=LlmRequestState.DISAGG_GENERATION_INIT
+            )
+            for i in (7, 8)
+        )
+        parent.py_disaggregated_params = child.py_disaggregated_params = SimpleNamespace(
+            disagg_request_id=disagg_id, ctx_request_id=42
+        )
+        child.is_child, child.parent_request_id = True, 7
+        parent.child_requests = [child]
+
+        def vote(requests):
+            return coordinator.align_gen_admission_across_cp(
+                requests, forward_batch=ScheduledRequests()
+            )
+
+        # Different proposal order and local readiness must not select different writers.
+        assert vote([child, parent] if rank else [parent, child]) == [parent]
+        executor._revert_ctx_alloc.assert_called_once_with([child])
+        if rank == 0:
+            coordinator._started_gen_receives[7] = parent
+        assert vote([child]) == []
+        # An idle step can leave an activated tail in the tracking table.
+        parent.state = LlmRequestState.CONTEXT_INIT
+        assert vote([child]) == [child]
+
+    group.run(admit)
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "error", "complete"])
+def test_csa2_timeout_stops_sampling_siblings_but_waits_for_their_fences(
+    monkeypatch, clock, outcome
+):
+    from tensorrt_llm._torch.pyexecutor.llm_request import SequenceGroupState
+
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = [_executor_with_real_error_path(monkeypatch, csa2_dist=group.rank(i)) for i in range(2)]
+    ready = Mock()
+    ready.query.return_value = False
+    for rank, (executor, coordinator, transceiver) in enumerate(ranks):
+        executor.dist.mapping = SimpleNamespace(tp_group=[0, 1])
+        parent, child = _receiving_gen(7), _receiving_gen(8)
+        parent.py_sequence_group = child.py_sequence_group = SequenceGroupState(size=2)
+        parent.py_disaggregated_params = child.py_disaggregated_params = SimpleNamespace(
+            disagg_request_id=0
+        )
+        child.is_child, child.parent_request_id = True, 7
+        parent.child_requests = [child]
+        executor.active_requests.extend([parent, child])
+        transceiver.kv_transfer_timeout_ms = 1000
+        transceiver.request_and_receive_async(parent)
+        if rank == 0:
+            child.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            coordinator._defer_unready_gen_receives = True
+            coordinator._unpublished_gen_receives[8] = (child, ready)
+        else:
+            # The transport already owns this wire and skipped the duplicate.
+            child.state = LlmRequestState.DISAGG_GENERATION_INIT
+            child.is_disagg_generation_transmission_in_progress = False
+            child.is_disagg_generation_init_state = True
+
+    ranks[0][0].active_requests[0].py_kv_transfer_start_time = clock["t"] - 2
+    ranks[0][1].check_transfer_timeouts()
+    assert ranks[0][0].active_requests[1].py_kv_transfer_timed_out
+
+    def poll(rank):
+        coordinator = ranks[rank][1]
+        coordinator.poll_gen_transfers()
+        coordinator.align_gen_admission_across_cp([], forward_batch=ScheduledRequests())
+
+    if outcome == "cancel":
+        # The writer outlives the first cancel.
+        for _, _, transceiver in ranks:
+            transceiver.cancel_request = Mock(return_value=False)
+        group.run(poll)
+    for executor, _, transceiver in ranks:
+        parent = executor.active_requests[0]
+        # The transport poll shares the timeout with its terminal outcome.
+        parent.py_kv_transfer_timed_out = True
+        transceiver.finish_recv(parent, outcome)
+        if outcome == "cancel":
+            transceiver.cancel_request.return_value = True
+    group.run(poll)
+    for executor, _, _ in ranks:
+        assert not executor.active_requests[0].is_disagg_generation_transmission_complete
+        assert executor.active_requests[1].py_kv_transfer_timed_out
+        executor.resource_manager.free_resources.assert_not_called()
+    ready.query.return_value = True
+    group.run(poll)
+    group.run(poll)
+    for executor, coordinator, transceiver in ranks:
+        assert "request_and_receive_async:8" not in transceiver.call_log
+        assert executor.active_requests == []
+        assert executor.resource_manager.free_resources.call_count == 2
+        assert coordinator.transfer_outcomes == (0, 0, 1)
+    assert len(ranks[0][0]._response_channel.responses[7]) == 1
 
 
 def test_idle_legacy_gen_timeout_defers_adp_failure_to_existing_error_vote(monkeypatch):

@@ -1878,6 +1878,22 @@ def _create_py_executor(
             capacity_scheduler_policy,
             use_kv_cache_manager_v2=v2_selection)
 
+        # The sizing executor has no connector. Its serving rebind can
+        # fail either before binding or after taking over shutdown.
+        py_executor = None
+
+        @startup_cleanup.callback
+        def close_unbound_connector() -> None:
+            if py_executor is not None and py_executor.kv_connector_manager is kv_connector_manager:
+                return
+            try:
+                if kv_connector_manager.shutdown() is False:
+                    logger.error(
+                        "KV connector failed to drain during startup cleanup")
+            except Exception as error:
+                # Keep the startup failure as the caller's exception.
+                logger.error(f"KV connector startup cleanup failed: {error}")
+
         if uses_connector(kv_connector_config, "mooncake-store"):
             # Imported here because `registry.py` leaves a connector package to
             # the importlib call above, off every other deployment's path.

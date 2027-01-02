@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Disaggregated Serving
@@ -659,6 +659,18 @@ and speculative decoding on the context worker are unsupported. Saved weight
 memory is available to KV cache or larger batches/token budgets, subject to the
 remaining runtime memory requirements.
 
+Each CSA2 remote-tail handoff supports one sampled candidate (`n=1`, `best_of=1`).
+For more samples, start independent context and generation pairs with distinct
+`disagg_request_id` values. Direct clients should check both requests before
+submitting either one. If the generation worker rejects a request, the client
+must cancel any context request it started separately.
+
+When attaching to a running IPC worker or reusing a worker pool without an
+explicit override, keep `TRTLLM_DISAGG_BENCHMARK_GEN_ONLY` consistent between
+the frontend and workers. These connections do not report the worker's mode.
+A mismatch can cause batch validation to reject a local request or submit a
+context request before a later generation request fails.
+
 Remote-tail handoffs disable HTTP retries on the generation hop in context-first
 serving, and on both hops in generation-first serving. Retrying one side cannot
 safely replay or cancel the paired transfer. Context-first context requests and
@@ -772,6 +784,67 @@ configurations are rejected at startup. It affects only generation-only
 requests, so it has no effect on context servers or aggregated serving (startup
 logs a warning when the server has no cache transceiver).
 
+### Overlapping context cache work with inference
+
+On a context server, `kv_cache_config.defer_context_only_release: true`
+allows the executor to delay closing the cache after the last transfer or
+connector releases its claim. This applies to successful sends, cancellations,
+transfer errors and timeouts. Admission rollbacks and preemptions still
+close the cache immediately.
+
+Pending closes can overlap the next forward. If a first context chunk lacks
+capacity, the manager drains pending closes. If any close completes, it
+checks capacity once more before deferring the request. The executor also
+drains pending closes when idle and during teardown. The same V2, overlap
+and pipeline requirements as for generation releases apply.
+
+With either release option, set `kv_cache_config.deferred_release_thread: true`
+to move closes into GPU wait periods and eager context forwards. A KV cache
+lender keeps closes on the executor. Workers that schedule in lockstep
+(context parallelism or tensor parallelism without attention DP) keep both
+releases and prefetch on the executor's normal path.
+
+For repeated prefixes with a host or disk tier, `kv_cache_config.context_prefetch_blocks`
+bounds the number of unclaimed blocks the worker can restore ahead of time.
+It needs V2, block reuse, overlap and eager context forwards. A prefix whose
+whole charge exceeds the remaining budget is skipped. Each waiting request
+gets at most one speculative lookup before admission. If the GPU tier is
+full and no pages move, the budget returns to other requests. The original
+request can still restore its prefix on demand. Prefetch uses free GPU slots
+only. A warm pool can have many evictable prefixes and no free slots. A local
+migration that cannot fit the batch skips it. When physical pages do not map
+one-to-one to logical blocks, a partial restore retains the full reservation
+until the request claims the cache or leaves the queue. Check how many
+restored blocks are used before increasing the budget.
+
+Published GPU pages remain evictable. A staged remote read temporarily pins
+its source slots and can delay reclamation. Each offer stages at most one
+slice from one pool group. Demand can read the same pages before publication,
+in which case the speculative batch may be discarded. An in-flight prefetch
+can also delay queued releases on the shared worker. Under pressure the
+executor drains releases inline and may retry allocation on the next pass.
+
+For remote tiers that need host staging, background GPU prefetch reads only
+from a final tier with `keep_copy_after_restore` disabled. Intermediate pages
+can migrate during a read, and a retained copy must be immediately available
+to demand. The worker warns once and restores these pages on demand.
+Copy retention and directly mapped transfers are unaffected. Retry a strict
+pool shrink after an active read finishes if the group can spill into the
+pinned remote pool.
+
+Both scheduler options below require FCFS order, chunked prefill, and a positive
+`scheduler_config.context_demote_uncached_tokens`. If unset, the scheduler reads
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` (default `0`). An explicit `0` disables
+demotion and both options even when the environment variable is positive.
+
+* `scheduler_config.context_prefetch_hold` selects waiting prompts likely to run
+  on the next pass. It requires an active `context_prefetch_blocks` budget.
+  The periodic candidate log distinguishes token and slot limits from block budget misses.
+* `scheduler_config.context_demote_no_walk` lets a context worker estimate a short
+  continuation from earlier prompts in the same conversation. Set TP, CP, and PP
+  sizes to 1 and disable attention DP. Prompt buffers retain at most 256 MiB per rank.
+  The estimate affects the scheduling order. Admission still checks the reusable prefix.
+
 ### Bounding the graceful stop of a server
 
 A server can still have request handlers running when it is told to stop, for
@@ -792,7 +865,14 @@ serve_graceful_shutdown_timeout_s: 30
 
 ### Generation server options
 
-Two prototype options of a generation server's configuration:
+On GPU-only V2 generation workers that schedule in lockstep without a completion
+reservation, a failed decode allocation limits which requests can run behind it.
+Later decodes can still use their current KV blocks. A request that needs more
+blocks or a wider beam may have to wait even if it fits on the local GPU.
+If no request frees pages, stall recovery can fail a request. Allow headroom
+for beam expansion or reduce concurrency.
+
+Generation servers support these prototype options.
 
 * `scheduler_config.max_gen_init_admissions_per_pass` bounds how many
   disaggregated generation requests a rank admits, allocating their KV cache, per
@@ -800,6 +880,9 @@ Two prototype options of a generation server's configuration:
   in later passes, in order. A bound trades the start latency of a burst of
   requests for shorter passes, which every attention-DP rank waits for. Unset,
   the default, admits all that fit; KV cache manager V1 ignores it with a warning.
+* With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
+  Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
+  Consecutive releases skip at most one admission pass in a row. The admission limit does not cap releases.
 * `gen_prompt_tail_tokens: N` (at least 256) sends a context-first
   generation-only request to the generation workers with only its last `N`
   prompt ids and the number of ids left out, since its KV cache comes from the
@@ -963,6 +1046,23 @@ A. Currently, only decoder-only models are supported. Also the KV cache at each 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 
 A. Yes, but it's not recommended. TRT-LLM does not implement optimal scheduling for the case where the instance handles mixed context-only requests and generation-only requests. It's better to run context-only requests and generation-only requests on sets of servers.
+
+For CSA2 remote-tail replay on a mixed worker, admission checks the KV pages
+needed for the current step. It does not reserve space for every decoder's
+maximum output length. With PP1 and attention DP off, the worker fails
+before dispatch if differences in free KV pages make TP ranks select
+different forward batches.
+
+A mixed worker can delay a receive until a source finishes its current
+prefill. A receive turn can also leave the forward batch empty under KV
+pressure. With GEN preemption, ranks confirm the KV allocation before
+dispatching a decoder promoted after a stalled pass. If any rank refuses,
+all ranks defer that retry.
+
+With a GPU-only cache, recomputation disabled and no
+completion reservation, concurrent requests can stall or fail if they outgrow
+the pool. Size the pool for concurrent growth, reduce concurrency, or run
+context and generation on separate workers.
 
 *Q. Does disaggregated serving in TRT-LLM support multi-gpu and multi-node?*
 

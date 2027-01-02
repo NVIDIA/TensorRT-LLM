@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,6 +32,20 @@ if TYPE_CHECKING:
 class DisaggScheduleStyle(IntEnum):
     CONTEXT_FIRST = 0
     GENERATION_FIRST = 1
+
+
+_REMOTE_TAIL_SAMPLING_ERROR = "CSA2 remote-tail replay requires n=1 and best_of=1 per KV handoff."
+
+
+def _uses_kv_handoff(
+    request_type: tllme.RequestType, *, benchmark_gen_only: Optional[bool] = None
+) -> bool:
+    """A generation-only benchmark can run without a context peer."""
+    if request_type != tllme.RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return request_type == tllme.RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    if benchmark_gen_only is None:
+        benchmark_gen_only = os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
+    return not benchmark_gen_only
 
 
 SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"

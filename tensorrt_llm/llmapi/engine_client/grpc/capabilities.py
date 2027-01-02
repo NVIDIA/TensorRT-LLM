@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Capability cache, ParamDomain validation, and CAP-02 tokenizer fingerprint verification."""
 
@@ -292,6 +292,16 @@ def _fail_validation(
     field: str | None, message: str, code: int = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
 ) -> NoReturn:
     raise EngineValidationError(message, code=code, field=field)
+
+
+def validate_disagg_num_sequences(num_seq: int) -> None:
+    """Check the gRPC sampling limit shared by all phased requests."""
+    if num_seq > 1:
+        _fail_validation(
+            "sampling.num_sequences",
+            f"n={num_seq} > disagg 1",
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -983,8 +993,8 @@ class CapabilityCache:
                     field=f"sampling.{beam_field}",
                 )
 
-        if is_phased and num_seq > 1:
-            _fail_validation("sampling.num_sequences", f"n={num_seq} > disagg 1", err_da)
+        if is_phased:
+            validate_disagg_num_sequences(num_seq)
 
         max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
         if num_seq > max_num_seq:

@@ -454,6 +454,7 @@ def test_multistep_pending_request_stays_active_on_kv_pressure():
             defers_generation_resume=lambda req: False, flush_deferred_closes=lambda: False
         ),
     )
+    scheduler._short_manager = scheduler.kv_cache_manager
     budget = Mock()
     assert KVCacheV2Scheduler._try_schedule_generation(
         cast(KVCacheV2Scheduler, scheduler),
@@ -468,7 +469,7 @@ def test_multistep_pending_request_stays_active_on_kv_pressure():
         {4},
         0,
         pending_multistep_request_id=4,
-    ) == (ScheduleAction.STOP, 0, 1, 1)
+    ) == (ScheduleAction.STOP, 0, 0, 1)
     scheduler._suspend_request.assert_not_called()
 
 
