@@ -52,6 +52,7 @@ The following table describes the supported and recommended configurations.
 | Context parallelism | No | Keep `context_parallel_size=1`. |
 | Attention data parallelism | No | Keep `enable_attention_dp=False`. |
 | Chunked prefill | Not supported for the encoder phase | Set `enable_chunked_prefill=False`. The complete encoder input must fit in the iteration token budget. |
+| KV cache block reuse | No | The runtime disables block reuse even when `KvCacheConfig.enable_block_reuse=True`. Block keys do not include the encoder input, and the decoder self-attention and cross-attention KV caches depend on it. |
 | Piecewise CUDA graph | No | Do not set `torch_compile_config.enable_piecewise_cuda_graph=True`. |
 
 BF16 is the recommended model dtype. Validate accuracy with your checkpoint and
