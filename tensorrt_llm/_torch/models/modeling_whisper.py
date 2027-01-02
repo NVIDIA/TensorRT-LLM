@@ -76,6 +76,10 @@ if TYPE_CHECKING:
 # as `nn.LayerNorm(embed_dim)`, i.e. torch's default.
 _LAYER_NORM_EPS = 1e-5
 
+# Vocabulary size of the English-only checkpoints (*.en). Compare with it exactly:
+# multilingual checkpoints with a trimmed vocabulary can have fewer tokens.
+_ENGLISH_ONLY_VOCAB_SIZE = 51864
+
 # ---------------------------------------------------------------------------
 # Config helpers
 # ---------------------------------------------------------------------------
@@ -664,15 +668,17 @@ class WhisperInputProcessor(InputProcessor):
             raise ValueError(
                 "Whisper requires config.decoder_start_token_id to build the decoder prompt."
             )
-        try:
+        if int(self.config.vocab_size) == _ENGLISH_ONLY_VOCAB_SIZE:
+            # The original English-only checkpoints (*.en) were trained without
+            # language/task tokens. This adds them only if the tokenizer config
+            # stores them, as some fine-tuned checkpoints do.
+            forced = self.processor.get_decoder_prompt_ids(no_timestamps=True)
+        else:
             # Multilingual checkpoints force <|lang|><|task|>. Defaults are
             # English transcription; user-facing overrides are a follow-up.
             forced = self.processor.get_decoder_prompt_ids(
                 language="en", task="transcribe", no_timestamps=True
             )
-        except ValueError:
-            # English-only checkpoints (*.en) have no language/task tokens.
-            forced = self.processor.get_decoder_prompt_ids(no_timestamps=True)
         return [int(start_id)] + [int(tok) for _, tok in sorted(forced)]
 
     def get_decoder_prefix_len(self) -> int:

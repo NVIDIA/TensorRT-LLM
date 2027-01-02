@@ -23,7 +23,8 @@ drift here silently corrupts transcripts.
 import numpy as np
 import pytest
 import torch
-from transformers import WhisperConfig, WhisperFeatureExtractor
+from transformers import WhisperConfig, WhisperFeatureExtractor, WhisperProcessor, WhisperTokenizer
+from transformers.models.whisper.tokenization_whisper import LANGUAGES
 
 from tensorrt_llm._torch.models.modeling_whisper import WhisperInputProcessor, WhisperLogMelFrontend
 
@@ -136,6 +137,54 @@ def test_log_mel_frontend_does_not_mutate_input():
     snapshot = batch.clone()
     frontend(batch)
     torch.testing.assert_close(batch, snapshot, atol=0.0, rtol=0.0)
+
+
+_SHORT_PROMPT = ["<|startoftranscript|>", "<|notimestamps|>"]
+_LANGUAGE_TASK_PROMPT = ["<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|notimestamps|>"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "vocab_size,tokenizer_kwargs,expected",
+    [
+        pytest.param(51864, {}, _SHORT_PROMPT, id="english-only"),
+        pytest.param(
+            51864,
+            {"language": "en", "task": "transcribe"},
+            _LANGUAGE_TASK_PROMPT,
+            id="english-only-with-stored-language",
+        ),
+        pytest.param(51865, {}, _LANGUAGE_TASK_PROMPT, id="multilingual"),
+        pytest.param(51866, {}, _LANGUAGE_TASK_PROMPT, id="large-v3"),
+        pytest.param(32768, {}, _LANGUAGE_TASK_PROMPT, id="multilingual-trimmed-vocab"),
+    ],
+)
+def test_default_decoder_prompt_matches_checkpoint_kind(
+    tmp_path, vocab_size, tokenizer_kwargs, expected
+):
+    """English-only checkpoints get language/task tokens only if the tokenizer config stores them.
+
+    Their tokenizers define those tokens too, so the vocabulary size tells them
+    apart from multilingual checkpoints.
+    """
+    tokenizer = WhisperTokenizer(vocab={"<|endoftext|>": 0, "a": 1}, merges=[], **tokenizer_kwargs)
+    tokenizer.add_tokens(
+        ["<|startoftranscript|>", *(f"<|{code}|>" for code in LANGUAGES)]
+        + ["<|translate|>", "<|transcribe|>", "<|startoflm|>", "<|startofprev|>"]
+        + ["<|nospeech|>", "<|notimestamps|>"],
+        special_tokens=True,
+    )
+    WhisperProcessor(WhisperFeatureExtractor(), tokenizer).save_pretrained(tmp_path)
+    config = WhisperConfig(
+        vocab_size=vocab_size,
+        decoder_start_token_id=tokenizer.convert_tokens_to_ids("<|startoftranscript|>"),
+    )
+
+    processor = WhisperInputProcessor(str(tmp_path), config, tokenizer=None)
+
+    prompt = processor._resolve_decoder_prompt("")
+    assert processor.processor.tokenizer.convert_ids_to_tokens(prompt) == expected
+    assert processor.get_decoder_prefix_len() == len(expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
