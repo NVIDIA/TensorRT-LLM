@@ -83,18 +83,23 @@ class NGramPoolManager(BaseResourceManager):
     def prepare_resources(self, scheduled_batch: ScheduledRequests):
         pass
 
-    def update_resources(self, scheduled_batch: ScheduledRequests):
-        if self.is_public_pool:
-            # TODO: Here should be an strategy to update the pool in public pool mode.
-            return
+    def free_resources(self, request: LlmRequest):
+        request_id = request.request_id
+        self.start_index.pop(request_id, None)
+        if not self.is_public_pool:
+            self.pool.pop(request_id, None)
 
-        # Remove the pairs if the request is completed in private pool mode.
+    def shutdown(self):
+        self.pool.clear()
+        self.start_index.clear()
+
+    def update_resources(self, scheduled_batch: ScheduledRequests):
+        # Release per-request state once generation completes. In public pool
+        # mode, keep shared n-gram patterns while freeing per-request
+        # start_index entries; in private pool mode, drop both.
         for request in scheduled_batch.all_requests():
             if request.state == LlmRequestState.GENERATION_COMPLETE:
-                request_id = request.request_id
-                if request_id in self.pool:
-                    self.pool.pop(request_id)
-                    self.start_index.pop(request_id)
+                self.free_resources(request)
 
     def get_draft_tokens(
         self,
@@ -160,7 +165,7 @@ class NGramPoolManager(BaseResourceManager):
             logger.debug(f"Using public pool, size = {len(self.pool)}")
             self._print_line(self.pool)
         else:
-            logger.debug(f"Using private pool")
+            logger.debug("Using private pool")
             for request_id, request_map in self.pool.items():
                 logger.debug(f"Request {request_id}, size={len(request_map)}")
                 self._print_line(request_map, 4)
@@ -204,8 +209,10 @@ class NGramDrafter(Drafter):
         # before forward_step, so py_batch_idx is not assigned.
         for request in sorted(
                 scheduled_requests.generation_requests,
-                key=lambda r:
-            (r.py_batch_idx is None, r.py_batch_idx or r.request_id),
+                key=lambda r: (
+                    r.py_batch_idx is None,
+                    r.request_id if r.py_batch_idx is None else r.py_batch_idx,
+                ),
         ):
             # Add new token to a copy of the generated tokens to find new draft tokens
             prefix = list(request.get_tokens(0))  # Get a copy
