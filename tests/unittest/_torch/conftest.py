@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared lifetime fixtures for PyTorch runtime unit tests."""
+"""Shared fixtures for PyTorch runtime unit tests."""
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.linear import Linear
 
 
 @pytest.fixture
@@ -64,3 +68,39 @@ def cuda_event_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict, Mock]]
 
     monkeypatch.setattr(torch.cuda, "Event", create_event)
     return calls
+
+
+@pytest.fixture
+def make_fp8_block_linear() -> Callable[[int, int, str], "Linear"]:
+    """Create independent block-FP8 projections. Tests that run GEMM must fill the weights and scales."""
+    from tensorrt_llm._torch.modules.linear import (
+        Fp8BlockScaleLowMGemmRange,
+        FP8BlockScalesLinearMethod,
+        Linear,
+    )
+
+    def make(out_features: int, in_features: int, device: str) -> Linear:
+        projection = object.__new__(Linear)
+        torch.nn.Module.__init__(projection)
+        projection.quant_method = FP8BlockScalesLinearMethod()
+        projection.tp_size, projection.dtype = 1, torch.bfloat16
+        projection.disable_deep_gemm = projection.use_cute_dsl_blockscaling_mm = False
+        projection._locality_domain_weight_shards = None
+        projection.lora = projection.bias = None
+        projection.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange()
+        projection.weight = torch.nn.Parameter(
+            torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn, device=device),
+            requires_grad=False,
+        )
+        projection.weight_scale = torch.nn.Parameter(
+            torch.empty_strided(
+                (out_features, in_features // 512),
+                (1, out_features),
+                device=device,
+                dtype=torch.int32,
+            ),
+            requires_grad=False,
+        )
+        return projection
+
+    return make

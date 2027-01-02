@@ -1,0 +1,62 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# B300 and GB300 block-FP8 Gate/Up epilogue
+
+This eager prefill specialization combines the dense Gate/Up GEMM, BF16 SwiGLU
+and the existing 1x128 activation quantization. It consumes E4M3 weights with
+packed UE8M0 scales. The kernel rounds the GEMM accumulators to BF16 before
+SwiGLU and the product to BF16 before quantization. It preserves the existing
+weight, attention and LM head precision.
+
+## Automatic selection
+
+The dense Qwen3.5 and Qwen3.8 text backbone selects this kernel for eligible
+prefill inputs. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` before you start
+the workers to disable this kernel and the other Qwen eager fusions.
+The switch does not change QKVZ quantization.
+
+The kernel uses the original Linear weights and packed scales. Both tensors
+contain all 17408 gate rows followed by the 17408 up rows. Each two-CTA cluster
+reads matching 128-row tiles from the two halves. Each CTA loads both scale
+tiles into shared memory. No additional reordered tensors persist between calls.
+The next call reads the current projection tensors after an in-place reload or
+replacement.
+
+## Supported path and fallback
+
+- SM103 with 148 SMs (B300) or 152 SMs (GB300). Include architecture `103`
+  in the source build and keep `BUILD_DEEP_GEMM=ON`.
+- TP1/CP1/PP1 without attention data parallelism, no active LoRA, plain unclamped
+  SwiGLU and the DeepGEMM block-FP8 backend.
+- Gate/Up weights `[34816, 5120]` produce `[M, 17408]`. The input needs at least
+  1024 rows and must exceed the projection's BF16 small-M range.
+- A contiguous BF16 input of shape [M, 5120]. Gate/Up quantizes this input to
+  FP8 with packed UE8M0 scales before the fused kernel.
+- Unsupported layouts/backends, small batches, gradients, compilation, autotuner
+  tuning passes and CUDA graph capture retain the original MLP path.
+  Alternative BF16 SwiGLU dispatch with auxiliary small-M scales also retains
+  its original path.
+
+`torch.ops.trtllm.fp8_block_gate_up_available()` reports whether the build
+includes the kernel. Pass the device's SM count to check a specific specialization.
+Neither query inspects the GPU. The model checks the weight device and the
+gate-first operator before dispatch. Libraries with only the old interleaved
+operator use the original MLP. The native operator selects the specialization
+on the input device. Its persistent grid and scheduler stride use the same SM
+count, with two CTAs per cluster.
+
+The native operator checks the device and rejects graph capture before it
+allocates temporary storage. On the current CUDA stream, it copies scales with
+missing trailing padding to an aligned workspace for TMA. Fully padded scales
+avoid that copy. A first-use log identifies epilogue dispatch.
+
+## Managed source
+
+The [vendor lock](3rdparty/vendor_sources.lock.yaml) records the DeepGEMM
+kernel from `nv_dev`. The [MIT license](3rdparty/LICENSE.deepgemm) applies to
+the upstream source. Keep the commit identical to the DeepGEMM revision in the
+[build manifest](../../../../3rdparty/fetch_content.json).
+
+Use `scripts/vendor/manage.py` to maintain the scoped vendor source and its
+TensorRT-LLM adaptation. Normal builds use the checked-in source.

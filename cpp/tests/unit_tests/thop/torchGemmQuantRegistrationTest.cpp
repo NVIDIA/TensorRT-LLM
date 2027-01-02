@@ -65,6 +65,8 @@ constexpr TorchRegistration kRegistrations[] = {
     {"trtllm::fp8_batched_quantize_1x128_permute102", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_block_scaling_bmm", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_block_scaling_bmm_out", c10::DispatchKey::CUDA, true},
+    {"trtllm::fp8_block_gate_up_available", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::fp8_block_gate_up_swiglu_gate_first", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_block_scaling_gemm_impl", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_block_scaling_moe_gemm", c10::DispatchKey::CUDA, true},
     {"trtllm::fp8_per_tensor_scaling_tllmg_gemm", c10::DispatchKey::CUDA, true},

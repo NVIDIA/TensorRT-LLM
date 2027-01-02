@@ -17,6 +17,10 @@ The models share the `qwen3_5_moe_text` decoder architecture and use the same Te
 
 Sharing an implementation does not make their deployment configurations interchangeable. Qwen3.8 MoE is substantially larger, uses an FP8 checkpoint, and is text-only. The NVIDIA Qwen3.5 MoE NVFP4 checkpoint uses a multimodal wrapper around the shared text decoder. Parallelism, quantization backends, cache sizing, and expert placement must be selected for the exact checkpoint.
 
+For dense 27B checkpoints with block-scaled FP8 weights, see
+[block-FP8 prefill on B300](b300-qwen-block-fp8.md) for activation fusion
+requirements and fallback settings.
+
 ## Architecture and Checkpoint Differences
 
 | Property | Qwen3.8-2.4T-A95B MoE FP8 | Qwen3.5-397B-A17B MoE NVFP4 |
@@ -162,6 +166,14 @@ Tiling can change Q/K rounding. Changing batch size across a dispatch boundary c
 ### Disabling Eager Fusions
 
 `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` turns off the fused all-reduce and RMSNorm kernels and the FP8 copies that RMSNorm writes for static FP8 layers, which can help when bisecting a numerics issue.
+
+For dense Qwen3.5 and Qwen3.8 27B block-FP8 models on one GPU, the same switch disables three automatic activation quantization fusions.
+On SM 10.x, eligible projections fuse quantization with the attention output gate or GDN gated RMSNorm.
+TensorRT LLM skips the separate output-gate fusion when GQA decode FMHA applies the gate inside attention.
+The third fusion combines Gate/Up GEMM, SwiGLU and quantization on SM103 with 148 SMs (B300) or 152 SMs (GB300).
+The switch leaves QKVZ quantization and GDN convolution unchanged.
+See [block-FP8 prefill on B300](b300-qwen-block-fp8.md#select-the-execution-path) for kernel, layout and row count requirements.
+To check accuracy, [run the GSM8K regression](b300-qwen-block-fp8.md#verify-execution).
 
 ### Launch the TensorRT LLM Server
 

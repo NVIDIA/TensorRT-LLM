@@ -29,6 +29,7 @@ bit like history indexed by the state slots.
 import math
 from types import SimpleNamespace
 from typing import Literal, NamedTuple
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1013,6 +1014,7 @@ def test_gdn_replay_batch_schedule(
         MambaAcceptanceBatch,
     )
     from tensorrt_llm._utils import is_sm_100f
+    from tensorrt_llm.mapping import Mapping
 
     class _ReplayScheduleBucket(NamedTuple):
         """Store tensors and graph state for one batch size."""
@@ -1091,8 +1093,10 @@ def test_gdn_replay_batch_schedule(
     layer.verify_tcgen05_widths = (2, 3, 8)
     layer.activation = "silu"
     layer.head_v_dim, layer.value_dim_per_tp = dim, value_heads * dim
+    layer.num_v_heads_per_tp = value_heads
+    layer.mapping = Mapping()
     layer._out_proj_fp8_per_token = False
-    layer.out_proj = lambda result, **kwargs: result
+    layer.out_proj = Mock(side_effect=lambda result, **kwargs: result, quant_method=None)
     layer.norm = SimpleNamespace(
         weight=torch.ones(dim, device="cuda", dtype=torch.bfloat16),
         eps=1e-6,
@@ -1117,8 +1121,6 @@ def test_gdn_replay_batch_schedule(
     flushes = 0
     tcgen05_launches = None
     if mode == "tcgen05":
-        from unittest.mock import Mock
-
         from tensorrt_llm._torch.kernels.blackwell import gdn_verify_tcgen05 as tcgen05
 
         tcgen05_launches = Mock(wraps=tcgen05.gdn_verify_tcgen05)

@@ -1,0 +1,176 @@
+diff --git a/sm100_fp8_fp4_gemm_1d1d.cuh b/sm100_fp8_fp4_gemm_1d1d.cuh
+index 7395c9c1a77dc63609e5bcd3456d0b402e9d1a8d..dd7c29a3334b7cbd5ec73daebf5f70f6c45091cd 100644
+--- a/sm100_fp8_fp4_gemm_1d1d.cuh
++++ b/sm100_fp8_fp4_gemm_1d1d.cuh
+@@ -1,3 +1,21 @@
++/*
++ * Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++ * Portions Copyright (c) 2025 DeepSeek; see ../LICENSE.deepgemm for the MIT license.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// clang-format off
+ #pragma once
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wunknown-attributes"
+@@ -10,6 +28,7 @@
+ #include <deep_gemm/common/tma_copy.cuh>
+ #include <deep_gemm/common/utils.cuh>
+ #include <deep_gemm/epilogue/transform.cuh>
++#include "storeGateUpFp8Block.cuh"
+ #include <deep_gemm/epilogue/sm100_store_cd.cuh>
+ #include <deep_gemm/epilogue/sm100_store_cd_swap_ab.cuh>
+ #include <deep_gemm/layout/gemm.cuh>
+@@ -36,8 +55,9 @@ template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
+           typename a_dtype_t, typename b_dtype_t, typename cd_dtype_t,
+           typename epilogue_op_t>
+ CUTLASS_GLOBAL void __launch_bounds__(kNumNonEpilogueThreads + kNumEpilogueThreads, 1)
+-sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+-                             uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
++sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
++                             uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, uint32_t true_m,
++                             uint8_t* output, uint32_t* output_sf, uint32_t output_ld,
+                              const __grid_constant__ epilogue_op_t epilogue_op,
+                              const __grid_constant__ cute::TmaDescriptor tensor_map_a,
+                              const __grid_constant__ cute::TmaDescriptor tensor_map_b,
+@@ -93,6 +113,9 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+     constexpr uint32_t SF_BLOCK_M = math::constexpr_align(BLOCK_M, kNumUTCCPAlignedElems);
+     constexpr uint32_t SF_BLOCK_N = math::constexpr_align(BLOCK_N, kNumUTCCPAlignedElems);
+     constexpr uint32_t SF_BLOCK_K = BLOCK_K / 128;
++    DG_STATIC_ASSERT(kGemmType == GemmType::Normal and kNumMulticast == 2 and not kIsMulticastOnA and
++                     SHAPE_N > 0 and SHAPE_N % BLOCK_N == 0 and SF_BLOCK_N == 2 * LOAD_BLOCK_N and SF_BLOCK_K == 1,
++                     "Gate/Up requires two equal halves and a pair of CTA loads per tile");
+     constexpr uint32_t kNumSFAStagesPerLoad = kGranKA == 32 ? 1 : 4;
+     constexpr uint32_t kNumSFBStagesPerLoad = kGranKB == 32 ? 1 : 4;
+     DG_STATIC_ASSERT(kGranKA == 32 or kGranKA == 128, "Invalid granularity K for A");
+@@ -217,9 +240,6 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+ 
+         // Persistently schedule over blocks
+         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+-            // Use dynamic load block M, when swap-AB is enabled
+-            const auto load_block_m = kSwapAB ? scheduler.get_aligned_effective_m_in_block(m_block_idx) / kNumMulticast : LOAD_BLOCK_M;
+-
+             // For k-grouped layout, the number of block K is variable
+             const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
+             for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+@@ -229,13 +249,12 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+                 // Compute offsets
+                 // M-grouped masked A stores groups along M; contiguous A uses global M.
+                 constexpr bool kAWithGroupMNOffset = kGemmType == GemmType::MGroupedMasked;
+-                uint32_t m_idx = scheduler.template get_global_idx<kAWithGroupMNOffset, sched::IndexType::MN> (
++                const uint32_t m_idx = scheduler.template get_global_idx<kAWithGroupMNOffset, sched::IndexType::MN> (
+                     shape_m, BLOCK_M, m_block_idx);
+-                // M-grouped K-major B stores groups along N.
+-                constexpr bool kBWithGroupMNOffset = (kMajorB == cute::UMMA::Major::K) and
+-                                                     (is_m_grouped_contiguous(kGemmType) or kGemmType == GemmType::MGroupedMasked);
+-                uint32_t n_idx = scheduler.template get_global_idx<kBWithGroupMNOffset, sched::IndexType::MN> (
+-                    shape_n, BLOCK_N, n_block_idx, m_block_idx);
++                // The logical tile pairs matching gate and up channels. B stores all gate rows first.
++                const uint32_t gate_n = n_block_idx * LOAD_BLOCK_N;
++                const uint32_t up_n = gate_n + SHAPE_N / 2;
++                const uint32_t n_idx = cute::block_rank_in_cluster() == 0 ? gate_n : up_n;
+ 
+                 DG_STATIC_ASSERT(kGemmType == GemmType::Normal or is_k_grouped_contiguous(kGemmType) or kGemmType == GemmType::Batched or
+                                  kMajorA == cute::UMMA::Major::K, "Invalid major");
+@@ -248,17 +267,11 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+                 uint32_t k_b_idx = scheduler.template get_global_idx<kBWithGroupKOffset, sched::IndexType::K> (
+                     shape_k, BLOCK_K, k_block_idx, m_block_idx);
+ 
+-                // Add 2 CTA offsets
+-                if constexpr (kNumMulticast > 1) {
+-                    m_idx += kIsMulticastOnA ? (cute::block_rank_in_cluster() * load_block_m) : 0;
+-                    n_idx += kIsMulticastOnA ? 0 : (cute::block_rank_in_cluster() * LOAD_BLOCK_N);
+-                }
+-
+                 constexpr bool kIsBatchedMM = (kGemmType == GemmType::Batched);
+                 const uint32_t batch_idx = (kIsBatchedMM ? scheduler.current_group_idx : 0);
+ 
+                 // Issue SFA and SFB TMAs first, so that the transpose can overlap the A/B transfer.
+-                // No swizzling, so one TMA for one SF block is enough. SF loads land on their own barrier.
++                // SF loads land on their own barrier.
+                 uint32_t sf_arrival_bytes = 0;
+                 if (k_block_idx % kNumSFAStagesPerLoad == 0) {
+                     uint32_t sfa_m_idx = m_block_idx * BLOCK_M;
+@@ -268,10 +281,12 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+                     sf_arrival_bytes += sizeof(smem.sfa[0]);
+                 }
+                 if (k_block_idx % kNumSFBStagesPerLoad == 0) {
+-                    uint32_t sfb_n_idx = n_block_idx * BLOCK_N;
+                     uint32_t sfb_k_idx = scheduler.template get_global_idx<true, sched::IndexType::SF_K>(
+                         shape_sfb_k, SF_BLOCK_K, k_block_idx / kNumSFBStagesPerLoad, m_block_idx);
+-                    tma::copy<SF_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx], sfb_n_idx, sfb_k_idx);
++                    // Each CTA needs both scale halves in shared memory for the existing UTCCP transpose.
++                    auto* sfb = smem.sfb[stage_idx];
++                    tma::copy<LOAD_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], sfb, gate_n, sfb_k_idx);
++                    tma::copy<LOAD_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], sfb + LOAD_BLOCK_N, up_n, sfb_k_idx);
+                     sf_arrival_bytes += sizeof(smem.sfb[0]);
+                 }
+                 smem.sf_full_barriers[stage_idx].arrive_and_expect_tx(sf_arrival_bytes);
+@@ -503,9 +518,6 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+         // NOTES: we also forbid two CTAs to share the same SM and its tensor memory
+         DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr) == 0);
+ 
+-        // Share store pipeline between blocks
+-        uint32_t tma_stage_idx = 0;
+-
+         // Persistently schedule over blocks
+         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+             auto accum_stage_idx = scheduler.current_iter % kNumEpilogueStages;
+@@ -525,39 +537,13 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
+             const auto base_n_idx = n_block_idx * BLOCK_N;
+             const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
+ 
+-            if constexpr (kSwapAB) {
+-                const auto effective_m = scheduler.get_aligned_effective_m_in_block(m_block_idx);
+-                epilogue::sm100_store_cd_swap_ab<
+-                    BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
+-                    kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
+-                    kNumOverlappedTmemCols,
+-                    kGemmType, kWithAccumulation>
+-                (smem, tma_stage_idx, tmem_base_addr,
+-                 base_m_idx, base_n_idx, scheduler.current_group_idx,
+-                 is_empty_group,
+-                 effective_m,
+-                 epilogue_warp_idx, lane_idx,
+-                 epilogue_op,
+-                 reverse_store_order,
+-                 &smem.tmem_overlap_barriers[accum_stage_idx],
+-                 &smem.tmem_empty_barriers[accum_stage_idx],
+-                 tensor_map_cd);
+-            } else {
+-                epilogue::sm100_store_cd<
+-                    BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
+-                    kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
+-                    kNumOverlappedTmemCols,
+-                    kGemmType, kWithAccumulation>
+-                (smem, tma_stage_idx, tmem_base_addr,
+-                 base_m_idx, base_n_idx, scheduler.current_group_idx,
+-                 is_empty_group,
+-                 epilogue_warp_idx, lane_idx,
+-                 epilogue_op,
+-                 reverse_store_order,
+-                 &smem.tmem_overlap_barriers[accum_stage_idx],
+-                 &smem.tmem_empty_barriers[accum_stage_idx],
+-                 tensor_map_cd);
+-            }
++            static_assert(!kSwapAB && BLOCK_M==128 && BLOCK_N==256 && kNumOverlappedTmemCols==12);
++            epilogue::storeGateUpFp8Block(
++                tmem_base_addr, base_m_idx, base_n_idx, true_m, shape_n,
++                epilogue_warp_idx, lane_idx, output, output_sf, output_ld, reinterpret_cast<uint32_t*>(smem.cd), smem_buffer+206848, tensor_map_cd, reverse_store_order,
++                &smem.tmem_overlap_barriers[accum_stage_idx],
++                &smem.tmem_empty_barriers[accum_stage_idx]);
++
+         }
+     }
+ 

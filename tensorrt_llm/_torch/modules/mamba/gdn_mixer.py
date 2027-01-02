@@ -53,6 +53,7 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
+from ..fp8_block_fusion import can_fuse_gdn_norm, log_block_fp8_limits, single_rank_projection
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -927,6 +928,13 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self.num_v_heads_per_tp = divide(self.num_v_heads, self.attn_tp_size)
         self.key_dim_per_tp = self.head_k_dim * self.num_k_heads_per_tp
         self.value_dim_per_tp = self.head_v_dim * self.num_v_heads_per_tp
+        log_block_fp8_limits(
+            "GDN gated norm",
+            model_config.quant_config,
+            self.mapping,
+            self.value_dim_per_tp,
+            head_dim=self.head_v_dim,
+        )
         self.conv_dim_per_tp = self.key_dim_per_tp * 2 + self.value_dim_per_tp
 
         self.conv_kernel_size = config.linear_conv_kernel_dim
@@ -1366,6 +1374,18 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # gated norm reads it through its token stride instead of packing a
         # copy.
         attn_out = attn_out.reshape(-1, self.head_v_dim)
+        if (
+            z.shape[1:] == (self.num_v_heads_per_tp, self.head_v_dim)
+            and single_rank_projection(self.mapping)
+            and not self._out_proj_fp8_per_token
+            and can_fuse_gdn_norm(self.norm, self.out_proj, attn_out, z)
+            and self.out_proj.weight.shape[0] == self.hidden_size
+        ):
+            from ...kernels.fused_ops.fp8_block_quant import gdn_norm_fp8_block_quant
+
+            logger.info_once("Using GDN gated norm/block-FP8 fusion", key="gdn_norm_block_fp8")
+            packed = gdn_norm_fp8_block_quant(attn_out, z, self.norm.weight, self.norm.eps)
+            return self.out_proj(packed, all_reduce_params=all_reduce_params)
         if self._out_proj_fp8_per_token and (rms_norm_gated_fp8_per_token_eligible(attn_out, z)):
             fp8_out, scale = rms_norm_gated_fp8_per_token(
                 attn_out, z, self.norm.weight, self.norm.eps

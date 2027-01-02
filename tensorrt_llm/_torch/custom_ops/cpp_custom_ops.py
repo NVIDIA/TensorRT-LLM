@@ -10,6 +10,7 @@ import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 
 from ..._utils import get_sm_version
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from ..kernels.fp8_block_layout import allocate_packed_fp8
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from .cute_dsl_custom_ops import GroupedGemmInputsHelper
@@ -1498,6 +1499,16 @@ def _register_fake():
         packed = pe.new_empty((M, head_dim // 2), dtype=torch.int8)
         scale = pe.new_empty((M, 1), dtype=torch.int32)
         return packed, scale
+
+    if hasattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu_gate_first"):
+
+        @torch.library.register_fake(
+            "trtllm::fp8_block_gate_up_swiglu_gate_first")
+        def _gate_up_swiglu(
+                input: torch.Tensor, input_scale: torch.Tensor,
+                weight: torch.Tensor, weight_scale: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return allocate_packed_fp8(input, weight.shape[0] // 2)
 
     @torch.library.register_fake("trtllm::fp8_quantize_1x128_packed_ue8m0")
     def _fp8_quantize_packed_fake(

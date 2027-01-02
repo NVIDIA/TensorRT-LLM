@@ -16,6 +16,7 @@ from ..distributed import AllReduceParams
 from ..model_config import ModelConfig
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..utils import Fp4QuantizedTensor
+from .fp8_block_gate_up import Fp8BlockGateUp
 from .linear import (Linear, TensorParallelMode, WeightMode,
                      WeightsLoadingConfig, is_static_nvfp4_input_eligible)
 from .swiglu import swiglu, swiglu_2in
@@ -70,6 +71,7 @@ class GatedMLP(nn.Module):
             swiglu_beta) if swiglu_beta is not None else None
 
         config = config or ModelConfig()
+        self.fp8_block_gate_up: Optional[Fp8BlockGateUp] = None
         locality_domain_policy = getattr(config, "locality_domain_policy", None)
         use_cute_dsl_bf16_gemm = getattr(config, "use_cute_dsl_bf16_gemm",
                                          False)
@@ -338,6 +340,10 @@ class GatedMLP(nn.Module):
             return
         self._maybe_share_gate_up_quantize = True
 
+    def _can_fuse_fp8_block_gate_up(self) -> bool:
+        return (not self.split_gate_up and self.swiglu_limit is None
+                and self._can_fuse_swiglu_fp8_quant())
+
     def _can_fuse_gate_up_swiglu(self) -> bool:
         """Check if fused GEMM + SwiGLU path is available.
 
@@ -477,7 +483,13 @@ class GatedMLP(nn.Module):
                                   layer_idx=self.layer_idx)
 
         fused_output_shape = None
-        if self._can_fuse_gate_up_swiglu_fp4out():
+        block_fp8 = None
+        if (self.fp8_block_gate_up is not None
+                and self._can_fuse_fp8_block_gate_up()):
+            block_fp8 = self.fp8_block_gate_up(self.gate_up_proj, x)
+        if block_fp8 is not None:
+            h2 = block_fp8
+        elif self._can_fuse_gate_up_swiglu_fp4out():
             # During torch.compile the token dim is a SymInt, so `m >= MIN_M`
             # would create a SymBool guard that breaks piecewise CUDA graph
             # capture. The kernel internally pads m up to the CTA tile height,

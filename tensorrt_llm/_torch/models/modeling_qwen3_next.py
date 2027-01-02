@@ -20,7 +20,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 from types import SimpleNamespace
 from typing import (TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple,
                     Optional, Sequence, Tuple, Union)
@@ -57,6 +56,11 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
+from ..modules.fp8_block_fusion import (can_fuse_output_gate,
+                                        log_block_fp8_limits,
+                                        qwen_eager_fusion_disabled,
+                                        single_rank_projection)
+from ..modules.fp8_block_gate_up import Fp8BlockGateUp
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (FP8QDQLinearMethod, FP8RowwiseLinearMethod,
                               Linear, TensorParallelMode,
@@ -294,12 +298,8 @@ def _precompute_fused_norm_weights(module: nn.Module) -> None:
                 norm._fused_norm_weight = fused
 
 
-def _eager_fusion_disabled_by_env() -> bool:
-    return os.environ.get("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "0") != "0"
-
-
 def _eager_fusion_enabled(enable_attention_dp: bool) -> bool:
-    return not _eager_fusion_disabled_by_env() and not enable_attention_dp
+    return not qwen_eager_fusion_disabled() and not enable_attention_dp
 
 
 class _Fp8HiddenStates(NamedTuple):
@@ -424,7 +424,7 @@ def _attach_norm_fp8_scales(layers, model_config: ModelConfig) -> None:
     ``TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1`` turns the copy off as well.
     """
     mapping = model_config.mapping
-    if (_eager_fusion_disabled_by_env() or model_config.lora_config is not None
+    if (qwen_eager_fusion_disabled() or model_config.lora_config is not None
             or mapping.has_pp() or mapping.has_cp_helix()):
         return
     for layer, next_layer in zip(layers, layers[1:]):
@@ -1376,18 +1376,18 @@ def _create_mlp(model_config, aux_stream, layer_idx, shared_gate_stream=None):
             layer_idx=layer_idx,
             shared_gate_stream=shared_gate_stream,
             moe_input_dual_quant=_uses_prefill_kernels(model_config))
-    return _DenseMlpAdapter(
-        GatedMLP(
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            bias=getattr(config, "mlp_bias", False),
-            dtype=config.torch_dtype,
-            overridden_tp_size=1
-            if model_config.mapping.enable_attention_dp else None,
-            config=model_config,
-        ),
-        model_config.mapping,
+    mlp = GatedMLP(
+        hidden_size=config.hidden_size,
+        intermediate_size=config.intermediate_size,
+        bias=getattr(config, "mlp_bias", False),
+        dtype=config.torch_dtype,
+        overridden_tp_size=1
+        if model_config.mapping.enable_attention_dp else None,
+        config=model_config,
     )
+    if _is_qwen3_5(model_config):
+        mlp.fp8_block_gate_up = Fp8BlockGateUp.for_config(model_config)
+    return _DenseMlpAdapter(mlp, model_config.mapping)
 
 
 class _Qwen3NextDecoderLayerBase(DecoderLayer):
@@ -1683,14 +1683,38 @@ class Qwen3NextAttention(Qwen3Attention):
                          context_fmha_head_dim_per_stage_kv=stage_kv_head_dim,
                          context_last_rows_only=context_last_rows_only)
         self._fuse_qk_norm_rope_gate = True
+        log_block_fp8_limits("attention output gate", model_config.quant_config,
+                             self.mapping, self.num_heads * self.head_dim)
 
     # Issues the layer's expert prefetch right before o_proj, after the
     # attention's KV stream, so that the two do not compete for DRAM.
     expert_prefetch: Optional[ExpertL2Prefetch] = None
 
-    def forward_impl(self, q: torch.Tensor, k: Optional[torch.Tensor],
-                     v: Optional[torch.Tensor], *args: object,
-                     **kwargs: object) -> torch.Tensor:
+    def _apply_output_gate_for_projection(
+        self, attention_output: torch.Tensor, gate: torch.Tensor, *,
+        has_lora: bool
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (not has_lora and self._fuse_qk_norm_rope_gate
+                and self.expert_prefetch is None
+                and self.sparse_attn_hooks is None
+                and not self.use_gqa_decode_fmha
+                and single_rank_projection(self.mapping)
+                and gate.shape[1:] == (self.num_heads, self.head_dim)
+                and can_fuse_output_gate(self.o_proj, attention_output, gate)
+                and self.o_proj.weight.shape[0] == self.hidden_size):
+            from ..kernels.fused_ops.fp8_block_quant import \
+                sigmoid_mul_fp8_block_quant
+            logger.info_once("Using attention output gate/block-FP8 fusion",
+                             key="qwen_output_gate_block_fp8")
+            return sigmoid_mul_fp8_block_quant(attention_output, gate)
+        return super()._apply_output_gate_for_projection(attention_output,
+                                                         gate,
+                                                         has_lora=has_lora)
+
+    def forward_impl(
+        self, q: torch.Tensor, k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor], *args: object, **kwargs: object
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """``Attention.forward_impl``, then this layer's expert prefetch (on
         its side stream).
 
@@ -1706,7 +1730,10 @@ class Qwen3NextAttention(Qwen3Attention):
         """
         attn_output = super().forward_impl(q, k, v, *args, **kwargs)
         if self.expert_prefetch is not None:
-            self.expert_prefetch.prefetch(self.layer_idx, attn_output.shape[0])
+            projected_input = attn_output[0] if isinstance(
+                attn_output, tuple) else attn_output
+            self.expert_prefetch.prefetch(self.layer_idx,
+                                          projected_input.shape[0])
         return attn_output
 
 

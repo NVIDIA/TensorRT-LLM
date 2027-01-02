@@ -33,6 +33,7 @@ import triton.language.extra.libdevice as tldevice
 
 from ...distributed.ll_exchange import ll_pos_gather
 from ...flashinfer_utils import get_env_enable_pdl
+from ...kernels.fp8_block_layout import quantize_packed_fp8
 from ...modules.fla.op import gdc_wait_with_memory_clobber
 
 if TYPE_CHECKING:
@@ -1283,18 +1284,32 @@ def _fused_sigmoid_mul_kernel(
     block_size: tl.constexpr,
     OUT_FP8: tl.constexpr = False,
     LAUNCH_WITH_PDL: tl.constexpr = False,
+    packed_layout=None,
 ) -> None:
     """output = attention * sigmoid(gate). With OUT_FP8 the output is the E4M3 that static_quantize_e4m3_per_tensor
     makes of that product: rounded to the attention dtype, times the correctly rounded reciprocal of the scale
-    (scale_ptr; unread otherwise), RN-satfinite."""
+    (scale_ptr), RN-satfinite. With packed_layout=(rows, scale_ld), write packed
+    UE8M0 scales to scale_ptr, one word per 512 channels and token."""
     if LAUNCH_WITH_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-    token = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
-    offsets = block * block_size + tl.arange(0, block_size)
-    mask = offsets < hidden_size
-    head = offsets // head_dim
-    dim = offsets - head * head_dim
+    if packed_layout is not None:
+        # Four tokens per program. Share each gate column offset across all four rows.
+        packed_rows, scale_ld = packed_layout
+        rows = tl.program_id(0) * 4 + tl.arange(0, 4)
+        token = rows[:, None, None].to(tl.int64)
+        blocks = block * 4 + tl.arange(0, 4)
+        offsets = (blocks[:, None] * 128 + tl.arange(0, 128)[None, :])[None, :, :]
+        mask = rows[:, None, None] < packed_rows
+        gate_cols = (offsets // head_dim) * gate_stride_head + offsets % head_dim
+        gate_ptrs = gate_ptr + token * gate_stride_token + gate_cols
+    else:
+        token = tl.program_id(0).to(tl.int64)
+        offsets = block * block_size + tl.arange(0, block_size)
+        mask = offsets < hidden_size
+        head = offsets // head_dim
+        dim = offsets - head * head_dim
+        gate_ptrs = gate_ptr + token * gate_stride_token + head * gate_stride_head + dim
     if LAUNCH_WITH_PDL:
         gdc_wait_with_memory_clobber()
 
@@ -1303,25 +1318,17 @@ def _fused_sigmoid_mul_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    gate = tl.load(
-        gate_ptr + token * gate_stride_token + head * gate_stride_head + dim,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    if OUT_FP8:
-        y = (attention * tl.sigmoid(gate)).to(attention_ptr.dtype.element_ty).to(tl.float32)
+    gate = tl.load(gate_ptrs, mask=mask, other=0.0).to(tl.float32)
+    y = attention * tl.sigmoid(gate)
+    if packed_layout is not None:
+        y, packed = quantize_packed_fp8(y.to(attention_ptr.dtype.element_ty).to(tl.float32))
+    elif OUT_FP8:
+        y = y.to(attention_ptr.dtype.element_ty).to(tl.float32)
         y *= tldevice.rcp_rn(tl.load(scale_ptr).to(tl.float32))
-        tl.store(
-            output_ptr + token * output_stride_token + offsets,
-            y.to(output_ptr.dtype.element_ty),
-            mask=mask,
-        )
-    else:
-        tl.store(
-            output_ptr + token * output_stride_token + offsets,
-            attention * tl.sigmoid(gate),
-            mask=mask,
-        )
+        y = y.to(output_ptr.dtype.element_ty)
+    tl.store(output_ptr + token * output_stride_token + offsets, y, mask=mask)
+    if packed_layout is not None:
+        tl.store(scale_ptr + block * scale_ld + rows, tl.where(rows < packed_rows, packed, 0))
 
 
 def _sigmoid_mul_launch(
@@ -1368,8 +1375,8 @@ def _sigmoid_mul_launch(
         attention_output.stride(0),
         gate_stride_token,
         gate_stride_head,
-        hidden_size=hidden_size,
-        head_dim=head_dim,
+        hidden_size,
+        head_dim,
         block_size=block_size,
         OUT_FP8=out_fp8,
         num_warps=4,

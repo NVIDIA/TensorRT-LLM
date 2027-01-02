@@ -4845,6 +4845,8 @@ class Linear(nn.Module):
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
     # fed by an all-reduce that releases its dependents early.
     resident_fp8_min_rows: int = 0
+    # FP8BlockScalesLinearMethod initializes this range with its weights.
+    fp8_low_m_gemm: Fp8BlockScaleLowMGemmRange
     # Set by modeling_utils.remove_weights (layer-wise benchmark): the parameters are gone.
     _weights_removed: bool = False
 
@@ -5274,6 +5276,33 @@ class Linear(nn.Module):
         assert self._weights_created
         return self.quant_config is not None and self.quant_config.layer_quant_mode.has_nvfp4(
         )
+
+    def accepts_packed_block_fp8(self, input: torch.Tensor) -> bool:
+        """Check if the active GEMM accepts E4M3 rows and packed UE8M0 scales.
+
+        The producer must check the BF16 input layout and active LoRA.
+        Preserve the backend choice and the small-M BF16 dispatch.
+        """
+        if (type(self.quant_method) is not FP8BlockScalesLinearMethod
+                or self.tp_size != 1 or self.dtype != torch.bfloat16
+                or self.disable_deep_gemm or self.use_cute_dsl_blockscaling_mm
+                or self._locality_domain_weight_shards is not None
+                or not is_sm_100f()):
+            return False
+        weight, scale = self.weight, self.weight_scale
+        if (weight.dtype != torch.float8_e4m3fn or weight.ndim != 2
+                or weight.shape[1] != input.shape[1]
+                or not weight.is_contiguous() or weight.device != input.device
+                or scale.device != input.device or scale.dtype != torch.int32
+                or scale.shape != (weight.shape[0], input.shape[1] // 512)
+                or scale.stride() != (1, weight.shape[0])):
+            return False
+        low_m = self.fp8_low_m_gemm
+        if input.shape[0] <= max(low_m.max_m, low_m.kernel_max_m):
+            return False
+        block_scale = getattr(self, "weight_scale_block128", None)
+        return not (block_scale is not None and _fp8_block_scale_small_m_tuned(
+            input, weight, scale, block_scale))
 
     def prefers_bf16_swiglu_input(self, gate_up: torch.Tensor,
                                   swiglu_limit: Optional[float]) -> bool:
