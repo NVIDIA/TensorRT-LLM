@@ -1220,6 +1220,14 @@ class BaseWorker(GenerationExecutor):
                     except (RuntimeError, ValueError, OSError) as err:
                         logger.warning(
                             f"Failed aborting client_id {client_id}: {err}")
+            elif abort_after_register:
+                # Result retired before submit() published request_id; forward
+                # the deferred abort so retained disagg CTX transfers can cancel.
+                try:
+                    self.abort_request(client_id)
+                except (RuntimeError, ValueError, OSError) as err:
+                    logger.warning(
+                        f"Failed aborting client_id {client_id}: {err}")
 
         self._handle_background_error()
 
@@ -2135,9 +2143,6 @@ class BaseWorker(GenerationExecutor):
                 clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
-            if (pending_aborts := getattr(self, "_pending_abort_client_ids",
-                                          None)) is not None:
-                pending_aborts.discard(client_id)
             if origins := getattr(self, "_wire_request_origins", None):
                 origins.pop(client_id, None)
             if external_tensor_clients := getattr(

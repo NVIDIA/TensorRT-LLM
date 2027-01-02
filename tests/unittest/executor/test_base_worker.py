@@ -2477,7 +2477,7 @@ def test_abort_during_failing_submit_clears_pending_abort() -> None:
 @pytest.mark.cpu_only
 def test_abort_and_fast_retirement_before_submit_publishes_leaves_no_leak(
 ) -> None:
-    """Retiring a request before submit() publishes request_id clears pending abort without cancelling."""
+    """Retiring a request before submit() publishes request_id forwards context-transfer cleanup without leaking."""
     worker = _make_abort_race_worker(with_cancel_transfer=True)
 
     def _enqueue_and_retire(request, **_kwargs):
@@ -2491,6 +2491,7 @@ def test_abort_and_fast_retirement_before_submit_publishes_leaves_no_leak(
     worker.submit(req)
 
     worker.engine.cancel_request.assert_not_called()
+    worker.engine._cancel_context_transfer.assert_called_once_with(88)
     assert 88 not in worker._results
     assert 88 not in worker._client_id_to_request_id
     assert 88 not in worker._pending_abort_client_ids
