@@ -18,13 +18,19 @@ import sys
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from prometheus_client import CollectorRegistry, generate_latest
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
 from tensorrt_llm.executor.rpc import RPCCancelled
+from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.serve.openai_server import OpenAIServer
 
 # The CPU-* CI stages run pytest with -m 'cpu_only'; without the marker every
@@ -200,6 +206,132 @@ async def test_metrics_stats_read_runs_on_the_metrics_thread():
     assert _response_content(response) == [{"iter": 8}]
     assert len(generator.stats_threads) == 1
     assert generator.stats_threads[0].startswith(_METRICS_STATS_THREAD)
+
+
+@pytest.mark.parametrize("ranks", [1, 8], ids=["tp4", "dp8"])
+def test_iteration_metrics_match_uncached_labels(
+    ranks: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actual = MetricsCollector(labels={"model_name": "test"}, registry=CollectorRegistry())
+    reference = MetricsCollector(labels=actual.labels, registry=CollectorRegistry())
+
+    def uncached(metric, labels=None):
+        return metric.labels(**reference.labels, **(labels or {}))
+
+    monkeypatch.setattr(reference, "_metric_child", uncached)
+    rows = [{"numActiveRequests": 2}, {}]
+    for tier in (0.0, -0.0):
+        for rank in range(ranks):
+            rows.append(
+                {
+                    "attentionDpRank": rank,
+                    "kvCacheStats": {"freeNumBlocks": rank + 1},
+                    "iterCachedTokensByLevel": [rank + 2],
+                    "kvCacheLevelTiers": [tier],
+                    "inflightBatchingStats": {"numCtxTokens": rank + 3},
+                }
+            )
+
+    rows.append({"iterCachedTokensByLevel": [1, 2], "kvCacheLevelTiers": [["gpu"], {"cpu": [0]}]})
+    rows.append({"executorLoop": {"per_iter": {"globalRank": [], "numFetchedRequestsTotal": 3}}})
+    for row in rows:
+        actual.log_iteration_stats(row)
+        reference.emit(PerfMetricsCollector.collect_iteration(row))
+
+    def exposition(collector: MetricsCollector) -> list[bytes]:
+        lines = generate_latest(collector._registry).splitlines()
+        return [line for line in lines if b"_created{" not in line]
+
+    assert exposition(actual) == exposition(reference)
+
+
+def test_iteration_metric_without_private_fields() -> None:
+    registry = CollectorRegistry()
+    collector = MetricsCollector(labels={"model_name": "test"}, registry=registry)
+
+    class PublicGauge:
+        labels = collector.kv_cache_free_blocks.labels
+
+    with patch.object(collector, "kv_cache_free_blocks", PublicGauge()):
+        for rank in (0, 1):
+            collector.log_iteration_stats(
+                {"attentionDpRank": rank, "kvCacheStats": {"freeNumBlocks": rank + 1}}
+            )
+            labels = {"model_name": "test", "dp_rank": str(rank)}
+            assert registry.get_sample_value("trtllm_kv_cache_free_blocks", labels) == rank + 1
+
+
+def test_iteration_metric_reuses_each_rank_child() -> None:
+    collector = MetricsCollector(labels={"model_name": "test"}, registry=CollectorRegistry())
+    gauge = collector.kv_cache_free_blocks
+    with patch.object(gauge, "labels", wraps=gauge.labels) as resolve:
+        for _ in range(2):
+            for rank in (0, 1):
+                collector.log_iteration_stats(
+                    {"attentionDpRank": rank, "kvCacheStats": {"freeNumBlocks": rank}}
+                )
+        assert resolve.call_count == 2
+        assert len(gauge._metrics) == 2
+
+    def record_and_check(blocks: int) -> None:
+        collector.log_iteration_stats(
+            {"attentionDpRank": 1, "kvCacheStats": {"freeNumBlocks": blocks}}
+        )
+        sample = b'trtllm_kv_cache_free_blocks{dp_rank="1",model_name="test"}'
+        lines = generate_latest(collector._registry).splitlines()
+        values = [float(line.split()[-1]) for line in lines if line.startswith(sample)]
+        assert values == [blocks]
+
+    gauge.remove("test", "1")
+    record_and_check(2)
+    gauge.clear()
+    record_and_check(3)
+
+
+@pytest.mark.asyncio
+async def test_invalid_iteration_changes_neither_metrics_nor_buffer(tmp_path: Path) -> None:
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator.args.enable_iter_perf_stats = True
+        server.metrics_collector = MetricsCollector(
+            labels={"model_name": "test"}, registry=CollectorRegistry()
+        )
+        server._iteration_stats_buffer = deque()
+        before = generate_latest(server.metrics_collector._registry)
+        with pytest.raises(TypeError, match="Unsupported metric value type"):
+            server._record_iteration_stat({"numActiveRequests": 3, "extra": [{"data": b"bad"}]})
+        assert generate_latest(server.metrics_collector._registry) == before
+        assert _response_content(await server.get_iteration_stats()) == []
+
+
+@pytest.mark.asyncio
+async def test_iteration_scrape_sees_the_whole_batch(tmp_path: Path) -> None:
+    rows = [{"iter": 1, "attentionDpRank": rank} for rank in (0, 1)]
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig())
+        server.generator = _FakeGenerator([rows])
+        server.metrics_collector = _FakeMetricsCollector()
+        server._iteration_stats_buffer = deque()
+        server._iteration_stats_wakeup_event.set()
+        first = asyncio.get_running_loop().create_future()
+        record = server._record_iteration_stat
+
+        def record_and_scrape(row: dict) -> None:
+            record(row)
+            if not first.done():
+                first.set_result(asyncio.create_task(server.get_iteration_stats()))
+
+        server._record_iteration_stat = record_and_scrape
+        task = asyncio.create_task(server._iteration_stats_collector_loop())
+        try:
+            scrape = await asyncio.wait_for(first, _GATE_TIMEOUT_S)
+            assert _response_content(await scrape) == rows
+            assert server.metrics_collector.logged_stats == rows
+            assert _response_content(await server.get_iteration_stats()) == []
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
 
 @pytest.mark.asyncio

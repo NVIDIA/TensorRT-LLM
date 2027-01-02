@@ -361,9 +361,11 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
     table = _embedding_table(model, "model.language_model.embed_tokens.weight")
     # The worker runs in this process, so the capture below sees its forwards.
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "0")
     captured: List[torch.Tensor] = []
     # Context requests in each captured pass.
     num_contexts: List[int] = []
+    compact_rows: list[tuple[int, int, int]] = []
     forward = Qwen3NextMTP.forward
 
     def capture_step0_fc_input(self, *args, **kwargs) -> torch.Tensor:
@@ -376,9 +378,14 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
             lambda _, fc_args: captured.append(fc_args[0][:num_ctx_tokens].float().cpu())
         )
         try:
-            return forward(self, *args, **kwargs)
+            output = forward(self, *args, **kwargs)
         finally:
             handle.remove()
+        if num_ctx_tokens > attn_metadata.num_contexts:
+            pick_rows = kwargs.get("pick_rows")
+            picked = 0 if pick_rows is None else pick_rows.numel()
+            compact_rows.append((picked, output.shape[0], attn_metadata.num_seqs))
+        return output
 
     monkeypatch.setattr(Qwen3NextMTP, "forward", capture_step0_fc_input)
     with LLM(
@@ -413,8 +420,14 @@ def test_mtp_drafter_reads_prompt_embeds(monkeypatch: pytest.MonkeyPatch) -> Non
         def step0_fc_inputs(requests: list, salt: str) -> tuple[torch.Tensor, list[int], list]:
             captured.clear()
             num_contexts.clear()
+            compact_rows.clear()
             outputs = llm.generate(requests, params, cache_salt=salt)
             cached = [output.cached_tokens for output in outputs]
+            # Step 0 keeps one row per request, including generation requests in a mixed batch.
+            if not any(cached):
+                assert compact_rows
+            for picked, returned, batch in compact_rows:
+                assert picked == returned == batch, compact_rows
             # Every context token not served from the cache reaches step 0.
             assert sum(t.shape[0] for t in captured) == sum(map(len, ids)) - sum(cached)
             return torch.cat(captured), cached, [output.outputs[0] for output in outputs]

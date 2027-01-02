@@ -9766,7 +9766,8 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
-        with self._profiler() as profile_step, self.hang_detector:
+        with self._profiler() as profile_step, self.hang_detector, \
+                self._private_loop_stream_scope():
             sample_state = None
             iter_start_time = time.time()
             iter_stats = None
@@ -11065,14 +11066,16 @@ class PyExecutor:
 
         Not taken with a two-model drafter, a guided decoder, a KV connector,
         an encoder-decoder model or multimodal encoder item scheduling, whose
-        side streams synchronize with the current stream.
+        side streams synchronize with the current stream. The loop may then
+        still leave the legacy default stream; see _private_loop_stream_scope.
         """
         if not (self._execution_stream_loop_armed and self.drafter is None and
                 self.draft_model_engine is None and self.guided_decoder is None
                 and self.kv_connector_manager is None
                 and not self.is_encoder_decoder
                 and not self._mm_encoder_item_scheduling_enabled):
-            yield
+            with self._private_loop_stream_scope():
+                yield
             return
         with torch.cuda.stream(self.execution_stream):
             self._loop_on_execution_stream = True
@@ -11080,6 +11083,30 @@ class PyExecutor:
                 yield
             finally:
                 self._loop_on_execution_stream = False
+
+    @contextmanager
+    def _private_loop_stream_scope(self) -> Iterator[None]:
+        """Run the executor loop on a private stream instead of the legacy default stream.
+
+        Taken only when the KV connector declares ``wants_private_loop_stream``.
+        Every other thread's per-thread default stream is ordered behind the
+        legacy default stream, so a transfer engine that host-waits on its own
+        per-thread stream would otherwise wait for the forward in flight. The
+        private stream carries the same work and waits in the same order.
+        """
+        # Read with a default: stand-in managers predate the declaration.
+        if getattr(self.kv_connector_manager, "wants_private_loop_stream",
+                   False) is not True:
+            yield
+            return
+        outer = torch.cuda.current_stream()
+        loop_stream = torch.cuda.Stream()
+        loop_stream.wait_stream(outer)
+        try:
+            with torch.cuda.stream(loop_stream):
+                yield
+        finally:
+            outer.wait_stream(loop_stream)
 
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
@@ -14275,6 +14302,8 @@ class PyExecutor:
                 self.active_requests)
 
         cancelled_model_ids = self._cancelled_disagg_model_request_ids()
+        if getattr(self, "canceled_req_ids", None):
+            cancelled_model_ids.update(self._context_first_harvest_ids())
         excluded_model_ids = cancelled_model_ids
         if (getattr(self, "kv_cache_transceiver", None) is not None
                 and self.disagg.supports_group_receive_cancellation is True):
@@ -17117,6 +17146,28 @@ class PyExecutor:
                 req.py_kv_receive_cancel_outcome is not None
                 or get_unique_rid(req) in closed_wires)
         }
+
+    def _context_first_harvest_ids(self) -> set[int]:
+        """Identify cancelled CTX work that the previous batch still owns.
+
+        Returns:
+            Request IDs to exclude from scheduling, not to retire here.
+        """
+        previous = getattr(self, "previous_batch", None)
+        if (previous is None or self.kv_cache_transceiver is None
+                or self.dist.pp_size != 1
+                or getattr(self, "is_encoder_decoder", False)
+                or getattr(self, "_mm_encoder_item_scheduling_enabled", False)):
+            return set()
+        # The ordinary prefill scheduler handles both text and multimodal chunks.
+        cancelled = set(self.canceled_req_ids)
+        held = set()
+        for req in previous.scheduled_requests.context_requests:
+            cancel_id = req.parent_request_id if req.is_child else req.py_request_id
+            if (cancel_id in cancelled and req.is_context_only_request
+                    and self.supports_logical_context_cancellation(req)):
+                held.add(req.py_request_id)
+        return held
 
     def _cancelled_disagg_model_request_ids(self) -> set[int]:
         """Identify qualified model work whose next scheduling is cancelled.

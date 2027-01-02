@@ -56,12 +56,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
     from cutlass.cutlass_dsl import BaseDSL, T, const_expr, dsl_user_op
+    from cutlass.experimental import primitives as prims
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
         ld_shared_b32,
         st_shared_b32,
     )
+    from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 
 #: Compute KV tile size per math warp group (2 WGs = 256 tokens per split).
 COMPUTE_BLOCK_KV = 128
@@ -583,6 +585,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 umma_mbar_0: cute.struct.MemRange[Int64, self.num_umma_stages * 2]
                 umma_mbar_1: cute.struct.MemRange[Int64, self.num_umma_stages * 2]
                 sfb_war_mbar: cute.struct.MemRange[Int64, 2]
+                sfb_ready_mbar: cute.struct.MemRange[Int64, 1]
                 tmem_holding_buf: Int32
 
             self.kernel(
@@ -798,9 +801,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 pipeline.PipelineUserType.Consumer, self.num_umma_stages
             )
 
-            tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=320)
-            sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
-            tmem_dealloc_barrier = pipeline.NamedBarrier(
+            tmem_alloc_barrier = SubsetNamedBarrier(barrier_id=1, num_threads=320)
+            # One arrival covers all SFB copies for a query.
+            sfb_ready = storage.sfb_ready_mbar.data_ptr()
+            if warp_idx == 0:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(sfb_ready, 1)
+
+            tmem_dealloc_barrier = SubsetNamedBarrier(
                 barrier_id=3, num_threads=self.num_math_threads
             )
             tmem = cutlass.memory.TmemAllocator(
@@ -1215,7 +1223,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 q_idx = batch_size
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
 
@@ -1306,8 +1314,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 tCtSFB1_s2t = thr_copy_s2t_sfb1.partition_D(tCtSFB1_compact)
                                 cute.copy(tiled_copy_s2t_sfb1, tCsSFB1_s2t, tCtSFB1_s2t)
 
-                            cute.arch.fence_view_async_tmem_store()
-                            sfb_sync_barrier.arrive_and_wait()
+                            # Signal the partner warp after the last SFB copy completes.
+                            with cute.arch.elect_one():
+                                tcgen05.commit(sfb_ready)
 
                         kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
                         kv_stage = kv_cons_state_umma_0.index
@@ -1403,7 +1412,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 q_idx = batch_size
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_1 = cute.make_tensor(
                     tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout
@@ -1435,6 +1444,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 if is_leader_cta:
                     num_k_blocks_1 = cute.size(tCrA_1.shape[2])
                     q_stage_1 = Int32(0)
+                    sfb_ready_phase = Int32(0)
 
                     while has_work:
                         q_idx_old = q_idx
@@ -1448,7 +1458,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 q_cons_state_umma_1.advance()
                             q_pipeline.consumer_wait(q_cons_state_umma_1)
                             q_stage_1 = q_cons_state_umma_1.index
-                            sfb_sync_barrier.arrive_and_wait()
+                            cute.arch.mbarrier_wait(sfb_ready, sfb_ready_phase)
+                            sfb_ready_phase ^= 1
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
                         kv_stage_1 = kv_cons_state_umma_1.index
@@ -1548,7 +1560,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
                 tmem.allocate(num_tmem_alloc_cols_total)
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
                 tCtAcc_base_1 = cute.make_tensor(
