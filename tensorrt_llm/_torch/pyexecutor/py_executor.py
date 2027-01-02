@@ -14617,11 +14617,18 @@ class PyExecutor:
         # encoded. If encoding stops early, also defer contexts whose outputs
         # are still missing. Only the named owners fail; the others keep their
         # cache references and retry on the next scheduling pass.
-        scheduled_requests.reset_context_requests([
-            request for request in scheduled_requests.context_requests
-            if request.request_id not in failed_request_ids
-            and is_mm_context_chunk_ready(request)
-        ])
+        kept_context_requests = []
+        deferred_context_requests = []
+        for request in scheduled_requests.context_requests:
+            if request.request_id in failed_request_ids:
+                continue
+            if is_mm_context_chunk_ready(request):
+                kept_context_requests.append(request)
+            else:
+                deferred_context_requests.append(request)
+        scheduled_requests.reset_context_requests(kept_context_requests)
+        if deferred_context_requests:
+            self._revert_context_chunks(deferred_context_requests)
         scheduled_requests.scheduled_mm_encoder_items = None
 
         self._handle_errors(error_msg,

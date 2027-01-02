@@ -815,6 +815,127 @@ def test_forward_multimodal_encoder_step_scopes_failure_to_item_owners():
     assert not is_multimodal_encoder_ready(deferred)
 
 
+@pytest.mark.parametrize("enable_joint_kv_cache_reuse", [False, True])
+def test_forward_multimodal_encoder_step_reverts_v2_kv_for_deferred_contexts(
+    enable_joint_kv_cache_reuse: bool,
+) -> None:
+    failed = make_mm_request(1, [4])
+    unrelated_context = make_llm_request(2)
+    deferred = make_mm_request(4, [4])
+    deferred.py_mm_encoder_state.set_item_cache_key(0, "pending-output", ready=False)
+    ready_context = make_mm_request(5, [4], ready=[0])
+    kv_cache_manager = Mock(spec=KVCacheManagerV2)
+    draft_kv_cache_manager = Mock(spec=KVCacheManagerV2)
+    handle_errors = Mock()
+
+    def fail_encoder(*_):
+        raise MultimodalEncoderRequestError("bad MM output", request_ids={failed.request_id})
+
+    executor = make_partial_executor(
+        _is_kv_manager_v2=True,
+        kv_cache_manager=kv_cache_manager,
+        draft_kv_cache_manager=draft_kv_cache_manager,
+        enable_joint_kv_cache_reuse=enable_joint_kv_cache_reuse,
+        active_requests=[failed, unrelated_context, deferred, ready_context],
+        model_engine=SimpleNamespace(forward_multimodal_encoder_items=fail_encoder),
+        _handle_errors=handle_errors,
+    )
+
+    scheduled_requests = ScheduledRequests()
+    scheduled_requests.reset_context_requests([failed, unrelated_context, deferred, ready_context])
+    scheduled_requests.scheduled_mm_encoder_items = {
+        failed.request_id: [0],
+        deferred.request_id: [0],
+    }
+
+    executor._forward_multimodal_encoder_step(scheduled_requests)
+
+    assert scheduled_requests.context_requests == [unrelated_context, ready_context]
+    assert scheduled_requests.scheduled_mm_encoder_items is None
+    kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(deferred)
+    if enable_joint_kv_cache_reuse:
+        draft_kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(deferred)
+    else:
+        draft_kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+    assert executor._num_dropped_ctx_chunks == 1
+    assert executor._num_reverted_ctx_tokens == deferred.context_chunk_size
+    handle_errors.assert_called_once_with(
+        "bad MM output",
+        requests=[failed],
+        charge_budget=False,
+    )
+
+
+def test_forward_multimodal_encoder_step_reverts_v2_capacity_and_completion_reservation() -> None:
+    failed = make_mm_request(1, [4])
+    deferred = make_mm_request(2, [4])
+    deferred.py_mm_encoder_state.set_item_cache_key(0, "pending-output", ready=False)
+    deferred.py_ctx_pre_resize_cap = 0
+    ready_context = make_mm_request(3, [4], ready=[0])
+    ready_context.py_ctx_pre_resize_cap = 0
+
+    class _FakeKVCache:
+        def __init__(self, capacity: int) -> None:
+            self.is_active = True
+            self.history_length = 0
+            self.capacity = capacity
+            self.resize_calls: list[tuple[int, int]] = []
+
+        def resize(self, capacity: int, history_length: int) -> bool:
+            self.resize_calls.append((capacity, history_length))
+            self.capacity = capacity
+            return True
+
+    deferred_cache = _FakeKVCache(capacity=16)
+    ready_cache = _FakeKVCache(capacity=16)
+    kv_cache_manager = object.__new__(KVCacheManagerV2)
+    kv_cache_manager.is_draft = False
+    kv_cache_manager._reserves_completion = True
+    kv_cache_manager._reserves_disagg_completion = False
+    kv_cache_manager._completion_limits = {
+        deferred.py_request_id: 5,
+        ready_context.py_request_id: 5,
+    }
+    kv_cache_manager._disagg_prealloc_credit = {}
+    kv_cache_manager._disagg_prealloc_inflight_used = {}
+    kv_cache_manager._sharing = None
+    kv_cache_manager.kv_cache_map = {
+        deferred.py_request_id: deferred_cache,
+        ready_context.py_request_id: ready_cache,
+    }
+
+    def fail_encoder(*_):
+        raise MultimodalEncoderRequestError("bad MM output", request_ids={failed.request_id})
+
+    executor = make_partial_executor(
+        _is_kv_manager_v2=True,
+        kv_cache_manager=kv_cache_manager,
+        enable_joint_kv_cache_reuse=False,
+        active_requests=[failed, deferred, ready_context],
+        model_engine=SimpleNamespace(forward_multimodal_encoder_items=fail_encoder),
+        _handle_errors=Mock(),
+    )
+
+    scheduled_requests = ScheduledRequests()
+    scheduled_requests.reset_context_requests([failed, deferred, ready_context])
+    scheduled_requests.scheduled_mm_encoder_items = {
+        failed.request_id: [0],
+        deferred.request_id: [0],
+    }
+
+    executor._forward_multimodal_encoder_step(scheduled_requests)
+
+    assert scheduled_requests.context_requests == [ready_context]
+    assert deferred.py_ctx_pre_resize_cap is None
+    assert deferred_cache.capacity == 0
+    assert deferred_cache.resize_calls == [(0, 0)]
+    assert deferred.py_request_id not in kv_cache_manager._completion_limits
+    assert ready_context.py_ctx_pre_resize_cap == 0
+    assert ready_cache.capacity == 16
+    assert ready_cache.resize_calls == []
+    assert kv_cache_manager._completion_limits == {ready_context.py_request_id: 5}
+
+
 def test_forward_multimodal_encoder_step_contains_model_contract_error():
     failed = make_mm_request(1, [4])
     failed.py_multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = ("image", 0)
