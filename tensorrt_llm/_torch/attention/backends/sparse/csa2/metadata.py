@@ -329,73 +329,6 @@ def full_prefill_worthwhile(rows: int, keys: int) -> bool:
     )
 
 
-# Ship rows only for a net predicted gain of 300 us per ratio-2 owner layer: a margin of twice the fixed exchange cost.
-PEER_OFFLOAD_MIN_GAIN_US = 300.0
-# Fused prefill selection time per scored (query row, key) pair of a ratio-2 owner layer (GB300 fit).
-_PEER_OFFLOAD_US_PER_ROW_KEY = 2.7e-6
-# One exchange: launches, plus the shipped bytes over NVLink at ~500 GB/s.
-_PEER_OFFLOAD_FIXED_US = 150.0
-_PEER_OFFLOAD_US_PER_BYTE = 2e-6
-# Shipped query rows come in multiples of this.
-PEER_OFFLOAD_ROW_QUANTUM = 1024
-# Offer columns: eligible, cost (us), group, rows, first row's prefix, keys, the fused runner's key capacity.
-PEER_OFFLOAD_FIELDS = 7
-# Bytes of one shipped query row per head (MXFP4 query, its scale word, FP32 weight) and of one key (+ scale).
-_PEER_OFFLOAD_ROW_HEAD_BYTES = 72
-_PEER_OFFLOAD_KEY_BYTES = 68
-
-
-@dataclass(frozen=True)
-class CSA2PeerOffload:
-    """The DEP2 indexer offload of fused group ``group`` (``keys`` keys) on each owner layer of this pass. The sender
-    scores rows ``[0, split)``, and the receiver scores rows ``[split, rows)`` after ``prefix + split`` tokens."""
-
-    sender: int
-    receiver: int
-    owners: tuple[int, ...]
-    group: int
-    split: int
-    rows: int
-    prefix: int
-    keys: int
-
-
-def _row_keys(rows: int, prefix: int, keys: int) -> float:
-    """Keys a ratio-2 owner's fused selection scores for ``rows`` query rows after ``prefix`` tokens, capped at
-    ``keys``."""
-    return rows * min(keys, (prefix + (rows + 1) / 2) / 2)
-
-
-def plan_peer_offload(
-    columns: list[list[int]], heads: int, top_k: int, owners: tuple[int, ...]
-) -> CSA2PeerOffload | None:
-    """The offload that both ranks derive from the exchanged offers, or None. It ships the tail of the costlier rank's
-    fused group that most lowers the slower rank, net of the exchange, if that gain reaches PEER_OFFLOAD_MIN_GAIN_US."""
-    eligible, cost, group, rows, prefix, keys, capacity = columns[:PEER_OFFLOAD_FIELDS]
-    if len(cost) != 2 or not all(eligible):
-        return None
-    sender = int(cost[1] > cost[0])
-    receiver = 1 - sender
-    if group[sender] < 0 or keys[sender] > capacity[receiver]:
-        return None
-    heavy, light = float(cost[sender]), float(cost[receiver])
-    total, first, width = rows[sender], prefix[sender], keys[sender]
-    best_us, best_split = heavy, None
-    for split in range(total - PEER_OFFLOAD_ROW_QUANTUM, -1, -PEER_OFFLOAD_ROW_QUANTUM):
-        shipped = total - split
-        moved = _PEER_OFFLOAD_US_PER_ROW_KEY * _row_keys(shipped, first + split, width)
-        payload = shipped * (heads * _PEER_OFFLOAD_ROW_HEAD_BYTES + top_k * 4)
-        exchange = _PEER_OFFLOAD_FIXED_US + _PEER_OFFLOAD_US_PER_BYTE * (
-            payload + width * _PEER_OFFLOAD_KEY_BYTES
-        )
-        slower = max(heavy - moved, light + moved) + exchange
-        if slower < best_us:
-            best_us, best_split = slower, split
-    if best_split is None or heavy - best_us < PEER_OFFLOAD_MIN_GAIN_US:
-        return None
-    return CSA2PeerOffload(sender, receiver, owners, group[sender], best_split, total, first, width)
-
-
 @dataclass
 class CSA2IndexerGroup:
     """One packed indexer group over query rows ``[first, last)``.
@@ -585,7 +518,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     csa2_global_max_positions: dict[int, int]
     csa2_kv_sources: dict[int, int | None]
     decoder_replay_plan: DecoderReplayPlan | None = None
-    csa2_indexer_offload: CSA2PeerOffload | None = None
     # Whole-prompt endpoints, frozen before overlap scheduling advances requests.
     # Unlike prompt_lens, these are not the current context chunk lengths.
     decoder_context_ends: tuple[int, ...] | None = None
@@ -611,10 +543,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             self.runtime_features = features
 
     def get_adp_token_counts(self) -> list[int]:
-        """Input rows, decoder rows, and whether this rank's replay plan must run; then, when the
-        cache arms the peer offload, this rank's offer.
+        """Input rows, decoder rows, and whether this rank's replay plan must run.
 
-        The third count is 1 when the local plan rewrites metadata (row compaction,
+        The last count is 1 when the local plan rewrites metadata (row compaction,
         SWA floors or a private decoder cache), so this rank enters the decoder
         replay whatever its peers' counts are.
         """
@@ -624,81 +555,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             plan.num_replay_tokens if plan and plan.replays_local_tokens else input_tokens
         )
         required = int(plan is not None and plan.updates_local_metadata)
-        counts = [input_tokens, decoder_tokens, required]
-        if self.kv_cache_manager.indexer_peer_offload:
-            counts += self._peer_offload_offer()
-        return counts
-
-    def _peer_offload_owners(self) -> tuple[int, ...]:
-        """Ratio-2 FULL owners whose prefill selection may use the fused runner."""
-        layout = self.kv_cache_manager.layout
-        return tuple(
-            sorted(
-                {
-                    layer.kv_source
-                    for layer in (layout.layer(index) for index in layout.index_source_layer_ids)
-                    if layer.mode == CSA2Mode.FULL
-                    and layout.compress_ratios[layer.kv_source] == 2
-                    and layer.kv_source != layout.candidate_source_layer_id
-                }
-            )
-        )
-
-    def _peer_offload_offer(self) -> list[int]:
-        """This rank's ``PEER_OFFLOAD_FIELDS`` offer columns; a context prepare deferred to the first CSA2 layer
-        runs first, so they describe this pass's groups."""
-        none = [0, 0, -1, 0, 0, 0, 0]
-        owners = self._peer_offload_owners()
-        if not owners or self.is_cuda_graph or torch.cuda.is_current_stream_capturing():
-            return none
-        if self._csa2_pending_prepare is not None:
-            self._prepare_deferred()
-        if self._csa2_pending_owner_tables is not None:
-            self._prepare_pending_owner_tables()
-        if any(owner not in self.csa2_indexer_groups for owner in owners):
-            return none
-        capacity = int(self.kv_cache_manager.throwaway_topk.num_keys)
-        contexts = self.csa2_num_context_requests
-        width = self.csa2_global_max_positions[owners[0]]
-        cost = _PEER_OFFLOAD_US_PER_ROW_KEY * sum(
-            _row_keys(end - begin, prefix, width)
-            for (begin, end), prefix in zip(
-                self.csa2_request_query_ranges[:contexts],
-                self.csa2_request_start_positions[:contexts],
-            )
-        )
-        groups = [self.csa2_indexer_groups[owner] for owner in owners]
-
-        def shape(group):
-            return (group.lo, group.hi, group.keys, group.throwaway_prefix_len)
-
-        best, best_keys = -1, 0.0
-        for index, group in enumerate(groups[0]):
-            if (
-                not group.is_prefill
-                or group.sizes is not None
-                or group.throwaway_prefix_len is None
-                or any(
-                    len(other) <= index or shape(other[index]) != shape(group)
-                    for other in groups[1:]
-                )
-            ):
-                continue
-            row_keys = _row_keys(group.hi - group.lo, group.throwaway_prefix_len, group.keys)
-            if row_keys > best_keys:
-                best, best_keys = index, row_keys
-        if best < 0:
-            return [1, int(cost), -1, 0, 0, 0, capacity]
-        group = groups[0][best]
-        return [
-            1,
-            int(cost),
-            best,
-            group.hi - group.lo,
-            group.throwaway_prefix_len,
-            group.keys,
-            capacity,
-        ]
+        return [input_tokens, decoder_tokens, required]
 
     def set_adp_token_counts(self, counts: list[list[int]]) -> list[int]:
         """Keep or drop the replay plan by one decision that every attention-DP rank shares.
@@ -706,17 +563,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         A replaying rank runs the decoder half's MoE collectives from the decoder-pass
         graph at its bucket's static shapes, so every peer -- an idle rank running a
         dummy step included -- must replay alongside it. An identity plan is dropped
-        only when no rank requires its plan and no rank compacts rows. With the peer
-        offload on, the trailing offer columns give this pass's ``csa2_indexer_offload``.
+        only when no rank requires its plan and no rank compacts rows.
         """
-        self.csa2_indexer_offload = None
-        if self.kv_cache_manager.indexer_peer_offload:
-            offers, counts = counts[3:], counts[:3]
-            if all(offers[0]):
-                layout = self.kv_cache_manager.layout
-                self.csa2_indexer_offload = plan_peer_offload(
-                    offers, layout.index_heads, layout.index_topk, self._peer_offload_owners()
-                )
         input_counts, decoder_counts, required = counts
         plan = self.decoder_replay_plan
         if plan is None:
@@ -739,7 +587,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_deferred_decode_outputs = False
         self._csa2_steady_snapshot = None
         self.decoder_replay_plan = None
-        self.csa2_indexer_offload = None
         self.decoder_context_ends = None
         params = self.sparse_metadata_params
         if isinstance(params, CSA2MetadataParams):
@@ -2228,7 +2075,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         self._csa2_deferred_decode_outputs = False
         self._csa2_context_geometry = None
-        self.csa2_indexer_offload = None
         if self.is_cuda_graph and hasattr(self, "_csa2_replay_capture_signature"):
             pending = getattr(self, "_csa2_pending_replay", None)
             signature = (

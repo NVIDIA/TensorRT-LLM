@@ -1358,7 +1358,7 @@ def test_csa2_prefill_workspace_requires_tp_agreement(
         modeling_v2_target=object if modeling_v2 else None,
         pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128),
     )
-    owner._config = SimpleNamespace(max_num_tokens=tokens, context_server=True)
+    owner._config = SimpleNamespace(max_num_tokens=tokens)
     owner._warmup_timer = SimpleNamespace(purpose="final_executor")
     owner.dist.tp_allgather.return_value = [local_ready, peer_ready]
     manager = Mock(
@@ -1384,9 +1384,7 @@ def test_csa2_prefill_workspace_requires_tp_agreement(
             prewarm.assert_not_called()
 
     owner.dist.tp_allgather.assert_called_once_with(local_ready)
-    manager.attach_fused_prefill.assert_called_with(
-        runner if peer_ready else None, context_server=True
-    )
+    assert manager.throwaway_topk is (runner if peer_ready else None)
 
 
 @pytest.mark.cpu_only

@@ -80,7 +80,6 @@ from .kernel import (
 )
 from .metadata import (
     CSA2IndexerGroup,
-    CSA2PeerOffload,
     CSA2TrtllmMetadata,
     block_select_batch,
     csa2_side_stream,
@@ -692,239 +691,6 @@ class CSA2Indexer(Indexer):
         )
         return True
 
-    def _peer_offload(
-        self,
-        metadata: CSA2TrtllmMetadata,
-        kv_source: int,
-        publish: Optional[Callable[..., None]],
-        candidates: torch.Tensor | None,
-        graph_mode: bool,
-    ) -> CSA2PeerOffload | None:
-        """This pass's DEP2 offload when this layer takes part. Every condition is the same on both ranks."""
-        plan = metadata.csa2_indexer_offload
-        if (
-            plan is None
-            or graph_mode
-            or publish is not None
-            or candidates is not None
-            or kv_source not in plan.owners
-            or self.head_dim != 128
-            or self.n_heads != 32
-            or self.top_k.prefill_implementation != TopKImplementation.CUTE_DSL_GVR
-            or self.top_k.gvr_deterministic
-        ):
-            return None
-        return plan
-
-    def _run_fused_tiles(
-        self,
-        metadata: CSA2TrtllmMetadata,
-        q: torch.Tensor,
-        weights: torch.Tensor,
-        q_scale: torch.Tensor,
-        keys: torch.Tensor,
-        scales: torch.Tensor,
-        output: torch.Tensor,
-        prefix: int,
-    ) -> torch.Tensor:
-        """Run the fused selection over consecutive rows after ``prefix`` tokens, in the owner's tiles. The device
-        status it returns is nonzero after a declined tile or a kernel error."""
-        runner = cast("CSA2CacheManager", metadata.kv_cache_manager).throwaway_topk
-        status = torch.zeros(1, dtype=torch.int32, device=q.device)
-        step = min(metadata.indexer_max_chunk_size, runner.max_chunk_size)
-        for start in range(0, len(q), step):
-            tile = slice(start, start + step)
-            if not runner.run_chunk(
-                q[tile],
-                weights[tile],
-                keys,
-                scales,
-                output[tile],
-                kv_prefix_len=prefix + start,
-                plan_cache={},
-                q_scale=q_scale[tile],
-            ):
-                status.fill_(1)
-                break
-            status.bitwise_or_(runner._wrapper.repair_error)
-        return status
-
-    def _offload_begin(
-        self,
-        metadata: CSA2TrtllmMetadata,
-        kv_source: int,
-        plan: CSA2PeerOffload,
-        q_data: torch.Tensor,
-        weights: torch.Tensor,
-        q_scale: torch.Tensor,
-        visible: torch.Tensor,
-        output: torch.Tensor,
-    ) -> tuple:
-        """Ship the group's tail rows and keys to the peer, or take them, then score this side's rows. Both sides
-        finish every planned exchange: one that cannot take part sends placeholders or a bad status."""
-        self._join_index_ready()
-        runner = cast("CSA2CacheManager", metadata.kv_cache_manager).throwaway_topk
-        mapping = metadata.mapping
-        device = q_data.device
-        shipped = plan.rows - plan.split
-        rows, keys = [0, 0], [0, 0]
-        rows[plan.sender], keys[plan.sender] = shipped, plan.keys
-        usable = not runner._failed and runner.can_run(plan.keys)
-        if mapping.tp_rank == plan.sender:
-            groups = metadata.csa2_indexer_groups.get(kv_source, ())
-            group = groups[plan.group] if plan.group < len(groups) else None
-            if not (
-                usable
-                and group is not None
-                and (group.hi - group.lo, group.throwaway_prefix_len, group.keys)
-                == (plan.rows, plan.prefix, plan.keys)
-            ):
-                allgather(
-                    [
-                        tensor.new_zeros((shipped, *tensor.shape[1:]))
-                        for tensor in (q_data, q_scale, weights)
-                    ],
-                    mapping,
-                    0,
-                    rows,
-                )
-                allgather(
-                    [
-                        torch.zeros((plan.keys, INDEX_DATA_BYTES), dtype=torch.int8, device=device),
-                        torch.zeros(plan.keys, dtype=torch.int32, device=device),
-                    ],
-                    mapping,
-                    0,
-                    keys,
-                )
-                return (None,)
-            lo, hi = group.lo, group.hi
-            first = lo + plan.split
-            stage = runner._k_stage[: plan.keys].view(torch.int8)
-            stage_scales = runner._k_scale_stage[: plan.keys].view(torch.int32).flatten()
-            data, scales, valid, bounds = self._gather_prefix(
-                metadata,
-                kv_source,
-                group.descriptors,
-                group.keys,
-                hi - lo,
-                visible,
-                data_out=stage,
-                scales_out=stage_scales,
-            )
-            allgather([q_data[first:hi], q_scale[first:hi], weights[first:hi]], mapping, 0, rows)
-            allgather([data, scales], mapping, 0, keys)
-            status = self._run_fused_tiles(
-                metadata,
-                q_data[lo:first],
-                weights[lo:first],
-                q_scale[lo:first],
-                data,
-                scales,
-                output[lo:first],
-                plan.prefix,
-            )
-            ends = torch.arange(
-                plan.prefix + 1,
-                plan.prefix + 1 + plan.rows,
-                dtype=torch.int32,
-                device=q_data.device,
-            )
-            status.bitwise_or_((bounds[2] != ends.div_(2, rounding_mode="floor")).any().int())
-            return group, valid, bounds, status
-        q_rows, q_scales, w_rows = allgather(
-            [q_data[:0], q_scale[:0], weights[:0]], mapping, 0, rows
-        )
-        key_rows, key_scales = allgather(
-            [
-                torch.empty((0, INDEX_DATA_BYTES), dtype=torch.int8, device=device),
-                torch.empty(0, dtype=torch.int32, device=device),
-            ],
-            mapping,
-            0,
-            keys,
-        )
-        selected = torch.empty((shipped + 1, self.index_topk), dtype=torch.int32, device=device)
-        if usable:
-            stage = runner._k_stage[: plan.keys].view(torch.int8)
-            stage_scales = runner._k_scale_stage[: plan.keys].view(torch.int32).flatten()
-            stage.copy_(key_rows)
-            stage_scales.copy_(key_scales)
-            # Row i reads only its query, weights and keys up to (prefix + i + 1) // 2: the owner's rows.
-            status = self._run_fused_tiles(
-                metadata,
-                q_rows,
-                w_rows,
-                q_scales,
-                stage,
-                stage_scales,
-                selected[:shipped],
-                plan.prefix + plan.split,
-            )
-            # A new plan clears a kernel error flag; replan at the next use.
-            runner._planned_key = None
-        else:
-            status = torch.ones(1, dtype=torch.int32, device=device)
-        # One more row carries the status back with the selections.
-        selected[shipped:].copy_(status.expand(1, self.index_topk))
-        return (selected,)
-
-    def _offload_finish(
-        self,
-        metadata: CSA2TrtllmMetadata,
-        kv_source: int,
-        plan: CSA2PeerOffload,
-        pending: tuple,
-        q_data: torch.Tensor,
-        weights: torch.Tensor,
-        q_scale: torch.Tensor,
-        visible: torch.Tensor,
-        output: torch.Tensor,
-    ) -> None:
-        """Return the peer's selections; the sender finalizes its group, or redoes it locally on a bad status."""
-        mapping = metadata.mapping
-        shipped = plan.rows - plan.split
-        rows = [0, 0]
-        rows[plan.receiver] = shipped + 1
-        if mapping.tp_rank == plan.receiver:
-            allgather([pending[0]], mapping, 0, rows)
-            return
-        (selected,) = allgather([output[:0]], mapping, 0, rows)
-        if pending[0] is None:
-            # Placeholders went out; this rank's group loop scored the group itself.
-            return
-        group, valid, bounds, status = pending
-        lo, hi = group.lo, group.hi
-        output[lo + plan.split : hi].copy_(selected[:shipped])
-        status.bitwise_or_(selected[shipped, :1])
-        if status.item():
-            logger.info_once(
-                "CSA2 peer offload: redoing a group locally after a declined tile or bound mismatch.",
-                key="csa2_peer_offload_redo",
-            )
-            # A new plan clears the kernel error flag for later layers.
-            cast("CSA2CacheManager", metadata.kv_cache_manager).throwaway_topk._planned_key = None
-            self._run_packed_group(
-                metadata,
-                kv_source,
-                group,
-                q_data,
-                weights,
-                q_scale,
-                visible,
-                output,
-                None,
-                (),
-                None,
-                None,
-                0,
-                fused_ok=False,
-            )
-            return
-        finalize_selection_(
-            output[lo:hi], group.width, valid=valid, row_starts=bounds[0], row_lengths=bounds[2]
-        )
-
     def _packed_group_schedule(
         self,
         metadata: CSA2TrtllmMetadata,
@@ -980,7 +746,6 @@ class CSA2Indexer(Indexer):
         radix: tuple[torch.Tensor, torch.Tensor] | None,
         prior: Optional[torch.Tensor],
         prior_start: int,
-        fused_ok: bool = True,
     ) -> None:
         """Score a prepared group against its compressed prefixes, tiling the queries as needed.
 
@@ -989,16 +754,14 @@ class CSA2Indexer(Indexer):
         is logical position ``j`` and TopK writes the selected positions
         directly. Attention staging skips a selection without an allocated
         page. ``publish`` receives a candidate source's logits before selection.
-        TP-split prefill groups are gathered with the ``sharded`` rows. Without
-        ``fused_ok`` (a peer offload's local redo), the group skips the fused runner.
+        TP-split prefill groups are gathered with the ``sharded`` rows.
         """
         first, last, lo, hi = group.first, group.last, group.lo, group.hi
         if group.width <= 0 and group.sizes is None:
             output[first:last].fill_(-1)
             return
         fused = (
-            fused_ok
-            and group.keys > 0
+            group.keys > 0
             and group.throwaway_prefix_len is not None
             and publish is None
             and self._try_run_throwaway(
@@ -1976,14 +1739,6 @@ class CSA2Indexer(Indexer):
                 else 0,
             )
         )
-        offload = self._peer_offload(metadata, layer.kv_source, publish, candidates, graph_mode)
-        pending = (
-            self._offload_begin(
-                metadata, layer.kv_source, offload, q_fp8, weights, q_scale, visible, logical
-            )
-            if offload is not None
-            else None
-        )
         if (
             self.options.skip_indexer_for_short_seqs
             and publish is None
@@ -1997,18 +1752,6 @@ class CSA2Indexer(Indexer):
             slots = metadata.global_slot_tile(self.layer_idx, 0, count, positions)
             positions = torch.where(slots >= 0, positions, -1)
             self._select_all_visible(positions, visible, logical)
-            if offload is not None:
-                self._offload_finish(
-                    metadata,
-                    layer.kv_source,
-                    offload,
-                    pending,
-                    q_fp8,
-                    weights,
-                    q_scale,
-                    visible,
-                    logical,
-                )
             if prior is not None:
                 metadata.publish_indexer_prior(self.layer_idx, logical)
             return logical
@@ -2053,17 +1796,7 @@ class CSA2Indexer(Indexer):
                     (count, 10, self.index_topk), dtype=torch.int32, device=device
                 )
                 radix = (radix_indices, torch.empty_like(radix_indices, dtype=torch.float32))
-            groups = metadata.csa2_indexer_groups[layer.kv_source]
-            sent = (
-                offload.group
-                if offload is not None
-                and metadata.mapping.tp_rank == offload.sender
-                and pending[0] is not None
-                else None
-            )
-            for index, group in enumerate(groups):
-                if index == sent:
-                    continue
+            for group in metadata.csa2_indexer_groups[layer.kv_source]:
                 if group.is_prefill or paged is None:
                     self._run_packed_group(
                         metadata,
@@ -2080,18 +1813,6 @@ class CSA2Indexer(Indexer):
                         prior,
                         decode_start,
                     )
-            if offload is not None:
-                self._offload_finish(
-                    metadata,
-                    layer.kv_source,
-                    offload,
-                    pending,
-                    q_fp8,
-                    weights,
-                    q_scale,
-                    visible,
-                    logical,
-                )
         else:
             if decode_start < count and paged is None:
                 raise ValueError(
