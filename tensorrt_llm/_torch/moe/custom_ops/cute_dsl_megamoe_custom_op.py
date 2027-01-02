@@ -3683,6 +3683,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ``get_valid_tactics`` enumerates the upstream-tested geometries
         and validates each against the kernel-side constraints.
         """
+        # Its timings depend on the other ranks.
+        supports_timing_cache = False
 
         # Keep metadata with its successful compiled kernel; failed traces are not cached.
         kernel_cache: dict = {}
