@@ -8,19 +8,30 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
+import subprocess
 import sys
+import sysconfig
 import threading
 import time
+import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from glob import glob
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, Optional
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 import yaml
 from jsonschema import Draft202012Validator
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 from test_common.error_utils import is_benign_line
 
 pytestmark = pytest.mark.cpu_only
@@ -35,6 +46,9 @@ def gates() -> SimpleNamespace:
     definitions = Path(__file__).resolve().parents[2] / "integration" / "defs"
     namespace = {
         "os": os,
+        "shutil": shutil,
+        "glob": glob,
+        "pd": pd,
         "Path": Path,
         "json": json,
         "deque": deque,
@@ -48,12 +62,19 @@ def gates() -> SimpleNamespace:
         "math": math,
         "yaml": yaml,
         "dataclass": dataclass,
+        "Any": Any,
+        "Optional": Optional,
+        "PerformanceParams": SimpleNamespace(
+            input_len_mean=64, input_len_std=16, output_len_mean=128, output_len_std=32
+        ),
+        "PRODUCTION_CLUSTER_TIMINGS": {},
     }
     sources = {
         "disaggregated/test_disaggregated.py": {
             "_FATAL_LOG_PATTERNS",
             "scan_logs_for_fatal_errors",
             "print_first_fatal_log_context",
+            "run_disaggregated_aiperf",
         },
         "stress_test/disaggregated/test_multinode.py": {
             "_generation_counters",
@@ -63,6 +84,12 @@ def gates() -> SimpleNamespace:
             "_Workload",
             "_AccuracyConfig",
             "_StressConfig",
+        },
+        "stress_test/stress_test.py": {
+            "aiperf_export_concurrency",
+            "aiperf_export_model_name",
+            "create_aiperf_command",
+            "extract_stress_test_metrics",
         },
     }
     for relative_path, names in sources.items():
@@ -485,3 +512,399 @@ def test_acceptance_requires_generation_evidence(
         ValueError, match="Acceptance checking requires speculation and per-request counters"
     ):
         gates._StressConfig.from_yaml(path)
+
+
+def _assert_requires_hostname_fix(spec: SpecifierSet) -> None:
+    assert spec, "aiperf requirement must constrain the version"
+    min_fixed = Version("0.14.0")
+    for broken in ("0.8.0", "0.9.0", "0.13.0", "0.13.99"):
+        assert Version(broken) not in spec, f"spec {spec} allows broken aiperf {broken}"
+    lower_bounds = [s for s in spec if s.operator in (">=", ">", "==", "===", "~=")]
+    assert lower_bounds and all(
+        Version(s.version.rstrip(".*")) >= min_fixed for s in lower_bounds
+    ), f"spec {spec} must require aiperf >= {min_fixed}"
+
+
+def test_aiperf_pins_include_hostname_default_fix() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel_path, check_marker in (
+        ("requirements-dev.txt", True),
+        ("examples/serve/requirements.txt", False),
+    ):
+        req_line = next(
+            line.split("#", 1)[0].strip()
+            for line in (repo_root / rel_path).read_text().splitlines()
+            if line.split("#", 1)[0].strip().startswith("aiperf")
+        )
+        req = Requirement(req_line)
+        assert req.name == "aiperf"
+        _assert_requires_hostname_fix(req.specifier)
+        if check_marker:
+            assert req.marker is not None
+            assert req.marker.evaluate({"python_version": "3.11"}) is True
+            assert req.marker.evaluate({"python_version": "3.13"}) is True
+
+    bench_script = (
+        repo_root / "examples/disaggregated/slurm/benchmark/run_benchmark_aiperf.sh"
+    ).read_text()
+    match = re.search(r"pip\s+install[^\n]*['\"]?(aiperf[^'\"\s]+)['\"]?", bench_script)
+    assert match is not None
+    bench_req = Requirement(match.group(1))
+    assert bench_req.name == "aiperf"
+    _assert_requires_hostname_fix(bench_req.specifier)
+
+
+def _write_wheel(
+    wheel_dir: Path,
+    name: str,
+    version: str,
+    requires: tuple[str, ...] = (),
+    extra_files: dict[str, str] | None = None,
+) -> Path:
+    whl = wheel_dir / f"{name}-{version}-py3-none-any.whl"
+    dist_info = f"{name}-{version}.dist-info"
+    req_lines = "".join(f"Requires-Dist: {req}\n" for req in requires)
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr(f"{name}/__init__.py", f'__version__ = "{version}"\n')
+        for rel, content in (extra_files or {}).items():
+            zf.writestr(rel, content)
+        zf.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{req_lines}",
+        )
+        zf.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr(f"{dist_info}/RECORD", "")
+    return whl
+
+
+@pytest.mark.parametrize("pip_mode", ["user", "target", "target_satisfied"])
+def test_slurm_benchmark_script_isolates_aiperf_install(tmp_path: Path, pip_mode: str) -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    script = repo_root / "examples/disaggregated/slurm/benchmark/run_benchmark_aiperf.sh"
+    base_python = Path(getattr(sys, "_base_executable", sys.executable))
+
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    dep_old = _write_wheel(wheel_dir, "dep_shared", "3.13.5")
+    dep_new = _write_wheel(wheel_dir, "dep_shared", "3.14.5")
+    probe_main = (
+        "import json, os, pathlib, subprocess, sys, aiperf, dep_shared\n"
+        "tok = None\n"
+        "if os.environ.get('EXPECT_TOKENIZER_DEP') == '1':\n"
+        "    import tokenizer_dep\n"
+        "    tok = tokenizer_dep.TOKENIZER_TAG\n"
+        "worker = json.loads(subprocess.check_output([\n"
+        "    sys.executable, '-c',\n"
+        "    'import json, os, aiperf, dep_shared; '\n"
+        "    'tok = (__import__(\"tokenizer_dep\").TOKENIZER_TAG '\n"
+        '    \'if os.environ.get("EXPECT_TOKENIZER_DEP") == "1" else None); \'\n'
+        "    'print(json.dumps({'\n"
+        '    \'"aiperf": aiperf.__version__, "aiperf_file": aiperf.__file__, \'\n'
+        '    \'"dep": dep_shared.__version__, "dep_file": dep_shared.__file__, \'\n'
+        "    '\"tokenizer_dep\": tok}))',\n"
+        "], text=True))\n"
+        "pathlib.Path(os.environ['TEST_PROFILE_LOG']).write_text(json.dumps({\n"
+        "    'aiperf': aiperf.__version__,\n"
+        "    'aiperf_file': aiperf.__file__,\n"
+        "    'dep': dep_shared.__version__,\n"
+        "    'dep_file': dep_shared.__file__,\n"
+        "    'tokenizer_dep': tok,\n"
+        "    'worker': worker,\n"
+        "}))\n"
+    )
+    aiperf_old = _write_wheel(
+        wheel_dir, "aiperf", "0.8.0", ("dep_shared>=3.13",), {"aiperf/__main__.py": probe_main}
+    )
+    aiperf_new = _write_wheel(
+        wheel_dir,
+        "aiperf",
+        "0.14.0",
+        ("dep_shared>=3.14",),
+        {"aiperf/__main__.py": probe_main},
+    )
+
+    user_base = tmp_path / "user_base"
+    user_site = Path(sysconfig.get_path("purelib", "posix_user", vars={"userbase": str(user_base)}))
+    user_site.mkdir(parents=True)
+    initial_user_wheels = (
+        (aiperf_new, dep_new) if pip_mode == "target_satisfied" else (aiperf_old, dep_old)
+    )
+    for whl in initial_user_wheels:
+        with zipfile.ZipFile(whl) as zf:
+            zf.extractall(user_site)
+
+    stub_dir = user_site / "tensorrt_llm/serve/scripts"
+    stub_dir.mkdir(parents=True)
+    for pkg in (
+        user_site / "tensorrt_llm/__init__.py",
+        user_site / "tensorrt_llm/serve/__init__.py",
+        stub_dir / "__init__.py",
+    ):
+        pkg.write_text("")
+    (stub_dir / "benchmark_serving.py").write_text(
+        "import json, os, pathlib, aiperf, dep_shared\n"
+        "pathlib.Path(os.environ['TEST_WARMUP_LOG']).write_text(json.dumps({\n"
+        "    'aiperf': aiperf.__version__,\n"
+        "    'dep': dep_shared.__version__,\n"
+        "    'dep_file': dep_shared.__file__,\n"
+        "}))\n"
+    )
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(base_python)
+    (bin_dir / "python3").symlink_to(base_python)
+    pip_shim = bin_dir / "pip"
+    pip_shim.write_text(f'#!/bin/sh\nexec "{base_python}" -m pip "$@"\n')
+    pip_shim.chmod(0o755)
+
+    shared_target = tmp_path / "shared_target"
+    shared_target.mkdir()
+    uses_target = pip_mode in ("target", "target_satisfied")
+    if pip_mode == "target":
+        for whl in (aiperf_old, dep_old):
+            with zipfile.ZipFile(whl) as zf:
+                zf.extractall(shared_target)
+    elif pip_mode == "target_satisfied":
+        # Bare source checkout on PYTHONPATH (no dist-info metadata).
+        with zipfile.ZipFile(aiperf_old) as zf:
+            for member in zf.namelist():
+                if not member.startswith("aiperf-"):
+                    zf.extract(member, shared_target)
+        with zipfile.ZipFile(dep_old) as zf:
+            for member in zf.namelist():
+                if not member.startswith("dep_shared-"):
+                    zf.extract(member, shared_target)
+    if uses_target:
+        (shared_target / "tokenizer_dep.py").write_text('TOKENIZER_TAG = "from_pythonpath"\n')
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    with zipfile.ZipFile(aiperf_old) as zf:
+        zf.extractall(work_dir)
+
+    pip_conf = tmp_path / "pip.conf"
+    install_cfg = "user = true" if pip_mode == "user" else f"target = {shared_target}"
+    pip_conf.write_text(
+        f"[global]\nno-index = true\nfind-links = {wheel_dir}\n[install]\n{install_cfg}\n"
+    )
+
+    tmp_root = tmp_path / "venv_tmp"
+    tmp_root.mkdir()
+    log_path = tmp_path / "logs"
+    profile_log = tmp_path / "profile.json"
+    warmup_log = tmp_path / "warmup.json"
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
+    env.update(
+        {
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "PYTHONUSERBASE": str(user_base),
+            "PIP_CONFIG_FILE": str(pip_conf),
+            "SLURM_PROCID": "0",
+            "TMPDIR": str(tmp_root),
+            "TEST_PROFILE_LOG": str(profile_log),
+            "TEST_WARMUP_LOG": str(warmup_log),
+        }
+    )
+    if uses_target:
+        env["PYTHONPATH"] = str(shared_target)
+        env["EXPECT_TOKENIZER_DEP"] = "1"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "test-model",
+            "dataset.jsonl",
+            "1",
+            "1",
+            "8",
+            "true",
+            str(log_path),
+            "127.0.0.1",
+            "8000",
+            "1",
+        ],
+        cwd=str(work_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+    profile_info = json.loads(profile_log.read_text())
+    assert profile_info["aiperf"] == "0.14.0"
+    assert profile_info["dep"] == "3.14.5"
+    assert Path(profile_info["aiperf_file"]).is_relative_to(tmp_root)
+    assert Path(profile_info["dep_file"]).is_relative_to(tmp_root)
+    assert profile_info["worker"]["aiperf"] == "0.14.0"
+    assert profile_info["worker"]["dep"] == "3.14.5"
+    assert Path(profile_info["worker"]["aiperf_file"]).is_relative_to(tmp_root)
+    assert Path(profile_info["worker"]["dep_file"]).is_relative_to(tmp_root)
+    if uses_target:
+        assert profile_info["tokenizer_dep"] == "from_pythonpath"
+        assert profile_info["worker"]["tokenizer_dep"] == "from_pythonpath"
+
+    warmup_info = json.loads(warmup_log.read_text())
+    expected_shared = shared_target if uses_target else user_site
+    assert warmup_info["aiperf"] == "0.8.0"
+    assert warmup_info["dep"] == "3.13.5"
+    assert Path(warmup_info["dep_file"]).is_relative_to(expected_shared)
+
+    assert list(tmp_root.iterdir()) == []
+    if pip_mode == "user":
+        assert list(shared_target.iterdir()) == []
+    else:
+        assert not list(shared_target.glob("aiperf-0.14.0*"))
+        assert not list(shared_target.glob("dep_shared-3.14.5*"))
+    post_exit = json.loads(
+        subprocess.check_output(
+            [
+                str(base_python),
+                "-c",
+                "import json, aiperf, dep_shared; "
+                "print(json.dumps({'aiperf': aiperf.__version__, 'aiperf_file': aiperf.__file__, "
+                "'dep': dep_shared.__version__}))",
+            ],
+            cwd=str(tmp_path),
+            env=env,
+            text=True,
+        )
+    )
+    assert post_exit["aiperf"] == "0.8.0"
+    assert post_exit["dep"] == "3.13.5"
+    assert Path(post_exit["aiperf_file"]).is_relative_to(expected_shared)
+
+
+def test_extract_stress_test_metrics_handles_014_and_legacy_exports(
+    gates: SimpleNamespace, tmp_path: Path
+) -> None:
+    for label, make_config in (
+        (
+            "aiperf_014",
+            lambda c: {
+                "models": {"items": [{"name": "Qwen3-0.6B"}]},
+                "phases": [
+                    {"name": "warmup", "exclude_from_results": True, "concurrency": 2},
+                    {"name": "profiling", "kind": "profiling", "concurrency": c},
+                ],
+            },
+        ),
+        (
+            "legacy",
+            lambda c: {
+                "endpoint": {"model_names": ["Qwen3-0.6B"]},
+                "loadgen": {"concurrency": c},
+            },
+        ),
+        (
+            "perf_analyzer",
+            lambda c: {
+                "model_names": ["Qwen3-0.6B"],
+                "perf_analyzer": {"stimulus": {"concurrency": c}},
+            },
+        ),
+    ):
+        root = tmp_path / label
+        # One conventionally named dir and one custom dir for the same model:
+        # fallback model attribution must group both under Qwen3-0.6B.
+        dirs = [
+            (root / "Qwen3-0.6B-openai-completions-concurrency64", 64, 10.0, 1000.0),
+            (root / "custom_dir_concurrency128", 128, 20.0, 2000.0),
+        ]
+        for run_dir, conc, req_tp, tok_tp in dirs:
+            run_dir.mkdir(parents=True)
+            payload = {
+                "input_config": make_config(conc),
+                "request_throughput": {"avg": req_tp},
+                "output_token_throughput": {"avg": tok_tp},
+            }
+            (run_dir / "profile_export_aiperf.json").write_text(json.dumps(payload))
+
+        results = gates.extract_stress_test_metrics(artifacts_dir=str(root))
+        assert list(results.keys()) == ["Qwen3-0.6B"]
+        assert results["Qwen3-0.6B"]["concurrency"] == 128
+        assert results["Qwen3-0.6B"]["throughput"] == 2000.0
+
+    assert gates.aiperf_export_concurrency({}) == 0
+
+
+def test_multinode_request_counts_exclude_warmup_phase(
+    gates: SimpleNamespace, minimax_workload, tmp_path: Path
+) -> None:
+    workload = replace(
+        minimax_workload, request_count=2, min_cancelled_requests=0, min_successful_requests=2
+    )
+    lines = [
+        json.dumps({"metadata": {"benchmark_phase": "warmup"}, "metrics": {}}),
+        json.dumps({"metadata": {"benchmark_phase": "profiling"}, "metrics": {}}),
+        json.dumps({"metadata": {"benchmark_phase": "profiling"}, "metrics": {}}),
+    ]
+    (tmp_path / "profile_export.jsonl").write_text("\n".join(lines) + "\n")
+    assert gates._check_aiperf_request_counts(tmp_path, workload) == 2
+
+
+def test_stress_and_disagg_aiperf_commands_set_request_count_and_dataset_entries(
+    gates: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stress_cmd = gates.create_aiperf_command(
+        "test-model",
+        "/models/test-model",
+        50000,
+        512,
+        "http://127.0.0.1:8000",
+        artifact_dir=str(tmp_path / "aiperf"),
+    )
+    assert stress_cmd[stress_cmd.index("--request-count") + 1] == "50000"
+    assert stress_cmd[stress_cmd.index("--num-dataset-entries") + 1] == "100"
+
+    recorded_cmds: list[list[str]] = []
+    recorded_expected: list[int | None] = []
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    proc = SimpleNamespace(process=Mock(), log_path=str(work_dir / "worker.log"))
+
+    globals_dict = gates.run_disaggregated_aiperf.__globals__
+    monkeypatch.setitem(
+        globals_dict,
+        "setup_disagg_cluster",
+        lambda *a, **k: ({"hostname": "127.0.0.1"}, [proc], [proc], proc, 8000, str(work_dir)),
+    )
+    monkeypatch.setitem(globals_dict, "wait_for_server", lambda *a, **k: True)
+    monkeypatch.setitem(
+        globals_dict, "check_call", lambda cmd, **k: recorded_cmds.append(list(cmd))
+    )
+    monkeypatch.setitem(globals_dict, "scan_logs_for_fatal_errors", lambda *a, **k: {})
+    monkeypatch.setitem(
+        globals_dict,
+        "enforce_aiperf_error_rate",
+        lambda *a, **k: recorded_expected.append(k.get("expected_records")),
+    )
+    monkeypatch.setitem(globals_dict, "terminate", lambda *a, **k: None)
+    monkeypatch.setitem(globals_dict, "archive_process_logs", lambda *a, **k: None)
+
+    cases = [
+        (4, 8, "8", "100", 8),
+        (4, None, "10", "64", 10),
+        (8, None, "16", "64", 16),
+    ]
+    for concurrency, request_count, exp_req, exp_entries, exp_gate in cases:
+        recorded_cmds.clear()
+        recorded_expected.clear()
+        gates.run_disaggregated_aiperf(
+            config_file=str(tmp_path / "config.yaml"),
+            model_path="/models/test-model",
+            concurrency=concurrency,
+            request_count=request_count,
+            env={},
+            cwd=str(tmp_path),
+        )
+        assert len(recorded_cmds) == 1
+        cmd = recorded_cmds[0]
+        assert cmd[cmd.index("--request-count") + 1] == exp_req
+        assert cmd[cmd.index("--num-dataset-entries") + 1] == exp_entries
+        assert recorded_expected == [exp_gate]
