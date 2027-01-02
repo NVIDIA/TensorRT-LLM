@@ -105,6 +105,7 @@ def _counters_stub():
     mgr.enable_block_reuse = True
     mgr.is_draft = False
     mgr.local_num_mamba_layers = 1
+    mgr.enable_joint_kv_cache_reuse = False
     mgr.block_reuse_policy = BlockReusePolicy.PER_REQUEST
     mgr.conversation_manager = None
     mgr._branch_snapshot_points = {}
