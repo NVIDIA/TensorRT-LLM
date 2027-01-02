@@ -565,13 +565,28 @@ class TokenBanHandler(ABC):
 
         Rows and cols are packed into one ``[2, N]`` tensor so the host-to-device
         copy is a single transfer; the two index rows are split on the device.
+        Token IDs outside ``[0, vocab_size)`` (such as multimodal placeholder IDs
+        in prompt n-grams or out-of-range user bad/stop words) are dropped on the
+        host so they neither wrap negative indices onto valid tokens nor trigger
+        a CUDA device-side assert.
         """
         if not bans.rows:
             return
+        vocab_size = logits.size(-1)
+        if vocab_size <= 0:
+            return
+        rows: list[int] = []
+        cols: list[int] = []
+        for r, c in zip(bans.rows, bans.cols):
+            if 0 <= c < vocab_size:
+                rows.append(r)
+                cols.append(c)
+        if not rows:
+            return
         neg_inf = torch.full((), float("-inf"), dtype=logits.dtype, device=logits.device)
-        rowcol_idx = torch.tensor(
-            [bans.rows, bans.cols], dtype=torch.long, pin_memory=prefer_pinned()
-        ).to(logits.device, non_blocking=True)
+        rowcol_idx = torch.tensor([rows, cols], dtype=torch.long, pin_memory=prefer_pinned()).to(
+            logits.device, non_blocking=True
+        )
         logits.index_put_((rowcol_idx[0], rowcol_idx[1]), neg_inf, accumulate=False)
 
 
@@ -677,6 +692,9 @@ class OverlappedTokenBanHandler(TokenBanHandler):
         ``torch.where`` update keeps the op shape-static (boolean-mask indexing
         would force a device-to-host sync).
         """
+        vocab_size = logits.size(-1)
+        if vocab_size <= 0:
+            return
         neg_inf = torch.full((), float("-inf"), dtype=logits.dtype, device=logits.device)
         device = logits.device
 
@@ -689,21 +707,39 @@ class OverlappedTokenBanHandler(TokenBanHandler):
                 bans.dev_slots, dtype=torch.long, pin_memory=prefer_pinned()
             ).to(device, non_blocking=True)
             prev_tokens = new_tokens_cuda[0].index_select(0, dev_slot_idx)[:, 0].to(torch.long)
-            logits.index_put_((dev_row_idx, prev_tokens), neg_inf, accumulate=False)
+            in_range = (prev_tokens >= 0) & (prev_tokens < vocab_size)
+            safe_cols = prev_tokens.clamp(0, vocab_size - 1)
+            # Keep shape static (no device sync) while leaving out-of-range tokens untouched.
+            updated = torch.where(in_range, neg_inf, logits[dev_row_idx, safe_cols])
+            logits.index_put_((dev_row_idx, safe_cols), updated, accumulate=False)
 
         if bans.cond_rows:
             assert new_tokens_cuda is not None
-            cond_row_idx = torch.tensor(
-                bans.cond_rows, dtype=torch.long, pin_memory=prefer_pinned()
-            ).to(device, non_blocking=True)
-            cond_col_idx = torch.tensor(
-                bans.cond_cols, dtype=torch.long, pin_memory=prefer_pinned()
-            ).to(device, non_blocking=True)
-            slot_idx = torch.tensor(
-                bans.cond_slots, dtype=torch.long, pin_memory=prefer_pinned()
-            ).to(device, non_blocking=True)
+            cond_rows: list[int] = []
+            cond_cols: list[int] = []
+            cond_slots: list[int] = []
+            cond_expected: list[int] = []
+            for r, c, s, exp in zip(
+                bans.cond_rows, bans.cond_cols, bans.cond_slots, bans.cond_expected
+            ):
+                if 0 <= c < vocab_size:
+                    cond_rows.append(r)
+                    cond_cols.append(c)
+                    cond_slots.append(s)
+                    cond_expected.append(exp)
+            if not cond_rows:
+                return
+            cond_row_idx = torch.tensor(cond_rows, dtype=torch.long, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            )
+            cond_col_idx = torch.tensor(cond_cols, dtype=torch.long, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            )
+            slot_idx = torch.tensor(cond_slots, dtype=torch.long, pin_memory=prefer_pinned()).to(
+                device, non_blocking=True
+            )
             expected = torch.tensor(
-                bans.cond_expected, dtype=new_tokens_cuda.dtype, pin_memory=prefer_pinned()
+                cond_expected, dtype=new_tokens_cuda.dtype, pin_memory=prefer_pinned()
             ).to(device, non_blocking=True)
             # Previous step's token per request (single step, single beam).
             prev_tokens = new_tokens_cuda[0].index_select(0, slot_idx)[:, 0]

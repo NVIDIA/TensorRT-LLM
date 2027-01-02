@@ -581,3 +581,76 @@ class TestAddMinLengthBans:
         logits = self._run_overlapped([lagging, fresh], pending_steps=[0, 1])
         assert self._banned_cols(logits[0]) == {self.END_ID}
         assert self._banned_cols(logits[1]) == set()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestTokenBanBounds:
+    """Out-of-vocab and negative token IDs are ignored instead of wrapping or aborting CUDA."""
+
+    VOCAB = 16
+
+    class _Req(TestApplyBadWords.MockLlmRequest):
+        def get_num_tokens(self, beam_idx):
+            return len(self._tokens)
+
+    def test_negative_bad_word_id_does_not_wrap(self):
+        req = self._Req(tokens=[1, 2], bad_words=[[-1], [3]])
+        logits = torch.zeros((1, self.VOCAB), device="cuda")
+        handler = SynchronousTokenBanHandler()
+        bans = handler.generate_ban_list(cast(list[LlmRequest], [req]), [1], [1], [None])
+        handler.apply_ban_list(logits, bans)
+        torch.cuda.synchronize()
+        assert TestApplyBadWords._banned_cols(logits[0]) == {3}
+
+    def test_conditional_negative_bad_word_id_does_not_wrap(self):
+        req = self._Req(tokens=[1], bad_words=[[5, -2], [5, 4]], seq_slot=0)
+        logits = torch.zeros((1, self.VOCAB), device="cuda")
+        new_tokens_cuda = torch.zeros((1, 2, 1), device="cuda", dtype=torch.int32)
+        new_tokens_cuda[0, 0, 0] = 5
+        handler = OverlappedTokenBanHandler()
+        bans = handler.generate_ban_list(
+            cast(list[LlmRequest], [req]), [1], [1], [None], stale_by_one=[True]
+        )
+        handler.apply_ban_list(logits, bans, new_tokens_cuda=new_tokens_cuda)
+        torch.cuda.synchronize()
+        assert TestApplyBadWords._banned_cols(logits[0]) == {4}
+
+    def test_oov_prompt_tokens_with_no_repeat_ngram_are_ignored(self):
+        req = self._Req(tokens=[7, 151655, 4], prompt_len=3)
+        logits = torch.zeros((1, self.VOCAB), device="cuda")
+        handler = SynchronousTokenBanHandler()
+        bans = handler.generate_ban_list(cast(list[LlmRequest], [req]), [1], [1], [1])
+        handler.apply_ban_list(logits, bans)
+        torch.cuda.synchronize()
+        assert TestApplyBadWords._banned_cols(logits[0]) == {4, 7}
+
+    def test_oov_conditional_and_device_tokens_are_ignored(self):
+        req = self._Req(tokens=[3], bad_words=[[999, 151655], [999, 6]], prompt_len=1, seq_slot=0)
+        logits = torch.arange(self.VOCAB, dtype=torch.float32, device="cuda").unsqueeze(0)
+        expected = logits.clone()
+        expected[0, 3] = float("-inf")
+        expected[0, 6] = float("-inf")
+        new_tokens_cuda = torch.zeros((1, 2, 1), device="cuda", dtype=torch.int32)
+        new_tokens_cuda[0, 0, 0] = 999
+        handler = OverlappedTokenBanHandler()
+        bans = handler.generate_ban_list(
+            cast(list[LlmRequest], [req]), [1], [1], [1], stale_by_one=[True]
+        )
+        handler.apply_ban_list(logits, bans, new_tokens_cuda=new_tokens_cuda)
+        torch.cuda.synchronize()
+        assert torch.equal(logits, expected)
+
+    def test_negative_device_token_leaves_other_logits_unchanged(self):
+        req = self._Req(tokens=[3], prompt_len=1, seq_slot=0)
+        logits = torch.arange(self.VOCAB, dtype=torch.float32, device="cuda").unsqueeze(0)
+        expected = logits.clone()
+        expected[0, 3] = float("-inf")
+        new_tokens_cuda = torch.zeros((1, 2, 1), device="cuda", dtype=torch.int32)
+        new_tokens_cuda[0, 0, 0] = -1
+        handler = OverlappedTokenBanHandler()
+        bans = handler.generate_ban_list(
+            cast(list[LlmRequest], [req]), [1], [1], [1], stale_by_one=[True]
+        )
+        handler.apply_ban_list(logits, bans, new_tokens_cuda=new_tokens_cuda)
+        torch.cuda.synchronize()
+        assert torch.equal(logits, expected)
