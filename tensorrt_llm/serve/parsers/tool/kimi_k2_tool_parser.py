@@ -36,22 +36,18 @@ class KimiK2ToolParser(BaseToolParser):
         self.tool_call_start_token: str = "<|tool_call_begin|>"
         self.tool_call_end_token: str = "<|tool_call_end|>"
 
-        self.tool_call_regex = re.compile(
-            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?P<function_arguments>\{.*?\})\s*<\|tool_call_end\|>"
+        # Match only the framing. JSON strings can contain literal tool tokens.
+        self._call_header = re.compile(
+            r"<\|tool_call_begin\|>\s*(?:functions\.)?(?P<name>[\w.-]+):(?P<index>\d+)\s*"
+            r"<\|tool_call_argument_begin\|>\s*(?=\{)"
         )
-
-        self.stream_tool_call_portion_regex = re.compile(
-            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?P<function_arguments>\{.*)"
-        )
+        self._call_end = re.compile(r"\s*" + re.escape(self.tool_call_end_token))
+        self._decoder = json.JSONDecoder()
 
         self._last_arguments = ""
         # Set once the stream reaches its first tool-call token. Like
         # detect_and_parse, streaming sends no text after that token.
         self._tool_calls_started = False
-
-        # Robust parser for ids like "functions.search:0", "functions.get-weather:0"
-        # or fallback "search:0"
-        self.tool_call_id_regex = re.compile(r"^(?:functions\.)?(?P<name>[\w.-]+):(?P<index>\d+)$")
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a KimiK2 format tool call."""
@@ -67,25 +63,20 @@ class KimiK2ToolParser(BaseToolParser):
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
         try:
-            # there are two possible captures - between tags, or between a
-            # tag and end-of-string so the result of
-            # findall is an array of tuples where one is a function call and
-            # the other is None
-            function_call_tuples = self.tool_call_regex.findall(text)
             tool_indices = self._get_tool_indices(tools)
-
-            logger.debug("function_call_tuples: %s", function_call_tuples)
-
             tool_calls = []
-            for match in function_call_tuples:
-                function_id, function_args = match
-                m = self.tool_call_id_regex.match(function_id)
-                if not m:
-                    logger.warning("Unexpected tool_call_id format: %s", function_id)
+            pos = 0
+            while match := self._call_header.search(text, pos):
+                pos = match.end()
+                try:
+                    _, pos = self._decoder.raw_decode(text, pos)
+                    function_idx = int(match.group("index"))
+                except (ValueError, RecursionError):
+                    # Skip malformed calls without losing later valid ones.
                     continue
-                function_name = m.group("name")
-                function_idx = int(m.group("index"))
-
+                if not self._call_end.match(text, pos):
+                    continue
+                function_name = match.group("name")
                 if function_name not in tool_indices:
                     logger.warning(f"Model attempted to call undefined function: {function_name}")
                     continue
@@ -96,7 +87,7 @@ class KimiK2ToolParser(BaseToolParser):
                     ToolCallItem(
                         tool_index=function_idx,
                         name=function_name,
-                        parameters=function_args,
+                        parameters=text[match.end() : pos],
                     )
                 )
 
@@ -160,29 +151,32 @@ class KimiK2ToolParser(BaseToolParser):
     def _parse_buffered_tool_call(self) -> List[ToolCallItem]:
         """Make one pass of ``parse_streaming_increment`` over the buffer."""
         current_text = self._buffer
-        match = self.stream_tool_call_portion_regex.search(current_text)
+        match = self._call_header.search(current_text)
         if not match:
             return []
-        function_id = match.group("tool_call_id")
-        function_args = match.group("function_arguments")
-
-        m = self.tool_call_id_regex.match(function_id)
-        if not m:
-            logger.warning("Unexpected tool_call_id format: %s", function_id)
-            return []
-        function_name = m.group("name")
+        function_name = match.group("name")
+        start = match.end()
+        try:
+            parsed_args, end = self._decoder.raw_decode(current_text, start)
+        except (ValueError, RecursionError) as exc:
+            # A new call where JSON was expected ends an unfinished, unsent
+            # call. A token inside a string is not a decoder error there.
+            if (
+                not self.current_tool_name_sent
+                and isinstance(exc, json.JSONDecodeError)
+                and current_text.startswith(self.tool_call_start_token, exc.pos)
+            ):
+                self._buffer = current_text[exc.pos :]
+                return []
+            # An incomplete object may span increments. Keep the original
+            # text so a client can concatenate deltas without re-encoding.
+            parsed_args = None
+            end = len(current_text)
 
         if not self.current_tool_name_sent and function_name not in self._tool_indices:
-            # Use the same call boundary as the whole-text parser, including
-            # recovery when a malformed call precedes a complete call.
-            complete = self.tool_call_regex.search(current_text, match.start())
-            if complete is None:
-                return []
-            if complete.start() != match.start():
-                self._buffer = current_text[complete.start() :]
-                return []
-            logger.warning(f"Model attempted to call undefined function: {function_name}")
-            self._buffer = current_text[complete.end() :]
+            if parsed_args is not None:
+                logger.warning(f"Model attempted to call undefined function: {function_name}")
+                self._buffer = current_text[end:]
             return []
 
         # Initialize state if this is the first tool call
@@ -197,16 +191,7 @@ class KimiK2ToolParser(BaseToolParser):
         while len(self.streamed_args_for_tool) <= self.current_tool_id:
             self.streamed_args_for_tool.append("")
 
-        # The arguments end at the end token. While they are incomplete, an
-        # end that may be the start of that token is not streamed yet.
-        arguments = function_args.split(self.tool_call_end_token, 1)[0]
-        try:
-            parsed_args = json.loads(arguments)
-        except ValueError:  # JSONDecodeError, or an integer too long for int()
-            parsed_args = None
-            held = self._ends_with_partial_token(arguments, self.tool_call_end_token)
-            arguments = arguments[: len(arguments) - held]
-
+        arguments = current_text[start:end]
         calls: list[ToolCallItem] = []
         if not self.current_tool_name_sent:
             calls.append(
@@ -229,7 +214,7 @@ class KimiK2ToolParser(BaseToolParser):
             if parsed_args is not None:
                 calls[0].parameters = arguments
                 self.streamed_args_for_tool[self.current_tool_id] += arguments
-                self._complete_current_tool(parsed_args, match.start("function_arguments"))
+                self._complete_current_tool(parsed_args, end)
         else:
             argument_diff = (
                 arguments[len(self._last_arguments) :]
@@ -249,21 +234,14 @@ class KimiK2ToolParser(BaseToolParser):
                 self.streamed_args_for_tool[self.current_tool_id] += argument_diff
 
             if parsed_args is not None:
-                self._complete_current_tool(parsed_args, match.start("function_arguments"))
+                self._complete_current_tool(parsed_args, end)
 
         return calls
 
-    def _complete_current_tool(self, parsed_args: dict, arguments_start: int) -> None:
-        """Close the current tool call, whose arguments start at ``arguments_start``."""
+    def _complete_current_tool(self, parsed_args: dict, end: int) -> None:
+        """Consume exactly the decoded object, even if the end token is split."""
         self.prev_tool_call_arr[self.current_tool_id]["arguments"] = parsed_args
-
-        # Remove the call from the buffer, up to its end token if that has
-        # arrived, and keep any remaining content
-        call_end = self._buffer.find(self.tool_call_end_token, arguments_start)
-        if call_end == -1:
-            self._buffer = ""
-        else:
-            self._buffer = self._buffer[call_end + len(self.tool_call_end_token) :]
+        self._buffer = self._buffer[end:]
 
         self.current_tool_id += 1
         self._last_arguments = ""
