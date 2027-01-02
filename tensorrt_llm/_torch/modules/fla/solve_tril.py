@@ -43,7 +43,9 @@ def solve_tril_16x16_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b.to(tl.int64) * T
+    # The offsets below can pass 2**31 elements in long batches.
+    bos = bos.to(tl.int64)
 
     A = A + (bos * H + i_h) * BT
     Ad = Ad + (bos * H + i_h) * 16
@@ -68,7 +70,7 @@ def solve_tril_16x16_kernel(
 
     o_i = tl.arange(0, 16)
     for i in range(1, min(16, T - i_t * 16)):
-        b_a = -tl.load(A + (i_t * 16 + i) * H * BT + o_i + offset)
+        b_a = -tl.load(A + (i_t * 16 + i).to(tl.int64) * H * BT + o_i + offset)
         b_a = b_a + tl.sum(b_a[:, None] * b_A, 0)
         mask = o_i == i
         b_A = tl.where(mask[:, None], b_a, b_A)
@@ -108,7 +110,9 @@ def merge_16x16_to_32x32_inverse_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b.to(tl.int64) * T
+    # The offsets below can pass 2**31 elements in long batches.
+    bos = bos.to(tl.int64)
 
     A += (bos * H + i_h) * 32
     Ad += (bos * H + i_h) * 16
@@ -204,7 +208,9 @@ def merge_16x16_to_64x64_inverse_kernel(
             tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
         T = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos = i_b.to(tl.int64) * T
+    # The offsets below can pass 2**31 elements in long batches.
+    bos = bos.to(tl.int64)
 
     A += (bos * H + i_h) * 64
     Ad += (bos * H + i_h) * 16
