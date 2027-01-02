@@ -439,6 +439,7 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..input_processor import MEDIA_PLACEHOLDER_TOKEN_ID, moonvit_max_image_grid
 from ..kernels.common.bf16_embed_gather import bf16_embed_gather, can_use_bf16_embed_gather
+from ..ops.attention.decode_page_copies import helix_decode_copy_plan
 from ..ops.comm.oproj_allreduce_push import lamport_workspace, oproj_allreduce_push, push_serves
 from ..ops.comm.seq_parallel_rows_mnnvl import MAX_RANKS as SP_MNNVL_MAX_RANKS
 from ..ops.comm.seq_parallel_rows_mnnvl import (
@@ -5908,6 +5909,7 @@ class K31DFlashWorker(
         # is taken before the clamp erases the placeholders; it is informative
         # only on the python V2 backend, the cpp one already mapped
         # BAD_PAGE_INDEX to 0.
+        self._forget_ctx_block_tables_record()
         decode_draft_block_table(
             src[self._ctx_pool_idx, :num_seqs, 0],
             self._ctx_block_divisor,
@@ -8335,6 +8337,10 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
         text_model_config._frozen = True
 
         self.llm = K31ForCausalLM(text_model_config)
+        # Merge the decode step's small per-step uploads (the sites of the Helix decode copy plan) into one pack.
+        self.copy_plan = helix_decode_copy_plan(
+            model_config.max_batch_size, getattr(model_config.spec_config, "max_draft_len", 0)
+        )
 
         self._media_placeholder_token_id = getattr(
             config, "media_placeholder_token_id", MEDIA_PLACEHOLDER_TOKEN_ID

@@ -79,11 +79,14 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_schedule import (
     paged_mqa_schedule,
 )
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 from .decode_page_copies import (
     DecodePage,
+    HelixRowCopy,
     forget_page_uploads,
     native_page_bounds,
     native_page_view,
@@ -1671,6 +1674,7 @@ class HelixDSAMetadataMixin:
             "helix_row_request_types_host",
             "helix_row_block_offsets",
         )
+        self._forget_helix_row_records()
         for name in names:
             setattr(self, name, None)
         self._helix_num_rows = 0
@@ -1763,23 +1767,44 @@ class HelixDSAMetadataMixin:
         tokens_per_block = self.kv_cache_manager.tokens_per_block
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
         max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
-        # pool_indices already has correct values; set padding to -1.
-        # Stage through a fresh pinned buffer: an async H2D from pageable
-        # memory would block the host behind the busy execution stream.
+        # pool_indices already has correct values; set padding to -1. The upload is the engine's
+        # (``DSAtrtllmAttentionMetadata.prepare_for_indexer_k_cache``): merged into the step's copy plan pack when the
+        # plan merges ``DSA_BLOCK_TABLE`` (a changed-span upload whose record skips unchanged rows), else one copy from
+        # a fresh pinned buffer (an async H2D from pageable memory would block the host behind the busy stream).
+        is_draft_snapshot = getattr(self, "_snapshot_draft_host_copies", False)
+        use_pool_buffer = not is_draft_snapshot and device_copy.merges_now(CopySite.DSA_BLOCK_TABLE)
         host_block_table = torch.empty(
             (pool_indices.shape[0], max_blocks_used),
             dtype=pool_indices.dtype,
-            pin_memory=prefer_pinned(),
+            pin_memory=prefer_pinned() and not use_pool_buffer,
         )
         host_block_table.copy_(pool_indices[:, :max_blocks_used])
         pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
         host_block_table.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
-        # Copy to GPU
-        self.block_table[: self.num_seqs, :max_blocks_used].copy_(
-            host_block_table, non_blocking=True
-        )
+        dst = self.block_table[: self.num_seqs, :max_blocks_used]
+        if is_draft_snapshot:
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(self.block_table)
+            dst.copy_(host_block_table, non_blocking=True)
+        elif use_pool_buffer:
+            state = self._get_copy_state(create=True)
+            assert state is not None
+            state.copies.update(
+                self.block_table,
+                CopySite.DSA_BLOCK_TABLE,
+                host_block_table,
+                view=dst,
+                changed_span=True,
+                pin_memory=prefer_pinned(),
+            )
+        else:
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(self.block_table)
+            device_copy.copy(CopySite.DSA_BLOCK_TABLE, dst, host_block_table)
 
     def prepare_for_indexer_k_cache(self):
         if not self.enable_helix or self.kv_cache_manager is None:
@@ -1814,6 +1839,54 @@ class HelixDSAMetadataMixin:
             super().prepare_for_skip_indexer(kv_lens)
             return
         self._helix_skip_indexer(kv_lens)
+
+    def _forget_helix_row_records(self) -> None:
+        """Drop the upload records of the device row buffers before they are replaced or retired."""
+        views = [
+            buf
+            for buf in (
+                getattr(self, "helix_row_kv_lens_cuda", None),
+                getattr(self, "helix_row_req_idx_cuda", None),
+                getattr(self, "helix_row_prompt_lens_cuda", None),
+            )
+            if buf is not None
+        ]
+        if not views:
+            return
+        seen: set[int] = set()
+        for owner in (getattr(self, "cuda_graph_buffers", None), self):
+            if owner is None or id(owner) in seen:
+                continue
+            seen.add(id(owner))
+            state = getattr(owner, "_dsa_copy_state", None)
+            if state is not None:
+                state.copies.forget_tensors(views)
+
+    def forget_copy_records(self) -> None:
+        self._forget_helix_row_records()
+        super().forget_copy_records()
+
+    def _helix_row_upload(
+        self, site: HelixRowCopy, dst: torch.Tensor, host: torch.Tensor, num_rows: int
+    ) -> bool:
+        """Upload ``host[:num_rows]`` into ``dst[:num_rows]`` through ``site``; True if a copy was issued.
+
+        When the active copy plan merges ``site``, a record skips the copy if the buffer already holds the values. The
+        record lives in the DSA copy state of the buffers (``cuda_graph_buffers``, which the decode graphs' metadata
+        share), so a step of another graph's metadata sees what this one wrote, and the pool's release hook drops it.
+        When the plan does not merge ``site``, the copy is always issued and no record is kept, because the record
+        cannot see writes that skip it.
+        """
+        if not device_copy.merges_now(site):
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(dst)
+            return device_copy.copy(site, dst[:num_rows], host[:num_rows])
+        state = self._get_copy_state(create=True)
+        assert state is not None
+        return state.copies.update(
+            dst, site, host[:num_rows], view=dst[:num_rows], pin_memory=prefer_pinned()
+        )
 
     def _prepare_helix_sparse_rows(self, kv_lens: torch.Tensor) -> None:
         """Lay out one attention row per context request and generation token.
@@ -1854,12 +1927,27 @@ class HelixDSAMetadataMixin:
         self.helix_row_prompt_lens_cpu[num_contexts:num_rows].fill_(1)
         self.helix_row_request_types_host[:num_contexts].zero_()
         self.helix_row_request_types_host[num_contexts:num_rows].fill_(1)
-        for dst, src in (
-            (self.helix_row_kv_lens_cuda, self.helix_row_kv_lens_host),
-            (self.helix_row_req_idx_cuda, self.helix_row_req_idx_host),
-            (self.helix_row_prompt_lens_cuda, self.helix_row_prompt_lens_cpu),
-        ):
-            dst[:num_rows].copy_(src[:num_rows], non_blocking=True)
+        # The step's copy plan may merge these uploads. The row lengths are uploaded every step: the indexer narrows
+        # them on the device, layer by layer. The request indices and prompt lengths are written only here, so their
+        # records skip a step that holds the same values (every steady decode step). The block-offset gather below
+        # reads the request indices eagerly: a staged upload of them lands first.
+        device_copy.copy(
+            HelixRowCopy.KV_LENS,
+            self.helix_row_kv_lens_cuda[:num_rows],
+            self.helix_row_kv_lens_host[:num_rows],
+        )
+        self._helix_row_upload(
+            HelixRowCopy.PROMPT_LENS,
+            self.helix_row_prompt_lens_cuda,
+            self.helix_row_prompt_lens_cpu,
+            num_rows,
+        )
+        if self._helix_row_upload(
+            HelixRowCopy.REQ_IDX, self.helix_row_req_idx_cuda, self.helix_row_req_idx_host, num_rows
+        ) and device_copy.merges_now(HelixRowCopy.REQ_IDX):
+            device_copy.barrier()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(HelixRowCopy.REQ_IDX, self.helix_row_req_idx_cuda[:num_rows])
         source = self.kv_cache_block_offsets
         num_pools = min(source.shape[0], self.helix_row_block_offsets.shape[0])
         width = min(source.shape[-1], self.helix_row_block_offsets.shape[-1])

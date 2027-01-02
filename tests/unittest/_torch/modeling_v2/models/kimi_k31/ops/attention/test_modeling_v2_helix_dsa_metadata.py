@@ -5,7 +5,7 @@ Helix pieces (``helix.py``: ``K31HelixDSAMetadata``, the decode Top-K).
 
 CPU: the rank-local lengths under Helix, in the indexer K-cache table and in every length-taking preparation step;
 the token-sparse view; the decode Top-K's Helix bounds and CP merge; which deployments and steps the key-sharded
-decode Top-K serves.
+decode Top-K serves; the sparse rows' uploads without a copy plan and the release of their upload records.
 """
 
 from types import SimpleNamespace
@@ -19,6 +19,9 @@ from _rubin_dsa_metadata_util import bare  # noqa: E402
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import helix
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.decode_page_copies import (
+    HelixRowCopy,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import K31HelixDSAMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_merge_helix_topk import (
     rubin_merge_helix_topk,
@@ -351,3 +354,80 @@ def test_key_shard_leaves_other_steps_to_the_all_gather_merge(change):
     assert md._helix_key_shard_served and md.helix_key_shard_next_n == 0
     # The engine's decode branch then fills the rows; the hook touches nothing.
     assert helix._helix_key_shard_top_k(None, 8, md, None, None, None, 3, 30) is False
+
+
+def _row_step(**attrs):
+    """A bare Helix metadata object with CPU row buffers for one context request and one 2-token generation group."""
+    rows = 8
+    pools = torch.arange(2 * 4 * 2 * 3, dtype=torch.int32).reshape(2, 4, 2, 3)
+    return bare(
+        K31HelixDSAMetadata,
+        num_contexts=1,
+        num_generations=1,
+        num_seqs=2,
+        num_sparse_topk=16,
+        cuda_graph_buffers=None,
+        seq_lens=torch.tensor([3, 2], dtype=torch.int32),
+        seq_lens_kv=torch.tensor([3, 2], dtype=torch.int32),
+        prompt_lens_cpu=torch.tensor([3, 7], dtype=torch.int32),
+        kv_cache_block_offsets=pools,
+        helix_row_kv_lens_cuda=torch.zeros(rows, dtype=torch.int32),
+        helix_row_kv_lens_host=torch.zeros(rows, dtype=torch.int32),
+        helix_row_req_idx_cuda=torch.zeros(rows, dtype=torch.long),
+        helix_row_req_idx_host=torch.zeros(rows, dtype=torch.long),
+        helix_row_prompt_lens_cuda=torch.zeros(rows, dtype=torch.int32),
+        helix_row_prompt_lens_cpu=torch.zeros(rows, dtype=torch.int32),
+        helix_row_request_types_host=torch.zeros(rows, dtype=torch.int32),
+        helix_row_block_offsets=torch.zeros(2, rows, 2, 3, dtype=torch.int32),
+        **attrs,
+    )
+
+
+@cpu_only
+def test_helix_rows_are_uploaded_every_step_without_a_copy_plan():
+    """Without an active copy plan, every step uploads the rows and keeps no record, so a write between steps
+    does not leave stale rows."""
+    step = _row_step()
+    kv_lens = torch.tensor([3, 5], dtype=torch.int32)
+    expected_req_idx = torch.tensor([0, 1, 1])
+    expected_prompt = torch.tensor([3, 1, 1], dtype=torch.int32)
+    for clobber in (False, False, True):
+        if clobber:
+            step.helix_row_req_idx_cuda.fill_(-1)
+            step.helix_row_prompt_lens_cuda.fill_(-1)
+        step._prepare_helix_sparse_rows(kv_lens)
+        assert step._helix_num_rows == 3
+        assert torch.equal(step.helix_row_req_idx_cuda[:3], expected_req_idx)
+        assert torch.equal(step.helix_row_prompt_lens_cuda[:3], expected_prompt)
+        assert torch.equal(
+            step.helix_row_kv_lens_cuda[:3], torch.tensor([3, 7, 7], dtype=torch.int32)
+        )
+        assert torch.equal(
+            step.helix_row_block_offsets[:, :3], step.kv_cache_block_offsets[:, expected_req_idx]
+        )
+    assert getattr(step, "_dsa_copy_state", None) is None
+
+
+@cpu_only
+def test_forget_copy_records_drops_the_helix_row_records():
+    """The row buffers' upload records go with ``forget_copy_records`` and before the buffers are replaced."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import _DSACopyState
+
+    pool = SimpleNamespace(_dsa_copy_state=_DSACopyState())
+    step = _row_step(enable_helix=False, kv_cache_manager=None)
+    step.cuda_graph_buffers = pool
+    copies = pool._dsa_copy_state.copies
+    for site, name, host in (
+        (HelixRowCopy.KV_LENS, "helix_row_kv_lens_cuda", "helix_row_kv_lens_host"),
+        (HelixRowCopy.REQ_IDX, "helix_row_req_idx_cuda", "helix_row_req_idx_host"),
+        (HelixRowCopy.PROMPT_LENS, "helix_row_prompt_lens_cuda", "helix_row_prompt_lens_cpu"),
+    ):
+        copies.update(getattr(step, name), site, getattr(step, host))
+    assert len(copies) == 3
+    step._forget_helix_row_records()
+    assert len(copies) == 0
+
+    copies.update(step.helix_row_req_idx_cuda, HelixRowCopy.REQ_IDX, step.helix_row_req_idx_host)
+    step._create_helix_sparse_row_buffers()
+    assert len(copies) == 0
+    assert step.helix_row_req_idx_cuda is None

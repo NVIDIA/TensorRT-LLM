@@ -17,6 +17,7 @@ from tensorrt_llm._torch.pyexecutor.device_copy import (
 from tensorrt_llm._utils import prefer_pinned
 
 from ...kernels.attention.decode_copy_prologue import scatter_decode_window
+from ..spec.unified_draft_cache_worker import DraftCacheCopy
 
 
 class DecodePage(CopySiteEnum):
@@ -25,6 +26,18 @@ class DecodePage(CopySiteEnum):
     INDEX = ("kimi_k31.index_pages", Direction.H2D)
     LATENT = ("kimi_k31.latent_pages", Direction.H2D)
     EAGER_PREFIX = ("kimi_k31.eager_page_prefix", Direction.H2D)
+
+
+class HelixRowCopy(CopySiteEnum):
+    """The per-step uploads of a Helix step's sparse attention rows.
+
+    Made by ``HelixDSAMetadataMixin._prepare_helix_sparse_rows``: the rows' KV lengths and prompt lengths, read
+    inside the replayed graph, and their request indices, which the eager block-offset gather reads after a barrier.
+    """
+
+    KV_LENS = ("kimi_k31.helix_row_kv_lens", Direction.H2D)
+    REQ_IDX = ("kimi_k31.helix_row_req_idx", Direction.H2D)
+    PROMPT_LENS = ("kimi_k31.helix_row_prompt_lens", Direction.H2D)
 
 
 # The 16 KiB replay window reserves 6,160 bytes for descriptors. Two 4 KiB
@@ -64,6 +77,77 @@ def decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> C
     ):
         return replace(DECODE_COPIES, merge=DECODE_COPIES.merge - _RNG_SITES)
     return DECODE_COPIES
+
+
+# Helix CP decode (helix8): the per-step uploads below go through copy sites that this plan merges. A steady decode
+# step issues them as segments of one pack instead of one copy each. Uploads at other sites stay plain copies.
+# * The shared runtime's inputs: the graph's and the step's ids, draft tokens and positions, the attention lengths and
+#   Helix parameters, the sampler's Philox seeds and offsets, the batch slots and the rows that verify real drafts
+#   (read inside the replayed graph or by the sampling after it).
+# * The engine's DSA metadata: the shared preparation lands staged copies before each eager reader
+#   (``barrier`` where ``merges_now``), clamps staged page rows on the host and defers the indexer schedule of a
+#   decode graph to the KV-length refresh inside the graph.
+# * The family's Helix rows (``HelixRowCopy``) and the unified draft cache (``DraftCacheCopy``).
+# The DecodePage tables stay plain copies: the native page materializer is not on this target's path.
+_HELIX_SHARED_SITES = frozenset(
+    {
+        CopySite.GRAPH_INPUT_IDS,
+        CopySite.GRAPH_POSITION_IDS,
+        CopySite.INPUT_IDS,
+        CopySite.INPUT_DRAFT_TOKENS,
+        CopySite.INPUT_POSITION_IDS,
+        CopySite.ATTN_KV_LENS,
+        CopySite.ATTN_PROMPT_LENS,
+        CopySite.ATTN_HELIX_POSITION_OFFSETS,
+        CopySite.ATTN_HELIX_IS_INACTIVE_RANK,
+        CopySite.ATTN_HELIX_GLOBAL_KV_LENS,
+        CopySite.SPEC_BATCH_SLOT_IDS,
+        CopySite.SPEC_REAL_DRAFT_ROWS,
+        CopySite.SPEC_DRAFT_PROB_LENS,
+    }
+)
+_HELIX_DSA_SITES = frozenset(
+    {
+        CopySite.DSA_BLOCK_TABLE,
+        CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+        CopySite.DSA_KV_LENS_EXPANDED,
+        CopySite.DSA_BLOCK_TABLE_EXPANDED,
+        CopySite.DSA_GEN_CACHED_TOKEN_INDPTR,
+        CopySite.DSA_GEN_KV_INDPTR,
+        CopySite.DSA_REQ_IDX_PER_TOKEN,
+        CopySite.DSA_SLOT_MAPPING_FP8,
+        CopySite.DSA_SLOT_MAPPING_SCALE,
+    }
+)
+HELIX_DECODE_COPIES = CopyPlan(
+    merge=_RNG_SITES
+    | _HELIX_SHARED_SITES
+    | _HELIX_DSA_SITES
+    | frozenset(HelixRowCopy)
+    | frozenset(DraftCacheCopy),
+    changed_span=frozenset(
+        {
+            CopySite.DSA_BLOCK_TABLE,
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            CopySite.DSA_BLOCK_TABLE_EXPANDED,
+            DraftCacheCopy.BLOCK_TABLES,
+        }
+    ),
+    parallel_scatter=True,
+    final_flush=InGraph(early_copy=True, prologue_op=scatter_decode_window),
+)
+
+
+def helix_decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> CopyPlan:
+    """``HELIX_DECODE_COPIES``, without the sampler uploads where one int64 upload could exceed 8 KiB (as
+    ``decode_copy_plan``)."""
+    if (
+        max_batch_size is None
+        or max_draft_len is None
+        or max_batch_size * (1 + max_draft_len) > 1024
+    ):
+        return replace(HELIX_DECODE_COPIES, merge=HELIX_DECODE_COPIES.merge - _RNG_SITES)
+    return HELIX_DECODE_COPIES
 
 
 def forget_page_uploads(metadata):

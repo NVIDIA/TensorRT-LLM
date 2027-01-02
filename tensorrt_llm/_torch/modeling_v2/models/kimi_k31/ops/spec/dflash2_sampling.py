@@ -34,6 +34,8 @@ from typing import Callable, List, Sequence, Tuple
 
 import torch
 
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._utils import async_tensor_h2d
 
 # Temperature floor of the walk: softmax(S / max(T, 1e-5)).
@@ -378,6 +380,12 @@ def dflash2_invalidate_arrived_rows(worker, spec_metadata, attn_metadata) -> Non
     store = getattr(worker, "_dflash2_proposals", None)
     if rows and store is not None:
         slot_ids = spec_metadata.batch_slot_ids
+        # A copy plan that merges the slot ids stages them until the replayed graph's prologue: land them first.
+        # Only steps that admit an arrived request pay this barrier.
+        if device_copy.merges_now(CopySite.SPEC_BATCH_SLOT_IDS):
+            device_copy.barrier()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(CopySite.SPEC_BATCH_SLOT_IDS, slot_ids)
         store.invalidate(
             slot_ids.index_select(0, async_tensor_h2d(rows, torch.long, slot_ids.device))
         )

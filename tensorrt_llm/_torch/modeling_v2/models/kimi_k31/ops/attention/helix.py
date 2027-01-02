@@ -18,7 +18,7 @@ from __future__ import annotations
 import copy
 import functools
 import math
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 
 import torch
 
@@ -68,6 +68,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.helix_draft_shard 
     combine_helix_partials,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -583,6 +585,12 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
     ``on_update_kv_lens``.
     """
 
+    # The expanded page table of the verify rows changes only when a request gains a page. While it merges into the
+    # copy plan's pack, stage only its changed spans (HELIX_DECODE_COPIES lists the site in ``changed_span``).
+    _changed_span_clamped_sites: ClassVar[frozenset] = frozenset(
+        {CopySite.DSA_INDEXER_BLOCK_OFFSETS, CopySite.DSA_BLOCK_TABLE_EXPANDED}
+    )
+
     #: Set while ``prepare_for_spec_decode`` plans a Helix verify step, whose rows the CuTe DSL paged logits cannot
     #: score.
     _dsl_logits_off = False
@@ -662,8 +670,12 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
         gen_kv_lens = self.get_indexer_kv_lens(kv_lens[self.num_contexts : self.num_seqs])
         gen_kv_lens_expanded, num_tokens = self.expand_per_gen_token(gen_kv_lens)
         self.kv_lens_expanded_host[:num_tokens].copy_(gen_kv_lens_expanded)
-        self.kv_lens_expanded_cuda[:num_tokens].copy_(
-            self.kv_lens_expanded_host[:num_tokens], non_blocking=True
+        # As the engine's verify planning: through the step's copy plan, which may merge both uploads (and then clamps
+        # the staged rows on the host instead of the device buffer).
+        device_copy.copy(
+            CopySite.DSA_KV_LENS_EXPANDED,
+            self.kv_lens_expanded_cuda[:num_tokens],
+            self.kv_lens_expanded_host[:num_tokens],
         )
         if self.kv_cache_manager is not None and self.num_generations > 0:
             max_len = self.host_indexer_k_cache_block_offsets.shape[1]
@@ -672,10 +684,12 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
             ]
             expanded_blocks, _ = self.expand_per_gen_token(gen_blocks, dim=0)
             self.host_block_table_expanded[:num_tokens, :max_len].copy_(expanded_blocks)
-            self.block_table_expanded[:num_tokens].copy_(
-                self.host_block_table_expanded[:num_tokens], non_blocking=True
+            self._copy_clamped_rows(
+                CopySite.DSA_BLOCK_TABLE_EXPANDED,
+                self.block_table_expanded,
+                self.host_block_table_expanded[:num_tokens],
+                num_tokens,
             )
-            self.block_table_expanded.clamp_(min=0)
 
     @property
     def use_cute_dsl_paged_mqa_logits(self) -> bool:
