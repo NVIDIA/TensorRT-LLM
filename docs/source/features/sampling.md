@@ -123,6 +123,10 @@ modes.
   * If `0 < min_p < 1` is specified, the sampling is restricted to the tokens whose probability
     is at least `min_p` times the probability of the most likely token ("min-p sampling").
     When combined with `top_k` and/or `top_p`, `min_p` is applied first.
+    Min-p is described in [Nguyen et al. (2024)](https://arxiv.org/abs/2407.01082). A re-analysis,
+    [Schaeffer et al. (NeurIPS 2026 Reproducibility Track)](https://openreview.net/forum?id=rCupWGkP6W),
+    found that min-p did not outperform baseline samplers such as top-p in quality, nor in diversity,
+    nor in the tradeoff between quality and diversity.
 
   * If `1 < top_k < vocab_size` is specified, the sampling is restricted to
     the `top_k` highest-probability tokens.
