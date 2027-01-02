@@ -354,6 +354,23 @@ if TYPE_CHECKING:
     from .ulysses_ce_context import HeadChunkedUlysses
 
 
+class CfgParallelError(RuntimeError):
+    """A CFG rank may have left a collective unmatched."""
+
+    # The worker must exit, but the client still needs the original request failure.
+    request_failure: Optional[Tuple[str, Optional[str]]] = None
+
+
+@contextlib.contextmanager
+def _cfg_step() -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        # A peer can enqueue a gather before this rank fails. Even if both hosts
+        # finish the request, the outstanding device work makes reuse unsafe.
+        raise CfgParallelError(f"CFG denoising failed: {exc}") from exc
+
+
 class _PipelineUlyssesCEContext:
     """Own the CE exchanges used by one pipeline's attention layers."""
 
@@ -2048,6 +2065,7 @@ class BasePipeline(nn.Module):
             "local_extras": local_extras,
         }
 
+    @_cfg_step()
     def _denoise_step_cfg_parallel(
         self,
         latents,
