@@ -261,7 +261,7 @@ def test_worker_requires_resolved_capture_layers_at_setup() -> None:
     config = _draft_config()
     config.pretrained_config.dflash_config["target_layer_ids"] = [0]
     model = lili.LiLiCorrForCausalLM(config, dflash_attention_backend="VANILLA")
-    worker = _startup_worker(target_layer_ids=[])
+    worker = _startup_worker(target_layer_ids=None)
     with pytest.raises(ValueError, match="LiLiCorr requires nonempty target_layer_ids"):
         worker.set_draft_model(model)
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 
+from tensorrt_llm.llmapi.llm_args import _validate_target_layer_ids
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -455,10 +456,22 @@ def _build_spec_metadata(spec_config,
     # DFlash metadata (paged draft KV, DFlash capture buffer). Only the
     # embedded DeepSeek-V4-Pro draft uses DSparkSpecMetadata and its rolling
     # window. See DSparkDecodingConfig.draft_is_embedded_in_target.
+    num_hidden_layers = getattr(model_config, 'num_hidden_layers', None)
     if spec_config.spec_dec_mode.is_dflash() or (
             spec_config.spec_dec_mode.is_dspark()
             and not spec_config.draft_is_embedded_in_target):
         target_layer_ids = getattr(spec_config, 'target_layer_ids', None)
+        mode_name = ("DFlash" if spec_config.spec_dec_mode.is_dflash() else
+                     "Standalone DSpark")
+        if target_layer_ids is None:
+            raise ValueError(
+                f"{mode_name} requires nonempty target_layer_ids before "
+                "creating capture metadata.")
+        target_layer_ids = _validate_target_layer_ids(
+            target_layer_ids,
+            name=f"{mode_name} target_layer_ids",
+            num_hidden_layers=num_hidden_layers,
+        )
         return DFlashSpecMetadata(
             max_draft_len=spec_config.max_draft_len,
             max_total_draft_tokens=spec_config.tokens_per_gen_step - 1,
@@ -481,6 +494,11 @@ def _build_spec_metadata(spec_config,
                 "Embedded DSpark requires nonempty target_layer_ids before "
                 "creating capture metadata. Resolve dspark_target_layer_ids "
                 "from the checkpoint's text_config for multimodal models.")
+        target_layer_ids = _validate_target_layer_ids(
+            target_layer_ids,
+            name="Embedded DSpark target_layer_ids",
+            num_hidden_layers=num_hidden_layers,
+        )
         return DSparkSpecMetadata(
             max_draft_len=spec_config.max_draft_len,
             max_total_draft_tokens=spec_config.tokens_per_gen_step - 1,

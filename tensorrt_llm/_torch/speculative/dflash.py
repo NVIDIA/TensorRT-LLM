@@ -26,7 +26,7 @@ from torch import nn
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, DeviceCopyBuffer, Direction
 from tensorrt_llm._utils import env_switch, prefer_pinned
-from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, _validate_target_layer_ids
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -763,9 +763,11 @@ class DFlashSpecMetadata(SpecMetadata):
         self._project_capture_tap: _CaptureTap | None = None
 
         # Set up hidden state capture buffer
-        if self.layers_to_capture is not None and len(self.layers_to_capture) > 0:
+        if self.layers_to_capture is not None:
             # Projection blocks follow checkpoint order. The target runs layers in ascending order.
-            self.layers_to_capture = list(self.layers_to_capture)
+            self.layers_to_capture = _validate_target_layer_ids(
+                self.layers_to_capture, name="DFlash layers_to_capture"
+            )
             if not self.project_captures:
                 self.layers_to_capture.sort()
             self._first_capture_layer = min(self.layers_to_capture)
