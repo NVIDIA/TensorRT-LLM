@@ -103,6 +103,77 @@ TEST(KvCacheManagerV2SlotAllocatorTest, ShrinkTouchedPool)
     allocator.synchronize();
 }
 
+// A shrink that cannot finish: StorageManager::shrinkPoolGroup throws OutOfPagesError after
+// prepareForShrink() when the held pages above the target have no free slot below it, and rolls the
+// allocator back with abortShrink(). Regression for NVBug 6962922: without the rollback the allocator
+// stayed mid-shrink, handing out only ids below the failed target, and the next shrink to a higher target
+// counted the slots parked in overflow against its own and threw "cannot finish shrink yet".
+TEST(KvCacheManagerV2SlotAllocatorTest, AbortShrinkLetsAHigherShrinkFinish)
+{
+    SlotAllocator allocator{SlotCount{100}};
+    auto slots = allocateSlots(allocator, 80);
+
+    allocator.prepareForShrink(SlotCount{60});
+    EXPECT_EQ(allocator.numFreeSlots(), 0);
+    // A held slot above the target is released before the shrink gives up, so it parks in overflow.
+    releaseSlots(allocator, slots, 79, 80);
+    EXPECT_EQ(allocator.numOverflowSlots(), 1);
+
+    allocator.abortShrink();
+    EXPECT_FALSE(allocator.shrinkInProgress());
+    EXPECT_EQ(allocator.numSlots(), 100);
+    EXPECT_EQ(allocator.targetCapacity(), 100);
+    EXPECT_EQ(allocator.numOverflowSlots(), 0);
+    EXPECT_EQ(allocator.numFreeSlots(), 21); // the parked slot and the 20 ids never issued
+
+    // The held pages are released; a shrink to a target above the failed one now finishes.
+    releaseSlots(allocator, slots, 60, 79);
+    allocator.prepareForShrink(SlotCount{70});
+    EXPECT_TRUE(allocator.finishShrink());
+    EXPECT_EQ(allocator.numSlots(), 70);
+    EXPECT_EQ(allocator.numFreeSlots(), 10);
+
+    releaseSlots(allocator, slots, 0, 60);
+    allocator.synchronize();
+}
+
+// The order of the NVBug 6962922 crash: a failed shrink, a grow, then a shrink to a target above the
+// failed one. Without the rollback the grow keeps the parked slots in overflow for good.
+TEST(KvCacheManagerV2SlotAllocatorTest, AbortShrinkLetsGrowThenShrinkFinish)
+{
+    SlotAllocator allocator{SlotCount{100}};
+    auto slots = allocateSlots(allocator, 80);
+
+    allocator.prepareForShrink(SlotCount{60});
+    allocator.abortShrink();
+    releaseSlots(allocator, slots, 60, 80);
+
+    allocator.expand(SlotCount{130});
+    allocator.prepareForShrink(SlotCount{90});
+    EXPECT_TRUE(allocator.finishShrink());
+    EXPECT_EQ(allocator.numSlots(), 90);
+    EXPECT_EQ(allocator.numFreeSlots(), 30);
+
+    releaseSlots(allocator, slots, 0, 60);
+    allocator.synchronize();
+}
+
+// abortShrink() without a shrink in progress changes nothing.
+TEST(KvCacheManagerV2SlotAllocatorTest, AbortShrinkWithoutAShrinkIsANoOp)
+{
+    SlotAllocator allocator{SlotCount{8}};
+    auto slots = allocateSlots(allocator, 4);
+    releaseSlots(allocator, slots, 2);
+
+    allocator.abortShrink();
+    EXPECT_EQ(allocator.numSlots(), 8);
+    EXPECT_EQ(allocator.targetCapacity(), 8);
+    EXPECT_EQ(allocator.numFreeSlots(), 6);
+
+    releaseSlots(allocator, slots, 0, 2);
+    allocator.synchronize();
+}
+
 std::vector<SlotCount> slotIds(std::vector<Slot> const& slots)
 {
     std::vector<SlotCount> ids;
