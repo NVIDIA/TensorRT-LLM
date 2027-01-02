@@ -103,6 +103,7 @@ from .modeling_utils import (
     prompt_embeds_unsupported_reason,
     register_auto_model,
     register_vision_encoder,
+    rename_weights_with_regex,
 )
 from .multimodal_encoder_graph import (
     EncoderGraphKey,
@@ -1570,6 +1571,8 @@ class Qwen3VisionModelBase(nn.Module):
 
 
 class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
+    _llm_params_map = {r"^model\.language_model\.(.*)$": r"model.\1"}
+
     # mRoPE positions of prompt-embedding rows are text positions.
     supports_prompt_embeds = True
 
@@ -1710,6 +1713,20 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config = config.text_config
         llm_model_config.pretrained_config.architectures = [llm_arch]
+
+        def decoder_names(layers: dict) -> dict:
+            mapped = rename_weights_with_regex(self._llm_params_map, layers)
+            if len(mapped) != len(layers):
+                raise ValueError("Duplicate quantization entry after mapping language model names.")
+            return mapped
+
+        recipe = llm_model_config.layerwise_kv_cache_quant_algos
+        weights = llm_model_config.quant_config_dict
+        if recipe or weights:
+            llm_model_config = llm_model_config.copy_with(
+                layerwise_kv_cache_quant_algos=decoder_names(recipe),
+                quant_config_dict=decoder_names(weights) if weights else weights,
+            )
         # Qwen3ForCausalLM.
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
@@ -2087,7 +2104,4 @@ class Qwen3VLModel(Qwen3VLModelBase):
         weight_mapper = Qwen3VLHfWeightMapper()
         weight_mapper.init_model_and_config(self.llm, self.model_config)
         filtered_weights = {k: v for k, v in weights.items() if not k.startswith("model.visual.")}
-        params_map = {
-            r"^model\.language_model\.(.*)$": r"model.\1",
-        }
-        self.llm.load_weights(filtered_weights, weight_mapper, params_map=params_map)
+        self.llm.load_weights(filtered_weights, weight_mapper, params_map=self._llm_params_map)
