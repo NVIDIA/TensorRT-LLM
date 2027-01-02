@@ -327,15 +327,9 @@ def bidirectional_runs(request: LlmRequest) -> list[tuple[int, int]]:
     """The runs ``[b, e)`` of multimodal tokens the scheduler keeps within one context chunk: none
     unless the request's multimodal data sets ``mm_bidirectional_blocks`` and holds a
     ``multimodal_embed_mask_cumsum``, the gate the scheduler uses."""
-    data = request.py_multimodal_data
-    if not isinstance(data, dict) or not data.get("mm_bidirectional_blocks", False):
-        return []
-    cumsum = data.get("multimodal_embed_mask_cumsum")
-    if cumsum is None:
-        return []
-    multimodal = np.diff(np.asarray(cumsum, dtype=np.int64), prepend=0) == 1
-    edges = np.flatnonzero(np.diff(np.concatenate([[False], multimodal, [False]]).astype(np.int8)))
-    return [(int(b), int(e)) for b, e in zip(edges[::2], edges[1::2])]
+    from ...llm_request import get_mm_bidirectional_runs
+
+    return get_mm_bidirectional_runs(request)
 
 
 def returns_context_outputs(request: LlmRequest) -> bool:

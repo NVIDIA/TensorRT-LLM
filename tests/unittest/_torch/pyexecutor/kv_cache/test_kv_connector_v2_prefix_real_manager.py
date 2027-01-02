@@ -40,12 +40,23 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import valid_page
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
+    LlmRequestState,
+    MultimodalEncoderRequestState,
     SamplingConfig,
+    is_mm_context_chunk_ready,
     rewind_context_after_cache_drop,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, KvCacheConnectorAdmissionConfig
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+from tensorrt_llm.llmapi.llm_args import (
+    CapacitySchedulerPolicy,
+    ContextChunkingPolicy,
+    ContextSchedulingPolicy,
+    KvCacheConfig,
+    KvCacheConnectorAdmissionConfig,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
@@ -376,6 +387,707 @@ def test_a_chunked_offer_beyond_the_chunk_grows_and_shifts(manager, connector):
     assert kv_cache.capacity >= 64 + TOKENS_PER_BLOCK
     assert kv_cache.history_length == 64
     assert connector.commits == [(request.py_request_id, 64, False)]
+
+
+def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
+    manager, connector, monkeypatch
+) -> None:
+    """A post-selection connector shift must keep the final window within the
+    sized chunk length, preserve bidirectional MM runs, and use only
+    ready MM encoder items, while still honouring safe hits that cover an
+    oversized run and leave a fitting text suffix."""
+
+    def make_mm_request(
+        request_id: int,
+        prompt_len: int,
+        runs: list[tuple[int, int]],
+        item_ready: list[bool] | None = None,
+        item_lengths: list[int] | None = None,
+        token_offset: int = 0,
+    ) -> LlmRequest:
+        req = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=list(range(token_offset, token_offset + prompt_len)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        mask = torch.zeros(prompt_len, dtype=torch.int64)
+        for start_pos, end_pos in runs:
+            mask[start_pos:end_pos] = 1
+        req.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": mask.cumsum(0),
+        }
+        if item_ready is not None:
+            lengths = (
+                list(item_lengths)
+                if item_lengths is not None
+                else [end_pos - start_pos for start_pos, end_pos in runs]
+            )
+            req.py_mm_encoder_state = MultimodalEncoderRequestState(
+                item_metadata=MultimodalItemMetadata(
+                    [("image", idx) for idx in range(len(lengths))],
+                    lengths,
+                    lengths,
+                ),
+                item_ready=list(item_ready),
+            )
+        return req
+
+    def assert_valid_final_window(
+        req: LlmRequest, runs: list[tuple[int, int]], scheduled_tokens: int
+    ) -> None:
+        start = req.context_current_position
+        chunk = req.context_chunk_size
+        end = start + chunk
+        assert 0 < chunk <= scheduled_tokens
+        assert not any(run_start < start < run_end for run_start, run_end in runs)
+        assert not any(run_start < end < run_end for run_start, run_end in runs)
+        assert is_mm_context_chunk_ready(req)
+
+    def leave_free_blocks(num_free: int):
+        blocker = manager.impl.create_kv_cache()
+        available_blocks = manager.get_num_free_blocks()
+        assert blocker.resume(manager._stream.cuda_stream)
+        for num_blocks in range(1, available_blocks + 2):
+            if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
+                break
+        else:
+            blocker.close()
+            pytest.fail("The blocker did not exhaust the resolved KV pool")
+        held_blocks = num_blocks - 1
+        assert held_blocks > num_free
+        assert blocker.resize((held_blocks - num_free) * TOKENS_PER_BLOCK)
+        return blocker
+
+    # 1. Offer ending inside a ready run [80, 144): must not split the run or
+    # exceed the 64-token scheduling charge.
+    connector.num_matched = 128
+    partial_runs = [(80, 144)]
+    partial_req = make_mm_request(10, 224, partial_runs, item_ready=[True])
+    assert schedule(manager, partial_req, num_tokens=64)
+    partial_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(partial_req)
+    run(manager, partial_req)
+    assert_valid_final_window(partial_req, partial_runs, scheduled_tokens=64)
+    manager.free_resources(partial_req)
+
+    # 2. Shifted end splitting a run: offer=128 with chunk=108 would shift to
+    # [128, 224), splitting [130, 230).
+    split_runs = [(6, 56), (58, 108), (130, 230)]
+    split_req = make_mm_request(11, 240, split_runs, item_ready=[True, True, True])
+    assert schedule(manager, split_req, num_tokens=108)
+    split_req.context_chunk_size = 108
+    assert is_mm_context_chunk_ready(split_req)
+    run(manager, split_req)
+    assert_valid_final_window(split_req, split_runs, scheduled_tokens=108)
+    manager.free_resources(split_req)
+
+    # 3. Encoder readiness: original [0, 108) is ready (items 0 and 1 ready),
+    # while shifted [128, 224) would require unready item 2 for [130, 190).
+    unready_runs = [(6, 56), (58, 108), (130, 190)]
+    unready_req = make_mm_request(12, 240, unready_runs, item_ready=[True, True, False])
+    assert schedule(manager, unready_req, num_tokens=108)
+    unready_req.context_chunk_size = 108
+    assert is_mm_context_chunk_ready(unready_req)
+    run(manager, unready_req)
+    assert_valid_final_window(unready_req, unready_runs, scheduled_tokens=108)
+    unready_start = unready_req.context_current_position
+    unready_end = unready_start + unready_req.context_chunk_size
+    assert unready_end <= 130 or unready_start >= 190
+    manager.free_resources(unready_req)
+
+    # 4. Safe hit covering oversized run [80, 176) leaves 32-token text suffix.
+    connector.num_matched = 192
+    hit_runs = [(80, 176)]
+    hit_req = make_mm_request(13, 224, hit_runs, item_ready=[False])
+    assert schedule(manager, hit_req, num_tokens=64)
+    hit_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(hit_req)
+    run(manager, hit_req)
+    assert hit_req.context_current_position == 192
+    assert hit_req.context_chunk_size == 32
+    assert_valid_final_window(hit_req, hit_runs, scheduled_tokens=64)
+    manager.free_resources(hit_req)
+
+    # 4b. Offered prefix covering oversized run [80, 176) with a following run
+    # at [224, 272): shifted [192, 256) splits the second run, so keep the
+    # 192-token hit and pick the shorter block-aligned window [192, 224).
+    aligned_runs = [(80, 176), (224, 272)]
+    aligned_req = make_mm_request(21, 320, aligned_runs, item_ready=[False, True])
+    assert schedule(manager, aligned_req, num_tokens=64)
+    aligned_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(aligned_req)
+    run(manager, aligned_req)
+    assert aligned_req.context_current_position == 192
+    assert aligned_req.context_chunk_size == 32
+    assert connector.commits[-1] == (21, 192, False)
+    assert_valid_final_window(aligned_req, aligned_runs, scheduled_tokens=64)
+    manager.free_resources(aligned_req)
+
+    # 4c. Same oversized run [80, 176) with a following run at [200, 260): no
+    # block-aligned end sits in (192, 200], so keep the 192-token hit and pick
+    # the exact non-MM boundary [192, 200).
+    exact_runs = [(80, 176), (200, 260)]
+    exact_req = make_mm_request(22, 320, exact_runs, item_ready=[False, True])
+    assert schedule(manager, exact_req, num_tokens=64)
+    exact_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(exact_req)
+    run(manager, exact_req)
+    assert exact_req.context_current_position == 192
+    assert exact_req.context_chunk_size == 8
+    assert connector.commits[-1] == (22, 192, False)
+    assert_valid_final_window(exact_req, exact_runs, scheduled_tokens=64)
+    manager.free_resources(exact_req)
+
+    # 4d. Sub-block 22-token first chunk with offer=192: rounding 192 + 22 = 214
+    # to 32 before searching would collapse to 192 and lose the hit; searching
+    # from the unrounded budget selects [192, 200) within the 22-token charge.
+    subblock_runs = [(22, 78), (80, 176), (200, 260)]
+    subblock_req = make_mm_request(23, 320, subblock_runs, item_ready=[True, False, True])
+    assert schedule(manager, subblock_req, num_tokens=22)
+    subblock_req.context_chunk_size = 22
+    assert is_mm_context_chunk_ready(subblock_req)
+    run(manager, subblock_req)
+    assert subblock_req.context_current_position == 192
+    assert subblock_req.context_chunk_size == 8
+    assert connector.commits[-1] == (23, 192, False)
+    assert_valid_final_window(subblock_req, subblock_runs, scheduled_tokens=22)
+    manager.free_resources(subblock_req)
+
+    # 4e. Unready middle item [200, 210) between offer=192 and [225, 280):
+    # clamp at the first unready item so the ready text window [192, 200) is
+    # selected instead of falling back to 32 tokens.
+    mid_unready_runs = [(80, 176), (200, 210), (225, 280)]
+    mid_unready_req = make_mm_request(24, 320, mid_unready_runs, item_ready=[False, False, True])
+    assert schedule(manager, mid_unready_req, num_tokens=64)
+    mid_unready_req.context_chunk_size = 64
+    assert is_mm_context_chunk_ready(mid_unready_req)
+    run(manager, mid_unready_req)
+    assert mid_unready_req.context_current_position == 192
+    assert mid_unready_req.context_chunk_size == 8
+    assert connector.commits[-1] == (24, 192, False)
+    assert_valid_final_window(mid_unready_req, mid_unready_runs, scheduled_tokens=64)
+    manager.free_resources(mid_unready_req)
+
+    # 4f. One unready item spanning two frame runs separated by a text gap
+    # (Gemma 4 video timestamps): item 0 owns [40, 88) + [96, 144) (96 rows)
+    # and unready item 1 owns [158, 188) + [200, 230) (60 rows). An offer
+    # ending in the text gap (190 or 192) must clamp at row 126 (token 200),
+    # not look backward to item 1's first frame (token 158), and allow the
+    # subsequent 32-token scheduling step(s) to make progress.
+    video_runs = [(40, 88), (96, 144), (158, 188), (200, 230)]
+    video_sched = KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=32,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+    )
+    for req_id, offer_end, expected_chunk in ((25, 192, 8), (26, 190, 2)):
+        connector.num_matched = offer_end
+        video_req = make_mm_request(
+            req_id, 256, video_runs, item_ready=[False, False], item_lengths=[96, 60]
+        )
+        assert schedule(manager, video_req, num_tokens=32)
+        video_req.context_chunk_size = 32
+        assert is_mm_context_chunk_ready(video_req)
+        run(manager, video_req)
+        assert video_req.context_current_position == offer_end
+        assert video_req.context_chunk_size == expected_chunk
+        assert connector.commits[-1] == (req_id, offer_end, False)
+        assert_valid_final_window(video_req, video_runs, scheduled_tokens=32)
+
+        # Advance past the text-only forward window and verify next-step progress
+        # once item 1's encoder output becomes ready.
+        kv_cache = manager.kv_cache_map[req_id]
+        next_pos = offer_end + expected_chunk
+        assert kv_cache.resize(next_pos, next_pos)
+        video_req.move_to_next_context_chunk()
+        assert video_req.context_current_position == next_pos
+        video_req.py_mm_encoder_state.item_ready[1] = True
+        out = video_sched.schedule_request([video_req], set())
+        assert out.context_requests == [video_req]
+        assert video_sched.take_lost_kv_requests() == []
+        assert video_req.context_current_position == next_pos
+        assert 0 < video_req.context_chunk_size <= 32
+        if next_pos < 200:
+            assert next_pos + video_req.context_chunk_size == 200
+            assert kv_cache.resize(200, 200)
+            video_req.move_to_next_context_chunk()
+            out = video_sched.schedule_request([video_req], set())
+            assert out.context_requests == [video_req]
+            assert video_sched.take_lost_kv_requests() == []
+        assert video_req.context_current_position == 200
+        assert video_req.context_current_position + video_req.context_chunk_size >= 230
+        manager.free_resources(video_req)
+
+    # 5. Early connector source reservations: never expose an interior run
+    # boundary; trim to a safe full block before the run, release if none exists,
+    # and keep a complete reservation ending at a legal boundary.
+    connector.prefix_reservations_enabled = True
+    try:
+        # 5a. Offer=64 splits [40, 112); trim back to safe block boundary 32.
+        connector.num_matched = 64
+        trim_req = make_mm_request(14, 224, [(40, 112)], item_ready=[True])
+        assert manager.prepare_context(trim_req)
+        assert trim_req.context_current_position == 32
+        trimmed_res = connector.get_prefix_reservation(trim_req)
+        assert trimmed_res is not None and (trimmed_res.start, trimmed_res.end) == (0, 32)
+        manager.release_unused_connector_reservations(set())
+        manager.free_resources(trim_req)
+
+        # 5b. Offer=64 splits [16, 112) with no safe block boundary > 0; release.
+        release_req = make_mm_request(15, 224, [(16, 112)], item_ready=[True])
+        assert manager.prepare_context(release_req)
+        assert release_req.context_current_position == 0
+        assert connector.get_prefix_reservation(release_req) is None
+        manager.free_resources(release_req)
+
+        # 5c. Complete offer=128 ends past [16, 112); preserve for reuse.
+        connector.num_matched = 128
+        full_req = make_mm_request(16, 224, [(16, 112)], item_ready=[True])
+        assert manager.prepare_context(full_req)
+        assert full_req.context_current_position == 128
+        full_res = connector.get_prefix_reservation(full_req)
+        assert full_res is not None and (full_res.start, full_res.end) == (0, 128)
+        manager.release_unused_connector_reservations(set())
+        manager.free_resources(full_req)
+    finally:
+        connector.prefix_reservations_enabled = False
+
+    # 6. Admission-time connector queries (`cover_admission_offer`) share
+    # `_shifted_chunk_end` without clamping on pre-encoder item readiness: a
+    # run-splitting offer must not pre-grow pages, a safe offer whose shifted
+    # MM item finishes encoding before commit must keep its pages under KV
+    # pressure, and an item that remains unready at commit is clamped by
+    # `_reserve_connector_prefix` without re-querying.
+    connector.admission_query_capable = True
+    try:
+        adm_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=64,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        # 6a. Offer=64 splits [48, 112); initial chunk snaps down to 32.
+        connector.num_matched = 64
+        adm_split = make_mm_request(27, 224, [(48, 112)], item_ready=[True])
+        out = adm_sched.schedule_request([adm_split], set())
+        assert out.context_requests == [adm_split]
+        assert adm_split.context_chunk_size == 32
+        assert manager.kv_cache_map[27].capacity == 32
+        queries_before = len(connector.queries)
+        run(manager, adm_split)
+        assert len(connector.queries) == queries_before
+        assert adm_split.context_current_position == 0
+        assert adm_split.context_chunk_size == 32
+        manager.free_resources(adm_split)
+
+        # 6b. Readiness transition under KV pressure: leave exactly 7 free
+        # blocks (224 tokens) in the real pool. Offer=160 shifts the 64-token
+        # chunk to [160, 224) across run [160, 192), which is still unready at
+        # admission. Admission must reserve all 224 tokens so a competing
+        # 64-token request cannot take those pages before the encoder marks
+        # item 1 ready for commit.
+        pressure_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=128,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        blocker = leave_free_blocks(7)
+        scheduled_pressure: list[LlmRequest] = []
+        try:
+            connector.num_matched = 160
+            adm_ready = make_mm_request(28, 224, [(80, 152), (160, 192)], item_ready=[False, False])
+            competitor = LlmRequest(
+                request_id=29,
+                max_new_tokens=4,
+                input_tokens=list(range(1000, 1064)),
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+            )
+            out = pressure_sched.schedule_request([adm_ready, competitor], set())
+            scheduled_pressure = list(out.context_requests)
+            assert out.context_requests == [adm_ready]
+            assert adm_ready.context_chunk_size == 64
+            assert manager.kv_cache_map[28].capacity == 224
+            assert manager.kv_cache_map[28].history_length == 0
+            queries_before = len(connector.queries)
+            adm_ready.py_mm_encoder_state.item_ready[1] = True
+            run(manager, adm_ready)
+            assert len(connector.queries) == queries_before
+            assert adm_ready.context_current_position == 160
+            assert adm_ready.context_chunk_size == 64
+            assert manager.kv_cache_map[28].history_length == 160
+            assert connector.commits[-1] == (28, 160, False)
+        finally:
+            for req in scheduled_pressure:
+                manager.free_resources(req)
+            blocker.close()
+
+        # 6c. Still-unready item at commit: offer=64 shifts to [64, 128) across
+        # [66, 90) and [92, 120), so admission books 128 tokens, and commit
+        # clamps to [64, 92) when item 1 remains unready.
+        connector.num_matched = 64
+        adm_still_unready = make_mm_request(
+            30, 224, [(66, 90), (92, 120)], item_ready=[True, False]
+        )
+        out = adm_sched.schedule_request([adm_still_unready], set())
+        assert out.context_requests == [adm_still_unready]
+        assert adm_still_unready.context_chunk_size == 64
+        assert manager.kv_cache_map[30].capacity == 128
+        assert manager.kv_cache_map[30].history_length == 0
+        queries_before = len(connector.queries)
+        run(manager, adm_still_unready)
+        assert len(connector.queries) == queries_before
+        assert adm_still_unready.context_current_position == 64
+        assert adm_still_unready.context_chunk_size == 28
+        assert manager.kv_cache_map[30].history_length == 64
+        manager.free_resources(adm_still_unready)
+    finally:
+        connector.admission_query_capable = False
+
+    # 6d. Store-aware shortest-uncached-first with real asynchronous connector
+    # parking (`take_scheduled_requests_pending_load` / `get_finished`): even
+    # when a stale ranking probe (32 tokens) causes `_ctx_fill_chunk` to shrink
+    # the first chunk to one block and the actual lookup offers 192 tokens
+    # before run `[192, 232)`, `_reserve_connector_prefix(..., load_async=True)`
+    # honors all 192 tokens, parks the request, and after `get_finished` resumes
+    # it to select the final suffix `[192, 248)` (while still rejecting a
+    # run-splitting async offer).
+    monkeypatch.setenv("TLLM_CTX_SRPT_STORE_AWARE", "1")
+
+    class _AsyncProbeScheduler(KvCacheConnectorScheduler):
+        supports_attention_dp = True
+        supports_admission_query = True
+        loads_async = True
+
+        def __init__(self) -> None:
+            super().__init__(None)
+            self.probe_tokens = 32
+            self.offer_tokens = 192
+            self.offers_by_id: dict[int, int] = {}
+
+        def build_connector_meta(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
+            return scheduler_output
+
+        def probe_num_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+            return self.probe_tokens if request.request_id == 31 else 0
+
+        def get_num_new_matched_tokens(
+            self, request: LlmRequest, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            if request.request_id in self.offers_by_id:
+                return self.offers_by_id[request.request_id], True
+            if request.request_id in (31, 33, 34, 37):
+                return self.offer_tokens, True
+            return 0, False
+
+        def update_state_after_alloc(self, request: LlmRequest, block_ids: list[int]) -> None:
+            pass
+
+        def request_finished(self, request: LlmRequest, cache_block_ids: list[int]) -> bool:
+            return False
+
+    class _AsyncFinishWorker(KvCacheConnectorWorker):
+        supports_attention_dp = True
+
+        def __init__(self) -> None:
+            super().__init__(None)
+
+        def register_kv_caches(self, kv_cache_tensor: torch.Tensor) -> None:
+            pass
+
+        def start_load_kv(self, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def save_kv_layer(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def wait_for_save(self, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def get_finished(
+            self, finished_gen_req_ids: list[int], started_loading_req_ids: list[int]
+        ) -> tuple[list[int], list[int]]:
+            return [], list(started_loading_req_ids)
+
+    async_probe_sched = _AsyncProbeScheduler()
+    real_async_connector = KvCacheConnectorManager(
+        _AsyncFinishWorker(),
+        async_probe_sched,
+        enable_attention_dp=True,
+        supports_admission_query=True,
+    )
+    manager.kv_connector_manager = real_async_connector
+    srpt_scheduled: list[LlmRequest] = []
+    try:
+        srpt_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=64,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        )
+        async_req = make_mm_request(31, 248, [(72, 160), (192, 232)], item_ready=[True, True])
+        bystander = LlmRequest(
+            request_id=32,
+            max_new_tokens=4,
+            input_tokens=list(range(2000, 2256)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        out = srpt_sched.schedule_request([bystander, async_req], set())
+        srpt_scheduled = list(out.context_requests)
+        assert async_req in out.context_requests
+        assert async_req.context_chunk_size == TOKENS_PER_BLOCK
+        batch = run(manager, async_req)
+        assert async_req.py_num_connector_matched_tokens == 192
+        assert async_req.context_current_position == 192
+        assert manager.kv_cache_map[31].history_length == 192
+        manager.report_batch_to_connector(batch)
+        real_async_connector.take_scheduled_requests_pending_load(batch)
+        assert async_req not in batch.context_requests
+        assert async_req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        real_async_connector.get_finished()
+        assert async_req.state == LlmRequestState.CONTEXT_INIT
+
+        out2 = srpt_sched.schedule_request([async_req], set())
+        assert out2.context_requests == [async_req]
+        assert srpt_sched.take_lost_kv_requests() == []
+        assert async_req.context_current_position == 192
+        assert async_req.context_chunk_size == 56
+        assert async_req.is_last_context_chunk
+
+        # A run-splitting async offer (128 inside [72, 160)) must still be rejected.
+        async_probe_sched.offer_tokens = 128
+        split_async_req = make_mm_request(33, 248, [(72, 160), (192, 232)], item_ready=[True, True])
+        assert schedule(manager, split_async_req, num_tokens=TOKENS_PER_BLOCK)
+        split_async_req.context_chunk_size = TOKENS_PER_BLOCK
+        split_batch = run(manager, split_async_req)
+        srpt_scheduled.append(split_async_req)
+        assert split_async_req.py_num_connector_matched_tokens == 0
+        assert split_async_req.context_current_position == 0
+        manager.report_batch_to_connector(split_batch)
+        real_async_connector.take_scheduled_requests_pending_load(split_batch)
+        real_async_connector.get_finished()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Commit-time readiness clamping under 12-page KV pressure with two
+        # async requests: req 39 has a 192-token hit followed by pending image
+        # [224, 256), so clamping to [192, 224) (7 pages, not 8) leaves 5 pages
+        # for req 40's 128-token hit covering oversized [40, 120).
+        async_probe_sched.offers_by_id = {39: 192, 40: 128}
+        commit_pair_blocker = leave_free_blocks(12)
+        try:
+            commit_req1 = make_mm_request(
+                39, 320, [(80, 176), (224, 256)], item_ready=[True, False]
+            )
+            commit_req2 = make_mm_request(
+                40, 224, [(40, 120), (128, 192)], item_ready=[True, True], token_offset=5000
+            )
+            assert schedule(manager, commit_req1, num_tokens=64)
+            commit_req1.context_chunk_size = 64
+            assert schedule(manager, commit_req2, num_tokens=32)
+            commit_req2.context_chunk_size = 32
+            srpt_scheduled.extend([commit_req1, commit_req2])
+            commit_batch = run(manager, commit_req1, commit_req2)
+            assert commit_req1.py_num_connector_matched_tokens == 192
+            assert commit_req2.py_num_connector_matched_tokens == 128
+            assert manager.kv_cache_map[39].capacity <= 224
+            manager.report_batch_to_connector(commit_batch)
+            real_async_connector.take_scheduled_requests_pending_load(commit_batch)
+            real_async_connector.get_finished()
+        finally:
+            async_probe_sched.offers_by_id.clear()
+            commit_pair_blocker.close()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Admission-time queries are disabled under attention DP; switch to a
+        # single-rank non-ADP real connector for the admission-time subcases.
+        from tensorrt_llm._torch.pyexecutor.connectors import kv_cache_connector as connector_module
+
+        monkeypatch.setattr(connector_module, "mpi_rank", lambda: 0)
+        monkeypatch.setattr(connector_module, "mpi_world_size", lambda: 1)
+        monkeypatch.setattr(connector_module, "mpi_broadcast", lambda value, root: value)
+        monkeypatch.setattr(connector_module, "mpi_allgather", lambda value: [value])
+        real_adm_connector = KvCacheConnectorManager(
+            _AsyncFinishWorker(),
+            async_probe_sched,
+            enable_attention_dp=False,
+            supports_admission_query=True,
+        )
+        manager.kv_connector_manager = real_adm_connector
+        assert manager.connector_admission_query_enabled()
+
+        # Admission-time 7-page KV pressure with a pending image [224, 256)
+        # ending at 256: `cover_admission_offer` must fall back to the 1-token
+        # suffix (capacity 193, 7 pages) before a 32-token bystander can take
+        # a page, retaining all 192 cached tokens and resuming [192, 256).
+        async_probe_sched.offer_tokens = 192
+        adm_async_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=128,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        pressure_blocker = leave_free_blocks(7)
+        try:
+            tight_async_req = make_mm_request(
+                34, 320, [(80, 176), (224, 256)], item_ready=[True, False]
+            )
+            bystander32 = LlmRequest(
+                request_id=38,
+                max_new_tokens=4,
+                input_tokens=list(range(3000, 3032)),
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+            )
+            out_adm = adm_async_sched.schedule_request([tight_async_req, bystander32], set())
+            srpt_scheduled.extend(out_adm.context_requests)
+            assert out_adm.context_requests == [tight_async_req]
+            assert 192 < manager.kv_cache_map[34].capacity <= 224
+            tight_batch = run(manager, tight_async_req)
+            assert tight_async_req.py_num_connector_matched_tokens == 192
+            assert tight_async_req.context_current_position == 192
+            assert 192 < manager.kv_cache_map[34].capacity <= 224
+            assert manager.kv_cache_map[34].history_length == 192
+            manager.report_batch_to_connector(tight_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(tight_batch)
+            assert tight_async_req not in tight_batch.context_requests
+            assert tight_async_req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            real_adm_connector.get_finished()
+            assert tight_async_req.state == LlmRequestState.CONTEXT_INIT
+        finally:
+            pressure_blocker.close()
+        tight_async_req.py_mm_encoder_state.item_ready[1] = True
+        out_tight = srpt_sched.schedule_request([tight_async_req], set())
+        assert out_tight.context_requests == [tight_async_req]
+        assert srpt_sched.take_lost_kv_requests() == []
+        assert tight_async_req.context_current_position == 192
+        assert tight_async_req.context_chunk_size == 64
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Two async bidirectional requests sharing 8 pages: req 35 has no
+        # forward window after its 64-token hit ([64, 144)), so booking the
+        # 1-token placeholder (65 -> 3 pages, not 128 -> 4 pages) leaves 5
+        # pages for req 36's 128-token hit covering oversized [40, 120).
+        async_probe_sched.offers_by_id = {35: 64, 36: 128}
+        pair_blocker = leave_free_blocks(8)
+        try:
+            pair_req1 = make_mm_request(35, 248, [(64, 144)], item_ready=[True])
+            pair_req2 = make_mm_request(
+                36, 224, [(40, 120), (128, 192)], item_ready=[True, True], token_offset=4000
+            )
+            out_pair = adm_async_sched.schedule_request([pair_req1, pair_req2], set())
+            srpt_scheduled.extend(out_pair.context_requests)
+            assert out_pair.context_requests == [pair_req1, pair_req2]
+            assert manager.kv_cache_map[35].capacity == 65
+            pair_batch = run(manager, pair_req1, pair_req2)
+            assert pair_req1.py_num_connector_matched_tokens == 64
+            assert pair_req2.py_num_connector_matched_tokens == 128
+            manager.report_batch_to_connector(pair_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(pair_batch)
+            real_adm_connector.get_finished()
+        finally:
+            async_probe_sched.offers_by_id.clear()
+            pair_blocker.close()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Causal MM request (`mm_bidirectional_blocks=False`) under 7-page KV
+        # pressure with pending image [224, 256): keep commit-time readiness
+        # clamping so [192, 224) fits in 7 pages and honors all 192 tokens.
+        async_probe_sched.offer_tokens = 192
+        causal_blocker = leave_free_blocks(7)
+        try:
+            causal_req = make_mm_request(37, 320, [(80, 176), (224, 256)], item_ready=[True, False])
+            causal_req.py_multimodal_data["mm_bidirectional_blocks"] = False
+            assert schedule(manager, causal_req, num_tokens=64)
+            causal_req.context_chunk_size = 64
+            srpt_scheduled.append(causal_req)
+            causal_batch = run(manager, causal_req)
+            assert causal_req.py_num_connector_matched_tokens == 192
+            assert causal_req.context_current_position == 192
+            assert manager.kv_cache_map[37].capacity == 224
+            manager.report_batch_to_connector(causal_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(causal_batch)
+            real_adm_connector.get_finished()
+        finally:
+            causal_blocker.close()
+    finally:
+        real_async_connector.get_finished()
+        if manager.kv_connector_manager is not real_async_connector:
+            manager.kv_connector_manager.get_finished()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        manager.kv_connector_manager = connector
+
+    # 7. Warm local KV cache match ending inside a bidirectional MM run must
+    # rematch down to a safe block boundary (updating the real cache's
+    # num_committed_tokens, not only the Python cursor) before connector
+    # reservations are evaluated.
+    seed = manager.impl.create_kv_cache(
+        ReuseScope(lora_id=None, salt=manager._derive_reuse_salt(None))
+    )
+    assert seed.resume(manager._stream.cuda_stream)
+    assert seed.resize(2 * TOKENS_PER_BLOCK)
+    seed.commit(list(range(2 * TOKENS_PER_BLOCK)))
+    seed.close()
+
+    connector.prefix_reservations_enabled = True
+    try:
+        # 6a. Local radix tree holds [0, 64), splitting [40, 112); rematch to
+        # safe block boundary 32 and release unsafe 32-token connector offer.
+        connector.num_matched = 32
+        warm_trim_req = make_mm_request(18, 224, [(40, 112)], item_ready=[True])
+        assert manager.probe_context_reuse(warm_trim_req) == 64
+        assert manager.prepare_context(warm_trim_req)
+        assert warm_trim_req.context_current_position == 32
+        assert manager.kv_cache_map[18].num_committed_tokens == 32
+        assert connector.get_prefix_reservation(warm_trim_req) is None
+        manager.free_resources(warm_trim_req)
+
+        # 6b. Local radix tree holds [0, 64), splitting [6, 112) with no safe
+        # block boundary > 0; rematch to 0 and release unsafe connector offer.
+        warm_zero_req = make_mm_request(19, 224, [(6, 112)], item_ready=[True])
+        assert manager.probe_context_reuse(warm_zero_req) == 64
+        assert manager.prepare_context(warm_zero_req)
+        assert warm_zero_req.context_current_position == 0
+        assert manager.kv_cache_map[19].num_committed_tokens == 0
+        assert connector.get_prefix_reservation(warm_zero_req) is None
+        manager.free_resources(warm_zero_req)
+
+        # 6c. Local radix tree holds [0, 64), covering whole run [6, 56);
+        # preserve the full 64-token local match.
+        connector.num_matched = 0
+        warm_safe_req = make_mm_request(20, 224, [(6, 56)], item_ready=[True])
+        assert manager.prepare_context(warm_safe_req)
+        assert warm_safe_req.context_current_position == 64
+        assert manager.kv_cache_map[20].num_committed_tokens == 64
+        manager.free_resources(warm_safe_req)
+    finally:
+        connector.prefix_reservations_enabled = False
 
 
 def test_a_second_pass_reports_one_allocation(manager, connector):
