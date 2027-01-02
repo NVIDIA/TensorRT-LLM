@@ -340,8 +340,8 @@ __global__ __cluster_dims__(kCluster, 1, 1)
     {
         uint32_t const mbarO = smemAddr(&sm.sMbarO);
         uint32_t const mbarML = smemAddr(&sm.sMbarML);
-        asm volatile("mbarrier.init.shared::cta.b64 [%0],1; mbarrier.init.shared::cta.b64 [%1],1;" ::"r"(mbarO),
-            "r"(mbarML)
+        asm volatile(
+            "mbarrier.init.shared::cta.b64 [%0],1; mbarrier.init.shared::cta.b64 [%1],1;" ::"r"(mbarO), "r"(mbarML)
             : "memory");
         if (useRowsIn)
         {

@@ -41,8 +41,7 @@ def _check_init_fence_expect_order(ops: list[str], label: str) -> None:
     assert inits, f"{label}: expected at least one mbarrier.init, found ops={ops}"
     assert expects, f"{label}: expected at least one mbarrier.arrive.expect_tx, found ops={ops}"
     assert all(i < fence_idx for i in inits), (
-        f"{label}: every mbarrier.init must precede fence.mbarrier_init.release.cluster; "
-        f"ops={ops}"
+        f"{label}: every mbarrier.init must precede fence.mbarrier_init.release.cluster; ops={ops}"
     )
     assert all(i > fence_idx for i in expects), (
         f"{label}: every mbarrier.arrive.expect_tx must follow "
