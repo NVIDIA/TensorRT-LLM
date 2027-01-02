@@ -3108,6 +3108,9 @@ class KVCacheManagerV2(BaseResourceManager):
     inforward_snapshot_rows: int = 0
     # The group sharing this manager's target attention blocks.
     dkv: Optional[Dkv] = None
+    # Names the change that the model applies to the keys before the cache stores them, or None.
+    # Caches with different names hold different keys for the same tokens. Set by the KV cache creator.
+    key_transform: Optional[str] = None
     # Native layer IDs whose local heads store all tokens in each logical block.
     independent_draft_layer_ids: frozenset[int] = frozenset()
     # Block width of a drafter whose layers share this manager, else 0.

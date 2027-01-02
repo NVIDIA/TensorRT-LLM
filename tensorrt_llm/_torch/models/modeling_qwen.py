@@ -23,6 +23,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from ..attention.fp8_key_shift import Fp8KeyShiftMixin
 from ..attention.qk_norm_attention import QKNormRoPEAttention
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
@@ -36,7 +37,7 @@ from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              register_auto_model)
 
 
-class QwenAttention(Attention):
+class QwenAttention(Fp8KeyShiftMixin, Attention):
 
     def __init__(
         self,
@@ -77,7 +78,7 @@ class QwenAttention(Attention):
 
 # TODO this is a workaround to support yarn on Qwen2.
 # We need refactor the codes to merge QwenYarnAttention and QwenAttention.
-class QwenYarnAttention(QKNormRoPEAttention):
+class QwenYarnAttention(Fp8KeyShiftMixin, QKNormRoPEAttention):
 
     def __init__(
         self,

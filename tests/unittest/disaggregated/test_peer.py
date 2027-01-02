@@ -1631,6 +1631,36 @@ def test_peer_registrar_requires_one_csa2_swa_fp8_scale(local_exponent, peer_exp
 
 
 @pytest.mark.parametrize(
+    ("local", "peer", "compatible"),
+    [
+        ("key_shift", "key_shift", True),
+        ("key_shift", None, False),
+        (None, "key_shift", False),
+    ],
+)
+def test_peer_registrar_requires_the_same_key_transform(
+    local: str | None, peer: str | None, compatible: bool
+) -> None:
+    """Pages with and without a key change have the same size, so only the name can differ."""
+    self_rankinfo = make_rankinfo(instance_name="local")
+    self_rankinfo.key_transform = local
+    reg = _make_peer_registrar(self_rankinfo)
+    peer_ri = make_rankinfo(
+        instance_name="peer",
+        instance_rank=1,
+        layer_num_per_pp=[2],
+        page_table=make_page_table(),
+    )
+    peer_ri.key_transform = peer
+    if compatible:
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+        assert reg.get_peer_rank_info("peer", 1) == peer_ri
+        return
+    with pytest.raises(ValueError, match="TRTLLM_FP8_KV_KEY_SHIFT"):
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+
+
+@pytest.mark.parametrize(
     ("local_replay", "peer_replay"),
     [(False, False), (True, True), (False, True), (True, False)],
 )

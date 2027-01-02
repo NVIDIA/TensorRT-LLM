@@ -96,6 +96,8 @@ class RankInfo:
     # Storage-scale exponent of a CSA2 cache's swa_fp8 SWA rows (TRTLLM_CSA2_SWA_FP8_AMAX), which
     # both peers must share; None for caches without them.
     swa_fp8_scale_exponent: Optional[int] = None
+    # KVCacheManagerV2.key_transform, which both peers must share; None for unchanged keys.
+    key_transform: Optional[str] = None
     # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
     # them with copy engines (native/fabric_writer.py). Serialized only when set.
     fabric_export: Optional[bytes] = None
@@ -133,6 +135,9 @@ class RankInfo:
         if self.swa_fp8_scale_exponent is None:
             # Preserve the wire shape for peers without CSA2 swa_fp8 rows.
             data.pop("swa_fp8_scale_exponent")
+        if self.key_transform is None:
+            # Preserve the wire shape for peers that store unchanged keys.
+            data.pop("key_transform")
         if self.dkv_size == 1:
             data.pop("dkv_size")
         if self.head_tp is None:
@@ -241,6 +246,7 @@ class RankInfo:
             draft_kv_dtype=draft_kv_dtype,
             draft_layers_reshard_across_tp=reshard_draft,
             swa_fp8_scale_exponent=getattr(kvm, "swa_fp8_scale_exponent", None),
+            key_transform=getattr(kvm, "key_transform", None),
             dkv_size=index(dkv.size) if dkv is not None else 1,
             helix_adp_local_tp=getattr(m, "helix_adp_local_tp", False) is True,
             head_tp=get_head_tp() if get_head_tp is not None else None,

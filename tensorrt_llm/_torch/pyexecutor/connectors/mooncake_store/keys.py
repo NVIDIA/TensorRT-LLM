@@ -230,8 +230,9 @@ class KeyNamespace:
     #: Bytes of a stored page: the encoded size when `encoding` is set.
     bytes_per_page: int
     #: The cold-page codec's name for what a stored page holds
-    #: (`KvCachePageCodec.encoding`), or None for the page's raw bytes, whose
-    #: keys carry no encoding component.
+    #: (`KvCachePageCodec.encoding`), then `KvCacheLayout.key_transform`. None
+    #: for the raw bytes of unchanged keys: these store keys carry no encoding
+    #: component.
     encoding: Optional[str] = None
 
     @property

@@ -57,6 +57,8 @@ from ..attention.backends import resolve_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
+from ..attention.fp8_key_shift import (key_transform_of,
+                                       warn_about_uncovered_positions)
 from ..disaggregation.kv_cache_transceiver import (AttentionTypeCpp,
                                                    create_kv_cache_transceiver)
 from ..distributed.communicator import Distributed, ReduceOp
@@ -5479,6 +5481,8 @@ def _arm_kv_cache_fast_paths(manager, model) -> None:
     """Apply model-specific V2 optimizations to both target and draft managers."""
     if not isinstance(manager, KVCacheManagerV2):
         return
+    manager.key_transform = key_transform_of(model)
+    warn_about_uncovered_positions(model, manager.max_seq_len)
     hooks = runtime_hooks_of(model)
     if hooks.kv_cache_gil_fast_path:
         manager.enable_gil_fast_path()

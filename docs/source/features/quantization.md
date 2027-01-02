@@ -60,6 +60,43 @@ llm = LLM(model='/path/to/model',
 llm.generate("Hello, my name is")
 ```
 
+##### Key Shift for Qwen2 and Qwen2.5 Models
+
+The K projection of Qwen2 and Qwen2.5 models has a bias of up to 432 in a few RoPE
+pairs. These pairs rotate slowly, so the bias adds almost the same vector to all keys
+of a head. E4M3 has a step of 32 above 256. An FP8 KV cache would round away the small
+differences between the keys.
+
+For these models, the PyTorch backend subtracts a constant vector from the keys of
+each head before the FP8 KV cache stores them. The vector is the mean of the rotated
+bias over the first 2048 positions, so no calibration is necessary. The subtraction
+adds one constant to all scores of a query. Softmax ignores this constant, so the
+attention output does not change.
+
+This applies to the Qwen2 and Qwen2-MoE architectures. It also applies to models that
+use one of them as the language model, such as Qwen2-VL and Qwen2.5-VL.
+
+One vector covers a limited range of positions, because the RoPE slowly turns the bias.
+The range depends on the RoPE base (`rope_theta`) of the model. Most of these models have
+a base of 1,000,000, and the range is more than 32K tokens. Models with a base of 10,000,
+such as Qwen2.5-Math and DeepSeek-R1-Distill-Qwen-7B, have a range of about 2K tokens. The
+server logs a warning if `max_seq_len` is larger than the range. For longer sequences, use
+`dtype: auto` for these models.
+
+A model with a `longrope` RoPE keeps its keys, and the server logs a warning.
+
+`TRTLLM_FP8_KV_KEY_SHIFT` controls this: `auto` (default) shifts the keys, and `off`
+stores them unchanged. The setting changes the values stored in the KV cache:
+
+- Servers that exchange KV caches, such as the context and generation servers of a
+  disaggregated deployment, must use the same setting. The Python cache transceiver
+  rejects a peer that differs. The C++ cache transceiver does not check this.
+- Earlier releases do not shift the keys. Set `off` on all newer servers that exchange
+  FP8 KV caches with a server of an earlier release.
+- The Mooncake store connector keeps shifted and unshifted pages apart. For another
+  external cache, use a fresh namespace when you change the setting or upgrade from an
+  earlier release.
+
 #### NVFP4 KV Cache
 
 To enable NVFP4 KV cache, offline quantization with ModelOpt is required. Please follow the below section for instructions.

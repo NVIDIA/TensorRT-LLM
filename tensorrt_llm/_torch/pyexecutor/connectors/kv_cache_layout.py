@@ -190,6 +190,10 @@ class KvCacheLayout:
     #: keep them in that encoding. None when the cache keeps cold pages as-is,
     #: or when a host, disk or remote tier of the cache runs the codec itself.
     page_codec: Optional[KvCachePageCodec] = None
+    #: Names the change that the model applies to the keys before the cache
+    #: stores them (`KVCacheManagerV2.key_transform`). A connector that stores
+    #: pages outside the cache must not mix pages with different names.
+    key_transform: Optional[str] = None
 
     def group(self, layer_group_id: int) -> KvCacheLayerGroupLayout:
         for group in self.groups:
@@ -364,4 +368,5 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         groups=tuple(groups),
         dtype=dtype,
         page_codec=page_codec,
+        key_transform=getattr(manager, "key_transform", None),
     )

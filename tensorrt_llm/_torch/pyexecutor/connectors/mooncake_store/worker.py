@@ -1238,6 +1238,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     encoding = codec.encoding(layer_group_id, kv_layout="NHD")
                 else:
                     encoding = codec.encoding(layer_group_id)
+            if layout.key_transform is not None:
+                encoding = ".".join(filter(None, (encoding, layout.key_transform)))
             self._namespaces[layer_group_id] = self._namespace(
                 self._attention_rank, layer_group_id, bytes_per_page, encoding
             )
