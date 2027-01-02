@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
@@ -574,6 +575,40 @@ def test_prefill_retains_the_clamped_state():
         assert torch.count_nonzero(state[1]) == 0
 
 
+@pytest.mark.cpu_only
+def test_force_deterministic_keeps_the_gdp_prefill_recurrence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chunked GDP prefill picks its kernel by the rows of the whole step. Under
+    FORCE_DETERMINISTIC=1 a decoder that binds it runs `gdp_recurrent` instead. The constructor
+    binds `gdp_recurrent` on the instance and leaves the class binding as is."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import Sm90ShortcutDecoder
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp import gdp_recurrent
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
+        gdp_chunk_prefill,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class OptedIn(Sm90ShortcutDecoder):
+        gdp_prefill_recurrence = gdp_chunk_prefill
+
+    model_config = ModelConfig(
+        pretrained_config=_text_config(), mapping=Mapping(world_size=1, rank=0, tp_size=1)
+    )
+    for deterministic, bound in (("1", gdp_recurrent), ("0", gdp_chunk_prefill)):
+        monkeypatch.setenv("FORCE_DETERMINISTIC", deterministic)
+        decoder = OptedIn(model_config)
+        assert decoder.batch_invariant is (deterministic == "1")
+        assert decoder.gdp_prefill_recurrence is bound
+    assert OptedIn.gdp_prefill_recurrence is gdp_chunk_prefill
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
     reason=f"requires {archs.served_names()} NVFP4 paged attention",
@@ -716,6 +751,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         ShortcutDecoder,
@@ -745,7 +781,12 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
-    hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper_decoders = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        ShortcutBf16Sm90Tp8ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Nvfp4Sm90Decoder,
+    )
     blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
     for cls in hopper_decoders:
         assert issubclass(cls, Sm90ShortcutDecoder)
@@ -801,6 +842,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         assert decode.nvfp4_kv_store is store_op and decode.nvfp4_sparse_gqa is gqa_op
     for causal_cls in (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
         ShortcutMxfp8Sm90ForCausalLM,
         ShortcutNvfp4Sm90ForCausalLM,
     ):
@@ -849,6 +891,366 @@ def test_read_streams_batch_invariant_matches_across_batch_sizes() -> None:
                 stub, streams[idx : idx + 1], factors, weight
             )
             assert torch.equal(mixed[idx : idx + 1], single)
+
+
+def _pass_logits(logits: torch.Tensor) -> torch.Tensor:
+    """The scores a stub op writes. Every entry differs, so a lost or misplaced score shows."""
+    return torch.arange(logits.numel(), dtype=torch.float32).view(logits.shape).to(logits.dtype)
+
+
+def _chosen(lengths: torch.Tensor, topk: int) -> torch.Tensor:
+    """The positions a stub top-k op writes. Each row differs, so a lost or misplaced row shows."""
+    return (lengths[:, None].long() * topk + torch.arange(topk)).to(torch.int32)
+
+
+def _one_pass_plan(idx_mod: Any, *, nvfp4_index: bool = False, **ops: Any) -> Any:
+    """A sparse plan of one row at position 40: one pass of 64 keys and logical indices."""
+    layout = SimpleNamespace(
+        slot_scale=2,
+        nvfp4_index=nvfp4_index,
+        nvfp4_planes={},
+        bf16_planes={0: None},
+        views={0: torch.zeros(1, 32, 1, 64, dtype=torch.bfloat16)},
+        layer_in_pool={0: 0},
+    )
+    rows = torch.zeros(1, dtype=torch.int32)
+    passes = [idx_mod._Pass(0, 1, rows, rows + 1, 1, 64, 16)]
+    return idx_mod.IndexPlan(
+        layout, torch.zeros(1, 2, 2, dtype=torch.int32), rows, rows + 40, 0, 16, passes, **ops
+    )
+
+
+@pytest.mark.cpu_only
+def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BF16 index keys are scored by the decoder class's `index_scores_op`, `index_scores`
+    unless a target binds another."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
+        ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+        ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
+        ShortcutMxfp8ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
+        ShortcutMxfp8Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
+        ShortcutNvfp4ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
+        ShortcutNvfp4Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_scores import (
+        index_scores,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_scores_sm90 import (
+        index_scores_sm90,
+    )
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    # The family decoders and each routed target bind exactly this op. A target that binds
+    # another op changes its own entry.
+    assert dec_mod.ShortcutDecoder.index_scores_op is index_scores
+    assert dec_mod.Sm90ShortcutDecoder.index_scores_op is index_scores
+    for target, op in (
+        (ShortcutBf16ForCausalLM, index_scores),
+        (ShortcutMxfp8ForCausalLM, index_scores),
+        (ShortcutNvfp4ForCausalLM, index_scores),
+        (ShortcutBf16Sm90ForCausalLM, index_scores),
+        (ShortcutBf16Sm90Tp8ForCausalLM, index_scores),
+        (ShortcutMxfp8Sm90ForCausalLM, index_scores),
+        (ShortcutNvfp4Sm90ForCausalLM, index_scores),
+    ):
+        assert target.decoder_cls.index_scores_op is op, target.__name__
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class OptInDecoder(dec_mod.Sm90ShortcutDecoder):
+        index_scores_op = index_scores_sm90
+
+    def build(cls: type[dec_mod.ShortcutDecoder]) -> dec_mod.ShortcutDecoder:
+        cfg = _text_config(
+            mtp_use_repeated_layer=True, moe_shortcut_disable_mtp=True, num_nextn_predict_layers=1
+        )
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            spec_config=MTPDecodingConfig(max_draft_len=2),
+        )
+        return cls(mc)
+
+    # The index state of the attention layer and of the repeated MTP layer carries the binding.
+    for cls, op in (
+        (dec_mod.ShortcutDecoder, index_scores),
+        (dec_mod.Sm90ShortcutDecoder, index_scores),
+        (OptInDecoder, index_scores_sm90),
+    ):
+        decoder = build(cls)
+        assert decoder.index.layers == [0, 1] and decoder.index.index_scores_op is op
+
+    # A plan scores each pass with the bound op. The top-k reads those scores, and select()
+    # returns the positions that the top-k writes.
+    calls = []
+
+    def score(
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        *tiles_logits_splits: Any,
+    ) -> torch.Tensor:
+        logits = tiles_logits_splits[2]
+        calls.append(row_len.tolist())
+        return logits.copy_(_pass_logits(logits))
+
+    def keep(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        assert torch.equal(logits, _pass_logits(logits))
+        return out.copy_(_chosen(lengths, out.shape[1]))
+
+    plan = _one_pass_plan(idx_mod, index_scores_op=score, index_topk_op=keep)
+    selected = plan.select(0, torch.zeros(1, 64, dtype=torch.bfloat16))
+    assert calls == [[41]]
+    assert torch.equal(selected, _chosen(plan.lengths, 16))
+
+
+@pytest.mark.cpu_only
+def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each pass keeps its rows' top-k with the decoder class's `index_topk_op`:
+    `index_topk_rows` unless an SM90 target binds `index_topk_rows_sm90`. The attention layers
+    and the repeated MTP layer share the binding through one index state."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
+        ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+        ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
+        ShortcutMxfp8ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
+        ShortcutMxfp8Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
+        ShortcutNvfp4ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
+        ShortcutNvfp4Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows import (
+        index_topk_rows,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_sm90 import (
+        index_topk_rows_sm90,
+    )
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    # The family decoders and each routed target bind exactly this op. The SM90 op serves SM90
+    # alone. An SM90 target that opts in to it changes its own entry.
+    assert index_topk_rows_sm90.ARCHS == frozenset({Arch.SM_90})
+    assert dec_mod.ShortcutDecoder.index_topk_op is index_topk_rows
+    assert dec_mod.Sm90ShortcutDecoder.index_topk_op is index_topk_rows
+    for target, op in (
+        (ShortcutBf16ForCausalLM, index_topk_rows),
+        (ShortcutMxfp8ForCausalLM, index_topk_rows),
+        (ShortcutNvfp4ForCausalLM, index_topk_rows),
+        (ShortcutBf16Sm90ForCausalLM, index_topk_rows),
+        (ShortcutBf16Sm90Tp8ForCausalLM, index_topk_rows_sm90),
+        (ShortcutMxfp8Sm90ForCausalLM, index_topk_rows),
+        (ShortcutNvfp4Sm90ForCausalLM, index_topk_rows),
+    ):
+        assert target.decoder_cls.index_topk_op is op, target.__name__
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class OptInDecoder(dec_mod.Sm90ShortcutDecoder):
+        index_topk_op = index_topk_rows_sm90
+
+    cfg = _text_config(
+        mtp_use_repeated_layer=True, moe_shortcut_disable_mtp=True, num_nextn_predict_layers=1
+    )
+    mc = ModelConfig(
+        pretrained_config=cfg,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        spec_config=MTPDecodingConfig(max_draft_len=2),
+    )
+    for cls, op in (
+        (dec_mod.ShortcutDecoder, index_topk_rows),
+        (dec_mod.Sm90ShortcutDecoder, index_topk_rows),
+        (OptInDecoder, index_topk_rows_sm90),
+    ):
+        decoder = cls(mc)
+        # The instance reads the op itself, not a method bound to the decoder.
+        assert decoder.index_topk_op is op
+        assert decoder.index.layers == [0, 1] and decoder.index.index_topk_op is op
+
+    # Every plan of the index state, prefill and decode, keeps each pass's rows with its op on
+    # the scores of the pass. select() returns the positions that the op writes.
+    calls = []
+
+    def keep(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        assert torch.equal(logits, _pass_logits(logits))
+        calls.append((logits.shape[0], lengths.tolist(), out.shape))
+        return out.copy_(_chosen(lengths, out.shape[1]))
+
+    def score(
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        *tiles_logits_splits: Any,
+    ) -> torch.Tensor:
+        logits = tiles_logits_splits[2]
+        return logits.copy_(_pass_logits(logits))
+
+    state = idx_mod.IndexState(
+        16, [0], 1, index_dim=64, bf16_triton_kv=True, index_scores_op=score, index_topk_op=keep
+    )
+    manager = type("Manager", (), {})()
+    state._layouts[manager] = SimpleNamespace(
+        pool=0,
+        slot_scale=2,
+        nvfp4_index=False,
+        nvfp4_planes={},
+        bf16_planes={0: None},
+        views={0: torch.zeros(4, 32, 1, 64, dtype=torch.bfloat16)},
+        layer_in_pool={0: 0},
+    )
+    state._rows = torch.arange(2, dtype=torch.int32)
+    # The decode tiles that `bind` derives for one-token rows: one tile of one row per request.
+    state._decode_tiles = {
+        1: (torch.arange(2, dtype=torch.int32), torch.ones(2, dtype=torch.int32))
+    }
+    state._width = 64
+    state._buffers = idx_mod._DecodeBuffers(
+        torch.empty(2, 16, dtype=torch.int32), None, torch.empty(2, 64)
+    )
+    kv_lens = torch.tensor([40, 30], dtype=torch.int32)
+    md = SimpleNamespace(
+        kv_cache_manager=manager,
+        kv_cache_block_offsets=torch.zeros(1, 2, 2, 2, dtype=torch.int32),
+        num_seqs=2,
+        num_contexts=0,
+        num_ctx_tokens=0,
+        max_seq_len=64,
+        kv_lens_cuda_runtime=kv_lens,
+    )
+    selected = state.plan(md, 2).select(0, torch.zeros(2, 64, dtype=torch.bfloat16))
+    assert calls == [(2, [40, 30], (2, 16))]
+    assert torch.equal(selected, _chosen(kv_lens, 16))
+    seq_lens = torch.tensor([3, 1], dtype=torch.int32)
+    prefill = SimpleNamespace(
+        **{
+            **vars(md),
+            "num_contexts": 1,
+            "num_ctx_tokens": 3,
+            "seq_lens_cuda": seq_lens,
+            "seq_lens": seq_lens,
+            "kv_lens_runtime": kv_lens,
+        }
+    )
+    calls.clear()
+    selected = state.plan(prefill, 4).select(0, torch.zeros(4, 64, dtype=torch.bfloat16))
+    # A mixed step selects its context rows and its generation row in separate passes.
+    assert calls == [(3, [38, 39, 40], (3, 16)), (1, [30], (1, 16))]
+    assert torch.equal(selected, _chosen(torch.tensor([38, 39, 40, 30]), 16))
+
+
+@pytest.mark.cpu_only
+def test_fp16_logits_keep_the_fp16_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FP16 logits keep their top-k with `index_topk_rows_fp16`, not with the bound FP32 op."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+
+    def fp32_op(*args: object) -> None:
+        raise AssertionError("FP16 logits reached the FP32 top-k op")
+
+    def score(
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        *tiles_logits_splits: Any,
+    ) -> torch.Tensor:
+        logits = tiles_logits_splits[2]
+        return logits.copy_(_pass_logits(logits))
+
+    seen = []
+
+    def fp16_op(
+        logits: torch.Tensor, lengths: torch.Tensor, indices: torch.Tensor, *, sorting: str
+    ) -> torch.Tensor:
+        assert logits.dtype == torch.float16 and torch.equal(logits, _pass_logits(logits))
+        seen.append(sorting)
+        return indices.copy_(_chosen(lengths, indices.shape[1]))
+
+    monkeypatch.setattr(idx_mod, "index_topk_rows_fp16", fp16_op)
+    plan = _one_pass_plan(idx_mod, fp16_logits=True, index_scores_op=score, index_topk_op=fp32_op)
+    selected = plan.select(0, torch.zeros(1, 64, dtype=torch.bfloat16))
+    assert seen == ["ascending"]
+    assert torch.equal(selected, _chosen(plan.lengths, 16))
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_index_keys_keep_the_nvfp4_scores(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NVFP4 index keys are scored by `index_scores_nvfp4`, not by the bound BF16 score op."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+
+    def bf16_op(*args: object) -> None:
+        raise AssertionError("NVFP4 index keys reached the BF16 score op")
+
+    seen = []
+
+    def nvfp4_op(
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        k_offsets: torch.Tensor,
+        slot_scale: int,
+        row_req: torch.Tensor,
+        row_len: torch.Tensor,
+        *tiles_logits_splits: Any,
+        is_decode: bool,
+    ) -> None:
+        logits = tiles_logits_splits[2]
+        seen.append(is_decode)
+        logits.copy_(_pass_logits(logits))
+
+    def keep(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        assert torch.equal(logits, _pass_logits(logits))
+        return out.copy_(_chosen(lengths, out.shape[1]))
+
+    monkeypatch.setattr(idx_mod, "index_scores_nvfp4", nvfp4_op)
+    plan = _one_pass_plan(idx_mod, nvfp4_index=True, index_scores_op=bf16_op, index_topk_op=keep)
+    selected = plan.select(0, torch.zeros(1, 64, dtype=torch.bfloat16))
+    assert seen == [False]
+    assert torch.equal(selected, _chosen(plan.lengths, 16))
 
 
 @pytest.mark.cpu_only
@@ -1593,3 +1995,166 @@ def test_pp2_residual_handoff_rank1_load_and_eplb_mtp_guard(
         torch.ones((3,), dtype=torch.float32),
     )
     assert seen_pdl == [False]
+
+
+@pytest.mark.cpu_only
+def test_gdp_mixer_seam_passes_its_arguments_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+
+    signature = inspect.signature(dec_mod.gdp_mixer)
+    calls = []
+    mixed = object()
+
+    def record(*args: object, **kwargs: object) -> object:
+        # Binding to the real signature also rejects a step passed by position. The defaults
+        # fill the arguments that a call leaves out.
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        calls.append(bound.arguments)
+        return mixed
+
+    monkeypatch.setattr(dec_mod, "gdp_mixer", record)
+    core, layer, x, md, step = object(), object(), object(), object(), object()
+    given = dict(projection=object(), out_buf=object(), x_q=object())
+    seam = dec_mod.ShortcutDecoder._gdp_mixer
+
+    assert seam(core, layer, x, md, 5, step) is mixed
+    assert seam(core, layer, x, md, 5, step, **given) is mixed
+    args = dict(core=core, layer=layer, x=x, md=md, layer_idx=5, step=step)
+    assert calls == [dict(args, projection=None, out_buf=None, x_q=None), dict(args, **given)]
+
+
+@pytest.mark.cpu_only
+def test_prefill_target_mixes_gdp_blocks_through_the_decoder_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The prefill Target mixes each GDP block through `_gdp_mixer`, so a decoder override takes
+    effect. An override that records the block and calls super() keeps the output the same."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(
+        dec_mod,
+        "attention_step_args",
+        lambda md, n_rows, decode: {"predicted_tokens_per_seq": 1, "num_ctx_tokens": n_rows},
+    )
+    monkeypatch.setattr(dec_mod, "prepare_gdp_step", lambda md, n_rows: ("gdp", n_rows))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def cpu_mm(
+        x: torch.Tensor, w: torch.Tensor, *, out_dtype: torch.dtype | None = None
+    ) -> torch.Tensor:
+        return (x.float() @ w.float()).to(out_dtype or x.dtype)
+
+    def family_mixer(
+        core: dec_mod.ShortcutDecoder,
+        p: dict[str, Any],
+        x: torch.Tensor,
+        md: object,
+        layer_idx: int,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        # The GDP kernels need a GPU. This stand-in depends on the rows, the block and the step.
+        assert kwargs["step"] == ("gdp", x.shape[0]) and p["layer_idx"] == layer_idx
+        mixed = x.float().sum(-1, keepdim=True) * (layer_idx + 1)
+        return mixed.expand(-1, core.gdp_v).to(x.dtype)
+
+    monkeypatch.setattr(dec_mod, "cublas_mm", cpu_mm)
+    monkeypatch.setattr(dec_mod, "gdp_mixer", family_mixer)
+    hooked: list[int] = []
+
+    class Recording(dec_mod.Sm90ShortcutDecoder):
+        def _gdp_mixer(
+            self,
+            p: dict[str, Any],
+            x: torch.Tensor,
+            md: object,
+            layer_idx: int,
+            step: object,
+            **kwargs: object,
+        ) -> torch.Tensor:
+            hooked.append(layer_idx)
+            return super()._gdp_mixer(p, x, md, layer_idx, step, **kwargs)
+
+    cfg = _text_config(block_types=["linear_attention", "mlp", "linear_attention"])
+    mc = ModelConfig(pretrained_config=cfg, mapping=Mapping(world_size=1, rank=0, tp_size=1))
+    md = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[3])
+    ids = torch.tensor([1, 7, 15], dtype=torch.int32)
+    outputs = []
+    for cls in (dec_mod.Sm90ShortcutDecoder, Recording):
+        core = cls(mc)
+        gen = torch.Generator().manual_seed(23484)
+        with torch.no_grad():
+            for param in core.w.values():
+                param.copy_((torch.randn(param.shape, generator=gen) * 0.25).to(param.dtype))
+        core.build_layer_views()
+        target = core.prefill_target
+        outputs.append(target.forward(ids, None, target.prepare(md, rows=3), None))
+    # The Target reaches the override for both GDP blocks, in order.
+    assert hooked == [0, 2]
+    assert outputs[0].shape == (3, cfg.hidden_size) and torch.equal(outputs[1], outputs[0])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("deterministic", ["0", "1"], ids=["default", "force_deterministic"])
+def test_sm90_decoder_bounds_the_bf16_expert_activation(
+    monkeypatch: pytest.MonkeyPatch, deterministic: str
+) -> None:
+    """The SM90 decoder runs its BF16 experts with the activation bound, and with the SM90 GEMM
+    under FORCE_DETERMINISTIC=1. The family decoder runs them unbounded with the default GEMM."""
+    from torch.nn import functional as F
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import _ACT_ROWS
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.grouped_mm_sm90 import (
+        grouped_mm_sm90,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", deterministic)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    runs: list[tuple[int | None, Callable[..., torch.Tensor]]] = []
+
+    def experts(
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        scores: torch.Tensor,
+        up: torch.Tensor,
+        down: torch.Tensor,
+        ep_rank: int,
+        clamp: float,
+        *,
+        mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+        act_rows: int | None = None,
+    ) -> torch.Tensor:
+        # The defaults are those of grouped_experts. The numeric tests cover the arithmetic.
+        runs.append((act_rows, mm_fn))
+        return x.float()
+
+    # The layer views bind the experts that the decoder module names at load.
+    monkeypatch.setattr(dec_mod, "grouped_experts", experts)
+    mc = ModelConfig(
+        pretrained_config=_text_config(), mapping=Mapping(world_size=1, rank=0, tp_size=1)
+    )
+    sm90_gemm = grouped_mm_sm90 if deterministic == "1" else F.grouped_mm
+    for cls, bound, gemm in (
+        (dec_mod.ShortcutDecoder, None, F.grouped_mm),
+        (dec_mod.Sm90ShortcutDecoder, _ACT_ROWS, sm90_gemm),
+    ):
+        views = cls(mc)._moe_views("l0_")
+        runs.clear()
+        x = torch.zeros(2, 4, dtype=torch.bfloat16)
+        ids, weights = torch.zeros(2, 2, dtype=torch.int32), torch.ones(2, 2)
+        views["expert_op"](x, ids, weights, views["experts_up"], views["experts_down"], 0, 16.0)
+        assert runs == [(bound, gemm)], cls.__name__

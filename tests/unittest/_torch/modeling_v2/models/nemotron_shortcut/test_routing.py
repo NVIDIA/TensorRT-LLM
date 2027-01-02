@@ -87,6 +87,7 @@ def _route(
     load_format=None,
     checkpoint_format=None,
     max_batch_size: int | None = None,
+    llm_args_update: dict[str, object] | None = None,
     **recipe,
 ):
     text_settings = dict(
@@ -174,6 +175,9 @@ def _route(
         if max_batch_size is not None:
             update["max_batch_size"] = max_batch_size
         args = args.model_copy(update=update)
+    if llm_args_update:
+        # Set LLM arguments as given, None included.
+        args = args.model_copy(update=llm_args_update)
     return route(model, args, capability)
 
 
@@ -769,6 +773,138 @@ def test_sm90_bf16_accepts_16gpu_pp2_tp8(monkeypatch: pytest.MonkeyPatch) -> Non
         route(_pp2_model(pp_partition=[2, 4], lora_config=lora), args, (9, 0))
     cls_lora = route(_pp2_model(pp_partition=[3, 3], lora_config=lora), args, (9, 0))
     assert cls_lora.__module__.split(".")[-2] == "bf16__sm_90__default"
+
+
+def _pp2_sm90_moe_tp8(model: ModelConfig) -> None:
+    model.mapping = Mapping(
+        world_size=16, tp_size=8, pp_size=2, moe_tp_size=8, moe_ep_size=1, gpus_per_node=8
+    )
+
+
+# The GDP geometry of the BF16 checkpoint: 40 heads, and the text config's defaults of 3
+# Householder updates, 128-wide keys and 64-wide values. `_route` sets the checkpoint's index
+# top-k 2048 and log-gate clamp 20. `_tp8` sets 64 requests and an 8192-token `max_seq_len`, inside
+# the limits of the bound ops. The LLM argument defaults, `max_batch_size` 2048 and no
+# `max_seq_len`, are outside these limits.
+_TP8_GDP = {"gdp_num_heads": 40, "gdp_num_groups": 40}
+
+
+def _tp8(**options: object) -> dict[str, object]:
+    """Routing options for the BF16 checkpoint inside the limits of the bound ops, then `options`."""
+    settings = {**_TP8_GDP, **options.pop("settings", {})}
+    update = {"max_seq_len": 8192, **options.pop("llm_args_update", {})}
+    return {"max_batch_size": 64, **options, "settings": settings, "llm_args_update": update}
+
+
+def _unresolved_mtp(model: ModelConfig) -> None:
+    # The first routing of the engine can see an MTP config whose total draft tokens are unknown.
+    model.spec_config = MTPDecodingConfig()
+
+
+_SMALL_BATCH = ("ShortcutBf16Sm90Tp8ForCausalLM", "Bf16Sm90Decoder")
+_FAMILY = ("ShortcutBf16Sm90ForCausalLM", "Sm90ShortcutDecoder")
+
+
+def _static_eplb() -> MoeLoadBalancerConfig:
+    return MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=0)
+
+
+@pytest.mark.parametrize(
+    "moe_tp,options,routed",
+    [
+        pytest.param(8, _tp8(), _SMALL_BATCH, id="tp8"),
+        pytest.param(8, _tp8(spec=MTPDecodingConfig(max_draft_len=4)), _SMALL_BATCH, id="tp8-mtp"),
+        pytest.param(
+            8,
+            _tp8(
+                spec=MTPDecodingConfig(max_draft_len=15),
+                max_batch_size=1024,
+                llm_args_update={"max_num_tokens": 32768, "max_seq_len": 2**20 - 48},
+            ),
+            _SMALL_BATCH,
+            id="tp8-at_the_op_limits",
+        ),
+        # The engine runs no expert placement at MoE EP 1 (`moe_eplb_mode` is None).
+        pytest.param(
+            8, _tp8(moe_load_balancer=_static_eplb()), _SMALL_BATCH, id="tp8-placement_setting"
+        ),
+        pytest.param(
+            8,
+            _tp8(settings=_valid_media_settings(), disable_mm_encoder=True),
+            ("ShortcutBf16Sm90Tp8ForConditionalGenerationV2", "Bf16Sm90Decoder"),
+            id="tp8-media_without_encoder",
+        ),
+        pytest.param(
+            8,
+            _tp8(settings=_valid_media_settings()),
+            ("ShortcutBf16Sm90ForConditionalGenerationV2", "Sm90ShortcutDecoder"),
+            id="tp8-media_with_encoder",
+        ),
+        pytest.param(
+            8, _tp8(lora_config=LoraConfig(lora_target_modules=["attn_q"])), _FAMILY, id="tp8-lora"
+        ),
+        pytest.param(8, _tp8(mutate=_pp2_sm90_moe_tp8), _FAMILY, id="pp2_tp8"),
+        pytest.param(2, _tp8(), _FAMILY, id="tp8_moe_tp2_ep4"),
+        pytest.param(
+            2, _tp8(moe_load_balancer=_static_eplb()), _FAMILY, id="tp8_moe_tp2_ep4-static_eplb"
+        ),
+        pytest.param(
+            8, _tp8(settings={"gdp_num_householder": 1}), _FAMILY, id="tp8-one_householder_update"
+        ),
+        pytest.param(8, _tp8(settings={"gdp_head_dim": 128}), _FAMILY, id="tp8-128_wide_values"),
+        pytest.param(
+            8,
+            _tp8(settings={"gdp_num_heads": 48, "gdp_num_groups": 48}),
+            _FAMILY,
+            id="tp8-48_gdp_heads",
+        ),
+        pytest.param(8, _tp8(settings={"index_topk": 1024}), _FAMILY, id="tp8-index_topk_1024"),
+        pytest.param(
+            8, _tp8(settings={"gdp_g_clamp_value": 30.0}), _FAMILY, id="tp8-log_gate_clamp_30"
+        ),
+        pytest.param(8, _tp8(max_batch_size=1025), _FAMILY, id="tp8-max_batch_size_1025"),
+        pytest.param(8, _tp8(max_batch_size=None), _FAMILY, id="tp8-default_max_batch_size"),
+        pytest.param(
+            8, _tp8(llm_args_update={"max_batch_size": None}), _FAMILY, id="tp8-no_max_batch_size"
+        ),
+        pytest.param(
+            8,
+            _tp8(llm_args_update={"max_num_tokens": 32769}),
+            _FAMILY,
+            id="tp8-max_num_tokens_32769",
+        ),
+        pytest.param(
+            8, _tp8(llm_args_update={"max_num_tokens": None}), _FAMILY, id="tp8-no_max_num_tokens"
+        ),
+        pytest.param(
+            8,
+            _tp8(llm_args_update={"max_seq_len": 2**20 - 47}),
+            _FAMILY,
+            id="tp8-max_seq_len_above_the_limit",
+        ),
+        pytest.param(
+            8, _tp8(llm_args_update={"max_seq_len": None}), _FAMILY, id="tp8-no_max_seq_len"
+        ),
+        pytest.param(
+            8, _tp8(spec=MTPDecodingConfig(max_draft_len=16)), _FAMILY, id="tp8-mtp_16_drafts"
+        ),
+        pytest.param(
+            8, _tp8(mutate=_unresolved_mtp), _FAMILY, id="tp8-mtp_before_draft_length_resolution"
+        ),
+    ],
+)
+def test_sm90_bf16_binds_the_small_batch_decoder_only_where_declared(
+    moe_tp: int, options: dict[str, object], routed: tuple[str, str]
+) -> None:
+    """The BF16 SM90 ModelCore binds `Bf16Sm90Decoder` only for the deployments its class declares.
+
+    These are attention TP8 with MoE TP8 on one pipeline stage, without LoRA adapters and without
+    an encoder tower. The checkpoint geometry and the deployment limits are those that the bound
+    ops take. Every other deployment that routes to the ModelCore keeps the family decoder.
+    """
+    cls = _route(None, 8, moe_tp, capability=(9, 0), **options)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_90__default"
+    assert (cls.__name__, getattr(cls, "llm_class", cls).decoder_cls.__name__) == routed
 
 
 @pytest.mark.parametrize(

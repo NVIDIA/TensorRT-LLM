@@ -615,14 +615,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if compute_capability == (9, 0):
             if layout not in _EIGHT_RANK_TP_LAYOUTS:
                 raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
+            from .bf16__sm_90__default.modeling import (
+                ShortcutBf16Sm90ForCausalLM,
+                ShortcutBf16Sm90Tp8ForCausalLM,
+            )
+
+            # The ModelCore declares the deployments of its small-batch decoder.
+            small_batch = ShortcutBf16Sm90Tp8ForCausalLM.serves(model_config, llm_args)
             if media:
                 from .bf16__sm_90__default.multimodal import (
                     ShortcutBf16Sm90ForConditionalGenerationV2,
+                    ShortcutBf16Sm90Tp8ForConditionalGenerationV2,
                 )
 
+                if small_batch:
+                    return ShortcutBf16Sm90Tp8ForConditionalGenerationV2
                 return ShortcutBf16Sm90ForConditionalGenerationV2
-            from .bf16__sm_90__default.modeling import ShortcutBf16Sm90ForCausalLM
-
+            if small_batch:
+                return ShortcutBf16Sm90Tp8ForCausalLM
             return ShortcutBf16Sm90ForCausalLM
         allowed = _EIGHT_RANK_BF16_LAYOUTS if admitted_8gpu else _FOUR_RANK_LAYOUTS
         if layout not in allowed:

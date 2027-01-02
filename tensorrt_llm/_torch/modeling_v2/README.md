@@ -353,6 +353,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | NVFP4 default on sm103 (TP4, TEP4 and DEP4, speculation off) | — |
+| Nemotron Shortcut | BF16, MXFP8 and NVFP4 on sm90 and sm10x | — | — | Item scheduling (the vision tower runs inline without item-level scheduling), decoder compilation and piecewise CUDA graphs (routing refuses `torch_compile_config` for the decoder). With the vision tower, BF16 on sm90 keeps the family decoder on text-only steps. Its TP8 small-batch decoder has model-level evidence only without media inputs. It also needs a `max_batch_size` of at most 1024 and an explicit `max_seq_len`, so the defaults keep the family decoder |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.

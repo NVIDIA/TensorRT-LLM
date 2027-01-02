@@ -527,6 +527,8 @@ meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
 # with raw five-shot prompts and greedy decoding.
 nemotron_shortcut/bf16:
   - accuracy: 93.44
+  - spec_dec_algo: MTP
+    accuracy: 93.44
 nemotron_shortcut/nvfp4:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: NVFP4
