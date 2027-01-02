@@ -151,7 +151,10 @@ def test_gate_disabled_paths_not_affected(tmp_path: Path) -> None:
     enforce_aiperf_error_rate(artifact_dir, 0.05, expected_records=None)
 
 
-def test_was_cancelled_metadata_fallback(tmp_path: Path) -> None:
+def test_was_cancelled_metadata_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Cancellations are excluded even if the error shape drifts.
 
     A future aiperf may record cancellations with a different error type, a
@@ -159,15 +162,31 @@ def test_was_cancelled_metadata_fallback(tmp_path: Path) -> None:
     classifies them as intentional cancellations rather than server errors.
     """
     drifted_error = {"code": None, "type": "ClientDisconnected", "message": "x"}
-    records = [_record()] * 900
+    cancelled_records = []
     for rec_error in ([drifted_error] * 50, [None] * 50):
         for err in rec_error:
             rec = _record(err)
             rec["metadata"]["was_cancelled"] = True
-            records.append(rec)
-    artifact_dir = _write_export(tmp_path, records)
-    # 100 drifted cancellations at 10% must not trip the 5% threshold.
+            cancelled_records.append(rec)
+    pass_dir = tmp_path / "pass"
+    pass_dir.mkdir()
+    artifact_dir = _write_export(pass_dir, [_record()] * 900 + cancelled_records)
+    # 100 drifted cancellations at 10% must not trip the 5% threshold, and all
+    # 100 (including the 50 without an error object) must leave 900 considered.
     enforce_aiperf_error_rate(artifact_dir, 0.05, expected_records=1000)
+    out = capsys.readouterr().out
+    assert "non-cancellation errors: 0/900" in out
+    assert "cancelled: 100," in out
+
+    # Denominator check: 46/900 = 5.11% > 5%, whereas 46/950 = 4.84% <= 5% if
+    # the 50 no-error cancellations were not excluded from the denominator.
+    denom_dir = tmp_path / "denominator"
+    denom_dir.mkdir()
+    denom_artifact_dir = _write_export(
+        denom_dir, [_record()] * 854 + [_record(_SERVER_500)] * 46 + cancelled_records
+    )
+    with pytest.raises(AssertionError, match="exceeds threshold"):
+        enforce_aiperf_error_rate(denom_artifact_dir, 0.05, expected_records=1000)
 
 
 def test_non_request_records_excluded_from_denominator(tmp_path: Path) -> None:

@@ -235,13 +235,12 @@ def _check_parser(
     mode: str,
     checked_call: Callable[[str], int],
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    observed_calls = 0
+) -> list[str]:
+    observed_fragments: list[str] = []
 
     def observed_alias(fragment: str) -> int:
-        nonlocal observed_calls
         result = checked_call(fragment)
-        observed_calls += 1
+        observed_fragments.append(fragment)
         return result
 
     parser = inkling_tool_parser.InklingToolParser()
@@ -255,8 +254,9 @@ def _check_parser(
         result = parser.finish(tools=[])
         normal.append(result.normal_text)
         assert not result.calls, "parser: finish produced a tool call"
-    assert observed_calls > 0, "observer: parser did not invoke the real holdback helper"
+    assert observed_fragments, "observer: parser did not invoke the real holdback helper"
     assert "".join(normal) == text, "parser: chunk partition changed literal content"
+    return observed_fragments
 
 
 @pytest.mark.parametrize("mode", ("whole", "characters", "prefix_boundary"))
@@ -276,7 +276,14 @@ def test_parser_prefix_partitions(
 def test_parser_step_boundaries(
     checked_call: Callable[[str], int], monkeypatch: pytest.MonkeyPatch, offset: int
 ) -> None:
-    lead = _ordinary(inkling_tool_parser._STEP_CHARS + offset, LEADS[1])
-    text = lead + max(TOKENS, key=len)[:-1]
-    for mode in ("whole", "prefix_boundary"):
-        _check_parser(text, len(lead), mode, checked_call, monkeypatch)
+    step = inkling_tool_parser._STEP_CHARS
+    partial = max(TOKENS, key=len)[:-1]
+    lead = _ordinary(step + offset, LEADS[1])
+    text = lead + partial
+    whole_fragments = _check_parser(text, len(lead), "whole", checked_call, monkeypatch)
+    carry = text[step - 1 : step] if offset < 0 else ""
+    expected_fragments = [text[:step], carry + text[step:]]
+    assert whole_fragments == expected_fragments, (
+        f"step boundary offset={offset}: unexpected helper fragments"
+    )
+    _check_parser(text, len(lead), "prefix_boundary", checked_call, monkeypatch)
