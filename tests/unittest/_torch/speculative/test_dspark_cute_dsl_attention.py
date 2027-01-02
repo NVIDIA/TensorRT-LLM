@@ -332,7 +332,7 @@ def test_dspark_h8_rule2_cuda_graph(
         return attention_op.fused_dsv4_dspark_attention(**(inputs | {"q": q}), pdl=True)
 
     def checked_native(*args: torch.Tensor | float | bool) -> torch.Tensor:
-        assert args[-1] is pdl
+        assert args[-2] is pdl and args[-1] is False
         out = checked(*args)
         assert out is not None
         return out
