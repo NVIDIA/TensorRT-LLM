@@ -53,6 +53,16 @@ def _generate_task_ids_and_lora_config(root_args, num_reqs):
     )
 
 
+def _write_synthetic_dataset(root_args, input_lens, output_lens):
+    input_ids = gen_random_tokens(input_lens, root_args.tokenizer, root_args.random_seed)
+    if root_args.rand_task_id is not None:
+        # Random adapter IDs historically draw from the RNG state after token generation.
+        input_ids = list(input_ids)
+    _, task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, len(input_lens))
+    rows = generate_text_dataset(input_ids, output_lens, task_ids=task_ids, lora_config=lora_config)
+    write_dataset_to_file(rows, root_args.output, stage_rows=root_args.rand_task_id is None)
+
+
 @click.command()
 @click.option("--num-requests", required=True, type=int, help="Number of requests to be generated")
 @click.option("--input-mean", required=True, type=int, help="normal dist mean for input tokens")
@@ -62,10 +72,6 @@ def _generate_task_ids_and_lora_config(root_args, num_reqs):
 @click.pass_obj
 def token_norm_dist(root_args, **kwargs):
     """Prepare synthetic dataset by generating random tokens with normal dist lengths."""
-    input_ids = []
-    input_lens = []
-    output_lens = []
-
     input_lens = get_norm_dist_lengths(
         kwargs["input_mean"], kwargs["input_stdev"], kwargs["num_requests"], root_args.random_seed
     )
@@ -80,12 +86,7 @@ def token_norm_dist(root_args, **kwargs):
         num_reqs,
         (root_args.random_seed + 1) % 2**32,
     )
-    input_ids = gen_random_tokens(input_lens, root_args.tokenizer, root_args.random_seed)
-    _, print_task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, num_reqs)
-    dataset_generator = generate_text_dataset(
-        input_ids, output_lens, task_ids=print_task_ids, lora_config=lora_config
-    )
-    write_dataset_to_file(dataset_generator, root_args.output)
+    _write_synthetic_dataset(root_args, input_lens, output_lens)
 
 
 @click.command()
@@ -105,10 +106,6 @@ def token_norm_dist(root_args, **kwargs):
 @click.pass_obj
 def token_unif_dist(root_args, **kwargs):
     """Prepare synthetic dataset by generating random tokens with normal uniformly lengths."""
-    input_ids = []
-    input_lens = []
-    output_lens = []
-
     input_lens = get_unif_dist_lengths(
         kwargs["input_min"], kwargs["input_max"], kwargs["num_requests"], root_args.random_seed
     )
@@ -118,9 +115,4 @@ def token_unif_dist(root_args, **kwargs):
     output_lens = get_unif_dist_lengths(
         kwargs["output_min"], kwargs["output_max"], num_reqs, root_args.random_seed + 1
     )
-    input_ids = gen_random_tokens(input_lens, root_args.tokenizer, root_args.random_seed)
-    _, print_task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, num_reqs)
-    dataset_generator = generate_text_dataset(
-        input_ids, output_lens, task_ids=print_task_ids, lora_config=lora_config
-    )
-    write_dataset_to_file(dataset_generator, root_args.output)
+    _write_synthetic_dataset(root_args, input_lens, output_lens)
