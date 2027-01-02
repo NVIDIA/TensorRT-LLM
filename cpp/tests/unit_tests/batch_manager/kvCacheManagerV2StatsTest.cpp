@@ -17,6 +17,7 @@
 
 #include "kvCacheManagerV2TestUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/pendingStats.h"
@@ -1078,6 +1079,55 @@ TEST_F(ReplayCacheTest, FixedRegionCapacityRaisesASmallGpuQuota)
         EXPECT_GT(count, 0);
     }
     manager->shutdown();
+}
+
+TEST_F(ReplayCacheTest, GpuTierGranularityQuotaSelectsAllocatorChunkSize)
+{
+    auto config = makeConfig();
+    constexpr size_t kInitialQuota = 16ULL << 20;
+    constexpr size_t kExpectedServingQuota = 16ULL << 30;
+    constexpr size_t kExpectedGranularity = 32ULL << 20;
+
+    // Unhinted control: 16 MiB quota selects 2 MiB chunks.
+    config.cacheTiers.front() = GpuCacheTierConfig{.quota = kInitialQuota, .enableLocalityDomains = false};
+    auto unhinted = std::make_shared<KvCacheManager>(config);
+    EXPECT_EQ(KvCacheIntrospection::gpuAllocationGranularity(*unhinted), size_t{2ULL << 20});
+    auto const unhintedSlots = hotSlotCounts(*unhinted);
+    unhinted->shutdown();
+
+    // Hinted manager: selects 32 MiB physical chunks while keeping the same initial slot counts.
+    config.cacheTiers.front() = GpuCacheTierConfig{
+        .quota = kInitialQuota, .enableLocalityDomains = false, .granularityQuota = kExpectedServingQuota};
+
+    auto manager = std::make_shared<KvCacheManager>(config);
+    EXPECT_EQ(KvCacheIntrospection::gpuAllocationGranularity(*manager), kExpectedGranularity);
+    EXPECT_EQ(hotSlotCounts(*manager), unhintedSlots);
+    // Initial quota commits one 32 MiB chunk rather than 2 MiB chunks.
+    EXPECT_EQ(manager->getQuota(kHotLevel), kExpectedGranularity);
+    auto const baseBefore = manager->getMemPoolBaseAddress(LayerId{0}, DataRole{"key"});
+
+    // Resizing to a larger multiple of 32 MiB grows in place without moving pool base addresses.
+    ASSERT_TRUE(manager->resize(kHotLevel, 64ULL << 20));
+    EXPECT_EQ(manager->getQuota(kHotLevel), size_t{64ULL << 20});
+    EXPECT_EQ(manager->getMemPoolBaseAddress(LayerId{0}, DataRole{"key"}), baseBefore);
+    manager->shutdown();
+
+    // Multi-pool group (e.g. NVFP4 data + block-scale buffers in one group): hinting a larger
+    // serving chunk must not drop initial profiling slot counts relative to an unhinted build.
+    auto multiPoolCfg = makeConfig();
+    std::get<AttentionLayerConfig>(multiPoolCfg.layers.front())
+        .buffers.push_back(BufferConfig{"scale", 1024, std::nullopt});
+    multiPoolCfg.cacheTiers.front() = GpuCacheTierConfig{.quota = 36ULL << 20, .enableLocalityDomains = false};
+    auto multiUnhinted = std::make_shared<KvCacheManager>(multiPoolCfg);
+    auto const multiUnhintedSlots = hotSlotCounts(*multiUnhinted);
+    multiUnhinted->shutdown();
+
+    multiPoolCfg.cacheTiers.front() = GpuCacheTierConfig{
+        .quota = 36ULL << 20, .enableLocalityDomains = false, .granularityQuota = kExpectedServingQuota};
+    auto multiHinted = std::make_shared<KvCacheManager>(multiPoolCfg);
+    EXPECT_EQ(KvCacheIntrospection::gpuAllocationGranularity(*multiHinted), kExpectedGranularity);
+    EXPECT_EQ(hotSlotCounts(*multiHinted), multiUnhintedSlots);
+    multiHinted->shutdown();
 }
 
 TEST_F(ReplayCacheTest, PendingSsmSnapshotMovesIntoTreeWithCachePriority)
