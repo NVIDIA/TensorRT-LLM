@@ -25,6 +25,7 @@ import uuid
 from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
@@ -32,6 +33,7 @@ from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
 
 import aiohttp
 import msgpack
+from aiohttp.helpers import async_timeout
 from blake3 import blake3
 
 from tensorrt_llm.llmapi.disagg_utils import (BUILTIN_ROUTER_TYPES,
@@ -1971,7 +1973,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                        exclude_server: Optional[str],
                        orig_elapsed_s: Optional[float] = None,
                        by_id: bool = False,
-                       conversation_id: Optional[str] = None) -> str:
+                       conversation_id: Optional[str] = None,
+                       handoff_at: Optional[float] = None) -> str:
         """Wait for a seat and return its server.
 
         A repeated call for a request that holds a seat returns that seat; one for a
@@ -1984,6 +1987,10 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         async with self._lock:
             server = self._req_routing_table.get(rid)
             if server is not None:
+                # A replay after a lost reply must also respect the handoff.
+                if handoff_at is not None:
+                    self._refresh_kv_timeout()
+                    self._pool.check_handoff(handoff_at)
                 return server
             waiter = self._pool.waiter(rid)
             if waiter is None:
@@ -1994,9 +2001,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                                      f"before its placement")
                 self._refresh_kv_timeout()
                 waiter = self._pool.add(
-                    rid, priority, exclude_server,
-                    asyncio.get_running_loop().create_future(), orig_elapsed_s,
-                    conversation_id)
+                    rid,
+                    priority,
+                    exclude_server,
+                    asyncio.get_running_loop().create_future(),
+                    orig_elapsed_s,
+                    conversation_id,
+                    handoff_at=handoff_at)
             waiter.holders += 1
             await self._dispatch_locked()
             waiter.arriving = False
@@ -2093,13 +2104,17 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "set queue_order shortest_previous_turn, so its requests keep "
                 "their arrival position; give the workers the same router config"
             )
+        handoff_at = routing_key.get("uds_handoff_at")
+        if not isinstance(handoff_at, float) or not math.isfinite(handoff_at):
+            handoff_at = None
         server = await self._acquire(
             req_id,
             routing_key.get("priority"),
             exclude_server,
             routing_key.get("orig_elapsed_s"),
             by_id=True,
-            conversation_id=routing_key.get("conversation_id"))
+            conversation_id=routing_key.get("conversation_id"),
+            handoff_at=handoff_at)
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
@@ -3889,6 +3904,62 @@ class UnreservedGenerationServer(str):
     """Address for one dispatch that holds no lease, including its HTTP retries."""
 
 
+@dataclass
+class _SelectDial:
+    """Share cancellation only while the shielded select is connecting."""
+
+    pooled: bool
+    remaining: float
+    waiter: Optional[asyncio.Future] = None
+    connecting: bool = False
+    # Each POST is ambiguous until the Linux connector observes it.
+    attempts: int = 0
+    observed: int = 0
+    sock_connect: Optional[float] = None
+    acquired: bool = False
+    reserved: bool = False
+
+    def start_attempt(self, session: CoordinatorSession) -> None:
+        self.attempts += 1
+        timeout = session.timeout
+        if isinstance(timeout, aiohttp.ClientTimeout):
+            if timeout.connect and timeout.connect > 0:
+                self.remaining = min(self.remaining, timeout.connect)
+            self.sock_connect = timeout.sock_connect
+
+    @property
+    def cancelled(self) -> bool:
+        # Task.cancel() cancels the shield immediately, before the parent
+        # coroutine can observe CancelledError and interrupt a blocked dial.
+        return self.waiter is not None and self.waiter.cancelled()
+
+
+@dataclass(eq=False)
+class _PooledFinish:
+    """Keep a blocked seat release visible across HTTP retry backoff."""
+
+    wake: asyncio.Event
+    waiters: Optional[dict["_PooledFinish", None]] = None
+    retry_at: float = 0.0
+    reuse_only: bool = False
+    idle: Optional[Callable[[], bool]] = None
+    connecting: bool = False
+
+    def reserve(self) -> None:
+        if self.waiters is not None:
+            self.waiters[self] = None
+
+    def release(self) -> None:
+        self.connecting = False
+        if self.waiters is not None:
+            self.waiters.pop(self, None)
+            if self.idle is not None and self.idle():
+                for other in self.waiters:
+                    if other.reuse_only:
+                        other.wake.set()
+                        break
+
+
 class CoordinatorDelegatingRouter(Router):
     """Worker-side Router that delegates placement to the disagg coordinator.
 
@@ -3907,6 +3978,13 @@ class CoordinatorDelegatingRouter(Router):
     service needs no worker-specific branching.
     """
 
+    # Only the select task inherits this signal. The owner's compensating
+    # /finish request must still be able to dial after cancellation.
+    select_dial: ContextVar[Optional[_SelectDial]] = ContextVar(
+        "coordinator_select_dial", default=None)
+    pooled_finish: ContextVar[Optional[_PooledFinish]] = ContextVar(
+        "coordinator_pooled_finish", default=None)
+
     def __init__(
             self,
             coordinator_url: str,
@@ -3922,6 +4000,8 @@ class CoordinatorDelegatingRouter(Router):
         # base URL now; the session (with UnixConnector when applicable) is made
         # lazily so it binds to the running event loop.
         from tensorrt_llm.serve.disagg_coordinator import coordinator_base_url
+        self._unix = sys.platform == "linux" and coordinator_url.startswith(
+            "unix:")
         self._coordinator_url_raw = coordinator_url
         self._coordinator_url = coordinator_base_url(coordinator_url)
         self._local = local_router
@@ -4096,6 +4176,10 @@ class CoordinatorDelegatingRouter(Router):
             req_id: Optional[int] = None,
             *,
             on_cancel: Optional[Callable[[], None]] = None) -> tuple[str, dict]:
+        handoff_at = None
+        if (self._unix and self._role == "generation" and
+                PooledLoadBalancingRouter._orig_elapsed_s(request) is not None):
+            handoff_at = time.monotonic()
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
         if self._local.routing_key_needs_thread(request):
@@ -4114,10 +4198,17 @@ class CoordinatorDelegatingRouter(Router):
             "req_id": self._request_id(request, req_id),
             "exclude_server": exclude_server
         }
+
+        dial = self._new_dial() if self._unix else None
+        if handoff_at is not None and isinstance(key, dict):
+            # Co-located Linux processes share the monotonic clock. Include
+            # connection retries in the coordinator's existing seat deadline.
+            payload["routing_key"] = dict(key, uds_handoff_at=handoff_at)
+
         _t0 = time.monotonic()
-        selection = asyncio.create_task(self._post_select(payload))
+        selection, shield = self._start_select(payload, dial)
         try:
-            body = await asyncio.shield(selection)
+            body = await shield
             info = body.get("info") or {}
             if body["server"] is None and info.get(ROUTING_CONTENT_REQUIRED):
                 if not isinstance(self._local, ConversationRouter):
@@ -4126,10 +4217,13 @@ class CoordinatorDelegatingRouter(Router):
                 # The coordinator placed nothing; repeat with the content key.
                 payload["routing_key"] = await asyncio.to_thread(
                     self._local.content_routing_key, request)
-                selection = asyncio.create_task(self._post_select(payload))
-                body = await asyncio.shield(selection)
+                selection, shield = self._start_select(payload, dial)
+                body = await shield
                 info = body.get("info") or {}
         except asyncio.CancelledError:
+            if dial is not None and dial.connecting:
+                # Interrupt a pending dial. A sent request must settle.
+                selection.cancel()
             if on_cancel is not None:
                 # Notify the request owner before waiting for a remote placement.
                 on_cancel()
@@ -4154,10 +4248,12 @@ class CoordinatorDelegatingRouter(Router):
                                       req_id=payload["req_id"])
             raise
         except asyncio.TimeoutError:
-            # The coordinator may hold a reservation (or grant one later).
-            await self.finish_request(request,
-                                      success=False,
-                                      req_id=payload["req_id"])
+            # A prior acquisition or an unobserved POST can still own a reservation.
+            if (self.pooled or dial is None or dial.acquired
+                    or not dial.attempts or dial.observed != dial.attempts):
+                await self.finish_request(request,
+                                          success=False,
+                                          req_id=payload["req_id"])
             raise
         except Exception:
             if self.pooled:
@@ -4168,6 +4264,9 @@ class CoordinatorDelegatingRouter(Router):
                                           success=False,
                                           req_id=payload["req_id"])
             raise
+        finally:
+            if dial is not None:
+                dial.waiter = None
         self._select_lat.record(time.monotonic() - _t0)
         if body["server"] is None:
             raise ValueError(f"coordinator /select placed no {self._role} "
@@ -4199,7 +4298,30 @@ class CoordinatorDelegatingRouter(Router):
                 request.priority = priority
         return body["server"], info
 
-    async def _post_select(self, payload: dict) -> dict:
+    def _new_dial(self) -> _SelectDial:
+        from tensorrt_llm.serve.disagg_coordinator import \
+            _CoordinatorUnixConnector
+        limit = _CoordinatorUnixConnector._BACKLOG_TIMEOUT_S
+        if self._request_timeout_s > 0:
+            limit = min(limit, self._request_timeout_s)
+        return _SelectDial(self.pooled, limit)
+
+    def _start_select(
+            self, payload: dict,
+            dial: Optional[_SelectDial]) -> tuple[asyncio.Task, asyncio.Future]:
+        if dial is None:
+            post = self._post_select(payload)
+        else:
+            post = self._post_select(payload, dial)
+        task = asyncio.create_task(post)
+        shield = asyncio.shield(task)
+        if dial is not None:
+            dial.waiter = shield
+        return task, shield
+
+    async def _post_select(self,
+                           payload: dict,
+                           dial: Optional[_SelectDial] = None) -> dict:
         """POST /select, retrying connection-level failures.
 
         A pooled connection the coordinator closed first fails instantly with
@@ -4211,32 +4333,55 @@ class CoordinatorDelegatingRouter(Router):
         is a real placement failure and must propagate, and a timeout means it
         is already overloaded, so retrying would only add load.
         """
-        data = msgpack.packb(payload, use_bin_type=True)
-        for attempt in range(1, COORDINATOR_SELECT_MAX_ATTEMPTS + 1):
-            try:
-                async with self.session.post(
-                        f"{self._coordinator_url}/select",
-                        data=data,
-                        headers=_MSGPACK_HEADERS,
-                        timeout=self._select_timeout_s) as resp:
-                    body = msgpack.unpackb(await resp.read(), raw=False)
-                    if resp.status != 200:
-                        message = (f"coordinator /select returned "
-                                   f"{resp.status}: {body.get('error', body)}")
-                        if body.get("no_generation_seat"):
-                            raise NoGenerationSeatError(message)
-                        if body.get("context_preparation_pending"):
-                            raise ServerPreparationPending(message)
-                        raise ValueError(message)
-                return body
-            except aiohttp.ClientConnectionError as e:
-                if attempt == COORDINATOR_SELECT_MAX_ATTEMPTS:
-                    raise
-                logger.warning(
-                    f"CoordinatorDelegatingRouter select attempt {attempt} "
-                    f"failed: {e}; retrying")
-                await asyncio.sleep(COORDINATOR_SELECT_RETRY_DELAY_S *
-                                    (2**(attempt - 1)))
+        token = None
+        if self._unix:
+            dial = dial or self._new_dial()
+            token = self.select_dial.set(dial)
+        try:
+            data = msgpack.packb(payload, use_bin_type=True)
+            for attempt in range(1, COORDINATOR_SELECT_MAX_ATTEMPTS + 1):
+                try:
+                    session = self.session
+                    if dial is not None:
+                        dial.start_attempt(session)
+                    async with session.post(
+                            f"{self._coordinator_url}/select",
+                            data=data,
+                            headers=_MSGPACK_HEADERS,
+                            timeout=self._select_timeout_s) as resp:
+                        body = msgpack.unpackb(await resp.read(), raw=False)
+                        if resp.status != 200:
+                            message = (
+                                f"coordinator /select returned "
+                                f"{resp.status}: {body.get('error', body)}")
+                            if body.get("no_generation_seat"):
+                                raise NoGenerationSeatError(message)
+                            if body.get("context_preparation_pending"):
+                                raise ServerPreparationPending(message)
+                            raise ValueError(message)
+                    return body
+                except aiohttp.ClientConnectionError as e:
+                    if (attempt == COORDINATOR_SELECT_MAX_ATTEMPTS
+                            or (dial is not None
+                                and isinstance(e, asyncio.TimeoutError))):
+                        raise
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter select attempt {attempt} "
+                        f"failed: {e}; retrying")
+                    delay = COORDINATOR_SELECT_RETRY_DELAY_S * 2**(attempt - 1)
+                    if dial is not None and delay >= dial.remaining:
+                        raise asyncio.TimeoutError from e
+                    if dial is None:
+                        await asyncio.sleep(delay)
+                        continue
+                    start = time.monotonic()
+                    await asyncio.sleep(delay)
+                    dial.remaining -= time.monotonic() - start
+                    if dial.remaining <= 0:
+                        raise asyncio.TimeoutError
+        finally:
+            if token is not None:
+                self.select_dial.reset(token)
 
     async def finish_request(self,
                              request: OpenAIRequest,
@@ -4340,6 +4485,19 @@ class CoordinatorDelegatingRouter(Router):
             body = raw_body.decode(errors="replace")
         return body.get("error", body) if isinstance(body, dict) else body
 
+    async def _drain_finish(self, resp: aiohttp.ClientResponse) -> None:
+        """Keep the UDS reusable when the one-byte success body follows the headers."""
+        if not self._unix or resp.content.at_eof():
+            return
+        try:
+            async with async_timeout.timeout(COORDINATOR_FINISH_TIMEOUT_S):
+                # An empty MessagePack map takes one byte. Read through EOF.
+                if await resp.content.read(1) and await resp.content.read(1):
+                    resp.close()
+        except (aiohttp.ClientError, OSError):
+            # HTTP 200 already confirmed the release. Never replay it.
+            resp.close()
+
     async def _finish_batch_async(self, batch: list[tuple]) -> None:
         """POST a batched ``/finish`` payload with retries and single-item fallback.
 
@@ -4383,6 +4541,8 @@ class CoordinatorDelegatingRouter(Router):
                             resp.status,
                             f"coordinator /finish batch returned {resp.status}: {error}"
                         )
+                    else:
+                        await self._drain_finish(resp)
                 if fallback_single:
                     for item in batch:
                         await self._finish_async(*item)
@@ -4416,56 +4576,101 @@ class CoordinatorDelegatingRouter(Router):
         with capped backoff until delivered, rejected as malformed (4xx), or past the
         coordinator's own expiry of the reservation.
         """
-        _t0 = time.monotonic()
-        give_up_at = (None if self._pooled_finish_window_s is None else _t0 +
-                      self._pooled_finish_window_s)
-        attempt = 0
         payload = {"role": self._role, "req_id": req_id, "success": success}
         if turn_completed is not None:
             payload["turn_completed"] = turn_completed
         if context_admission is not None:
             payload["context_admission"] = context_admission
+        if self._pooled_finish_window_s is None or not self._unix:
+            await self._post_finish(payload)
+            return
+        finish = _PooledFinish(asyncio.Event())
+        token = self.pooled_finish.set(finish)
+        try:
+            await self._post_finish(payload)
+        finally:
+            finish.release()
+            self.pooled_finish.reset(token)
+
+    async def _post_finish(self, payload: dict) -> None:
+        _t0 = time.monotonic()
+        give_up_at = (None if self._pooled_finish_window_s is None else _t0 +
+                      self._pooled_finish_window_s)
+        finish = self.pooled_finish.get()
+        attempt = 0
         while True:
             attempt += 1
+            timeout_s = min(self._request_timeout_s,
+                            COORDINATOR_FINISH_TIMEOUT_S)
+            timeout: float | aiohttp.ClientTimeout = timeout_s
+            if finish is not None and give_up_at is not None:
+                left = give_up_at - time.monotonic()
+                if left <= 0:
+                    return
+                if timeout_s <= 0:
+                    timeout_s = COORDINATOR_FINISH_TIMEOUT_S
+                timeout = aiohttp.ClientTimeout(total=min(left, timeout_s),
+                                                ceil_threshold=math.inf)
+            status_error = False
             try:
-                async with self.session.post(
-                        f"{self._coordinator_url}/finish",
-                        data=msgpack.packb(payload, use_bin_type=True),
-                        headers=_MSGPACK_HEADERS,
-                        timeout=min(self._request_timeout_s,
-                                    COORDINATOR_FINISH_TIMEOUT_S)) as resp:
+                async with self.session.post(f"{self._coordinator_url}/finish",
+                                             data=msgpack.packb(
+                                                 payload, use_bin_type=True),
+                                             headers=_MSGPACK_HEADERS,
+                                             timeout=timeout) as resp:
                     if resp.status != 200:
+                        status_error = True
+                        if finish is not None:
+                            finish.reserve()
+                            finish.reuse_only = False
                         error = await self._read_finish_error(resp)
                         raise _CoordinatorFinishError(
                             resp.status,
                             f"coordinator /finish returned {resp.status}: {error}"
                         )
+                    await self._drain_finish(resp)
                 self._finish_lat.record(time.monotonic() - _t0)
                 return
             except Exception as e:  # noqa: BLE001
                 delay = COORDINATOR_FINISH_RETRY_DELAY_S * (2**min(
                     attempt - 1, 16))
+                transport_error = not status_error and isinstance(
+                    e, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
                 if give_up_at is None:
                     give_up = attempt == COORDINATOR_FINISH_MAX_ATTEMPTS
                 else:
                     delay = min(delay,
                                 COORDINATOR_POOLED_FINISH_MAX_RETRY_DELAY_S)
-                    # A malformed finish is never taken; a refused signature (401,
-                    # for example while clocks are apart) may be taken later.
+                    now = time.monotonic()
+                    if finish is not None and finish.reuse_only and transport_error:
+                        delay = min(delay, max(0.0, finish.retry_at - now))
                     give_up = (isinstance(e, _CoordinatorFinishError)
                                and 400 <= e.status < 500
-                               and e.status != 401) or (time.monotonic() + delay
+                               and e.status != 401) or (now + delay
                                                         >= give_up_at)
                 if give_up:
                     logger.warning(
                         f"CoordinatorDelegatingRouter finish failed after "
                         f"{attempt} attempts: {e}")
                     return
+                if finish is not None:
+                    finish.reserve()
+                    finish.reuse_only = transport_error
+                    finish.retry_at = time.monotonic() + delay
                 if attempt < COORDINATOR_FINISH_MAX_ATTEMPTS or attempt % 100 == 0:
                     logger.warning(
                         f"CoordinatorDelegatingRouter finish attempt {attempt} "
                         f"failed: {e}; retrying")
-                await asyncio.sleep(delay)
+                if finish is None or not transport_error:
+                    await asyncio.sleep(delay)
+                elif finish.idle is None or not finish.idle():
+                    # Only a returned socket can shorten a transport retry.
+                    finish.wake.clear()
+                    try:
+                        async with async_timeout.timeout(delay):
+                            await finish.wake.wait()
+                    except asyncio.TimeoutError:
+                        pass
 
     async def close(self):
         if self._finish_workers:

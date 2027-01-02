@@ -36,16 +36,18 @@ import dataclasses
 import json
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain, repeat
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import grpc
 import msgpack
 import pytest
@@ -74,7 +76,11 @@ from tensorrt_llm.serve.cluster_storage import (
     WatchEventType,
     etcd3,
 )
-from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthError, CoordinatorRequestSigner
+from tensorrt_llm.serve.coordinator_auth import (
+    CoordinatorAuthError,
+    CoordinatorRequestSigner,
+    CoordinatorSession,
+)
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_auth import (
     build_context_cancellation_headers,
@@ -1449,7 +1455,8 @@ def test_worker_generates_disagg_request_id_before_generation_routing():
             assert assigned_id > 0
 
 
-def test_coordinator_session_gives_up_idle_connections_before_the_server():
+@pytest.mark.asyncio
+async def test_coordinator_session_gives_up_idle_connections_before_the_server() -> None:
     """The fleet's pool must drop an idle connection before the coordinator does.
 
     aiohttp never probes a pooled connection before reuse, so if the SERVER
@@ -1462,17 +1469,533 @@ def test_coordinator_session_gives_up_idle_connections_before_the_server():
 
     assert dc.COORDINATOR_KEEPALIVE_TIMEOUT_S < TIMEOUT_KEEP_ALIVE
 
-    for url, connector_name in (
-        ("unix:/tmp/trtllm_disagg_coord_8333.sock", "UnixConnector"),
-        ("http://coordinator:8332", "TCPConnector"),
+    for url, connector_type in (
+        ("unix:/tmp/trtllm_disagg_coord_8333.sock", dc.aiohttp.UnixConnector),
+        ("http://coordinator:8332", dc.aiohttp.TCPConnector),
     ):
-        with (
-            patch.object(dc.aiohttp, connector_name) as connector,
-            patch.object(dc.aiohttp, "ClientSession"),
-        ):
-            dc.make_coordinator_session(url)
-        assert connector.call_args.kwargs["limit"] == 0
-        assert connector.call_args.kwargs["keepalive_timeout"] == dc.COORDINATOR_KEEPALIVE_TIMEOUT_S
+        async with dc.make_coordinator_session(url) as session:
+            assert isinstance(session.connector, connector_type)
+            assert session.connector.limit == 0
+            assert session.connector._keepalive_timeout == dc.COORDINATOR_KEEPALIVE_TIMEOUT_S
+
+
+@pytest.fixture
+def uds_listener() -> Iterator[tuple[socket.socket, socket.socket, str]]:
+    if sys.platform != "linux":
+        pytest.skip("Linux AF_UNIX backlog semantics")
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp") as root,
+        socket.socket(socket.AF_UNIX) as listener,
+        socket.socket(socket.AF_UNIX) as filler,
+    ):
+        path = root + "/coord.sock"
+        listener.bind(path)
+        listener.listen(0)
+        listener.setblocking(False)
+        yield listener, filler, "unix:" + path
+
+
+def _uds_router(
+    session: CoordinatorSession, pooled: bool = True, timeout: float = 5.0
+) -> CoordinatorDelegatingRouter:
+    local = Mock(pooled=pooled, sizes_turns=False)
+    local.routing_key_needs_thread.return_value = False
+    local.routing_key.return_value = {}
+    local.close = AsyncMock()
+    return CoordinatorDelegatingRouter(
+        "unix:" + session.connector.path,
+        local,
+        "generation" if pooled else "context",
+        session_provider=lambda: session,
+        request_timeout_s=timeout,
+    )
+
+
+async def _uds_accept(listener: socket.socket) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    conn, _ = await asyncio.get_running_loop().sock_accept(listener)
+    return await asyncio.open_unix_connection(sock=conn)
+
+
+async def _uds_read(reader: asyncio.StreamReader, path: bytes) -> dict:
+    headers = await reader.readuntil(b"\r\n\r\n")
+    assert headers.split()[1] == path
+    for line in headers.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+            if length:
+                return msgpack.unpackb(await reader.readexactly(length), raw=False)
+    return {}
+
+
+def _uds_reply(writer: asyncio.StreamWriter, **fields: object) -> None:
+    body = msgpack.packb(fields, use_bin_type=True)
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_connection", [False, True])
+async def test_cancel_pooled_select_does_not_wait_for_a_seat_while_dialing(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+    monkeypatch: pytest.MonkeyPatch,
+    return_connection: bool,
+) -> None:
+    """Cancellation must free the socket for the router's actual finish workers."""
+    listener, filler, url = uds_listener
+    blocked = asyncio.Event()
+    monkeypatch.setattr(
+        coordinator_module.logger, "warning_once", Mock(side_effect=lambda *a, **kw: blocked.set())
+    )
+    async with asyncio.timeout(3), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session)
+        warm = asyncio.ensure_future(session.get("http://localhost/health"))
+        reader, writer = await _uds_accept(listener)
+        try:
+            await _uds_read(reader, b"/health")
+            filler.connect(listener.getsockname())
+            task = asyncio.create_task(router.get_next_server(None, req_id=7))
+            await blocked.wait()
+            if return_connection:
+                # Wake the blocked dialer before its parent sees cancellation.
+                original = session.connector._wake_next
+
+                def cancel_on_return() -> None:
+                    original()
+                    task.cancel()
+
+                with patch.object(session.connector, "_wake_next", cancel_on_return):
+                    _uds_reply(writer)
+                    await warm
+            else:
+                task.cancel()
+                await asyncio.wait({task})
+                _uds_reply(writer)
+                await warm
+            await asyncio.wait({task})
+            assert task.cancelled()
+            for _ in range(2):
+                finish = await _uds_read(reader, b"/finish")
+                assert finish["req_id"] == 7 and not finish["success"]
+                _uds_reply(writer)
+            await router._finish_queue.join()
+            assert not session.connector._waiting_finishes
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await router.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["transport", "status"])
+async def test_finish_gets_reused_connection_before_blocked_select(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """The pooled release needs the only socket before the next seat waiter."""
+    listener, filler, url = uds_listener
+    retrying = asyncio.Event()
+    monkeypatch.setattr(coordinator_module.logger, "warning", lambda msg: retrying.set())
+    monkeypatch.setattr(
+        router_module, "COORDINATOR_FINISH_RETRY_DELAY_S", 3 if failure == "transport" else 0.05
+    )
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session)
+        release = asyncio.create_task(router._finish_async(12, True))
+        reader, writer = await _uds_accept(listener)
+        tasks = [release]
+        try:
+            assert (await _uds_read(reader, b"/finish"))["req_id"] == 12
+            assert not session.connector._waiting_finishes
+            if failure == "transport":
+                warm = asyncio.ensure_future(session.get("http://localhost/health"))
+                tasks.append(warm)
+                spare, other = await _uds_accept(listener)
+                await _uds_read(spare, b"/health")
+                writer.close()
+                await writer.wait_closed()
+                reader, writer = spare, other
+            else:
+                writer.write(b"HTTP/1.1 503 Busy\r\nContent-Length: 1\r\n\r\n\x80")
+            filler.connect(listener.getsockname())
+            await retrying.wait()
+            assert session.connector._waiting_finishes
+            select = asyncio.create_task(router.get_next_server(None, req_id=13))
+            tasks.append(select)
+            if failure == "transport":
+                _uds_reply(writer)
+            assert (await _uds_read(reader, b"/finish"))["req_id"] == 12
+            assert not session.connector._waiting_finishes
+            _uds_reply(writer)
+            assert (await _uds_read(reader, b"/select"))["req_id"] == 13
+            _uds_reply(writer, server="gen", info={})
+            assert await select == ("gen", {})
+            await asyncio.gather(*tasks)
+            assert not session.connector._pending
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_pooled_finish_keeps_priority_after_first_write_fails(
+    uds_listener: tuple[socket.socket, socket.socket, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write must register the release between attempts only."""
+    import errno
+
+    _, _, url = uds_listener
+    attempts = []
+
+    async def fail_write(
+        request: aiohttp.ClientRequest, connection: aiohttp.connector.Connection
+    ) -> None:
+        attempts.append(bool(session.connector._waiting_finishes))
+        if len(attempts) == 1:
+            raise aiohttp.ClientOSError(errno.EPIPE, "Broken pipe")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(aiohttp.ClientRequest, "send", fail_write)
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session)
+        uds_listener[0].listen(2)
+
+        def check_claim(message: str) -> None:
+            assert "finish attempt" in message
+            assert session.connector._waiting_finishes
+
+        with patch.object(coordinator_module.logger, "warning", side_effect=check_claim) as warn:
+            with pytest.raises(asyncio.CancelledError):
+                await router._finish_async(12, True)
+            warn.assert_called_once()
+        assert attempts == [False, False]
+        assert not session.connector._waiting_finishes
+
+
+@pytest.mark.asyncio
+async def test_blocked_finish_leaves_spare_connections_available(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    """Only the newest live socket is reserved. The GEN can still dial."""
+    listener, _, url = uds_listener
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        connector = session.connector
+        router = _uds_router(session)
+        warm = asyncio.ensure_future(session.get("http://localhost/health"))
+        reader, writer = await _uds_accept(listener)
+        try:
+            await _uds_read(reader, b"/health")
+            _uds_reply(writer)
+            await warm
+            key, idle = next(iter(connector._conns.items()))
+            fresh = idle.pop()
+            expired, closed = Mock(), Mock()
+            closed.is_connected.return_value = False
+            idle.extend([(expired, fresh[1] - 2), (closed, fresh[1]), fresh])
+            claim = router_module._PooledFinish(asyncio.Event(), connector._waiting_finishes)
+            claim.reserve()
+            request = SimpleNamespace(disaggregated_params=SimpleNamespace(orig_elapsed_s=0.2))
+            started = time.monotonic()
+            task = asyncio.create_task(router.get_next_server(request, req_id=1))
+            cold_reader, cold_writer = await _uds_accept(listener)
+            try:
+                handoff = (await _uds_read(cold_reader, b"/select"))["routing_key"][
+                    "uds_handoff_at"
+                ]
+                assert started <= handoff <= time.monotonic()
+                expired.close.assert_called_once()
+                closed.close.assert_called_once()
+                assert list(connector._conns[key]) == [fresh]
+                _uds_reply(cold_writer, server="gen")
+                await task
+                second = asyncio.create_task(router.get_next_server(None, req_id=2))
+                selected = await _uds_read(reader, b"/select")
+                assert selected["req_id"] == 2 and "uds_handoff_at" not in selected["routing_key"]
+                assert len(connector._conns[key]) == 1
+                _uds_reply(writer, server="gen")
+                await second
+                claim.release()
+            finally:
+                cold_writer.close()
+                await cold_writer.wait_closed()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_queued_renewal_gets_a_turn_between_releases(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    async with asyncio.timeout(3), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session)
+        tasks = []
+        writers = []
+        try:
+            for call in (
+                router.renew_request(None, req_id=1),
+                router._finish_async(2, True),
+                router._finish_async(3, True),
+            ):
+                tasks.append(asyncio.create_task(call))
+                while len(session.connector._pending) < len(tasks):
+                    await asyncio.sleep(0)
+            listener.accept()[0].close()
+            for path, rid in [(b"/finish", 2), (b"/renew", 1), (b"/finish", 3)]:
+                reader, writer = await _uds_accept(listener)
+                writers.append(writer)
+                assert (await _uds_read(reader, path))["req_id"] == rid
+            # Do not release a single connection until all three dials succeed.
+            for writer in writers:
+                _uds_reply(writer)
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for writer in writers:
+                writer.close()
+                await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True])
+async def test_finish_reads_split_success_before_reuse(
+    uds_listener: tuple[socket.socket, socket.socket, str], batch: bool
+) -> None:
+    listener, filler, url = uds_listener
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session, pooled=not batch)
+        headers = asyncio.Event()
+        drain = router._drain_finish
+
+        async def observe(response: aiohttp.ClientResponse) -> None:
+            headers.set()
+            await drain(response)
+
+        with patch.object(router, "_drain_finish", observe):
+            call = (
+                router._finish_batch_async([(1, True), (2, False)])
+                if batch
+                else router._finish_async(1, True)
+            )
+            task = asyncio.create_task(call)
+            reader, writer = await _uds_accept(listener)
+            try:
+                await _uds_read(reader, b"/finish")
+                filler.connect(listener.getsockname())
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+                await headers.wait()
+                assert not task.done()
+                writer.write(b"\x80")
+                await task
+                renew = asyncio.create_task(router.renew_request(None, req_id=9))
+                await _uds_read(reader, b"/renew")
+                _uds_reply(writer)
+                await renew
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_zero_request_timeout_does_not_leave_a_pooled_finish_hanging(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    listener, _, url = uds_listener
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session, timeout=0)
+        router._pooled_finish_window_s = 0.1
+        task = asyncio.create_task(router._finish_async(11, True))
+        reader, writer = await _uds_accept(listener)
+        try:
+            await _uds_read(reader, b"/finish")
+            await task
+            assert not session.connector._waiting_finishes
+            assert not session.connector._acquired
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", ["backlog", "request", "sock_connect", "signature"])
+async def test_coordinator_does_not_restart_spent_connection_budget(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+    monkeypatch: pytest.MonkeyPatch,
+    bound: str,
+) -> None:
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    short = 0.06
+    cap = short if bound == "backlog" else 2
+    monkeypatch.setattr(coordinator_module._CoordinatorUnixConnector, "_BACKLOG_TIMEOUT_S", cap)
+    key = "test" if bound == "signature" else None
+    async with coordinator_module.make_coordinator_session(url, key) as session:
+        router = _uds_router(session, timeout=short if bound == "request" else 5)
+        if bound == "sock_connect":
+            monkeypatch.setattr(
+                router, "_select_timeout_s", aiohttp.ClientTimeout(total=None, sock_connect=short)
+            )
+        if key:
+            # Sign at a fixed second. The remaining lifetime is shorter than the backlog cap.
+            stamp = int(time.time())
+            wall = stamp + coordinator_module.MAX_REQUEST_AGE_S - 1 - short
+            monkeypatch.setattr(
+                coordinator_module,
+                "time",
+                SimpleNamespace(monotonic=time.monotonic, time=lambda: wall),
+            )
+            monkeypatch.setattr(
+                "tensorrt_llm.serve.coordinator_auth.time", SimpleNamespace(time=lambda: stamp)
+            )
+        start = time.monotonic()
+        with patch.object(session, "post", wraps=session.post) as post:
+            async with asyncio.timeout(1):
+                with pytest.raises(asyncio.TimeoutError):
+                    await router._post_select({"req_id": 7})
+            post.assert_called_once()
+        assert short * 0.8 <= time.monotonic() - start < 1
+        listener.accept()[0].close()
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+        assert not session.connector._pending
+
+
+@pytest.mark.asyncio
+async def test_unsent_select_timeout_preserves_finish_queue(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        router = _uds_router(session, pooled=False, timeout=0.04)
+        with patch.object(router, "finish_request", new_callable=AsyncMock) as finish:
+            with pytest.raises(asyncio.TimeoutError):
+                await router.get_next_server(None, req_id=4)
+            finish.assert_not_awaited()
+            listener.accept()[0].close()
+            # Once the socket was acquired a timeout still needs compensation.
+            with pytest.raises(asyncio.TimeoutError):
+                await router.get_next_server(None, req_id=5)
+            finish.assert_awaited_once_with(None, success=False, req_id=5)
+
+
+@pytest.mark.asyncio
+async def test_backlog_cannot_extend_coordinator_startup(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    config = _make_config([], [], "round_robin", "round_robin")
+    client = CoordinatorClient(url, config, startup_timeout_s=0.05)
+    try:
+        async with asyncio.timeout(1):
+            with pytest.raises(RuntimeError, match="not reachable"):
+                await client._await_coordinator()
+    finally:
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_uds_handoff_uses_the_coordinator_kv_deadline() -> None:
+    """A stale handoff must expire even if a seat is free on arrival."""
+    config = _make_config(
+        ["ctx:1"],
+        ["gen:2"],
+        "round_robin",
+        "load_balancing",
+        gen_router_args={"max_requests_per_server": 1, "kv_transfer_timeout_ms": 60000},
+    )
+    owner = DisaggCoordinatorService(config, _client_factory)
+    ctx = owner.ctx_router
+    ctx._server_info["ctx:1"] = {"kv_transfer_timeout_ms": 1000}
+    key = {"uds_handoff_at": time.monotonic() - 1.5}
+    with pytest.raises(router_module.NoGenerationSeatError):
+        await owner.select("generation", key, 1, None)
+    assert (await owner.select("generation", {}, 2, None))[0] == "gen:2"
+    with pytest.raises(router_module.NoGenerationSeatError):
+        await owner.select("generation", key, 2, None)
+    await owner.finish("generation", 2, True)
+    ctx._server_info["ctx:1"] = {"kv_transfer_timeout_ms": None}
+    assert (await owner.select("generation", key, 3, None))[0] == "gen:2"
+    await owner.finish("generation", 3, True)
+
+
+@pytest.mark.asyncio
+async def test_close_coordinator_session_stops_backlog_retry(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    blocked = asyncio.Event()
+    monkeypatch.setattr(coordinator_module.logger, "warning_once", lambda *a, **kw: blocked.set())
+    async with asyncio.timeout(2), coordinator_module.make_coordinator_session(url) as session:
+        post = asyncio.ensure_future(session.post("http://localhost/select"))
+        await blocked.wait()
+        await session.close()
+        with pytest.raises(aiohttp.ClientConnectionError):
+            await post
+
+
+@pytest.mark.asyncio
+async def test_expired_coordinator_signature_never_reaches_listener(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    listener, _, url = uds_listener
+    async with coordinator_module.make_coordinator_session(url, "test") as session:
+        with patch("tensorrt_llm.serve.coordinator_auth.time.time", return_value=1):
+            post = session.post("http://localhost/select")
+        with pytest.raises(aiohttp.ConnectionTimeoutError):
+            await post
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+def test_coordinator_uvloop_cancel_during_socket_handoff(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+) -> None:
+    """Cancelling a connected socket during transport creation must not raise EBADF."""
+    uvloop = pytest.importorskip("uvloop")
+
+    async def cancel_post() -> None:
+        async with coordinator_module.make_coordinator_session(uds_listener[2]) as session:
+            task = asyncio.current_task()
+            assert task is not None
+            asyncio.get_running_loop().call_soon(task.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await session.post("http://localhost/select", timeout=2)
+
+    uvloop.run(cancel_post())
+
+
+@pytest.mark.asyncio
+async def test_coordinator_post_waits_for_accept_queue_space(
+    uds_listener: tuple[socket.socket, socket.socket, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full listener must not turn an unsent /select into a failed request."""
+    listener, filler, url = uds_listener
+    filler.connect(listener.getsockname())
+    blocked = asyncio.Event()
+    monkeypatch.setattr(coordinator_module.logger, "warning_once", lambda *a, **kw: blocked.set())
+    async with asyncio.timeout(3), coordinator_module.make_coordinator_session(url) as session:
+        post = asyncio.ensure_future(session.post("http://localhost/select"))
+        await blocked.wait()
+        listener.accept()[0].close()
+        reader, writer = await _uds_accept(listener)
+        try:
+            await _uds_read(reader, b"/select")
+            writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+            assert (await post).status == 204
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 @pytest.mark.cpu_only
