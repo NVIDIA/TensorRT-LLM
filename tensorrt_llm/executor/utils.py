@@ -231,14 +231,21 @@ class EngineDeadError(RuntimeError):
     blocking forever on a response queue whose producer is gone.
     """
 
-    def __init__(self, root_cause: Optional[BaseException] = None):
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
+
+    def __init__(self, root_cause: Optional[BaseException] = None) -> None:
+        """Initialize EngineDeadError with an optional underlying root cause."""
         msg = "Engine has died"
         if root_cause is not None:
             msg += f": {type(root_cause).__name__}: {root_cause}"
         super().__init__(msg)
         self.root_cause = root_cause
 
-    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
+    def __reduce__(
+        self,
+    ) -> tuple[type["EngineDeadError"], tuple[Optional[BaseException]]]:
+        """Serialize EngineDeadError with its original root_cause to avoid compounding prefixes."""
+        return (self.__class__, (self.root_cause,))
 
 
 class ProcessPoolExecutorSession(MpiSession):
