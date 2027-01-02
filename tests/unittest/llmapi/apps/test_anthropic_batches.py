@@ -623,3 +623,44 @@ def test_counts_track_progress_while_the_batch_runs():
     counts = asyncio.run(scenario())
     assert counts.succeeded == 1, "finished work must be visible before the batch ends"
     assert counts.processing == 2, "the rest must still read as in flight"
+
+
+def test_worker_completing_after_expiry_finalization_does_not_duplicate_result():
+    """A worker resolving on the same tick as expiry must not corrupt finalized state.
+
+    _expire_if_due() cancels the batch task and synchronously finalizes the
+    record, padding unfinished items as expired. If an in-flight worker resumes
+    before cancellation propagates, appending its result and recounting would
+    duplicate the custom_id and drive request_counts.processing negative.
+    """
+
+    async def scenario():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def runner(request):
+            started.set()
+            await finish.wait()
+            return "succeeded", {"type": "message", "role": "assistant", "content": []}
+
+        store = AnthropicBatchStore(runner=runner, concurrency=1)
+        batch = store.create([_item("x")])
+        await started.wait()
+
+        store._batches[batch.id].batch.expires_at = "2000-01-01T00:00:00.000Z"
+        finish.set()
+        # Synchronously expires and finalizes the batch while runner is ready to resume.
+        _ = store.get(batch.id)
+        await asyncio.sleep(0.05)
+
+        final_batch = store.get(batch.id)
+        results = store.results(batch.id)
+        return final_batch, results
+
+    final_batch, results = asyncio.run(scenario())
+    assert final_batch.processing_status == "ended"
+    assert final_batch.request_counts.processing == 0
+    assert final_batch.request_counts.expired == 1
+    assert final_batch.request_counts.succeeded == 0
+    assert [r["custom_id"] for r in results] == ["x"]
+
