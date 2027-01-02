@@ -69,6 +69,8 @@ class RpcWorkerMixin(_WorkerBase):
         self._postproc_collector_thread = None
         self._postproc_collector_stop = Event()
         self._postproc_futures = []
+        self._dead_postproc_shards: dict[int, BaseException] = {}
+        self._postproc_inflight_clients: dict[int, set[int]] = {}
 
     def init_postproc_workers(self) -> None:
         """Spawn local PostprocWorker processes feeding the RPC response stream.
@@ -113,6 +115,8 @@ class RpcWorkerMixin(_WorkerBase):
                         "path and is ignored on RPC/Ray workers."
                     )
         self._postproc_collector_stop.clear()
+        self._dead_postproc_shards = {}
+        self._postproc_inflight_clients = {i: set() for i in range(num)}
 
         self._postproc_input_queues = [
             IpcQueue(is_server=True, name=f"rpc_worker_postproc_input_{i}") for i in range(num)
@@ -150,11 +154,17 @@ class RpcWorkerMixin(_WorkerBase):
                 # Claim under the lock so final-response dispatch or the crash
                 # sweep cannot retire a request between the snapshot and the pop.
                 with self._results_lock:
+                    self._dead_postproc_shards[shard] = exc
                     client_ids = [
                         client_id
                         for client_id in list(self._results)
                         if client_id % num == shard and self._pop_result(client_id) is not None
                     ]
+                    seen = set(client_ids)
+                    for client_id in sorted(self._postproc_inflight_clients.pop(shard, ())):
+                        if client_id not in seen:
+                            client_ids.append(client_id)
+                            seen.add(client_id)
                 if client_ids:
                     # fetch_responses drains _response_queue list-wise.
                     self._response_queue.put(
@@ -198,6 +208,20 @@ class RpcWorkerMixin(_WorkerBase):
                         continue
                     if batch is None:
                         break
+                    # Retire clients whose final Output has cleared postproc.
+                    inflight = getattr(self, "_postproc_inflight_clients", None)
+                    if inflight:
+                        items = batch if isinstance(batch, list) else (batch,)
+                        with self._results_lock:
+                            for item in items:
+                                cid = getattr(item, "client_id", None)
+                                if cid is not None and (
+                                    getattr(item, "is_final", False)
+                                    or isinstance(item, ErrorResponse)
+                                ):
+                                    shard_set = inflight.get(cid % num)
+                                    if shard_set is not None:
+                                        shard_set.discard(cid)
                     # fetch_responses drains _response_queue batch-wise; Output
                     # batches ride the RPC stream exactly like final responses.
                     self._response_queue.put(batch)
@@ -259,10 +283,45 @@ class RpcWorkerMixin(_WorkerBase):
             self.rpc_server.bind(self.rpc_addr)
             self.rpc_server.start()
 
+    def _on_postproc_dispatch(
+        self, shard: int, client_id: Optional[int], *, is_final: bool = True
+    ) -> Optional[BaseException]:
+        """Check dead postproc shard and track final responses popped from ``_results``."""
+        dead_shards = getattr(self, "_dead_postproc_shards", None)
+        inflight = getattr(self, "_postproc_inflight_clients", None)
+        if dead_shards is None and inflight is None:
+            return None
+        with self._results_lock:
+            if dead_shards and shard in dead_shards:
+                return dead_shards[shard]
+            if is_final and inflight is not None and client_id is not None:
+                inflight.setdefault(shard, set()).add(client_id)
+        return None
+
     def submit(self, request: GenerationRequest):
         """Submits a request to the worker."""
         with nvtx_range_debug("RpcWorker.submit", color="blue", category="Worker"):
             logger_debug(f"[worker] Submitting request {request.id}", color="green")
+            dead_shards = getattr(self, "_dead_postproc_shards", None)
+            if (
+                dead_shards
+                and request.id is not None
+                and self._response_queue is not None
+                and getattr(self, "postproc_config", None) is not None
+                and self.postproc_config.num_postprocess_workers > 0
+            ):
+                shard = request.id % self.postproc_config.num_postprocess_workers
+                with self._results_lock:
+                    dead_exc = dead_shards.get(shard)
+                if dead_exc is not None:
+                    self._await_response_helper.temp_error_responses.put(
+                        ErrorResponse(
+                            request.id,
+                            f"PostprocWorker process died: {dead_exc}",
+                            request.id,
+                        )
+                    )
+                    return None
             try:
                 result = super().submit(request)
             except RequestError as e:

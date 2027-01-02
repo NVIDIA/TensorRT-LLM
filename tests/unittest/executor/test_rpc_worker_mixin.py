@@ -877,3 +877,117 @@ def test_worker_main_logs_a_rejected_submit_at_debug(
         traceback_text = second.args[0]
         assert traceback_text.startswith("Traceback") and 'File "' in traceback_text
         assert traceback_text.rstrip().endswith("RequestError: request rejected")
+
+
+def _init_stub_postproc_workers(
+    worker: _RpcWorkerStub, monkeypatch: pytest.MonkeyPatch, num: int = 2
+) -> list[Future]:
+    class _StubPool:
+        def __init__(self, max_workers: int) -> None:
+            pass
+
+        def submit(self, *args) -> Future:
+            return Future()
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    monkeypatch.setattr("tensorrt_llm.executor.ipc.IpcQueue", _FakeIpcQueue)
+    monkeypatch.setattr("concurrent.futures.ProcessPoolExecutor", _StubPool)
+    worker.result_queue = worker._response_queue
+    worker.frontend_result_queues = None
+    worker.postproc_queues = None
+    worker.enable_postprocess_parallel = True
+    worker.postproc_config = SimpleNamespace(
+        num_postprocess_workers=num,
+        postprocess_tokenizer_dir=None,
+        post_processor_hook=None,
+    )
+    worker._postproc_collector_stop = Event()
+    worker._postproc_futures = []
+    worker.init_postproc_workers()
+    worker._postproc_collector_thread.join(timeout=5)
+    return worker._postproc_futures
+
+
+def test_postproc_crash_fails_already_popped_final_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A final response popped from _results by _send_rsp before PostprocWorker dies still emits ErrorResponse."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
+    from tensorrt_llm.executor.base_worker import _send_rsp
+
+    worker = _RpcWorkerStub(engine_responses=[])
+    futures = _init_stub_postproc_workers(worker, monkeypatch, num=2)
+
+    req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=4), streaming=False).set_id(1)
+    worker.submit(req)
+    assert 1 in worker._results
+
+    final_rsp = LlmResponse(
+        request_id=101,
+        result=LlmResult(result=b"", py_result=None, is_final=True),
+        client_id=1,
+    )
+    postproc_batches: list[list] = [[], []]
+    _send_rsp(worker, final_rsp, postproc_batches=postproc_batches, rsp_batch=[])
+    assert 1 not in worker._results
+    assert len(postproc_batches[1]) == 1
+
+    futures[1].set_exception(RuntimeError("postproc OOM killed"))
+    assert worker.fetch_responses() == [
+        ErrorResponse(1, "PostprocWorker process died: postproc OOM killed", -1)
+    ]
+
+
+def test_postproc_non_final_chunk_does_not_leak_inflight_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-final streaming chunks stay tracked via _results, not _postproc_inflight_clients."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
+    from tensorrt_llm.executor.base_worker import _send_rsp
+
+    worker = _RpcWorkerStub(engine_responses=[])
+    _init_stub_postproc_workers(worker, monkeypatch, num=2)
+
+    req = GenerationRequest([1, 2], SamplingParams(max_tokens=4), streaming=True).set_id(1)
+    worker.submit(req)
+
+    non_final = LlmResponse(
+        request_id=101,
+        result=LlmResult(result=b"", py_result=None, is_final=False),
+        client_id=1,
+    )
+    _send_rsp(worker, non_final, postproc_batches=[[], []], rsp_batch=[])
+    assert 1 in worker._results
+    assert 1 not in worker._postproc_inflight_clients[1]
+
+
+def test_subsequent_submit_on_dead_postproc_shard_fails_while_healthy_shard_works(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requests hashing to a dead postproc shard fail promptly while healthy shards stay active."""
+    worker = _RpcWorkerStub(engine_responses=[])
+    futures = _init_stub_postproc_workers(worker, monkeypatch, num=2)
+
+    worker.submit(GenerationRequest([1, 2], SamplingParams(max_tokens=4), streaming=True).set_id(1))
+    worker.submit(GenerationRequest([1, 2], SamplingParams(max_tokens=4), streaming=True).set_id(2))
+
+    futures[1].set_exception(RuntimeError("postproc crashed"))
+    assert worker.fetch_responses() == [
+        ErrorResponse(1, "PostprocWorker process died: postproc crashed", -1)
+    ]
+    assert 2 in worker._results
+
+    assert worker.submit(GenerationRequest([1, 2], SamplingParams(max_tokens=4)).set_id(3)) is None
+    assert 3 not in worker._results
+    responses = worker.fetch_responses()
+    assert len(responses) == 1
+    assert isinstance(responses[0], ErrorResponse)
+    assert responses[0].client_id == 3
+    assert "postproc crashed" in str(responses[0].error_msg)
+
+    assert (
+        worker.submit(GenerationRequest([1, 2], SamplingParams(max_tokens=4)).set_id(4)) is not None
+    )
+    assert 4 in worker._results
