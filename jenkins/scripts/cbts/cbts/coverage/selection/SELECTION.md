@@ -43,9 +43,17 @@ Precision comes down to which qualname a changed line lands on. The shared
 The DB cannot identify all consumers of a shared object.
 A later test can read a cached attribute without executing the factory or a recorded method.
 
-DB qualnames come from `co_qualname`, so they match what the AST derives (`Class.method`,
-`outer.<locals>.inner`), but collection drops lambda and genexpr frames since selection has no way
-to resolve a line to them (`COLLECTION.md` §5.1), so those names do not exist in the DB at all.
+The collector reads `co_qualname`. It drops lambda and generator expression frames because
+the selector cannot map a changed line to them (see [collection §5.1](../collection/COLLECTION.md#51-anonymous-constructs)).
+The [final merge](../collection/README.md#output) restores `Class.method` for unambiguous CuTe methods.
+It keeps ambiguous names, nested names such as `run.<locals>.run`, and names of methods that
+reference `super` or `__class__`. It also keeps the original names for classes and methods
+that declare type parameters. If the DB has no rows for `Class.method`, the selector applies
+the configured no-data policy to a body change (all tests that touch the file by default).
+
+When the DB has rows for a CuTe method, Tier 2 uses the tests that entered that method.
+A later test can call a launcher that reuses a compiled kernel without entering the Python method.
+Tier 2 can then skip that test even if the launcher is in the same file.
 
 ## 3. The decline gates
 
@@ -483,11 +491,9 @@ large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge 
 
 After Tier 1 computes the residual, `--resolve-pin FILE` returns a reuse/create/decline plan.
 Groovy uploads `FILE` only for a create plan, before any large download. `--prepare DIR --build
-BUILD --paths-json PATH` then resolves the PR base, validates the pinned report's residual
-compatibility, downloads both tarballs with the read helper, unpacks their identically named
-SQLite files separately, and unions them with `compact_db.merge_databases`.
-It writes the selection JSON
-beside the merged SQLite as `cbts_coverage_db.json` and prints `{path, meta}`. Groovy binds the
+BUILD --paths-json PATH` then resolves the PR base and checks the residual against the pinned report.
+If the check passes, it downloads the final coverage archive and validates the SQLite database inside it.
+It writes `cbts_coverage_db.json` beside the database and prints `{path, meta}`. Groovy binds the
 credentials, logs the successful compatibility check, and runs `coverage_audit.py` over the result.
 On a residual conflict it returns `{path: null, meta}` so the decline remains observable without
 downloading the DB. Any failure is non-fatal: Tier 2 never runs and the PR gets a full run.

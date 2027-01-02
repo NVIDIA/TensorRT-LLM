@@ -23,7 +23,8 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterator
 from fnmatch import fnmatchcase
 from html import escape
 
@@ -59,8 +60,108 @@ def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, st
             _collect_defs(child, prefix, rel, funcs)
 
 
-def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
-    """Return (coverable_files, funcs) for the coverage-rate denominator, matching what the tracker records."""
+def _cute_method_names(tree: ast.Module) -> Iterator[tuple[str, str]]:
+    """CuTe can recompile a method as a top-level function, losing its class prefix."""
+    imports = [
+        alias
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+        if (alias.asname or alias.name) == "cute"
+        and (
+            (isinstance(node, ast.Import) and alias.name == "cutlass.cute")
+            or (
+                isinstance(node, ast.ImportFrom)
+                and not node.level
+                and node.module == "cutlass"
+                and alias.name == "cute"
+            )
+        )
+    ]
+    if len(imports) != 1:
+        return
+
+    # PY_START stored only (file, co_qualname). A second definition anywhere in
+    # the file, including a class body or a nested definition, is ambiguous.
+    names: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names[node.name] += 1
+        elif (
+            isinstance(node, ast.Name) and node.id == "cute" and not isinstance(node.ctx, ast.Load)
+        ):
+            return
+        elif isinstance(node, ast.alias) and node is not imports[0]:
+            if (node.asname or node.name.partition(".")[0]) in {"cute", "*"}:
+                return
+    if names["cute"]:
+        return
+    for cls in tree.body:
+        if (
+            not isinstance(cls, ast.ClassDef)
+            or names[cls.name] != 1
+            or getattr(cls, "type_params", ())
+        ):
+            continue
+        for method in cls.body:
+            if not isinstance(method, ast.FunctionDef) or names[method.name] != 1:
+                continue
+            # CuTe can wrap methods that capture the class or a type parameter.
+            # Only the first test enters the wrapper. Later traces enter a nested function.
+            if getattr(method, "type_params", ()) or any(
+                isinstance(node, ast.Name) and node.id in {"super", "__class__"}
+                for node in ast.walk(method)
+            ):
+                continue
+            for decorator in method.decorator_list:
+                target = decorator.func if isinstance(decorator, ast.Call) else decorator
+                if (
+                    isinstance(target, ast.Attribute)
+                    and target.attr in {"jit", "kernel"}
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "cute"
+                ):
+                    yield method.name, f"{cls.name}.{method.name}"
+                    break
+
+
+def _qualify_cute_methods(con: sqlite3.Connection, methods: dict[tuple[str, str], str]) -> None:
+    """Normalize the final DB against its own source revision, before reporting or selection."""
+    for (path, bare), qualified in methods.items():
+        ids = dict(
+            con.execute(
+                "SELECT qualname, symbol.id FROM symbol JOIN file ON file.id = symbol.file_id "
+                "WHERE file.path = ? AND qualname IN (?, ?)",
+                (path, bare, qualified),
+            )
+        )
+        if bare not in ids:
+            continue
+        if qualified not in ids:
+            con.execute("UPDATE symbol SET qualname = ? WHERE id = ?", (qualified, ids[bare]))
+            continue
+        # Different workers may have observed both spellings, even for the same test.
+        con.execute(
+            "UPDATE OR IGNORE touch SET symbol_id = ? WHERE symbol_id = ?",
+            (ids[qualified], ids[bare]),
+        )
+        con.execute("DELETE FROM touch WHERE symbol_id = ?", (ids[bare],))
+        con.execute("DELETE FROM symbol WHERE id = ?", (ids[bare],))
+
+
+def enumerate_defs(
+    source_root: str, *, cute_methods: dict[tuple[str, str], str] | None = None
+) -> tuple[set[str], set[tuple[str, str]]]:
+    """Find the files and functions that count toward coverage.
+
+    Args:
+        source_root: Path to the checkout at the collected revision.
+        cute_methods: Optional dictionary to update in place. Each entry maps
+            a (relative path, bare name) pair to an unambiguous CuTe ``Class.method``.
+
+    Returns:
+        The set of coverable files and the set of (relative path, qualified name) pairs.
+    """
     funcs: set[tuple[str, str]] = set()
     patterns = read_source_config().get("run", "include", fallback="").split()
     source_root = os.path.realpath(source_root)
@@ -87,6 +188,9 @@ def enumerate_defs(source_root: str) -> tuple[set[str], set[tuple[str, str]]]:
             except (OSError, SyntaxError):
                 continue
             _collect_defs(tree, "", rel, funcs)
+            if cute_methods is not None:
+                for bare, qualified in _cute_method_names(tree):
+                    cute_methods[rel, bare] = qualified
     return {f for f, _q in funcs}, funcs
 
 
@@ -255,7 +359,7 @@ def write_summary_html(
 @click.option(
     "--source-root",
     default=None,
-    help="source tree; when given, compute file/function coverage rate",
+    help="checkout at the collected revision, used to qualify CuTe methods and compute coverage rates",
 )
 def main(
     glob_pattern: str,
@@ -277,6 +381,11 @@ def main(
         fd, db_path = tempfile.mkstemp(prefix="cbts_merge_", suffix=".sqlite")
         os.close(fd)
     con, n_data_files = merge_to_sqlite(glob_pattern, db_path)
+
+    if source_root:
+        cute_methods: dict[tuple[str, str], str] = {}
+        coverable_files, all_funcs = enumerate_defs(source_root, cute_methods=cute_methods)
+        _qualify_cute_methods(con, cute_methods)
 
     n_tests = con.execute(
         "SELECT COUNT(DISTINCT test) FROM touch_rows WHERE test != ''"
@@ -325,7 +434,6 @@ def main(
     }
     rate_line = ""
     if source_root:
-        coverable_files, all_funcs = enumerate_defs(source_root)
         touched_files = {
             r[0] for r in con.execute("SELECT DISTINCT file FROM touch_rows WHERE test != ''")
         } & coverable_files
