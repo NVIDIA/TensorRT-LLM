@@ -346,6 +346,35 @@ def test_known_stage_without_tests_is_reported(tmp_path):
     assert 'no tests mapped to: Empty-PyTorch-1' in proc.stderr.decode()
 
 
+def test_queries_match_orchestrator_in_both_directions(tmp_path: Path) -> None:
+    """A test matches a stage if any registration allows its orchestrator."""
+    config = tmp_path / 'stages.json'
+    config.write_text(
+        json.dumps({
+            'configs': [
+                dict(name=name, arch='x86', testDB='l0_shared', splits=1)
+                for name in ('Shared-PyTorch', 'Shared-PyTorch-Ray')
+            ]
+        }))
+    (tmp_path / 'l0_shared.yml').write_text(
+        'l0_shared:\n'
+        '- condition: {terms: {stage: pre_merge, backend: pytorch, orchestrator: mpi}}\n'
+        '  tests: [mpi_only, both]\n'
+        '- condition: {terms: {stage: pre_merge, backend: pytorch, orchestrator: ray}}\n'
+        '  tests: [ray_only, both]\n'
+        '- condition: {terms: {stage: pre_merge, backend: pytorch}}\n'
+        '  tests: [common]\n')
+    query = StageQuery(str(config), str(tmp_path))
+    mpi = 'Shared-PyTorch-1'
+    ray = 'Shared-PyTorch-Ray-1'
+    assert query.tests_to_stages(['mpi_only']) == [mpi]
+    assert query.tests_to_stages(['ray_only']) == [ray]
+    for test in ('both', 'common'):
+        assert query.tests_to_stages([test]) == [mpi, ray]
+    assert query.stages_to_tests([mpi]) == ['both', 'common', 'mpi_only']
+    assert query.stages_to_tests([ray]) == ['both', 'common', 'ray_only']
+
+
 def test_dynamic_split_sizing_from_durations(tmp_path):
     """Splits are sized from .test_durations using per-family block matching."""
     (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
