@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: FMHA Kernel Selection Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "tensorrt_llm/_torch/attention/backends/prims_ts/**"
+      - "tensorrt_llm/_torch/attention/backends/fp4_mla/**"
+      - "tensorrt_llm/_torch/attention/kernels/blackwell/mla/**"
+      - "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+      - "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**"
+      - "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**"
+      - "cpp/kernels/xqa/**"
+      - "requirements.txt"
+      - "3rdparty/vendor_sources.lock.yaml"
+      - "3rdparty/vendor_patches/flashinfer-prims-ts.patch"
+      - "3rdparty/fetch_content.json"
+      - "3rdparty/patches/flashmla*.patch"
+  pull_request:
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "tensorrt_llm/_torch/attention/backends/prims_ts/**"
+      - "tensorrt_llm/_torch/attention/backends/fp4_mla/**"
+      - "tensorrt_llm/_torch/attention/kernels/blackwell/mla/**"
+      - "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+      - "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**"
+      - "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**"
+      - "cpp/kernels/xqa/**"
+      - "requirements.txt"
+      - "3rdparty/vendor_sources.lock.yaml"
+      - "3rdparty/vendor_patches/flashinfer-prims-ts.patch"
+      - "3rdparty/fetch_content.json"
+      - "3rdparty/patches/flashmla*.patch"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Git base ref/SHA"
+        required: true
+        default: "HEAD~1"
+      head_ref:
+        description: "Git head ref/SHA"
+        required: false
+        default: "HEAD"
+      sm_versions:
+        description: "Optional comma-separated SM versions (e.g. 100,103,107)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fmha-selection-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect-and-validate:
+    runs-on: ubuntu-latest
+    outputs:
+      needs_update: ${{ steps.detect.outputs.needs_update }}
+      base_ref: ${{ steps.refs.outputs.base_ref }}
+      head_ref: ${{ steps.refs.outputs.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate Schema v2 FMHA perf tables
+        run: python3 scripts/fmha_selection/perf_tables.py validate --check-catalog
+
+      - name: Resolve git range
+        id: refs
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "base_ref=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+            echo "head_ref=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE" ]; then
+              BEFORE="HEAD~1"
+            fi
+            echo "base_ref=$BEFORE" >> "$GITHUB_OUTPUT"
+            echo "head_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "base_ref=${{ inputs.base_ref }}" >> "$GITHUB_OUTPUT"
+            echo "head_ref=${{ inputs.head_ref }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect FMHA changes & build benchmark plan
+        id: detect
+        shell: bash
+        run: |
+          mkdir -p .fmha_sync_artifacts
+          ARGS=(--repo-root . --base "${{ steps.refs.outputs.base_ref }}" --head "${{ steps.refs.outputs.head_ref }}")
+          SM_LIST="${{ inputs.sm_versions || vars.FMHA_SYNC_SM_VERSIONS }}"
+          [ -n "$SM_LIST" ] && ARGS+=(--sm-versions "$SM_LIST")
+
+          set +e
+          python3 scripts/fmha_selection/detect_fmha_changes.py "${ARGS[@]}" \
+            --format json --output .fmha_sync_artifacts/change_manifest.json \
+            --benchmark-plan-output .fmha_sync_artifacts/benchmark_plan.json
+          RC=$?
+          set -e
+          [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ] || exit "$RC"
+
+          NEEDS_UPDATE=$([ "$RC" -eq 2 ] && echo "true" || echo "false")
+          echo "needs_update=$NEEDS_UPDATE" >> "$GITHUB_OUTPUT"
+
+          python3 scripts/fmha_selection/detect_fmha_changes.py "${ARGS[@]}" \
+            --format markdown --output .fmha_sync_artifacts/triage_summary.md || true
+          cat .fmha_sync_artifacts/triage_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$NEEDS_UPDATE" = "true" ]; then
+            python3 scripts/fmha_selection/trigger_perf_table_update.py "${ARGS[@]}" \
+              --work-dir .fmha_sync_artifacts --runner dry-run \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" || [ $? -eq 2 ]
+          fi
+
+      - if: steps.detect.outputs.needs_update == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmha-selection-sync-artifacts
+          path: .fmha_sync_artifacts/
+          retention-days: 14
+
+  pr-advisory:
+    needs: detect-and-validate
+    if: github.event_name == 'pull_request' && needs.detect-and-validate.outputs.needs_update == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fmha-selection-sync-artifacts
+          path: .fmha_sync_artifacts
+
+      - name: Post or update advisory comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- fmha-selection-sync-advisory -->";
+            const summary = fs.readFileSync(".fmha_sync_artifacts/triage_summary.md", "utf8");
+            const baseRef = "${{ needs.detect-and-validate.outputs.base_ref }}";
+            const headRef = "${{ needs.detect-and-validate.outputs.head_ref }}";
+            const body = [
+              marker,
+              summary.trim(),
+              "",
+              "> After merge to `main`, any local watcher (`trigger_perf_table_update.py --watch --runner devin-cli`)",
+              "> will automatically re-benchmark ONLY affected backend(s) and open a perf-table sync PR.",
+              "> To trigger manually right now:",
+              "> ```bash",
+              `> python3 scripts/fmha_selection/trigger_perf_table_update.py --base ${baseRef} --head ${headRef} --runner devin-cli`,
+              "> ```",
+            ].join("\n");
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
