@@ -411,6 +411,7 @@ class BlockHashMixin:
                 trust_remote_code=self._tokenizer_dir is not None,
                 custom_tokenizer=self._custom_tokenizer,
                 checkpoint_format=self._checkpoint_format,
+                enable_tokenization_cache=self._enable_tokenization_cache,
                 # As for from_tokenizer: the worker polices request-level templates.
                 allow_request_chat_template=True,
             )

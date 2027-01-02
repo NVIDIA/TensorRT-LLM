@@ -70,8 +70,9 @@ def _llm(model_dir, checkpoint_format, generation_config="auto"):
     )
 
 
+@pytest.mark.parametrize("enable_tokenization_cache", [False, True])
 def test_the_native_format_tokenizes_with_mistral_common_even_beside_a_config(
-    native_dir, monkeypatch
+    native_dir, monkeypatch, enable_tokenization_cache
 ):
     # The LLM takes its tokenizer from the input processor, which the Mistral-native format
     # builds over mistral-common whatever the directory's other readers load.
@@ -81,8 +82,14 @@ def test_the_native_format_tokenizes_with_mistral_common_even_beside_a_config(
     monkeypatch.setattr(
         MistralConfigLoader, "load", lambda self, path: SimpleNamespace(pretrained_config=config)
     )
-    processor = create_input_processor(str(native_dir), None, checkpoint_format="mistral")
+    processor = create_input_processor(
+        str(native_dir),
+        None,
+        checkpoint_format="mistral",
+        enable_tokenization_cache=enable_tokenization_cache,
+    )
     assert type(processor.tokenizer) is MistralTokenizer
+    assert processor.tokenizer.enable_message_cache is enable_tokenization_cache
 
 
 @pytest.mark.parametrize("checkpoint_format", ["mistral", "HF"])
@@ -96,7 +103,10 @@ def test_every_format_reads_the_generation_config(native_dir, checkpoint_format)
     }
 
 
-def test_the_standalone_renderer_loads_no_hf_processor(native_dir, monkeypatch):
+@pytest.mark.parametrize("enable_tokenization_cache", [False, True])
+def test_the_standalone_renderer_loads_no_hf_processor(
+    native_dir, monkeypatch, enable_tokenization_cache
+):
     # trtllm-serve leaves the HF processor out for the native format; a renderer that loaded
     # the checkpoint's PixtralProcessor would fingerprint the processor's chat template too.
     from tensorrt_llm.serve.render.resources import RenderResources
@@ -105,6 +115,11 @@ def test_the_standalone_renderer_loads_no_hf_processor(native_dir, monkeypatch):
     monkeypatch.setattr(
         MistralConfigLoader, "load", lambda self, path: SimpleNamespace(pretrained_config=config)
     )
-    rendered = RenderResources.load(str(native_dir), checkpoint_format="mistral")
+    rendered = RenderResources.load(
+        str(native_dir),
+        checkpoint_format="mistral",
+        enable_tokenization_cache=enable_tokenization_cache,
+    )
     assert rendered.processor is None
     assert type(rendered.tokenizer) is MistralTokenizer
+    assert rendered.tokenizer.enable_message_cache is enable_tokenization_cache

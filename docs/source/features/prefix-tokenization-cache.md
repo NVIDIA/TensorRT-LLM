@@ -148,6 +148,27 @@ When a session returns after eviction, the tokenizer can encode its full history
 Only an exact text match can return cached IDs.
 Media requests always use the local cache, even with conversation routing enabled.
 
+### Mistral-native chat requests
+
+With `checkpoint_format: mistral` or `checkpoint_format: mistral_large_3`,
+`enable_tokenization_cache: true` turns on a per-message chat cache for Mistral
+v15 Tekken checkpoints. `trtllm-serve`, the disaggregated router, and
+`trtllm-render` all use this option.
+
+- The tokenizer caches individual text and thinking messages by content digest
+  and tool or model-setting digest.
+- Each `MistralTokenizer` instance owns its own cache, and all requests using
+  that instance share it.
+- The cache does not read `cache_salt`. Do not turn it on for multi-tenant
+  deployments that use `cache_salt` to isolate prompts across tenants.
+- The cache holds at most 16,384 messages and 8,000,000 int32 token IDs per
+  tokenizer instance. At those limits, one instance uses about 38 MiB (31 MiB
+  for IDs and 7 MiB for keys), or 304 MiB across 8 frontends.
+- Output token IDs match `mistral-common` on supported versions (`1.12.x` and
+  `1.13.x`). Other tokenizers or versions render without the message cache.
+- `TLLM_PREFIX_TOKEN_CACHE_*` environment variables and
+  `enable_tokenization_cache_split_encode` do not apply to this cache.
+
 ## Split encode
 
 `enable_tokenization_cache_split_encode: true` (prototype, off by default) makes the

@@ -376,3 +376,32 @@ def test_another_checkpoint_format_keeps_the_hf_tokenizer():
     chat = ChatCompletionRequest(model="m", messages=_MESSAGES)
     expected = reference._tokenize(ChatCompletionRequest(model="m", messages=_MESSAGES))
     assert router._tokenize(chat) == expected and expected[0]
+
+
+@pytest.mark.parametrize("enable_tokenization_cache", [False, True])
+def test_router_forwards_enable_tokenization_cache_to_mistral_tokenizer(
+    tmp_path, monkeypatch, enable_tokenization_cache
+):
+    """The Mistral-native router forwards ``enable_tokenization_cache`` into ``MistralTokenizer``."""
+    import json
+    import shutil
+
+    import torch
+    from test_common.mistral_tekken import bundled_tekken_file
+
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
+
+    shutil.copy(bundled_tekken_file(), tmp_path / "tekken.json")
+    (tmp_path / "params.json").write_text(json.dumps({"dim": 8}))
+    config = SimpleNamespace(model_type="mistral_large_4", torch_dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        MistralConfigLoader, "load", lambda self, path: SimpleNamespace(pretrained_config=config)
+    )
+    router = _router(
+        model_path=str(tmp_path),
+        checkpoint_format="mistral",
+        enable_tokenization_cache=enable_tokenization_cache,
+    )
+    resources = router._render_resources("m")
+    assert type(resources.tokenizer) is MistralTokenizer
+    assert resources.tokenizer.enable_message_cache is enable_tokenization_cache
