@@ -1422,6 +1422,57 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
 
+    @skip_pre_blackwell
+    @pytest.mark.prefetch_model_dir(NVFP4_MODEL_PATH)
+    def test_nvfp4_chunked_prefill_reuse(self) -> None:
+        """Check FP8 KV reuse across chunks and run a prefill chunk with decode."""
+        chunk_size = 512
+        tokens_per_block = 32
+        with LLM(
+                self.NVFP4_MODEL_PATH,
+                kv_cache_config=KvCacheConfig(dtype="fp8",
+                                              tokens_per_block=tokens_per_block,
+                                              enable_block_reuse=True,
+                                              enable_partial_reuse=False,
+                                              max_tokens=8192),
+                enable_chunked_prefill=True,
+                max_num_tokens=chunk_size,
+                max_batch_size=2,
+                enable_attention_dp=True,
+                disable_overlap_scheduler=False,
+                autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
+                enable_iter_perf_stats=True,
+                max_stats_len=64,
+        ) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
+            assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+            # Use a predictable continuation and leave a partial block to recompute.
+            pattern = llm.tokenizer.encode("1, 2, 3, 4, 5, 6, 7, 8, 9, 10\n",
+                                           add_special_tokens=False)
+            prompt = pattern * (chunk_size // len(pattern) + 3)
+            if len(prompt) % tokens_per_block == 0:
+                prompt = prompt[:-1]
+            assert_kv_cache_reuse_for_llm(llm, prompt)
+            chunks = [(s.get("inflightBatchingStats")
+                       or {}).get("numCtxTokens", 0)
+                      for s in llm.get_stats(timeout=2)]
+            assert chunk_size in chunks, chunks
+            assert len(prompt) < sum(chunks) < 2 * len(prompt), chunks
+
+            # Shift the long prompt to avoid a prefix hit while the short request decodes.
+            llm.generate([pattern, prompt[1:]],
+                         sampling_params=SamplingParams(max_tokens=8,
+                                                        temperature=0,
+                                                        end_id=-1),
+                         use_tqdm=False)
+            batches = [
+                s.get("inflightBatchingStats") or {}
+                for s in llm.get_stats(timeout=2)
+            ]
+            assert any(
+                b.get("numCtxTokens", 0) > 0 and b.get("numGenRequests", 0) > 0
+                for b in batches), batches
+
     @parametrize_with_ids("fp8kv,overlap_scheduler", [
         (False, False),
         (True, False),

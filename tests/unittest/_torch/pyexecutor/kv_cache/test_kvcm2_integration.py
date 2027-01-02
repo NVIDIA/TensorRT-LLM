@@ -10055,6 +10055,46 @@ class TestVetoedContextChunk:
             batch,
         )
 
+    def test_batch_wait_reverts_context_growth_until_timeout(self, manager) -> None:
+        """Release the first chunk's KV capacity during a hold. Retry it at timeout."""
+        generation = self._request(1, 64, "generation")
+        _run_context(manager, generation)
+        generation.state = LlmRequestState.GENERATION_IN_PROGRESS
+        context = self._request(2, 96, "context")
+
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_manager = manager
+        executor.max_num_tokens = 256
+        executor.scheduler = self._scheduler(manager, executor.max_num_tokens)
+        executor.active_requests = [generation, context]
+        executor.inflight_req_ids = set()
+        executor.is_encoder_decoder = False
+        executor.enable_attention_dp = False
+        executor.enable_batch_waiting = True
+        executor.batch_wait_timeout_iters = 1
+        executor.batch_wait_max_tokens_ratio = 1.0
+        executor._init_batch_wait_stats()
+        executor._is_kv_manager_v2 = True
+        executor.enable_joint_kv_cache_reuse = False
+        executor._cap_context_by_total_kv_len = lambda requests: requests
+
+        held, _, _ = executor._schedule()
+        assert held.generation_requests == [generation]
+        assert not held.context_requests
+        assert executor._batch_wait_stats["held_iters"] == 1
+        assert executor._num_reverted_ctx_tokens == context.prompt_len
+        cache = manager.kv_cache_map[context.py_request_id]
+        assert cache.capacity == cache.history_length == context.context_current_position == 0
+
+        released, _, _ = executor._schedule()
+        assert released.context_requests == [context]
+        assert executor._batch_wait_stats["release_timeout"] == 1
+        assert cache.capacity == context.prompt_len
+        self._run(manager, released)
+        assert cache.history_length == context.prompt_len
+        for request in (generation, context):
+            manager.free_resources(request)
+
     def test_chunk_dropped_after_scheduling_is_given_back(self, manager) -> None:
         """A chunk the scheduler grew but _schedule drops (here the KV-length cap) gives the growth
         back, so the next iteration's different chunk resizes from capacity == history."""
