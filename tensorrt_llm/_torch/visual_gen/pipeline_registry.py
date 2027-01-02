@@ -27,6 +27,7 @@ the pipeline class plus per-family metadata:
                   ``VisualGen.pipeline_config(model)``. Fine-tunes inherit
                   the parent's Diffusers ``_class_name`` and dispatch
                   automatically without needing to appear here.
+  * ``hf_revisions`` — default download revisions keyed by IDs in ``hf_ids``.
   * ``defaults`` — default per-family ``pipeline_config`` knobs
                    (schema-by-example for the strict-validated dict).
   * ``download_patterns`` — optional HuggingFace allow-list for repositories
@@ -94,6 +95,7 @@ class _PipelineEntry:
 
     pipeline_cls: Type["BasePipeline"]
     hf_ids: List[str] = field(default_factory=list)
+    hf_revisions: Dict[str, str] = field(default_factory=dict)
     defaults: Dict[str, Any] = field(default_factory=dict)
     download_patterns: List[str] = field(default_factory=list)
     doc: str = ""
@@ -111,6 +113,7 @@ def register_pipeline(
     name: str,
     *,
     hf_ids: Optional[List[str]] = None,
+    hf_revisions: Optional[Dict[str, str]] = None,
     defaults: Optional[Dict[str, Any]] = None,
     download_patterns: Optional[List[str]] = None,
     doc: str = "",
@@ -138,14 +141,22 @@ def register_pipeline(
     one-positional-arg signature, so callsites that still pass only the
     name continue to work — they just register an entry with empty
     metadata until they are filled in.
+
+    Each key in ``hf_revisions`` must occur in ``hf_ids``.
     """
 
     def decorator(cls: Type["BasePipeline"]) -> Type["BasePipeline"]:
         if name in PIPELINE_REGISTRY:
             raise ValueError(f"Pipeline already registered: {name}")
+        unknown_revisions = (hf_revisions or {}).keys() - set(hf_ids or ())
+        if unknown_revisions:
+            raise ValueError(
+                f"{name} has revisions for unregistered model IDs: {sorted(unknown_revisions)}"
+            )
         PIPELINE_REGISTRY[name] = _PipelineEntry(
             pipeline_cls=cls,
             hf_ids=list(hf_ids or []),
+            hf_revisions=dict(hf_revisions or {}),
             defaults=dict(defaults or {}),
             download_patterns=list(download_patterns or []),
             doc=doc,
@@ -240,6 +251,7 @@ class AutoPipeline:
         Resolution order:
         1. ``model_index.json`` or ``modular_model_index.json``
         2. Safetensors metadata (LTX-2 native single-file format)
+        3. Native LongLive 2.0 checkpoint
         """
         index_paths = [
             os.path.join(checkpoint_dir, "model_index.json"),
@@ -285,9 +297,16 @@ class AutoPipeline:
         if detected is not None:
             return detected
 
+        from pathlib import Path
+
+        from .modeling_v2.models.longlive.checkpoint import PIPELINE_NAME, is_longlive2_checkpoint
+
+        if is_longlive2_checkpoint(Path(checkpoint_dir)):
+            return PIPELINE_NAME
+
         raise ValueError(
             f"Cannot detect pipeline type for {checkpoint_dir}\n"
-            "Expected model_index.json or modular_model_index.json with an "
+            "Expected a supported native checkpoint, or model_index.json or modular_model_index.json with an "
             "'_class_name' field, "
             f"or safetensors file(s) with embedded 'config' metadata."
         )

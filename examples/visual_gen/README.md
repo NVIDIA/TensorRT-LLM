@@ -48,6 +48,31 @@ Install deps from the repo root: `pip install -r requirements-dev.txt`.
 
 Output: `.png` for image models; `.mp4` for video models when FFmpeg is installed (otherwise `.avi`).
 
+### LongLive 2.0 text-to-video sessions
+
+Stream a video chunk at a time with LongLive 2.0 5B on one GPU.
+
+```bash
+python models/longlive2.py --num-frames 61 --output longlive2.mp4
+```
+
+The engine downloads the official merged BF16 checkpoint by default. It downloads
+the Wan 2.2 TI2V-5B tokenizer, text encoder, and VAE on first use.
+See the [checkpoint revision constants](../../tensorrt_llm/_torch/visual_gen/modeling_v2/models/longlive/checkpoint.py).
+Pass `--model` to use a local directory that contains the original `model_bf16.pt` file.
+Create the bundle without a Diffusers `model_index.json` or `modular_model_index.json`.
+For offline deployment, include the `tokenizer/`, `text_encoder/`, and `vae/`
+directories from the `WAN_COMPONENTS_REVISION` snapshot in that directory.
+
+For complete-clip HTTP requests, start
+`trtllm-serve Efficient-Large-Model/LongLive-2.0-5B --enable_visual_gen`.
+Use the existing [video generation endpoint](serve/README.md).
+The reported denoise time includes per-chunk VAE decoding and pixel conversion.
+
+The session produces up to 29 video frames in the first chunk and up to 32 in
+each subsequent chunk. It accepts one prompt and generates up to 509 video frames.
+Each chunk uses four denoising steps.
+
 ### MiniMax-H3 reference-to-video-and-audio
 
 Ref2VA loads `transformer_ref/`; FL2VA and text-only generation use `transformer/`.

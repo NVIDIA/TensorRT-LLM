@@ -106,6 +106,7 @@ class _Pipeline(torch.nn.Module):
             quant_config=quant_config or QuantConfig(),
             model_configs=model_configs or {},
             attention=attention or AttentionConfig(),
+            torch_compile=SimpleNamespace(enable=True),
         )
 
 
@@ -126,6 +127,7 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings(dtype: torc
     )
     # A float16 transformer is a cast checkpoint: the line gives the dtype as loaded.
     pipeline = _Pipeline(dtype, attention=args.attention_config)
+    pipeline.pipeline_config.torch_compile.enable = False
     with patch.object(executor_module.logger, "info") as info:
         _executor(args, pipeline)._log_engine()
     [engine] = _lines(info, "visual_gen_engine: ")
@@ -140,6 +142,8 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings(dtype: torc
         for key in ("quant_attention", "sparse_attention", "step_cache", "lora", "cpu_offload")
     )
     assert engine["cuda_graphs"] is False
+    assert args.torch_compile_config.enable is True
+    assert engine["torch_compile"] is False
 
 
 def test_engine_line_shows_the_attention_the_pipeline_resolved_at_load():

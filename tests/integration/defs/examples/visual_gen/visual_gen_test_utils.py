@@ -494,6 +494,8 @@ def _golden_media_family(media_name):
         return "ltx23"
     if media_name.startswith("ltx2_"):
         return "ltx2"
+    if media_name.startswith("longlive_"):
+        return "longlive"
     if media_name.startswith(("qwenimage_", "qwen_image_layered_")):
         return "qwen_image"
     raise ValueError(f"No VisualGen LPIPS golden media zip family for: {media_name}")

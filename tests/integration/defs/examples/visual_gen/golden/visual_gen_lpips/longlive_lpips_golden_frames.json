@@ -1,0 +1,29 @@
+{
+  "frames": "longlive_t2v_reference_frames.npz",
+  "model": "Efficient-Large-Model/LongLive-2.0-5B",
+  "source": "LongLive upstream CausalDiffusionInferencePipeline",
+  "source_commit": "9fe46dbf4166b33f86c22789b4f08d657f55a785",
+  "model_revision": "8521079b863720a57c1a8d9b19c8d9e6ccb04c0f",
+  "reference_vae_revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+  "gpu": "NVIDIA H100 NVL",
+  "dtype": "bfloat16",
+  "sha256": "5b675bc3e8e7df44b78a7867f3577536ed76e80ec2c9a470c78426c89218d49e",
+  "prompt": "A small silver robot walks through a bright laboratory.",
+  "height": 256,
+  "width": 256,
+  "num_frames": 61,
+  "frame_indices": [
+    0,
+    14,
+    28,
+    29,
+    45,
+    60
+  ],
+  "num_inference_steps": 4,
+  "seed": 0,
+  "frame_rate": 24,
+  "lpips_net": "alex",
+  "lpips_threshold": 0.025,
+  "max_frame_lpips_threshold": 0.05
+}

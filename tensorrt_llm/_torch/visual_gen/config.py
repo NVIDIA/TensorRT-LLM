@@ -651,7 +651,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 args=args,
             )
 
-        Supports two checkpoint formats:
+        Supported checkpoint layouts:
         * **Diffusers directory layout** -- ``model_index.json`` or
           ``modular_model_index.json`` with component sub-directories each
           containing ``config.json``.
@@ -660,6 +660,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
           transformer section is extracted as ``pretrained_config`` and the
           full dict is stored in ``extra_attrs["monolithic_safetensors_config"]``
           for use by component configurators.
+        * **Native LongLive 2.0** -- directory with the ``model_bf16.pt`` generator.
 
         Args:
             checkpoint_dir: Path to checkpoint
@@ -683,6 +684,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
+        from .modeling_v2.models.longlive.checkpoint import is_longlive2_checkpoint
         from .pipeline_registry import PipelineComponent
 
         component = PipelineComponent.TRANSFORMER
@@ -765,7 +767,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 if "expand_timesteps" in model_index:
                     pretrained_config.expand_timesteps = bool(model_index["expand_timesteps"])
         else:
-            # ---------- Single safetensors ----------
+            # ---------- Native checkpoint formats ----------
             native_config = cls._try_load_safetensors_config(checkpoint_path)
 
             if native_config is not None:
@@ -813,6 +815,17 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                             cleaned.append(entry)
                         qc["ignore"] = cleaned
                     pretrained_config.quantization_config = qc
+            elif (
+                is_longlive2_checkpoint(checkpoint_path)
+                # Keep a native LTX config error if quantization metadata is invalid.
+                and cls._try_load_safetensors_config(checkpoint_path, detect_pipeline=True) is None
+            ):
+                # The native LongLive checkpoint contains the fixed 5B denoiser.
+                pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
+                component_config_dicts[component] = vars(pretrained_config)
+                if "enable" not in torch_compile_cfg.model_fields_set:
+                    # This target requires eager execution.
+                    torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
             else:
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "
