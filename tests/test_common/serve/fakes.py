@@ -41,7 +41,7 @@ from typing import Any, AsyncIterator, Optional, Sequence, Union
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
-from transformers import PreTrainedTokenizerFast
+from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
 from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.llmapi import MultimodalEncoder
@@ -234,6 +234,7 @@ class FakeEncoderExecutor:
         self.max_batch_size = 8
         self.max_num_tokens = 8192
         self.max_seq_len = 2048
+        self.pretrained_config: PretrainedConfig | None = None
 
     def shutdown(self) -> None:
         pass

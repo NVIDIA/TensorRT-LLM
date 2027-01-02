@@ -62,7 +62,7 @@ The endpoint accepts the standard OpenAI `/v1/embeddings` fields:
 | `model` | str | Model name. |
 | `input` | str \| list[str] \| list[int] \| list[list[int]] | Text(s) or pre-tokenized token-id list(s). |
 | `encoding_format` | `"float"` (default) \| `"base64"` | `base64` packs little-endian float32 values. |
-| `dimensions` | int (optional) | Matryoshka output size. Only supported by Matryoshka-trained text-embedding models; rejected with `400` otherwise. None of the served models are Matryoshka-trained (BERT classifiers / reward models emit label/score tensors; Qwen3-Embedding emits a fixed-width pooled vector), so this is currently always rejected. |
+| `dimensions` | int (optional) | Matryoshka output size. Qwen3-Embedding supports 32 through its full width. Other models return `400`. |
 | `user` | str (optional) | Ignored; accepted for compatibility. |
 | `add_special_tokens` | bool (default `true`) | TRT-LLM extension. Encoder models such as BERT generally need their special tokens (e.g. `[CLS]`/`[SEP]`) added during tokenization. |
 
@@ -122,6 +122,32 @@ model emits, serialized into the OpenAI embeddings schema.
   the **L2-normalized last-token hidden state** (a `[hidden_size]` sentence-embedding
   vector — 1024 / 2560 / 4096 respectively), with no extra flags. A configurable pooling
   method (CLS / mean) for other sentence-transformers backbones remains a follow-up.
+
+### Reduced embedding dimensions
+
+Qwen3-Embedding models support [Matryoshka embeddings](https://github.com/QwenLM/Qwen3-Embedding).
+Set `dimensions` from 32 through the model's full width:
+
+| Model | Full width |
+|---|---:|
+| Qwen3-Embedding-0.6B | 1024 |
+| Qwen3-Embedding-4B | 2560 |
+| Qwen3-Embedding-8B | 4096 |
+
+```python
+resp = client.embeddings.create(
+    model="Qwen/Qwen3-Embedding-0.6B",
+    input=["hello world", "foo bar"],
+    dimensions=256,
+)
+```
+
+The server truncates each vector, then restores its L2 norm in float32.
+Both `float` and `base64` responses use the requested width.
+Omit `dimensions` to keep the original full-width output.
+Invalid dimensions and unsupported models return `400` before encoding.
+The encoder still computes the full vector.
+This option reduces response and stored-vector sizes, not encoder computation.
 
 Notes:
 
