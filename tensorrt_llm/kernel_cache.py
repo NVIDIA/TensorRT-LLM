@@ -114,6 +114,9 @@ KERNEL_CACHE_DIR_ENV = "TRTLLM_KERNEL_CACHE_DIR"
 #: Lists, as JSON, the cache variables that :func:`configure` set and their values. Child processes
 #: inherit it with them (:func:`managed`).
 MANAGED_ENV = "TRTLLM_KERNEL_CACHE_MANAGED"
+#: Lists, as JSON, the cache variables that the overrides of an MPI pool gave and their values. The
+#: workers and their child processes keep these values (:func:`disown`).
+EXPLICIT_ENV = "TRTLLM_KERNEL_CACHE_EXPLICIT"
 #: Names the directory with the caches of ``tensorrt_llm._bootstrap`` (:data:`UNIFIED_PATHS`).
 UNIFIED_CACHE_DIR_ENV = "TRTLLM_CACHE_DIR"
 #: Names the node-local directory with a Triton and an Inductor cache for each process
@@ -568,14 +571,10 @@ def source_digests(package_dir: Path | None = None) -> dict[str, str]:
     return digests
 
 
-def managed(environ: Mapping[str, str]) -> dict[str, str]:
-    """The cache variables of ``environ`` that still have the value that :func:`configure` gave them.
-
-    A :func:`configure` of this process or of a parent process gave them, maybe from another
-    kernel cache directory (:data:`MANAGED_ENV`).
-    """
+def _recorded(environ: Mapping[str, str], record: str) -> dict[str, str]:
+    """The cache variables that the JSON of the variable ``record`` lists and that keep the value."""
     try:
-        found = json.loads(environ.get(MANAGED_ENV) or "{}")
+        found = json.loads(environ.get(record) or "{}")
     except ValueError:
         return {}
     if not isinstance(found, dict):
@@ -587,12 +586,42 @@ def managed(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def disown(environ: MutableMapping[str, str], names: Collection[str]) -> None:
-    """Remove ``names`` from :data:`MANAGED_ENV` of ``environ``: the caller gave them their values.
+def managed(environ: Mapping[str, str]) -> dict[str, str]:
+    """The cache variables of ``environ`` that still have the value that :func:`configure` gave them.
 
-    A :func:`configure` of a child process then keeps these variables, also when a value is equal
-    to one that a :func:`configure` set (:func:`managed`).
+    A :func:`configure` of this process or of a parent process gave them, maybe from another
+    kernel cache directory (:data:`MANAGED_ENV`).
     """
+    return _recorded(environ, MANAGED_ENV)
+
+
+def explicit_values(environ: Mapping[str, str]) -> dict[str, str]:
+    """The cache variables of ``environ`` that still have the value of a :func:`disown` caller.
+
+    The overrides of an MPI pool in this process or in a parent process gave these values
+    (:data:`EXPLICIT_ENV`).
+    """
+    return _recorded(environ, EXPLICIT_ENV)
+
+
+def disown(environ: MutableMapping[str, str], names: Collection[str]) -> None:
+    """Record that the caller gave the cache variables ``names`` of ``environ`` their values.
+
+    The processes of ``environ`` and their child processes then keep these values (:data:`USER`),
+    also when a value is equal to one that TensorRT-LLM gives. :data:`EXPLICIT_ENV` lists the
+    values, and :data:`MANAGED_ENV` does not (:func:`managed`). An empty value counts as unset.
+    """
+    names = [name for name in names if name in _CACHE_BY_ENV]
+    given = explicit_values(environ)
+    for name in names:
+        if environ.get(name):
+            given[name] = environ[name]
+        else:
+            given.pop(name, None)
+    if given:
+        environ[EXPLICIT_ENV] = json.dumps(given, sort_keys=True)
+    else:
+        environ.pop(EXPLICIT_ENV, None)
     try:
         found = json.loads(environ.get(MANAGED_ENV) or "{}")
     except ValueError:
@@ -688,8 +717,10 @@ class CacheLayout:
     TensorRT-LLM gives the values of the steps 2 to 5 in this process or in a parent process.
     :data:`MANAGED_ENV` lists those of step 2 (:func:`managed`). A value of step 2 to 5 yields to
     the kernel cache directory of the process, as the steps 3 to 5 keep a value that is set. A
-    FlashInfer workspace ``rank-<n>`` that ``trtllm-llmapi-launch`` or an MPI pool locked for the
-    process stays (:data:`SLOT`). An empty value counts as unset.
+    value that the overrides of an MPI pool gave is of step 1, also when it is equal to a value of
+    the steps 2 to 5 (:func:`disown`). A FlashInfer workspace ``rank-<n>`` that
+    ``trtllm-llmapi-launch`` or an MPI pool locked for the process stays (:data:`SLOT`). An empty
+    value counts as unset.
 
     :func:`configure`, ``load``, ``store``, MPI pools and ``trtllm-llmapi-launch`` use this class.
     ``load`` thus fills the directories that the processes use, and ``store`` reads them.
@@ -719,6 +750,7 @@ class CacheLayout:
         self._digests = digests
         self._nvcc = nvcc
         self._managed = managed(environ)
+        self._explicit = explicit_values(environ)
 
     def _value(self, name: str) -> str | None:
         return self.environ.get(name) or None
@@ -767,6 +799,8 @@ class CacheLayout:
     def owner(self, name: str, value: str) -> str:
         """What gave ``value`` to the variable ``name`` of a cache: :data:`USER` to :data:`UNIFIED`."""
         cache = _CACHE_BY_ENV[name]
+        if self._explicit.get(name) == value:
+            return USER
         if self._managed.get(name) == value:
             return KERNEL_CACHE
         if name == FLASHINFER_ENV and self.environ.get(FLASHINFER_SLOT_ENV) == "1":
@@ -820,6 +854,8 @@ class CacheLayout:
         if self.kernel_root is None:
             return {}
         environ = self.environ
+        if not isinstance(environ, MutableMapping):
+            raise TypeError("CacheLayout.apply() needs a mutable environment")
         changed = {}
         for cache in CACHES:
             directory = self.dir(cache.env)

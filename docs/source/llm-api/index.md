@@ -484,7 +484,9 @@ Each of these caches uses the first directory that applies:
 
 A value that TensorRT-LLM gave a variable in a parent process, in the steps 2
 to 5, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process.
-`TRTLLM_KERNEL_CACHE_MANAGED` lists the values of step 2. A FlashInfer
+`TRTLLM_KERNEL_CACHE_MANAGED` lists the values of step 2.
+`TRTLLM_KERNEL_CACHE_EXPLICIT` lists the values of step 1 that the environment
+overrides of an MPI pool gave. A FlashInfer
 workspace `rank-N` that `trtllm-llmapi-launch` or an MPI pool locked for the
 process stays. An empty value counts as unset. `TRTLLM_CACHE_DIR` still
 supplies the other caches, such as the AutoTuner's, whose results apply only to
