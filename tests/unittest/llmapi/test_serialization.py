@@ -322,5 +322,22 @@ def test_serialization_complex_object_disallowed_class():
         excep) == "Import torch._utils | _rebuild_tensor_v2 is not allowed"
 
 
+def test_serialization_none_approved_imports_does_not_attribute_error() -> None:
+    obj = torch.tensor([1, 2, 3])
+    data = serialization.dumps(obj)
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(data, approved_imports=None)
+
+
+def test_serialization_default_approved_imports_not_shared() -> None:
+    import io
+
+    u1 = serialization.Unpickler(io.BytesIO(b""))
+    u2 = serialization.Unpickler(io.BytesIO(b""))
+    assert u1.approved_imports is not u2.approved_imports
+    u1.approved_imports["torch._utils"] = ["_rebuild_tensor_v2"]
+    assert u2.approved_imports == {}
+
+
 if __name__ == "__main__":
     test_serialization_allowed_class()
