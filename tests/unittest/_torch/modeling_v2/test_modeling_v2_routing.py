@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """What ``modeling_v2_resolve`` actually does, driven by synthetic configs.
 
@@ -2579,6 +2579,8 @@ def test_r1_deterministic_env_keeps_the_builtin_model(
         require_args = _llm_args("require", env_overrides={env_name: "1"})
     else:
         monkeypatch.setenv(env_name, "1")
+        disabled = _llm_args("require", env_overrides={env_name: "0"})
+        assert _qualified(modeling_v2_resolve(baseline, disabled)) == _R1_DEFAULT_TARGET
         config = _model_config(_r1_config(), spec_config=spec_config, **_DEP4)
         assert config.moe_disable_finalize_fusion is True
         auto_args = _llm_args("auto")
