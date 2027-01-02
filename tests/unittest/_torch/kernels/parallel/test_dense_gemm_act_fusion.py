@@ -255,20 +255,29 @@ def _gemm_ref(a, b, a_sf, b_sf, alpha):
     ).float()
 
 
-def _nibble_match(c, ref_fp4):
+def _nibble_match(c, ref_fp4, *, worst_column=False):
     """Fraction of fp4 nibbles within +/-1 (two nibbles per uint8 byte)."""
-    c_u8 = c.view(torch.uint8).flatten().int()
-    r_u8 = ref_fp4.view(torch.uint8).flatten().int()
+    c_u8 = c.view(torch.uint8).int()
+    r_u8 = ref_fp4.view(torch.uint8).reshape_as(c_u8).int()
     lo = ((c_u8 & 0xF) - (r_u8 & 0xF)).abs()
     hi = ((c_u8 >> 4) - (r_u8 >> 4)).abs()
+    if worst_column:
+        # Each nibble position is a separate output column. An overall average
+        # can hide corruption confined to the overlapping accumulator columns.
+        lo_min = (lo <= 1).float().mean(dim=0).amin()
+        hi_min = (hi <= 1).float().mean(dim=0).amin()
+        return torch.minimum(lo_min, hi_min).item()
     return ((lo <= 1).sum().item() + (hi <= 1).sum().item()) / (c_u8.numel() * 2)
 
 
-def _sf_match(c_sf, ref_sf, m, n):
+def _sf_match(c_sf, ref_sf, m, n, *, worst_column=False):
     """Fraction of scale factors within +/-1 on the valid (first m) rows."""
     c_un = unswizzle_sf(c_sf.view(-1), pad_up(m, 128), n)[:m, :].view(torch.uint8)
     r_un = unswizzle_sf(ref_sf.view(-1), pad_up(m, 128), n)[:m, :].view(torch.uint8)
-    return ((c_un.int() - r_un.int()).abs() <= 1).sum().item() / c_un.numel()
+    matches = (c_un.int() - r_un.int()).abs() <= 1
+    if worst_column:
+        return matches.float().mean(dim=0).amin().item()
+    return matches.sum().item() / matches.numel()
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +406,81 @@ def test_dense_gemm_swiglu_fp4out(m: int, k: int, inter: int):
     assert c.shape == (m, inter // 2)
     assert _nibble_match(c, ref_fp4) > 0.95, "fp4-out SwiGLU nibble match < 95%"
     assert _sf_match(c_sf, ref_sf, m, inter) > 0.95, "fp4-out SwiGLU SF match < 95%"
+
+
+def _mma_n256_tactics(runner, inputs):
+    """The runner's valid tactics with a 256-wide MMA N tile, one per tile shape."""
+    tactics = {}
+    for tactic in runner.get_valid_tactics(inputs, profile=None):
+        mma_tiler_mn, _, use_prefetch = tactic
+        if mma_tiler_mn[1] == 256 and not use_prefetch:
+            tactics.setdefault(mma_tiler_mn, tactic)
+    assert tactics, "no valid tactic with a 256-wide MMA N tile"
+    return list(tactics.values())
+
+
+# A 256-wide MMA N tile overlaps the two TMEM accumulator buffers
+# (overlapping_accum): every other tile walks its epilogue subtiles in reverse
+# and releases the accumulator early. The ops' default tactic uses a 128-wide
+# N tile, so these tests force N=256 and use shapes with more tiles than SMs,
+# so that each persistent CTA also runs reversed tiles.
+@skip_pre_blackwell
+@skip_rubin
+@pytest.mark.parametrize("m, k, inter", [(4096, 512, 8192)])
+def test_dense_gemm_swiglu_fp4out_mma_n256(m: int, k: int, inter: int):
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        CuteDSLNVFP4SwigluFP4OutBlackwellRunner,
+    )
+
+    torch.manual_seed(0)
+    a_bf16 = torch.randint(-5, 5, (m, k), dtype=torch.int32, device="cuda").to(torch.bfloat16)
+    a, a_sf, a_gsf = _quantize_nvfp4(a_bf16)
+    b, b_sf, b_il, b_sf_il, b_gsf = _swiglu_weight(inter, k)
+    alpha = (a_gsf * b_gsf).view(1)
+
+    ref = _swiglu_ref(a, b, a_sf, b_sf, alpha).to(torch.bfloat16)
+    norm_const = (1.0 / (ref.abs().max().float() / (FP8_E4M3_MAX * FP4_E2M1_MAX))).view(1)
+    ref_fp4, ref_sf = torch.ops.trtllm.fp4_quantize(ref, norm_const, SF_VEC, False, True)
+
+    runner = CuteDSLNVFP4SwigluFP4OutBlackwellRunner()
+    inputs = [a, b_il, a_sf, b_sf_il, alpha, norm_const]
+    for tactic in _mma_n256_tactics(runner, inputs):
+        c, c_sf = runner.forward(inputs, tactic=tactic)
+        assert c.shape == (m, inter // 2)
+        nibble_match = _nibble_match(c, ref_fp4, worst_column=True)
+        sf_match = _sf_match(c_sf, ref_sf, m, inter, worst_column=True)
+        assert nibble_match > 0.95, f"{tactic}: worst SwiGLU nibble column {nibble_match:.2%}"
+        assert sf_match > 0.95, f"{tactic}: worst SwiGLU SF column {sf_match:.2%}"
+
+
+@skip_pre_blackwell
+@skip_rubin
+@pytest.mark.parametrize("m, k, n", [(4096, 512, 8192)])
+def test_dense_gemm_gelu_fp4out_mma_n256(m: int, k: int, n: int):
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        CuteDSLNVFP4GeluFP4OutBlackwellRunner,
+    )
+
+    torch.manual_seed(0)
+    a_bf16 = torch.randint(-5, 5, (m, k), dtype=torch.int32, device="cuda").to(torch.bfloat16)
+    b_bf16 = torch.randint(-5, 5, (n, k), dtype=torch.int32, device="cuda").to(torch.bfloat16)
+    a, a_sf, a_gsf = _quantize_nvfp4(a_bf16)
+    b, b_sf, b_gsf = _quantize_nvfp4(b_bf16)
+    alpha = (a_gsf * b_gsf).view(1)
+
+    ref = F.gelu(_gemm_ref(a, b, a_sf, b_sf, alpha), approximate="tanh").to(torch.bfloat16)
+    norm_const = (1.0 / (ref.abs().max().float() / (FP8_E4M3_MAX * FP4_E2M1_MAX))).view(1)
+    ref_fp4, ref_sf = torch.ops.trtllm.fp4_quantize(ref, norm_const, SF_VEC, False, True)
+
+    runner = CuteDSLNVFP4GeluFP4OutBlackwellRunner()
+    inputs = [a, b, a_sf, b_sf, alpha, norm_const]
+    for tactic in _mma_n256_tactics(runner, inputs):
+        c, c_sf = runner.forward(inputs, tactic=tactic)
+        assert c.shape == (m, n // 2)
+        nibble_match = _nibble_match(c, ref_fp4, worst_column=True)
+        sf_match = _sf_match(c_sf, ref_sf, m, n, worst_column=True)
+        assert nibble_match > 0.95, f"{tactic}: worst GELU nibble column {nibble_match:.2%}"
+        assert sf_match > 0.95, f"{tactic}: worst GELU SF column {sf_match:.2%}"
 
 
 # ---------------------------------------------------------------------------
