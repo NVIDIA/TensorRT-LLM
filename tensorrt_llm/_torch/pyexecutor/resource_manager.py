@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1900,13 +1900,17 @@ class KVCacheManager(BaseResourceManager):
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            widths = kv_cache_head_widths(mapping, head_dim,
-                                          num_key_value_heads, local_layer_ids)
+            widths = kv_cache_head_widths(mapping,
+                                          head_dim,
+                                          num_key_value_heads,
+                                          local_layer_ids,
+                                          round_up=True)
             mem_per_token = 2 * sum(widths)  # K and V
         # The data type bytes.
         quant_config = model_config.quant_config
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
-        ):
+        if quant_config is not None and (
+                quant_config.quant_mode.has_fp8_kv_cache()
+                or quant_config.quant_mode.has_int8_kv_cache()):
             mem_per_token *= 1
         elif quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
         ):
@@ -1931,8 +1935,8 @@ class KVCacheManager(BaseResourceManager):
             cache_size_per_token = self.kv_factor * sum(
                 self.num_kv_heads_per_layer) * self.head_dim
 
-        if self.dtype not in (DataType.FP8, DataType.HALF, DataType.BF16,
-                              DataType.FLOAT, DataType.NVFP4):
+        if self.dtype not in (DataType.INT8, DataType.FP8, DataType.HALF,
+                              DataType.BF16, DataType.FLOAT, DataType.NVFP4):
             raise ValueError(f'Cannot support {self.dtype} KV cache.')
 
         cache_size_bytes_per_token = get_size_in_bytes(cache_size_per_token,
