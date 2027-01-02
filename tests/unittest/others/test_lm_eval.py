@@ -230,6 +230,50 @@ def test_greedy_default_from_task_yaml():
     assert out.stop == ["</s>"]
 
 
+def test_gpqa_choice_shuffle_uses_current_seed_with_a_warm_cache(tmp_path):
+    """A cache made under one seed must not change the choices for another."""
+    import random
+
+    from datasets import Dataset, load_from_disk
+
+    from tensorrt_llm.evaluate.lm_eval_tasks.gpqa.cot_zeroshot_aa.utils import process_docs
+
+    sample = {
+        "Incorrect Answer 1": "wrong one",
+        "Incorrect Answer 2": "wrong two",
+        "Incorrect Answer 3": "wrong three",
+        "Correct Answer": "right",
+    }
+    rows = [sample] * 8
+    dataset_path = str(tmp_path / "gpqa")
+    Dataset.from_list(rows).save_to_disk(dataset_path)
+    on_disk = load_from_disk(dataset_path)
+
+    state = random.getstate()
+    try:
+        random.seed(123)
+        first = process_docs(on_disk)
+        random.seed(456)
+        seed_state = random.getstate()
+        warm = process_docs(on_disk)
+        after_warm = random.getstate()
+        random.seed(456)
+        cached = process_docs(on_disk)
+        after_cached = random.getstate()
+        random.seed(456)
+        cold = process_docs(Dataset.from_list(rows))
+        after_cold = random.getstate()
+    finally:
+        random.setstate(state)
+
+    assert list(warm["answer"]) == list(cold["answer"])
+    assert list(warm["answer"]) != list(first["answer"])
+    assert warm.cache_files and warm.cache_files != first.cache_files
+    assert cached.cache_files == warm.cache_files
+    assert list(cached["answer"]) == list(warm["answer"])
+    assert after_warm == after_cached == after_cold == seed_state
+
+
 def test_sampling_override_cli_wins_on_temperature_and_top_p():
     """sampling_override=True: CLI sampling params win over yaml.
 
