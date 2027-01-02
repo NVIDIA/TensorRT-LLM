@@ -1447,8 +1447,9 @@ private:
         options.mSkipSoftmaxThresholdScaleFactor = params.mSkipSoftmaxThresholdScaleFactor;
         options.mSkipsSoftmaxWhenPossible = params.mSkipSoftmaxThresholdScaleFactor != 0.0f;
 #ifdef TLLM_RUBIN_FEATURES
-        // hashFromFmhaOptions reads this field to pick the fp16-softmax Sm107a cubins.
+        // hashFromFmhaOptions reads these fields to pick the fp16-softmax and 2:4 activation-sparsity Sm107a cubins.
         options.mEnablesFp16Softmax = params.mFp16Softmax;
+        options.mUsesSpcompress = params.mUsesSpcompress;
 #endif // TLLM_RUBIN_FEATURES
 
         // Paged KV cache

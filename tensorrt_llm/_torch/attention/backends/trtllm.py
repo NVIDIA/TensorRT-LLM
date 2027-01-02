@@ -5163,6 +5163,16 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "SageAttention V smoothing needs the PrimTS FMHA library "
                                 "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
                                 "enabled or does not support this request.")
+                        spcompress_hint = ""
+                        if (self.uses_spcompress and metadata.num_contexts > 0
+                                and part_args.attention_input_type
+                                != AttentionInputType.generation_only):
+                            spcompress_hint = (
+                                " uses_spcompress=True limits the context phase to the "
+                                "2:4 activation-sparsity kernels, which cover fewer "
+                                "configurations than the dense kernels. To check if this "
+                                "option is the cause, retry with uses_spcompress=False."
+                            )
                         if (metadata.num_contexts > 0
                                 and metadata.use_paged_context_fmha
                                 and metadata.kv_cache_manager is not None and
@@ -5190,10 +5200,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "corrupting the prefix. Check that --cuda_architectures "
                                 f"includes SM{get_sm_version()}, use the FLASHINFER "
                                 "attention backend, or disable chunked prefill, KV block "
-                                "reuse and speculative decoding.")
+                                "reuse and speculative decoding." +
+                                spcompress_hint)
                         raise RuntimeError(
                             "No TRT-LLM attention FMHA library supports this request."
-                        )
+                            + spcompress_hint)
                     if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
                         # Conservatively disable reclamation for metadata used by graphs
                         # or backends that can retain staged workspace state.

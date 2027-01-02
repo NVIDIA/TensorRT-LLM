@@ -697,6 +697,33 @@ substantial NumExpr work to opt into parallel evaluation. This setting controls
 only NumExpr and does not replace workload-specific OpenMP tuning. Applications
 that import NumExpr before TRT-LLM must configure it before process startup.
 
+On Rubin (SM107), set `uses_spcompress` to use 2:4 activation sparsity in the
+context phase. For each query, the kernel keeps the two largest of every four
+attention scores along the keys, then applies softmax. This changes the model
+output, so measure accuracy before you deploy it. The option is off by default
+and is independent of the skip-softmax threshold:
+
+```yaml
+sparse_attention_config:
+  algorithm: skip_softmax
+  threshold_scale_factor: 0
+  uses_spcompress: true
+```
+
+Limits of `uses_spcompress`:
+
+- It applies to SM107 only. Other GPUs ignore it and log a warning.
+- It applies to the context phase only, and the context phase must run FP8
+  attention.
+- With KV cache reuse or chunked prefill, models without MLA need an FP8 KV cache,
+  `tokens_per_block=32`, and a head size of 64, 128, 256 or 512. Head size 512 does
+  not support sliding-window attention.
+- Models with MLA need 192-dimension Q and K, and 128-dimension V.
+
+With KV cache reuse or chunked prefill, TensorRT LLM raises an error if no 2:4 kernel
+exists for the configuration. Head size 72 is an exception: it runs a dense kernel,
+and the option has no effect.
+
 Skip Softmax Attention requires the TRTLLM attention backend. Other attention
 backends do not apply it.
 
