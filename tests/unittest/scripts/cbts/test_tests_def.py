@@ -1154,9 +1154,7 @@ def modeling_v2_cohort_real_rule() -> CbtsTestsDefRule:
     repo_root = Path(__file__).resolve().parents[4]
     return CbtsTestsDefRule(
         YAMLIndex.load(repo_root / "tests/integration/test_lists/test-db"),
-        parse_stages(
-            repo_root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
-        ),
+        parse_stages(repo_root / "jenkins/config/test_stage_configs.json", include_post_merge=True),
         repo_root,
     )
 

@@ -1994,7 +1994,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "jenkins/scripts/slurm_env_setup.sh",
         "jenkins/scripts/slurm_install.sh",
         "jenkins/scripts/slurm_run.sh",
-        "jenkins/scripts/test_stage_configs.json",
+        "jenkins/config/test_stage_configs.json",
         "pyproject.toml",
         "requirements.txt",
         "scripts/build_wheel.py",

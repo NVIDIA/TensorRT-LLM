@@ -22,7 +22,7 @@ Modes:
       dynamic_split_counts: {family: shards}}. dynamic_split_counts is optional;
       pass the counts Jenkins applies to L0_Test.groovy so the selected shard
       names match the real stages (omitted: the JSON's static splits).
-      Stages are parsed from jenkins/scripts/test_stage_configs.json; YAMLs from
+      Stages are parsed from jenkins/config/test_stage_configs.json; YAMLs from
       tests/integration/test_lists/test-db/. Decision JSON goes to stdout
       with keys: scope, affected_stages, reasons, test_db_dir_override,
       affected_stage_test_counts, affected_stage_split_counts.
@@ -446,7 +446,7 @@ def _load_dynamic_split_counts(input_json_path: Path) -> dict[str, int]:
     "--stage-config-file",
     default=None,
     help="Override path to the L0 test stage config JSON "
-    "(default: <repo-root>/jenkins/scripts/test_stage_configs.json).",
+    "(default: <repo-root>/jenkins/config/test_stage_configs.json).",
 )
 @click.option(
     "--coverage-db",
@@ -533,7 +533,7 @@ def _run(args: _Args) -> int:
     config_path = (
         Path(args.stage_config_file)
         if args.stage_config_file
-        else repo_root / "jenkins/scripts/test_stage_configs.json"
+        else repo_root / "jenkins/config/test_stage_configs.json"
     )
 
     if not test_db_dir.is_dir():

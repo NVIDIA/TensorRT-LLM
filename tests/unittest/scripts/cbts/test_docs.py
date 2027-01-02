@@ -50,7 +50,7 @@ from cbts.rules.visual_gen import _is_vg_claim
 pytestmark = pytest.mark.cpu_only
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_STAGE_CONFIG = _REPO_ROOT / "jenkins/scripts/test_stage_configs.json"
+_STAGE_CONFIG = _REPO_ROOT / "jenkins/config/test_stage_configs.json"
 _CPU_STAGE_NAMES = {
     name
     for name in parse_stages(_STAGE_CONFIG, include_post_merge=True)
@@ -989,7 +989,7 @@ def test_cbts_changes_require_registered_cpu_scripts_tests(
     tmp_path: Path, scripts_registered: bool
 ) -> None:
     repo = tmp_path / "repo"
-    stage_config = repo / "jenkins/scripts/test_stage_configs.json"
+    stage_config = repo / "jenkins/config/test_stage_configs.json"
     stage_config.parent.mkdir(parents=True)
     shutil.copyfile(_STAGE_CONFIG, stage_config)
     test_db = repo / "tests/integration/test_lists/test-db"
@@ -1045,7 +1045,7 @@ def test_agent_flow_entrypoint_keeps_only_its_explicit_cpu_stage(tmp_path: Path)
 
 
 def test_gpu_test_entrypoint_does_not_add_cpu_stages(tmp_path: Path) -> None:
-    stage_config = tmp_path / "jenkins/scripts/test_stage_configs.json"
+    stage_config = tmp_path / "jenkins/config/test_stage_configs.json"
     stage_config.parent.mkdir(parents=True)
     shutil.copyfile(_STAGE_CONFIG, stage_config)
     test_db = tmp_path / "tests/integration/test_lists/test-db"

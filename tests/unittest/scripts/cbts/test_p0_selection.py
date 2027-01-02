@@ -99,7 +99,7 @@ def test_formatting_bypasses_source_rules_without_adding_cpu_tests(
             "--test-db",
             str(REPO_ROOT / "tests/integration/test_lists/test-db"),
             "--stage-config-file",
-            str(REPO_ROOT / "jenkins/scripts/test_stage_configs.json"),
+            str(REPO_ROOT / "jenkins/config/test_stage_configs.json"),
         ],
     )
     assert result.exit_code == 0, result.output
@@ -488,7 +488,7 @@ def test_h3_v2_quality_changes_select_only_importing_l0_tests(changed, expected)
 def _visualgen_selection(changed):
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
     stages = parse_stages(
-        REPO_ROOT / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        REPO_ROOT / "jenkins/config/test_stage_configs.json", include_post_merge=True
     )
     rule = VisualGenRule(index, stages, REPO_ROOT)
     result = rule.apply(PRInputs([changed], {}))
@@ -639,7 +639,7 @@ def test_shared_llm_provider_adds_vg_tests_and_remains_in_coverage_residual(
     path = f"tensorrt_llm/_torch/{path}"
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
     stages = parse_stages(
-        REPO_ROOT / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+        REPO_ROOT / "jenkins/config/test_stage_configs.json", include_post_merge=True
     )
     selector = Selector(stages)
     pr = PRInputs([path], {})
@@ -795,7 +795,7 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
     from cbts.blocks import _kept_entries_for_stage, compute_stage_split_counts, load_durations
 
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
+    stages = parse_stages(REPO_ROOT / "jenkins/config/test_stage_configs.json")
     durations = load_durations(REPO_ROOT / "tests/integration/defs/.test_durations")
     block_by_key = {(b.yaml_stem, b.block_index): b for b in index.blocks}
 

@@ -33,7 +33,7 @@ pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, 'scripts')
-STAGE_CONFIG_JSON = os.path.join(REPO_ROOT, 'jenkins', 'scripts',
+STAGE_CONFIG_JSON = os.path.join(REPO_ROOT, 'jenkins', 'config',
                                  'test_stage_configs.json')
 GROOVY = os.path.join(REPO_ROOT, 'jenkins', 'L0_Test.groovy')
 DB_DIR = os.path.join(REPO_ROOT, 'tests', 'integration', 'test_lists',
@@ -41,7 +41,7 @@ DB_DIR = os.path.join(REPO_ROOT, 'tests', 'integration', 'test_lists',
 
 # Matches the literal "Stage-Name": ["platform", "yaml_file", ...] entries
 # that test_to_stage_mapping.py used to regex-scan out of L0_Test.groovy
-# directly, before jenkins/scripts/test_stage_configs.json became the single
+# directly, before jenkins/config/test_stage_configs.json became the single
 # source of truth. Any stage still defined this way in Groovy bypasses the
 # JSON file, so scripts/test_to_stage_mapping.py -- and this test -- would
 # never see it.
@@ -183,7 +183,7 @@ def sample_stages(stage_query: StageQuery) -> list[str]:
     if not all_stages:
         raise RuntimeError(
             "No stages found in stage mapping. This indicates a configuration "
-            "issue - either jenkins/scripts/test_stage_configs.json is not "
+            "issue - either jenkins/config/test_stage_configs.json is not "
             "being parsed correctly, or it's missing/empty. Please check "
             "that the file exists and contains stage definitions in the "
             "expected format.")
@@ -258,7 +258,7 @@ def test_groovy_literal_stage_maps_are_registered(stage_query):
 
     jenkins/L0_Test.groovy still has a handful of ``"Stage": ["platform",
     "yaml_file", ...]`` maps (e.g. multiNodesSBSAConfigs) that predate the
-    move to jenkins/scripts/test_stage_configs.json. Those are only safe to
+    move to jenkins/config/test_stage_configs.json. Those are only safe to
     keep as literals because every stage they define is *also* generated
     from the JSON file. If a future edit adds a new literal stage entry
     without registering it in the JSON, scripts/test_to_stage_mapping.py
@@ -280,7 +280,7 @@ def test_groovy_literal_stage_maps_are_registered(stage_query):
 
     assert not unregistered, (
         'Found stage(s) defined literally in jenkins/L0_Test.groovy that are '
-        'missing (or mismatched) from jenkins/scripts/test_stage_configs.json:'
+        'missing (or mismatched) from jenkins/config/test_stage_configs.json:'
         '\n' + '\n'.join(unregistered))
 
 
@@ -304,8 +304,8 @@ def test_known_stage_without_tests_is_reported(tmp_path):
     """A known stage that runs no tests stays visible alongside other stages."""
     # No live stage is currently empty, so build a minimal repo whose
     # ``empty`` stage maps to a YAML holding only post_merge tests.
-    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
-    (tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json').write_text(
+    (tmp_path / 'jenkins' / 'config').mkdir(parents=True)
+    (tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json').write_text(
         json.dumps({
             'configs': [
                 {
@@ -348,8 +348,8 @@ def test_known_stage_without_tests_is_reported(tmp_path):
 
 def test_dynamic_split_sizing_from_durations(tmp_path):
     """Splits are sized from .test_durations using per-family block matching."""
-    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
-    (tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json').write_text(
+    (tmp_path / 'jenkins' / 'config').mkdir(parents=True)
+    (tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json').write_text(
         json.dumps({
             'configs': [
                 {
@@ -419,7 +419,7 @@ def test_dynamic_split_sizing_from_durations(tmp_path):
         }))
 
     query = StageQuery(
-        str(tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'),
+        str(tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json'),
         str(db_dir), str(durations_path))
     solo_shards = sorted(s for s in query.stage_to_yaml
                          if s.startswith('Solo-PyTorch-'))
@@ -444,8 +444,8 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
     stripped before matching: .test_durations is keyed by the bare pytest
     node id, while block.tests carries the raw YAML entry verbatim.
     """
-    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
-    (tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json').write_text(
+    (tmp_path / 'jenkins' / 'config').mkdir(parents=True)
+    (tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json').write_text(
         json.dumps({
             'configs': [{
                 'name': 'Directive-PyTorch',
@@ -480,7 +480,7 @@ def test_dynamic_split_sizing_normalizes_directive_suffixes(tmp_path):
         }))
 
     query = StageQuery(
-        str(tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'),
+        str(tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json'),
         str(db_dir), str(durations_path))
     shards = sorted(s for s in query.stage_to_yaml
                     if s.startswith('Directive-PyTorch-'))
@@ -500,8 +500,8 @@ def _dynamic_shards(tmp_path: Path,
                     max_splits=None,
                     stage_durations=None) -> list:
     """Shard names StageQuery sizes for one single-family stage."""
-    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
-    config = tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'
+    (tmp_path / 'jenkins' / 'config').mkdir(parents=True)
+    config = tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json'
     config.write_text(
         json.dumps({
             'configs': [{
@@ -660,8 +660,8 @@ def test_dynamic_split_sizing_matches_blocks_on_cpu_arch(tmp_path):
     shards (cbts.blocks.stage_mako). Without it the `cpu: x86_64` block below
     also counts toward the SBSA family, which then gets an extra shard.
     """
-    (tmp_path / 'jenkins' / 'scripts').mkdir(parents=True)
-    config = tmp_path / 'jenkins' / 'scripts' / 'test_stage_configs.json'
+    (tmp_path / 'jenkins' / 'config').mkdir(parents=True)
+    config = tmp_path / 'jenkins' / 'config' / 'test_stage_configs.json'
     config.write_text(
         json.dumps({
             'configs': [{

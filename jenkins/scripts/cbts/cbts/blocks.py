@@ -13,7 +13,7 @@
 # limitations under the License.
 """YAML test-db loading and block/stage matching for CBTS.
 
-- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as expanded from jenkins/scripts/test_stage_configs.json.
+- `Stage` carries stage metadata (yaml_stem, cpu_arch, mako) as expanded from jenkins/config/test_stage_configs.json.
 - `Block` is a condition-block within a test-db YAML.
 - `YAMLIndex` loads all test-db YAMLs and provides a test_id -> blocks lookup.
 - `block_matches_stage` implements the trt-test-db matching semantics:
@@ -422,7 +422,7 @@ def _range_in(val_str: str | None, gte, lte) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Stage config parsing from jenkins/scripts/test_stage_configs.json
+# Stage config parsing from jenkins/config/test_stage_configs.json
 # ---------------------------------------------------------------------------
 
 # The `cpu` value trt-test-db renders a stage's list with, per cpu_arch bucket: renderTestDB
@@ -545,7 +545,7 @@ def parse_stages(
     include_post_merge: bool = False,
     split_counts: Mapping[str, int] | None = None,
 ) -> dict[str, Stage]:
-    """Expand `jenkins/scripts/test_stage_configs.json` into {stage_name -> Stage}.
+    """Expand `jenkins/config/test_stage_configs.json` into {stage_name -> Stage}.
 
     Mirrors `buildStageConfigsFromSpecs` in jenkins/L0_Test.groovy: each
     family spec yields shards `<name>-1 .. <name>-<splits>`. `splits` is the
