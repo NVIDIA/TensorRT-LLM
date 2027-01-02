@@ -815,7 +815,7 @@ __device__ __forceinline__ void umma_mx(
 
 __device__ __forceinline__ float pow2_from_ue8m0(uint32_t e)
 {
-    return __uint_as_float(e == 0 ? 0x00400000u : (e << 23));
+    return __uint_as_float(e == 0 ? 0x00400000u : ((e == 255u) ? 0x7FC00000u : (e << 23)));
 }
 
 // Unscaled E4M3 x E4M3 MMA, FP32 accumulator: M = 128, N = 8, K = 32, a fresh accumulator.

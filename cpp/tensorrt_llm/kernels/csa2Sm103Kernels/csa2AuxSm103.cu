@@ -722,7 +722,8 @@ __launch_bounds__(256) __global__
                          : "l"(rBase + firstCh + 16));
             int32_t const sb = __ldg(rBase + 512 + slane);
             int32_t const expEff = sb - 127 + qexp;
-            float const fac = __uint_as_float(sb == 0 ? 0x00400000U : (static_cast<uint32_t>(sb & 255) << 23));
+            float const fac = __uint_as_float(
+                sb == 0 ? 0x00400000U : (sb == 255 ? 0x7FC00000U : (static_cast<uint32_t>(sb & 255) << 23)));
             bool const fast = qpow2 && sb >= 10 && sb <= 245 && expEff >= -24 && expEff <= 15;
             uint32_t const sc2 = fast ? f16x2Splat(fac * quant) : 0U;
             if (qpow2 && expEff == 0)

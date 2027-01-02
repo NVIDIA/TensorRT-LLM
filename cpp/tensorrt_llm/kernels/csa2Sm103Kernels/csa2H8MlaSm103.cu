@@ -259,7 +259,7 @@ __device__ __forceinline__ void decodeRowsBatched(H8SparseDecodeParams const& p,
                     float s;
                     if constexpr (kIsSwa)
                     {
-                        s = __uint_as_float((sc[b] == 0U) ? 0x00400000U : (sc[b] << 23));
+                        s = __uint_as_float((sc[b] == 0U) ? 0x00400000U : ((sc[b] == 255U) ? 0x7FC00000U : (sc[b] << 23)));
 #pragma unroll
                         for (int w = 0; w < 4; ++w)
                         {
