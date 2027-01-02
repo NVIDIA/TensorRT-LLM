@@ -26,3 +26,11 @@ class PreroutedFC2Output(UnfinalizedRoutedOutput):
     """The row map and weights precede FC1. Only ``gemm2_permuted`` depends on FC2."""
 
     __slots__ = ()
+
+
+class PublishedRoutedOutput(UnfinalizedRoutedOutput):
+    """Routed experts that already did the top-k sum and multicast this rank's latent fragment into the
+    one-kernel tail's region (``moe_tail_wave``): the tail then reads neither the rows nor waits for the
+    experts. ``gemm2_permuted`` is the experts' output buffer, kept for the reference path."""
+
+    __slots__ = ()
