@@ -1112,6 +1112,121 @@ std::optional<BlockKey> KvCacheManager::probeFirstNewBlockKey(
     return Block::makeKey(previousKey, inputTokens.begin() + begin, static_cast<size_t>(blockSize), knownNoDigest);
 }
 
+namespace
+{
+template <typename Visitor>
+void forEachRequiredPrefixPage(LifeCycleRegistry const& lcs, LifeCycleId numLc, int tokensPerBlock,
+    BlockRadixTree::ReuseMatch const& match, Visitor&& visitor)
+{
+    BlockOrdinal const numBlocks = match.blocks.size();
+    for (LifeCycleId lc{0}; lc < numLc; ++lc)
+    {
+        LifeCycle const& lifeCycle = lcs.getLifeCycle(lc);
+        auto const policy = reusePolicy(lifeCycle);
+        if (policy == ReusePolicy::PRIVATE || policy == ReusePolicy::OPTIONAL)
+        {
+            continue;
+        }
+        if (lcs.isSsm(lc))
+        {
+            // Prefetch reads only the matched endpoint SSM checkpoint, never intermediate snapshots.
+            if (!visitor(lc, match.blocks.back()->getPage(lc)))
+            {
+                return;
+            }
+            continue;
+        }
+        auto const stale = getStaleRange(lifeCycle, match.numTokens, tokensPerBlock);
+        // SINK_REQUIRED_ONLY loads sink blocks [0, stale.beg); REQUIRED loads sink and active window.
+        BlockOrdinal const sinkEnd = std::min(stale.beg, numBlocks);
+        for (BlockOrdinal ord{0}; ord < sinkEnd; ++ord)
+        {
+            if (!visitor(lc, match.blocks[ord]->getPage(lc)))
+            {
+                return;
+            }
+        }
+        if (policy == ReusePolicy::SINK_REQUIRED_ONLY)
+        {
+            continue;
+        }
+        for (BlockOrdinal ord = std::max(stale.end, sinkEnd); ord < numBlocks; ++ord)
+        {
+            if (!visitor(lc, match.blocks[ord]->getPage(lc)))
+            {
+                return;
+            }
+        }
+    }
+}
+} // namespace
+
+bool KvCacheManager::diskOnboardFitsHostFloor(
+    ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest, float floorFraction)
+{
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(std::isfinite(floorFraction) && floorFraction >= 0.0F && floorFraction <= 1.0F,
+        "diskOnboardFitsHostFloor: floorFraction must be finite and in [0, 1], got %f", floorFraction);
+    auto const apiLock = lockExclusive();
+    CacheLevel hostLevel{0};
+    bool hasHostLevel = false;
+    bool hasDiskLevel = false;
+    for (CacheLevel level{0}; level < mStorage->numCacheLevels(); ++level)
+    {
+        CacheTier const tier = mStorage->cacheTier(level);
+        if (!hasHostLevel && tier == CacheTier::HOST_MEM)
+        {
+            hostLevel = level;
+            hasHostLevel = true;
+        }
+        else if (tier == CacheTier::DISK)
+        {
+            hasDiskLevel = true;
+        }
+    }
+    if (!hasHostLevel || !hasDiskLevel)
+    {
+        return true;
+    }
+    mStorage->reapDiskIo();
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    if (match.blocks.empty())
+    {
+        return true;
+    }
+
+    TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(mStorage->numPoolGroups(hostLevel), SlotCount{0});
+    forEachRequiredPrefixPage(lifeCycles(), mStorage->numLifeCycles(), tokensPerBlock(), match,
+        [&](LifeCycleId lc, CommittedPage const* page)
+        {
+            if (page != nullptr && page->cacheLevel > hostLevel)
+            {
+                auto const dstPgIdx = mStorage->getPoolGroupIndex(hostLevel, lc);
+                ++numSlotsToMigrate.at(dstPgIdx);
+            }
+            return true;
+        });
+
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numSlotsToMigrate.size(); ++pgIdx)
+    {
+        if (numSlotsToMigrate[pgIdx] <= 0)
+        {
+            continue;
+        }
+        auto const stats = mStorage->getStatistics(hostLevel, pgIdx);
+        int64_t const need = static_cast<int64_t>(slotCountToSizeT(numSlotsToMigrate[pgIdx]));
+        int64_t const total = static_cast<int64_t>(slotCountToSizeT(stats.total));
+        int64_t const freeSlots = static_cast<int64_t>(slotCountToSizeT(stats.free));
+        int64_t const floorSlots
+            = static_cast<int64_t>(std::ceil(static_cast<double>(total) * static_cast<double>(floorFraction)));
+        if (freeSlots < need + floorSlots)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---- Memory pool queries --------------------------------------------------
 
 MemAddress KvCacheManager::getMemPoolBaseAddress(
@@ -1612,6 +1727,14 @@ TypedVec<PoolGroupIndex, StorageStatistics> KvCacheManager::getStorageStatistics
         result.push_back(mStorage->getStatistics(cacheLevel, poolGroup));
     }
     return result;
+}
+
+HostHeadroomSnapshot KvCacheManager::hostHeadroomSnapshot()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->reapDiskIo();
+    return mStorage->hostHeadroomSnapshot();
 }
 
 TypedVec<LifeCycleId, PoolGroupIndex> KvCacheManager::getLifeCyclePoolGroupIndices(CacheLevel cacheLevel) const

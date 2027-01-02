@@ -4935,6 +4935,63 @@ float StorageManager::getOverallUtilization(CacheLevel level) const
     return num / den;
 }
 
+HostHeadroomSnapshot StorageManager::hostHeadroomSnapshot() const
+{
+    HostHeadroomSnapshot snapshot{};
+    auto const slotBytes = [this](CacheLevel level, PoolGroupIndex pgIdx) -> int64_t
+    {
+        auto const& sizes = slotSize(level, pgIdx);
+        return static_cast<int64_t>(std::accumulate(sizes.begin(), sizes.end(), size_t{0}));
+    };
+
+    bool hasHostLevel = false;
+    bool hasNonEmptyGroup = false;
+    float minGroupFreeFraction = 1.0F;
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) != CacheTier::HOST_MEM)
+        {
+            continue;
+        }
+        hasHostLevel = true;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(level); ++pgIdx)
+        {
+            auto const stats = getStatistics(level, pgIdx);
+            int64_t const bytesPerSlot
+                = static_cast<int64_t>(std::accumulate(stats.slotSizes.begin(), stats.slotSizes.end(), size_t{0}));
+            snapshot.totalBytes += static_cast<int64_t>(slotCountToSizeT(stats.total)) * bytesPerSlot;
+            snapshot.immediateFreeBytes += static_cast<int64_t>(slotCountToSizeT(stats.free)) * bytesPerSlot;
+            if (stats.total > 0)
+            {
+                float const groupFreeFraction = static_cast<float>(stats.free) / static_cast<float>(stats.total);
+                minGroupFreeFraction
+                    = hasNonEmptyGroup ? std::min(minGroupFreeFraction, groupFreeFraction) : groupFreeFraction;
+                hasNonEmptyGroup = true;
+            }
+        }
+    }
+    if (!hasHostLevel)
+    {
+        return HostHeadroomSnapshot{};
+    }
+    snapshot.minGroupFreeFraction = hasNonEmptyGroup ? minGroupFreeFraction : 0.0F;
+    if (!mHasDiskLevel)
+    {
+        return snapshot;
+    }
+
+    for (auto const& release : mDeferredReleases)
+    {
+        if (release.level >= kHotLevel && release.level < numCacheLevels()
+            && cacheTier(release.level) == CacheTier::HOST_MEM)
+        {
+            snapshot.deferredReleaseBytes += slotBytes(release.level, release.poolGroup);
+        }
+    }
+
+    return snapshot;
+}
+
 // ---------------------------------------------------------------------------
 // expandPoolGroup
 // ---------------------------------------------------------------------------

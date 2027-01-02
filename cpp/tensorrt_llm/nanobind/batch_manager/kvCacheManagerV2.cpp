@@ -1556,6 +1556,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("available", &kv::StorageStatistics::available)
         .def_prop_ro("unavailable", &kv::StorageStatistics::unavailable);
 
+    nb::class_<kv::HostHeadroomSnapshot>(m, "HostHeadroomSnapshot")
+        .def_ro("total_bytes", &kv::HostHeadroomSnapshot::totalBytes)
+        .def_ro("immediate_free_bytes", &kv::HostHeadroomSnapshot::immediateFreeBytes)
+        .def_ro("deferred_release_bytes", &kv::HostHeadroomSnapshot::deferredReleaseBytes)
+        .def_ro("min_group_free_fraction", &kv::HostHeadroomSnapshot::minGroupFreeFraction);
+
     nb::class_<kv::PoolGroupPeakBlockStats>(m, "PoolGroupPeakBlockStats")
         .def(
             "__init__",
@@ -4174,6 +4180,30 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     self, [&] { return self.getStorageStatistics(kv::CacheLevel{cacheLevel}).raw(); });
             },
             nb::arg("cache_level") = kv::kHotLevel.value())
+        .def("host_headroom_snapshot",
+            [](kv::KvCacheManager& self)
+            { return callWithGilFastPath(self, [&] { return self.hostHeadroomSnapshot(); }); })
+        .def(
+            "disk_onboard_fits_host_floor",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                float floorFraction) -> bool
+            {
+                kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
+                if (inputTokens.is_none())
+                {
+                    nb::gil_scoped_release release;
+                    return self->diskOnboardFitsHostFloor(
+                        std::move(reuseScope), kv::TokenSpan{}, /*knownNoDigest=*/true, floorFraction);
+                }
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->diskOnboardFitsHostFloor(
+                            std::move(reuseScope), view, knownNoDigest, floorFraction);
+                    });
+            },
+            nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none(), nb::arg("floor_fraction") = 0.0F)
         .def("set_gil_fast_path", &kv::KvCacheManager::setGilFastPath, nb::arg("enabled"),
             "Run short calls with the GIL held when the API lock is free (off by default).")
         .def_prop_ro("gil_fast_path", &kv::KvCacheManager::gilFastPath)

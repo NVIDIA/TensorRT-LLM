@@ -22,6 +22,7 @@
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storageManager.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/hostMem.h"
 #include "tensorrt_llm/common/tllmException.h"
@@ -36,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -2219,6 +2221,222 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
         EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
     }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    auto streamGuard = FuncGuard([&]() noexcept { cudaStreamDestroy(stream); });
+
+    // Without a host tier, the snapshot reports zeros and diskOnboardFitsHostFloor admits.
+    {
+        auto gpuOnly = std::make_shared<KvCacheManager>(makeConfig());
+        auto const emptySnap = gpuOnly->hostHeadroomSnapshot();
+        EXPECT_EQ(emptySnap.totalBytes, 0);
+        EXPECT_EQ(emptySnap.immediateFreeBytes, 0);
+        EXPECT_EQ(emptySnap.deferredReleaseBytes, 0);
+        EXPECT_EQ(emptySnap.minGroupFreeFraction, 0.0F);
+        EXPECT_TRUE(gpuOnly->diskOnboardFitsHostFloor({}, {}, /*knownNoDigest=*/false, 1.0F));
+        gpuOnly->shutdown();
+    }
+
+    constexpr CacheLevel kHostLevel{1};
+    auto config = makeConfig();
+    config.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
+    config.cacheTiers.emplace_back(HostCacheTierConfig{size_t{4} << 20});
+    DiskCacheTierConfig disk{size_t{8} << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.hostReserveFraction = 0.5F;
+    disk.unfencedDiskIo = true;
+    config.cacheTiers.emplace_back(std::move(disk));
+    std::get<AttentionLayerConfig>(config.layers.front()).buffers.front().size = size_t{64} << 10;
+    auto swaLayer = std::get<AttentionLayerConfig>(config.layers.front());
+    swaLayer.layerId = 1;
+    swaLayer.slidingWindowSize = 4;
+    swaLayer.buffers.front().size = size_t{128} << 10;
+    config.layers.emplace_back(std::move(swaLayer));
+    config.initialPoolRatio = std::vector<float>{0.75F, 0.25F};
+
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto shutdownGuard = FuncGuard(
+        [&]()
+        {
+            setDiskIoPausedForTesting(false);
+            manager->shutdown();
+        });
+    auto& storage = manager->storage();
+    ASSERT_EQ(storage.numPoolGroups(kHostLevel), PoolGroupIndex{2});
+
+    auto slotBytes = [&](CacheLevel level, PoolGroupIndex pg) -> int64_t
+    {
+        auto const& sizes = storage.slotSize(level, pg);
+        return static_cast<int64_t>(std::accumulate(sizes.begin(), sizes.end(), size_t{0}));
+    };
+
+    SlotCount const hotTotal1 = storage.getStatistics(kHotLevel, PoolGroupIndex{1}).total;
+    SlotCount const hostTotal0 = storage.getStatistics(kHostLevel, PoolGroupIndex{0}).total;
+    SlotCount const hostTotal1 = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).total;
+    int64_t const hostSlotBytes0 = slotBytes(kHostLevel, PoolGroupIndex{0});
+    int64_t const hostSlotBytes1 = slotBytes(kHostLevel, PoolGroupIndex{1});
+
+    auto const emptyHostSnap = manager->hostHeadroomSnapshot();
+    int64_t const expectedTotalBytes = static_cast<int64_t>(slotCountToSizeT(hostTotal0)) * hostSlotBytes0
+        + static_cast<int64_t>(slotCountToSizeT(hostTotal1)) * hostSlotBytes1;
+    EXPECT_EQ(emptyHostSnap.totalBytes, expectedTotalBytes);
+    EXPECT_EQ(emptyHostSnap.immediateFreeBytes, expectedTotalBytes);
+    EXPECT_EQ(emptyHostSnap.deferredReleaseBytes, 0);
+    EXPECT_FLOAT_EQ(emptyHostSnap.minGroupFreeFraction, 1.0F);
+
+    auto pressureAllGroups = [&](CacheLevel level)
+    {
+        auto const apiLock = manager->lockExclusive();
+        auto const numGroups = storage.numPoolGroups(level);
+        TypedVec<PoolGroupIndex, SlotCount> goals(numGroups, SlotCount{0});
+        for (PoolGroupIndex pg{0}; pg < numGroups; ++pg)
+        {
+            goals[pg] = storage.getStatistics(level, pg).total;
+        }
+        storage.prepareFreeSlots(level, goals);
+    };
+
+    // Fill the smaller host pool group past the 0.5 reserve while keeping the larger pool group mostly free.
+    SlotCount const targetBlocks = std::max<SlotCount>(SlotCount{4}, hostTotal1 * 3 / 4);
+    SlotCount const batchCap = std::max<SlotCount>(SlotCount{1}, hotTotal1 / 2);
+    int nextCacheId = 1;
+    std::vector<TokenIdExt> firstTokens;
+    for (SlotCount committed = 0; committed < targetBlocks;)
+    {
+        SlotCount const batchCount = std::min<SlotCount>(batchCap, targetBlocks - committed);
+        for (SlotCount i = 0; i < batchCount; ++i)
+        {
+            int const baseToken = static_cast<int>((committed + i) * 4) + 1000;
+            std::vector<TokenIdExt> tokens;
+            tokens.reserve(4);
+            for (int t = 0; t < 4; ++t)
+            {
+                tokens.emplace_back(TokenId{baseToken + t});
+            }
+            if (firstTokens.empty())
+            {
+                firstTokens = tokens;
+            }
+            auto src = manager->createKvCache({}, {}, nextCacheId++);
+            ASSERT_TRUE(src->resume(reinterpret_cast<CUstream>(stream)));
+            ASSERT_TRUE(src->resize(4));
+            src->commit(TokenSpan{tokens.data(), static_cast<int>(tokens.size())});
+            src->close();
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        pressureAllGroups(kHotLevel);
+        committed += batchCount;
+    }
+
+    auto const bottleneckSnap = manager->hostHeadroomSnapshot();
+    SlotCount const free0 = storage.getStatistics(kHostLevel, PoolGroupIndex{0}).free;
+    SlotCount const free1 = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).free;
+    float const expectedMinFrac = std::min(static_cast<float>(free0) / static_cast<float>(hostTotal0),
+        static_cast<float>(free1) / static_cast<float>(hostTotal1));
+    float const weightedFreeFrac
+        = static_cast<float>(bottleneckSnap.immediateFreeBytes) / static_cast<float>(bottleneckSnap.totalBytes);
+    EXPECT_NEAR(bottleneckSnap.minGroupFreeFraction, expectedMinFrac, 1e-5F);
+    EXPECT_LT(bottleneckSnap.minGroupFreeFraction, weightedFreeFrac);
+    EXPECT_EQ(bottleneckSnap.deferredReleaseBytes, 0);
+
+    // Pause async disk workers so host-reserve writes remain deferred and must not count as immediately free.
+    setDiskIoPausedForTesting(true);
+    size_t const moved = manager->maintainHostReserve();
+    EXPECT_GT(moved, 0U);
+
+    auto const pendingSnap = manager->hostHeadroomSnapshot();
+    EXPECT_EQ(pendingSnap.immediateFreeBytes, bottleneckSnap.immediateFreeBytes);
+    EXPECT_GT(pendingSnap.deferredReleaseBytes, 0);
+    EXPECT_NEAR(pendingSnap.minGroupFreeFraction, bottleneckSnap.minGroupFreeFraction, 1e-5F);
+
+    auto const firstSpan = TokenSpan{firstTokens.data(), static_cast<int>(firstTokens.size())};
+    SlotCount const free1BeforeReap = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).free;
+    float const reapFloor
+        = free1BeforeReap > 0 ? (static_cast<float>(free1BeforeReap) - 0.5F) / static_cast<float>(hostTotal1) : 0.0F;
+    EXPECT_FALSE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, reapFloor));
+
+    // Unpause and wait for disk I/O without reaping: hostHeadroomSnapshot() must reap completed writes itself.
+    setDiskIoPausedForTesting(false);
+    waitForDiskIo();
+    auto const settledSnap = manager->hostHeadroomSnapshot();
+    EXPECT_EQ(settledSnap.deferredReleaseBytes, 0);
+    EXPECT_EQ(settledSnap.immediateFreeBytes, pendingSnap.immediateFreeBytes + pendingSnap.deferredReleaseBytes);
+    EXPECT_GT(settledSnap.minGroupFreeFraction, pendingSnap.minGroupFreeFraction);
+
+    // Per-group floor check must refuse when touched group 1 drops below the floor, even if the summed
+    // host free bytes across both pool groups would still admit the onboard.
+    SlotCount const free1Settled = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).free;
+    ASSERT_GT(free1Settled, SlotCount{0});
+    float const perGroupRejectFloor = (static_cast<float>(free1Settled) - 0.5F) / static_cast<float>(hostTotal1);
+    EXPECT_GE(settledSnap.minGroupFreeFraction, perGroupRejectFloor);
+    EXPECT_GE(settledSnap.immediateFreeBytes - hostSlotBytes1,
+        static_cast<int64_t>(static_cast<double>(settledSnap.totalBytes) * static_cast<double>(perGroupRejectFloor)));
+    EXPECT_FALSE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, perGroupRejectFloor));
+    if (free1Settled >= SlotCount{2})
+    {
+        float const perGroupAdmitFloor = (static_cast<float>(free1Settled) - 1.5F) / static_cast<float>(hostTotal1);
+        EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, perGroupAdmitFloor));
+    }
+
+    // Push group 1 below the 0.5 reserve again and verify diskOnboardFitsHostFloor() reaps completed writes itself.
+    {
+        std::vector<TokenIdExt> extraTokens;
+        extraTokens.reserve(4);
+        for (int t = 0; t < 4; ++t)
+        {
+            extraTokens.emplace_back(TokenId{800000 + t});
+        }
+        auto extra = manager->createKvCache({}, {}, nextCacheId++);
+        ASSERT_TRUE(extra->resume(reinterpret_cast<CUstream>(stream)));
+        ASSERT_TRUE(extra->resize(4));
+        extra->commit(TokenSpan{extraTokens.data(), static_cast<int>(extraTokens.size())});
+        extra->close();
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        pressureAllGroups(kHotLevel);
+    }
+    setDiskIoPausedForTesting(true);
+    EXPECT_GT(manager->maintainHostReserve(), 0U);
+    SlotCount const free1BeforeReap2 = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).free;
+    float const reapFloor2
+        = free1BeforeReap2 > 0 ? (static_cast<float>(free1BeforeReap2) - 0.5F) / static_cast<float>(hostTotal1) : 0.0F;
+    EXPECT_FALSE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, reapFloor2));
+    setDiskIoPausedForTesting(false);
+    waitForDiskIo();
+    EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, reapFloor2));
+
+    // Evict all host pages to disk and verify floor=1.0 refuses any positive need while an unmatched suffix
+    // does not add slot demand.
+    pressureAllGroups(kHostLevel);
+    {
+        auto const apiLock = manager->lockExclusive();
+        storage.flushDiskIo();
+    }
+    EXPECT_FALSE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, 1.0F));
+    EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, 0.0F));
+
+    std::vector<TokenIdExt> longPrompt = firstTokens;
+    for (int t = 0; t < 64; ++t)
+    {
+        longPrompt.emplace_back(TokenId{900000 + t});
+    }
+    auto const longSpan = TokenSpan{longPrompt.data(), static_cast<int>(longPrompt.size())};
+    float const oneSlotFloor = std::min((static_cast<float>(hostTotal0) - 1.5F) / static_cast<float>(hostTotal0),
+        (static_cast<float>(hostTotal1) - 1.5F) / static_cast<float>(hostTotal1));
+    EXPECT_FALSE(manager->diskOnboardFitsHostFloor({}, longSpan, /*knownNoDigest=*/false, 1.0F));
+    EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, longSpan, /*knownNoDigest=*/false, oneSlotFloor));
+
+    // Prefetch the prefix back to host: disk onboard need drops to 0, so even floor=1.0 admits.
+    auto reader = manager->createKvCache({}, firstSpan, nextCacheId++);
+    ASSERT_TRUE(reader->prefetch(kHostLevel));
+    EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskIoStatus::kOk);
+    reader->close();
+    EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, firstSpan, /*knownNoDigest=*/false, 1.0F));
+    EXPECT_TRUE(manager->diskOnboardFitsHostFloor({}, longSpan, /*knownNoDigest=*/false, 1.0F));
 }
 
 } // namespace

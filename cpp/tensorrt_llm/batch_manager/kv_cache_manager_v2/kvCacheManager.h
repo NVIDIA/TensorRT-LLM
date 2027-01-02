@@ -240,6 +240,11 @@ public:
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
+    // Reap completed async disk writes and report whether onboarding the matched prefix leaves
+    // each touched host pool group at or above floorFraction free slots.
+    [[nodiscard]] bool diskOnboardFitsHostFloor(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false, float floorFraction = 0.0F);
+
     // ---- Memory pool queries -----------------------------------------------
 
     // Base address of the memory pool. When indexMode is PER_LAYER, returns pool group base
@@ -425,6 +430,8 @@ public:
 
     // Independent per-pool values sampled together under the shared API lock.
     TypedVec<PoolGroupIndex, StorageStatistics> getStorageStatistics(CacheLevel cacheLevel = kHotLevel) const;
+    //! Reap completed async disk writes and return a snapshot of host-tier capacity and immediate free headroom.
+    [[nodiscard]] HostHeadroomSnapshot hostHeadroomSnapshot();
     // Pool-group numbering is level-specific; cold grouping can differ from the hot layout.
     TypedVec<LifeCycleId, PoolGroupIndex> getLifeCyclePoolGroupIndices(CacheLevel cacheLevel = kHotLevel) const;
 

@@ -42,7 +42,7 @@ import signal
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable, List, Optional, Sequence
+from typing import Any, Iterable, List, Literal, Optional, Sequence, Union
 
 import torch
 import yaml
@@ -107,6 +107,7 @@ class KvCacheConfigV2:
     disk_keep_copy_after_restore: bool = False
     disk_write_through: bool = False
     disk_protected_copy_fraction: float = 1.0
+    disk_host_reserve_fraction: Union[float, Literal["auto"]] = 0.0
     onboard_blocks: bool = True
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None

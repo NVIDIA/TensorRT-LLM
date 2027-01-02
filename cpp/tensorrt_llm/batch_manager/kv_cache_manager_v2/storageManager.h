@@ -150,6 +150,17 @@ struct StorageStatistics
 };
 
 // ---------------------------------------------------------------------------
+// HostHeadroomSnapshot — lightweight read-only view of host-tier headroom.
+// ---------------------------------------------------------------------------
+struct HostHeadroomSnapshot
+{
+    int64_t totalBytes{0};            //!< Total host-tier capacity in bytes.
+    int64_t immediateFreeBytes{0};    //!< Immediately allocatable free slots in bytes, excluding deferred releases.
+    int64_t deferredReleaseBytes{0};  //!< Bytes in deferred releases waiting on in-flight disk writes at host level.
+    float minGroupFreeFraction{0.0F}; //!< Minimum immediate free-slot fraction across non-empty host pool groups.
+};
+
+// ---------------------------------------------------------------------------
 // CacheLevelManager — one storage level (GPU/Host/Disk) + its eviction controller.
 // ---------------------------------------------------------------------------
 class CacheLevelManager
@@ -499,6 +510,9 @@ public:
     TypedVec<PoolGroupIndex, float> getUtilization(
         CacheLevel level = kHotLevel, std::optional<LocalityDomainId> localityDomainId = std::nullopt) const;
     float getOverallUtilization(CacheLevel level = kHotLevel) const;
+
+    //! Return a read-only snapshot of host-tier capacity and immediate free headroom.
+    [[nodiscard]] HostHeadroomSnapshot hostHeadroomSnapshot() const;
 
     // Pool-group slot count (number of pages).
     // Slots of locality domain 0 (the whole group when not localized).
