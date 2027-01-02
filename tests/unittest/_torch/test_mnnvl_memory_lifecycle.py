@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -501,21 +503,177 @@ def test_mnnvl_moe_restore_failure_marks_earlier_workspace_broken(monkeypatch):
     second._checkpoint_restore_complete.assert_not_called()
 
 
-def test_close_detached_memory_only_frees_va(memory, monkeypatch):
-    obj, record = memory
-    obj.checkpoint_prepare()
-    address_free = Mock(return_value=None)
+_Memory = tuple[_TestMnnvlMemory, mnnvl._MnnvlAllocationRecord]
+
+
+@pytest.fixture
+def close_calls(memory: _Memory, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    calls = Mock()
+    calls.attach_mock(torch.cuda.synchronize, "sync")
+    calls.attach_mock(mnnvl.cuda.cuMemUnmap, "unmap")
+    calls.attach_mock(mnnvl.cuda.cuMemRelease, "release")
     monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", lambda value: value)
-    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", address_free)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", calls.free)
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 1)
+    return calls
+
+
+@pytest.mark.parametrize("refcount", [1, 2])
+def test_close_waits_for_device_before_unmapping(
+    memory: _Memory, close_calls: Mock, refcount: int
+) -> None:
+    obj, record = memory
+    _TestMnnvlMemory.address_refcnt[record.start_address] = refcount
 
     _TestMnnvlMemory.close_mnnvl_memory(obj.ptr)
 
-    address_free.assert_called_once_with(
-        record.start_address, record.comm_size * record.rank_stride
-    )
+    expected = [
+        call.sync(1),
+        call.unmap(1032, 64),
+        call.release(11),
+        call.unmap(1288, 64),
+        call.release(22),
+    ]
+    if refcount == 1:
+        expected.append(call.free(1000, 512))
+        assert not _TestMnnvlMemory.address_refcnt
+        assert _TestMnnvlMemory.current_start_address == 0
+    else:
+        assert _TestMnnvlMemory.address_refcnt == {1000: 1}
+        assert _TestMnnvlMemory.current_start_address == 1000
+    assert close_calls.mock_calls == expected
+    assert obj.ptr not in _TestMnnvlMemory.allocated_map
+
+
+@pytest.mark.parametrize("finalizing", [False, True])
+def test_close_keeps_mapping_on_sync_error(
+    memory: _Memory, close_calls: Mock, monkeypatch: pytest.MonkeyPatch, finalizing: bool
+) -> None:
+    obj, record = memory
+    monkeypatch.setattr(mnnvl, "sys", SimpleNamespace(is_finalizing=lambda: finalizing))
+    close_calls.sync.side_effect = RuntimeError("sync failed")
+
+    with nullcontext() if finalizing else pytest.raises(RuntimeError, match="sync failed"):
+        _TestMnnvlMemory.close_mnnvl_memory(obj.ptr)
+
+    assert close_calls.mock_calls == [call.sync(1)]
+    assert _TestMnnvlMemory.allocated_map[obj.ptr] is record
+    assert _TestMnnvlMemory.address_refcnt == {record.start_address: 1}
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        mnnvl._MnnvlAllocationState.PREPARING,
+        mnnvl._MnnvlAllocationState.RESTORING,
+        mnnvl._MnnvlAllocationState.BROKEN,
+    ],
+)
+def test_close_skips_incomplete_or_broken_allocation(
+    memory: _Memory, close_calls: Mock, state: mnnvl._MnnvlAllocationState
+) -> None:
+    obj, record = memory
+    record.state = state
+
+    _TestMnnvlMemory.close_mnnvl_memory(obj.ptr)
+
+    assert close_calls.mock_calls == []
+    assert _TestMnnvlMemory.allocated_map[obj.ptr] is record
+    assert _TestMnnvlMemory.address_refcnt == {record.start_address: 1}
+
+
+def test_close_detached_memory_only_frees_va(memory: _Memory, close_calls: Mock) -> None:
+    obj, record = memory
+    obj.checkpoint_prepare()
+    close_calls.reset_mock()
+
+    _TestMnnvlMemory.close_mnnvl_memory(obj.ptr)
+
+    assert close_calls.mock_calls == [
+        call.free(record.start_address, record.comm_size * record.rank_stride)
+    ]
     assert obj.ptr not in _TestMnnvlMemory.allocated_map
     assert record.start_address not in _TestMnnvlMemory.address_refcnt
     del obj.ptr
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA VMM")
+def test_close_waits_for_pending_vmm_copy(
+    monkeypatch: pytest.MonkeyPatch, exit_stack: ExitStack
+) -> None:
+    if os.environ.get("CUDA_LAUNCH_BLOCKING") == "1":
+        pytest.skip("requires asynchronous CUDA launches")
+    device = torch.cuda.current_device()
+    cuda = mnnvl.cuda
+    check = mnnvl._check_cu_result
+    attr = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    if not check(cuda.cuDeviceGetAttribute(attr, device)):
+        pytest.skip("device does not support CUDA VMM")
+
+    # Use one local page without a fabric or a multi-rank communicator.
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", device)
+    stream = torch.cuda.Stream()
+    prop = cuda.CUmemAllocationProp()
+    prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = device
+    minimum = cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    size = int(check(cuda.cuMemGetAllocationGranularity(prop, minimum)))
+    ptr = int(check(cuda.cuMemAddressReserve(size, 0, 0, 0)))
+    exit_stack.callback(cuda.cuMemAddressFree, ptr, size)
+    handle = check(cuda.cuMemCreate(size, prop, 0))
+    exit_stack.callback(cuda.cuMemRelease, handle)
+    check(cuda.cuMemMap(ptr, size, 0, handle, 0))
+    exit_stack.callback(cuda.cuMemUnmap, ptr, size)
+    access = cuda.CUmemAccessDesc()
+    access.location = prop.location
+    access.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    check(cuda.cuMemSetAccess(ptr, size, [access], 1))
+
+    record = mnnvl._MnnvlAllocationRecord(
+        comm=None,
+        comm_size=1,
+        comm_rank=0,
+        comm_membership=(0,),
+        aligned_size=size,
+        mem_handles=[handle],
+        start_address=ptr,
+        rank_stride=size,
+        address_offset=0,
+    )
+    view = mnnvl.pack_strided_memory(ptr, size, size, 1, torch.uint8, device)
+    unmap = cuda.cuMemUnmap
+    ready_at_unmap: list[bool] = []
+
+    def checked_unmap(address: int, length: int) -> tuple:
+        # On regression, drain the stream before a real unmap can poison the test worker.
+        ready = stream.query()
+        ready_at_unmap.append(ready)
+        if not ready:
+            stream.synchronize()
+        return unmap(address, length)
+
+    monkeypatch.setattr(cuda, "cuMemUnmap", checked_unmap)
+    exit_stack.callback(stream.synchronize)
+    with torch.cuda.stream(stream):
+        # Warm up the write and copy before the delay.
+        result = torch.empty_like(view)
+        view.fill_(1)
+        result.copy_(view)
+        stream.synchronize()
+        torch.cuda._sleep(50_000_000)
+        view.fill_(0x3C)
+        result.copy_(view)
+
+    _TestMnnvlMemory.allocated_map[ptr] = record
+    _TestMnnvlMemory.address_refcnt[ptr] = 1
+    exit_stack.pop_all()  # The allocation now owns the mapping, handle and address.
+    pending = not stream.query()
+    _TestMnnvlMemory.close_mnnvl_memory(ptr)
+
+    assert pending
+    assert ready_at_unmap == [True]
+    assert torch.equal(result, torch.full_like(result, 0x3C))
 
 
 def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
