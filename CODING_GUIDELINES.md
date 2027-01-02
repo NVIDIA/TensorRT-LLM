@@ -907,16 +907,25 @@ This repository includes configuration files for AI coding agents (Claude Code, 
 
 ## NVIDIA Copyright
 
-1. All TensorRT-LLM Open Source Software code should contain an NVIDIA copyright header that includes the year of its latest meaningful modification.  The following block of text should be prepended to the top of all files.  This includes .cpp, .h, .cu, .py, and any other source files which are compiled or interpreted.
+1. All TensorRT-LLM Open Source Software code should contain an NVIDIA copyright header that includes the year of its latest meaningful modification.  The following block of text should be prepended to the top of all new files that have no code from a different source.  This includes .cpp, .h, .cu, .py, and any other source files which are compiled or interpreted.
 ```cpp
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) <year> NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+```
+
+In `cpp/include` and `cpp/tensorrt_llm`, the [C++ license checks](docs/source/developer-guide/ci-overview.md#c-license-checks) need the full license text. Use this block for a new file in these two directories:
+```cpp
+/*
+ * SPDX-FileCopyrightText: Copyright (c) <year> NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -928,6 +937,34 @@ This repository includes configuration files for AI coding agents (Claude Code, 
 
 2. When moving, copying, or extracting existing code into a new file, carry over all copyright notices and license headers that apply to the transferred code, including those from multiple source files. Preserve the original copyright holders and years. Extend the ending year when required by meaningful modifications. For example, code extracted from a file bearing `2020-2026 NVIDIA CORPORATION` retains that notice in the new file.
 
-   A carried-over NVIDIA header satisfies item 1 when it reflects the latest meaningful modification. For third-party code, preserve the original license header and place any applicable NVIDIA copyright notice alongside the original notices.
+   A carried-over NVIDIA header satisfies item 1 when it reflects the latest meaningful modification. For third-party code, preserve the original license header and place any applicable NVIDIA copyright notice alongside the original notices. Put the NVIDIA notice below the original notices and before the license text. Use the years of the first and the last meaningful NVIDIA change. Ask a reviewer to confirm these years.
 
    For Apache-2.0 headers checked under `cpp/include` and `cpp/tensorrt_llm`, group the copyright lines in one paragraph before the license text. If a required source header uses a format the checker rejects, such as a separate MIT license block, preserve the header and add the new file path and a reason to the `skip` map in [`jenkins/license_cpp.json`](jenkins/license_cpp.json). See [C++ license checks](docs/source/developer-guide/ci-overview.md#c-license-checks).
+
+3. Replace `<year>` with the year in which you made the file. After a meaningful change in a later year, use a range, such as `2024-2026`. Do not change the first year. A move, a format change, or a trivial correction does not change the last year. Do not change a correct older NVIDIA header only to use this text. Use the comment marks of the file format, such as `#` in Python, shell, CMake, and Dockerfile files. Do not use this text in a directory to which [`LICENSE`](LICENSE) gives a different license.
+
+   The `copyright-headers` pre-commit hook examines the header of each changed source file. It supports Python, C, C++, CUDA, JavaScript, shell, PowerShell, batch, CMake, Makefile, and Dockerfile files. It also supports Python and shell scripts that have no file suffix. The hook changes no file. The first command examines only the files that have changes in the Git index. The second command examines the files that you name:
+
+   ```bash
+   pre-commit run copyright-headers
+   python -m scripts.copyright_headers --check -- <files>
+   ```
+
+   In a header with an NVIDIA notice, the hook accepts the licenses `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, and `MIT`. This rule also applies to the license of a different owner in that header. The hook also accepts an SPDX expression of these licenses, such as `Apache-2.0 AND MIT`. For a different license, ask the OSS compliance team for a review.
+
+   To correct a header, use the command that agrees with the facts:
+
+   | Facts | Command |
+   |-------|---------|
+   | The file is new, and it is original NVIDIA work. | `python -m scripts.copyright_headers --fix --new-nvidia --year <year> -- <files>` |
+   | The file is original NVIDIA work, and the last commit has the file without a header. | `python -m scripts.copyright_headers --fix --new-nvidia --year <first year> --last-year <last year> -- <files>` |
+   | You made a meaningful change to a file that has an NVIDIA header. | `python -m scripts.copyright_headers --fix --meaningful-edit --year <year> -- <files>` |
+   | The notice has a range of one year, such as `2026-2026`. | `python -m scripts.copyright_headers --fix --single-year -- <files>` |
+
+   Each command changes only the files that you name. It does not change the Git index. Examine the changes. Then add the files to the Git index. Then run the check again.
+
+   Do not use `--new-nvidia` for code from a different source. For such code, obey item 2. The commands refuse a header that has a third-party notice or more than one license. Change such a header manually. Then ask a reviewer to confirm the change. `--new-nvidia` also refuses a file in `triton_backend/`, because the license of a file with no header is not confirmed there. Ask the OSS compliance team to confirm the license.
+
+   To see the commit years of a file, run `python -m scripts.copyright_headers --history -- <files>`. The Git history is only evidence. Make sure that the years are correct before you use them.
+
+   If a source header cannot pass the check, add a record to [`scripts/copyright_headers/exceptions.json`](scripts/copyright_headers/exceptions.json). Each record has the text fields `path`, `code`, `reason`, and `review`. The `review` field is the number of the pull request that approves the record, such as `#12345`. A record permits one result code for one file. The OSS compliance team approves each change of this file. Sort the records by `path`, then by `code`. Remove the record after you correct the header.

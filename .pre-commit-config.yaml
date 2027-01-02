@@ -1525,6 +1525,16 @@ repos:
         exclude: *legacy_files
 -   repo: local
     hooks:
+    -   id: copyright-headers
+        name: check copyright and license headers
+        # With -E, the variables PYTHONPATH and PYTHONSAFEPATH cannot hide the directory `scripts`.
+        entry: python -E -m scripts.copyright_headers --check --advisory --
+        language: python
+        stages: [pre-commit]
+        # One process gives one list of results for a commit.
+        require_serial: true
+        # pre-commit hides the output of a hook that passes. This key shows the advisories.
+        verbose: true
     -   id: check-cpp-licenses
         name: check C++ license headers
         entry: python scripts/check_cpp_licenses.py --files

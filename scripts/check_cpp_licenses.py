@@ -18,34 +18,21 @@ import argparse
 import json
 import os
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
+
+# A test loads this file by path. Then its directory is not on the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from copyright_headers import apache
+    from copyright_headers.policy import find_symlink
+finally:
+    sys.path.pop(0)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _EXTENSIONS = {".h", ".cpp", ".cuh", ".cu", ".inl", ".map", ".py"}
 _HEADER_BYTES = 4096
-_APACHE_BODY = """Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License."""
-
-
-def _segments(text: str) -> list[str]:
-    segments = [""]
-    for line in text.split("\n"):
-        line = line.strip()
-        if line:
-            segments[-1] += line + " "
-        else:
-            segments.append("")
-    return [" ".join(segment.split()) for segment in segments]
 
 
 def _license_header(data: bytes, suffix: str) -> str:
@@ -84,8 +71,7 @@ def _check_header(path: Path) -> None:
         header = _license_header(source.read(_HEADER_BYTES), path.suffix)
     if not header:
         raise ValueError("license header is missing")
-    segments = _segments(header)
-    body = _segments(_APACHE_BODY)
+    segments = apache.paragraphs(header)
     copyright_paragraph = header.split("\n\n", 1)[0]
     copyright_prefix = re.search(
         r"^(?:Copyright\b(?:[ \t]*(?:\(c\)|©))?(?:[ \t]+|$)|SPDX-FileCopyrightText:[ \t]*)",
@@ -95,7 +81,8 @@ def _check_header(path: Path) -> None:
     if copyright_prefix is None or not copyright_paragraph[copyright_prefix.end() :].strip():
         raise ValueError("license copyright notice is missing")
     # The copyright paragraph varies; permit one trailing attribution paragraph.
-    if len(segments) not in (len(body) + 1, len(body) + 2) or segments[1 : 1 + len(body)] != body:
+    extra = len(segments) - len(apache.LICENSE_PARAGRAPHS)
+    if extra not in (1, 2) or not apache.starts_with_license_paragraphs(segments[1:]):
         raise ValueError("license header does not match Apache-2.0")
 
 
@@ -105,11 +92,9 @@ def _raise_walk_error(error: OSError) -> None:
 
 def _scan_directory(root: Path, directory: str) -> Path:
     path = root / directory
-    for parent in (path, *path.parents):
-        if parent.is_symlink():
-            raise ValueError(f"scan directory is a symlink: {parent}")
-        if parent == root:
-            break
+    link = find_symlink(path, root)
+    if link is not None:
+        raise ValueError(f"scan directory is a symlink: {link}")
     normalized = Path(os.path.abspath(path))
     if not normalized.is_relative_to(root) or not path.is_dir():
         raise ValueError(f"scan directory is missing or outside the source root: {path}")
@@ -122,11 +107,9 @@ def _source_paths(root: Path, directories: list[str], files: list[Path] | None) 
         paths: set[Path] = set()
         for filename in files:
             path = filename.absolute()
-            for parent in path.parents:
-                if parent.is_symlink():
-                    raise ValueError(f"scan directory is a symlink: {parent}")
-                if parent == root:
-                    break
+            link = find_symlink(path.parent, root)
+            if link is not None:
+                raise ValueError(f"scan directory is a symlink: {link}")
             path = Path(os.path.abspath(path))
             if any(path.is_relative_to(scan_root) for scan_root in scan_roots):
                 paths.add(path)
