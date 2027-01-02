@@ -16121,13 +16121,17 @@ class KVCacheManagerV2(BaseResourceManager):
             entry.event.synchronize()
         np.copyto(entry.image, image)
         stream = self._stream
-        if stream == torch.cuda.current_stream():
+        current_stream = torch.cuda.current_stream()
+        if stream == current_stream:
             for p in range(pools):
                 dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
         else:
+            # Order the patch after prior caller-stream work and before subsequent reads.
+            stream.wait_stream(current_stream)
             with torch.cuda.stream(stream):
                 for p in range(pools):
                     dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
+            current_stream.wait_stream(stream)
         entry.event.record(stream)
         entry.pending = True
         return True
