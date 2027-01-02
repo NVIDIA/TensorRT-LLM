@@ -7769,11 +7769,23 @@ class TransferWorker:
         if getattr(self, "_shutdown", False):
             return
         self.prepare_shutdown()
+        agent = getattr(self, "_agent", None)
+        sender = getattr(self, "_sender", None)
+        workers = getattr(sender, "_worker_threads", ())
+        if (
+            agent is not None
+            and isinstance(workers, Iterable)
+            and any(t.is_alive() for t in workers)
+        ):
+            logger.warning(
+                "TransferWorker.shutdown: sender workers are still alive after the join timeout. "
+                "Retaining the transfer agent and registered memory."
+            )
+            return
         self._shutdown = True
         # For prompt unpinning, callers unmap KV pools before deregistration.
         # UCX shared GDRCopy caching otherwise retains the pinned pages until
         # a later registration. prepare_shutdown() retains registrations.
-        agent = getattr(self, "_agent", None)
         if agent is not None:
             try:
                 if getattr(agent, "bounce_enabled", False):
@@ -7785,15 +7797,21 @@ class TransferWorker:
                 logger.debug(f"TransferWorker.shutdown: bounce counters unavailable: {e}")
             registered = getattr(self, "_registered_mem", [])
             while registered:
-                desc = registered.pop(0)
                 try:
-                    agent.deregister_memory(desc)
+                    agent.deregister_memory(registered[0])
                 except Exception as e:
                     logger.warning(f"TransferWorker.shutdown: deregister_memory failed: {e}")
+                    if getattr(agent, "has_active_transfers", False) is True:
+                        self._shutdown = False
+                        return
+                registered.pop(0)
             try:
                 agent.shutdown()
             except Exception as e:
                 logger.warning(f"TransferWorker.shutdown: agent.shutdown error: {e}")
+                if getattr(agent, "has_active_transfers", False) is True:
+                    self._shutdown = False
+                    return
             self._agent = None
 
     def __del__(self):
