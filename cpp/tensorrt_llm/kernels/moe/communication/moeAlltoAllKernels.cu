@@ -538,7 +538,12 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
         {
             if (local_num_tokens != 0)
             {
-                int cnt = atomicAdd(ptrs.local_token_counter, 1);
+                // Release this block's token copies and send_counters; acquire those of the blocks before it.
+                int cnt;
+                asm volatile("atom.acq_rel.gpu.add.s32 %0, [%1], 1;"
+                             : "=r"(cnt)
+                             : "l"(ptrs.local_token_counter)
+                             : "memory");
                 is_last_token = cnt + 1 == local_num_tokens;
             }
             else
@@ -550,6 +555,8 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
 
         if (is_last_token)
         {
+            // Extend lane 0's acquire to the lanes that read send_counters and signal the peers.
+            __syncwarp();
             uint32_t const parity = round_parity(*ptrs.flag_val);
             int* const round_recv_counters = ptrs.recv_counters[rank_id] + parity * ep_size;
 // Store send_counters to recv_counters.
@@ -634,6 +641,12 @@ __global__ void moeA2ADispatchKernel(int32_t const* token_selected_experts, // [
                     return;
                 }
             }
+            // Acquire the peers' payloads and recv_counters for the kernels that follow.
+#if TLLM_MOE_A2A_COMPILE_SM90
+            asm volatile("fence.acquire.sys;" ::: "memory");
+#else
+            asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
 #endif
         }
     }
@@ -1095,6 +1108,12 @@ __global__ void moeA2ACombineKernel(const CombineKernelPointers ptrs, int max_to
 
         if (blockIdx.x == 0)
         {
+            // Release the combine input written by the preceding kernels before the peers read it.
+#if TLLM_MOE_A2A_COMPILE_SM90
+            asm volatile("fence.release.sys;" ::: "memory");
+#else
+            asm volatile("fence.acq_rel.sys;" ::: "memory");
+#endif
             // Signal readiness to all active peers; skip dead ranks (their symmetric memory
             // is unreachable).
 #pragma unroll 1 // No unroll
