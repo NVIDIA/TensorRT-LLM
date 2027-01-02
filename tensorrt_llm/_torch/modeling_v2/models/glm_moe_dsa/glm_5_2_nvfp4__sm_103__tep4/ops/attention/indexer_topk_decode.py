@@ -169,11 +169,6 @@ class IndexerTopkDecode(OpWrapper):
         # `seq_lens` is read through an int32 pointer with no dtype check; int64
         # lengths are read as pairs of 32-bit halves.
         assert seq_lens.dtype == torch.int32, f"seq_lens must be int32, got {seq_lens.dtype}"
-        # Only the column stride of 1 is driven; the split kernel's index
-        # arithmetic for other strides was observed to select a wrong set.
-        assert logits.stride(1) == 1, (
-            f"logits rows must be unit-stride in the column dimension; got {logits.stride()}"
-        )
         # A causal end past the logits width reads beyond the row.
         if row_kv_lens is None and seq_lens.numel():
             widest = int(seq_lens.max()) // compress_ratio

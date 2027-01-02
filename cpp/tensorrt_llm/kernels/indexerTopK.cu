@@ -291,6 +291,7 @@ __device__ bool processHistogramStep(int const* indices, InputT const* logits, i
     // The threshold bin.
     thresholdBinIdx = smemThresholdBinIdx[0];
 
+    // idx is the column relative to rowStart.
     auto processBins = [&](InputT logitIn, int idx)
     {
         float const logit = static_cast<float>(logitIn);
@@ -372,7 +373,7 @@ __device__ bool processHistogramStep(int const* indices, InputT const* logits, i
     {
         for (int idx = rowStart + threadIdx.x; idx < rowEnd; idx += kNumThreadsPerBlock)
         {
-            processBins(logits[idx * stride1], idx);
+            processBins(logits[idx * stride1], idx - rowStart);
         }
     }
 
@@ -449,7 +450,7 @@ static __device__ void topKPerRowJob(int const* indices, InputT const* logits, i
             if constexpr (multipleBlocksPerRow)
             {
                 outIndices[rowIt] = rowIt + rowStart;
-                outLogits[rowIt] = static_cast<float>(logits[rowIt + rowStart]);
+                outLogits[rowIt] = static_cast<float>(logits[(rowIt + rowStart) * stride1]);
             }
             else
             {
@@ -602,22 +603,10 @@ static __device__ void topKPerRowJob(int const* indices, InputT const* logits, i
     // Store to global memory.
     for (int i = threadIdx.x; i < topK; i += kNumThreadsPerBlock)
     {
+        outIndices[i] = smemOutput[i];
         if constexpr (multipleBlocksPerRow)
         {
-            outIndices[i] = smemOutput[i];
             outLogits[i] = reinterpret_cast<float*>(smemOutput + topK)[i];
-        }
-        else
-        {
-            if (stride1 == 1)
-            {
-                // stride1 == 1 will use vectorized_process, which indexes already skip the rowStart.
-                outIndices[i] = smemOutput[i];
-            }
-            else
-            {
-                outIndices[i] = smemOutput[i] - rowStart;
-            }
         }
     }
 }

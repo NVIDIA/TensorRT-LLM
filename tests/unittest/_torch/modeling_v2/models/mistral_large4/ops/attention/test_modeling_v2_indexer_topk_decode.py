@@ -546,8 +546,12 @@ def test_guard_refuses_a_causal_end_past_the_row(width) -> None:
 
 
 @pytest.mark.parametrize("width", ML4_WIDTHS)
-def test_guard_refuses_a_column_strided_view(width) -> None:
-    """At Mistral Large 4's widths the split path selects a wrong set, past the row's end."""
+def test_column_strided_view_matches_reference(width) -> None:
+    """At Mistral Large 4's widths: rows with a column stride of 2 select the reference's columns.
+
+    Both rows are split. The blocks of row 0 have more than index_topk columns,
+    those of row 1 have fewer, and the kernel reads the two kinds differently.
+    """
     spec = dict(next_n=1, width=width, index_topk=2048, aux_rows=16)
     lens = [width, 5000]
     logits = _logits(spec, lens, 1, torch.Generator().manual_seed(8))
@@ -558,15 +562,10 @@ def test_guard_refuses_a_column_strided_view(width) -> None:
     seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
     indices = torch.full((2, 2048), UNWRITTEN, dtype=torch.int32, device="cuda")
     aux, _ = _scratch(spec, 2)
-    _call(strided, seq_lens, indices, 1, 2048, *aux)
+    with validating(op):
+        _call(strided, seq_lens, indices, 1, 2048, *aux)
     ref = op.reference(logits, seq_lens, indices, 1, 2048)
-    # Unguarded: both rows select other columns than the reference, row 0 past its end.
-    for r in range(2):
-        assert set(indices[r].tolist()) != set(ref[r].tolist())
-    assert int((indices[0] >= width).sum()) > 0
-    with pytest.raises(AssertionError, match="unit-stride"):
-        with validating(op):
-            _call(strided, seq_lens, indices, 1, 2048, *aux)
+    _compare(indices, ref, logits, lens, 1, by_score=False)
 
 
 @pytest.mark.parametrize(
