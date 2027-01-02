@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026-2027, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -241,7 +241,9 @@ def get_logprobs_from_request(
                 beam_logprobs = cast(SimpleTokenLogprobs, beam_logprobs)
                 for token_idx, token_logprobs_simple in enumerate(beam_logprobs):
                     logprobs_tensor[beam_idx, token_idx, 0] = token_logprobs_simple
-                    logprobs_indices_tensor[beam_idx, token_idx, 0] = tokens[beam_idx][token_idx]
+                    logprobs_indices_tensor[beam_idx, token_idx, 0] = tokens[beam_idx][
+                        request.py_prompt_len + token_idx
+                    ]
         else:
             for beam_idx, beam_logprobs in enumerate(logprobs_list):
                 beam_logprobs = cast(TokenLogprobs, beam_logprobs)
