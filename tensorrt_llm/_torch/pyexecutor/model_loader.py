@@ -645,7 +645,8 @@ def _checkpoint_io_incompatibility_reason(
 ) -> Optional[str]:
     """Return the first unmet requirement for optimized checkpoint I/O.
 
-    This function is called only when requested_policy is not CheckpointIOPolicy.NATIVE.
+    This function is called only when requested_policy is AUTO, READ_AHEAD
+    or MODEL_STREAMER.
     """
     if checkpoint_loader is not None:
         return "an explicit checkpoint loader was provided"
@@ -672,6 +673,56 @@ def _checkpoint_io_incompatibility_reason(
     return None
 
 
+def _disk_readers_differ_reason(
+    checkpoint_loader: Optional[BaseCheckpointLoader],
+    checkpoint_format: CheckpointFormat | str | None,
+    load_format: LoadFormat,
+) -> Optional[str]:
+    """Return why some ranks of a load can skip the checkpoint files, if any.
+
+    The ranks of a node run collectives in ``prefetch`` and ``read_ahead``. A
+    rank that does not read the checkpoint files does not join them. An
+    explicit checkpoint loader sets the checkpoint format of the load.
+    """
+    if load_format == LoadFormat.GMS:
+        return ("load_format='GMS' reads with native I/O: "
+                "GMS readers do not read the checkpoint files")
+    if checkpoint_loader is not None:
+        checkpoint_format = checkpoint_loader.checkpoint_format
+    if checkpoint_format == CheckpointFormat.MX:
+        return ("checkpoint_format='MX' reads with native I/O: "
+                "ranks that receive the weights from MX peers do not read "
+                "the checkpoint files")
+    return None
+
+
+def _takes_checkpoint_io_policy(weight_loader: object,
+                                disk_readers_differ: bool) -> bool:
+    """Return whether the load sets the checkpoint I/O policy of a weight loader.
+
+    The load sets the policy of the built-in ``HfWeightLoader``. A subclass
+    keeps its own policy, except in a load where some ranks skip the
+    checkpoint files. There, it also reads with native I/O, because those
+    ranks do not join the collectives of its prefetch.
+    """
+    return type(weight_loader) is HfWeightLoader or (
+        disk_readers_differ and isinstance(weight_loader, HfWeightLoader))
+
+
+def _log_checkpoint_io_fallback(requested_policy: CheckpointIOPolicy,
+                                selected_policy: CheckpointIOPolicy,
+                                reason: str) -> None:
+    """Log a policy that the load selected before it read the checkpoint."""
+    message = ("Checkpoint I/O policy resolved before loading: "
+               f"requested={requested_policy}, "
+               f"selected={selected_policy}, "
+               f"reason={reason}.")
+    if requested_policy == CheckpointIOPolicy.AUTO:
+        logger.info(message)
+    else:
+        logger.warning(message)
+
+
 def _resolve_checkpoint_io_policy(
     checkpoint_loader: Optional[BaseCheckpointLoader],
     checkpoint_format: CheckpointFormat | str | None,
@@ -687,9 +738,20 @@ def _resolve_checkpoint_io_policy(
     """
 
     if requested_policy == CheckpointIOPolicy.NATIVE:
-        return CheckpointIOPolicy.NATIVE, None
+        return requested_policy, None
 
-    # requested_policy can be AUTO, RANK_STRIPED_READ_AHEAD or MODEL_STREAMER:
+    if requested_policy != CheckpointIOPolicy.MODEL_STREAMER:
+        reason = _disk_readers_differ_reason(checkpoint_loader,
+                                             checkpoint_format, load_format)
+        if reason is not None:
+            _log_checkpoint_io_fallback(requested_policy,
+                                        CheckpointIOPolicy.NATIVE, reason)
+            return CheckpointIOPolicy.NATIVE, reason
+
+    if requested_policy == CheckpointIOPolicy.PREFETCH:
+        return requested_policy, None
+
+    # requested_policy can be AUTO, READ_AHEAD or MODEL_STREAMER:
     reason = _checkpoint_io_incompatibility_reason(checkpoint_loader,
                                                    checkpoint_format,
                                                    load_format,
@@ -702,19 +764,13 @@ def _resolve_checkpoint_io_policy(
         return CheckpointIOPolicy.MODEL_STREAMER, None
 
     if reason is None:
-        # Compatible: AUTO and RANK_STRIPED_READ_AHEAD both use read-ahead.
-        return CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD, None
+        # Compatible: AUTO and READ_AHEAD both use read-ahead.
+        return CheckpointIOPolicy.READ_AHEAD, None
 
-    # Not compatible: fall back to native I/O.
-    message = ("Checkpoint I/O policy resolved before loading: "
-               f"requested={requested_policy}, "
-               f"selected={CheckpointIOPolicy.NATIVE}, "
-               f"reason={reason}.")
-    if requested_policy == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD:
-        logger.warning(message)
-    else:
-        logger.info(message)
-    return CheckpointIOPolicy.NATIVE, reason
+    # Not compatible: fall back to the prefetch policy.
+    _log_checkpoint_io_fallback(requested_policy, CheckpointIOPolicy.PREFETCH,
+                                reason)
+    return CheckpointIOPolicy.PREFETCH, reason
 
 
 def construct_checkpoint_loader(
@@ -722,7 +778,7 @@ def construct_checkpoint_loader(
     checkpoint_format: CheckpointFormat | str | None,
     *,
     mx_config: Optional[ModelExpressConfig] = None,
-    checkpoint_io_policy: CheckpointIOPolicy = CheckpointIOPolicy.NATIVE,
+    checkpoint_io_policy: CheckpointIOPolicy = CheckpointIOPolicy.PREFETCH,
     load_format: LoadFormat = LoadFormat.AUTO,
     partial_model_loading: bool = False,
 ) -> BaseCheckpointLoader:
@@ -737,12 +793,17 @@ def construct_checkpoint_loader(
             requested_checkpoint_io_policy,
             partial_model_loading,
         )
+    # _resolve_checkpoint_io_policy skips this check for a native request.
+    disk_readers_differ = _disk_readers_differ_reason(checkpoint_loader,
+                                                      checkpoint_format,
+                                                      load_format) is not None
     from tensorrt_llm._torch.models.modeling_utils import (
         get_checkpoint_weight_loader, get_config_loader)
 
     if checkpoint_loader is not None:
         checkpoint_weight_loader = checkpoint_loader.weight_loader
-        if type(checkpoint_weight_loader) is HfWeightLoader:
+        if _takes_checkpoint_io_policy(checkpoint_weight_loader,
+                                       disk_readers_differ):
             checkpoint_weight_loader._configure_checkpoint_io_policy(
                 checkpoint_io_policy,
                 requested_checkpoint_io_policy=requested_checkpoint_io_policy,
@@ -754,9 +815,10 @@ def construct_checkpoint_loader(
         # Model Streamer streams the target weights into the model itself
         # (see `load_model_from_auto_load_format`). The HF loader still loads
         # the config, the weight mapper and a separate draft checkpoint, with
-        # native I/O. It keeps model_streamer as the requested policy, so the
-        # policy line of a draft read shows what the user requested.
-        checkpoint_io_policy = CheckpointIOPolicy.NATIVE
+        # the prefetch policy. It keeps model_streamer as the requested
+        # policy, so the policy line of a draft read shows what the user
+        # requested.
+        checkpoint_io_policy = CheckpointIOPolicy.PREFETCH
 
     checkpoint_weight_loader_cls = get_checkpoint_weight_loader(
         checkpoint_format)
@@ -769,6 +831,13 @@ def construct_checkpoint_loader(
         )
     else:
         checkpoint_weight_loader = checkpoint_weight_loader_cls()
+        if _takes_checkpoint_io_policy(checkpoint_weight_loader,
+                                       disk_readers_differ):
+            checkpoint_weight_loader._configure_checkpoint_io_policy(
+                checkpoint_io_policy,
+                requested_checkpoint_io_policy=requested_checkpoint_io_policy,
+                selection_fallback_reason=selection_fallback_reason,
+            )
     config_loader = get_config_loader(checkpoint_format)()
 
     # Pass extra kwargs for format-specific loaders (e.g. MX).
@@ -1054,8 +1123,8 @@ def _load_checkpoint_into_model(
     """Load weights from one main or draft checkpoint, under auto load format.
 
     If enabled and compatible, use rank-striped read-ahead IO policy for a
-    faster load. Otherwise, use the native loading solution by calling
-    `checkpoint_loader.load_weights()`.
+    faster load. Otherwise, call `checkpoint_loader.load_weights()`, which
+    uses the native or the prefetch policy of the built-in HF weight loader.
 
     Args:
         checkpoint_loader: checkpoint loader of this load
@@ -1094,12 +1163,12 @@ def _load_checkpoint_into_model(
     # If possible, use rank-striped read-ahead IO policy to faster reading:
     # - Must be HfCheckpointLoader, not its derived class
     # - weight_loader must be HfWeightLoader, not its derived class
-    # - checkpoint_io_policy is RANK_STRIPED_READ_AHEAD
+    # - checkpoint_io_policy is READ_AHEAD
     # - no context only lazy loading
     if (type(checkpoint_loader) is HfCheckpointLoader
             and type(checkpoint_loader.weight_loader) is HfWeightLoader
             and checkpoint_loader.weight_loader.checkpoint_io_policy
-            == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
+            == CheckpointIOPolicy.READ_AHEAD
             and not checkpoint_loader.uses_context_only_lazy_loading(
                 load_weights_kwargs.get("model"))):
         # read ahead, and copy the weights inside the weight loader's session
@@ -1120,7 +1189,8 @@ def _load_checkpoint_into_model(
         # ``load_weights()`` function to load them into GPU.
 
         # Situations that go into this branch:
-        # - Hf checkpoint loader with native IO policy or context-only lazy loading
+        # - Hf checkpoint loader with the native or the prefetch IO policy, or
+        #   with context-only lazy loading
         # - MX or Mistral checkpoint loader
         # - 3rd-party custom checkpoint loader or weight loader
         with timing_metric(preparation_metric.value, metrics):
@@ -1130,10 +1200,11 @@ def _load_checkpoint_into_model(
         # Separate draft checkpoints still go through the model's draft loader.
         if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
         ):
-            _copy_weights_into_model(
-                model_load_weights,
-                model_hooks.select_draft_weights(weights, key_prefixes),
-                weight_mapper, population_metric.value, metrics)
+            with _keep_prefetched_page_cache(checkpoint_loader, checkpoint_dir):
+                _copy_weights_into_model(
+                    model_load_weights,
+                    model_hooks.select_draft_weights(weights, key_prefixes),
+                    weight_mapper, population_metric.value, metrics)
         metrics.setdefault(finalization_metric.value, 0.0)
 
     _inspect_shadow_weight_load_plan(checkpoint_loader, checkpoint_dir,
@@ -1144,6 +1215,23 @@ def _load_checkpoint_into_model(
     return checkpoint_io_policy_metadata(
         checkpoint_loader,
         weights_preloaded=mx_loading.is_mx_weights_preloaded(checkpoint_loader))
+
+
+@contextmanager
+def _keep_prefetched_page_cache(checkpoint_loader: BaseCheckpointLoader,
+                                checkpoint_dir: str) -> Iterator[None]:
+    """Keep the page cache of a checkpoint that the HF weight loader prefetched.
+
+    The ranks of a node read the prefetched files while they copy the weights,
+    so a model that drops the page cache of each file that it finishes must
+    not drop these files.
+    """
+    weight_loader = getattr(checkpoint_loader, "weight_loader", None)
+    if not isinstance(weight_loader, HfWeightLoader):
+        yield
+        return
+    with weight_loader.keep_prefetched_page_cache(checkpoint_dir):
+        yield
 
 
 def _copy_weights_into_model(model_load_weights: Callable[..., None],

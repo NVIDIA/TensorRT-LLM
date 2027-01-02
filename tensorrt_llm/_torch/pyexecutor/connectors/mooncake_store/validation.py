@@ -219,7 +219,7 @@ def _node_reading(ranks_on_node: int, segment_bytes: int) -> Tuple[Optional[int]
     rank that read after a peer mounted would otherwise count that segment
     twice and refuse a deployment its peers accept. The sum counts each rank's
     own segment, which can differ between ranks (a rank whose donor stopped
-    lending EGM lends none). `HfWeightLoader._get_local_available_host_memory`
+    lending EGM lends none). `HfWeightLoader._prefetch_checkpoint`
     agrees on its reading the same way. A rank that cannot read makes every
     rank skip the check, as one rank alone would.
 

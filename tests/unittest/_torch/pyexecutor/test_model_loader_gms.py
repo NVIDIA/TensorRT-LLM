@@ -297,7 +297,7 @@ def test_load_releases_checkpoint_cache_without_changing_gms(
     monkeypatch.setattr(_TinyModel, "post_load_weights", record_cache_state)
     monkeypatch.setattr(_TinyModel, "cache_derived_state", record_cache_state)
     if load_format == LoadFormat.AUTO:
-        weight_loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+        weight_loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
         checkpoint_loader = HfCheckpointLoader(
             weight_loader=weight_loader, weight_mapper=MagicMock()
         )
@@ -443,12 +443,17 @@ def test_gms_load_branch(monkeypatch, is_rw, expected_events):
 
 
 @pytest.mark.parametrize(
-    ("is_rw", "include_draft"),
-    [(True, False), (True, True), (False, False)],
-    ids=["writer", "writer-with-draft", "reader"],
+    ("is_rw", "include_draft", "policy"),
+    [
+        (True, False, "auto"),
+        (True, True, "auto"),
+        (True, True, "prefetch"),
+        (False, False, "auto"),
+    ],
+    ids=["writer", "writer-with-draft", "writer-with-draft-prefetch", "reader"],
 )
 def test_gms_checkpoint_policy_records_only_writer_disk_load(
-    monkeypatch: pytest.MonkeyPatch, is_rw: bool, include_draft: bool
+    monkeypatch: pytest.MonkeyPatch, is_rw: bool, include_draft: bool, policy: str
 ) -> None:
     """Preserve the writer's observed policy across a draft load; readers stay unknown."""
     events = []
@@ -457,18 +462,21 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
     backend = _build_gms_backend(is_rw=is_rw, events=events)
     _install_gms_backend(monkeypatch, backend)
     checkpoint_loader = model_loader_mod.construct_checkpoint_loader(
-        None, "HF", load_format=LoadFormat.GMS, checkpoint_io_policy="auto"
+        None, "HF", load_format=LoadFormat.GMS, checkpoint_io_policy=policy
     )
     weight_loader = checkpoint_loader.weight_loader
     assert isinstance(weight_loader, HfWeightLoader)
+    # GMS readers do not join the collectives of a prefetch, so the writer reads
+    # the target and the draft with native I/O.
     expected = {
-        "requested": "auto",
+        "requested": policy,
         "selected": "native",
         "activated": False,
         "effective": "native",
         "fallback_reason": weight_loader.last_checkpoint_io_status.fallback_reason,
     }
-    assert "load_format='auto'" in expected["fallback_reason"]
+    assert "load_format='GMS' reads with native I/O" in expected["fallback_reason"]
+    allow_prefetch_flags = []
     model = memory_init.AutoModelForCausalLM.from_config.return_value
     if include_draft:
         model.draft_config = None
@@ -477,12 +485,15 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         # A reader must not publish a previous disk load's status.
         weight_loader._last_checkpoint_io_status.effective = "native"
 
-    def read_native(checkpoint_dir: str, *_args: object, **_kwargs: object) -> dict[str, object]:
+    def read_native(
+        checkpoint_dir: str, *_args: object, _allow_prefetch: bool = False, **_kwargs: object
+    ) -> dict[str, object]:
         """Stub storage access while observing the real loader's status reset.
 
         Args:
             checkpoint_dir: Target or draft checkpoint path.
             *_args: Unused native-reader positional arguments.
+            _allow_prefetch: Whether the read can prefetch the checkpoint files.
             **_kwargs: Unused native-reader keyword arguments.
 
         Returns:
@@ -491,6 +502,11 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
         if checkpoint_dir == "/draft":
             assert loader.startup_metadata["checkpoint_io_policy"] == expected
             assert weight_loader.last_checkpoint_io_status.effective == "none"
+        allow_prefetch_flags.append(_allow_prefetch)
+        # Record the policy as the real read does when the files fit in host memory.
+        weight_loader._last_checkpoint_io_status.effective = (
+            CheckpointIOPolicy.PREFETCH if _allow_prefetch else CheckpointIOPolicy.NATIVE
+        )
         return {"weight": object()}
 
     native_read = MagicMock(side_effect=read_native)
@@ -508,6 +524,7 @@ def test_gms_checkpoint_policy_records_only_writer_disk_load(
     assert loader.startup_metadata["checkpoint_io_policy"] == (expected if is_rw else None)
     paths = [call.args[0] for call in native_read.call_args_list]
     assert paths == (["/ckpt", "/draft"] if include_draft else ["/ckpt"] if is_rw else [])
+    assert allow_prefetch_flags == [False] * len(paths)
     # The page-cache release gets exactly the directories read from disk.
     assert released_dirs == [paths]
     assert loader.metrics["checkpoint_page_cache_release_seconds"] == 2.5

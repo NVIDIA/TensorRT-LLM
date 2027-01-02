@@ -1123,10 +1123,8 @@ CHECKPOINT_IO_POLICY_PATTERN = re.compile(
     r"selected=(?P<selected>[^,]+), activated=(?P<activated>True|False), "
     r"effective=(?P<effective>[^,]+), fallback_reason=(?P<fallback_reason>.*)\."
 )
-CHECKPOINT_IO_EXPERIMENT_VERSION = "checkpoint-io-v5-postmerge-50-auto-50-native"
+CHECKPOINT_IO_EXPERIMENT_VERSION = "checkpoint-io-v6-postmerge-100-auto-0-native"
 CHECKPOINT_IO_EXPERIMENT_OVERRIDE_ENV = "TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY"
-CHECKPOINT_IO_EXPERIMENT_BUCKET_COUNT = 2
-CHECKPOINT_IO_EXPERIMENT_NATIVE_BUCKET = 0
 CHECKPOINT_IO_FALLBACK_REASON_LIMIT = 256
 CHECKPOINT_IO_FALLBACK_REASON_COUNT_LIMIT = 4
 STARTUP_METADATA_NAMES = (
@@ -1147,6 +1145,13 @@ class CheckpointIoExperimentAssignment(NamedTuple):
     assignment_source: str
     pr_number: Optional[int]
     root_build_number: Optional[int]
+
+
+# The checkpoint I/O policy that each experiment arm writes into the generated configs.
+# Only the override selects the native arm, the control arm of earlier experiment versions.
+# It prefetches the checkpoint files into the page cache when they fit in host memory, and
+# it does not use read-ahead.
+CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES = {"auto": "auto", "native": "prefetch"}
 
 
 def _unassigned_checkpoint_io_experiment(
@@ -1182,12 +1187,11 @@ def assign_checkpoint_io_experiment(
     environment: Optional[dict] = None,
     job_info: Optional[dict] = None,
 ) -> CheckpointIoExperimentAssignment:
-    """Assign one deterministic policy and write it into generated configs.
+    """Assign one policy to the launch and write it into generated configs.
 
-    Pre-merge runs always exercise auto. Post-merge runs use the root Jenkins
-    build number to select native for even builds and auto for odd builds. Explicit
-    config policy remains authoritative and excludes the launch from
-    assignment. A valid override is intended for reproduction.
+    Pre-merge runs and post-merge runs load with auto. Explicit config policy
+    remains authoritative and excludes the launch from assignment. A valid
+    override is intended for reproduction, for example of a native baseline.
     """
     environment = os.environ if environment is None else environment
     override = environment.get(CHECKPOINT_IO_EXPERIMENT_OVERRIDE_ENV, "")
@@ -1231,16 +1235,16 @@ def assign_checkpoint_io_experiment(
             )
         elif job_info.get("b_is_post_merge", False):
             raw_build_number = str(job_info.get("s_job_id", ""))
-            if not raw_build_number.isdecimal() or int(raw_build_number) <= 0:
-                return _unassigned_checkpoint_io_experiment("missing_root_build")
-            root_build_number = int(raw_build_number)
-            bucket = root_build_number % CHECKPOINT_IO_EXPERIMENT_BUCKET_COUNT
-            assigned_arm = "native" if bucket == CHECKPOINT_IO_EXPERIMENT_NATIVE_BUCKET else "auto"
+            root_build_number = (
+                int(raw_build_number)
+                if raw_build_number.isdecimal() and int(raw_build_number) > 0
+                else None
+            )
             assignment = CheckpointIoExperimentAssignment(
                 version=CHECKPOINT_IO_EXPERIMENT_VERSION,
-                bucket=bucket,
-                assigned_arm=assigned_arm,
-                assignment_source="postmerge_build_number",
+                bucket=-1,
+                assigned_arm="auto",
+                assignment_source="postmerge_default",
                 pr_number=None,
                 root_build_number=root_build_number,
             )
@@ -1248,12 +1252,20 @@ def assign_checkpoint_io_experiment(
             return _unassigned_checkpoint_io_experiment("unknown_pipeline")
 
     for config in config_data:
-        config["checkpoint_io_policy"] = assignment.assigned_arm
+        config["checkpoint_io_policy"] = CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES[
+            assignment.assigned_arm
+        ]
     return assignment
 
 
 def checkpoint_io_fallback_category(reason: str) -> str:
-    """Map free-form fallback text to a bounded queryable category."""
+    """Map free-form fallback text to a bounded queryable category.
+
+    The first marker of the list that the text contains sets the category.
+    For example, host memory outranks the communicator. Each role reports the
+    sorted set of the categories of its statuses, or ``unknown`` when no
+    status gives one.
+    """
     normalized = reason.lower()
     if not normalized or normalized == "none":
         return "none"
@@ -1317,7 +1329,7 @@ def _normalize_checkpoint_io_policy(policy: object) -> Optional[dict]:
     """
     if not isinstance(policy, dict):
         return None
-    policies = ("native", "rank_striped_read_ahead")
+    policies = ("native", "prefetch", "read_ahead")
     if (
         policy.get("requested") not in (*policies, "auto")
         or policy.get("selected") not in policies
@@ -1327,8 +1339,8 @@ def _normalize_checkpoint_io_policy(policy: object) -> Optional[dict]:
         or not isinstance(policy["fallback_reason"], (str, type(None)))
     ):
         return None
-    if (policy["activated"] and policy["selected"] != "rank_striped_read_ahead") or (
-        policy["effective"] == "rank_striped_read_ahead" and not policy["activated"]
+    if (policy["activated"] and policy["selected"] != "read_ahead") or (
+        policy["effective"] == "read_ahead" and not policy["activated"]
     ):
         return None
     reason = policy["fallback_reason"] or "none"
@@ -1550,14 +1562,14 @@ def classify_checkpoint_io_experiment(
         return "mixed"
     requested_policy = next(iter(values["requested"]))
     effective_policy = next(iter(values["effective"]))
-    if requested_policy != assignment.assigned_arm:
+    if requested_policy != CHECKPOINT_IO_EXPERIMENT_ARM_POLICIES[assignment.assigned_arm]:
         return "mixed"
     if assignment.assigned_arm == "auto":
-        if effective_policy == "rank_striped_read_ahead":
+        if effective_policy == "read_ahead":
             return "rank_striped_activated"
-        if effective_policy == "native":
+        if effective_policy in ("native", "prefetch"):
             return "auto_fallback"
-    elif effective_policy == "native":
+    elif effective_policy in ("native", "prefetch"):
         return "native_control"
     return "mixed"
 

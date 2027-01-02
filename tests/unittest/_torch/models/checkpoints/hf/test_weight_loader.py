@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import json
 import mmap
 import os
 import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -131,8 +133,8 @@ def test_load_weights_ignores_consolidated_ckpt_when_sharded_ckpt_exists(
     assert set(loaded_weight_files) == expected_safetensor_filenames
 
 
-def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path, monkeypatch):
-    # Native prefetch is gated on cgroup-aware availability: a checkpoint
+def test_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path, monkeypatch):
+    # The prefetch policy is gated on cgroup-aware availability: a checkpoint
     # that fits host-wide memory but exceeds the cgroup budget skips
     # prefetch while normal weight loading proceeds.
     from types import SimpleNamespace
@@ -142,6 +144,7 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
 
     GiB = 1 << 30
     monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
     monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
     monkeypatch.setattr(
         read_ahead.psutil,
@@ -157,8 +160,8 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     os.truncate(sparse_file, 64 * GiB)
     assert os.path.getsize(sparse_file) == 64 * GiB
 
-    # The native getter must observe the cgroup-aware budget, not host-wide.
-    assert HfWeightLoader._get_local_available_host_memory() == 32 * GiB
+    # The prefetch must observe the cgroup-aware budget, not host-wide.
+    assert wl.effective_available_host_memory() == 32 * GiB
 
     loader = HfWeightLoader()
     with (
@@ -174,12 +177,16 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     prefetch_files.assert_not_called()
     load_weights_in_parallel.assert_called_once()
     assert set(weights.keys()) == {"foo.weight"}
+    status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
+    assert status.effective == "native"
+    assert "exceed available host memory" in status.fallback_reason
 
 
-def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, monkeypatch):
-    # Rank-striped admission rejects the load on its cgroup budget, native
-    # fallback runs, and native prefetch stays skipped while normal loading
-    # proceeds to completion.
+def test_rank_striped_fallback_skips_prefetch_on_cgroup_budget(tmp_path, monkeypatch):
+    # Rank-striped admission rejects the load on its cgroup budget. The
+    # prefetch fallback runs, skips the prefetch, and normal loading proceeds
+    # to completion.
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead as read_ahead
@@ -201,7 +208,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     sparse_file.touch()
     os.truncate(sparse_file, 64 * GiB)
 
-    loader = HfWeightLoader(checkpoint_io_policy="rank_striped_read_ahead")
+    loader = HfWeightLoader(checkpoint_io_policy="read_ahead")
     with (
         mock.patch.object(
             loader,
@@ -216,6 +223,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     prefetch_files.assert_not_called()
     load_weights_in_parallel.assert_called_once()
     status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
     assert status.effective == "native"
     assert "exceed available host memory" in status.fallback_reason
 
@@ -399,12 +407,25 @@ def test_weight_cache_detects_inplace_mutation_and_reloads(tmp_path, monkeypatch
     assert torch.equal(second["a.weight"], torch.ones(64))  # clean weights
 
 
+def _record_local_allgather(monkeypatch, record) -> None:
+    """Make the local MPI communicator record each allgather of one rank."""
+
+    def allgather(value):
+        record("allgather")
+        return [value]
+
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(wl, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(wl, "local_mpi_comm", lambda: mock.Mock(allgather=allgather))
+
+
 def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
     # Rank-local caches can diverge, so a hit on one rank and a miss on
-    # another must enqueue the SAME collectives in the same order (Allreduce
-    # from _get_local_available_host_memory, then Barrier) or the job
-    # deadlocks. Record the sequence each path produces and compare.
+    # another must enqueue the SAME collectives in the same order (the two
+    # allgathers of the prefetch) or the job deadlocks. Record the sequence
+    # each path produces and compare.
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 60)
 
     checkpoint_dir = tmp_path / "foo"
     checkpoint_dir.mkdir()
@@ -414,14 +435,7 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
     sequences = {"miss": [], "hit": []}
     current: list = []
 
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.models.checkpoints.hf.weight_loader.local_mpi_barrier",
-        lambda: current.append("barrier"),
-    )
-
-    def record_allreduce():
-        current.append("allreduce")
-        return 1 << 60  # plenty of host memory
+    _record_local_allgather(monkeypatch, lambda name: current.append(name))
 
     with (
         mock.patch.object(
@@ -430,27 +444,23 @@ def test_cache_hit_and_miss_issue_identical_collectives(tmp_path, monkeypatch):
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ),
         mock.patch.object(loader, "prefetch_files"),
-        mock.patch.object(
-            HfWeightLoader,
-            "_get_local_available_host_memory",
-            side_effect=record_allreduce,
-        ),
     ):
         current = sequences["miss"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
         current = sequences["hit"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
 
-    assert sequences["miss"] == ["allreduce", "barrier"]
+    assert sequences["miss"] == ["allgather", "allgather"]
     assert sequences["hit"] == sequences["miss"]  # divergence-safe ordering
 
 
 def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
     # Ranks check host memory on their own, so near the limit one rank can
     # skip the cache while another misses: the skip must enqueue the same
-    # collectives as a miss (Allreduce, then Barrier).
+    # collectives as a miss (the two allgathers of the prefetch).
 
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 60)
 
     checkpoint_dir = tmp_path / "foo"
     checkpoint_dir.mkdir()
@@ -460,14 +470,7 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
     sequences = {"miss": [], "skip": []}
     current: list = []
 
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.models.checkpoints.hf.weight_loader.local_mpi_barrier",
-        lambda: current.append("barrier"),
-    )
-
-    def record_allreduce():
-        current.append("allreduce")
-        return 1 << 60  # plenty of host memory
+    _record_local_allgather(monkeypatch, lambda name: current.append(name))
 
     with (
         mock.patch.object(
@@ -476,11 +479,6 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ),
         mock.patch.object(loader, "prefetch_files"),
-        mock.patch.object(
-            HfWeightLoader,
-            "_get_local_available_host_memory",
-            side_effect=record_allreduce,
-        ),
     ):
         current = sequences["miss"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
@@ -490,7 +488,7 @@ def test_cache_skip_issues_the_miss_collectives(tmp_path, monkeypatch):
         current = sequences["skip"]
         loader.load_weights(str(checkpoint_dir), mapping=Mapping())
 
-    assert sequences["miss"] == ["allreduce", "barrier"]
+    assert sequences["miss"] == ["allgather", "allgather"]
     assert sequences["skip"] == sequences["miss"]
     assert len(wl._WEIGHT_CACHE) == 0
 
@@ -555,9 +553,296 @@ def test_prefetch_one_file_resumes_reads_after_partial_populate(tmp_path, monkey
     assert sum(reported) == len(payload)
 
 
-def test_prefetch_one_file_missing_file_is_noop():
-    # Missing files must be silently skipped (no exception).
-    HfWeightLoader()._prefetch_one_file("/nonexistent/model.safetensors")
+def test_prefetch_one_file_raises_when_the_file_cannot_be_read():
+    # The caller records the error, so a file that was not read does not
+    # count as prefetched.
+    with pytest.raises(FileNotFoundError):
+        HfWeightLoader()._prefetch_one_file("/nonexistent/model.safetensors")
+
+
+def test_prefetch_status_is_native_when_a_file_cannot_be_read(tmp_path, monkeypatch):
+    # A file can become unreadable after the prefetch reads its size. The I/O
+    # status must then report effective=native and give the read error.
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
+    # CPU-only CI has no CUDA device from which local_mpi_rank can derive a rank.
+    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(wl, "local_mpi_size", lambda: 1)
+
+    checkpoint_dir = tmp_path / "foo"
+    checkpoint_dir.mkdir()
+    shard = checkpoint_dir / "model.safetensors"
+    shard.write_bytes(b"\0" * 4096)
+
+    def remove_the_shard_after_the_size_check():
+        shard.unlink()
+        return 1 << 40  # plenty of host memory
+
+    # The prefetch reads the available host memory after the file sizes.
+    monkeypatch.setattr(
+        wl, "effective_available_host_memory", remove_the_shard_after_the_size_check
+    )
+    loader = HfWeightLoader()
+    with (
+        mock.patch.object(
+            loader,
+            "_map_safetensors_files",
+            return_value=ConsumableWeightsDict({"foo.weight": object()}),
+        ),
+        mock.patch.object(wl.logger, "warning") as warning,
+    ):
+        loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+
+    status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
+    assert status.effective == "native"
+    # The reason names the error type and errno. The warning gives the full error.
+    assert status.fallback_reason == (
+        f"reading the checkpoint files failed (FileNotFoundError, errno {errno.ENOENT})"
+    )
+    prefetch_warnings = [
+        call.args[0] for call in warning.call_args_list if "Not prefetching" in call.args[0]
+    ]
+    assert len(prefetch_warnings) == 1 and str(shard) in prefetch_warnings[0]
+
+
+class _TwoRankNode:
+    """A node communicator of two local ranks, as local rank 0 sees it.
+
+    Each allgather returns the value of this rank and the value of the peer.
+    ``peer_values`` gives one function for each allgather. The function makes
+    the value of the peer from the value of this rank.
+    """
+
+    def __init__(self, *peer_values):
+        self.sent = []
+        self._peer_values = iter(peer_values)
+
+    @staticmethod
+    def Get_rank():
+        return 0
+
+    @staticmethod
+    def Get_size():
+        return 2
+
+    def allgather(self, value):
+        self.sent.append(value)
+        return [value, next(self._peer_values)(value)]
+
+
+def _two_rank_prefetch_loader(tmp_path, monkeypatch, node) -> tuple[HfWeightLoader, Path]:
+    """Return a prefetch loader whose local MPI communicator is ``node``, and its 4 KiB shard."""
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(wl, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(wl, "local_mpi_comm", lambda: node)
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
+    shard = tmp_path / "model.safetensors"
+    shard.write_bytes(b"\0" * 4096)
+    return HfWeightLoader(checkpoint_io_policy="prefetch"), shard
+
+
+@pytest.mark.parametrize("failing_rank", [0, 1])
+def test_prefetch_preparation_error_reaches_every_local_rank(tmp_path, monkeypatch, failing_rank):
+    # A rank that cannot read config.json joins both prefetch allgathers, so no
+    # peer waits in one. Then every rank raises. The failing rank keeps its error.
+    if failing_rank == 0:
+        healthy_peer = wl._PrefetchObservation(
+            error=None,
+            lazy=False,
+            files=(str(tmp_path / "model.safetensors"),),
+            backing_files=((0, 0, 4096),),
+            available_memory=1 << 40,
+        )
+        node = _TwoRankNode(lambda _observation: healthy_peer, lambda _reason: None)
+        expected = pytest.raises(OSError, match="^rank-local config failure$")
+    else:
+        node = _TwoRankNode(
+            lambda observation: observation._replace(error="OSError: rank-local config failure"),
+            lambda _reason: None,
+        )
+        expected = pytest.raises(
+            RuntimeError,
+            match="^Local rank 1 failed to prepare the checkpoint prefetch: "
+            "OSError: rank-local config failure$",
+        )
+    loader, _ = _two_rank_prefetch_loader(tmp_path, monkeypatch, node)
+    if failing_rank == 0:
+
+        def fail_config(_checkpoint_dir):
+            raise OSError("rank-local config failure")
+
+        monkeypatch.setattr(HfWeightLoader, "_checkpoint_model_type", staticmethod(fail_config))
+    with (
+        mock.patch.object(loader, "prefetch_files") as prefetch_files,
+        mock.patch.object(loader, "_map_safetensors_files") as map_files,
+        expected,
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
+
+    assert len(node.sent) == 2
+    prefetch_files.assert_not_called()
+    map_files.assert_not_called()
+
+
+def test_prefetch_raises_on_every_local_rank_when_a_peer_lists_no_files(tmp_path, monkeypatch):
+    # A peer that lists no SafeTensors file would load other files than this
+    # rank. Both ranks join both allgathers, then raise.
+    node = _TwoRankNode(
+        lambda observation: observation._replace(files=(), backing_files=()), lambda _reason: None
+    )
+    loader, _ = _two_rank_prefetch_loader(tmp_path, monkeypatch, node)
+    with (
+        mock.patch.object(loader, "prefetch_files") as prefetch_files,
+        mock.patch.object(loader, "_map_safetensors_files") as map_files,
+        pytest.raises(RuntimeError, match="different checkpoint formats"),
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
+
+    assert len(node.sent) == 2
+    prefetch_files.assert_not_called()
+    map_files.assert_not_called()
+
+
+@pytest.mark.parametrize("peer_change", ["files", "inode", "size"])
+def test_prefetch_status_is_native_when_local_ranks_select_different_files(
+    tmp_path, monkeypatch, peer_change
+):
+    # The ranks divide one ordered file list among them. When the lists or the
+    # files behind them differ, no rank reads, and each rank maps its own files.
+    def peer_observation(observation):
+        if peer_change == "files":
+            return observation._replace(
+                files=(*observation.files, "/peer/other.safetensors"),
+                backing_files=(*observation.backing_files, (0, 0, 1)),
+            )
+        ((device, inode, size),) = observation.backing_files
+        if peer_change == "inode":
+            return observation._replace(backing_files=((device, inode + 1, size),))
+        return observation._replace(backing_files=((device, inode, size + 1),))
+
+    node = _TwoRankNode(peer_observation, lambda reason: reason)
+    loader, shard = _two_rank_prefetch_loader(tmp_path, monkeypatch, node)
+    with (
+        mock.patch.object(loader, "prefetch_files") as prefetch_files,
+        mock.patch.object(
+            loader, "_map_safetensors_files", return_value=ConsumableWeightsDict({})
+        ) as map_files,
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
+
+    status = loader.last_checkpoint_io_status
+    assert (status.selected, status.effective) == ("prefetch", "native")
+    assert status.fallback_reason == "local ranks selected different checkpoint files"
+    assert node.sent[1] == status.fallback_reason
+    prefetch_files.assert_not_called()
+    map_files.assert_called_once_with([str(shard)])
+
+
+def test_prefetch_status_is_native_when_the_thread_pool_cannot_start(tmp_path, monkeypatch):
+    # A thread pool that cannot start a thread raises RuntimeError. The rank
+    # still joins the outcome allgather, and the model reads the files on demand.
+    class _PoolWithoutThreads:
+        def __init__(self, max_workers):
+            del max_workers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def submit(self, fn, *args):
+            raise RuntimeError("can't start new thread")
+
+    node = _TwoRankNode(lambda observation: observation, lambda _reason: None)
+    loader, _ = _two_rank_prefetch_loader(tmp_path, monkeypatch, node)
+    monkeypatch.setattr(wl, "ThreadPoolExecutor", _PoolWithoutThreads)
+    with (
+        mock.patch.object(
+            loader, "_map_safetensors_files", return_value=ConsumableWeightsDict({})
+        ) as map_files,
+        mock.patch.object(wl.logger, "warning") as warning,
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
+
+    reason = "reading the checkpoint files failed (RuntimeError)"
+    status = loader.last_checkpoint_io_status
+    assert (status.effective, status.fallback_reason) == ("native", reason)
+    assert node.sent[1] == reason
+    map_files.assert_called_once()
+    assert any("can't start new thread" in call.args[0] for call in warning.call_args_list)
+
+
+def test_prefetch_without_mpi_reads_the_files_of_its_gpu(tmp_path, monkeypatch):
+    # Without MPI, the processes of a node divide the files by GPU index. A
+    # process on GPU 2 of 8 reads files 2 and 10 of 12. With one shard, it
+    # reads no file and reports native: it cannot learn whether a peer read it.
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(wl, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 2)
+    monkeypatch.setattr(wl.torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(
+        wl, "local_mpi_comm", mock.Mock(side_effect=AssertionError("must not use MPI"))
+    )
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
+    files = [str(tmp_path / f"model-{index:05d}.safetensors") for index in range(12)]
+    loader = HfWeightLoader(checkpoint_io_policy="prefetch")
+    with mock.patch.object(loader, "_prefetch_one_file") as prefetch_one_file:
+        loader.prefetch_files(files)
+
+    assert [call.args[0] for call in prefetch_one_file.call_args_list] == [files[2], files[10]]
+
+    shard = tmp_path / "model.safetensors"
+    shard.write_bytes(b"\0" * 4096)
+    with (
+        mock.patch.object(loader, "_prefetch_one_file") as prefetch_one_file,
+        mock.patch.object(
+            loader, "_map_safetensors_files", return_value=ConsumableWeightsDict({})
+        ) as map_files,
+    ):
+        loader.load_weights(str(tmp_path), mapping=Mapping())
+
+    status = loader.last_checkpoint_io_status
+    assert (status.selected, status.effective) == ("prefetch", "native")
+    assert status.fallback_reason == (
+        "without MPI, the processes divide the files by GPU index, and this process has no file"
+    )
+    prefetch_one_file.assert_not_called()
+    map_files.assert_called_once_with([str(shard)])
+
+
+def test_prefetch_files_reads_every_file_after_a_failed_read(tmp_path, monkeypatch):
+    # The rank has more files than threads. A failed read must not cancel
+    # the queued reads of its other files. The process has the only GPU.
+    monkeypatch.setattr(wl, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(wl.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(wl.multiprocessing, "cpu_count", lambda: 1)
+    files = [str(tmp_path / f"model-{index:05d}.safetensors") for index in range(8)]
+    read_files = []
+    read_lock = threading.Lock()
+
+    def read(file_name, _report_progress=None):
+        with read_lock:
+            read_files.append(file_name)
+        if file_name == files[0]:
+            raise OSError(errno.EIO, "cannot read the file", file_name)
+        # The other reads take time, so that most of them are still queued
+        # when the first read fails.
+        time.sleep(0.05)
+
+    loader = HfWeightLoader()
+    with mock.patch.object(loader, "_prefetch_one_file", side_effect=read):
+        with pytest.raises(OSError, match="cannot read the file"):
+            loader.prefetch_files(files)
+
+    assert sorted(read_files) == files
 
 
 def test_prefetch_one_file_logs_partial_populate_once(tmp_path, monkeypatch):
@@ -657,10 +942,9 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wl, "_PREFETCH_CHUNK_SIZE_BYTES", mmap.PAGESIZE)
     monkeypatch.setattr(wl, "_PREFETCH_LOG_INTERVAL_SEC", 0.0)
-    # prefetch_files shards its input across local MPI ranks; pin to a single
+    # prefetch_files shards its input across the local ranks; pin to a single
     # rank so the asserted file set does not depend on how tests are launched.
-    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
-    monkeypatch.setattr(wl, "local_mpi_size", lambda: 1)
+    single_rank = mock.Mock(**{"Get_rank.return_value": 0, "Get_size.return_value": 1})
     files = []
     for i in range(3):
         file = tmp_path / f"model-0000{i}-of-00003.safetensors"
@@ -668,7 +952,7 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
         files.append(str(file))
 
     with mock.patch.object(wl.logger, "info") as info:
-        HfWeightLoader().prefetch_files(files)
+        HfWeightLoader().prefetch_files(files, single_rank)
 
     progress_logs = [call for call in info.call_args_list if "Prefetch progress" in str(call)]
     # Every chunk logs when the interval is zero: 3 files x 4 KB at a 1 KB
@@ -676,16 +960,9 @@ def test_prefetch_files_emits_progress_heartbeat(tmp_path, monkeypatch):
     assert len(progress_logs) >= 12
 
 
-@pytest.mark.parametrize(
-    ("model_type", "prefetches"),
-    [
-        pytest.param("kimi_k3", False, id="kimi_k3"),
-        pytest.param("glm5_next", True, id="glm5_next"),
-        pytest.param("glm5_next_text", True, id="glm5_next_text"),
-        pytest.param("inkling2", True, id="inkling2"),
-    ],
-)
-def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
+@pytest.mark.parametrize("policy", ["native", "prefetch"])
+@pytest.mark.parametrize("model_type", ["kimi_k3", "glm5_next"])
+def test_lazy_load_records_the_checkpoint_dir(tmp_path, monkeypatch, model_type, policy):
     """A model that re-opens shards itself needs the directory back.
 
     Kimi K3 streams its rank-local experts per shard file to avoid holding
@@ -694,19 +971,24 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
     without this the model silently fell back to the shared mapping and the
     step was OOM-killed.
 
-    The native load prefetches a lazy checkpoint as it does the other
-    checkpoints, but not for a model that drops the page cache itself.
+    The prefetch policy reads a lazy checkpoint into the page cache first,
+    as it does the other checkpoints. The native policy reads nothing in
+    advance.
     """
 
     import safetensors.torch
     import torch
 
+    # The prefetch decision must not depend on the memory of the test host.
+    monkeypatch.setattr(wl, "effective_available_host_memory", lambda: 1 << 40)
+    # The test runs in one process. Do not use MPI for the prefetch collectives.
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     stored = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     shard = tmp_path / "model-00001-of-00001.safetensors"
     safetensors.torch.save_file({"w": stored}, shard)
 
-    loader = HfWeightLoader()
+    loader = HfWeightLoader(checkpoint_io_policy=policy)
     try:
         with mock.patch.object(loader, "prefetch_files") as prefetch_files:
             weights = loader.load_weights(str(tmp_path), Mapping())
@@ -714,10 +996,11 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type, prefetches):
         assert weights.checkpoint_dir == str(tmp_path)
         assert not torch.is_tensor(weights["w"])
         torch.testing.assert_close(weights["w"][:], stored, rtol=0, atol=0)
-        if prefetches:
+        if policy == "prefetch":
             prefetch_files.assert_called_once_with([str(shard)])
         else:
             prefetch_files.assert_not_called()
+        assert loader.last_checkpoint_io_status.effective == policy
     finally:
         loader.cleanup()
 
