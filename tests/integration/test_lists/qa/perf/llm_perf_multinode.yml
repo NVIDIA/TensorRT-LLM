@@ -90,6 +90,13 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_minimax-m3-fp4_8k1k_con30_ctx1_tp4_gen2_tp4_eplb0_eagle3_ccb-NIXL]
   # GB300 MiniMax-M3 stress
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_stress-minimax-m3-fp4_8k1k_ctx4_tp4_gen1_dep8_eplb0_eagle3_ccb-NIXL]
+  # GB300 Muse Spark Open NVFP4, two-node 1P1D TP4/EP4.
+  # min_latency
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_muse-spark-open-nvfp4_8k1k_con1_ctx1_tep4_gen1_tep4_ccb-NIXL] | 02:00:00
+  # intermediate
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_muse-spark-open-nvfp4_8k1k_con32_ctx1_tep4_gen1_tep4_ccb-NIXL] | 02:00:00
+  # max_throughput
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_muse-spark-open-nvfp4_8k1k_con256_ctx1_tep4_gen1_tep4_ccb-NIXL] | 02:00:00
   # GB300 Qwen3.8-Flash-Next NVFP4 aggregated: AgentX multi-turn trace replay, one GPU, fixed acceptance length 3
   - perf/test_perf_sanity.py::test_e2e[aggr-gb300_qwen3_8_flash_next_nvfp4_agentx-tp1_mtp3_agentx_con1]
 

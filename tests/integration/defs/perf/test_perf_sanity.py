@@ -2546,7 +2546,9 @@ class ServerConfig:
         self.extra_llm_api_config_path = server_config_data.get("extra_llm_api_config_path", "")
 
         # attention_dp_config
-        attention_dp_config = server_config_data.get("attention_dp_config", {})
+        attention_dp_config = server_config_data.get("attention_dp_config")
+        if attention_dp_config is None:
+            attention_dp_config = {}
         self.attention_dp_balance = attention_dp_config.get("enable_balance", False)
         self.batching_wait_iters = attention_dp_config.get("batching_wait_iters", 0)
         self.timeout_iters = attention_dp_config.get("timeout_iters", 60)
@@ -2607,7 +2609,9 @@ class ServerConfig:
                 self.name += f"_spec{self.cache_transceiver_backend}"
 
         # speculative_config
-        speculative_config = server_config_data.get("speculative_config", {})
+        speculative_config = server_config_data.get("speculative_config")
+        if speculative_config is None:
+            speculative_config = {}
         self.spec_decoding_type = speculative_config.get("decoding_type", "")
         # MTP user config migrated from num_nextn_predict_layers to max_draft_len.
         # Keep both DB field names populated for perf/baseline compatibility while
@@ -2771,15 +2775,14 @@ class ServerConfig:
             config_data["env_overrides"] = env_overrides
 
         # Handle speculative_model path conversion
-        if (
-            "speculative_config" in config_data
-            and "speculative_model" in config_data["speculative_config"]
-        ):
-            spec_model = config_data["speculative_config"]["speculative_model"]
+        speculative_config = config_data.get("speculative_config")
+        if isinstance(speculative_config, dict):
+            spec_model = speculative_config.get("speculative_model")
             if spec_model:
-                config_data["speculative_config"]["speculative_model"] = os.path.join(
-                    llm_models_root(), spec_model
-                )
+                config_data["speculative_config"] = {
+                    **speculative_config,
+                    "speculative_model": os.path.join(llm_models_root(), spec_model),
+                }
 
         # Resolve `moe_config.load_balancer` when it is a repo-relative path
         # string. The TRT-LLM engine accepts either a dict (inline) or a path
