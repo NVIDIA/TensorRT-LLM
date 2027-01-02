@@ -70,6 +70,7 @@ _KV_ITER_STATS_KEYS: tuple[str, ...] = (
     "iterSuspendedRequests",
     "iterResumedRequests",
     "iterDiskPrefetchBlocks",
+    "iterDiskIo",
     "iterCachedTokensByLevel",
     "iterConnectorCachedTokens",
     "iterAlignmentForfeitedConnectorTokens",

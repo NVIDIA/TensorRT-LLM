@@ -47,6 +47,7 @@ _RANK_FIELDS = frozenset(
         "iterSuspendedRequests",
         "iterResumedRequests",
         "iterDiskPrefetchBlocks",
+        "iterDiskIo",
         "iterCachedTokensByLevel",
         "iterConnectorCachedTokens",
         "gpuMemUsage",

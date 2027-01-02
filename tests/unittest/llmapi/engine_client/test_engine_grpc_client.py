@@ -987,6 +987,7 @@ def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics()
     observations = {
         "kvTransferOutcomes": {"success": 1, "error": 2, "timeout": 3},
         "conversationActivity": {"10m": {"unique": 4, "complete": 1}},
+        "iterDiskIo": {"readBytes": 64, "queueDepth": 1},
     }
     stat = pb.stats_pb2.IterationStats(kv_iter_stats_json=json.dumps(observations).encode())
     transfer = stat.request_stats.add(engine_request_id=1).dis_serving
