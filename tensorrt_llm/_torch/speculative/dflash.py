@@ -32,6 +32,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
 from ..attention.metadata.core import TrtllmCoreMetadata
+from ..kernels.ordered_top_k import merge_top_k_pairs, ordered_top_k, shard_top_k_pairs
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
@@ -3647,7 +3648,7 @@ class DFlashWorker(SpecWorkerBase):
         """
         shard = gen_logits.shape[-1]
         if shard == full_vocab:
-            unary_logits, candidate_ids = torch.topk(gen_logits, top_k, dim=-1)
+            unary_logits, candidate_ids = ordered_top_k(gen_logits, top_k)
             return candidate_ids, unary_logits, gen_logits
 
         mapping = self.mapping
@@ -3664,13 +3665,10 @@ class DFlashWorker(SpecWorkerBase):
 
         from ..distributed.ops import allgather
 
-        local_values, local_ids = torch.topk(gen_logits, top_k, dim=-1)
-        local_ids = local_ids + mapping.tp_rank * shard
         # Interleaved (id, value) pairs, matching _get_local_max_and_combined.
-        combined = torch.stack([local_ids.float(), local_values.float()], dim=-1).flatten(-2)
+        combined = shard_top_k_pairs(gen_logits, top_k, mapping.tp_rank * shard)
         gathered = allgather(combined, mapping, dim=-1)
-        unary_logits, selected = torch.topk(gathered[..., 1::2], top_k, dim=-1)
-        candidate_ids = gathered[..., 0::2].gather(-1, selected).long()
+        unary_logits, candidate_ids = merge_top_k_pairs(gathered, top_k)
         block_logits = gen_logits.new_full((*gen_logits.shape[:-1], full_vocab), float("-inf"))
         return candidate_ids, unary_logits, block_logits
 
