@@ -432,6 +432,24 @@ class WorkerExtension:
             ):
                 module.post_load_weights()
 
+    def _reject_kv_connector_store(self, action: str) -> None:
+        """Refuse a weight refit while a KV cache connector loads or saves KV.
+
+        A connector store names KV by the tokens and the connector configuration, not by the
+        weights. ``reset_prefix_cache`` clears only the local reuse state. After a refit, the
+        store can thus still serve KV that the previous weights computed.
+
+        Raises:
+            RuntimeError: If the engine has a KV cache connector that loads or saves KV.
+        """
+        if getattr(self.engine, "_kv_connector_moves_kv", False):
+            raise RuntimeError(
+                f"{action} is not supported while a KV cache connector loads or saves KV. "
+                "The connector store keeps the KV that the previous weights computed, under "
+                "the same keys, and a prefix cache reset does not clear it. Remove "
+                "kv_connector_config, or use a connector role that does not transfer KV."
+            )
+
     @control_action_decorator
     def update_weights(self, ipc_handles: Optional[dict] = None):
         """Update model weights from IPC (Inter-Process Communication) handles.
@@ -451,8 +469,10 @@ class WorkerExtension:
         Raises:
             ValueError: If the current device's UUID is not found in ``ipc_handles`` or a
                         serialized handle payload is malformed or fails validation.
+            RuntimeError: If a KV cache connector loads or saves KV. The weights do not change.
             Exception: Re-raises any exception encountered during weight update.
         """
+        self._reject_kv_connector_store("update_weights")
         try:
             if not hasattr(self.engine.model_engine.model, "first_pre_reload_weights"):
                 self.begin_weight_update()
@@ -529,7 +549,12 @@ class WorkerExtension:
         Drains in-flight requests first, like update_weights(): clearing the reuse state
         detaches the whole radix tree, and a request that is still holding blocks from it
         would go on committing into the detached subtree.
+
+        Raises:
+            RuntimeError: If a KV cache connector loads or saves KV, because the reset
+                cannot clear the connector store.
         """
+        self._reject_kv_connector_store("reset_prefix_cache")
         self.engine.reset_prefix_cache()
 
     @control_action_decorator
