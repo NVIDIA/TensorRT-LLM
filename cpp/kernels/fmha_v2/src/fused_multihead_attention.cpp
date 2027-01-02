@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1615,10 +1615,12 @@ int main(int argc, char** argv)
             { // s_kv
                 // Are both the query and the key inside the sequence?
                 bool valid = (si < actual_seqlen) && (so < actual_seqlen);
-                // FIXME: add random mask generator.
-                //  attention_mask_type == Attention_mask_type::CUSTOM_MASK
-                if (attention_mask_type == Attention_mask_type::CUSTOM_MASK
-                    || attention_mask_type == Attention_mask_type::CAUSAL
+                if (attention_mask_type == Attention_mask_type::CUSTOM_MASK)
+                {
+                    // A checkerboard tests masked keys in tiles before the causal diagonal.
+                    valid = valid && (so % 2 == si % 2);
+                }
+                else if (attention_mask_type == Attention_mask_type::CAUSAL
                     || attention_mask_type == Attention_mask_type::SLIDING_OR_CHUNKED_CAUSAL)
                 {
                     valid = valid && (so >= si);
