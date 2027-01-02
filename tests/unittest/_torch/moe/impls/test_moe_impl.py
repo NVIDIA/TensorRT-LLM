@@ -14,6 +14,7 @@
 # limitations under the License.
 """MoE implementation unit tests."""
 
+import ast
 import collections
 import dataclasses
 import importlib
@@ -52,9 +53,16 @@ from _torch.moe.moe_test_utils import (
     supports_autotuner_capture,
 )
 from _torch.moe.quantize_utils import get_test_quant_params
+from profiler_test_utils import (
+    decode_node_metadata,
+    execution_trace_observer,
+    profiler_nodes,
+    select_regions,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import check_accuracy, getSMVersion, skip_pre_blackwell
 
+from tensorrt_llm import _profiler
 from tensorrt_llm._torch.autotuner import AutoTuner, OptimizationProfile, autotune
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import _select_explicit_fallback_tactic
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
@@ -556,6 +564,78 @@ def test_fused_comm_dummy_allreduce_brackets_every_chunk(
         assert events == chunk_events * num_chunks
         assert chunk_sizes == _split_chunk(num_tokens, num_chunks)
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "fallback"])
+def test_rubin_routing_profiles_local_rows_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, direct: bool
+) -> None:
+    """Report local rows once and keep the full launch buffer for the kernel."""
+    select_regions(monkeypatch, "moe")
+    # Importing the Rubin target loads SM107 native ops. Run its real chunk method on CPU.
+    source = (
+        Path(__file__).resolve().parents[5]
+        / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa"
+        / "glm_5_2_nvfp4__sm_107__high_throughput/_experts.py"
+    )
+    experts = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "Glm52MegaMoENvfp4Experts"
+    )
+    chunk = next(
+        node for node in experts.body if isinstance(node, ast.FunctionDef) and node.name == "_chunk"
+    )
+    x = torch.ones((2, 16))
+    ids = torch.zeros((4 if direct else 2, 1), dtype=torch.int32)
+    routes = ids, torch.ones_like(ids, dtype=torch.float32)
+    launch = Mock(return_value=x)
+    namespace: dict[str, Any] = {
+        "torch": torch,
+        "MegaMoeBuffers": SimpleNamespace,
+        "MegaMoeLaunchBucket": SimpleNamespace,
+        "_profiler": _profiler,
+        "_PROFILE_MOE_ROUTING": _profiler.custom_region_enabled("moe"),
+        "_direct_routes": lambda bucket, n: routes if direct else None,
+        "megamoe_cutedsl_nvfp4": launch,
+        "ExpertStatistic": SimpleNamespace(should_record=lambda: False),
+        "get_calibrator": lambda: SimpleNamespace(mode=None),
+        "Mode": SimpleNamespace(NONE=None),
+    }
+    exec(compile(ast.Module(body=[chunk], type_ignores=[]), str(source), "exec"), namespace)
+    routing = SimpleNamespace(
+        layer_idx=7, num_experts=256, n_group=1, topk_group=1, route=Mock(return_value=routes)
+    )
+    layer = SimpleNamespace(
+        routing=routing,
+        dummy_all_reduce=None,
+        fc31_act_scale=None,
+        fc31_input_scale=None,
+        weight_view=None,
+    )
+    properties = SimpleNamespace(supports_direct_inputs=True, masks_invalid_routes=False)
+    bucket = SimpleNamespace(
+        kernel=SimpleNamespace(capacity=4, properties=properties),
+        bufs=SimpleNamespace(activation_sf=torch.empty(4, 1)),
+    )
+    path = tmp_path / "routing.json"
+    with execution_trace_observer(path) as observer:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+            record_shapes=True,
+            execution_trace_observer=observer,
+        ):
+            output = namespace["_chunk"](
+                layer, x, torch.zeros(2, 256), torch.zeros(256), bucket, False
+            )
+    assert output is x
+    assert launch.call_args.kwargs["topk_idx"] is ids
+    assert (launch.call_args.kwargs["fused_stage"] is not None) is direct
+    (node,) = profiler_nodes(path, "trtllm::moe_routing")
+    _, fields = decode_node_metadata(node)
+    assert fields["moe.num_tokens"] == 2
+    assert fields["moe.experts_per_token"] == 1
 
 
 @pytest.mark.cpu_only
