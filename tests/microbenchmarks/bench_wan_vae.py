@@ -205,19 +205,23 @@ def _init_parallel(world_size: int, split_dim: str):
         return 0, None
     import torch.distributed as dist
 
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+    from tensorrt_llm._torch.distributed.pg_utils import new_process_group
     from tensorrt_llm._torch.visual_gen.modules.vae.parallel_vae_interface import ParallelVAEFactory
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
-    dist.init_process_group("nccl")
+    init_torch_distributed(
+        backend="nccl", rank=int(os.environ["RANK"]), world_size=int(os.environ["WORLD_SIZE"])
+    )
     if dist.get_world_size() != world_size:
         raise RuntimeError(
             f"torchrun started {dist.get_world_size()} ranks, --world-size is {world_size}"
         )
     ranks = list(range(world_size))
-    pg = dist.new_group(ranks, use_local_synchronization=False)
+    pg = new_process_group(ranks, use_local_synchronization=False)
     adj_groups = [
-        dist.new_group([ranks[i], ranks[i + 1]], use_local_synchronization=False)
+        new_process_group([ranks[i], ranks[i + 1]], use_local_synchronization=False)
         for i in range(world_size - 1)
     ]
 

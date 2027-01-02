@@ -43,6 +43,7 @@ import torch
 import torch.distributed as dist
 
 from tensorrt_llm._torch.distributed import all_to_all_4d
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 
 from ._worker_pool import run_distributed
 
@@ -189,8 +190,8 @@ def _multi_pg_logic(rank: int, world_size: int):
     # Two PGs, same membership (all ranks), but new_group assigns distinct
     # group_names — so getOrCreateOp must cache one op per PG-name and
     # set_group_info must register both.
-    pg_a = dist.new_group(ranks=list(range(world_size)))
-    pg_b = dist.new_group(ranks=list(range(world_size)))
+    pg_a = new_process_group(ranks=list(range(world_size)))
+    pg_b = new_process_group(ranks=list(range(world_size)))
     assert isinstance(pg_a, dist.ProcessGroup)
     assert isinstance(pg_b, dist.ProcessGroup)
     assert pg_a.group_name != pg_b.group_name, "new_group should yield distinct names"
@@ -249,7 +250,7 @@ def _slot_memory_logic(rank: int, world_size: int):
     x = torch.randn(B, S_local, H, D, dtype=torch.bfloat16, device=device)
     small = x.numel() * x.element_size()
     # A group of its own gets a fresh slot ring, whatever ran in this worker before.
-    pg = dist.new_group(ranks=list(range(world_size)))
+    pg = new_process_group(ranks=list(range(world_size)))
     assert isinstance(pg, dist.ProcessGroup)
     pg_boxed = pg.boxed()
     side_stream = torch.cuda.Stream(device=device)
@@ -313,7 +314,7 @@ def _slot_memory_logic(rank: int, world_size: int):
     # Capture-aware retirement: if a CUDA graph captures the three slots and a
     # larger eager call resizes them, the old generation stays retired until
     # release so replaying the captured graph still produces exact output.
-    pg_cap = dist.new_group(ranks=list(range(world_size)))
+    pg_cap = new_process_group(ranks=list(range(world_size)))
     assert isinstance(pg_cap, dist.ProcessGroup)
     pg_cap_boxed = pg_cap.boxed()
     cap_count, cap_size = recorded()
@@ -357,7 +358,7 @@ def _worker_report_logic(rank: int, world_size: int):
 
     os.environ["TLLM_MEM_MONITOR"] = "1"
     device = torch.device(f"cuda:{rank}")
-    pg = dist.new_group(ranks=list(range(world_size)))
+    pg = new_process_group(ranks=list(range(world_size)))
     x = torch.randn(2, 64, world_size * 8, 128, dtype=torch.bfloat16, device=device)
     monitor = WorkerMemoryMonitor(device_id=rank, rank=rank, world_size=world_size)
     try:

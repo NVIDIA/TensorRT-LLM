@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from typing import cast
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm.mapping import Mapping
 
 from ....ops.gemm.mxfp8_linear import MXFP8_LOWM_MAX_M
@@ -142,7 +144,10 @@ def tray_process_group(mapping: Mapping) -> dist.ProcessGroup:
     ensure_cutedsl_torch_distributed(mapping.world_size)
     begin = mapping.tp_rank // GROUP_SIZE * GROUP_SIZE
     ranks = mapping.tp_group[begin : begin + GROUP_SIZE]
-    return dist.new_group(ranks=ranks, backend="nccl", use_local_synchronization=True)
+    return cast(
+        dist.ProcessGroup,
+        new_process_group(ranks=ranks, backend="nccl", use_local_synchronization=True),
+    )
 
 
 class KdaVerifyProjectionGroup:

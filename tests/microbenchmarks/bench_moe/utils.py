@@ -74,8 +74,10 @@ def _ensure_dist_for_megamoe(moe_backend: str, rank: int, world_size: int) -> No
         raise RuntimeError("CUDA required for MegaMoE backend")
     if dist.is_initialized():
         return
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     if world_size == 1:
-        dist.init_process_group(
+        init_torch_distributed(
             backend="nccl",
             store=dist.HashStore(),
             rank=rank,
@@ -93,7 +95,7 @@ def _ensure_dist_for_megamoe(moe_backend: str, rank: int, world_size: int) -> No
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["LOCAL_RANK"] = str(local_mpi_rank())
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world_size)
 
 
 def _compute_stats(values: List[float]) -> Dict[str, float]:

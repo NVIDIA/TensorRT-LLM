@@ -21,6 +21,7 @@ import socket
 import pytest
 import torch
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_pack_gather as op
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_round_trip as rt
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
@@ -71,7 +72,7 @@ def _rank_main(rank: int, port: int, world: int) -> None:
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world)
     try:
         device = torch.device("cuda", rank)
         steps = rt.LamportSteps()

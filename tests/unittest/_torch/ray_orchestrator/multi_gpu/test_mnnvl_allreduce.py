@@ -86,7 +86,9 @@ class MnnvlAllReduceWorker:
         if self.rank != 0:
             self.store = self._create_tcp_store(port)
 
-        torch.distributed.init_process_group(
+        from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+        init_torch_distributed(
             backend="cuda:nccl,cpu:gloo",
             store=self.store,
             world_size=self.world_size,

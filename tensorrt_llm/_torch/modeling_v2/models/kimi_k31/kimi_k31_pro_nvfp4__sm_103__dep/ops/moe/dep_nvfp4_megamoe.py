@@ -126,6 +126,7 @@ def _megamoe_ep_group(mapping: Mapping):
     import torch.distributed as dist
 
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+    from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 
     # Bootstrap torch.distributed WORLD across all ranks (including PP stages).
     ensure_cutedsl_torch_distributed(mapping.world_size)
@@ -155,7 +156,7 @@ def _megamoe_ep_group(mapping: Mapping):
     for group_ranks in mapping.moe_ep_groups:
         key = tuple(group_ranks)
         if key not in _EP_SUBGROUP_CACHE:
-            _EP_SUBGROUP_CACHE[key] = dist.new_group(ranks=list(group_ranks), backend="nccl")
+            _EP_SUBGROUP_CACHE[key] = new_process_group(ranks=list(group_ranks), backend="nccl")
     return _EP_SUBGROUP_CACHE[my_key]
 
 

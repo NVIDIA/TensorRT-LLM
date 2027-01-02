@@ -26,6 +26,7 @@ from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
@@ -150,10 +151,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
             if self.text_encoder_tp_size == world_size:
                 group = dist.group.WORLD
             else:
-                group = dist.new_group(
-                    ranks=text_encoder_tp_ranks,
-                    use_local_synchronization=False,
-                )
+                group = VisualGenMapping.create_process_group(ranks=text_encoder_tp_ranks)
             if self.rank in text_encoder_tp_ranks:
                 self._text_encoder_tp_group = group
 

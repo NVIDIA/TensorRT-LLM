@@ -223,8 +223,11 @@ def _check_released_prompt(rank: int, device: torch.device, group: dist.ProcessG
 
 def _worker(rank: int, rendezvous: str, world_size: int, released: bool) -> None:
     torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+    from tensorrt_llm._torch.distributed.pg_utils import new_process_group
+
+    init_torch_distributed(
+        backend="nccl",
         init_method=rendezvous,
         rank=rank,
         world_size=world_size,
@@ -236,7 +239,7 @@ def _worker(rank: int, rendezvous: str, world_size: int, released: bool) -> None
         group = (
             dist.group.WORLD
             if world_size == 2
-            else dist.new_group(ranks=[0, 1], timeout=timedelta(seconds=180))
+            else new_process_group(ranks=[0, 1], timeout=timedelta(seconds=180))
         )
         if released:
             _check_released_prompt(rank, torch.device("cuda", rank), group)

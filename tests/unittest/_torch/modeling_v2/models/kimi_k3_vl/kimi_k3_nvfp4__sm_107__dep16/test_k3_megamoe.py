@@ -127,7 +127,14 @@ def _init_dist(rank: int) -> None:
             is_master=False,
             wait_for_workers=False,
         )
-    dist.init_process_group(backend="nccl", store=store, rank=rank, world_size=WORLD)
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
+    init_torch_distributed(
+        backend="nccl",
+        store=store,
+        rank=rank,
+        world_size=WORLD,
+    )
 
 
 def _rand_nvfp4(n: int, k: int, gen):

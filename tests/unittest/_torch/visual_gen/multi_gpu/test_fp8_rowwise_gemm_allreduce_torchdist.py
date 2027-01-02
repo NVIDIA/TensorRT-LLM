@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp8RowwiseGemmAllreduceRunner
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod, Linear, TensorParallelMode
 from tensorrt_llm._torch.utils import Fp8PerTokenQuantizedTensor
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -719,7 +720,7 @@ def _run_subgroup_bias(rank: int, world_size: int) -> None:
     """On a group of the last two ranks, its rank 0 adds the bias, not global rank 0."""
     members = [world_size - 2, world_size - 1]
     # Every rank creates the group; the runner needs its CPU backend.
-    group = dist.new_group(members, backend="cuda:nccl,cpu:gloo")
+    group = new_process_group(members, backend="cuda:nccl,cpu:gloo")
     if rank not in members:
         return
     assert isinstance(group, dist.ProcessGroup)
