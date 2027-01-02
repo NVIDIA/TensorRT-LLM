@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import gc
 from types import MethodType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, call
 
 import pytest
 import torch
+from torch._subclasses import FakeTensorMode
 from triton.errors import TritonError
 
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
@@ -15,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import Decoder
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
 from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import (
+    DecodeGraphInputs,
     DecodeGraphOutputs,
     MultistepDecodeGraph,
 )
@@ -677,6 +681,105 @@ def test_multistep_capture_only_caches_success_and_bounds_retries(
         assert prepare() is graph
         assert prepare() is graph
     assert build.call_count == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("gc_enabled", [True, False])
+@pytest.mark.parametrize("fail_launch", [False, True])
+def test_multistep_capture_defers_cyclic_gc_and_restores_state(
+    monkeypatch: pytest.MonkeyPatch, gc_enabled: bool, fail_launch: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import multistep_decode_graph as module
+
+    original_gc_enabled = gc.isenabled()
+    original_threshold = gc.get_threshold()
+    capturing = False
+    events: list[tuple[str, bool]] = []
+    mid_capture_finalizations: list[bool] = []
+    outside_capture_finalizations: list[bool] = []
+
+    class FakeGraph:
+        def __init__(self, keep_graph: bool = False) -> None:
+            assert keep_graph
+
+        def capture_begin(self, *, capture_error_mode: str) -> None:
+            nonlocal capturing
+            assert capture_error_mode == "thread_local"
+            events.append(("begin", gc.isenabled()))
+            capturing = True
+
+        def capture_end(self) -> None:
+            nonlocal capturing
+            events.append(("end", gc.isenabled()))
+            capturing = False
+
+    class CyclicResource:
+        def __init__(self) -> None:
+            self.cycle = self
+
+        def __del__(self) -> None:
+            if capturing:
+                mid_capture_finalizations.append(True)
+            else:
+                outside_capture_finalizations.append(True)
+
+    def fake_launch(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        if not capturing:
+            assert gc.isenabled() == gc_enabled
+            return
+        CyclicResource()
+        # Allocate enough tracked containers to trigger automatic GC if enabled.
+        pressure = [[] for _ in range(gc.get_threshold()[0] + 100)]
+        assert pressure
+        if fail_launch:
+            raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(module.torch.cuda, "Stream", lambda: object())
+    monkeypatch.setattr(module.torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
+    monkeypatch.setattr(module.torch.cuda, "CUDAGraph", FakeGraph)
+    monkeypatch.setattr(module, "_launch_transition", fake_launch)
+
+    try:
+        if gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+        gc.set_threshold(50, 10, 10)
+        expected = (
+            pytest.raises(RuntimeError, match="launch failed")
+            if fail_launch
+            else contextlib.nullcontext()
+        )
+        with FakeTensorMode():
+            inputs = DecodeGraphInputs(
+                input_ids=torch.empty(3, dtype=torch.int32, device="cuda"),
+                draft_tokens=torch.empty(2, dtype=torch.int32, device="cuda"),
+                position_offsets=torch.empty(3, dtype=torch.int32, device="cuda"),
+                kv_offsets=torch.empty(1, dtype=torch.int32, device="cuda"),
+            )
+            outputs = DecodeGraphOutputs(
+                tokens=torch.empty(3, dtype=torch.int32, device="cuda"),
+                next_tokens=torch.empty(3, dtype=torch.int32, device="cuda"),
+                draft_tokens=torch.empty(2, dtype=torch.int32, device="cuda"),
+                accepted=torch.empty(1, dtype=torch.int32, device="cuda"),
+            )
+            with expected:
+                MultistepDecodeGraph(
+                    cast(torch.cuda.CUDAGraph, object()), inputs, outputs, followups=2
+                )
+        expected_captures = 1 if fail_launch else 3
+        assert events == [("begin", False), ("end", False)] * expected_captures
+        assert gc.isenabled() == gc_enabled
+        assert not mid_capture_finalizations
+        gc.collect()
+        assert len(outside_capture_finalizations) == expected_captures
+    finally:
+        gc.set_threshold(*original_threshold)
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
