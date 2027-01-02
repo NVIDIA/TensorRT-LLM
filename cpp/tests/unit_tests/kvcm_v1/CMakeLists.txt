@@ -35,6 +35,16 @@ endfunction()
 add_kvcm_v1_test(blockKeyTest host)
 add_kvcm_v1_test(radixBlockTreeTest host)
 add_kvcm_v1_test(cacheTransBufferTest gpu)
+add_tllm_gtest(
+  cacheFormatterValidationTest
+  OWNER
+  batch-manager
+  SOURCES
+  ../batch_manager/cacheFormatterValidationTest.cpp
+  LINK_LIBRARIES
+  tllm::batch_cache_transceiver
+  LABELS
+  "unit;batch-manager;gpu")
 add_kvcm_v1_test(bufferIndexHolderTest gpu)
 add_kvcm_v1_test(kvCacheManagerTest gpu)
 add_kvcm_v1_test(kvCacheManagerFabricMemoryTest gpu TEST_FILTER

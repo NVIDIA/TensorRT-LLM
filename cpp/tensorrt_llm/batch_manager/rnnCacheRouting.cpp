@@ -57,6 +57,13 @@ bool inquireSupport(CacheState const& selfConfig, CacheState const& destConfig)
     auto const& selfParallel = selfConfig.getParallelConfig();
     auto const& destParallel = destConfig.getParallelConfig();
 
+    if (!executor::kv_cache::isValidParallelConfig(selfParallel)
+        || !executor::kv_cache::isValidParallelConfig(destParallel))
+    {
+        TLLM_LOG_WARNING("RnnCacheFormatter::inquireSupport: invalid parallel config");
+        return false;
+    }
+
     if (selfParallel.mContextParallelism != 1 || destParallel.mContextParallelism != 1)
     {
         TLLM_LOG_WARNING("RnnCacheFormatter::inquireSupport: RNN only supports CP=1 (selfCP=%d, destCP=%d)",

@@ -43,19 +43,23 @@ using CacheState = executor::kv_cache::CacheState;
 inline bool needSendCache(CacheState const& selfConfig, CacheState const& destConfig, runtime::SizeType32 selfIdx,
     executor::kv_cache::TargetRanksInfo const& targetInfo)
 {
+    auto const& selfPar = selfConfig.getParallelConfig();
+    executor::kv_cache::validateParallelConfig(selfPar);
+    executor::kv_cache::validateParallelConfig(destConfig.getParallelConfig());
+    TLLM_CHECK_WITH_INFO(selfIdx >= 0, "Invalid selfIdx: %d (must be non-negative)", selfIdx);
+
     if (targetInfo.mDupHeadFactor <= 1)
     {
         return true;
     }
 
-    int selfCpSize = selfConfig.getParallelConfig().mContextParallelism;
-    int selfTpRank = (selfIdx % (selfConfig.getParallelConfig().mTensorParallelism * selfCpSize)) / selfCpSize;
+    int const selfCpSize = selfPar.mContextParallelism;
+    int const selfTpRank = (selfIdx % (selfPar.mTensorParallelism * selfCpSize)) / selfCpSize;
     int selfTpRankInDpGroup = selfTpRank;
 
-    if (selfConfig.getParallelConfig().mEnableAttentionDP)
+    if (selfPar.mEnableAttentionDP)
     {
-        int selfTPNumInDPGroup
-            = selfConfig.getParallelConfig().mTensorParallelism / selfConfig.getParallelConfig().mDPsize;
+        int const selfTPNumInDPGroup = selfPar.mTensorParallelism / selfPar.mDPsize;
         selfTpRankInDpGroup = selfTpRank % selfTPNumInDPGroup;
     }
 

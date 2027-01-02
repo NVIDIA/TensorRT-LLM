@@ -20,6 +20,8 @@
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <numeric>
 #include <sstream>
 
@@ -62,6 +64,10 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     auto const& peerParConfig = peerCacheState.getParallelConfig();
     auto const& selfParConfig = selfCacheState.getParallelConfig();
 
+    validateParallelConfig(peerParConfig);
+    validateParallelConfig(selfParConfig);
+    TLLM_CHECK_WITH_INFO(selfRank >= 0, "Invalid selfRank: %d (must be non-negative)", selfRank);
+
     auto const peerPPNum = peerParConfig.mPipelineParallelism;
     auto const selfPPNum = selfParConfig.mPipelineParallelism;
     auto const peerTPNum = peerParConfig.mTensorParallelism;
@@ -72,6 +78,10 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     auto const selfCPRank = selfRank % selfCPNum;
     auto const selfTPRank = (selfRank % (selfTPNum * selfCPNum)) / selfCPNum;
     auto const selfPPRank = selfRank / (selfTPNum * selfCPNum);
+
+    TLLM_CHECK(selfNumLayerPerPP.size() == static_cast<size_t>(selfPPNum));
+    TLLM_CHECK_WITH_INFO(
+        selfPPRank >= 0 && selfPPRank < selfPPNum, "Invalid selfPPRank %d for selfPPNum %d", selfPPRank, selfPPNum);
 
     int peerPPRankStart = 0;
     int mDomainPPSize = 1;
@@ -89,7 +99,6 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     }
 
     TLLM_CHECK(peerNumLayerPerPP.size() == static_cast<size_t>(peerPPNum));
-    TLLM_CHECK(selfNumLayerPerPP.size() == static_cast<size_t>(selfPPNum));
     int selfStartLayerId = 0;
     // global start layer id for selfPPrank, which is the sum of the layer num of the previous PP ranks.
     // compute the target PP ranks and layer num need to be fetched from each target PP rank, according to [global start
@@ -120,6 +129,7 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
         }
     }
     mDomainPPSize = static_cast<int>(targetPeerPPRanks.size());
+    TLLM_CHECK_WITH_INFO(mDomainPPSize > 0, "No overlapping peer PP ranks found");
     peerPPRankStart = targetPeerPPRanks.front();
     peerPPRankEnd = peerPPRankStart + mDomainPPSize;
     TLLM_CHECK(targetPeerPPLayerNum.size() == static_cast<size_t>(mDomainPPSize));
@@ -192,14 +202,20 @@ TargetRanksInfo TargetRanksInfoForDPImpl(kv_cache::CacheState const& peerCacheSt
     int mDupHeadFactor = 1;
     int mPeerDupHeadFactor = 1;
 
-    if (selfNbHeadsPerLayer * selfTPSizePerDPGroup > peerNbHeadsPerLayer * peerTPSizePerDPGroup)
+    int64_t const selfHeads = static_cast<int64_t>(selfNbHeadsPerLayer) * selfTPSizePerDPGroup;
+    int64_t const peerHeads = static_cast<int64_t>(peerNbHeadsPerLayer) * peerTPSizePerDPGroup;
+    auto const maxHeads = static_cast<int64_t>(std::numeric_limits<SizeType32>::max());
+    if (selfHeads > peerHeads)
     {
-        mDupHeadFactor = (selfNbHeadsPerLayer * selfTPSizePerDPGroup) / (peerNbHeadsPerLayer * peerTPSizePerDPGroup);
+        TLLM_CHECK_WITH_INFO(peerHeads > 0 && selfHeads <= maxHeads, "Invalid KV head counts: self %ld, peer %ld",
+            static_cast<long>(selfHeads), static_cast<long>(peerHeads));
+        mDupHeadFactor = static_cast<int>(selfHeads / peerHeads);
     }
-    if (peerNbHeadsPerLayer * peerTPSizePerDPGroup > selfNbHeadsPerLayer * selfTPSizePerDPGroup)
+    if (peerHeads > selfHeads)
     {
-        mPeerDupHeadFactor
-            = (peerNbHeadsPerLayer * peerTPSizePerDPGroup) / (selfNbHeadsPerLayer * selfTPSizePerDPGroup);
+        TLLM_CHECK_WITH_INFO(selfHeads > 0 && peerHeads <= maxHeads, "Invalid KV head counts: self %ld, peer %ld",
+            static_cast<long>(selfHeads), static_cast<long>(peerHeads));
+        mPeerDupHeadFactor = static_cast<int>(peerHeads / selfHeads);
     }
 
     TLLM_LOG_DEBUG(mpi::MpiComm::world().getRank(),
@@ -230,10 +246,42 @@ TargetRanksInfo targetIRanks(
 {
     auto const& peerHeads = peerCacheState.getModelConfig().mNbKvHeadsPerLayer;
     auto const& selfHeads = selfCacheState.getModelConfig().mNbKvHeadsPerLayer;
-    return TargetRanksInfoForDPImpl(peerCacheState, selfCacheState, selfRank,
+    SizeType32 const peerNbHeads = peerHeads.empty() ? 0 : peerHeads[0];
+    SizeType32 const selfNbHeads = selfHeads.empty() ? 0 : selfHeads[0];
+    auto targetInfo = TargetRanksInfoForDPImpl(peerCacheState, selfCacheState, selfRank,
         peerCacheState.getParallelConfig().mAttentionLayerNumPerPP,
-        selfCacheState.getParallelConfig().mAttentionLayerNumPerPP, peerHeads.empty() ? 0 : peerHeads[0],
-        selfHeads.empty() ? 0 : selfHeads[0]);
+        selfCacheState.getParallelConfig().mAttentionLayerNumPerPP, peerNbHeads, selfNbHeads);
+    if (!targetInfo.mIRanks.empty())
+    {
+        TLLM_CHECK_WITH_INFO(
+            selfNbHeads > 0 && peerNbHeads > 0, "Invalid KV head counts: self %d, peer %d", selfNbHeads, peerNbHeads);
+        auto const& peerPar = peerCacheState.getParallelConfig();
+        auto const& selfPar = selfCacheState.getParallelConfig();
+        int const selfTPPerDP
+            = selfPar.mEnableAttentionDP ? selfPar.mTensorParallelism / selfPar.mDPsize : selfPar.mTensorParallelism;
+        int const peerTPPerDP
+            = peerPar.mEnableAttentionDP ? peerPar.mTensorParallelism / peerPar.mDPsize : peerPar.mTensorParallelism;
+        int64_t const selfTotalHeads = static_cast<int64_t>(selfNbHeads) * selfTPPerDP;
+        int64_t const peerTotalHeads = static_cast<int64_t>(peerNbHeads) * peerTPPerDP;
+        TLLM_CHECK_WITH_INFO((selfTotalHeads >= peerTotalHeads && selfTotalHeads % peerTotalHeads == 0)
+                || (peerTotalHeads > selfTotalHeads && peerTotalHeads % selfTotalHeads == 0),
+            "Invalid KV head partition: total KV heads not evenly divisible (self %ld, peer %ld)",
+            static_cast<long>(selfTotalHeads), static_cast<long>(peerTotalHeads));
+        int const peerDomainTPSize = selfTPPerDP > peerTPPerDP ? selfTPPerDP / peerTPPerDP : 1;
+        TLLM_CHECK_WITH_INFO(targetInfo.mPeerDupHeadFactor > 0
+                && targetInfo.mDomainTPSize % targetInfo.mPeerDupHeadFactor == 0 && targetInfo.mDupHeadFactor > 0
+                && peerDomainTPSize % targetInfo.mDupHeadFactor == 0,
+            "Invalid KV head duplication factor (self dup %d for peer domain TP %d, peer dup %d for domain TP %d)",
+            targetInfo.mDupHeadFactor, peerDomainTPSize, targetInfo.mPeerDupHeadFactor, targetInfo.mDomainTPSize);
+        int const selfReducedTP = targetInfo.mDomainTPSize / targetInfo.mPeerDupHeadFactor;
+        int const peerReducedTP = peerDomainTPSize / targetInfo.mDupHeadFactor;
+        TLLM_CHECK_WITH_INFO(selfNbHeads >= selfReducedTP && selfNbHeads % selfReducedTP == 0
+                && peerNbHeads >= peerReducedTP && peerNbHeads % peerReducedTP == 0
+                && selfNbHeads / selfReducedTP == peerNbHeads / peerReducedTP,
+            "Invalid KV head partition: group head counts disagree (self %d/%d, peer %d/%d)", selfNbHeads,
+            selfReducedTP, peerNbHeads, peerReducedTP);
+    }
+    return targetInfo;
 }
 
 TargetRanksInfo targetIRanksForRnn(
