@@ -596,7 +596,9 @@ class QSASparseHooks(AttentionSparseHooks):
         )
 
         params = attention.sparse_params
-        max_kv_len = int(attn_metadata.kv_lens_runtime[: attn_metadata.num_seqs].max())
+        max_kv_len = attn_metadata.qsa_draft_loop_max_kv_len
+        if max_kv_len is None:
+            max_kv_len = int(attn_metadata.kv_lens_runtime[: attn_metadata.num_seqs].max())
         # The index cache is updated even below this cutoff so a request can
         # switch to sparse attention later without rebuilding its prefix.
         if max_kv_len <= params.dense_seq_len_threshold:
@@ -706,8 +708,8 @@ class QSASparseHooks(AttentionSparseHooks):
             # device-resident selection kernel as ordinary decode.  In
             # particular, do not derive its visible cache range from the host
             # KV-length mirror: speculative decoding advances the authoritative
-            # lengths on device and the host mirror is not updated between its
-            # sub-steps.
+            # lengths on device, whereas the host mirror is only an upper-bound
+            # estimate across speculative sub-steps.
             sequence_lengths = attn_metadata.qsa_sequence_lengths[:num_tokens]
             mtp_share_slot = None
             if params.mtp_index_share and attn_metadata.qsa_in_mtp_draft_loop:

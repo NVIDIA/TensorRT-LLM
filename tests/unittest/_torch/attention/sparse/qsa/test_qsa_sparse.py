@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.backends.sparse.qsa import (
     QSASparseMetadataParams,
     QSASparseParams,
@@ -44,6 +45,7 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.qsa.metadata import QSAAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.qsa.module import (
+    QSASparseHooks,
     _capture_mtp_shared_topk,
     _store_paged_kv_reference,
     expand_qsa_block_indices,
@@ -57,10 +59,12 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     QSA_SIDE_PLANES,
     Qwen4ExpHybridCacheManager,
 )
+from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 from tensorrt_llm._torch.speculative.interface import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
 )
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, MTPDecodingConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
 
@@ -2602,3 +2606,144 @@ def test_qsa_draft_table_replays_the_refreshed_draft_pages(monkeypatch) -> None:
 
     torch.testing.assert_close(target_seen, target_slots)
     torch.testing.assert_close(draft_seen, draft_slots)
+
+
+class _EnteredSparsePath(Exception):
+    """Sentinel raised once QSASparseHooks.forward passes the dense cutoff."""
+
+
+def _qsa_cpu_metadata(
+    monkeypatch,
+    *,
+    kv_len: int,
+    token_topk: int = 8,
+) -> QSAAttentionMetadata:
+    """CPU-only QSAAttentionMetadata without local GPU buffers for dense/sparse branch tests."""
+    monkeypatch.setattr(TrtllmAttentionMetadata, "__post_init__", lambda self: None)
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager.qsa_position_layer_id = None
+    manager.dtype = DataType.BF16
+    metadata = object.__new__(QSAAttentionMetadata)
+    metadata.kv_cache_manager = manager
+    metadata.draft_kv_cache_manager = None
+    metadata.sparse_metadata_params = QSASparseMetadataParams(
+        token_topk=token_topk, compress_ratio=4, mtp_index_share=True
+    )
+    metadata._seq_lens = torch.ones(1, dtype=torch.int32)
+    metadata._seq_lens_kv = None
+    metadata.num_contexts = 0
+    metadata.on_update()
+    metadata.kv_lens_runtime = torch.tensor([kv_len], dtype=torch.int32)
+    metadata.kv_lens_cuda = torch.tensor([kv_len], dtype=torch.int32)
+    metadata.__post_init__()
+    return metadata
+
+
+def _qsa_branch_probe_attention(token_topk: int = 8) -> SimpleNamespace:
+    """Attention stub whose split_qkv signals entry into the sparse branch."""
+    params = _params(token_topk=token_topk, index_head_dim=8)
+
+    def _enter_sparse(*args, **kwargs):
+        del args, kwargs
+        raise _EnteredSparsePath
+
+    return SimpleNamespace(
+        head_dim=16,
+        layer_idx=0,
+        sparse_params=params,
+        indexer=SimpleNamespace(
+            project_and_update_cache=lambda hidden, pos, layer_idx, md: torch.zeros(
+                hidden.shape[0], params.index_n_heads, params.index_head_dim
+            )
+        ),
+        split_qkv=_enter_sparse,
+    )
+
+
+def _run_qsa_hook_branch(attention: SimpleNamespace, metadata: QSAAttentionMetadata) -> bool:
+    """Return True if QSASparseHooks.forward enters the sparse branch, False if it stays dense."""
+    q = torch.zeros(1, 16)
+    hidden = torch.zeros(1, 16)
+    pos = torch.zeros(3, 1, 1, dtype=torch.int32)
+    try:
+        result = QSASparseHooks().forward(
+            attention=attention,
+            q=q,
+            k=None,
+            v=None,
+            attn_metadata=metadata,
+            attention_mask=PredefinedAttentionMask.CAUSAL,
+            attention_window_size=None,
+            attention_mask_data=None,
+            mrope_config=None,
+            attention_sinks=None,
+            relative_attention_bias=None,
+            relative_attention_max_distance=0,
+            has_lora=False,
+            output_gate=None,
+            qsa_index_hidden_states=hidden,
+            qsa_position_ids=pos,
+        )
+    except _EnteredSparsePath:
+        return True
+    assert result is None
+    return False
+
+
+@pytest.mark.cpu_only
+def test_qsa_mtp_draft_loop_keeps_entry_dense_branch_as_host_lens_advance(monkeypatch) -> None:
+    """A draft loop starting at the dense cutoff stays dense on later steps even though the
+    worker advances kv_lens_runtime for dense FMHA sizing, then resumes reading live lengths
+    once the loop exits."""
+    cutoff = 8
+    attention = _qsa_branch_probe_attention(token_topk=cutoff)
+    metadata = _qsa_cpu_metadata(monkeypatch, kv_len=cutoff, token_topk=cutoff)
+
+    metadata.set_in_mtp_draft_loop(True)
+    assert not _run_qsa_hook_branch(attention, metadata)
+
+    # Step 0 -> 1 and step 1 -> 2 advance kv_lens_runtime past the cutoff.
+    Eagle3OneModelWorker._update_kv_lens_after_first_draft_step(
+        metadata,
+        num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+        num_contexts=1,
+        batch_size=1,
+        runtime_draft_len=3,
+        epilogue_updated_device=False,
+    )
+    assert metadata.kv_lens_runtime.tolist() == [cutoff + 1]
+    assert not _run_qsa_hook_branch(attention, metadata)
+
+    Eagle3OneModelWorker._update_kv_lens_for_chained_draft_step(
+        metadata, batch_size=1, device_increment_deferred=False
+    )
+    assert metadata.kv_lens_runtime.tolist() == [cutoff + 2]
+    assert not _run_qsa_hook_branch(attention, metadata)
+
+    # Exiting the draft loop clears the entry bound so later forwards use live host lengths.
+    metadata.set_in_mtp_draft_loop(False)
+    assert _run_qsa_hook_branch(attention, metadata)
+
+
+@pytest.mark.cpu_only
+def test_qsa_mtp_draft_loop_keeps_entry_sparse_branch_above_cutoff(monkeypatch) -> None:
+    """Control: a draft loop starting above the dense cutoff takes the sparse branch on every
+    step."""
+    cutoff = 8
+    attention = _qsa_branch_probe_attention(token_topk=cutoff)
+    metadata = _qsa_cpu_metadata(monkeypatch, kv_len=cutoff + 1, token_topk=cutoff)
+
+    metadata.set_in_mtp_draft_loop(True)
+    assert _run_qsa_hook_branch(attention, metadata)
+
+    Eagle3OneModelWorker._update_kv_lens_after_first_draft_step(
+        metadata,
+        num_accepted_tokens=torch.tensor([1], dtype=torch.int32),
+        num_contexts=1,
+        batch_size=1,
+        runtime_draft_len=3,
+        epilogue_updated_device=False,
+    )
+    assert metadata.kv_lens_runtime.tolist() == [cutoff + 2]
+    assert _run_qsa_hook_branch(attention, metadata)
+    metadata.set_in_mtp_draft_loop(False)

@@ -285,10 +285,26 @@ def _decoder_replay_workflow_metadata(
 
 def _draft_loop_advances_host_lens(
         spec_config: Optional[DecodingBaseConfig]) -> bool:
-    """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop."""
+    """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop.
+
+    Matches worker dispatch in ``speculative/utils.py``: linear
+    ``Eagle3OneModelWorker``, ``MTPEagleWorker`` and
+    ``DraftTargetOneModelWorker`` advance ``kv_lens_runtime`` in place, whereas
+    ``Eagle3OneModelDynamicTreeWorker`` (Eagle3 with ``use_dynamic_tree`` and
+    ``dynamic_tree_max_topK > 1``) and ``MTPEagleDynamicTreeWorker`` (MTP-Eagle
+    with ``use_dynamic_tree``) do not.
+    """
     mode = getattr(spec_config, "spec_dec_mode", None)
-    return mode is not None and (mode.is_eagle3_one_model()
-                                 or mode.is_draft_target_one_model())
+    if mode is None:
+        return False
+    if mode.is_draft_target_one_model():
+        return True
+    if mode.is_mtp_eagle_one_model():
+        return not bool(getattr(spec_config, "use_dynamic_tree", False))
+    if mode.is_eagle3_one_model():
+        from ..speculative.utils import _is_effective_dynamic_tree
+        return not _is_effective_dynamic_tree(spec_config)
+    return False
 
 
 def _save_spec_decode_capture_state(
@@ -760,6 +776,28 @@ class CUDAGraphRunner:
             return None
         from ..speculative import get_num_extra_kv_tokens
         return threshold - get_num_extra_kv_tokens(self.spec_config)
+
+    def _capture_seq_len_cap(self, key: KeyType) -> Optional[int]:
+        """Upper bound on sequence length for a bounded draft-loop capture, or None for full cache.
+
+        For a short-family graph, a replay's host total length is at most
+        ``short_seq_len_limit``. Under the overlap scheduler the trunk's host KV
+        length can exceed that key by up to ``max_draft_len`` (leaving device
+        lengths up to ``short_seq_len_limit + 2 * max_draft_len - 1`` on the
+        last chained draft step). Adding one generation step (``max_draft_len + 1``)
+        keeps ``_generation_kv_bound`` (which subtracts ``input_seq_length``)
+        above every replay's device length without sizing short-family FMHA for
+        the full ``max_seq_len``.
+        """
+        if not key.short_seq_len_mode:
+            return None
+        limit = self.short_seq_len_limit
+        if limit is None:
+            return None
+        max_draft_len = max(
+            0, int(getattr(self.spec_config, "max_draft_len", 0) or 0))
+        max_kv_len = limit + max(0, 2 * max_draft_len - 1)
+        return max_kv_len + max_draft_len + 1
 
     def _get_seq_len_mode(
         self,
@@ -1625,7 +1663,7 @@ class CUDAGraphRunner:
 
         output = None
         with with_multi_stream(True), piecewise_cuda_graph(False), (
-                bound_capture_by_max_seq_len()
+                bound_capture_by_max_seq_len(self._capture_seq_len_cap(key))
                 if draft_loop else contextlib.nullcontext()):
             # We have to do a warmup run to initialize PyTorch's internal
             # states according to the docs:

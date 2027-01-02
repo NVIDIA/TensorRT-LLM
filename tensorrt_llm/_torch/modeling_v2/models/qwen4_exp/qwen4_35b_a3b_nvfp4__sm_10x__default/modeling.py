@@ -6330,9 +6330,16 @@ class PrefillTarget:
             f"{md.num_tokens} tokens; the QSA row mapping covers the second"
         )
         pad_rows = _draft_pad_rows(core, all_rank_num_tokens, rows)
-        # Same host buffer as the trunk, so every draft step takes the trunk's branch.
         batch = md.num_seqs
-        sparse = batch > 0 and int(md.kv_lens_runtime[:batch].max()) > core.dense_threshold
+        # Keep the loop-entry host KV length bound so every draft step takes the trunk's branch.
+        draft_max_kv = md.qsa_draft_loop_max_kv_len
+        sparse = (
+            batch > 0
+            and (
+                draft_max_kv if draft_max_kv is not None else int(md.kv_lens_runtime[:batch].max())
+            )
+            > core.dense_threshold
+        )
         # IndexShare: the loop's first step runs the indexer and captures what later steps reuse.
         share = core.mtp_index_share and md.qsa_in_mtp_draft_loop
         assert not (share and md.qsa_indexer_skip_topk), (
@@ -7080,8 +7087,18 @@ class DecodeTarget:
             f"{md.num_tokens} tokens; the QSA row mapping covers the second"
         )
         pad_rows = _draft_pad_rows(core, all_rank_num_tokens, rows)
-        # The worker advances only device KV lengths, so this matches the trunk's host decision.
-        sparse = gen_seqs > 0 and int(md.kv_lens_runtime[:gen_seqs].max()) > core.dense_threshold
+        # Keep the loop-entry host KV length bound so later draft steps match the trunk's branch
+        # even as the worker advances `kv_lens_runtime` for dense FMHA sizing.
+        draft_max_kv = md.qsa_draft_loop_max_kv_len
+        sparse = (
+            gen_seqs > 0
+            and (
+                draft_max_kv
+                if draft_max_kv is not None
+                else int(md.kv_lens_runtime[:gen_seqs].max())
+            )
+            > core.dense_threshold
+        )
         share = core.mtp_index_share and md.qsa_in_mtp_draft_loop
         reuse = share and md.qsa_indexer_skip_topk
         assert not share or reuse == (p == 1), (

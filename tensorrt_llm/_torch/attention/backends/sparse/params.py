@@ -68,7 +68,12 @@ class MTPIndexShareMetadata(Protocol):
     """
 
     def set_in_mtp_draft_loop(self, active: bool) -> None:
-        """Mark whether a draft loop is running."""
+        """Mark whether a draft loop is running.
+
+        Implementations may read the host KV lengths on entry (``active=True``)
+        to snapshot loop-level decisions, so callers must invoke this before
+        the draft loop advances them.
+        """
 
     def set_mtp_num_accepted(self, num_accepted: Optional[torch.Tensor]) -> None:
         """Supply the per-request accepted counts used to pick the capture row."""

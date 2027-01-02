@@ -182,6 +182,76 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         assert spec_metadata.prompt_embeds_draft_rows is None
 
 
+@pytest.mark.cpu_only
+def test_mtp_eagle_snapshots_qsa_draft_loop_max_kv_len_before_draft_forward(
+) -> None:
+    """Snapshot QSA loop-entry host max KV len before draft forwards and clear it on exit."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import \
+        QSAAttentionMetadata
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+
+    metadata = object.__new__(QSAAttentionMetadata)
+    metadata._seq_lens = torch.tensor([4, 4], dtype=torch.int32)
+    metadata._seq_lens_cuda = torch.tensor([4, 4], dtype=torch.int32)
+    metadata._num_ctx_tokens = 0
+    metadata.kv_lens_runtime = torch.tensor([2045, 2048], dtype=torch.int32)
+    metadata.qsa_in_mtp_draft_loop = False
+    metadata.qsa_indexer_skip_topk = False
+    metadata.qsa_mtp_num_accepted = None
+    metadata.qsa_shared_topk_captured_slots = set()
+    metadata.qsa_draft_loop_max_kv_len = None
+
+    observed = {}
+
+    @contextmanager
+    def draft_context(attn_metadata,
+                      manager,
+                      enable_draft_locality_domain_forkjoin=False):
+        assert attn_metadata is metadata
+        yield metadata
+
+    class _StopAfterFirstDraftForward(Exception):
+        pass
+
+    def run_draft_forward(draft_model, inputs, spec_metadata, i):
+        observed["in_loop"] = metadata.qsa_in_mtp_draft_loop
+        observed["snapshot"] = metadata.qsa_draft_loop_max_kv_len
+        observed["skip_topk"] = metadata.qsa_indexer_skip_topk
+        raise _StopAfterFirstDraftForward
+
+    worker = SimpleNamespace(
+        is_mtp_eagle=True,
+        _draft_takes_kept_rows=False,
+        draft_kv_cache_context=draft_context,
+        _run_draft_forward=run_draft_forward,
+        _step0_draft_layer_picks_rows=lambda draft_model, use_epilogue: False,
+    )
+
+    rows = (torch.zeros(2, dtype=torch.int64), torch.zeros(2, 4))
+    inputs = {
+        "position_ids": torch.tensor([0, 0], dtype=torch.int32),
+        "prompt_embeds_rows": rows,
+    }
+    with pytest.raises(_StopAfterFirstDraftForward):
+        Eagle3OneModelWorker._forward_linear_draft_loop(
+            worker,
+            inputs,
+            metadata,
+            SimpleNamespace(runtime_draft_len=3),
+            draft_model=object(),
+            draft_kv_cache_manager=None,
+            num_contexts=0,
+            batch_size=2,
+            num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
+            original_all_rank_num_tokens=None,
+        )
+
+    assert observed == {"in_loop": True, "snapshot": 2048, "skip_topk": False}
+    assert metadata.qsa_in_mtp_draft_loop is False
+    assert metadata.qsa_draft_loop_max_kv_len is None
+    assert metadata.qsa_indexer_skip_topk is False
+
+
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:
     metadata = TrtllmAttentionMetadata(
         seq_lens=None,
