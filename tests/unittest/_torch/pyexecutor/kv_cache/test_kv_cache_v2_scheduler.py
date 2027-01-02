@@ -10464,7 +10464,7 @@ class TestColdPrefixResumePreflight:
         req_hold_chunk = make_ctx_request(20, 512, prompt_len=512)
         req_hold_uncond = make_ctx_request(21, 512, prompt_len=512)
         for hold_req in (req_hold_chunk, req_hold_uncond):
-            hold_req.py_ctx_decoder_held = False
+            hold_req.py_ctx_decoder_holds = 0
             hold_req.py_return_context_logits = False
             hold_req.py_additional_outputs = None
             hold_req.py_multimodal_data = None
