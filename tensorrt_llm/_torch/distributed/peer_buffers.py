@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -65,15 +65,46 @@ def device_supports_fabric(ordinal: int) -> bool:
     return bool(fabric)
 
 
-def probe_worker_placement() -> tuple[tuple[str, str], str, bool]:
-    """Return this MPI worker's host information, device name and CUDA fabric capability."""
+def fabric_domain(device: int) -> tuple[bytes, int]:
+    """Return the NVLink domain of a registered GPU by CUDA ordinal."""
+    import ctypes
+
+    import pynvml
+
+    from tensorrt_llm._torch.utils import get_device_uuid
+    from tensorrt_llm.profiler import pynvml_context
+
+    with pynvml_context():
+        gpu = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(device))
+        info = pynvml.c_nvmlGpuFabricInfo_v2_t()
+        pynvml.nvmlDeviceGetGpuFabricInfoV(gpu, ctypes.byref(info))
+    if (
+        info.state != pynvml.NVML_GPU_FABRIC_STATE_COMPLETED
+        or info.status != pynvml.NVML_SUCCESS
+        or not any(info.clusterUuid)
+    ):
+        raise RuntimeError(f"NVLink fabric is not ready (state={info.state}, status={info.status})")
+    return bytes(info.clusterUuid), info.cliqueId
+
+
+def _worker_device() -> int:
     from mpi4py import MPI
 
     # Match the executor's binding even when each host exposes more GPUs than it runs ranks.
     count = torch.cuda.device_count()
     if count <= 0:
         raise RuntimeError(f"no CUDA devices visible on {socket.gethostname()}")
-    ordinal = MPI.COMM_WORLD.Get_rank() % count
+    return MPI.COMM_WORLD.Get_rank() % count
+
+
+def probe_worker_fabric_domain() -> tuple[bytes, int]:
+    """Identify the NVLink domain of the GPU that this MPI worker will use."""
+    return fabric_domain(_worker_device())
+
+
+def probe_worker_placement() -> tuple[tuple[str, str], str, bool]:
+    """Return this MPI worker's host information, device name and CUDA fabric capability."""
+    ordinal = _worker_device()
     return (
         peer_host_info(),
         torch.cuda.get_device_name(ordinal),
@@ -237,7 +268,9 @@ __all__ = [
     "PeerBuffers",
     "PeerTransport",
     "device_supports_fabric",
+    "fabric_domain",
     "peer_host_ids",
     "peer_host_info",
+    "probe_worker_fabric_domain",
     "probe_worker_placement",
 ]

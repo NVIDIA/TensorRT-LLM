@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for the Lamport process group's cross-node rendezvous."""
 
@@ -356,7 +356,7 @@ def test_cross_host_lamport_requires_shared_fabric(
     monkeypatch.setattr(peer_buffers, "peer_host_info", lambda: ("tray-a", "host-a"))
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(topology.symm_mem, "get_backend", lambda device: "CUDA")
-    monkeypatch.setattr(topology, "_fabric_domain", lambda device: (b"rack-a", 0))
+    monkeypatch.setattr(peer_buffers, "fabric_domain", lambda device: (b"rack-a", 0))
     ok = topology.cuda.CUresult.CUDA_SUCCESS
     export_status = ok if local_export_ok else topology.cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED
     monkeypatch.setattr(topology.cuda, "cuMemRetainAllocationHandle", Mock(return_value=(ok, 55)))
@@ -408,11 +408,14 @@ def test_cross_host_lamport_requires_shared_fabric(
 def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
     monkeypatch, ready, status, uuid, valid
 ):
-    topology = _lamport_topology
-    nvml = topology.pynvml
-    monkeypatch.setattr(topology, "pynvml_context", nullcontext)
+    import pynvml as nvml
+
+    from tensorrt_llm import profiler
+    from tensorrt_llm._torch import utils as torch_utils
+
+    monkeypatch.setattr(profiler, "pynvml_context", nullcontext)
     device_uuid = Mock(return_value="GPU-remapped")
-    monkeypatch.setattr(topology, "get_device_uuid", device_uuid)
+    monkeypatch.setattr(torch_utils, "get_device_uuid", device_uuid)
     lookup = Mock(return_value="device handle")
     monkeypatch.setattr(nvml, "nvmlDeviceGetHandleByUUID", lookup)
 
@@ -430,10 +433,10 @@ def test_fabric_domain_uses_bound_gpu_and_requires_completed_registration(
 
     monkeypatch.setattr(nvml, "nvmlDeviceGetGpuFabricInfoV", fabric_info)
     if valid:
-        assert topology._fabric_domain(3) == (uuid, 0)
+        assert peer_buffers.fabric_domain(3) == (uuid, 0)
     else:
         with pytest.raises(RuntimeError, match="NVLink fabric is not ready"):
-            topology._fabric_domain(3)
+            peer_buffers.fabric_domain(3)
     device_uuid.assert_called_once_with(3)
     lookup.assert_called_once_with("GPU-remapped")
 
@@ -443,9 +446,9 @@ def test_lamport_recognizes_one_host_across_containers(monkeypatch):
         peers[:] = [(f"container-{rank}", "same-boot") for rank in range(len(peers))]
 
     monkeypatch.setattr(dist, "all_gather_object", gather)
-    monkeypatch.setattr(_lamport_topology, "_fabric_domain", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(peer_buffers, "fabric_domain", Mock(side_effect=AssertionError))
     _lamport_topology.check_lamport_topology(torch.empty(1), 8)
-    _lamport_topology._fabric_domain.assert_not_called()
+    peer_buffers.fabric_domain.assert_not_called()
 
 
 def test_peer_host_ids_use_hostnames_if_one_worker_cannot_read_boot_id(monkeypatch):
@@ -487,6 +490,10 @@ def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypat
     monkeypatch.setattr(cuda, "cuDeviceGetAttribute", get_attr)
 
     assert unpickled() == (("hgx-b300-02", "boot-id"), "NVIDIA B300 #5", False)
+    domain = Mock(return_value=(b"rack", 7))
+    monkeypatch.setattr(peer_buffers, "fabric_domain", domain)
+    assert peer_buffers.probe_worker_fabric_domain() == (b"rack", 7)
+    domain.assert_called_once_with(5)
     init.assert_called_once_with(0)
     get_device.assert_called_once_with(5)
     get_attr.assert_called_once_with(
@@ -559,7 +566,7 @@ def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypat
             8,
             [("hgx-a", "NVIDIA B300 SXM6 AC", True)] * 4
             + [("hgx-b", "NVIDIA B300 SXM6 AC", True)] * 4,
-            "run",
+            "same-domain",
         ),
         (
             "_TepTarget",
@@ -600,6 +607,8 @@ def test_mistral_large4_accuracy_placement_skip_policy(
             unpickled = pickle.loads(pickle.dumps(fn))
             assert unpickled.__module__.startswith("tensorrt_llm.")
             submitted.append(unpickled)
+            if unpickled is peer_buffers.probe_worker_fabric_domain:
+                return [(b"rack", 0)] * world_size
             if isinstance(placement, BaseException):
                 return placement
             return [((host, host), gpu, fabric) for host, gpu, fabric in placement]
@@ -629,4 +638,7 @@ def test_mistral_large4_accuracy_placement_skip_policy(
         assert submitted == []
     else:
         create_session.assert_called_once_with(8)
-        assert submitted == [peer_buffers.probe_worker_placement]
+        expected = [peer_buffers.probe_worker_placement]
+        if outcome == "same-domain":
+            expected.append(peer_buffers.probe_worker_fabric_domain)
+        assert submitted == expected
