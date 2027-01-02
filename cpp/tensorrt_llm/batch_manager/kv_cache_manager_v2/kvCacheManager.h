@@ -238,10 +238,10 @@ public:
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
-    // Estimate host-tier slot bytes required to onboard matched prefix pages currently stored
-    // on a disk tier into host memory. Matches under the shared API lock.
-    [[nodiscard]] int64_t estimateDiskOnboardHostBytes(
-        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+    // Reap completed async disk writes and report whether onboarding the matched prefix leaves
+    // each touched host pool group at or above floorFraction free slots.
+    [[nodiscard]] bool diskOnboardFitsHostFloor(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false, float floorFraction = 0.0F);
 
     // ---- Memory pool queries -----------------------------------------------
 

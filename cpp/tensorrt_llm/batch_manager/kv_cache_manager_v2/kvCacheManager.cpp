@@ -33,7 +33,6 @@
 #include <map>
 #include <memory>
 #include <new>
-#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1144,11 +1143,13 @@ void forEachRequiredPrefixPage(LifeCycleRegistry const& lcs, LifeCycleId numLc, 
 }
 } // namespace
 
-int64_t KvCacheManager::estimateDiskOnboardHostBytes(
-    ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
+bool KvCacheManager::diskOnboardFitsHostFloor(
+    ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest, float floorFraction)
 {
-    KVCM2_REJECT_IF_POISONED();
-    auto const apiLock = lockShared();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(std::isfinite(floorFraction) && floorFraction >= 0.0F && floorFraction <= 1.0F,
+        "diskOnboardFitsHostFloor: floorFraction must be finite and in [0, 1], got %f", floorFraction);
+    auto const apiLock = lockExclusive();
     CacheLevel hostLevel{0};
     bool hasHostLevel = false;
     bool hasDiskLevel = false;
@@ -1167,20 +1168,20 @@ int64_t KvCacheManager::estimateDiskOnboardHostBytes(
     }
     if (!hasHostLevel || !hasDiskLevel)
     {
-        return 0;
+        return true;
     }
+    mStorage->reapDiskIo();
     auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
     if (match.blocks.empty())
     {
-        return 0;
+        return true;
     }
 
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(mStorage->numPoolGroups(hostLevel), SlotCount{0});
     forEachRequiredPrefixPage(lifeCycles(), mStorage->numLifeCycles(), tokensPerBlock(), match,
         [&](LifeCycleId lc, CommittedPage const* page)
         {
-            if (page != nullptr && page->cacheLevel > hostLevel
-                && mStorage->cacheTier(page->cacheLevel) == CacheTier::DISK)
+            if (page != nullptr && page->cacheLevel > hostLevel)
             {
                 auto const dstPgIdx = mStorage->getPoolGroupIndex(hostLevel, lc);
                 ++numSlotsToMigrate.at(dstPgIdx);
@@ -1188,7 +1189,6 @@ int64_t KvCacheManager::estimateDiskOnboardHostBytes(
             return true;
         });
 
-    int64_t totalHostBytes = 0;
     for (PoolGroupIndex pgIdx{0}; pgIdx < numSlotsToMigrate.size(); ++pgIdx)
     {
         if (numSlotsToMigrate[pgIdx] <= 0)
@@ -1196,11 +1196,17 @@ int64_t KvCacheManager::estimateDiskOnboardHostBytes(
             continue;
         }
         auto const stats = mStorage->getStatistics(hostLevel, pgIdx);
-        int64_t const bytesPerSlot
-            = static_cast<int64_t>(std::accumulate(stats.slotSizes.begin(), stats.slotSizes.end(), size_t{0}));
-        totalHostBytes += static_cast<int64_t>(slotCountToSizeT(numSlotsToMigrate[pgIdx])) * bytesPerSlot;
+        int64_t const need = static_cast<int64_t>(slotCountToSizeT(numSlotsToMigrate[pgIdx]));
+        int64_t const total = static_cast<int64_t>(slotCountToSizeT(stats.total));
+        int64_t const freeSlots = static_cast<int64_t>(slotCountToSizeT(stats.free));
+        int64_t const floorSlots
+            = static_cast<int64_t>(std::ceil(static_cast<double>(total) * static_cast<double>(floorFraction)));
+        if (freeSlots < need + floorSlots)
+        {
+            return false;
+        }
     }
-    return totalHostBytes;
+    return true;
 }
 
 // ---- Memory pool queries --------------------------------------------------

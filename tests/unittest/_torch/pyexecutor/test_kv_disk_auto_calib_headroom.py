@@ -62,7 +62,6 @@ def _load_calibration_module() -> Any:
 
 _calib = _load_calibration_module()
 InitialDiskReserveParams = _calib.InitialDiskReserveParams
-check_host_headroom_gate = _calib.check_host_headroom_gate
 compute_initial_disk_reserve_params = _calib.compute_initial_disk_reserve_params
 has_static_disk_onboard_override = _calib.has_static_disk_onboard_override
 resolve_disk_host_reserve = _calib.resolve_disk_host_reserve
@@ -92,7 +91,7 @@ def _load_manager_admission_cls() -> type[Any]:
         tree = ast.parse(manager_path.read_text(encoding="utf-8"), filename=str(manager_path))
         target_methods = {
             "_use_host_headroom_gate",
-            "_estimate_disk_onboard_host_bytes",
+            "_disk_onboard_fits_host_floor",
             "can_fit_context_onboard_bytes",
         }
         method_nodes: list[ast.stmt] = []
@@ -118,7 +117,6 @@ def _load_manager_admission_cls() -> type[Any]:
             "Optional": Optional,
             "LlmRequest": object,
             "ReuseScope": _StubReuseScope,
-            "check_host_headroom_gate": check_host_headroom_gate,
             "should_use_host_headroom_gate": should_use_host_headroom_gate,
         }
         exec(compile(mod, str(manager_path), "exec"), ns)
@@ -134,7 +132,7 @@ def test_static_onboard_override_detection_matches_valid_bounds(
     _clear_override_envs(monkeypatch)
     assert has_static_disk_onboard_override() is False
 
-    # Invalid / out-of-range values must not disable auto-calibration.
+    # Invalid / out-of-range values must not disable the host headroom gate.
     invalid_cases = [
         ("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", ("", "   ", "abc", "nan", "inf", "-1.0")),
         ("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", ("", "abc", "nan", "-0.1", "1.5")),
@@ -265,48 +263,6 @@ def test_initial_params_zero_or_negative_host_quota(host_quota: int) -> None:
     )
 
 
-def test_headroom_gate_isolated_byte_and_group_fraction_conditions() -> None:
-    evict_floor_bytes = 18 * _GIB
-    evict_floor_fraction = 0.072
-    est_onboard_bytes = 6 * _GIB
-
-    # Byte floor fails while group fraction passes.
-    assert (
-        check_host_headroom_gate(
-            immediate_free_bytes=20 * _GIB,
-            min_group_free_fraction=0.10,
-            est_onboard_bytes=est_onboard_bytes,
-            evict_floor_bytes=evict_floor_bytes,
-            evict_floor_fraction=evict_floor_fraction,
-        )
-        is False
-    )
-
-    # Group fraction fails while immediate bytes pass easily.
-    assert (
-        check_host_headroom_gate(
-            immediate_free_bytes=80 * _GIB,
-            min_group_free_fraction=0.03,
-            est_onboard_bytes=est_onboard_bytes,
-            evict_floor_bytes=evict_floor_bytes,
-            evict_floor_fraction=evict_floor_fraction,
-        )
-        is False
-    )
-
-    # Both thresholds met at exact boundary -> admits.
-    assert (
-        check_host_headroom_gate(
-            immediate_free_bytes=24 * _GIB,
-            min_group_free_fraction=evict_floor_fraction,
-            est_onboard_bytes=est_onboard_bytes,
-            evict_floor_bytes=evict_floor_bytes,
-            evict_floor_fraction=evict_floor_fraction,
-        )
-        is True
-    )
-
-
 def test_resolve_disk_host_reserve_modes_and_disable_reasons(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -318,32 +274,11 @@ def test_resolve_disk_host_reserve_modes_and_disable_reasons(
         "disk_prefetch_num_reqs": 2,
         "disk_io_threads": 4,
         "write_through": False,
-        "lock_step_disk_io": False,
-        "is_draft": False,
         "enable_block_reuse": True,
     }
 
-    # Default 0.0 -> disabled without warning or calibration.
-    assert resolve_disk_host_reserve(0.0, **base_args) == (0.0, None, None)
-
-    # Explicit float -> forwarded as-is without auto-calibration params.
-    assert resolve_disk_host_reserve(0.15, **base_args) == (0.15, None, None)
-
-    # Explicit float is disabled with a reason under lock-step, draft, or zero host quota.
-    for override in (
-        {"lock_step_disk_io": True},
-        {"is_draft": True},
-        {"host_quota_bytes": 0},
-    ):
-        disabled_frac, disabled_params, disable_reason = resolve_disk_host_reserve(
-            0.15, **{**base_args, **override}
-        )
-        assert disabled_frac == 0.0
-        assert disabled_params is None
-        assert disable_reason is not None
-
-    # "auto" -> derives initial parameters and enables headroom gating.
-    frac, params, reason = resolve_disk_host_reserve("auto", **base_args)
+    # "auto" derives initial parameters and enables headroom gating.
+    frac, params, reason = resolve_disk_host_reserve(**base_args)
     assert reason is None
     assert params is not None
     assert frac == pytest.approx(params.reserve_fraction)
@@ -357,7 +292,7 @@ def test_resolve_disk_host_reserve_modes_and_disable_reasons(
 
     # "auto" with enable_block_reuse=False omits onboard headroom.
     frac_no_reuse, params_no_reuse, reason_no_reuse = resolve_disk_host_reserve(
-        "auto", **{**base_args, "enable_block_reuse": False}
+        **{**base_args, "enable_block_reuse": False}
     )
     assert reason_no_reuse is None
     assert params_no_reuse is not None
@@ -367,7 +302,7 @@ def test_resolve_disk_host_reserve_modes_and_disable_reasons(
 
     # "auto" with write_through=True sets reserve=0.0 and disables headroom gating.
     frac_wt, params_wt, reason_wt = resolve_disk_host_reserve(
-        "auto", **{**base_args, "write_through": True}
+        **{**base_args, "write_through": True}
     )
     assert reason_wt is None
     assert params_wt is not None
@@ -381,26 +316,34 @@ def test_resolve_disk_host_reserve_modes_and_disable_reasons(
 
     # Preconditions disable "auto" with an explicit warning reason.
     for override in (
-        {"lock_step_disk_io": True},
-        {"is_draft": True},
         {"host_quota_bytes": 0},
         {"disk_io_threads": 0},
     ):
         disabled_frac, disabled_params, disable_reason = resolve_disk_host_reserve(
-            "auto", **{**base_args, **override}
+            **{**base_args, **override}
         )
         assert disabled_frac == 0.0
         assert disabled_params is None
         assert disable_reason is not None
 
+    # Static TLLM_KV_ONBOARD_* overrides disable only the headroom gate while keeping the calibrated reserve.
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
-    disabled_frac, disabled_params, disable_reason = resolve_disk_host_reserve("auto", **base_args)
-    assert disabled_frac == 0.0
-    assert disabled_params is None
-    assert disable_reason is not None
+    override_frac, override_params, override_reason = resolve_disk_host_reserve(**base_args)
+    assert override_reason is None
+    assert override_params is not None
+    assert override_frac == pytest.approx(0.12)
+    assert (
+        should_use_host_headroom_gate(
+            override_params,
+            write_through=False,
+            lock_step_disk_io=False,
+            explicit_byte_budget=None,
+        )
+        is False
+    )
 
 
-def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
+def test_manager_can_fit_context_onboard_bytes_budget_first_and_host_floor_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_override_envs(monkeypatch)
@@ -416,11 +359,9 @@ def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
             ready_count: int = 1,
             byte_budget: int = 20 * _GIB,
             held_bytes: int = 4 * _GIB,
-            total_bytes: int = 250 * _GIB,
-            immediate_free_bytes: int = 40 * _GIB,
-            min_group_free_fraction: float = 0.16,
-            disk_onboard_bytes: int = 4 * _GIB,
             legacy_onboard_bytes: int = 4 * _GIB,
+            fits_host_floor: bool = True,
+            claim_limit: Optional[int] = None,
         ) -> None:
             self._disk_reserve = calib_params
             self._write_through = write_through
@@ -432,39 +373,29 @@ def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
             self._ready_context_onboards: dict[int, object] = {
                 i: object() for i in range(ready_count)
             }
-            self._snapshot_val = types.SimpleNamespace(
-                total_bytes=total_bytes,
-                immediate_free_bytes=immediate_free_bytes,
-                deferred_release_bytes=20 * _GIB,
-                min_group_free_fraction=min_group_free_fraction,
-            )
-            self._disk_onboard_bytes = disk_onboard_bytes
             self._legacy_onboard_bytes = legacy_onboard_bytes
-            self.snapshot_calls = 0
-            self.disk_estimate_calls = 0
+            self._fits_host_floor = fits_host_floor
+            self._claim_limit = claim_limit
+            self.floor_calls: list[tuple[Any, list[int], float]] = []
             self.legacy_estimate_calls = 0
             self.impl = types.SimpleNamespace(
-                host_headroom_snapshot=self._snapshot,
-                estimate_disk_onboard_host_bytes=self._estimate_disk_bytes,
+                disk_onboard_fits_host_floor=self._disk_onboard_fits_floor,
             )
 
-        def _snapshot(self) -> Any:
-            self.snapshot_calls += 1
-            return self._snapshot_val
-
-        def _estimate_disk_bytes(self, scope: Any, tokens: Any) -> int:
-            del scope, tokens
-            self.disk_estimate_calls += 1
-            return self._disk_onboard_bytes
+        def _disk_onboard_fits_floor(
+            self, scope: Any, tokens: list[int], floor_fraction: float
+        ) -> bool:
+            self.floor_calls.append((scope, list(tokens), floor_fraction))
+            return self._fits_host_floor
 
         def context_reuse_claim_limit(self, req: Any) -> int:
-            return len(req.tokens)
+            return len(req.tokens) if self._claim_limit is None else self._claim_limit
 
         def _context_reuse_tokens(self, req: Any, limit: int) -> list[int]:
             return list(req.tokens[:limit])
 
         def _derive_reuse_salt(self, cache_salt: Any) -> Any:
-            return cache_salt
+            return f"derived:{cache_salt}" if cache_salt is not None else None
 
         @property
         def context_onboard_byte_budget(self) -> int:
@@ -489,107 +420,78 @@ def test_manager_can_fit_context_onboard_bytes_gating_and_disk_only_estimate(
         disk_prefetch_num_reqs=2,
         write_through=False,
     )
-    req = types.SimpleNamespace(tokens=[1, 2, 3, 4], lora_task_id=None, cache_salt=None)
+    req = types.SimpleNamespace(tokens=[10, 20, 30, 40], lora_task_id=7, cache_salt="tenant-a")
 
-    # 1. Positive admission: passes group fraction, byte floor, and byte budget.
-    mgr_ok = _ManagerFixture(calib)
+    # 1. Positive admission: passes byte budget and forwards scope, claim-limited tokens, and floor.
+    mgr_ok = _ManagerFixture(calib, fits_host_floor=True, claim_limit=3)
     assert mgr_ok.can_fit_context_onboard_bytes(req) is True
-    assert mgr_ok.snapshot_calls == 1
-    assert mgr_ok.disk_estimate_calls == 1
-    assert mgr_ok.legacy_estimate_calls == 0
+    assert mgr_ok.legacy_estimate_calls == 1
+    assert len(mgr_ok.floor_calls) == 1
+    scope, tokens, floor = mgr_ok.floor_calls[0]
+    assert scope.lora_id == 7
+    assert scope.salt == "derived:tenant-a"
+    assert tokens == [10, 20, 30]
+    assert floor == pytest.approx(calib.evict_floor_fraction)
 
-    # 2. Byte floor failure only (group fraction passes): rejects after disk-prefix estimate.
-    mgr_low_bytes = _ManagerFixture(
-        calib,
-        immediate_free_bytes=20 * _GIB,
-        min_group_free_fraction=0.10,
-        disk_onboard_bytes=4 * _GIB,
-    )
-    assert mgr_low_bytes.can_fit_context_onboard_bytes(req) is False
-    assert mgr_low_bytes.snapshot_calls == 1
-    assert mgr_low_bytes.disk_estimate_calls == 1
+    # 2. Native per-group floor refusal after budget passes.
+    mgr_low_floor = _ManagerFixture(calib, fits_host_floor=False)
+    assert mgr_low_floor.can_fit_context_onboard_bytes(req) is False
+    assert mgr_low_floor.legacy_estimate_calls == 1
+    assert len(mgr_low_floor.floor_calls) == 1
 
-    # 3. Pool group bottleneck only (immediate bytes ample): rejects before walking radix tree.
-    mgr_low_frac = _ManagerFixture(
-        calib,
-        immediate_free_bytes=80 * _GIB,
-        min_group_free_fraction=0.03,
-    )
-    assert mgr_low_frac.can_fit_context_onboard_bytes(req) is False
-    assert mgr_low_frac.snapshot_calls == 1
-    assert mgr_low_frac.disk_estimate_calls == 0
-
-    # 4. Held bytes already at byte budget: rejects before taking snapshot.
+    # 3. Held bytes already at byte budget: refuses before estimating or calling native gate.
     mgr_budget_full = _ManagerFixture(calib, held_bytes=20 * _GIB, byte_budget=20 * _GIB)
     assert mgr_budget_full.can_fit_context_onboard_bytes(req) is False
-    assert mgr_budget_full.snapshot_calls == 0
-    assert mgr_budget_full.disk_estimate_calls == 0
+    assert mgr_budget_full.legacy_estimate_calls == 0
+    assert len(mgr_budget_full.floor_calls) == 0
 
-    # 4b. Remaining byte budget check after headroom passes: rejects overflow, admits at equality.
+    # 4. Candidate overflows remaining byte budget: refuses before any native call.
     mgr_budget_overflow = _ManagerFixture(
-        calib, held_bytes=17 * _GIB, byte_budget=20 * _GIB, disk_onboard_bytes=4 * _GIB
+        calib, held_bytes=17 * _GIB, byte_budget=20 * _GIB, legacy_onboard_bytes=4 * _GIB
     )
     assert mgr_budget_overflow.can_fit_context_onboard_bytes(req) is False
-    assert mgr_budget_overflow.snapshot_calls == 1
-    assert mgr_budget_overflow.disk_estimate_calls == 1
+    assert mgr_budget_overflow.legacy_estimate_calls == 1
+    assert len(mgr_budget_overflow.floor_calls) == 0
 
+    # 5. Candidate fits remaining byte budget at exact equality: proceeds to native floor gate.
     mgr_budget_exact = _ManagerFixture(
-        calib, held_bytes=16 * _GIB, byte_budget=20 * _GIB, disk_onboard_bytes=4 * _GIB
+        calib, held_bytes=16 * _GIB, byte_budget=20 * _GIB, legacy_onboard_bytes=4 * _GIB
     )
     assert mgr_budget_exact.can_fit_context_onboard_bytes(req) is True
-    assert mgr_budget_exact.snapshot_calls == 1
-    assert mgr_budget_exact.disk_estimate_calls == 1
+    assert mgr_budget_exact.legacy_estimate_calls == 1
+    assert len(mgr_budget_exact.floor_calls) == 1
 
-    # 5. Long prompt with small disk-resident prefix: uses disk-only host bytes, avoiding starvation.
-    mgr_long_prompt = _ManagerFixture(
-        calib,
-        immediate_free_bytes=24 * _GIB,
-        min_group_free_fraction=0.10,
-        disk_onboard_bytes=2 * _GIB,
-        legacy_onboard_bytes=50 * _GIB,
-    )
-    assert mgr_long_prompt.can_fit_context_onboard_bytes(req) is True
-    assert mgr_long_prompt.snapshot_calls == 1
-    assert mgr_long_prompt.disk_estimate_calls == 1
-    assert mgr_long_prompt.legacy_estimate_calls == 0
+    # 6. Empty claim-limited tokens skip the native call and admit.
+    mgr_empty_tokens = _ManagerFixture(calib, fits_host_floor=False, claim_limit=0)
+    assert mgr_empty_tokens.can_fit_context_onboard_bytes(req) is True
+    assert mgr_empty_tokens.legacy_estimate_calls == 1
+    assert len(mgr_empty_tokens.floor_calls) == 0
 
-    # 6. Dynamic host-tier growth: byte floor scales with live snap.total_bytes (500 GiB -> 36 GiB floor).
-    mgr_resized = _ManagerFixture(
-        calib,
-        total_bytes=500 * _GIB,
-        immediate_free_bytes=38 * _GIB,
-        min_group_free_fraction=0.08,
-        disk_onboard_bytes=4 * _GIB,
-    )
-    assert mgr_resized.can_fit_context_onboard_bytes(req) is False
-    assert mgr_resized.snapshot_calls == 1
-    assert mgr_resized.disk_estimate_calls == 1
-
-    # 7. Deadlock-free bypass for first onboard (inflight == 0 and ready == 0): skips snapshot.
-    mgr_first = _ManagerFixture(
-        calib, ready_count=0, immediate_free_bytes=0, min_group_free_fraction=0.0
-    )
+    # 7. Deadlock-free bypass for first onboard (inflight == 0 and ready == 0): skips native gate.
+    mgr_first = _ManagerFixture(calib, ready_count=0, fits_host_floor=False)
     assert mgr_first.can_fit_context_onboard_bytes(req) is True
-    assert mgr_first.snapshot_calls == 0
+    assert mgr_first.legacy_estimate_calls == 0
+    assert len(mgr_first.floor_calls) == 0
 
     # An inflight onboard with empty ready queue blocks the first-onboard bypass.
     mgr_first._context_onboards[0] = object()
     assert mgr_first.can_fit_context_onboard_bytes(req) is False
-    assert mgr_first.snapshot_calls == 1
+    assert mgr_first.legacy_estimate_calls == 1
+    assert len(mgr_first.floor_calls) == 1
 
     # 8. Legacy paths (auto-calib off, write-through, lock-step, explicit budget, static env override).
     for fixture in (
-        _ManagerFixture(None),
-        _ManagerFixture(calib, write_through=True),
-        _ManagerFixture(calib, lock_step=True),
-        _ManagerFixture(calib, explicit_budget=20 * _GIB),
+        _ManagerFixture(None, fits_host_floor=False),
+        _ManagerFixture(calib, write_through=True, fits_host_floor=False),
+        _ManagerFixture(calib, lock_step=True, fits_host_floor=False),
+        _ManagerFixture(calib, explicit_budget=20 * _GIB, fits_host_floor=False),
     ):
         assert fixture.can_fit_context_onboard_bytes(req) is True
-        assert fixture.snapshot_calls == 0
         assert fixture.legacy_estimate_calls == 1
+        assert len(fixture.floor_calls) == 0
 
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
-    mgr_env_override = _ManagerFixture(calib)
+    mgr_env_override = _ManagerFixture(calib, fits_host_floor=False)
     assert mgr_env_override.can_fit_context_onboard_bytes(req) is True
-    assert mgr_env_override.snapshot_calls == 0
     assert mgr_env_override.legacy_estimate_calls == 1
+    assert len(mgr_env_override.floor_calls) == 0

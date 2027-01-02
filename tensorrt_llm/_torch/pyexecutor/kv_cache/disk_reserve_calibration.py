@@ -17,7 +17,6 @@
 import math
 import os
 from dataclasses import dataclass
-from typing import Literal
 
 _MIN_PENDING_WRITE_BYTES = 8 << 30
 _MAX_PENDING_WRITE_BYTES = 32 << 30
@@ -42,7 +41,7 @@ def has_static_disk_onboard_override() -> bool:
     """Return whether any valid static onboard budget environment override is active.
 
     Matches the numeric ranges accepted by ``KVCacheManagerV2`` so unparsable or
-    out-of-range environment values do not disable auto-calibration.
+    out-of-range environment values do not disable the host headroom gate.
     """
     budget_gib = _parse_finite_float_env("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB")
     if budget_gib is not None and budget_gib >= 0.0:
@@ -149,30 +148,7 @@ def compute_initial_disk_reserve_params(
     )
 
 
-def check_host_headroom_gate(
-    immediate_free_bytes: int,
-    min_group_free_fraction: float,
-    est_onboard_bytes: int,
-    evict_floor_bytes: int,
-    evict_floor_fraction: float,
-) -> bool:
-    """Return whether immediate host headroom admits another context disk onboard.
-
-    Args:
-        immediate_free_bytes: Immediately allocatable host bytes excluding deferred releases.
-        min_group_free_fraction: Minimum immediate free-slot fraction across host pool groups.
-        est_onboard_bytes: Estimated host bytes required for the candidate request's disk prefix.
-        evict_floor_bytes: Minimum immediate host bytes to keep free after admitting the onboard.
-        evict_floor_fraction: Minimum per-pool-group immediate free fraction required.
-    """
-    return (
-        min_group_free_fraction >= evict_floor_fraction
-        and immediate_free_bytes - est_onboard_bytes >= evict_floor_bytes
-    )
-
-
 def resolve_disk_host_reserve(
-    configured_reserve: float | Literal["auto"],
     *,
     host_quota_bytes: int,
     max_num_tokens: int,
@@ -180,48 +156,30 @@ def resolve_disk_host_reserve(
     disk_prefetch_num_reqs: int,
     disk_io_threads: int,
     write_through: bool,
-    lock_step_disk_io: bool,
-    is_draft: bool = False,
     enable_block_reuse: bool = True,
 ) -> tuple[float, InitialDiskReserveParams | None, str | None]:
-    """Resolve ``kv_cache_config.disk_host_reserve_fraction`` into a float and calibration params.
+    """Compute calibrated host-reserve parameters for ``disk_host_reserve_fraction='auto'``.
+
+    Callers handle explicit float values, draft managers, lock-step ranks, and zero host
+    quotas before invoking this helper.
 
     Args:
-        configured_reserve: Configured ``disk_host_reserve_fraction`` (float in ``[0, 1)`` or
-            ``"auto"``).
         host_quota_bytes: Host cache tier quota in bytes.
         max_num_tokens: Maximum scheduled tokens per iteration.
         bytes_per_token: Per-token KV cache footprint in bytes.
         disk_prefetch_num_reqs: Number of queued context requests eligible for disk prefetch.
         disk_io_threads: Number of async disk I/O worker threads.
         write_through: Whether disk write-through is enabled after lock-step/draft checks.
-        lock_step_disk_io: Whether ranks schedule in lock step and fence async disk I/O.
-        is_draft: Whether this manager belongs to a separate draft model.
         enable_block_reuse: Whether KV cache block reuse is enabled.
 
     Returns:
         ``(reserve_fraction, calibrated_params, disable_reason)`` where ``calibrated_params``
-        is populated only when ``configured_reserve == "auto"`` and active, and
-        ``disable_reason`` explains why a non-zero or ``"auto"`` setting was disabled.
+        is ``None`` and ``disable_reason`` is populated only when calibration cannot run.
     """
-    if configured_reserve != "auto":
-        explicit = float(configured_reserve)
-        if explicit <= 0.0:
-            return 0.0, None, None
-        if is_draft or lock_step_disk_io:
-            return 0.0, None, "lock-step ranks or draft manager"
-        if host_quota_bytes <= 0:
-            return 0.0, None, "the host tier has quota 0"
-        return explicit, None, None
-
-    if is_draft or lock_step_disk_io:
-        return 0.0, None, "lock-step ranks or draft manager"
     if host_quota_bytes <= 0:
         return 0.0, None, "the host tier has quota 0"
     if disk_io_threads <= 0:
         return 0.0, None, "disk_io_threads is 0"
-    if has_static_disk_onboard_override():
-        return 0.0, None, "a static TLLM_KV_ONBOARD_* environment override is set"
 
     params = compute_initial_disk_reserve_params(
         host_quota_bytes=host_quota_bytes,
