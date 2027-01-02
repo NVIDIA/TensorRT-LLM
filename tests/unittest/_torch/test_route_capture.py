@@ -29,6 +29,7 @@ from tensorrt_llm._torch.route_capture import (
     assert_capturable,
     get_active_route_capture,
 )
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
 pytestmark = pytest.mark.cpu_only
 _L, _K = 4, 2  # small MoE-layer count / top-k for tests
@@ -338,6 +339,127 @@ def test_attach_final_readback_fills_late_owner_without_sentinel():
     ((_, routes),) = sib.py_result.appended
     assert routes.shape == (6, _L, _K) and int(routes.min()) >= 0
     assert rc._pfx_misses == 0
+
+
+class _ScopedCtxReq(_CtxReq):
+    """A context request whose KV reuse key covers more than its token ids."""
+
+    def __init__(self, rid, toks, prepop=0, lora_task_id=None, image=None, image_start=0, **attrs):
+        super().__init__(rid, toks, prepop)
+        self.lora_task_id = lora_task_id
+        self.multimodal_hashes = None if image is None else [[image] * 8]
+        self.multimodal_positions = None if image is None else [image_start]
+        self.multimodal_lengths = None if image is None else [8]
+        self.__dict__.update(attrs)
+
+
+def _two_image_runs(second_image):
+    """Two items whose runs start at positions 2 and 4 (item 0) and 6 (item 1)."""
+    return {
+        "multimodal_hashes": [[1] * 8, [second_image] * 8],
+        "multimodal_positions": [2, 6],
+        "multimodal_lengths": [2, 2],
+        "multimodal_item_run_cu_offsets": [0, 2, 3],
+        "multimodal_run_positions": [2, 4, 6],
+        "multimodal_run_lengths": [1, 1, 2],
+    }
+
+
+def _split_image(last_run_length, num_items=1):
+    """Runs at positions 2 (2 tokens) and 5 (``last_run_length`` tokens) of equal media.
+
+    With ``num_items=2``, each run is a separate item with the same hash.
+    """
+    if num_items == 1:
+        return {
+            "multimodal_hashes": [[1] * 8],
+            "multimodal_positions": [2],
+            "multimodal_lengths": [2 + last_run_length],
+            "multimodal_item_run_cu_offsets": [0, 2],
+            "multimodal_run_positions": [2, 5],
+            "multimodal_run_lengths": [2, last_run_length],
+        }
+    return {
+        "multimodal_hashes": [[1] * 8, [1] * 8],
+        "multimodal_positions": [2, 5],
+        "multimodal_lengths": [2, last_run_length],
+        "multimodal_item_run_cu_offsets": [0, 1, 2],
+        "multimodal_run_positions": [2, 5],
+        "multimodal_run_lengths": [2, last_run_length],
+    }
+
+
+def _prompt_embeds(late_row):
+    """Rows for positions 2..11; the rows from position 4 on hold ``late_row``."""
+    rows = torch.zeros(10, 2)
+    rows[2:] = late_row
+    return {"py_prompt_embeds": build_prompt_embeds([0] * 12, rows, [False] * 2 + [True] * 10)[1]}
+
+
+def _run_prefill(rc, req, route_base):
+    """Capture ``req``'s own rows past its KV hit and publish them as finish_forward does."""
+    rc.prepare(_Batch(ctx=[req]), 4)
+    for p in range(req.prepopulated_prompt_len, req.py_prompt_len):
+        rc._store.setdefault(req.py_request_id, {})[p] = _row(route_base + p)
+    rc._incremental_populate()
+
+
+@pytest.mark.parametrize(
+    "scope, other_scope, shared_positions",
+    [
+        # One image after 4 text tokens: only the text before it keys alike.
+        ({"image": 1, "image_start": 4}, {"image": 2, "image_start": 4}, 4),
+        # A text-only prompt keys alike with the text before an image.
+        ({}, {"image": 2, "image_start": 4}, 4),
+        # Without all of hashes, positions and lengths, the image does not key any position.
+        ({}, {"image": 2, "image_start": 4, "multimodal_hashes": None}, 8),
+        ({}, {"image": 2, "image_start": 4, "multimodal_positions": None}, 8),
+        ({}, {"image": 2, "image_start": 4, "multimodal_lengths": None}, 8),
+        # A LoRA task keys the whole prompt.
+        ({"lora_task_id": 1}, {"lora_task_id": 2}, 0),
+        # So does a cache salt.
+        ({"cache_salt": "a"}, {"cache_salt": "b"}, 0),
+        # Items start at their first run, found through the cumulative run offsets.
+        (_two_image_runs(1), _two_image_runs(2), 6),
+        # A prompt-embedding row keys its position, not its row index.
+        (_prompt_embeds(1.0), _prompt_embeds(2.0), 4),
+        # Equal media with another UUID: no position keys alike.
+        ({"image": 1, "multimodal_uuids": ["a"]}, {"image": 1, "multimodal_uuids": ["b"]}, 0),
+        # Equal media whose last run ends one token later: keys differ from the earlier end.
+        (_split_image(2), _split_image(3), 7),
+        # The same runs as one item or as two equal items: the second run's item offset differs.
+        (_split_image(2), _split_image(2, num_items=2), 5),
+        # Equal media one token longer, without run metadata: keys differ from the earlier end.
+        ({"image": 1, "multimodal_lengths": [4]}, {"image": 1, "multimodal_lengths": [5]}, 4),
+    ],
+)
+def test_prefix_hit_reads_back_only_routes_of_the_same_kv_key(scope, other_scope, shared_positions):
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 4, shared_capacity=64)
+    toks = [5, 6, 7, 8] + [99] * 8  # equal token ids for every request below
+    _run_prefill(rc, _ScopedCtxReq(1, toks, **scope), route_base=100)
+    # Different media or adapter: no KV hit, so this request computes every route.
+    _run_prefill(rc, _ScopedCtxReq(2, toks, **other_scope), route_base=200)
+    # A sibling of request 2 hits its KV for 8 tokens and reads those routes back.
+    sibling = _ScopedCtxReq(3, toks, prepop=8, **other_scope)
+    rc.prepare(_Batch(ctx=[sibling]), 4)
+    assert 3 in rc._readback_done
+    for p in range(8):
+        owner_base = 100 if p < shared_positions else 200
+        assert torch.equal(rc._store[3][p], _row(owner_base + p)), p
+
+
+def test_reused_request_id_reads_back_routes_of_its_new_kv_key():
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 4, shared_capacity=64)
+    toks = [5, 6, 7, 8] + [99] * 8
+    _run_prefill(rc, _ScopedCtxReq(1, toks, lora_task_id=1), route_base=100)
+    _run_prefill(rc, _ScopedCtxReq(2, toks, lora_task_id=2), route_base=200)
+    rc.free(1)
+    # Request id 1 returns under request 2's adapter and hits its KV for 8 tokens.
+    rc.prepare(_Batch(ctx=[_ScopedCtxReq(1, toks, prepop=8, lora_task_id=2)]), 4)
+    for p in range(8):
+        assert torch.equal(rc._store[1][p], _row(200 + p)), p
 
 
 def test_internal_gap_at_or_above_reused_prefix_still_raises():

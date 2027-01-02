@@ -56,6 +56,7 @@ prefix caching, and the overlap scheduler all ON. CUTLASS / DeepGemm separated
 routing only; fused backends fail closed (``assert_capturable``).
 """
 
+import hashlib
 from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -81,6 +82,80 @@ _DEFAULT_SHARED_CAPACITY = 1 << 18
 _FNV_OFF = 1469598103934665603
 _FNV_PRIME = 1099511628211
 _MASK64 = (1 << 64) - 1
+
+
+def _fnv_mix(acc: int, value: int) -> int:
+    return ((acc ^ (value & _MASK64)) * _FNV_PRIME) & _MASK64
+
+
+def _digest_word(data: bytes) -> int:
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
+
+
+_RUN_END = _digest_word(b"multimodal run end")
+
+
+def _multimodal_runs(req) -> List[Tuple[list, Optional[str], int, int, int]]:
+    """Return ``(item hash, item UUID, position, length, item-local offset)`` for each run.
+
+    The KV cache keys multimodal tokens only when the hashes, positions and lengths are all
+    set. It uses the run metadata when the request has it. Otherwise, each item is one run.
+    """
+    item_hashes = getattr(req, "multimodal_hashes", None)
+    positions = getattr(req, "multimodal_positions", None)
+    lengths = getattr(req, "multimodal_lengths", None)
+    if item_hashes is None or positions is None or lengths is None:
+        return []
+    uuids = getattr(req, "multimodal_uuids", None)
+    uuids = list(uuids) if uuids is not None else []
+    run_offsets = getattr(req, "multimodal_item_run_cu_offsets", None)
+    run_positions = getattr(req, "multimodal_run_positions", None)
+    run_lengths = getattr(req, "multimodal_run_lengths", None)
+    runs = []
+    for item, item_hash in enumerate(item_hashes):
+        uuid = uuids[item] if item < len(uuids) else None
+        if run_offsets is None or run_positions is None or run_lengths is None:
+            runs.append((item_hash, uuid, int(positions[item]), int(lengths[item]), 0))
+            continue
+        item_offset = 0
+        for run in range(int(run_offsets[item]), int(run_offsets[item + 1])):
+            run_length = int(run_lengths[run])
+            runs.append((item_hash, uuid, int(run_positions[run]), run_length, item_offset))
+            item_offset += run_length
+    return runs
+
+
+def _reuse_scope(req) -> Optional[Tuple[int, Dict[int, List[int]]]]:
+    """Return what keys ``req``'s prompt KV for block reuse besides its token ids.
+
+    Block reuse keys the whole prompt by its LoRA task and cache salt. It keys each
+    multimodal run by its item digest, item UUID, item-local offset, position and length. It
+    keys each prompt-embedding row by its digest at its position. Two prompts with equal token
+    ids can thus reuse different KV, and so carry different routes.
+
+    Returns:
+        ``(seed, extras)``: the hash seed and the words to mix in after the token at each such
+        position. None when the token ids alone key the prompt.
+    """
+    seed = _FNV_OFF
+    lora_task_id = getattr(req, "lora_task_id", None)
+    cache_salt = getattr(req, "cache_salt", None)
+    if lora_task_id is not None or cache_salt is not None:
+        seed = _fnv_mix(seed, _digest_word(repr((lora_task_id, cache_salt)).encode()))
+    extras: Dict[int, List[int]] = {}
+    for item_hash, uuid, start, length, item_offset in _multimodal_runs(req):
+        digest = b"".join(int(c).to_bytes(4, "big", signed=True) for c in item_hash)
+        run_key = digest + repr((uuid, item_offset)).encode()
+        extras.setdefault(start, []).append(_digest_word(run_key))
+        extras.setdefault(start + length, []).append(_RUN_END)
+    prompt_embeds = getattr(req, "py_prompt_embeds", None)
+    if prompt_embeds is not None:
+        for row, position in enumerate(prompt_embeds.positions.tolist()):
+            extras.setdefault(int(position), []).append(_digest_word(prompt_embeds.row_digest(row)))
+    if seed == _FNV_OFF and not extras:
+        return None
+    return seed, extras
+
 
 # Key under which the owning model engine registers its capturer in the
 # per-forward model extra attrs (the same channel that carries ``moe_layers``),
@@ -303,6 +378,7 @@ class RouteCapture:
         self._req_toks.clear()
         self._req_plen.clear()
         self._req_hashes.clear()
+        self._req_scope.clear()
         self._req_reused.clear()
         self._attached.clear()
         self._stale_rids.clear()
@@ -423,6 +499,8 @@ class RouteCapture:
         self._req_toks: Dict[int, list] = {}  # rid -> prompt token list
         self._req_plen: Dict[int, int] = {}  # rid -> prompt_len
         self._req_hashes: Dict[int, list] = {}  # rid -> cumulative prefix hashes
+        # rid -> (seed, extras) of a prompt whose KV reuse key is more than its token ids
+        self._req_scope: Dict[int, Tuple[int, Dict[int, List[int]]]] = {}
         self._pop_cursor: Dict[int, int] = {}  # rid -> next prompt pos to store
         self._prefix_populated: set = set()  # rids whose prompt positions are all stored
         self._stale_rids: Set[int] = set()  # rids open across a V2 reset (no publish/readback)
@@ -532,6 +610,7 @@ class RouteCapture:
                         plen = len(toks)
                     self._req_toks[rid] = list(toks[:plen])
                     self._req_plen[rid] = plen
+                    self._note_scope(rid, req)
                     self._hashes_for(rid, self._req_toks[rid], plen)  # cache prefix hashes
         for req in scheduled_batch.generation_requests:
             if req.is_dummy:
@@ -674,6 +753,7 @@ class RouteCapture:
         self._req_toks.pop(req_id, None)
         self._req_plen.pop(req_id, None)
         self._req_hashes.pop(req_id, None)
+        self._req_scope.pop(req_id, None)
         self._pop_cursor.pop(req_id, None)
         self._req_reused.pop(req_id, None)
         self._prefix_populated.discard(req_id)
@@ -693,6 +773,7 @@ class RouteCapture:
         self._req_toks.pop(req_id, None)
         self._req_plen.pop(req_id, None)
         self._req_hashes.pop(req_id, None)
+        self._req_scope.pop(req_id, None)
         self._pop_cursor.pop(req_id, None)
         self._req_reused.pop(req_id, None)
         self._prefix_populated.discard(req_id)
@@ -704,20 +785,33 @@ class RouteCapture:
         self._attached.discard(req_id)
 
     # ---- PR2 prefix-cache: SharedRouteCache read-back / populate (position-granular) ----
+    def _note_scope(self, rid: int, req) -> None:
+        """Record what keys rid's prompt KV besides its token ids, before its hashes exist."""
+        if rid in self._req_hashes or rid in self._req_scope:
+            return
+        scope = _reuse_scope(req)
+        if scope is not None:
+            self._req_scope[rid] = scope
+
     def _hashes_for(self, rid: int, toks: Optional[list], plen: int) -> Optional[list]:
         """Cumulative prefix hashes for rid's prompt, cached. out[p] = FNV-1a of
         tokens[:p+1] — two requests sharing a prefix get the same list over the
-        shared region, so any hit length reads back exactly (no block alignment)."""
+        shared region, so any hit length reads back exactly (no block alignment).
+        A prompt whose KV reuse key covers more than its token ids also hashes
+        those extras (see ``_reuse_scope``). It then reads back only routes of
+        KV computed under the same key."""
         h = self._req_hashes.get(rid)
         if h is not None:
             return h
         if toks is None:
             return None
-        acc = _FNV_OFF
+        acc, extras = self._req_scope.get(rid, (_FNV_OFF, {}))
         out: List[int] = []
         n = min(plen, len(toks)) if plen else len(toks)
         for i in range(n):
             acc = ((acc ^ ((int(toks[i]) + 1) & _MASK64)) * _FNV_PRIME) & _MASK64
+            for word in extras.get(i, ()):
+                acc = _fnv_mix(acc, word)
             out.append(acc)
         self._req_hashes[rid] = out
         return out
@@ -754,6 +848,7 @@ class RouteCapture:
                     self._readback_done.add(rid)
                     continue
                 self._req_reused[rid] = C
+                self._note_scope(rid, req)
                 hashes = self._hashes_for(
                     rid,
                     self._req_toks.get(rid) or self._safe_tokens(req),
@@ -926,6 +1021,7 @@ class RouteCapture:
         if toks is None or not plen:
             return
         try:
+            self._note_scope(rid, request)
             hashes = self._hashes_for(rid, toks, plen)
             if hashes:
                 self._store_positions(rid, hashes)
