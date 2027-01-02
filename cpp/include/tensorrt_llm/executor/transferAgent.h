@@ -264,11 +264,12 @@ public:
     }
 
     AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {},
-        std::vector<VramRegionMeta> dramRegions = {})
+        std::vector<VramRegionMeta> dramRegions = {}, std::vector<VramRegionMeta> verifiedDramSlabs = {})
         : mBackendAgentDesc{std::move(backendAgentDesc)}
         , mVramRegions{std::move(vramRegions)}
         , mBounceHandshake{std::move(bounceHandshake)}
         , mDramRegions{std::move(dramRegions)}
+        , mVerifiedDramSlabs{std::move(verifiedDramSlabs)}
     {
     }
 
@@ -292,6 +293,13 @@ public:
     [[nodiscard]] std::vector<VramRegionMeta> const& getDramRegions() const noexcept
     {
         return mDramRegions;
+    }
+
+    /// Optional sorted non-overlapping GPU-writable DEVICEMAP DRAM sub-slabs verified for bounce
+    /// host scatter. Empty when bounce is disabled or no GPU-writable DEVICEMAP DRAM is registered.
+    [[nodiscard]] std::vector<VramRegionMeta> const& getVerifiedDramSlabs() const noexcept
+    {
+        return mVerifiedDramSlabs;
     }
 
     /// Optional NIXL-bounce capability handshake advertised by this agent.
@@ -318,6 +326,7 @@ private:
     std::vector<VramRegionMeta> mVramRegions;
     std::string mBounceHandshake;
     std::vector<VramRegionMeta> mDramRegions;
+    std::vector<VramRegionMeta> mVerifiedDramSlabs;
 };
 
 // `TransferOp` is an enumeration that represents the types of transfer operations.

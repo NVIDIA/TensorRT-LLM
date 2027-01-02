@@ -868,6 +868,54 @@ TEST(CreditScheduler, FourThreadsPerSenderCannotStarveLargeChunk)
     expectLargeChunkProgressWithBoundedSenderConcurrency(/*numSenders=*/4, /*threadsPerSender=*/4);
 }
 
+TEST(CreditScheduler, LocalReservePreventsReciprocalGrantStarvation)
+{
+    // Two regions total: with a 1-region local reserve active during a local send, remote WANTs can
+    // claim at most 1 region so the credited local gather always succeeds without deadlocking.
+    auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    s.setLocalReserveBytes(kRegion);
+    s.beginLocalSend();
+
+    auto g = s.onWant("peer", want(2), kToken);
+    EXPECT_EQ(g.size(), 1u);
+    EXPECT_EQ(s.heldCount("peer"), 1u);
+
+    // Credited local acquisition succeeds inside the reserved headroom.
+    auto local = s.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(local.has_value());
+    EXPECT_EQ(freeRegions(s), 0u);
+
+    // Releasing the local region while the local send is still active keeps the reserve intact.
+    auto reDuring = s.releaseLocal(*local);
+    EXPECT_TRUE(reDuring.empty());
+    EXPECT_EQ(freeRegions(s), 1u);
+
+    // Once the local send completes, the reserve lifts and the waiting remote flow gets the region.
+    auto reAfter = s.endLocalSend();
+    EXPECT_EQ(reAfter.size(), 1u);
+    EXPECT_EQ(s.heldCount("peer"), 2u);
+    checkConservation(s, {"peer"}, 2);
+}
+
+TEST(CreditScheduler, EagerGatherPreservesLocalReserve)
+{
+    // Two regions total with a 1-region local reserve: eager (credit-less) gather must not eat the
+    // reserved headroom needed by a credited gather.
+    auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    s.setLocalReserveBytes(kRegion);
+    s.beginLocalSend();
+
+    // First remote grant takes 1 region, leaving exactly 1 region (the reserve) free.
+    auto g = s.onWant("peer", want(1), kToken);
+    ASSERT_EQ(g.size(), 1u);
+    EXPECT_FALSE(s.acquireLocal(kRegion, /*eager=*/true).has_value());
+    auto credited = s.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(credited.has_value());
+    (void) s.releaseLocal(*credited);
+    (void) s.endLocalSend();
+    checkConservation(s, {"peer"}, 2);
+}
+
 // Every grant of a flow carries the request token of the WANT that created the flow, also when a later
 // WANT for the flow carries another token and when the grant is issued later, as a region frees.
 TEST(CreditScheduler, GrantsCarryTheTokenOfTheWantThatCreatedTheFlow)
@@ -891,4 +939,119 @@ TEST(CreditScheduler, GrantsCarryTheTokenOfTheWantThatCreatedTheFlow)
     EXPECT_EQ(grantsB[0].flow, "B");
     EXPECT_EQ(grantsB[0].requestToken, tokenB);
     EXPECT_FALSE(s.requestToken("A").has_value());
+}
+
+TEST(CreditScheduler, TwoBlockArenaReciprocalEagerSendsDoNotDeadlock)
+{
+    auto schedA = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    auto schedB = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    schedA.setLocalReserveBytes(kRegion);
+    schedB.setLocalReserveBytes(kRegion);
+    std::string const flowA = std::string("A\x1f") + "1";
+    std::string const flowB = std::string("B\x1f") + "1";
+
+    schedA.beginLocalSend();
+    schedB.beginLocalSend();
+    // On a 2-block arena, eager staging must stay off so each peer keeps one block for an incoming
+    // remote grant and one reserved block for a credited local gather.
+    EXPECT_FALSE(schedA.acquireLocal(kRegion, /*eager=*/true).has_value());
+    EXPECT_FALSE(schedB.acquireLocal(kRegion, /*eager=*/true).has_value());
+
+    auto grantsOnA = schedA.onWant(flowB, want(2), kToken);
+    auto grantsOnB = schedB.onWant(flowA, want(2), kToken);
+    ASSERT_EQ(grantsOnA.size(), 1u);
+    ASSERT_EQ(grantsOnB.size(), 1u);
+
+    auto creditedA0 = schedA.acquireLocal(kRegion, /*eager=*/false);
+    auto creditedB0 = schedB.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(creditedA0.has_value());
+    ASSERT_TRUE(creditedB0.has_value());
+
+    EXPECT_TRUE(schedA.onScatterDone(flowB, grantsOnA[0].offset).empty());
+    EXPECT_TRUE(schedB.onScatterDone(flowA, grantsOnB[0].offset).empty());
+    auto nextOnA = schedA.releaseLocal(*creditedA0);
+    auto nextOnB = schedB.releaseLocal(*creditedB0);
+    ASSERT_EQ(nextOnA.size(), 1u);
+    ASSERT_EQ(nextOnB.size(), 1u);
+
+    auto creditedA1 = schedA.acquireLocal(kRegion, /*eager=*/false);
+    auto creditedB1 = schedB.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(creditedA1.has_value());
+    ASSERT_TRUE(creditedB1.has_value());
+
+    EXPECT_TRUE(schedA.onScatterDone(flowB, nextOnA[0].offset).empty());
+    EXPECT_TRUE(schedB.onScatterDone(flowA, nextOnB[0].offset).empty());
+    EXPECT_TRUE(schedA.releaseLocal(*creditedA1).empty());
+    EXPECT_TRUE(schedB.releaseLocal(*creditedB1).empty());
+    EXPECT_TRUE(schedA.endLocalSend().empty());
+    EXPECT_TRUE(schedB.endLocalSend().empty());
+    checkConservation(schedA, {}, 2);
+    checkConservation(schedB, {}, 2);
+}
+
+TEST(CreditScheduler, ReciprocalMixedEagerAndLargeSendsPreserveLocalReserve)
+{
+    std::vector<std::uint32_t> const largeWant{2 * kRegion, kRegion};
+    std::string const flowA = std::string("A\x1f") + "1";
+    std::string const flowB = std::string("B\x1f") + "1";
+
+    // Case 1: 4-block arena with 2-block reserve (small eager + reciprocal large WANT).
+    // Eager staging declines because taking 1 block leaves only one 2-block region free.
+    auto s4A = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/4);
+    auto s4B = makeSched(/*nRegions=*/4, /*maxInflightChunksPerRequest=*/4);
+    s4A.setLocalReserveBytes(2 * kRegion);
+    s4B.setLocalReserveBytes(2 * kRegion);
+    s4A.beginLocalSend();
+    s4B.beginLocalSend();
+    EXPECT_FALSE(s4A.acquireLocal(kRegion, /*eager=*/true).has_value());
+    EXPECT_FALSE(s4B.acquireLocal(kRegion, /*eager=*/true).has_value());
+    auto g4A = s4A.onWant(flowB, largeWant, kToken);
+    auto g4B = s4B.onWant(flowA, largeWant, kToken);
+    ASSERT_EQ(g4A.size(), 1u);
+    ASSERT_EQ(g4B.size(), 1u);
+    EXPECT_EQ(g4A[0].len, 2 * kRegion);
+    EXPECT_EQ(g4B[0].len, 2 * kRegion);
+    auto c4A = s4A.acquireLocal(2 * kRegion, /*eager=*/false);
+    auto c4B = s4B.acquireLocal(2 * kRegion, /*eager=*/false);
+    ASSERT_TRUE(c4A.has_value());
+    ASSERT_TRUE(c4B.has_value());
+    EXPECT_TRUE(s4A.onScatterDone(flowB, g4A[0].offset).empty());
+    EXPECT_TRUE(s4B.onScatterDone(flowA, g4B[0].offset).empty());
+    auto n4A = s4A.releaseLocal(*c4A);
+    auto n4B = s4B.releaseLocal(*c4B);
+    ASSERT_EQ(n4A.size(), 1u);
+    ASSERT_EQ(n4B.size(), 1u);
+    EXPECT_TRUE(s4A.onScatterDone(flowB, n4A[0].offset).empty());
+    EXPECT_TRUE(s4B.onScatterDone(flowA, n4B[0].offset).empty());
+    EXPECT_TRUE(s4A.endLocalSend().empty());
+    EXPECT_TRUE(s4B.endLocalSend().empty());
+    checkConservation(s4A, {}, 4);
+    checkConservation(s4B, {}, 4);
+
+    // Case 2: 8-block arena with 2-block reserve where an eager region IS held (mLocalHeld non-empty).
+    // Remote grants must still keep one 2-block region free for a credited local gather.
+    auto s8 = makeSched(/*nRegions=*/8, /*maxInflightChunksPerRequest=*/8);
+    s8.setLocalReserveBytes(2 * kRegion);
+    s8.beginLocalSend();
+    auto eagerSmall = s8.acquireLocal(kRegion, /*eager=*/true);
+    ASSERT_TRUE(eagerSmall.has_value());
+    std::vector<std::uint32_t> const bigPeerWant{2 * kRegion, kRegion, 2 * kRegion, 2 * kRegion};
+    auto g8 = s8.onWant("peer", bigPeerWant, kToken);
+    ASSERT_EQ(g8.size(), 3u);
+    auto creditedLarge = s8.acquireLocal(2 * kRegion, /*eager=*/false);
+    ASSERT_TRUE(creditedLarge.has_value());
+    (void) s8.releaseLocal(*creditedLarge);
+    (void) s8.releaseLocal(*eagerSmall);
+    for (auto const& gr : g8)
+    {
+        for (auto const& follow : s8.onScatterDone("peer", gr.offset))
+        {
+            (void) s8.onScatterDone("peer", follow.offset);
+        }
+    }
+    for (auto const& rem : s8.endLocalSend())
+    {
+        (void) s8.onScatterDone("peer", rem.offset);
+    }
+    checkConservation(s8, {}, 8);
 }

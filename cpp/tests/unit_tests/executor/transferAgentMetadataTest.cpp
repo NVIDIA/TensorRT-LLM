@@ -296,6 +296,75 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
     expectLenientEmptyDram(laterBadDram.serialize());
 }
 
+TEST(AgentDescTest, SerializeDeserializeWithVerifiedDramSlabs)
+{
+    std::string const nixlBlob = "nixl_agent_verified_dram_blob";
+    std::vector<VramRegionMeta> const vramRegions = {
+        {0x7f0000000000UL, 1ULL << 30, 2ULL << 20},
+    };
+    std::string const bounceHandshake = "bounce_hs_verified";
+    std::vector<VramRegionMeta> const dramRegions = {
+        {0x550000000000UL, 64ULL << 20, 0},
+    };
+    std::vector<VramRegionMeta> const verifiedSlabs = {
+        {0x550000000000UL, 32ULL << 20, 0},
+        {0x550002000000UL, 32ULL << 20, 0},
+    };
+
+    // Full payload: dramRegions + verifiedDramSlabs both round-trip.
+    AgentDesc const original{nixlBlob, vramRegions, bounceHandshake, dramRegions, verifiedSlabs};
+    auto const restored = AgentDesc::deserialize(original.serialize());
+    EXPECT_EQ(restored.getBackendAgentDesc(), nixlBlob);
+    ASSERT_EQ(restored.getVramRegions().size(), 1u);
+    EXPECT_EQ(restored.getBounceHandshake(), bounceHandshake);
+    ASSERT_EQ(restored.getDramRegions().size(), 1u);
+    EXPECT_EQ(restored.getDramRegions()[0].baseAddr, dramRegions[0].baseAddr);
+    ASSERT_EQ(restored.getVerifiedDramSlabs().size(), 2u);
+    EXPECT_EQ(restored.getVerifiedDramSlabs()[0].baseAddr, verifiedSlabs[0].baseAddr);
+    EXPECT_EQ(restored.getVerifiedDramSlabs()[0].totalLen, verifiedSlabs[0].totalLen);
+    EXPECT_EQ(restored.getVerifiedDramSlabs()[1].baseAddr, verifiedSlabs[1].baseAddr);
+    EXPECT_EQ(restored.getVerifiedDramSlabs()[1].totalLen, verifiedSlabs[1].totalLen);
+
+    // Verified slabs without dramRegions also round-trip cleanly.
+    AgentDesc const verifiedOnly{nixlBlob, vramRegions, bounceHandshake, {}, verifiedSlabs};
+    auto const restoredOnly = AgentDesc::deserialize(verifiedOnly.serialize());
+    EXPECT_TRUE(restoredOnly.getDramRegions().empty());
+    ASSERT_EQ(restoredOnly.getVerifiedDramSlabs().size(), 2u);
+    EXPECT_EQ(restoredOnly.getVerifiedDramSlabs()[0].baseAddr, verifiedSlabs[0].baseAddr);
+    EXPECT_EQ(restoredOnly.getVerifiedDramSlabs()[1].totalLen, verifiedSlabs[1].totalLen);
+}
+
+TEST(AgentDescTest, DeserializeVerifiedDramSlabsLenientOnInvalid)
+{
+    std::string const nixlBlob = "nixl_verified_invalid";
+    std::vector<VramRegionMeta> const vramRegions = {{0x7f0000000000UL, 1ULL << 30, 0}};
+    std::vector<VramRegionMeta> const dramRegions = {{0x550000000000UL, 64ULL << 20, 0}};
+
+    auto expectEmptyVerifiedKeepsRest = [&](AgentDesc const& bad)
+    {
+        auto const restored = AgentDesc::deserialize(bad.serialize());
+        EXPECT_EQ(restored.getBackendAgentDesc(), nixlBlob);
+        ASSERT_EQ(restored.getVramRegions().size(), 1u);
+        EXPECT_EQ(restored.getBounceHandshake(), "bounce_hs");
+        ASSERT_EQ(restored.getDramRegions().size(), 1u);
+        EXPECT_TRUE(restored.getVerifiedDramSlabs().empty());
+    };
+
+    // Unsorted verified slabs rejected leniently.
+    expectEmptyVerifiedKeepsRest(AgentDesc{
+        nixlBlob, vramRegions, "bounce_hs", dramRegions, {{0x550002000000UL, 4096, 0}, {0x550000000000UL, 4096, 0}}});
+
+    // Overlapping verified slabs rejected leniently.
+    expectEmptyVerifiedKeepsRest(AgentDesc{
+        nixlBlob, vramRegions, "bounce_hs", dramRegions, {{0x550000000000UL, 8192, 0}, {0x550000001000UL, 8192, 0}}});
+
+    // Zero-length or nonzero-chunkSize verified slabs rejected leniently.
+    expectEmptyVerifiedKeepsRest(
+        AgentDesc{nixlBlob, vramRegions, "bounce_hs", dramRegions, {{0x550000000000UL, 0, 0}}});
+    expectEmptyVerifiedKeepsRest(
+        AgentDesc{nixlBlob, vramRegions, "bounce_hs", dramRegions, {{0x550000000000UL, 4096, 4096}}});
+}
+
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──
 
 TEST(VmmDescSplitterTest, LookupChunkInfoHit)

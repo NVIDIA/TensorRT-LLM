@@ -30,14 +30,19 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -158,6 +163,169 @@ struct BounceResult
     std::shared_ptr<BounceDrain> remoteDrain{};
 };
 
+/// One verified contiguous DEVICEMAP host-memory sub-slab (strictly within a single CUDA host
+/// registration chunk) that BounceReceiver may scatter into. Adjacent cuMemHostRegister chunks
+/// remain separate entries so scatters split at every registration boundary.
+struct VerifiedDramSlab
+{
+    std::uint64_t lo{};
+    std::uint64_t hi{};
+    // Signed offset mapping a host virtual address in [lo, hi) to its GPU-accessible device alias
+    // (devPtr = hostPtr + devDelta). Zero on UVA platforms where host and device pointers match.
+    std::int64_t devDelta{};
+};
+
+/// Registered DEVICEMAP DRAM scatter destinations for BounceReceiver, complementing RegisteredVram
+/// (which exclusively owns kVRAM destinations).
+///
+/// Concurrency and lifetime contract (mirrors RegisteredVram):
+///   - Scatter workers hold ReadGuard across destination verification, DMA/kernel launch, and
+///     stream synchronization.
+///   - remove() / removeSlab() take an exclusive writer-preferring lock so deregisterMemory(kDRAM)
+///     blocks until every already-admitted DRAM scatter finishes, and no new scatter can enter while
+///     removal is waiting. If a prior DRAM scatter faulted and retained a fault pin, removal runs
+///     cuCtxSynchronize() on the device context; if that sync also fails (sticky device fault),
+///     removal logs a warning and returns fail-open so same-thread teardown can proceed.
+///   - Unregistered host memory and non-DEVICEMAP host memory are never admitted.
+class VerifiedDramRegistry
+{
+public:
+    explicit VerifiedDramRegistry(int deviceId = 0) noexcept
+        : mDeviceId(deviceId)
+    {
+    }
+
+    class WriterPreferringLock
+    {
+    public:
+        WriterPreferringLock();
+        ~WriterPreferringLock();
+        WriterPreferringLock(WriterPreferringLock const&) = delete;
+        WriterPreferringLock& operator=(WriterPreferringLock const&) = delete;
+
+        void lock_shared();
+        void unlock_shared() noexcept;
+        void lock();
+        void unlock() noexcept;
+
+    private:
+        pthread_rwlock_t mLock{};
+    };
+
+    class ReadGuard
+    {
+    public:
+        ReadGuard(VerifiedDramRegistry const& registry, std::shared_lock<WriterPreferringLock> lock) noexcept
+            : mRegistry(&registry)
+            , mLock(std::move(lock))
+        {
+        }
+
+        ReadGuard(ReadGuard&&) noexcept = default;
+        ReadGuard& operator=(ReadGuard&&) = delete;
+        ReadGuard(ReadGuard const&) = delete;
+        ReadGuard& operator=(ReadGuard const&) = delete;
+
+        [[nodiscard]] bool empty() const noexcept
+        {
+            return mRegistry->mSlabs.empty();
+        }
+
+        [[nodiscard]] std::vector<VerifiedDramSlab> const& slabs() const noexcept
+        {
+            return mRegistry->mSlabs;
+        }
+
+        /// Return the slab covering `addr` (`lo <= addr < hi`), or nullptr if none covers it.
+        /// Runs in O(log S) with zero allocations.
+        [[nodiscard]] VerifiedDramSlab const* findCoveringSlab(std::uint64_t addr) const noexcept;
+
+    private:
+        VerifiedDramRegistry const* mRegistry{nullptr};
+        std::shared_lock<WriterPreferringLock> mLock;
+    };
+
+    struct VerifiedRegistration
+    {
+        std::uint64_t addr{};
+        std::size_t bytes{};
+        std::vector<VerifiedDramSlab> subSlabs;
+    };
+
+    /// Verify every `kDRAM` descriptor in `descs` against `deviceId`'s CUDA primary context
+    /// (restoring the caller's CUDA context on every exit) without acquiring the registry lock.
+    /// Descriptors that fail DEVICEMAP verification are returned with an empty `subSlabs` vector
+    /// so exact registration identities stay tracked on removal.
+    [[nodiscard]] static std::vector<VerifiedRegistration> verify(RegisterDescs const& descs, int deviceId);
+
+    /// Commit a pre-verified batch under the exclusive registry lock. Call snapshotSubSlabs()
+    /// separately after arming rollback so an allocation failure while copying the snapshot cannot
+    /// leave uncommitted state behind.
+    void commitVerified(std::vector<VerifiedRegistration> verified);
+
+    /// Verify and register every DEVICEMAP host-memory descriptor in `descs` (no-op unless
+    /// `descs.getType() == MemoryType::kDRAM`). Plain host memory is not admitted.
+    void add(RegisterDescs const& descs, int deviceId);
+
+    /// Verify and register a single host-memory range `[addr, addr + len)` as DEVICEMAP DRAM,
+    /// splitting at CUDA host registration boundaries. No-op if any sub-range is not DEVICEMAP.
+    void addSlab(std::uint64_t addr, std::size_t len, int deviceId);
+
+    /// Remove every `kDRAM` descriptor in `descs`, waiting for any in-flight scatter ReadGuard
+    /// (and synchronizing the device if any fault pins exist), and return the updated sorted
+    /// snapshot of verified sub-slabs.
+    std::vector<VramRegionMeta> remove(RegisterDescs const& descs);
+
+    /// Rollback helper: remove every `kDRAM` descriptor in `descs` without building a return
+    /// snapshot or allocating heap storage. Never throws.
+    void removeNoSnapshot(RegisterDescs const& descs) noexcept;
+
+    /// Remove `[addr, addr + len)` (exact match decrements refcount; non-exact erases every
+    /// overlapping registration), waiting for any in-flight scatter ReadGuard (and synchronizing
+    /// the device if any fault pins exist).
+    void removeSlab(std::uint64_t addr, std::size_t len);
+
+    /// Record an unfenced/unproven DRAM scatter fault pin (lock-free, zero-allocation, noexcept).
+    void addFaultPin() noexcept;
+
+    /// Clear all fault pins after shutdown's cudaDeviceSynchronize proves the device idle.
+    void clearFaultPins() noexcept;
+
+    /// Snapshot the current sorted verified sub-slabs for metadata advertisement.
+    [[nodiscard]] std::vector<VramRegionMeta> snapshotSubSlabs() const;
+
+    [[nodiscard]] ReadGuard read() const;
+
+    /// Active fault-pin count (tests).
+    [[nodiscard]] std::size_t faultedPinCountForTest() const noexcept;
+
+private:
+    struct Registration
+    {
+        std::uint64_t addr{};
+        std::size_t bytes{};
+        auto operator<=>(Registration const&) const = default;
+    };
+
+    struct RegistrationEntry
+    {
+        std::size_t count{0};
+        std::vector<VerifiedDramSlab> subSlabs;
+    };
+
+    void drainFaultPinsOnDevice();
+    void eraseLocked(std::uint64_t addr, std::size_t len);
+    void rebuildSlabsLocked();
+    [[nodiscard]] std::vector<VramRegionMeta> snapshotSubSlabsLocked() const;
+
+    int mDeviceId{0};
+    mutable WriterPreferringLock mLock;
+    std::map<Registration, RegistrationEntry> mRegistrations;
+    std::vector<VerifiedDramSlab> mSlabs;
+    mutable std::mutex mDrainMu;
+    std::atomic<std::size_t> mFaultedPins{0};
+};
+
 /// Shared dependencies used by both roles. Holds the injected channel/agent/arena/exec (borrowed,
 /// not owned), the one CreditScheduler that carves the shared arena for both roles, sendGrants(), the
 /// peer registrations that gate every message carrying a receive token, and the count of messages
@@ -242,6 +410,10 @@ public:
     ExecPool* exec{};          // gather/scatter exec contexts (streams/scratch), borrowed per kernel
     CreditScheduler scheduler; // shared region allocator; internally synchronized
     std::atomic<bool> stop{false};
+    std::atomic<bool> loggedDmaGather{false};
+    std::atomic<bool> loggedDmaScatter{false};
+    std::atomic<bool> warnedDmaFallback{false};
+    std::atomic<std::uint64_t> dmaCopyOps{0};
 
 private:
     ControlChannel* mChannel{};
@@ -267,7 +439,12 @@ public:
     void joinWorkers();
 
     void onWant(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
-    void onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
+    void onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob, bool dstIsDram = false);
+    /// Release any destination fault pins retained after an unfenced/unproven scatter failure.
+    /// Called only after shutdown's cudaDeviceSynchronize proves the device idle.
+    void releaseFaultedPins();
+    /// Retain one DRAM fault pin as if a DRAM scatter failed synchronization (tests).
+    void retainFaultedDramPinForTest();
     /// Drain scatter bookkeeping completions posted by workers, release regions, and re-grant newly
     /// available space. Successful workers have already sent ACK. Returns true if any were drained.
     bool drainScatterDone();
@@ -308,6 +485,25 @@ public:
         return mCopyEngineScatters.load(std::memory_order_relaxed);
     }
 
+    /// Verified DEVICEMAP DRAM destination registry owned by this receiver.
+    [[nodiscard]] std::shared_ptr<VerifiedDramRegistry> verifiedDramRegistry() const noexcept
+    {
+        return mDramRegistry;
+    }
+
+    /// Register a DEVICEMAP host-memory range as an authorized scatter destination.
+    void registerVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mDramRegistry->addSlab(addr, len, mCtx.deviceId);
+    }
+
+    /// Remove a previously registered DEVICEMAP host-memory scatter destination, waiting for any
+    /// in-flight scatter to complete before returning.
+    void deregisterVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mDramRegistry->removeSlab(addr, len);
+    }
+
 private:
     struct ScatterJob
     {
@@ -318,6 +514,7 @@ private:
         RequestToken requestToken{}; // the flow's request token, echoed in the ACK or NACK
         std::uint64_t offset{};      // receiver arena region offset (the granted region handle) to scatter from
         std::uint64_t regionBytes{}; // byte size of the buddy block backing `offset` (bounds scatter reads)
+        bool dstIsDram{false};       // true for kDATA_DRAM (verified DEVICEMAP DRAM tier only)
         std::vector<BounceScatterRun> entries;
         std::uint64_t nvtxQueue{0};  // NVTX span: enqueued on the IO thread -> dequeued by a worker
     };
@@ -325,8 +522,9 @@ private:
     struct ScatterDone
     {
         std::string key;
-        std::uint64_t offset{}; // receiver arena region offset freed once scattered
+        std::uint64_t offset{};   // receiver arena region offset freed once scattered
         bool destinationDrained{true};
+        bool retireRegion{false}; // true on unproven scatter fault: clear mScattering but never re-grant region
     };
 
     /// An empty WANT for `key`. Dropped unless it carries the flow's request token (carriesFlowToken).
@@ -364,9 +562,14 @@ private:
     [[nodiscard]] cudaError_t launchScatter(
         ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable = nullptr);
     /// Exception recovery for one scatter job (worker thread): release a still-held exec context,
-    /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed.
+    /// Record a lock-free DRAM fault pin before dropping `dram` so deregistration synchronizes the
+    /// device before returning without holding the registry rwlock. Never allocates or throws.
+    void retainFaultedDramPin(std::optional<VerifiedDramRegistry::ReadGuard>& dram) noexcept;
+    /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed
+    /// or device completion is unproven.
     void recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded,
-        bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what);
+        bool acked, bool nackSent, bool donePushed, bool destinationDrained,
+        std::optional<VerifiedDramRegistry::ReadGuard>& dram, char const* what);
     /// Waits for a launched scatter: on ctx->event when it was recorded on the order stream, else on
     /// `launchStream`.
     [[nodiscard]] static cudaError_t waitScatter(ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded);
@@ -396,6 +599,9 @@ private:
     };
 
     std::unordered_map<std::uint64_t, ActiveScatter> mScattering;
+    // Arena offsets permanently retired after an unproven scatter fault (kept out of mScattering so
+    // the IO reactor does not busy-spin, but still passed as busy on flow reclaim so never re-granted).
+    std::unordered_set<std::uint64_t> mRetiredRegions;
 
     // A cancel's DRAIN_ACK, sent once none of its flow's scatters is queued or running (not sent once a
     // drain went unproven).
@@ -420,6 +626,7 @@ private:
     std::atomic<std::uint64_t> mOrderedScatters{0};
     std::atomic<std::uint64_t> mCopyEngineScatters{0};
     std::atomic<bool> mWarnedCopyEngineFallback{false};
+    std::shared_ptr<VerifiedDramRegistry> mDramRegistry;
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -463,15 +670,16 @@ public:
     /// reach a terminal state so the NIC is done reading the arena before it is freed, then release
     /// each write's TransferStatus handle and return the parked gathers' exec contexts. Recycles no
     /// regions (all are left to arena destruction) and sends no grants. Called after the IO/workers
-    /// are joined and local CUDA work has been synced.
-    void failAll();
+    /// are joined and local CUDA work has been synced (`deviceDrained` reports whether the CUDA sync
+    /// succeeded).
+    void failAll(bool deviceDrained = true);
 
-    /// True while a local gather region is held or an orphaned write/gather is still in flight
+    /// True while a local gather region is held or an orphaned write/gather/failure is still pending
     /// (drives the IO loop's 0ms busy-poll). Called on the IO thread.
     [[nodiscard]] bool busy() const
     {
-        // No mOrphanGather term: a parked gather still holds its region, so localHeldCount() > 0 covers it.
-        return mCtx.scheduler.localHeldCount() > 0 || !mOrphanLocal.empty();
+        return mCtx.scheduler.localHeldCount() > 0 || !mOrphanLocal.empty() || !mOrphanGather.empty()
+            || !mPendingFailures.empty();
     }
 
 private:
@@ -647,6 +855,19 @@ private:
     };
 
     std::unordered_map<std::uint64_t, PendingDrain> mAwaitingDrain;
+
+    // Failed requests that still have one or more active gather streams parked in mOrphanGather.
+    // The promise resolves once every parked gather stream for `rid` is quiescent, fails a sticky
+    // sync (retiring its exec context and staging region; the gather only reads source VRAM), or
+    // runs during shutdown after device drain. Keyed by rid. IO-thread-only.
+    struct PendingFailure
+    {
+        std::shared_ptr<std::promise<BounceResult>> promise;
+        BounceResult result;
+        std::size_t pendingGathers{0};
+    };
+
+    std::unordered_map<std::uint64_t, PendingFailure> mPendingFailures;
 };
 
 /// The thin reactor: owns the shared context, the sender + receiver, and the IO thread. Routes each
@@ -696,7 +917,7 @@ public:
 
     /// Submit a WRITE of (src -> dst) descriptors to `peer`. Returns a future that resolves
     /// {kSUCCESS} once every chunk is scattered+ACKed, or {kFAILURE, reason} on error/shutdown.
-    /// Every dst descriptor must lie in VRAM that `peer` registered through
+    /// Every dst descriptor must lie in VRAM or DEVICEMAP DRAM that `peer` registered through
     /// NixlTransferAgent::registerMemory; otherwise the peer NACKs and the future resolves kFAILURE.
     /// Resolves kFAILURE (kPeerDropped) at once when `peer` is not registered, or was forgotten or
     /// re-registered since submit read its receive token. An empty plan resolves kSUCCESS and a plan
@@ -708,12 +929,22 @@ public:
     }
 
     /// This side's EFFECTIVE per-chunk cap: cfg.maxChunkSizeBytes AFTER the constructor's clamp to
-    /// the usable arena capacity. Advertised in the capability handshake; bounce engages toward a
-    /// peer only when both sides advertise the SAME value (see NixlTransferAgent::loadRemoteAgent),
-    /// which also guarantees our chunks fit the peer's arena and scatter scratch.
+    /// half the usable arena capacity (or the full usable capacity on a single-block arena).
+    /// Advertised in the capability handshake; bounce engages toward a peer only when both sides
+    /// advertise the SAME value (see NixlTransferAgent::loadRemoteAgent), which also guarantees our
+    /// chunks fit the peer's arena and scatter scratch.
     [[nodiscard]] std::size_t maxChunkSizeBytes() const
     {
         return mCtx.cfg.maxChunkSizeBytes;
+    }
+
+    /// Pre-half-arena-clamp single-descriptor VRAM admission cap: min(configured maxChunkSizeBytes,
+    /// usable arena capacity, UINT32_MAX). Descriptors up to this cap are split internally by
+    /// BounceTransferPlan at maxChunkSizeBytes(), preserving single-descriptor VRAM eligibility on
+    /// matched small arenas while keeping non-power-of-two arena fallback intact.
+    [[nodiscard]] std::size_t vramDescriptorCapBytes() const noexcept
+    {
+        return mVramDescriptorCapBytes;
     }
 
     /// Enqueue receive scatters on `stream` (see BounceReceiver::setOrderStream). Thread-safe.
@@ -730,6 +961,37 @@ public:
     [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
     {
         return mReceiver.copyEngineScatterCount();
+    }
+
+    /// Number of gather or host-scatter launches executed via cuMemcpyBatchAsync DMA (tests).
+    [[nodiscard]] std::uint64_t dmaCopyOps() const noexcept
+    {
+        return mCtx.dmaCopyOps.load(std::memory_order_relaxed);
+    }
+
+    /// Verified DEVICEMAP DRAM destination registry owned by this transport's receiver.
+    [[nodiscard]] std::shared_ptr<VerifiedDramRegistry> verifiedDramRegistry() const noexcept
+    {
+        return mReceiver.verifiedDramRegistry();
+    }
+
+    /// Register a DEVICEMAP host-memory range as an authorized scatter destination.
+    void registerVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.registerVerifiedDramSlab(addr, len);
+    }
+
+    /// Remove a previously registered DEVICEMAP host-memory scatter destination, waiting for any
+    /// in-flight scatter to complete before returning.
+    void deregisterVerifiedDramSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.deregisterVerifiedDramSlab(addr, len);
+    }
+
+    /// Retain one DRAM fault pin as if a DRAM scatter failed synchronization (tests).
+    void retainFaultedDramPinForTest()
+    {
+        mReceiver.retainFaultedDramPinForTest();
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.
@@ -752,6 +1014,7 @@ private:
     BounceContext mCtx; // declared first: sender/receiver hold a reference to it
     BounceReceiver mReceiver;
     BounceSender mSender;
+    std::size_t mVramDescriptorCapBytes{0};
     // Every WANT, DATA and cancel to this agent must carry it; advertised only in the handshake.
     ReceiveToken const mReceiveToken{ReceiveToken::random()};
 

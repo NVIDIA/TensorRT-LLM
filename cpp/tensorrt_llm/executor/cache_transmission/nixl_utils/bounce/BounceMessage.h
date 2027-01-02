@@ -39,10 +39,11 @@ enum class BounceMsgType : std::uint16_t
 {
     kWANT = 1,      // sender -> receiver: per-chunk byte sizes[] for requestId (empty list cancels)
     kGRANT = 2,     // receiver -> sender: credits[] for requestId
-    kDATA = 3,      // sender -> receiver: region written; scatter entries[] (after getXferStatus SUCCESS)
+    kDATA = 3,      // sender -> receiver: region written; VRAM scatter entries[] (after getXferStatus SUCCESS)
     kACK = 4,       // receiver -> sender: chunk scattered; region freed
     kNACK = 5,      // receiver -> sender: chunk/request cannot be completed; sender fails the request
     kDRAIN_ACK = 6, // receiver -> sender: a cancelled flow can no longer scatter
+    kDATA_DRAM = 7, // sender -> receiver: region written; verified DEVICEMAP DRAM scatter entries[]
 };
 
 #pragma pack(push, 1)
@@ -129,7 +130,7 @@ inline constexpr std::uint16_t kBounceVersion = 4U;
     std::uint64_t requestId, RequestToken const& requestToken, std::vector<BounceCreditEntry> const& credits);
 [[nodiscard]] std::string encodeData(std::uint64_t requestId, ReceiveToken const& receiveToken,
     RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
-    std::vector<BounceScatterRun> const& entries);
+    std::vector<BounceScatterRun> const& entries, bool dstIsDram = false);
 [[nodiscard]] std::string encodeAck(
     std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle);
 /// NACK: the receiver KNOWS this chunk/request cannot complete (scatter failure, ungrantable chunk
@@ -181,10 +182,11 @@ enum class BounceControlKind : std::uint8_t
 /// Compatibility is strict equality of wireVersion, controlKind, effective maxChunkSizeBytes and
 /// requestTimeoutMs. Worker/stream counts, the zero-copy-argument path, allocation granularity and
 /// configured arena size are local settings and are not compared. The compared chunk cap is the
-/// EFFECTIVE one, min(max_chunk_size, the arena's usable capacity = kv_cache_bounce_size_mb rounded
-/// down to a power of two): arena sizes only matter when one side's usable capacity is below
-/// max_chunk_size (it then clamps that side's cap and the pair falls back to standard NIXL unless the
-/// other side clamps to the same value); otherwise arena sizes are local and may differ. The usable
+/// EFFECTIVE one: min(max_chunk_size, half the usable arena capacity) when the usable arena holds
+/// at least two minimum blocks, and min(max_chunk_size, usable arena capacity) for single-block
+/// arenas. Arena sizes affect compatibility only when one side clamps below the configured
+/// max_chunk_size (for example, unequal 32 MiB and 64 MiB arenas under the default 32 MiB chunk
+/// cap); setting the same lower max_chunk_size on both peers restores agreement. The usable
 /// arena capacity is carried for diagnostics. The receive token is not compared: it is what a peer
 /// must put on every WANT, DATA and cancel it sends to this agent.
 struct BounceHandshake
@@ -192,10 +194,11 @@ struct BounceHandshake
     std::uint16_t wireVersion{kBounceVersion};              // control-message codec version; must match exactly
     BounceControlKind controlKind{BounceControlKind::kZMQ}; // must match exactly
     // The largest single allocation this agent's buddy arena can ever grant. Informational only:
-    // maxChunkSizeBytes below is already clamped to it before the handshake is generated.
+    // maxChunkSizeBytes below is already clamped to the effective chunk cap before handshake export.
     std::uint64_t arenaUsableCapacityBytes{0};
-    // This agent's effective per-chunk cap after the arena-capacity clamp. Peers compare this field
-    // exactly, which also keeps their scatter-plan capacities consistent.
+    // This agent's effective per-chunk cap after the constructor's half-arena clamp (or full usable
+    // capacity on a single-block arena). Peers compare this field exactly, which also keeps their
+    // scatter-plan capacities consistent.
     std::uint64_t maxChunkSizeBytes{0};
     // This agent's request_timeout_ms. Peers compare it exactly: the receiver's region lease (2x its
     // value) must exceed the sender's timeout. The quarantine (1x) starts at lease expiry OR at a

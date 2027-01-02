@@ -160,6 +160,51 @@ void CreditScheduler::issueGrant(
 // just served; the outer loop re-sweeps from there. That one-at-a-time + advance gives strict
 // rotation (A,B,A,B,...) instead of filling one request to its in-flight cap first. It stops when a full
 // sweep grants nothing (every flow is done / at its in-flight cap / can't fit). Returns the GRANTs.
+std::optional<std::uint64_t> CreditScheduler::allocForRemoteGrant(std::size_t bytes)
+{
+    auto off = mArena.alloc(bytes);
+    if (!off)
+    {
+        return std::nullopt;
+    }
+    if (mActiveLocalSends > 0 && mLocalReserveBytes > 0 && mArena.maxAllocBytes() < mLocalReserveBytes)
+    {
+        mArena.free(*off);
+        return std::nullopt;
+    }
+    return off;
+}
+
+void CreditScheduler::setLocalReserveBytes(std::size_t bytes)
+{
+    std::lock_guard<std::mutex> lk(mMu);
+    if (bytes == 0)
+    {
+        mLocalReserveBytes = 0;
+        return;
+    }
+    std::size_t const rounded = mArena.blockSizeFor(bytes);
+    // Only reserve when at least one buddy block remains for remote grants; otherwise keep 0 so
+    // single-block arenas remain grantable.
+    mLocalReserveBytes = (rounded > 0 && rounded <= mArena.capacity() / 2) ? rounded : 0;
+}
+
+void CreditScheduler::beginLocalSend()
+{
+    std::lock_guard<std::mutex> lk(mMu);
+    ++mActiveLocalSends;
+}
+
+std::vector<Grant> CreditScheduler::endLocalSend()
+{
+    std::lock_guard<std::mutex> lk(mMu);
+    if (mActiveLocalSends > 0)
+    {
+        --mActiveLocalSends;
+    }
+    return (mActiveLocalSends == 0 && mLocalReserveBytes > 0) ? schedule() : std::vector<Grant>{};
+}
+
 std::vector<Grant> CreditScheduler::schedule()
 {
     std::vector<Grant> grants;
@@ -181,7 +226,7 @@ std::vector<Grant> CreditScheduler::schedule()
 
             auto& st = fit->second;
             std::uint32_t const want = st.pending.front();
-            auto off = mArena.alloc(want);
+            auto off = allocForRemoteGrant(want);
             if (!off)
             {
                 auto const waited = mClock() - mDrainSince;
@@ -251,7 +296,7 @@ std::vector<Grant> CreditScheduler::schedule()
                 continue; // nothing more wanted, or at the per-request in-flight cap
             }
             std::uint32_t const want = st.pending.front();
-            auto off = mArena.alloc(want);
+            auto off = allocForRemoteGrant(want);
             if (!off)
             {
                 if (!st.blockedAtGrantSequence)
@@ -488,11 +533,11 @@ std::optional<std::uint64_t> CreditScheduler::acquireLocal(std::size_t bytes, bo
     }
     if (eager)
     {
-        // Cap all eager (credit-less) staging at half the arena so incoming grants can always
-        // progress (see header). Budget accounting uses the ROUNDED buddy-block size — that is what
-        // the arena actually loses.
+        // Cap eager (credit-less) staging at half the arena and keep two reserve-sized blocks free
+        // (one for an incoming remote grant and one for the credited local reserve).
         std::size_t const rounded = mArena.blockBytes(*off);
-        if (mEagerHeldBytes + rounded > mEagerBudgetBytes)
+        if (mEagerHeldBytes + rounded > mEagerBudgetBytes
+            || (mLocalReserveBytes > 0 && mArena.freeBlocksOfSize(mLocalReserveBytes) < 2))
         {
             mArena.free(*off);
             return std::nullopt; // over the eager budget -> caller parks; credit path unaffected

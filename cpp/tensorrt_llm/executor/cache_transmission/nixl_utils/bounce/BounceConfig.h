@@ -213,6 +213,13 @@ struct BounceConfig
     // engines on small pieces). A chunk the copy engines reject falls back to the kernel path. Off (the
     // default): every scatter uses the kernel path.
     bool scatterCopyEngine{false};
+    // host_scatter_copy_engine: receive-side scatters into verified DEVICEMAP host DRAM run on GPU
+    // copy engines via 1D cuMemcpyBatchAsync when no order stream is active or available. Disabling
+    // this knob does not override an explicitly enabled scatter_copy_engine (3D pitched copy).
+    bool hostScatterCopyEngine{true};
+    // gather_copy_engine: sender-side VRAM gathers use 1D cuMemcpyBatchAsync instead of the SM
+    // batched-copy kernel. Off by default; kernels run unless explicitly enabled.
+    bool gatherCopyEngine{false};
     // copy_stream_priority: priority of the private gather/scatter copy streams. "greatest" (default)
     // lets copy blocks take any SM that frees up first; "default" queues them with model work (for
     // persistent SM-count grids, which greatest-priority copies can starve of SMs).
@@ -382,6 +389,14 @@ struct BounceConfig
         {
             setBool(cfg.scatterCopyEngine);
         }
+        else if (key == "host_scatter_copy_engine")
+        {
+            setBool(cfg.hostScatterCopyEngine);
+        }
+        else if (key == "gather_copy_engine")
+        {
+            setBool(cfg.gatherCopyEngine);
+        }
         else if (key == "scatter_blocking_sync")
         {
             setBool(cfg.scatterBlockingSync);
@@ -413,7 +428,7 @@ struct BounceConfig
         // KEEP IN SYNC with AGENT_BOUNCE_PARAM_KEYS in
         // tensorrt_llm/_torch/disaggregation/nixl/bounce_knobs.py, which the llm_args validator
         // uses to reject unknown agent_bounce_params keys upfront.
-        static constexpr std::array<std::pair<char const*, char const*>, 15> kEnvKnobs{{
+        static constexpr std::array<std::pair<char const*, char const*>, 17> kEnvKnobs{{
             {"max_chunk_size", "TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES"},
             {"arena_allocation_granularity", "TRTLLM_NIXL_BOUNCE_ARENA_ALLOCATION_GRANULARITY_BYTES"},
             {"max_average_descriptor_size", "TRTLLM_NIXL_BOUNCE_MAX_AVERAGE_DESCRIPTOR_SIZE_BYTES"},
@@ -427,10 +442,18 @@ struct BounceConfig
             {"use_zero_copy_arguments", "TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS"},
             {"scatter_on_order_stream", "TRTLLM_NIXL_BOUNCE_SCATTER_ON_ORDER_STREAM"},
             {"scatter_copy_engine", "TRTLLM_NIXL_BOUNCE_SCATTER_COPY_ENGINE"},
+            {"host_scatter_copy_engine", "TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE"},
+            {"gather_copy_engine", "TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE"},
             {"scatter_blocking_sync", "TRTLLM_NIXL_BOUNCE_SCATTER_BLOCKING_SYNC"},
             {"copy_stream_priority", "TRTLLM_NIXL_BOUNCE_COPY_STREAM_PRIORITY"},
         }};
         BounceConfig cfg;
+        // Apply the compatibility alias at lower priority than the canonical TRTLLM_NIXL_BOUNCE_*
+        // environment variable and agent_bounce_params overrides.
+        if (char const* legacy = std::getenv("TRTLLM_BOUNCE_USE_COPY_ENGINE"); legacy != nullptr && legacy[0] != '\0')
+        {
+            applyParam(cfg, "host_scatter_copy_engine", legacy, "TRTLLM_BOUNCE_USE_COPY_ENGINE");
+        }
         for (auto const& [paramKey, envName] : kEnvKnobs)
         {
             char const* v = std::getenv(envName);

@@ -80,6 +80,9 @@ public:
     void sendTo(std::string const& peer, std::string const& blob) override;
     [[nodiscard]] bool recv(std::string& outPeer, std::string& outBlob, int timeoutMs) override;
 
+    // Test hook: returns ZMQ_IPV6 socket option on the peer's DEALER socket, or -1 if unknown.
+    [[nodiscard]] int peerIpv6OptionForTest(std::string const& peer) const;
+
 private:
     std::string mSelfName;
     zmq::context_t mCtx;

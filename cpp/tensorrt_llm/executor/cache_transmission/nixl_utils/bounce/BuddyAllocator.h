@@ -109,12 +109,18 @@ public:
         return mMinBlock;
     }
 
+    /// Rounded-up power-of-two buddy block size that alloc(bytes) consumes for this allocator.
+    [[nodiscard]] std::size_t blockSizeFor(std::size_t bytes) const noexcept;
+
     /// Sum of all free block sizes (bytes).
     [[nodiscard]] std::size_t freeBytes() const noexcept;
 
     /// Largest single alloc that can succeed right now (0 if none) — i.e. minBlock << (highest
     /// order with a free block). Lets callers detect temporary allocation backpressure.
     [[nodiscard]] std::size_t maxAllocBytes() const noexcept;
+
+    /// Number of disjoint blocks of at least `bytes` that can be allocated right now (0 if none).
+    [[nodiscard]] std::size_t freeBlocksOfSize(std::size_t bytes) const noexcept;
 
     /// Number of currently-allocated blocks (for tests / metrics / leak checks).
     [[nodiscard]] std::size_t liveBlocks() const noexcept

@@ -48,11 +48,13 @@ struct ExecCtx
 {
     std::uint32_t id{};
     cudaStream_t stream{nullptr};
-    cudaEvent_t event{nullptr};   // gather-completion event (cudaEventRecord/Query, no blocking sync)
-    void* scratch{nullptr};       // device plan arrays; nullptr (not allocated) under zero-copy arguments
-    void* hostPinned{nullptr};    // pinned staging for the plan arrays (H2D source, or read in-kernel)
-    void* hostPinnedDev{nullptr}; // device alias of hostPinned when zero-copy arguments are enabled
-    std::size_t scratchBytes{0};  // plan-array capacity in bytes (set in both modes; sizes maxPlanEntries)
+    cudaEvent_t event{nullptr};     // gather-completion event (cudaEventRecord/Query, no blocking sync)
+    void* scratch{nullptr};         // device plan arrays; nullptr (not allocated) under zero-copy arguments
+    void* hostPinned{nullptr};      // pinned staging for the plan arrays (H2D source, DMA host plan, or in-kernel)
+    void* hostPinnedDev{nullptr};   // device alias of hostPinned when zero-copy arguments are enabled
+    std::size_t maxPlanEntries{0};  // logical plan entry capacity (maxDescsPerChunk)
+    std::size_t scratchBytes{0};    // device kernel plan-array size in bytes (20 B/entry; set in both modes)
+    std::size_t hostPinnedBytes{0}; // pinned host plan-array size in bytes (24 B/entry for DMA + kernel)
 };
 
 class ExecPool

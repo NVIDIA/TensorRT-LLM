@@ -43,17 +43,24 @@ public:
         ::setenv(name, value, /*overwrite=*/1);
     }
 
+    void unset(char const* name)
+    {
+        char const* old = std::getenv(name);
+        mSaved.emplace_back(name, old != nullptr ? std::optional<std::string>{old} : std::nullopt);
+        ::unsetenv(name);
+    }
+
     ~ScopedEnv()
     {
-        for (auto const& [name, old] : mSaved)
+        for (auto it = mSaved.rbegin(); it != mSaved.rend(); ++it)
         {
-            if (old.has_value())
+            if (it->second.has_value())
             {
-                ::setenv(name.c_str(), old->c_str(), 1);
+                ::setenv(it->first.c_str(), it->second->c_str(), 1);
             }
             else
             {
-                ::unsetenv(name.c_str());
+                ::unsetenv(it->first.c_str());
             }
         }
     }
@@ -293,4 +300,74 @@ TEST(BounceConfig, ParamsWithoutRequestTimeoutLeaveLeaseAlone)
     auto const cfgDirect = b::BounceConfig::fromParams(params, base);
     EXPECT_EQ(cfgDirect.receiverFlowTimeoutMs, 123456);
     EXPECT_EQ(cfgDirect.quarantineMs, 654321);
+}
+
+TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
+{
+    auto clearCopyEngineEnv = [](ScopedEnv& env)
+    {
+        env.unset("TRTLLM_BOUNCE_USE_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_SCATTER_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE");
+    };
+
+    // Defaults enable 1D batch DMA for verified host DRAM scatter only and keep gather on kernels.
+    b::BounceConfig const defaults;
+    EXPECT_TRUE(defaults.hostScatterCopyEngine);
+    EXPECT_FALSE(defaults.gatherCopyEngine);
+    EXPECT_FALSE(defaults.scatterCopyEngine);
+
+    // Boolean spellings (false/off/no/0) parse identically on canonical and alias variables.
+    for (char const* falsy : {"0", "false", "FALSE", "off", "no"})
+    {
+        ScopedEnv env;
+        clearCopyEngineEnv(env);
+        env.set("TRTLLM_BOUNCE_USE_COPY_ENGINE", falsy);
+        auto const cfg = b::BounceConfig::fromEnv();
+        EXPECT_FALSE(cfg.hostScatterCopyEngine) << falsy;
+        EXPECT_FALSE(cfg.gatherCopyEngine) << falsy;
+    }
+
+    // Invalid input warns and preserves the current value.
+    {
+        ScopedEnv env;
+        clearCopyEngineEnv(env);
+        env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "maybe");
+        env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "invalid");
+        auto const cfg = b::BounceConfig::fromEnv();
+        EXPECT_TRUE(cfg.hostScatterCopyEngine);
+        EXPECT_FALSE(cfg.gatherCopyEngine);
+    }
+
+    // Canonical TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE overrides compatibility alias.
+    {
+        ScopedEnv env;
+        clearCopyEngineEnv(env);
+        env.set("TRTLLM_BOUNCE_USE_COPY_ENGINE", "off");
+        env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "yes");
+        env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "on");
+        auto const cfg = b::BounceConfig::fromEnv();
+        EXPECT_TRUE(cfg.hostScatterCopyEngine);
+        EXPECT_TRUE(cfg.gatherCopyEngine);
+    }
+
+    // Two agents in the same process resolve independent per-agent params over the same env.
+    {
+        ScopedEnv env;
+        clearCopyEngineEnv(env);
+        env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "true");
+        env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "false");
+        auto const base = b::BounceConfig::fromEnv();
+        auto const agentA = b::BounceConfig::fromParams(
+            {{"host_scatter_copy_engine", "off"}, {"gather_copy_engine", "true"}, {"scatter_copy_engine", "1"}}, base);
+        auto const agentB
+            = b::BounceConfig::fromParams({{"host_scatter_copy_engine", "yes"}, {"gather_copy_engine", "no"}}, base);
+        EXPECT_FALSE(agentA.hostScatterCopyEngine);
+        EXPECT_TRUE(agentA.gatherCopyEngine);
+        EXPECT_TRUE(agentA.scatterCopyEngine);
+        EXPECT_TRUE(agentB.hostScatterCopyEngine);
+        EXPECT_FALSE(agentB.gatherCopyEngine);
+        EXPECT_FALSE(agentB.scatterCopyEngine);
+    }
 }

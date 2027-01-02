@@ -34,6 +34,8 @@ AGENT_BOUNCE_PARAM_KEYS: frozenset = frozenset(
         "use_zero_copy_arguments",
         "scatter_on_order_stream",
         "scatter_copy_engine",
+        "host_scatter_copy_engine",
+        "gather_copy_engine",
         "scatter_blocking_sync",
         "copy_stream_priority",
     }

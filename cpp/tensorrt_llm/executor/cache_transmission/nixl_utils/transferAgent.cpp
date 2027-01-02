@@ -80,6 +80,7 @@ struct NixlBounceState
     std::unique_ptr<ControlChannel> channel; // ZmqControlChannel
     std::unique_ptr<BounceArena> arena;      // ONE shared buffer: receiver targets + local gather staging
     std::unique_ptr<ExecPool> exec;          // gather/scatter exec contexts (streams/scratch)
+    std::atomic<bool> dramSubmitLogged{false};
     // Declared last -> destroyed first: BounceTransport::~ joins its threads (which use the
     // agent/channel/arena/exec) before those are torn down.
     std::unique_ptr<BounceTransport> transport;
@@ -264,13 +265,15 @@ void NixlTransferAgent::maybeInitBounce(
             "maxInflightChunksPerRequest=%u "
             "copyStreamCount=%u scatterWorkerCount=%u minDescriptorCount=%zu maxAverageDescriptorSizeBytes=%zu "
             "requestTimeoutMs=%d receiverFlowTimeoutMs=%d quarantineMs=%d disableFabricMemory=%d "
-            "enableEagerGather=%d useZeroCopyArguments=%d control=%s)",
+            "enableEagerGather=%d useZeroCopyArguments=%d scatterCopyEngine=%d gatherCopyEngine=%d "
+            "hostScatterCopyEngine=%d control=%s)",
             mName.c_str(), cfg.arenaSizeBytes, cfg.arenaAllocationGranularityBytes, st->transport->maxChunkSizeBytes(),
             cfg.maxChunkSizeBytes, static_cast<unsigned>(cfg.maxInflightChunksPerRequest),
             static_cast<unsigned>(cfg.copyStreamCount), static_cast<unsigned>(cfg.scatterWorkerCount),
             cfg.minDescriptorCount, cfg.maxAverageDescriptorSizeBytes, cfg.requestTimeoutMs, cfg.receiverFlowTimeoutMs,
             cfg.quarantineMs, static_cast<int>(cfg.disableFabricMemory), static_cast<int>(cfg.enableEagerGather),
-            static_cast<int>(cfg.useZeroCopyArguments), controlDesc.c_str());
+            static_cast<int>(cfg.useZeroCopyArguments), static_cast<int>(cfg.scatterCopyEngine),
+            static_cast<int>(cfg.gatherCopyEngine), static_cast<int>(cfg.hostScatterCopyEngine), controlDesc.c_str());
         if (cfg.maxAverageDescriptorSizeBytes == 0)
         {
             // Make "enabled but nothing routed" visible once; the per-rejection log stays DEBUG-only.
@@ -297,7 +300,9 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     {
         return BounceRejectReason::kNotWrite;
     }
-    if (request.getSrcDescs().getType() != MemoryType::kVRAM || request.getDstDescs().getType() != MemoryType::kVRAM)
+    auto const dstType = request.getDstDescs().getType();
+    bool const dstIsDram = (dstType == MemoryType::kDRAM);
+    if (request.getSrcDescs().getType() != MemoryType::kVRAM || (dstType != MemoryType::kVRAM && !dstIsDram))
     {
         return BounceRejectReason::kNotVram;
     }
@@ -314,7 +319,10 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     }
     auto const& srcs = request.getSrcDescs().getDescs();
     auto const& dsts = request.getDstDescs().getDescs();
-    if (srcs.empty() || srcs.size() != dsts.size() || srcs.size() < cfg.minDescriptorCount)
+    // kVRAM -> kDRAM transfers benefit from bounce even for small descriptor counts (GPU Copy-Engine
+    // DMA scatter avoids per-descriptor UCX overhead on host DRAM), so only VRAM->VRAM enforces
+    // minDescriptorCount.
+    if (srcs.empty() || srcs.size() != dsts.size() || (!dstIsDram && srcs.size() < cfg.minDescriptorCount))
     {
         return BounceRejectReason::kDescriptorCount;
     }
@@ -324,26 +332,249 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     {
         return BounceRejectReason::kSourceDevice;
     }
-    // Screen every precondition BounceTransferPlan::build enforces with TLLM_CHECK: an admitted
-    // request must never throw out of submitTransferRequests — it either runs on bounce or is
-    // routed to the standard per-descriptor NIXL path.
-    std::uint64_t totalBytes = 0;
-    // BounceTransport may clamp the configured cap further to the buddy allocator's usable capacity.
+    // max_average_descriptor_size = 0 disables outbound routing (gate off): reject before walking
+    // descriptors or peer verified slabs.
+    if (cfg.maxAverageDescriptorSizeBytes == 0)
+    {
+        return BounceRejectReason::kAverageDescriptorSize;
+    }
+    // Screen every precondition BounceTransferPlan::build enforces with TLLM_CHECK and, for kDRAM
+    // destinations, prove that the peer advertised verified GPU-writable DEVICEMAP sub-slabs covering
+    // every destination byte AND that post-split sub-pieces and total chunks fit the receiver's
+    // ExecPool plan cap and control-frame floor. An admitted request must never throw or fail with a
+    // preventable NACK — ineligible requests stay on standard NIXL.
+    std::vector<VramRegionMeta> const* peerVerifiedSlabs = nullptr;
+    if (dstIsDram)
+    {
+        auto const slabIt = mRemoteVerifiedDramSlabs.find(request.getRemoteName());
+        if (slabIt == mRemoteVerifiedDramSlabs.end() || slabIt->second.empty())
+        {
+            // Peer is either a pre-DRAM v4 agent (no verified-slab tag) or registered no GPU-writable
+            // DEVICEMAP DRAM; stay on standard NIXL.
+            return BounceRejectReason::kNotVram;
+        }
+        peerVerifiedSlabs = &slabIt->second;
+    }
+
     auto const maxChunkSizeBytes = mBounce->transport->maxChunkSizeBytes();
+    auto const vramDescriptorCapBytes = mBounce->transport->vramDescriptorCapBytes();
+    if (maxChunkSizeBytes == 0 || maxChunkSizeBytes > std::numeric_limits<std::uint32_t>::max())
+    {
+        return BounceRejectReason::kDescriptorShape;
+    }
+    std::size_t const maxDescsPerChunk = std::max<std::size_t>(1024ULL, maxChunkSizeBytes / 256ULL);
+    constexpr std::size_t kMaxChunks = bounce::kMaxChunksPerPlan;
+    constexpr std::uint64_t kAlign = 32ULL;
+    auto const alignUp32
+        = [](std::uint64_t v) noexcept -> std::uint64_t { return (v + kAlign - 1ULL) / kAlign * kAlign; };
+    auto const findVerifiedSlab = [&](std::uint64_t addr) noexcept -> std::size_t
+    {
+        auto const& slabs = *peerVerifiedSlabs;
+        auto const it = std::upper_bound(slabs.begin(), slabs.end(), addr,
+            [](std::uint64_t a, VramRegionMeta const& s) { return a < static_cast<std::uint64_t>(s.baseAddr); });
+        if (it == slabs.begin())
+        {
+            return slabs.size();
+        }
+        auto const prev = std::prev(it);
+        auto const lo = static_cast<std::uint64_t>(prev->baseAddr);
+        auto const hi = lo + static_cast<std::uint64_t>(prev->totalLen);
+        return (addr >= lo && addr < hi) ? static_cast<std::size_t>(prev - slabs.begin()) : slabs.size();
+    };
+
+    std::uint64_t totalBytes = 0;
+    std::size_t chunksUsed = 0;
+    std::uint64_t cursor = 0;
+    std::size_t chunkRawDescs = 0;
+    std::size_t chunkSubPieces = 0;
+    bool hasPrev = false;
+    std::uint64_t prevSrcEnd = 0;
+    std::uint64_t prevDstEnd = 0;
+    std::uint64_t prevBounceEnd = 0;
+    std::uint32_t prevSize = 0;
+    std::size_t prevEndSlabIdx = 0;
+
+    auto const flushSimulatedChunk = [&]() -> bool
+    {
+        if (chunkRawDescs == 0)
+        {
+            return true;
+        }
+        if (chunksUsed >= kMaxChunks)
+        {
+            return false;
+        }
+        ++chunksUsed;
+        cursor = 0;
+        chunkRawDescs = 0;
+        chunkSubPieces = 0;
+        hasPrev = false;
+        return true;
+    };
+
     for (std::size_t i = 0; i < srcs.size(); ++i)
     {
         auto const len = srcs[i].getLen();
-        if (len != dsts[i].getLen() || len > maxChunkSizeBytes || srcs[i].getDeviceId() != sourceDeviceId
-            || dsts[i].getDeviceId() != destinationDeviceId)
+        auto const srcBase = static_cast<std::uint64_t>(srcs[i].getAddr());
+        auto const dstBase = static_cast<std::uint64_t>(dsts[i].getAddr());
+        if (len != dsts[i].getLen() || len >= (1ULL << 32U) || (!dstIsDram && len > vramDescriptorCapBytes)
+            || srcs[i].getDeviceId() != sourceDeviceId || dsts[i].getDeviceId() != destinationDeviceId
+            || len > std::numeric_limits<std::uint64_t>::max() - srcBase
+            || len > std::numeric_limits<std::uint64_t>::max() - dstBase
+            || len > std::numeric_limits<std::uint64_t>::max() - totalBytes)
         {
             return BounceRejectReason::kDescriptorShape;
         }
         totalBytes += len;
+        if (len == 0)
+        {
+            if (dstIsDram && findVerifiedSlab(dstBase) == peerVerifiedSlabs->size())
+            {
+                return BounceRejectReason::kNotVram;
+            }
+            continue;
+        }
+
+        // O(1) lower-bound chunk check before walking slices (blocks tiny maxChunkSizeBytes DoS).
+        std::size_t const minSlicesForDesc = (len - 1) / maxChunkSizeBytes + 1;
+        if (minSlicesForDesc > kMaxChunks - chunksUsed)
+        {
+            return BounceRejectReason::kDescriptorShape;
+        }
+
+        std::size_t slabIdx = 0;
+        if (dstIsDram)
+        {
+            auto const& slabs = *peerVerifiedSlabs;
+            slabIdx = findVerifiedSlab(dstBase);
+            // Prove every byte of [dstBase, dstBase + len) lies inside contiguous verified slabs.
+            std::uint64_t cur = dstBase;
+            std::uint64_t const descEnd = dstBase + len;
+            std::size_t checkIdx = slabIdx;
+            while (cur < descEnd)
+            {
+                if (checkIdx >= slabs.size())
+                {
+                    return BounceRejectReason::kNotVram;
+                }
+                auto const lo = static_cast<std::uint64_t>(slabs[checkIdx].baseAddr);
+                auto const hi = lo + static_cast<std::uint64_t>(slabs[checkIdx].totalLen);
+                if (cur < lo || cur >= hi)
+                {
+                    return BounceRejectReason::kNotVram;
+                }
+                cur = std::min(descEnd, hi);
+                if (cur < descEnd)
+                {
+                    ++checkIdx;
+                }
+            }
+        }
+
+        std::size_t offset = 0;
+        while (offset < len)
+        {
+            std::size_t const sliceLen = std::min(len - offset, maxChunkSizeBytes);
+            std::uint64_t const sliceSrc = srcBase + offset;
+            std::uint64_t const sliceDst = dstBase + offset;
+
+            std::size_t sliceSlabs = 1;
+            std::size_t sliceStartSlab = slabIdx;
+            std::size_t sliceEndSlab = slabIdx;
+            if (dstIsDram)
+            {
+                auto const& slabs = *peerVerifiedSlabs;
+                std::uint64_t cur = sliceDst;
+                std::uint64_t const sliceEnd = sliceDst + sliceLen;
+                while (slabIdx < slabs.size()
+                    && cur >= static_cast<std::uint64_t>(slabs[slabIdx].baseAddr)
+                            + static_cast<std::uint64_t>(slabs[slabIdx].totalLen))
+                {
+                    ++slabIdx;
+                }
+                sliceStartSlab = slabIdx;
+                sliceSlabs = 0;
+                while (cur < sliceEnd)
+                {
+                    auto const hi = static_cast<std::uint64_t>(slabs[slabIdx].baseAddr)
+                        + static_cast<std::uint64_t>(slabs[slabIdx].totalLen);
+                    ++sliceSlabs;
+                    sliceEndSlab = slabIdx;
+                    if (sliceSlabs > maxDescsPerChunk)
+                    {
+                        return BounceRejectReason::kDescriptorShape;
+                    }
+                    cur = std::min(sliceEnd, hi);
+                    if (cur < sliceEnd)
+                    {
+                        ++slabIdx;
+                    }
+                }
+            }
+
+            bool const overflow = (cursor + sliceLen > maxChunkSizeBytes);
+            bool const tooManyDescs = (chunkRawDescs >= maxDescsPerChunk);
+            bool const srcDstContig = hasPrev && !overflow && sliceSrc == prevSrcEnd && sliceDst == prevDstEnd
+                && cursor == prevBounceEnd
+                && static_cast<std::uint64_t>(prevSize) + sliceLen <= std::numeric_limits<std::uint32_t>::max();
+            if (srcDstContig)
+            {
+                if (dstIsDram)
+                {
+                    // Extending the previous contiguous run within the same slab adds 0 new sub-pieces;
+                    // crossing into a new slab adds sliceSlabs (or sliceSlabs - 1 if starting in prevEndSlab).
+                    std::size_t const addedSubPieces
+                        = (sliceStartSlab == prevEndSlabIdx) ? (sliceSlabs - 1) : sliceSlabs;
+                    if (addedSubPieces > maxDescsPerChunk - chunkSubPieces)
+                    {
+                        return BounceRejectReason::kDescriptorShape;
+                    }
+                    chunkSubPieces += addedSubPieces;
+                    prevEndSlabIdx = sliceEndSlab;
+                }
+                prevSize += static_cast<std::uint32_t>(sliceLen);
+                prevSrcEnd = sliceSrc + sliceLen;
+                prevDstEnd = sliceDst + sliceLen;
+                prevBounceEnd += sliceLen;
+                cursor = alignUp32(prevBounceEnd);
+                offset += sliceLen;
+                continue;
+            }
+
+            if (overflow || tooManyDescs)
+            {
+                if (!flushSimulatedChunk())
+                {
+                    return BounceRejectReason::kDescriptorShape;
+                }
+            }
+            if (dstIsDram)
+            {
+                if (sliceSlabs > maxDescsPerChunk - chunkSubPieces)
+                {
+                    return BounceRejectReason::kDescriptorShape;
+                }
+                chunkSubPieces += sliceSlabs;
+                prevEndSlabIdx = sliceEndSlab;
+            }
+            ++chunkRawDescs;
+            hasPrev = true;
+            prevSrcEnd = sliceSrc + sliceLen;
+            prevDstEnd = sliceDst + sliceLen;
+            prevBounceEnd = cursor + sliceLen;
+            prevSize = static_cast<std::uint32_t>(sliceLen);
+            cursor = alignUp32(prevBounceEnd);
+            offset += sliceLen;
+        }
     }
-    // max_average_descriptor_size = 0 disables outbound routing (gate off): reject unconditionally (an all-zero-length
-    // request would otherwise pass "avg > 0").
+    if (!flushSimulatedChunk())
+    {
+        return BounceRejectReason::kDescriptorShape;
+    }
+    // kDRAM destinations bypass the VRAM average-size ceiling so large verified DEVICEMAP host
+    // slabs still ride the bounce DMA path (the zero-gate case was rejected above).
     std::uint64_t const avg = totalBytes / srcs.size();
-    if (cfg.maxAverageDescriptorSizeBytes == 0 || avg > cfg.maxAverageDescriptorSizeBytes)
+    if (!dstIsDram && avg > cfg.maxAverageDescriptorSizeBytes)
     {
         return BounceRejectReason::kAverageDescriptorSize;
     }
@@ -1434,6 +1665,59 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 {
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     std::lock_guard<std::mutex> registration(mRegistrationMutex);
+#ifdef TLLM_BOUNCE_V2
+    std::shared_ptr<bounce::VerifiedDramRegistry> dramRegistry;
+    std::vector<VramRegionMeta> nextVerifiedDramSlabs;
+    bool dramCommitted = false;
+
+    struct DramRollbackGuard
+    {
+        std::shared_ptr<bounce::VerifiedDramRegistry> registry;
+        RegisterDescs const* descs{nullptr};
+        bool active{false};
+
+        DramRollbackGuard() = default;
+        DramRollbackGuard(DramRollbackGuard const&) = delete;
+        DramRollbackGuard& operator=(DramRollbackGuard const&) = delete;
+
+        ~DramRollbackGuard()
+        {
+            if (active && registry != nullptr && descs != nullptr)
+            {
+                registry->removeNoSnapshot(*descs);
+            }
+        }
+    } dramRollback;
+
+    if (descs.getType() == MemoryType::kDRAM)
+    {
+        int bounceDeviceId = 0;
+        {
+            std::shared_lock<std::shared_mutex> sharedLock(mLock);
+            TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
+            if (mBounce && mBounce->transport)
+            {
+                dramRegistry = mBounce->transport->verifiedDramRegistry();
+                bounceDeviceId = mBounce->deviceId;
+            }
+        }
+        if (dramRegistry)
+        {
+            // Verify DEVICEMAP / cuMemHostRegister sub-slabs and commit into VerifiedDramRegistry
+            // BEFORE acquiring mLock so: (a) CUDA pointer queries never stall readers, (b) shutdown()
+            // can never deadlock behind a faulted DRAM guard, and (c) once mLock updates
+            // mLocalVerifiedDramSlabs below, both NIXL metadata and receiver verification are live
+            // atomically for any subsequent getLocalAgentDesc().
+            auto verified = bounce::VerifiedDramRegistry::verify(descs, bounceDeviceId);
+            dramRegistry->commitVerified(std::move(verified));
+            dramRollback.registry = dramRegistry;
+            dramRollback.descs = &descs;
+            dramRollback.active = true;
+            nextVerifiedDramSlabs = dramRegistry->snapshotSubSlabs();
+            dramCommitted = true;
+        }
+    }
+#endif
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     // Split VRAM descriptors at VMM chunk boundaries so each sub-descriptor
@@ -1463,6 +1747,13 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
     TLLM_CHECK(status == NIXL_SUCCESS);
+#ifdef TLLM_BOUNCE_V2
+    if (dramCommitted)
+    {
+        mLocalVerifiedDramSlabs = std::move(nextVerifiedDramSlabs);
+        dramRollback.active = false;
+    }
+#endif
     lock.unlock();
     mRegisteredVram.add(descs);
 }
@@ -1472,8 +1763,39 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     std::lock_guard<std::mutex> registration(mRegistrationMutex);
     mRegisteredVram.remove(descs);
+#ifdef TLLM_BOUNCE_V2
+    std::vector<VramRegionMeta> nextVerifiedDramSlabs;
+    bool dramRemoved = false;
+    if (descs.getType() == MemoryType::kDRAM)
+    {
+        std::shared_ptr<bounce::VerifiedDramRegistry> dramRegistry;
+        {
+            std::shared_lock<std::shared_mutex> sharedLock(mLock);
+            TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
+            if (mBounce && mBounce->transport)
+            {
+                dramRegistry = mBounce->transport->verifiedDramRegistry();
+            }
+        }
+        if (dramRegistry)
+        {
+            // Wait for any already-admitted DRAM scatter holding a ReadGuard before releasing the
+            // underlying NIXL registration, without holding mLock across the wait.
+            nextVerifiedDramSlabs = dramRegistry->remove(descs);
+            dramRemoved = true;
+        }
+    }
+#endif
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
+#ifdef TLLM_BOUNCE_V2
+    if (dramRemoved)
+    {
+        // Publish revocation before deregisterMem so even a deregisterMem failure conservatively
+        // keeps revoked ranges out of advertised bounce eligibility.
+        mLocalVerifiedDramSlabs = std::move(nextVerifiedDramSlabs);
+    }
+#endif
     // Split using per-region registry info to match what was registered
     auto splitDescs = VmmDescSplitter::splitDescsWithRegionMap(descs, mLocalVramRegionInfo);
 
@@ -1509,18 +1831,19 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     TLLM_CHECK(status == NIXL_SUCCESS);
     TLLM_CHECK_WITH_INFO(
         name == remoteName, "loadRemoteAgent gets error agent name: %s != %s", name.c_str(), remoteName.c_str());
+    bool peerBounceEnabled = false;
 #ifdef TLLM_BOUNCE_V2
     // Validate the peer's bounce capability handshake from AgentDesc and register its control
     // channel. Only peers with the same wire version, control kind, effective maxChunkSizeBytes and
     // requestTimeoutMs pass; missing or incompatible handshakes leave the peer on standard NIXL.
     if (mBounce)
     {
-        mBounce->transport->registerPeerHandshake(name, agentDesc.getBounceHandshake());
+        peerBounceEnabled = mBounce->transport->registerPeerHandshake(name, agentDesc.getBounceHandshake());
     }
 #endif
 
-    // Replace per-peer VRAM and DRAM region tables wholesale so reloading a peer with fewer,
-    // moved, or empty regions never leaves stale coalescing/splitting bounds behind.
+    // Replace per-peer VRAM, DRAM, and verified DRAM slab tables wholesale so reloading a peer with
+    // fewer, moved, or empty regions never leaves stale coalescing, splitting, or bounce bounds behind.
     auto const& regions = agentDesc.getVramRegions();
     if (regions.empty())
     {
@@ -1548,6 +1871,44 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
             remoteDramMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
         mRemoteDramRegionInfo[name] = std::move(remoteDramMap);
+    }
+    auto const& verifiedDramSlabs = agentDesc.getVerifiedDramSlabs();
+    if (!peerBounceEnabled || verifiedDramSlabs.empty())
+    {
+        mRemoteVerifiedDramSlabs.erase(name);
+    }
+    else
+    {
+        // Defensive sort + validate in case a caller built AgentDesc directly in memory without
+        // passing through AgentDesc::deserialize().
+        std::vector<VramRegionMeta> sortedSlabs;
+        sortedSlabs.reserve(verifiedDramSlabs.size());
+        for (auto const& s : verifiedDramSlabs)
+        {
+            if (s.totalLen > 0 && s.totalLen <= std::numeric_limits<std::uintptr_t>::max() - s.baseAddr)
+            {
+                sortedSlabs.push_back(VramRegionMeta{s.baseAddr, s.totalLen, 0});
+            }
+        }
+        std::sort(sortedSlabs.begin(), sortedSlabs.end(),
+            [](VramRegionMeta const& a, VramRegionMeta const& b) { return a.baseAddr < b.baseAddr; });
+        // Reject overlapping in-memory slabs defensively; deserialized slabs are already non-overlapping.
+        bool validSlabs = !sortedSlabs.empty();
+        for (std::size_t i = 1; i < sortedSlabs.size() && validSlabs; ++i)
+        {
+            if (sortedSlabs[i].baseAddr < sortedSlabs[i - 1].baseAddr + sortedSlabs[i - 1].totalLen)
+            {
+                validSlabs = false;
+            }
+        }
+        if (validSlabs)
+        {
+            mRemoteVerifiedDramSlabs[name] = std::move(sortedSlabs);
+        }
+        else
+        {
+            mRemoteVerifiedDramSlabs.erase(name);
+        }
     }
 }
 
@@ -1577,15 +1938,19 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
     }
 
     std::string bounceHandshake;
+    std::vector<VramRegionMeta> verifiedDramSlabs;
 #ifdef TLLM_BOUNCE_V2
-    // Include the capability handshake in the structured AgentDesc. Callers must exchange the full
-    // AgentDesc serialization for the peer to receive and validate it.
+    // Include the capability handshake and verified DEVICEMAP DRAM sub-slabs in the structured
+    // AgentDesc. Callers must exchange the full AgentDesc serialization for the peer to receive
+    // and validate them.
     if (mBounce)
     {
         bounceHandshake = mBounce->transport->localHandshakeBlob();
+        verifiedDramSlabs = mLocalVerifiedDramSlabs;
     }
 #endif
-    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    return AgentDesc{
+        nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions), std::move(verifiedDramSlabs)};
 }
 
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
@@ -1599,6 +1964,7 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     // Clean up remote region info before invalidating the remote agent.
     mRemoteVramRegionInfo.erase(name);
     mRemoteDramRegionInfo.erase(name);
+    mRemoteVerifiedDramSlabs.erase(name);
 #ifdef TLLM_BOUNCE_V2
     // Drop bounce credits and in-flight requests tied to this peer so it cannot retain receiver
     // allocations or leave a sender request pending. forgetPeer also removes the handshake record;
@@ -1647,6 +2013,12 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
         // Programmatic check: getBounceSubmitCount() / bounce_submit_count on the Python binding.
         TLLM_LOG_DEBUG("NixlTransferAgent(%s): bounce path engaged for write to %s (%zu descs)", mName.c_str(),
             request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size());
+        if (request.getDstDescs().getType() == MemoryType::kDRAM
+            && !mBounce->dramSubmitLogged.exchange(true, std::memory_order_relaxed))
+        {
+            TLLM_LOG_INFO("NixlTransferAgent(%s): bounce v2 engaged for kVRAM->kDRAM write to %s (%zu descs)",
+                mName.c_str(), request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size());
+        }
         auto fut = mBounce->transport->submit(request.getSrcDescs(), request.getDstDescs(), request.getRemoteName());
         return std::make_unique<BounceTransferStatus>(std::move(fut));
     }
@@ -1743,7 +2115,8 @@ bool NixlTransferAgent::registerRegionImpl(void* base, std::size_t bytes, int de
 {
     nixl_reg_dlist_t list{VRAM_SEG};
     list.addDesc(nixlBlobDesc{reinterpret_cast<uintptr_t>(base), bytes, static_cast<uint64_t>(deviceId)});
-    nixl_status_t const st = mRawAgent->registerMem(list);
+    // Pass &mExtraParams so NIXL binds the arena to this agent's configured backend explicitly.
+    nixl_status_t const st = mRawAgent->registerMem(list, &mExtraParams);
     if (st != NIXL_SUCCESS)
     {
         TLLM_LOG_WARNING(
@@ -1759,7 +2132,7 @@ void NixlTransferAgent::deregisterRegionImpl(void* base, std::size_t bytes, int 
     {
         nixl_reg_dlist_t list{VRAM_SEG};
         list.addDesc(nixlBlobDesc{reinterpret_cast<uintptr_t>(base), bytes, static_cast<uint64_t>(deviceId)});
-        nixl_status_t const st = mRawAgent->deregisterMem(list);
+        nixl_status_t const st = mRawAgent->deregisterMem(list, &mExtraParams);
         if (st != NIXL_SUCCESS)
         {
             TLLM_LOG_WARNING("NixlTransferAgent(%s): deregisterMem failed: %s", mName.c_str(),
@@ -1935,6 +2308,8 @@ void NixlTransferAgent::shutdown() noexcept
     mRemoteVramRegionInfo.clear();
     mLocalDramRegionInfo.clear();
     mRemoteDramRegionInfo.clear();
+    mLocalVerifiedDramSlabs.clear();
+    mRemoteVerifiedDramSlabs.clear();
 }
 
 NixlTransferAgent::~NixlTransferAgent()

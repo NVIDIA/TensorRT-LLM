@@ -30,7 +30,11 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
 {
     TLLM_CHECK_WITH_INFO(count > 0, "ExecPool: count must be > 0");
     TLLM_CUDA_CHECK(cudaSetDevice(mDeviceId));
+    // Separate device kernel scratch (20 B/entry: uint64 src, uint64 dst, uint32 size) from pinned
+    // host staging (24 B/entry: CUdeviceptr src, CUdeviceptr dst, size_t size) so cuMemcpyBatchAsync
+    // uses the host buffer without inflating device scratch when zero-copy arguments are off.
     std::size_t const scratchBytes = maxDescsPerChunk * (2 * sizeof(std::uint64_t) + sizeof(std::uint32_t));
+    std::size_t const hostPinnedBytes = maxDescsPerChunk * (2 * sizeof(std::uint64_t) + sizeof(std::size_t));
     // Gather/scatter copies sit on the KV-transfer critical path but share the GPU with model
     // kernels (prefill/decode). At default priority a copy kernel queues behind those (measured
     // ~260us avg, >1ms tail, vs ~65us of actual copy time). Greatest priority lets its blocks be
@@ -53,7 +57,9 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
         {
             auto& c = mCtxs[i];
             c.id = i;
-            c.scratchBytes = scratchBytes; // also bounds the plan size under zero-copy (no scratch)
+            c.maxPlanEntries = maxDescsPerChunk;
+            c.scratchBytes = scratchBytes;
+            c.hostPinnedBytes = hostPinnedBytes;
             if (!useZeroCopyArguments)
             {
                 // Device staging for the H2D'd plan arrays; under zero-copy the kernel reads them
@@ -62,7 +68,7 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
             }
             // Map the pinned buffer when kernels should read plan arrays in place without an H2D copy.
             TLLM_CUDA_CHECK(cudaHostAlloc(
-                &c.hostPinned, scratchBytes, useZeroCopyArguments ? cudaHostAllocMapped : cudaHostAllocDefault));
+                &c.hostPinned, hostPinnedBytes, useZeroCopyArguments ? cudaHostAllocMapped : cudaHostAllocDefault));
             if (useZeroCopyArguments)
             {
                 TLLM_CUDA_CHECK(cudaHostGetDevicePointer(&c.hostPinnedDev, c.hostPinned, 0));
