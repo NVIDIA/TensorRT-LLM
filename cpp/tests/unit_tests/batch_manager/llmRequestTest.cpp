@@ -133,6 +133,24 @@ TEST_F(LlmRequestTest, fromExecutorRequest)
     }
 }
 
+TEST_F(LlmRequestTest, uniqueTokensReserveSpaceForGeneration)
+{
+    for (SizeType32 const beamWidth : {1, 2})
+    {
+        tb::LlmRequest request(/*requestId=*/77, /*maxNewTokens=*/2, VecTokens{1, 2, 3},
+            texec::SamplingConfig{beamWidth}, /*isStreaming=*/false);
+        for (SizeType32 beam = 0; beam < beamWidth; ++beam)
+        {
+            auto const& tokens = request.getUniqueTokens(beam);
+            auto const capacity = tokens.capacity();
+            request.addNewToken(4 + beam, beam);
+            request.addNewToken(5 + beam, beam);
+            EXPECT_EQ(tokens.capacity(), capacity);
+            EXPECT_EQ(tokens, (tr::VecUniqueTokens{{1, 0}, {2, 0}, {3, 0}, {4 + beam, 0}, {5 + beam, 0}}));
+        }
+    }
+}
+
 TEST_F(LlmRequestTest, parallelCacheReceiveAccumulatesBothByteCounts)
 {
     tb::LlmRequest request(77, texec::Request(VecTokens{1, 2, 3}, 1));
