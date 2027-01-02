@@ -111,6 +111,17 @@ def _canonicalize_relu2_clamp(activation_type: ActivationType,
     return float(relu2_clamp)
 
 
+def _dynamic_stride_key(
+        strides: Tuple[int, ...]) -> Tuple[Tuple[bool, int], ...]:
+    """Compile-cache key of a tensor whose strides are dynamic in the kernel.
+
+    Keys on whether each stride is 1 and on its largest power-of-two factor
+    up to 8 elements, not on the stride values, so a new M does not compile
+    again.
+    """
+    return tuple((s == 1, 0 if s == 0 else min(s & -s, 8)) for s in strides)
+
+
 def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
     return None if situ_beta <= 0 else float(situ_beta)
 
@@ -12733,7 +12744,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # C is passed as [M, N, B]; from_dlpack captures the real strides so
             # non-contiguous views are written by TMA without a copy.
             c_tmp = c_tensor.permute(1, 2, 0)
-            c_layout_key = tuple(c_tmp.stride())
+            # C's strides are dynamic in the compiled kernel.
+            c_layout_key = _dynamic_stride_key(c_tmp.stride())
 
             # A/B strides let the kernel consume non-contiguous views (e.g.
             # [M,B,K].transpose(0,1), broadcast batch via expand, or sliced
@@ -13277,7 +13289,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             a_batched = a_tensor.unsqueeze(0)  # [1, M, K]
             b_batched = b_tensor.unsqueeze(0)  # [1, N, K]
             c_tmp = c_buf.unsqueeze(-1)  # [M, N, 1]
-            c_layout_key = tuple(c_tmp.stride())
+            c_layout_key = _dynamic_stride_key(c_tmp.stride())
             c_dtype_cutlass = _TORCH_TO_CUTLASS_DTYPE[c_tensor.dtype]
 
             if split_k_slices > 1:
@@ -13418,7 +13430,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """Direct split-K: each K-slice reduce-adds into the zeroed C."""
             batch_size = 1
             c_tmp = c_buf.unsqueeze(-1)
-            c_layout_key = tuple(c_tmp.stride())
+            c_layout_key = _dynamic_stride_key(c_tmp.stride())
             max_active_clusters = get_max_activate_clusters(
                 cluster_shape_mn[0] * cluster_shape_mn[1])
             gemm_key = (
