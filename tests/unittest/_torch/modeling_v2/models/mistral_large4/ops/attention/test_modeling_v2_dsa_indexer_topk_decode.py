@@ -185,6 +185,33 @@ def test_dsa_indexer_topk_decode_gvr_ragged_and_varlen_cg() -> None:
             _assert_topk_set_matches(logits, kv_lens, out, ref)
             assert int(ws.count_nonzero().item()) == 0
 
+    # Reduced-SM GPUs (e.g., 80-SM MIG B300) must still launch at least num_rows CTAs at rows=128.
+    sel_80sm = build_decode_topk_selector(
+        dev,
+        width,
+        TOP_K,
+        sm_count=80,
+        use_pdl=True,
+        verify_columns=_VERIFY_COLUMNS,
+        verify_rows=(64, 128),
+        gvr_workspace=ws,
+    )
+    assert sel_80sm.gvr_ragged_compiled is not None
+    assert sel_80sm.gvr_ragged_compiled.grid_ctas == 80
+    logits_128 = torch.randn((128, stride), dtype=torch.float32, device="cuda", generator=gen)[
+        :, :width
+    ]
+    kv_128 = torch.tensor([32776, 2049, 2048, 512] + [8192] * 28, dtype=torch.int32, device="cuda")
+    out_128 = torch.full((128, TOP_K), -99, dtype=torch.int32, device="cuda")
+    ref_128 = dsa_indexer_topk_decode.reference(
+        logits_128, kv_128, out_128, 4, aux_idx[:128], aux_val[:128], selector=sel_80sm
+    )
+    dsa_indexer_topk_decode(
+        logits_128, kv_128, out_128, 4, aux_idx[:128], aux_val[:128], selector=sel_80sm
+    )
+    _assert_topk_set_matches(logits_128, kv_128, out_128, ref_128)
+    assert int(ws.count_nonzero().item()) == 0
+
     # Guard check on GVR path.
     bad_kv = torch.full((16,), width + 1, dtype=torch.int32, device="cuda")
     logits = torch.zeros((64, width), dtype=torch.float32, device="cuda")

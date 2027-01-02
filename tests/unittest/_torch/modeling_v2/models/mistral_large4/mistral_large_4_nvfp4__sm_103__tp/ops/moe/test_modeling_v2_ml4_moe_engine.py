@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     NUM_EXPERTS,
     SHARED_CTAS,
     Ml4MoeState,
+    _resolve_cta_layout,
     ar_push_desc,
     default_shared_ctas,
     expand_fp8_128x128_scale_to_ue8m0_r128c4,
@@ -59,6 +60,31 @@ def test_sm103_moe_phase_plan_scales_and_ar_desc() -> None:
     assert default_shared_ctas(768, 8) == 12
     assert default_shared_ctas(384, 4) == 24
     assert default_shared_ctas(384, 8) == 12
+    # Reduced SM budgets (e.g., 80-SM MIG B300) shrink default nsh to keep >= MIN_CTAS routed CTAs.
+    assert _resolve_cta_layout(80, 1536, 4, shared=True) == (64, 16)
+    assert _resolve_cta_layout(80, 768, 4, shared=True) == (68, 12)
+    assert _resolve_cta_layout(80, 384, 4, shared=True) == (68, 12)
+    assert _resolve_cta_layout(80, 1536, 8, shared=True) == (68, 12)
+    assert _resolve_cta_layout(152, 1536, 4, shared=True) == (128, 24)
+    assert _resolve_cta_layout(152, 1536, 8, shared=True) == (140, 12)
+    # Explicit overrides still fail validation when they violate MIN_CTAS or the SM budget.
+    with pytest.raises(ValueError, match="num_ctas=56"):
+        _resolve_cta_layout(80, 1536, 4, shared=True, shared_ctas=24)
+    with pytest.raises(ValueError, match="num_ctas=56"):
+        _resolve_cta_layout(80, 1536, 4, shared=True, nsh_override=24)
+    with pytest.raises(ValueError, match="num_ctas=56"):
+        _resolve_cta_layout(80, 1536, 4, shared=True, num_ctas=56)
+    with pytest.raises(ValueError, match="exceeds 80 SMs"):
+        _resolve_cta_layout(80, 1536, 4, shared=True, num_ctas=72)
+    with pytest.raises(ValueError, match="num_ctas="):
+        _resolve_cta_layout(66, 1536, 4, shared=True)
+    for sms in (67, 72, 76, 80, 88, 148, 152):
+        for i_tp in (384, 768, 1536):
+            for m_max in range(1, 9):
+                r_ctas, nsh = _resolve_cta_layout(sms, i_tp, m_max, shared=True)
+                assert r_ctas >= 64 and r_ctas + nsh <= sms
+                plan, _ = make_phase_plan_host(r_ctas, m_max, i_tp=i_tp)
+                assert len(plan[4]) == r_ctas
 
     # Cumulative-load CTA-perm planner invariants across TP16/TP8 low-M cells.
     nb2_full = HIDDEN // 32
@@ -214,9 +240,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     m, inter = cell.spec["tokens"], cell.spec["inter"]
     ops = _make_operands(inter, seed=1000 + inter + m)
     st = _state(m, inter)
+    sms_all = torch.cuda.get_device_properties(0).multi_processor_count
     assert st.locality_mode == "none"
-    assert st.nsh == default_shared_ctas(inter, m)
-    assert st.num_ctas + st.nsh <= torch.cuda.get_device_properties(0).multi_processor_count
+    assert st.nsh == default_shared_ctas(inter, m, num_sms=sms_all)
+    assert st.num_ctas + st.nsh <= sms_all
     layer = st.layer(
         ops["fc1_w"],
         ops["fc1_s"],

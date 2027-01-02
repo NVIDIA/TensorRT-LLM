@@ -82,12 +82,74 @@ _S1 = 6
 _LAG = 2
 
 
-def default_shared_ctas(inter: int, num_tokens: int = 1) -> int:
-    """Default shared-expert CTA count for per-rank intermediate width ``inter`` and token count."""
+def _is_valid_shared_ctas(shared_inter: int, n_cta: int) -> bool:
+    if (
+        shared_inter not in SUPPORTED_INTER
+        or n_cta <= 0
+        or (HIDDEN // 128) % n_cta != 0
+        or shared_inter % n_cta != 0
+    ):
+        return False
+    p = shared_inter // n_cta
+    gu_passes = 1 if 2 * p <= 128 else (p + 63) // 64
+    if p % gu_passes != 0:
+        return False
+    pass_rows = p // gu_passes
+    if pass_rows > 64:
+        return False
+    if gu_passes == 1 and 128 % (2 * pass_rows) != 0:
+        return False
+    split = 128 // (2 * pass_rows) if gu_passes == 1 else 1
+    sh_nb = 8 * split
+    sh_dn_jt = (HIDDEN // 128) // n_cta
+    sh_gt = (HIDDEN // 32) // 4 // split
+    sh_dkt = shared_inter // 128
+    return sh_nb * gu_passes + sh_dn_jt * 8 + 32 + 4 * sh_gt + 4 * sh_dkt <= 512
+
+
+def _resolve_cta_layout(
+    sms_all: int,
+    shared_inter: int,
+    num_tokens: int,
+    *,
+    shared: bool,
+    num_ctas: Optional[int] = None,
+    shared_ctas: Optional[int] = None,
+    nsh_override: Optional[int] = None,
+) -> tuple[int, int]:
+    max_routed = HIDDEN // 32  # 192
+    if shared:
+        if nsh_override is not None:
+            nsh = int(nsh_override)
+        elif shared_ctas is not None:
+            nsh = int(shared_ctas)
+        else:
+            nsh = default_shared_ctas(shared_inter, num_tokens, num_sms=sms_all)
+    else:
+        nsh = 0
+    default_ctas = min(max_routed, sms_all - nsh)
+    resolved_ctas = default_ctas if num_ctas is None else num_ctas
+    if not (MIN_CTAS <= resolved_ctas <= max_routed):
+        raise ValueError(f"ml4_moe: num_ctas={resolved_ctas} must be in [{MIN_CTAS}, {max_routed}]")
+    if resolved_ctas + nsh > sms_all:
+        raise ValueError(f"ml4_moe: {resolved_ctas} routed + {nsh} shared exceeds {sms_all} SMs")
+    return resolved_ctas, nsh
+
+
+def default_shared_ctas(inter: int, num_tokens: int = 1, *, num_sms: Optional[int] = None) -> int:
+    """Return the default shared-expert CTA count for ``inter``, ``num_tokens``, and ``num_sms``."""
     tbl = _TUNING_TABLES.get(inter)
     if tbl is not None and 1 <= num_tokens <= len(tbl["nsh"]):
-        return int(tbl["nsh"][num_tokens - 1])
-    return _DEFAULT_SHARED_CTAS_BY_INTER.get(inter, SHARED_CTAS)
+        nsh = int(tbl["nsh"][num_tokens - 1])
+    else:
+        nsh = _DEFAULT_SHARED_CTAS_BY_INTER.get(inter, SHARED_CTAS)
+    if num_sms is None or num_sms - nsh >= MIN_CTAS:
+        return nsh
+    max_nsh = num_sms - MIN_CTAS
+    for cand in range(min(nsh, max_nsh), 0, -1):
+        if _is_valid_shared_ctas(inter, cand):
+            return cand
+    return nsh
 
 
 # All-reduce push descriptor wire modes (arp[6]).
@@ -776,28 +838,16 @@ class Ml4MoeState:
 
         ovr = dict(tune_overrides) if tune_overrides else {}
         sms_all = torch.cuda.get_device_properties(self.device).multi_processor_count
-        max_routed = HIDDEN // 32  # 192
-        nsh_ovr = ovr.pop("nsh", None)
-        if self.shared:
-            if nsh_ovr is not None:
-                nsh = int(nsh_ovr)
-            elif shared_ctas is not None:
-                nsh = int(shared_ctas)
-            else:
-                nsh = default_shared_ctas(self.shared_inter, num_tokens)
-        else:
-            nsh = 0
+        resolved_ctas, nsh = _resolve_cta_layout(
+            sms_all,
+            self.shared_inter,
+            num_tokens,
+            shared=self.shared,
+            num_ctas=num_ctas,
+            shared_ctas=shared_ctas,
+            nsh_override=ovr.pop("nsh", None),
+        )
         self.nsh = nsh
-        default_ctas = min(max_routed, sms_all - nsh)
-        resolved_ctas = default_ctas if num_ctas is None else num_ctas
-        if not (MIN_CTAS <= resolved_ctas <= max_routed):
-            raise ValueError(
-                f"ml4_moe: num_ctas={resolved_ctas} must be in [{MIN_CTAS}, {max_routed}]"
-            )
-        if resolved_ctas + nsh > sms_all:
-            raise ValueError(
-                f"ml4_moe: {resolved_ctas} routed + {nsh} shared exceeds {sms_all} SMs"
-            )
         self.num_ctas = resolved_ctas
         self.locality_mode: LocalityModeStr = "none"
         grid_ctas = self.num_ctas + nsh

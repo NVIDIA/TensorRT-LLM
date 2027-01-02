@@ -1392,7 +1392,7 @@ class CompiledGvrRaggedTopk:
     grid_ctas: int
 
 
-_RAGGED_CACHE: dict[tuple[int, int, int, bool], CompiledGvrRaggedTopk] = {}
+_RAGGED_CACHE: dict[tuple[int, int, int, bool, int], CompiledGvrRaggedTopk] = {}
 
 
 def build_gvr_ragged_topk(
@@ -1404,18 +1404,16 @@ def build_gvr_ragged_topk(
     sm_count: int | None = None,
 ) -> CompiledGvrRaggedTopk:
     """Compile the single-wave dynamic ragged split-K GVR decode kernel once before capture."""
-    key = (int(device_id), int(next_n), int(top_k), bool(use_pdl))
-    hit = _RAGGED_CACHE.get(key)
-    if hit is not None:
-        return hit
     sms = (
         int(sm_count)
         if sm_count is not None
         else int(torch.cuda.get_device_properties(device_id).multi_processor_count)
     )
-    grid_ctas = (sms // next_n) * next_n
-    if grid_ctas < next_n:
-        grid_ctas = next_n
+    grid_ctas = max(int(next_n), (sms // int(next_n)) * int(next_n))
+    key = (int(device_id), int(next_n), int(top_k), bool(use_pdl), int(grid_ctas))
+    hit = _RAGGED_CACHE.get(key)
+    if hit is not None:
+        return hit
 
     kern = GvrRaggedSplitTopkDecodeKernel(next_n=next_n, top_k=top_k, use_pdl=use_pdl)
     r0, c0 = cute.sym_int(), cute.sym_int()
@@ -1508,7 +1506,9 @@ def run_gvr_ragged_topk(
     if workspace.numel() * workspace.element_size() < WS_BYTES:
         raise RuntimeError(f"workspace too small: need {WS_BYTES} bytes")
     ws = kernel_view(workspace)
-    g_ctas = compiled.grid_ctas if grid_ctas is None else int(grid_ctas)
+    g_ctas = max(compiled.grid_ctas, num_rows) if grid_ctas is None else int(grid_ctas)
+    if g_ctas < num_rows:
+        raise ValueError(f"grid_ctas={g_ctas} must be >= num_rows={num_rows}")
     compiled.launcher(
         lg,
         kv_lens,
