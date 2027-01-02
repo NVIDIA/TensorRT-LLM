@@ -40,6 +40,7 @@
 #include "tensorrt_llm/executor/cache_transmission/mpi_utils/connection.h"
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/executor.h"
+#include "tensorrt_llm/executor/serializeUtils.h"
 #include "tensorrt_llm/runtime/common.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "gtest/gtest.h"
@@ -56,6 +57,9 @@
 #include <random>
 #include <tensorrt_llm/batch_manager/mlaCacheFormatter.h>
 #include <tensorrt_llm/executor/cache_transmission/cacheSplitConcat.h>
+#if defined(TEST_UCX_ZMQ_AVAILABLE)
+#include <zmq.hpp>
+#endif // defined(TEST_UCX_ZMQ_AVAILABLE)
 
 using SizeType32 = tensorrt_llm::runtime::SizeType32;
 using LlmRequest = tensorrt_llm::batch_manager::LlmRequest;
@@ -202,6 +206,85 @@ TEST_F(UcxCommTest, Basic)
         throw e;
     }
 }
+
+#if defined(TEST_UCX_ZMQ_AVAILABLE)
+TEST_F(UcxCommTest, malformedMultipartRequestDoesNotStopListener)
+{
+    try
+    {
+        auto connectionManager = makeOneUcxConnectionManager();
+        ASSERT_NE(connectionManager, nullptr);
+
+        auto const& commState = connectionManager->getCommState();
+        auto const& socketState = commState.getSocketState().at(commState.getSelfIdx());
+        auto const host
+            = socketState.mIp.find(':') == std::string::npos ? socketState.mIp : "[" + socketState.mIp + "]";
+        auto const endpoint = "tcp://" + host + ":" + std::to_string(socketState.mPort);
+
+        zmq::context_t context;
+        zmq::socket_t requestSocket(context, zmq::socket_type::req);
+        requestSocket.set(zmq::sockopt::rcvtimeo, 5000);
+        requestSocket.set(zmq::sockopt::sndtimeo, 5000);
+        requestSocket.set(zmq::sockopt::linger, 0);
+        requestSocket.connect(endpoint);
+
+        auto const expectRejected = [&](std::string const& payload, bool multipart)
+        {
+            auto const flags = multipart ? zmq::send_flags::sndmore : zmq::send_flags::none;
+            ASSERT_TRUE(requestSocket.send(zmq::buffer(payload), flags).has_value());
+            if (multipart)
+            {
+                ASSERT_TRUE(requestSocket.send(zmq::buffer("trailing-frame"), zmq::send_flags::none).has_value());
+            }
+            zmq::message_t errorReply;
+            ASSERT_TRUE(requestSocket.recv(errorReply).has_value());
+            EXPECT_EQ(errorReply.size(), 0);
+        };
+        ASSERT_NO_FATAL_FAILURE(expectRejected("malformed", false));
+        ASSERT_NO_FATAL_FAILURE(expectRejected("malformed", true));
+
+        // Pin the GET_WORKER_ADDRESS wire tag and an absent/empty optional address.
+        // UcxCmMessage is private to the wrapper implementation.
+        namespace su = tensorrt_llm::executor::serialize_utils;
+        constexpr int kGetWorkerAddress = 1;
+        for (auto const& address : {std::optional<std::string>{}, std::optional<std::string>{""}})
+        {
+            std::ostringstream request;
+            su::serialize(kGetWorkerAddress, request);
+            su::serialize(address, request);
+            ASSERT_NO_FATAL_FAILURE(expectRejected(request.str(), false));
+        }
+
+        auto peerConnectionManager = makeOneUcxConnectionManager();
+        auto connections = peerConnectionManager->getConnections(commState);
+        ASSERT_EQ(connections.size(), 1);
+        auto const connection = connections.front();
+        auto id = TransceiverTag::Id::REQUEST_SEND;
+        connection->send(DataContext{TransceiverTag::kID_TAG}, &id, sizeof(id));
+        TransceiverTag::Id receivedId{};
+        auto const peer
+            = connectionManager->recvConnect(DataContext{TransceiverTag::kID_TAG}, &receivedId, sizeof(receivedId));
+        ASSERT_NE(peer, nullptr);
+        ASSERT_EQ(receivedId, id);
+        std::string const payload = "UCX host transfer after malformed requests";
+        connection->send(DataContext{0x74}, payload.data(), payload.size());
+        std::string received(payload.size(), '\0');
+        peer->recv(DataContext{0x74}, received.data(), received.size());
+        EXPECT_EQ(received, payload);
+    }
+    catch (std::exception const& e)
+    {
+        std::string error = e.what();
+        if (error.find("UCX wrapper library is not open correctly") != std::string::npos
+            || error.find("Unable to load UCX wrapper library symbol") != std::string::npos)
+        {
+            GTEST_SKIP() << "UCX wrapper library is not open correctly. Skip this test case.";
+        }
+
+        throw;
+    }
+}
+#endif // defined(TEST_UCX_ZMQ_AVAILABLE)
 
 TEST_F(UcxCommTest, multiSend)
 {

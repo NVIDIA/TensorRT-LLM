@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <type_traits>
 #include <variant>
@@ -34,6 +35,187 @@
 namespace su = tensorrt_llm::executor::serialize_utils;
 namespace texec = tensorrt_llm::executor;
 using VecTokens = texec::VecTokens;
+
+template <typename T>
+void checkContainerDeserialization(T const& original)
+{
+    std::ostringstream os;
+    su::serialize(original, os);
+    auto const bytes = os.str();
+    std::vector<char> buffer(bytes.begin(), bytes.end());
+    su::VectorWrapBuf<char> streamBuf(buffer);
+    std::istream is(&streamBuf);
+    EXPECT_EQ(su::deserialize<T>(is), original);
+    for (size_t length = 0; length < bytes.size(); ++length)
+    {
+        std::istringstream truncated(bytes.substr(0, length));
+        EXPECT_THROW(su::deserialize<T>(truncated), tensorrt_llm::common::TllmException) << length;
+    }
+    for (auto const count : {size_t{1} << 32, std::numeric_limits<size_t>::max()})
+    {
+        std::ostringstream malformed;
+        su::serialize(count, malformed);
+        std::istringstream input(malformed.str());
+        EXPECT_THROW(su::deserialize<T>(input), tensorrt_llm::common::TllmException);
+    }
+}
+
+TEST(SerializeUtilsTest, RejectMalformedContainerLengths)
+{
+    checkContainerDeserialization(std::string{"payload"});
+    checkContainerDeserialization(std::vector<int>{1, 2, 3});
+    checkContainerDeserialization(std::list<int>{1, 2, 3});
+    checkContainerDeserialization(std::vector<std::optional<std::string>>{std::nullopt, "value"});
+    checkContainerDeserialization(std::string{});
+    checkContainerDeserialization(std::vector<int>{});
+    checkContainerDeserialization(std::list<int>{});
+}
+
+TEST(SerializeUtilsTest, RejectTruncatedDiscriminators)
+{
+    std::istringstream optionalInput;
+    EXPECT_THROW(su::deserialize<std::optional<int>>(optionalInput), tensorrt_llm::common::TllmException);
+    std::istringstream variantInput;
+    using ZeroWidthVariant = std::variant<std::array<int, 0>>;
+    EXPECT_THROW(su::deserialize<ZeroWidthVariant>(variantInput), tensorrt_llm::common::TllmException);
+}
+
+TEST(SerializeUtilsTest, ZeroSizeArrayRoundtrip)
+{
+    using EmptyArray = std::array<int, 0>;
+    std::istringstream empty;
+    EXPECT_EQ(su::deserialize<EmptyArray>(empty), EmptyArray{});
+    std::vector<EmptyArray> const original(3);
+    std::ostringstream os;
+    su::serialize(original, os);
+    std::istringstream is(os.str());
+    EXPECT_EQ(su::deserialize<std::vector<EmptyArray>>(is), original);
+}
+
+TEST(SerializeUtilsTest, RejectOversizedZeroWidthContainer)
+{
+    using EmptyArray = std::array<int, 0>;
+    using EmptyPair = std::pair<EmptyArray, EmptyArray>;
+    std::ostringstream malformed;
+    su::serialize(su::detail::kMaxZeroWidthContainerElements + 1, malformed);
+    std::istringstream input(malformed.str());
+    EXPECT_THROW(su::deserialize<std::vector<EmptyPair>>(input), tensorrt_llm::common::TllmException);
+}
+
+TEST(SerializeUtilsTest, RejectMalformedAgentDescLengths)
+{
+    using texec::kv_cache::AgentDesc;
+    constexpr size_t kMiB = 1024 * 1024;
+
+    auto const largeBackend = std::string(2 * kMiB, 'x');
+    auto const largeDesc = AgentDesc::deserialize(AgentDesc{largeBackend}.serialize());
+    EXPECT_EQ(largeDesc.getBackendAgentDesc(), largeBackend);
+
+    EXPECT_THROW(AgentDesc::deserialize(std::string(texec::kv_cache::kMaxSerializedAgentDescBytes + 1, '\0')),
+        tensorrt_llm::common::TllmException);
+
+    for (auto const count : {size_t{1} << 32, std::numeric_limits<size_t>::max()})
+    {
+        std::ostringstream os;
+        su::serialize(std::string{}, os);
+        su::serialize(count, os);
+        EXPECT_THROW(AgentDesc::deserialize(os.str()), tensorrt_llm::common::TllmException);
+    }
+    AgentDesc const original{"backend", {{0, 1024, 4096}}, "handshake"};
+    auto const bytes = original.serialize();
+    auto const restored = AgentDesc::deserialize(bytes);
+    EXPECT_EQ(restored.getBackendAgentDesc(), original.getBackendAgentDesc());
+    EXPECT_EQ(restored.getBounceHandshake(), original.getBounceHandshake());
+    ASSERT_EQ(restored.getVramRegions().size(), 1);
+    auto const legacySize = bytes.size() - su::serializedSize(original.getBounceHandshake());
+    for (size_t length = 0; length < bytes.size(); ++length)
+    {
+        if (length == legacySize)
+        {
+            EXPECT_TRUE(AgentDesc::deserialize(bytes.substr(0, length)).getBounceHandshake().empty());
+        }
+        else
+        {
+            EXPECT_THROW(AgentDesc::deserialize(bytes.substr(0, length)), tensorrt_llm::common::TllmException)
+                << length;
+        }
+    }
+    try
+    {
+        (void) AgentDesc::deserialize(bytes.substr(0, legacySize - 1));
+        FAIL() << "Truncated region was accepted";
+    }
+    catch (tensorrt_llm::common::TllmException const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("regions declared in region table"), std::string::npos);
+    }
+    auto const empty = AgentDesc::deserialize(AgentDesc{""}.serialize());
+    EXPECT_TRUE(empty.getBackendAgentDesc().empty());
+    EXPECT_TRUE(empty.getVramRegions().empty());
+    EXPECT_TRUE(empty.getBounceHandshake().empty());
+}
+
+TEST(SerializeUtilsTest, AgentNotificationPayloadBounds)
+{
+    namespace kv = texec::kv_cache;
+    kv::NotificationInfo const original{kv::NotificationSyncInfo{"sender", kv::DataContext{7}}};
+    std::ostringstream output;
+    kv::NotificationInfo::serialize(original, output);
+    auto const payload = output.str();
+    EXPECT_TRUE(std::holds_alternative<kv::NotificationSyncInfo>(kv::detail::deserializeNotification(payload).mInfo));
+    for (size_t length = 0; length < payload.size(); ++length)
+    {
+        EXPECT_THROW(
+            kv::detail::deserializeNotification(payload.substr(0, length)), tensorrt_llm::common::TllmException)
+            << length;
+    }
+    auto oversized = payload;
+    oversized.resize(kv::kMaxSerializedAgentNotificationBytes + 1, '\0');
+    EXPECT_THROW(kv::detail::deserializeNotification(oversized), tensorrt_llm::common::TllmException);
+}
+
+TEST(SerializeUtilsTest, RejectMalformedRequestAndBufferInfo)
+{
+    namespace kv = texec::kv_cache;
+    kv::RequestAndBufferInfo const original{"agent", "address", tensorrt_llm::batch_manager::RequestInfo{},
+        {kv::MemoryDesc{nullptr, 1024, 0}}, "metadata", 0, {0, 2}};
+    std::ostringstream os;
+    kv::RequestAndBufferInfo::serialize(original, os);
+    auto const bytes = os.str();
+    EXPECT_EQ(bytes.size(), kv::RequestAndBufferInfo::serializedSize(original));
+    std::istringstream complete(bytes);
+    EXPECT_EQ(kv::RequestAndBufferInfo::deserialize(complete).mBufferKinds, original.mBufferKinds);
+    // Pin the legacy size_t count followed by one byte per kind.
+    std::ostringstream legacyKinds;
+    su::serialize(original.mBufferKinds.size(), legacyKinds);
+    for (auto const kind : original.mBufferKinds)
+    {
+        su::serialize(kind, legacyKinds);
+    }
+    EXPECT_EQ(bytes.substr(bytes.size() - legacyKinds.str().size()), legacyKinds.str());
+    for (size_t length = 0; length < bytes.size(); ++length)
+    {
+        std::istringstream truncated(bytes.substr(0, length));
+        EXPECT_THROW(kv::RequestAndBufferInfo::deserialize(truncated), tensorrt_llm::common::TllmException) << length;
+    }
+    for (auto const count : {size_t{1} << 32, std::numeric_limits<size_t>::max()})
+    {
+        std::ostringstream prefix;
+        su::serialize(original.mAgentName, prefix);
+        su::serialize(original.mAddress, prefix);
+        tensorrt_llm::batch_manager::RequestInfo::serialize(original.mRequestInfo, prefix);
+        su::serialize(count, prefix);
+        std::istringstream descriptors(prefix.str());
+        EXPECT_THROW(kv::RequestAndBufferInfo::deserialize(descriptors), tensorrt_llm::common::TllmException);
+
+        auto const kindsOffset = bytes.size() - original.mBufferKinds.size() - sizeof(size_t);
+        std::ostringstream kinds;
+        kinds.write(bytes.data(), kindsOffset);
+        su::serialize(count, kinds);
+        std::istringstream kindsInput(kinds.str());
+        EXPECT_THROW(kv::RequestAndBufferInfo::deserialize(kindsInput), tensorrt_llm::common::TllmException);
+    }
+}
 
 void compareRequestPerfMetrics(texec::RequestPerfMetrics const& lh, texec::RequestPerfMetrics const& rh)
 {

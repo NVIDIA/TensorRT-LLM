@@ -37,6 +37,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace tensorrt_llm::batch_manager
@@ -238,11 +239,7 @@ using DataContext = tensorrt_llm::executor::kv_cache::DataContext;
 namespace
 {
 
-int32_t tagFromRequestId(LlmRequest::RequestIdType requestId)
-{
-    constexpr int32_t kDATA_TAG{43};
-    return ((requestId & 0xFFF) << 8) | (kDATA_TAG & 0xFF);
-}
+constexpr uint64_t kMaxSerializedRequestInfoBytes = 64ULL * 1024 * 1024;
 
 std::filesystem::path getTransferOutputPath(char const* tag, std::string const& instanceId = "")
 {
@@ -413,7 +410,56 @@ public:
         }
     }
 
+    struct RejectedRequest
+    {
+    };
+
+    [[noreturn]] void rejectLegacyRequest(Connection const* connection, bool quarantine, char const* reason)
+    {
+        if (quarantine)
+        {
+            // An unread INFO_TAG frame must never be matched to this peer's next request.
+            mQuarantinedConnections.insert(connection);
+        }
+        static std::atomic<uint64_t> rejectedRequests{0};
+        auto const count = ++rejectedRequests;
+        bool const logRejection = count <= 8 || (count & (count - 1)) == 0;
+        if (logRejection)
+        {
+            TLLM_LOG_WARNING("Rejecting cache transfer request (%s, occurrence %lu)", reason, count);
+        }
+        try
+        {
+            bool const ready = false;
+            connection->send(DataContext{TransceiverTag::kREADY_SIGNAL_TAG}, &ready, sizeof(ready));
+        }
+        catch (std::exception const&)
+        {
+            if (logRejection)
+            {
+                TLLM_LOG_WARNING("Failed to send cache transfer request rejection");
+            }
+        }
+        throw RejectedRequest{};
+    }
+
     [[nodiscard]] std::optional<RequestInfo> recvRequestInfo()
+    {
+        while (!mTerminate)
+        {
+            try
+            {
+                return recvRequestInfoOnce();
+            }
+            catch (RejectedRequest const&)
+            {
+                // Keep serving other peers after a malformed request frame.
+            }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<RequestInfo> recvRequestInfoOnce()
     {
         auto* agentConnectionManager = dynamic_cast<executor::kv_cache::AgentConnectionManager*>(mManager);
         bool isAgent = agentConnectionManager != nullptr;
@@ -430,53 +476,107 @@ public:
 
         if (!isAgent)
         {
-            TLLM_CHECK(id == TransceiverTag::Id::REQUEST_SEND);
+            if (mQuarantinedConnections.count(connection) != 0)
+            {
+                throw RejectedRequest{};
+            }
+            if (id != TransceiverTag::Id::REQUEST_SEND)
+            {
+                rejectLegacyRequest(connection, true, "unexpected message type");
+            }
             std::uint64_t infoSize{0};
-            connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
+            try
+            {
+                connection->recv(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));
+            }
+            catch (std::exception const&)
+            {
+                rejectLegacyRequest(connection, true, "invalid frame size");
+            }
+            if (infoSize > kMaxSerializedRequestInfoBytes)
+            {
+                rejectLegacyRequest(connection, true, "frame exceeds maximum size");
+            }
             std::string serializedInfo;
             serializedInfo.resize(infoSize);
-            connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
+            try
+            {
+                connection->recv(DataContext{TransceiverTag::kINFO_TAG}, serializedInfo.data(), infoSize);
+            }
+            catch (std::exception const&)
+            {
+                rejectLegacyRequest(connection, true, "invalid frame payload");
+            }
             std::istringstream iss(serializedInfo);
-            info = RequestInfo::deserialize(iss);
+            try
+            {
+                info = RequestInfo::deserialize(iss);
+            }
+            catch (std::exception const&)
+            {
+                rejectLegacyRequest(connection, false, "malformed frame payload");
+            }
         }
 
         auto requestId = info.getRequestId();
-        mCacheTransferLayer.validateSupport(info.getTransState());
-
-        auto allCounterparts = mCacheTransferLayer.computeCounterparts(
-            mSelfState.getCommState().value().getSelfIdx(), info.getTransState());
-
-        auto peerSelfIdx = info.getTransState().getCommState()->getSelfIdx();
-        int peerIdx = std::distance(
-            allCounterparts.begin(), std::find(allCounterparts.begin(), allCounterparts.end(), peerSelfIdx));
-
-        TLLM_CHECK_WITH_INFO(peerIdx < static_cast<int>(allCounterparts.size()),
-            "Peer rank %d not found in expected counterparts", peerSelfIdx);
-        std::shared_ptr<std::atomic<bool>> cancelFlag;
-        if (common::getEnvDisaggEnableInflightCancel())
+        try
         {
-            cancelFlag = getOrCreateInFlightCancelFlag(requestId);
-        }
-        {
-            std::unique_lock<std::mutex> lk(mMtxForMap);
-            auto it = mRequestToSession.find(requestId);
-            if (it == mRequestToSession.end())
+            mCacheTransferLayer.validateSupport(info.getTransState());
+
+            auto allCounterparts = mCacheTransferLayer.computeCounterparts(
+                mSelfState.getCommState().value().getSelfIdx(), info.getTransState());
+
+            auto peerSelfIdx = info.getTransState().getCommState()->getSelfIdx();
+            int peerIdx = std::distance(
+                allCounterparts.begin(), std::find(allCounterparts.begin(), allCounterparts.end(), peerSelfIdx));
+
+            TLLM_CHECK_WITH_INFO(peerIdx < static_cast<int>(allCounterparts.size()),
+                "Peer rank %d not found in expected counterparts", peerSelfIdx);
+            std::shared_ptr<std::atomic<bool>> cancelFlag;
+            if (common::getEnvDisaggEnableInflightCancel())
             {
-                auto session = cancelFlag != nullptr
-                    ? TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
-                        DataContext{tagFromRequestId(requestId), *cancelFlag}, allCounterparts, mSelfState,
-                        info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(), nullptr,
-                        !common::getEnvKVCacheTimeOutputPath().empty())
-                    : TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
-                        DataContext{tagFromRequestId(requestId), mTerminate}, allCounterparts, mSelfState,
-                        info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(), nullptr,
-                        !common::getEnvKVCacheTimeOutputPath().empty());
-                session.setTime(TransferSession::kTimeRequestInfo);
-                it = mRequestToSession.emplace(requestId, std::move(session)).first;
+                cancelFlag = getOrCreateInFlightCancelFlag(requestId);
             }
-            it->second.setConnection(peerIdx, connection);
+            {
+                std::unique_lock<std::mutex> lk(mMtxForMap);
+                auto it = mRequestToSession.find(requestId);
+                if (it == mRequestToSession.end())
+                {
+                    auto session = cancelFlag != nullptr
+                        ? TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
+                            DataContext{tagFromRequestId(requestId), *cancelFlag}, allCounterparts, mSelfState,
+                            info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(),
+                            nullptr, !common::getEnvKVCacheTimeOutputPath().empty())
+                        : TransferSession(std::vector<Connection const*>(allCounterparts.size(), nullptr),
+                            DataContext{tagFromRequestId(requestId), mTerminate}, allCounterparts, mSelfState,
+                            info.getTransState(), mBufferManager, info.getIndexFromEnd(), info.getLastBlockKey(),
+                            nullptr, !common::getEnvKVCacheTimeOutputPath().empty());
+                    session.setTime(TransferSession::kTimeRequestInfo);
+                    it = mRequestToSession.emplace(requestId, std::move(session)).first;
+                }
+                it->second.setConnection(peerIdx, connection);
+            }
+            return info;
         }
-        return info;
+        catch (std::exception const&)
+        {
+            if (!isAgent)
+            {
+                rejectLegacyRequest(connection, false, "invalid peer state");
+            }
+            TLLM_LOG_WARNING("Rejecting invalid agent cache transfer request id %lu", requestId);
+            try
+            {
+                auto const* agentConnection = dynamic_cast<executor::kv_cache::AgentConnection const*>(connection);
+                TLLM_CHECK(agentConnection != nullptr);
+                agentConnection->sendReadySignal(DataContext{tagFromRequestId(requestId)}, false);
+            }
+            catch (std::exception const&)
+            {
+                TLLM_LOG_WARNING("Failed to send rejection for agent cache transfer request id %lu", requestId);
+            }
+            throw RejectedRequest{};
+        }
     }
 
     void sendSync(LlmRequest const& llmRequest)
@@ -1047,6 +1147,7 @@ private:
     int mDeviceId{-1};
 
     executor::kv_cache::ConnectionManager* mManager;
+    std::unordered_set<Connection const*> mQuarantinedConnections;
     std::map<LlmRequest::RequestIdType, TransferSession> mRequestToSession;
     executor::DataTransceiverState mSelfState;
     CacheTransferLayer mCacheTransferLayer;
@@ -1369,6 +1470,8 @@ public:
         RequestInfo::serialize(info, oss);
         auto const& serializedInfo = oss.str();
         std::size_t const infoSize = serializedInfo.size();
+        TLLM_CHECK_WITH_INFO(
+            infoSize <= kMaxSerializedRequestInfoBytes, "Serialized cache transfer request exceeds the maximum size");
         TransceiverTag::Id id{TransceiverTag::Id::REQUEST_SEND};
         connection->send(DataContext{TransceiverTag::kID_TAG}, &id, sizeof(id));
         connection->send(DataContext{TransceiverTag::kINFO_SIZE_TAG}, &infoSize, sizeof(infoSize));

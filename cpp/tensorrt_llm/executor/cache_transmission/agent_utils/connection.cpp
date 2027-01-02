@@ -19,9 +19,11 @@
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/executor/cache_transmission/cacheSplitConcat.h"
 #include "tensorrt_llm/runtime/utils/pgUtils.h"
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <utility>
 
 using tensorrt_llm::pg_utils::get_world_pg;
@@ -53,6 +55,56 @@ auto computeSendOffsetRatio(TargetRanksInfo const& peerTargetInfo, int connectio
 
 namespace
 {
+
+std::string boundedLogText(std::string_view value, size_t limit)
+{
+    std::string result;
+    auto const length = value.size() < limit ? value.size() : limit;
+    result.reserve(length);
+    for (size_t i = 0; i < length; ++i)
+    {
+        auto const ch = static_cast<unsigned char>(value[i]);
+        result.push_back(ch >= 0x20 && ch <= 0x7e ? static_cast<char>(ch) : '?');
+    }
+    return result;
+}
+
+void logDroppedNotification(char const* category, std::exception const& e, std::string const& agent,
+    size_t payloadBytes, uint64_t requestId = 0, bool actionable = false)
+{
+    static std::atomic<uint64_t> count{0};
+    auto const n = ++count;
+    if (n > 8 && (n & (n - 1)) != 0)
+    {
+        return;
+    }
+    auto const* message = e.what();
+    auto const reason = boundedLogText(std::string_view(message, strnlen(message, 160)), 160);
+    auto const sender = boundedLogText(agent, 80);
+    if (actionable)
+    {
+        TLLM_LOG_ERROR("Rejecting %s from '%s' (request id %lu, payload %zu bytes, occurrence %lu): %s", category,
+            sender.c_str(), requestId, payloadBytes, n, reason.c_str());
+    }
+    else
+    {
+        TLLM_LOG_WARNING("Dropping %s from '%s' (request id %lu, payload %zu bytes, occurrence %lu): %s", category,
+            sender.c_str(), requestId, payloadBytes, n, reason.c_str());
+    }
+}
+
+std::optional<NotificationInfo> parseNotification(std::string const& payload, std::string const& sender)
+{
+    try
+    {
+        return detail::deserializeNotification(payload);
+    }
+    catch (std::exception const& e)
+    {
+        logDroppedNotification("malformed agent notification", e, sender, payload.size());
+        return std::nullopt;
+    }
+}
 
 bool isValidBufferKind(uint8_t kind)
 {
@@ -198,12 +250,9 @@ void AgentConnection::recv(DataContext const& ctx, void* data, size_t size) cons
     NotificationSyncInfo syncInfo{mAgentName, ctx};
     bool const received
         = mAgentConnectionManager->waitForSyncInfo(mRemoteAgentName, syncInfo, ctx.getTransferTerminate());
-    if (common::getEnvDisaggEnableInflightCancel())
-    {
-        TLLM_CHECK_WITH_INFO(received,
-            "AgentConnection::recv ended before receiving sync notification (ctx tag=%d, remote=%s)", ctx.getTag(),
-            mRemoteAgentName.c_str());
-    }
+    TLLM_CHECK_WITH_INFO(received,
+        "AgentConnection::recv ended before receiving sync notification (ctx tag=%d, remote=%s)", ctx.getTag(),
+        mRemoteAgentName.c_str());
 }
 
 void AgentConnection::sendRequestAndBufferInfo(batch_manager::RequestInfo& requestInfo,
@@ -490,15 +539,19 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::stringstream ss(*notifIt);
-                NotificationInfo notificationInfo = NotificationInfo::deserialize(ss);
+                auto notificationStorage = parseNotification(*notifIt, agent);
+                if (!notificationStorage)
+                {
+                    notifIt = notifs.erase(notifIt);
+                    continue;
+                }
+                auto const& notificationInfo = *notificationStorage;
                 bool erase = false;
                 if (std::holds_alternative<RequestAndBufferInfo>(notificationInfo.mInfo))
                 {
                     auto requestAndBufferInfo = std::get<RequestAndBufferInfo>(notificationInfo.mInfo);
 
                     erase = true;
-                    requestInfo = requestAndBufferInfo.mRequestInfo;
                     auto const& address = requestAndBufferInfo.mAddress;
                     auto const& bufferDescsRef = requestAndBufferInfo.mBufferDescs;
                     auto metadataOpt = requestAndBufferInfo.mMetadata;
@@ -506,135 +559,174 @@ AgentConnection const* AgentConnectionManager::recvConnectionAndRequestInfo(
                     auto const& remoteAgentName = requestAndBufferInfo.mAgentName;
                     auto const& bufferKindsRef = requestAndBufferInfo.mBufferKinds;
 
-                    TLLM_CHECK_WITH_INFO(agent == remoteAgentName,
-                        "AgentConnectionManager received RequestAndBufferInfo from '%s' with embedded agent '%s'",
-                        agent.c_str(), remoteAgentName.c_str());
-                    auto const* expectedAgentState = findAgentState(mCommState, remoteAgentName);
-                    if (expectedAgentState != nullptr)
+                    AgentConnection* connection = nullptr;
+                    bool trustedIdentity = false;
+                    bool connectAttempted = false;
+
+                    try
                     {
-                        TLLM_CHECK_WITH_INFO(address == expectedAgentState->mConnectionInfo,
-                            "AgentConnectionManager received mismatched connection info for agent '%s'",
-                            remoteAgentName.c_str());
-                    }
-                    else
-                    {
-                        std::scoped_lock remoteInfoLock(mRemoteConnectionInfoMutex);
-                        auto [remoteInfoIt, inserted] = mRemoteConnectionInfo.emplace(remoteAgentName, address);
-                        TLLM_CHECK_WITH_INFO(inserted || remoteInfoIt->second == address,
-                            "AgentConnectionManager received mismatched connection info for dynamic agent '%s'",
-                            remoteAgentName.c_str());
-                    }
-                    TLLM_CHECK_WITH_INFO(connectionIdx >= 0,
-                        "AgentConnectionManager received negative connection index for agent '%s'",
-                        remoteAgentName.c_str());
-                    TLLM_CHECK_WITH_INFO(!bufferDescsRef.empty(),
-                        "AgentConnectionManager received empty destination descriptors from agent '%s'",
-                        remoteAgentName.c_str());
-                    TLLM_CHECK_WITH_INFO(bufferDescsRef.size() == bufferKindsRef.size(),
-                        "AgentConnectionManager received %zu descriptors but %zu buffer kinds from agent '%s'",
-                        bufferDescsRef.size(), bufferKindsRef.size(), remoteAgentName.c_str());
-                    TLLM_CHECK_WITH_INFO(bufferDescsRef.size() <= mCacheTransBufferManagers.size(),
-                        "AgentConnectionManager received too many destination descriptors from agent '%s'",
-                        remoteAgentName.c_str());
-                    for (auto const kind : bufferKindsRef)
-                    {
-                        TLLM_CHECK_WITH_INFO(isValidBufferKind(kind),
-                            "AgentConnectionManager received invalid buffer kind %u from agent '%s'",
-                            static_cast<unsigned>(kind), remoteAgentName.c_str());
-                        bool isConfiguredKind = false;
-                        for (auto const configuredKind : mBufferKinds)
+                        TLLM_CHECK_WITH_INFO(agent == remoteAgentName,
+                            "AgentConnectionManager received RequestAndBufferInfo from '%s' with embedded agent '%s'",
+                            agent.c_str(), remoteAgentName.c_str());
+                        auto const* expectedAgentState = findAgentState(mCommState, remoteAgentName);
+                        if (expectedAgentState != nullptr)
                         {
-                            if (configuredKind == kind)
+                            TLLM_CHECK_WITH_INFO(address == expectedAgentState->mConnectionInfo,
+                                "AgentConnectionManager received mismatched connection info for agent '%s'",
+                                remoteAgentName.c_str());
+                        }
+                        else
+                        {
+                            std::scoped_lock remoteInfoLock(mRemoteConnectionInfoMutex);
+                            auto const remoteInfoIt = mRemoteConnectionInfo.find(remoteAgentName);
+                            TLLM_CHECK_WITH_INFO(
+                                remoteInfoIt == mRemoteConnectionInfo.end() || remoteInfoIt->second == address,
+                                "AgentConnectionManager received mismatched connection info for dynamic agent '%s'",
+                                remoteAgentName.c_str());
+                        }
+                        trustedIdentity = true;
+                        TLLM_CHECK_WITH_INFO(connectionIdx >= 0,
+                            "AgentConnectionManager received negative connection index for agent '%s'",
+                            remoteAgentName.c_str());
+                        TLLM_CHECK_WITH_INFO(!bufferDescsRef.empty(),
+                            "AgentConnectionManager received empty destination descriptors from agent '%s'",
+                            remoteAgentName.c_str());
+                        TLLM_CHECK_WITH_INFO(bufferDescsRef.size() == bufferKindsRef.size(),
+                            "AgentConnectionManager received %zu descriptors but %zu buffer kinds from agent '%s'",
+                            bufferDescsRef.size(), bufferKindsRef.size(), remoteAgentName.c_str());
+                        TLLM_CHECK_WITH_INFO(bufferDescsRef.size() <= mCacheTransBufferManagers.size(),
+                            "AgentConnectionManager received too many destination descriptors from agent '%s'",
+                            remoteAgentName.c_str());
+                        for (auto const kind : bufferKindsRef)
+                        {
+                            TLLM_CHECK_WITH_INFO(isValidBufferKind(kind),
+                                "AgentConnectionManager received invalid buffer kind %u from agent '%s'",
+                                static_cast<unsigned>(kind), remoteAgentName.c_str());
+                            bool isConfiguredKind = false;
+                            for (auto const configuredKind : mBufferKinds)
                             {
-                                isConfiguredKind = true;
+                                if (configuredKind == kind)
+                                {
+                                    isConfiguredKind = true;
+                                    break;
+                                }
+                            }
+                            TLLM_CHECK_WITH_INFO(isConfiguredKind,
+                                "AgentConnectionManager received unconfigured buffer kind %u from agent '%s'",
+                                static_cast<unsigned>(kind), remoteAgentName.c_str());
+                        }
+                        TLLM_CHECK_WITH_INFO(
+                            requestAndBufferInfo.mRequestInfo.getTransState().getCacheState().has_value(),
+                            "AgentConnectionManager received request without cache state from agent '%s'",
+                            remoteAgentName.c_str());
+                        TLLM_CHECK_WITH_INFO(
+                            requestAndBufferInfo.mRequestInfo.getTransState().getCommState().has_value(),
+                            "AgentConnectionManager received request without comm state from agent '%s'",
+                            remoteAgentName.c_str());
+                        if (expectedAgentState == nullptr)
+                        {
+                            std::scoped_lock remoteInfoLock(mRemoteConnectionInfoMutex);
+                            auto [remoteInfoIt, inserted] = mRemoteConnectionInfo.emplace(remoteAgentName, address);
+                            TLLM_CHECK_WITH_INFO(inserted || remoteInfoIt->second == address,
+                                "AgentConnectionManager received mismatched connection info for dynamic agent '%s'",
+                                remoteAgentName.c_str());
+                        }
+                        requestInfo = requestAndBufferInfo.mRequestInfo;
+                        auto const& peerCacheState = requestInfo.getTransState().getCacheState().value();
+                        auto const peerSelfIdx = requestInfo.getTransState().getCommState()->getSelfIdx();
+                        std::optional<std::pair<size_t, size_t>> kvOffsetRatio;
+                        std::optional<std::pair<size_t, size_t>> indexerOffsetRatio;
+                        std::optional<std::pair<size_t, size_t>> rnnOffsetRatio;
+                        std::vector<std::pair<size_t, size_t>> offsetRatios;
+                        offsetRatios.reserve(bufferKindsRef.size());
+
+                        for (auto const kind : bufferKindsRef)
+                        {
+                            switch (static_cast<batch_manager::BufferKind>(kind))
+                            {
+                            case batch_manager::BufferKind::kKV:
+                            {
+                                if (!kvOffsetRatio)
+                                {
+                                    auto kvTargetInfo = targetIRanks(mCacheState, peerCacheState, peerSelfIdx);
+                                    validateConnectionIdx(connectionIdx, kvTargetInfo, "KV", remoteAgentName);
+                                    kvOffsetRatio = computeSendOffsetRatio(kvTargetInfo, connectionIdx);
+                                }
+                                offsetRatios.push_back(*kvOffsetRatio);
                                 break;
                             }
-                        }
-                        TLLM_CHECK_WITH_INFO(isConfiguredKind,
-                            "AgentConnectionManager received unconfigured buffer kind %u from agent '%s'",
-                            static_cast<unsigned>(kind), remoteAgentName.c_str());
-                    }
-                    TLLM_CHECK_WITH_INFO(requestInfo.getTransState().getCacheState().has_value(),
-                        "AgentConnectionManager received request without cache state from agent '%s'",
-                        remoteAgentName.c_str());
-                    TLLM_CHECK_WITH_INFO(requestInfo.getTransState().getCommState().has_value(),
-                        "AgentConnectionManager received request without comm state from agent '%s'",
-                        remoteAgentName.c_str());
-
-                    TLLM_LOG_DEBUG(" recv Address:%s", address.c_str());
-                    auto connection = connect(remoteAgentName, address, metadataOpt, true);
-                    TLLM_CHECK_WITH_INFO(
-                        m_Agent->checkRemoteDescs(remoteAgentName, MemoryDescs{MemoryType::kVRAM, bufferDescsRef}),
-                        "AgentConnectionManager received unregistered destination descriptors from agent '%s'",
-                        remoteAgentName.c_str());
-                    auto bufferDescs = std::move(requestAndBufferInfo.mBufferDescs);
-                    auto bufferKinds = std::move(requestAndBufferInfo.mBufferKinds);
-
-                    std::optional<std::pair<size_t, size_t>> kvOffsetRatio;
-                    std::optional<std::pair<size_t, size_t>> indexerOffsetRatio;
-                    std::optional<std::pair<size_t, size_t>> rnnOffsetRatio;
-                    std::vector<std::pair<size_t, size_t>> offsetRatios;
-                    offsetRatios.reserve(bufferDescs.size());
-
-                    for (size_t bi = 0; bi < bufferDescs.size(); bi++)
-                    {
-                        auto kind = static_cast<batch_manager::BufferKind>(bufferKinds[bi]);
-                        switch (kind)
-                        {
-                        case batch_manager::BufferKind::kKV:
-                        {
-                            if (!kvOffsetRatio)
+                            case batch_manager::BufferKind::kKV_INDEXER:
                             {
-                                auto kvTargetInfo
-                                    = targetIRanks(mCacheState, requestInfo.getTransState().getCacheState().value(),
-                                        requestInfo.getTransState().getCommState()->getSelfIdx());
-                                validateConnectionIdx(connectionIdx, kvTargetInfo, "KV", remoteAgentName);
-                                kvOffsetRatio = computeSendOffsetRatio(kvTargetInfo, connectionIdx);
-                            }
-                            offsetRatios.push_back(*kvOffsetRatio);
-                            break;
-                        }
-                        case batch_manager::BufferKind::kKV_INDEXER:
-                        {
-                            if (!indexerOffsetRatio)
-                            {
-                                // The indexer K cache pass runs in "indexer layer space": with a
-                                // masked indexer pool (per-layer indexer mask) the receiver
-                                // slices its recv buffer at indexer-layer prefix offsets, so the
-                                // write offset must use the indexer layer counts (identical to
-                                // the attention counts for dense models).
-                                auto indexerTargetInfo = targetIRanksForIndexerKCache(mCacheState,
-                                    requestInfo.getTransState().getCacheState().value(),
-                                    requestInfo.getTransState().getCommState()->getSelfIdx());
-                                validateConnectionIdx(connectionIdx, indexerTargetInfo, "IndexerK", remoteAgentName);
-                                indexerOffsetRatio = computeSendOffsetRatio(indexerTargetInfo, connectionIdx);
-                            }
-                            offsetRatios.push_back(*indexerOffsetRatio);
-                            break;
-                        }
-                        case batch_manager::BufferKind::kRNN:
-                        {
-                            if (!rnnOffsetRatio)
-                            {
-                                auto rnnTargetInfo = targetIRanksForRnn(mCacheState,
-                                    requestInfo.getTransState().getCacheState().value(),
-                                    requestInfo.getTransState().getCommState()->getSelfIdx());
-                                validateConnectionIdx(connectionIdx, rnnTargetInfo, "RNN", remoteAgentName);
-                                size_t rnnOffsetLayer = 0;
-                                for (int ri = 0; ri < connectionIdx; ri++)
+                                if (!indexerOffsetRatio)
                                 {
-                                    rnnOffsetLayer += rnnTargetInfo.getPeerPPDomainLayerNum(ri);
+                                    // The indexer K cache pass runs in "indexer layer space": with a
+                                    // masked indexer pool (per-layer indexer mask) the receiver
+                                    // slices its recv buffer at indexer-layer prefix offsets, so the
+                                    // write offset must use the indexer layer counts (identical to
+                                    // the attention counts for dense models).
+                                    auto indexerTargetInfo
+                                        = targetIRanksForIndexerKCache(mCacheState, peerCacheState, peerSelfIdx);
+                                    validateConnectionIdx(
+                                        connectionIdx, indexerTargetInfo, "IndexerK", remoteAgentName);
+                                    indexerOffsetRatio = computeSendOffsetRatio(indexerTargetInfo, connectionIdx);
                                 }
-                                size_t rnnSendLayer = rnnTargetInfo.getPeerPPDomainLayerNum(connectionIdx);
-                                rnnOffsetRatio = std::make_pair(rnnOffsetLayer, rnnSendLayer);
+                                offsetRatios.push_back(*indexerOffsetRatio);
+                                break;
                             }
-                            offsetRatios.push_back(*rnnOffsetRatio);
-                            break;
+                            case batch_manager::BufferKind::kRNN:
+                            {
+                                if (!rnnOffsetRatio)
+                                {
+                                    auto rnnTargetInfo = targetIRanksForRnn(mCacheState, peerCacheState, peerSelfIdx);
+                                    validateConnectionIdx(connectionIdx, rnnTargetInfo, "RNN", remoteAgentName);
+                                    rnnOffsetRatio = computeSendOffsetRatio(rnnTargetInfo, connectionIdx);
+                                }
+                                offsetRatios.push_back(*rnnOffsetRatio);
+                                break;
+                            }
+                            }
                         }
-                        }
+
+                        TLLM_LOG_DEBUG(" recv Address:%s", address.c_str());
+                        connectAttempted = true;
+                        connection = connect(remoteAgentName, address, metadataOpt, true);
+                        TLLM_CHECK_WITH_INFO(
+                            m_Agent->checkRemoteDescs(remoteAgentName, MemoryDescs{MemoryType::kVRAM, bufferDescsRef}),
+                            "AgentConnectionManager received unregistered destination descriptors from agent '%s'",
+                            remoteAgentName.c_str());
+                        auto bufferDescs = std::move(requestAndBufferInfo.mBufferDescs);
+                        auto bufferKinds = std::move(requestAndBufferInfo.mBufferKinds);
+                        connection->setSenderState(
+                            std::move(bufferDescs), connectionIdx, std::move(offsetRatios), std::move(bufferKinds));
                     }
-                    connection->setSenderState(
-                        std::move(bufferDescs), connectionIdx, std::move(offsetRatios), std::move(bufferKinds));
+                    catch (std::exception const& e)
+                    {
+                        auto const requestId = requestAndBufferInfo.mRequestInfo.getRequestId();
+                        logDroppedNotification(
+                            "invalid agent request", e, agent, notifIt->size(), requestId, trustedIdentity);
+                        if (trustedIdentity)
+                        {
+                            try
+                            {
+                                if (connection == nullptr && !connectAttempted)
+                                {
+                                    connection = connect(remoteAgentName, address, metadataOpt, true);
+                                }
+                                if (connection != nullptr)
+                                {
+                                    connection->sendReadySignal(
+                                        DataContext{batch_manager::tagFromRequestId(requestId)}, false);
+                                }
+                            }
+                            catch (std::exception const& nackError)
+                            {
+                                logDroppedNotification("agent request rejection signal", nackError, agent,
+                                    notifIt->size(), requestId, true);
+                            }
+                        }
+                        notifIt = notifs.erase(notifIt);
+                        continue;
+                    }
                     notifIt = notifs.erase(notifIt);
                     if (notifs.empty())
                     {
@@ -800,8 +892,13 @@ bool AgentConnectionManager::waitForNotification(
             auto notifIt = notifs.begin();
             while (notifIt != notifs.end())
             {
-                std::stringstream ss(*notifIt);
-                NotificationInfo notificationInfo = NotificationInfo::deserialize(ss);
+                auto notificationStorage = parseNotification(*notifIt, agent);
+                if (!notificationStorage)
+                {
+                    notifIt = notifs.erase(notifIt);
+                    return false;
+                }
+                auto const& notificationInfo = *notificationStorage;
                 bool erase = false;
                 if constexpr (std::is_same_v<NotificationType, NotificationSyncInfo>)
                 {

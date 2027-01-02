@@ -533,6 +533,45 @@ TEST_F(SymmetricalCacheTest, SimpleTest)
     }
 }
 
+TEST_F(SymmetricalCacheTest, InvalidPeerStateDoesNotStopSender)
+{
+    if (setUpCommunicator() != 2)
+    {
+        GTEST_SKIP() << "mpirun 2 processes is required to run this test.";
+    }
+    setUpCacheManager();
+    setUpCacheTransceiver();
+
+    if (!isSender)
+    {
+        auto const connections = mConnectionManager->getConnections(*mContextCommState);
+        ASSERT_EQ(connections.size(), 1);
+        auto const* connection = connections.front();
+        texec::DataTransceiverState invalidState;
+        invalidState.setCommState(mConnectionManager->getCommState());
+        RequestInfo invalidInfo{9999, std::move(invalidState)};
+        std::ostringstream stream;
+        RequestInfo::serialize(invalidInfo, stream);
+        auto const serialized = stream.str();
+        auto const size = static_cast<uint64_t>(serialized.size());
+        TransceiverTag::Id const id = TransceiverTag::Id::REQUEST_SEND;
+        connection->send(texec::kv_cache::DataContext{TransceiverTag::kID_TAG}, &id, sizeof(id));
+        connection->send(texec::kv_cache::DataContext{TransceiverTag::kINFO_SIZE_TAG}, &size, sizeof(size));
+        connection->send(texec::kv_cache::DataContext{TransceiverTag::kINFO_TAG}, serialized.data(), size);
+        bool ready = true;
+        connection->recv(texec::kv_cache::DataContext{TransceiverTag::kREADY_SIGNAL_TAG}, &ready, sizeof(ready));
+        EXPECT_FALSE(ready);
+    }
+
+    mComm->barrier();
+    std::shared_ptr<LlmRequest> request = makeLlmRequest(10);
+    addRequestAndTransportCache(request);
+    for (auto& future : mFutures)
+    {
+        future.get();
+    }
+}
+
 TEST_F(SymmetricalCacheTest, ArbitraryTransferTest)
 {
     auto worldSize = setUpCommunicator();

@@ -48,6 +48,8 @@ using tensorrt_llm::pg_utils::PgHelper;
 namespace tensorrt_llm::executor::kv_cache
 {
 
+constexpr int64_t kMaxUcxCmMessageBytes = 64 * 1024;
+
 class UcxCmMessage
 {
 public:
@@ -340,6 +342,7 @@ UcxConnectionManager::UcxConnectionManager()
 
         mZmqRepSocket = zmq::socket_t(mZmqContext, zmq::socket_type::rep);
         mZmqRepSocket.set(zmq::sockopt::sndhwm, 1000);
+        mZmqRepSocket.set(zmq::sockopt::maxmsgsize, kMaxUcxCmMessageBytes);
         std::string localIp = getLocalIp(mRank);
         if (localIp.find(':') != std::string::npos)
         {
@@ -437,23 +440,64 @@ UcxConnectionManager::UcxConnectionManager()
                     auto ret = mZmqRepSocket.recv(message);
                     TLLM_CHECK_WITH_INFO(ret, "mZmqRepSocket.recv failed");
                     std::string recvMessage(static_cast<char*>(message.data()), message.size());
-                    std::istringstream is(recvMessage);
-                    UcxCmMessage ucxCmessage = UcxCmMessage::deserialize(is);
-
-                    if (ucxCmessage.mType == UcxCmMessage::MessageType::GET_WORKER_ADDRESS)
+                    bool const isMultipart = message.more();
+                    while (message.more())
                     {
-                        // add Connection
-                        TLLM_CHECK_WITH_INFO(ucxCmessage.mWorkerAddress.has_value(), "workerAddress is null");
-                        std::string workerAddress = ucxCmessage.mWorkerAddress.value();
+                        zmq::message_t nextFrame;
+                        ret = mZmqRepSocket.recv(nextFrame);
+                        TLLM_CHECK_WITH_INFO(ret, "mZmqRepSocket.recv failed while draining multipart message");
+                        message.swap(nextFrame);
+                    }
+                    std::istringstream is(recvMessage);
+                    std::string peerAddress = "unknown";
+                    try
+                    {
+                        peerAddress = message.gets("Peer-Address");
+                    }
+                    catch (zmq::error_t const&)
+                    {
+                        // Peer metadata is diagnostic only; not every transport supplies it.
+                    }
+                    std::optional<UcxCmMessage> ucxCmessage;
+                    try
+                    {
+                        TLLM_CHECK_WITH_INFO(!isMultipart, "Multipart UCX connection messages are not supported");
+                        ucxCmessage.emplace(UcxCmMessage::deserialize(is));
+                        TLLM_CHECK_WITH_INFO(ucxCmessage->mType == UcxCmMessage::MessageType::STOP
+                                || (ucxCmessage->mType == UcxCmMessage::MessageType::GET_WORKER_ADDRESS
+                                    && ucxCmessage->mWorkerAddress.has_value()
+                                    && !ucxCmessage->mWorkerAddress->empty()),
+                            "Invalid UCX connection message");
+                    }
+                    catch (std::exception const& e)
+                    {
+                        TLLM_LOG_WARNING("Dropping malformed UCX connection message from %s (%zu bytes): %s",
+                            peerAddress.c_str(), recvMessage.size(), e.what());
+                        // REP sockets must reply before receiving the next message.
+                        mZmqRepSocket.send(zmq::message_t{}, zmq::send_flags::none);
+                        continue;
+                    }
+
+                    if (ucxCmessage->mType == UcxCmMessage::MessageType::GET_WORKER_ADDRESS)
+                    {
                         std::string selfWorkerAddress = mWorkerAddress;
                         UcxCmMessage serverMessage(UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS, selfWorkerAddress);
                         std::ostringstream oStream;
                         UcxCmMessage::serialize(serverMessage, oStream);
                         std::string serverMessageStr = oStream.str();
                         mZmqRepSocket.send(zmq::buffer(serverMessageStr), zmq::send_flags::none);
-                        addConnection(workerAddress);
+                        try
+                        {
+                            addConnection(ucxCmessage->mWorkerAddress.value());
+                        }
+                        catch (std::exception const& e)
+                        {
+                            // The success reply has already been sent; never send a second REP reply.
+                            TLLM_LOG_ERROR("UCX connection setup failed for %s (%zu-byte request): %s",
+                                peerAddress.c_str(), recvMessage.size(), e.what());
+                        }
                     }
-                    else if (ucxCmessage.mType == UcxCmMessage::MessageType::STOP)
+                    else
                     {
                         UcxCmMessage stopMessage(UcxCmMessage::MessageType::STOP, std::nullopt);
                         std::ostringstream oStream;
@@ -461,10 +505,6 @@ UcxConnectionManager::UcxConnectionManager()
                         std::string stopMessageStr = oStream.str();
                         mZmqRepSocket.send(zmq::buffer(stopMessageStr), zmq::send_flags::none);
                         break;
-                    }
-                    else
-                    {
-                        TLLM_THROW("Zmq recv unknown message: %s", recvMessage.c_str());
                     }
                 }
             });
@@ -488,6 +528,7 @@ UcxConnectionManager::~UcxConnectionManager()
     {
         zmq::socket_t socket(mZmqContext, zmq::socket_type::req);
         socket.set(zmq::sockopt::ipv6, 1);
+        socket.set(zmq::sockopt::maxmsgsize, kMaxUcxCmMessageBytes);
         socket.connect(mZmqRepEndpoint);
         UcxCmMessage stopMessage(UcxCmMessage::MessageType::STOP, std::nullopt);
         std::ostringstream oStream;
@@ -569,20 +610,30 @@ UcxConnection::ConnectionIdType UcxConnectionManager::addConnection(std::string 
             // same time.
             auto reqSocket = zmq::socket_t(mZmqContext, zmq::socket_type::req);
             reqSocket.set(zmq::sockopt::ipv6, 1);
+            reqSocket.set(zmq::sockopt::maxmsgsize, kMaxUcxCmMessageBytes);
             reqSocket.connect(build_zmq_endpoint(ip, port));
             UcxCmMessage getWorkerAddressMessage(UcxCmMessage::MessageType::GET_WORKER_ADDRESS, mWorkerAddress);
             std::ostringstream oStream;
             UcxCmMessage::serialize(getWorkerAddressMessage, oStream);
             std::string getWorkerAddressMessageStr = oStream.str();
-            reqSocket.send(zmq::buffer(getWorkerAddressMessageStr), zmq::send_flags::none);
+            TLLM_CHECK_WITH_INFO(getWorkerAddressMessageStr.size() <= kMaxUcxCmMessageBytes,
+                "Serialized UCX connection request exceeds the maximum size");
+            auto const sent = reqSocket.send(zmq::buffer(getWorkerAddressMessageStr), zmq::send_flags::none);
+            TLLM_CHECK_WITH_INFO(
+                sent, "Failed sending UCX connection request to %s:%u", ip.c_str(), static_cast<unsigned>(port));
             zmq::message_t reply;
             auto ret = reqSocket.recv(reply);
-            TLLM_CHECK_WITH_INFO(ret, "zmq socket.recv failed");
+            TLLM_CHECK_WITH_INFO(
+                ret, "Failed receiving UCX connection reply from %s:%u", ip.c_str(), static_cast<unsigned>(port));
+            TLLM_CHECK_WITH_INFO(reply.size() != 0, "UCX peer %s:%u rejected the connection request; see its log",
+                ip.c_str(), static_cast<unsigned>(port));
             std::string replyStr(static_cast<char*>(reply.data()), reply.size());
             std::istringstream is(replyStr);
             UcxCmMessage serverMessage = UcxCmMessage::deserialize(is);
-            TLLM_CHECK_WITH_INFO(serverMessage.mType == UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS,
-                "serverMessage.mType is not SERVER_WORKER_ADDRESS");
+            TLLM_CHECK_WITH_INFO(serverMessage.mType == UcxCmMessage::MessageType::SERVER_WORKER_ADDRESS
+                    && serverMessage.mWorkerAddress.has_value() && !serverMessage.mWorkerAddress->empty(),
+                "Invalid UCX connection reply from %s:%u: expected a worker address", ip.c_str(),
+                static_cast<unsigned>(port));
             std::string serverWorkerAddress = serverMessage.mWorkerAddress.value();
             auto serverWorkerAddressPtr = ucxx::createAddressFromString(serverWorkerAddress);
             auto newEp = mWorkersPool.front()->createEndpointFromWorkerAddress(serverWorkerAddressPtr, true);
