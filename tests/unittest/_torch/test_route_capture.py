@@ -20,6 +20,8 @@ contract, prefix-cache position keying + store/read-back round trip, fail-closed
 backend gating, and the opt-in config flags.
 """
 
+import types
+
 import pytest
 import torch
 
@@ -108,6 +110,23 @@ def test_attach_routes_propagates_errors_and_attaches_once():
     req2 = _Req(7)
     rc.attach_routes(req2)
     assert len(req2.py_result.appended) == 1
+
+
+def test_attach_routes_drops_the_row_after_the_stop_token():
+    """The overlap scheduler runs one more step after the token that stops a request."""
+    attached = []
+    result = types.SimpleNamespace(
+        _additional_generation_outputs=None,
+        append_additional_generation_outputs=lambda name, value: attached.append(value),
+    )
+    # 3 prompt tokens and 2 output tokens: the last token is never an input, so 4 rows.
+    request = types.SimpleNamespace(
+        py_request_id=3, py_return_routed_experts=True, py_result=result, max_beam_num_tokens=5
+    )
+    rc = RouteCapture(rank=0)
+    rc._store[3] = {pos: _row(pos) for pos in range(5)}
+    rc.attach_routes(request)
+    assert [row[0, 0].item() for row in attached[0]] == [0, 1, 2, 3]
 
 
 def test_abort_forward_disarms_without_staging():
