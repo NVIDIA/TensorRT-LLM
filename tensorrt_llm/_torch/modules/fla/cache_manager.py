@@ -1325,7 +1325,7 @@ def _flashinfer_ring_replay_reason(
     elif layout.conv_state_layout != "q_k_v":
         reason = "requires the q_k_v convolution state layout"
     elif not is_flashinfer_cached_replay_available():
-        reason = "needs FlashInfer and an SM90/SM100/SM103 GPU"
+        reason = "needs FlashInfer and an SM90/SM100/SM103/SM120/SM121 GPU"
     elif layout.conv_state_dtype != torch.bfloat16 or layout.ssm_state_dtype != torch.bfloat16:
         reason = "requires bf16 model and SSM state dtypes"
     elif d_state != 128 or head_dim != 128:

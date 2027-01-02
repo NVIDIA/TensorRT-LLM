@@ -259,9 +259,9 @@ def _can_use_flashinfer_gdn_decode(
         return False
     if not _FLASHINFER_GDN_BF16_STATE_AVAILABLE:
         return False
-    # FlashInfer's GDN decode kernel is built for Hopper (SM90) and datacenter
-    # Blackwell (SM100/SM103) only; on consumer Blackwell (SM120) and other archs
-    # it aborts at launch -> fall back to the Triton fused-recurrent kernel.
+    # FlashInfer's GDN decode kernel targets Hopper (SM90), datacenter
+    # Blackwell (SM100/SM103), and consumer Blackwell (SM120/SM121); other
+    # architectures fall back to the Triton fused-recurrent kernel.
     if not is_flashinfer_gdn_decode_supported_arch():
         return False
     if initial_state_source is None:
