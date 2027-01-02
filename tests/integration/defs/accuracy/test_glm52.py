@@ -38,7 +38,13 @@ from tensorrt_llm.llmapi import (
 )
 from tensorrt_llm.quantization import QuantAlgo
 
-from ..conftest import llm_models_root, parametrize_with_ids, skip_pre_blackwell, skip_ray
+from ..conftest import (
+    llm_models_root,
+    parametrize_with_ids,
+    skip_no_sm100f,
+    skip_pre_blackwell,
+    skip_ray,
+)
 from .accuracy_core import (
     GSM8K,
     ForceTokenLogitsProcessor,
@@ -445,8 +451,20 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(8)
-    @parametrize_with_ids("tp_size,ep_size", [(8, 8)])
-    def test_mtp_index_share(self, tp_size, ep_size):
+    @pytest.mark.parametrize(
+        "tp_size,ep_size,attn_metadata",
+        [
+            pytest.param(8, 8, None, id="tp_size=8-ep_size=8"),
+            pytest.param(
+                8,
+                8,
+                ("v2", 8),
+                id="tp_size=8-ep_size=8-metadata_v2",
+                marks=[skip_no_sm100f, pytest.mark.private_mpi_session],
+            ),
+        ],
+    )
+    def test_mtp_index_share(self, tp_size: int, ep_size: int, metadata_config: dict) -> None:
         # Like test_tep but max_draft_len=3, exercising DSA indexer Top-K reuse
         # across MTP draft steps (index_share_for_mtp_iteration=true from the checkpoint).
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.7)
@@ -468,6 +486,7 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
             max_seq_len=8192,
             max_stats_len=-1,
             enable_iter_perf_stats=True,
+            **metadata_config,
             **pytorch_config,
         ) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4

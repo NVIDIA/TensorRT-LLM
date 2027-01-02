@@ -34,8 +34,8 @@ class LinearDraftLengthsMetadata(DraftMetadata):
     Step 0 runs the target step's rows. Each later step runs one token per
     sequence, every row as a generation row, over a KV cache rewound to the
     accepted tokens. Before each step this metadata writes those rows and
-    lengths into the draft core on the device only, so the loop
-    can run inside a captured CUDA graph.
+    lengths into the draft core. The host bounds include all draft tokens.
+    The device lengths account for acceptance during CUDA graph replay.
     """
 
     requires = (TrtllmCoreMetadata,)
@@ -85,6 +85,11 @@ class LinearDraftLengthsMetadata(DraftMetadata):
             num_contexts = 0
             draft._set_rows(self._one_token_per_seq[:num_seqs], num_contexts)
             draft.seq_lens_cuda.fill_(1)
+        # Sparse dispatch and attention kernels use the host lengths as upper bounds.
+        # A request can accept all verified tokens and grow by one per draft step.
+        core = self.get_metadata(TrtllmCoreMetadata)
+        torch.add(core.kv_lens_runtime, step, out=draft.kv_lens_runtime)
+        draft.kv_lens_runtime.clamp_max_(draft.max_seq_len)
         draft.invalidate_step_caches()
         # Recomputed from the staged lengths at every step, so nothing accumulates.
         kv_lens_cuda = draft._restore_device_kv_lens(num_seqs)

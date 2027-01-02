@@ -39,7 +39,7 @@ from .sparse import SparseMetadata
 
 if TYPE_CHECKING:
     from ..backends.sparse.dsa.indexer import IndexerPrefillChunkMetadata
-    from .batch_inputs import MetadataConfig
+    from .batch_inputs import BatchInputs, MetadataConfig
 
 # Indexer MQA logits are always fp32. The dtype is part of the CuTe DSL top-k
 # compile key, so warmup must use the runtime dtype.
@@ -54,18 +54,18 @@ def _fused_dsa_metadata_enabled() -> bool:
 
 
 class DSAMetadata(Metadata):
-    """The indexer's buffers and state of DeepSeek-V4's sparse attention.
+    """Indexer buffers and state for DSA and DeepSeek-V4.
 
     It holds what the indexer and the top-k index conversion read: the indexer
     K-cache tables and slot mappings, the MQA-logits schedules, the per-token
-    request map and the cached pool view. It has no ``prepare`` of its own:
-    ``DeepseekV4Metadata`` prepares it as part of its step.
+    request map and the cached pool view. Each backend prepares its own page tables.
     """
 
     requires = (TrtllmCoreMetadata, MlaContextMetadata, SparseMetadata)
 
-    # Ragged verification, mixed-precision KV, sparse KV offload and MTP index
-    # sharing are not carried.
+    _supports_mtp_index_share = False
+
+    # Ragged verification, mixed-precision KV and sparse KV offload are not carried.
     is_ragged_verify = False
     ragged_verify_lens = None
     has_mixed_precision_high_rows = False
@@ -92,7 +92,7 @@ class DSAMetadata(Metadata):
             raise ValueError("DSA sparse attention metadata params are not set")
         if params.enable_kv_cache_offload:
             raise UnsupportedMetadataConfiguration("sparse KV cache offload")
-        if params.mtp_index_share:
+        if params.mtp_index_share and not self._supports_mtp_index_share:
             raise UnsupportedMetadataConfiguration("MTP index sharing")
         manager = config.kv_cache_manager
         self._core = self.get_metadata(TrtllmCoreMetadata)
@@ -236,7 +236,7 @@ class DSAMetadata(Metadata):
             self.indexer_k_cache_block_offsets
         )
         # Local top-k reused by the layers that share an indexer.
-        if params.has_shared_indexer_layers:
+        if params.has_shared_indexer_layers or params.mtp_index_share:
             self.shared_topk_indices = self.get_buffer(
                 (max_tokens, self.num_sparse_topk), torch.int32, "shared_topk_indices"
             )
@@ -400,7 +400,9 @@ class DSAMetadata(Metadata):
         )
         self.num_ctx_kv_tokens = indexer_params.new_kv_tokens[:num_contexts].sum().item()
         self.prepare_for_skip_indexer(indexer_params.kv_lens)
-        Indexer.prepare_for_update_k_cache(core, indexer_params)
+        # Uncompressed layers derive slot mappings from corrected device lengths.
+        if compress_ratio > 1:
+            Indexer.prepare_for_update_k_cache(core, indexer_params)
         if num_contexts > 0:
             host_cu_seqlen_ks, host_cu_seqlen_ke = compute_cu_seqlen_kv_bounds_with_cache(
                 core.seq_lens[:num_contexts],
@@ -479,7 +481,7 @@ class DSAMetadata(Metadata):
 
     # Device derivation.
 
-    def derive_from_lengths(self) -> None:
+    def derive_from_lengths(self, *, reuse_topk: bool = False) -> None:
         """Derive, on the device, what the indexer and the index conversion read
         from the core's current lengths."""
         from ..backends.sparse.dsa.indexer import _compute_slot_mappings
@@ -557,10 +559,13 @@ class DSAMetadata(Metadata):
                     out=self.gen_cached_token_indptr[1 : num_generations + 1],
                 )
 
-        if num_generations > 0 and self.has_indexer:
-            self._rebuild_indexer_schedule()
+        # A draft step that reuses top-k still writes index keys at the new positions.
+        self.indexer_schedule_stale = reuse_topk
         if self.has_indexer:
-            self._compute_kv_lens_row_reorder()
+            if not reuse_topk:
+                if num_generations > 0:
+                    self._rebuild_indexer_schedule()
+                self._compute_kv_lens_row_reorder()
             self.prepare_dense_topk_indices(core.kv_lens_cuda, device=True)
 
     def _run_fused_decode_metadata(self) -> None:
@@ -740,8 +745,10 @@ class DSAMetadata(Metadata):
         self._skipped_topk_groups = {}
         self.nvfp4_mla_context_fp8_scratch = None
 
-    def _ensure_pool_view_cached(self) -> None:
+    def _ensure_pool_view_cached(self, local_layer_idx: int | None = None) -> None:
         """Cache the pool view and the per-phase table slices for this step."""
+        # All layers share one primary pool in a uniform DSA cache.
+        del local_layer_idx
         core = self._core
         manager = core.kv_cache_manager
         if self._pool_cache_valid and self._cached_kv_mgr_id == id(manager):
@@ -950,3 +957,60 @@ class DSAMetadata(Metadata):
                 "self-sampling GVR warmup ran out of memory; varlen engines "
                 "will JIT-compile lazily on first touch instead."
             )
+
+
+class DSAMlaMetadata(DSAMetadata):
+    """Map uncompressed DSA index keys and MLA latents to their physical pages."""
+
+    _supports_mtp_index_share = True
+
+    def prepare(self, inputs: BatchInputs) -> None:
+        if not inputs.stage_host:
+            self.derive_from_lengths()
+            return
+
+        core = self._core
+        manager = core.kv_cache_manager
+        rows = core.num_seqs
+        self.num_ctx_mla_kv_tokens = int(core.host_total_kv_lens[0])
+        self.max_gen_seq_len = (
+            int(core.seq_lens[core.num_contexts :].max()) if core.num_generations else 0
+        )
+        pages = manager.get_pool_block_indices(
+            rows,
+            request_ids=core.request_ids,
+            num_contexts=core.num_contexts,
+            beam_width=core.beam_width,
+        )
+        # The indexer addresses scaled INDEX_KEY pages. Padded rows must map to page zero.
+        offsets = self.host_indexer_k_cache_block_offsets[:rows]
+        page_count = pages.shape[1]
+        torch.mul(pages, manager.indexer_k_cache_page_scale, out=offsets[:, :page_count])
+        offsets[:, page_count:].zero_()
+        offsets.clamp_(min=0)
+        device_copy.copy(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            self.indexer_k_cache_block_offsets[:rows],
+            offsets,
+            snapshot=device_copy.snapshot_host,
+        )
+
+        # Top-k conversion uses physical page IDs and ignores unallocated columns.
+        width = manager.tokens_per_block
+        counts = (core.kv_lens[:rows] + width - 1) // width
+        columns = int(counts.max())
+        table = pages[:, :columns].masked_fill(torch.arange(columns) >= counts[:, None], -1)
+        device_copy.copy(
+            CopySite.DSA_BLOCK_TABLE, self.block_table[:rows, :columns], maybe_pin_memory(table)
+        )
+        self.prepare_dsl_split(core.kv_lens_runtime)
+        if core.num_contexts:
+            # Cached context gathers read the indexer table during host preparation.
+            if self.enable_context_mla_with_cached_kv and device_copy.merges_now(
+                CopySite.DSA_INDEXER_BLOCK_OFFSETS
+            ):
+                device_copy.barrier()
+            self.prepare_indexer_host()
+        else:
+            self.num_ctx_kv_tokens = 0
+            self.prepare_for_skip_indexer(core.kv_lens_runtime)

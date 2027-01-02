@@ -4504,8 +4504,18 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
 
     @skip_pre_hopper
     @pytest.mark.skip_less_device_memory(80000)
-    def test_fp8_mtp3(self):
+    def test_fp8_mtp3(self) -> None:
         """FP8 with MTP3, chunked prefill, prefix caching, guided decoding, and AL gate."""
+        self._run_fp8_mtp3()
+
+    @skip_no_sm100f
+    @pytest.mark.skip_less_device_memory(80000)
+    @pytest.mark.private_mpi_session
+    @pytest.mark.parametrize("attn_metadata", [("v2", 1)], ids=["metadata_v2"])
+    def test_fp8_mtp3_qsa(self, metadata_config: dict) -> None:
+        self._run_fp8_mtp3(max_seq_len=8192, **metadata_config)
+
+    def _run_fp8_mtp3(self, **llm_kwargs) -> None:
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5,
                                         enable_block_reuse=True)
         kv_cache_config.mamba_state_config.periodic_snapshot_interval = 256
@@ -4521,7 +4531,8 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
                  speculative_config=MTPDecodingConfig(max_draft_len=3),
                  guided_decoding_backend="xgrammar",
                  max_stats_len=-1,
-                 enable_iter_perf_stats=True) as llm:
+                 enable_iter_perf_stats=True,
+                 **llm_kwargs) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm,

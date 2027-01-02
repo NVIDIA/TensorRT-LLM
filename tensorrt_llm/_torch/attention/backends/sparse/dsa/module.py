@@ -14,6 +14,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     AttentionMetadata,
 )
+from tensorrt_llm._torch.attention.metadata.base import Metadata
+from tensorrt_llm._torch.attention.metadata.dsa import DSAMlaMetadata
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, nvtx_range, nvtx_range_debug
@@ -460,7 +462,7 @@ def forward_sparse_mla_kvcache_bf16(
     self,
     q: torch.Tensor,
     latent_cache: torch.Tensor,
-    attn_metadata: DSAtrtllmAttentionMetadata,
+    attn_metadata: AttentionMetadata,
     output: torch.Tensor,
     indexer_intermediates: Optional[List[torch.Tensor]],
     is_generation: bool = False,
@@ -473,8 +475,13 @@ def forward_sparse_mla_kvcache_bf16(
     2. Load full kv cache from paged memory (with k rope applied)
     3. Call FlashMLA sparse attention kernel for sparse prefill/decode
     """
-    assert isinstance(attn_metadata, DSAtrtllmAttentionMetadata), (
-        "DSA requires DSAtrtllmAttentionMetadata"
+    dsa_metadata = (
+        attn_metadata.get_metadata(DSAMlaMetadata)
+        if isinstance(attn_metadata, Metadata)
+        else attn_metadata
+    )
+    assert isinstance(dsa_metadata, (DSAtrtllmAttentionMetadata, DSAMlaMetadata)), (
+        "DSA requires sparse MLA metadata"
     )
     attention_input_type = (
         AttentionInputType.generation_only if is_generation else AttentionInputType.context_only
@@ -482,7 +489,7 @@ def forward_sparse_mla_kvcache_bf16(
     topk_indices_pool, _ = self.mqa.sparse_attn_predict(
         q,
         None,
-        attn_metadata,
+        dsa_metadata,
         AttentionForwardArgs(
             attention_input_type=attention_input_type,
             sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=indexer_intermediates),
@@ -491,16 +498,16 @@ def forward_sparse_mla_kvcache_bf16(
     assert topk_indices_pool is not None
     get_local_layer = getattr(self.mqa, "get_local_layer_idx", None)
     if callable(get_local_layer):
-        local_layer_idx = get_local_layer(attn_metadata)
+        local_layer_idx = get_local_layer(dsa_metadata)
     else:
-        layer_offsets = getattr(attn_metadata.kv_cache_manager, "layer_offsets", None)
+        layer_offsets = getattr(dsa_metadata.kv_cache_manager, "layer_offsets", None)
         local_layer_idx = (
             layer_offsets[self.layer_idx]
             if layer_offsets is not None and self.layer_idx in layer_offsets
             else None
         )
-    attn_metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
-    kv_cache_pool = attn_metadata._cached_pool_view
+    dsa_metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
+    kv_cache_pool = dsa_metadata._cached_pool_view
     assert kv_cache_pool is not None
 
     # Append current tokens to paged cache and apply RoPE to q
@@ -508,7 +515,7 @@ def forward_sparse_mla_kvcache_bf16(
     trtllm_attention = self.mqa
     with nvtx_range_debug(f"mla_rope_append_paged_kv_assign_q_is_generation={is_generation}"):
         trtllm_attention.mla_rope_append_paged_kv_assign_q(
-            q, latent_cache, attn_metadata, is_generation=is_generation
+            q, latent_cache, dsa_metadata, is_generation=is_generation
         )
 
     num_tokens = q.shape[0]

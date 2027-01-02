@@ -515,11 +515,14 @@ class per feature and returns `TrtllmCoreMetadata` to the decoder.
   They call the `begin_*` hooks in dependency order and the `end_*` hooks
   in reverse order.
 
-The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
-MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
-DFlash, DSpark and suffix automata. The builder raises
+The builder supports dense TRTLLM attention, MLA, DSA, QSA, DeepSeek-V4,
+CSA2 and MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
+DFlash, DSpark and suffix automata. DSA and QSA support linear MTP-Eagle.
+They derive sparse mappings from the draft lengths at each step.
+Only the draft metadata holds the accepted counts and reuses indexer selections.
+The builder raises
 `UnsupportedMetadataConfiguration` for unsupported combinations, including
-CSA2 with MTP-Eagle, tree drafting, ragged verification, beam search and Helix.
+MTP-Eagle with CSA2, tree drafting, ragged verification, beam search and Helix.
 Multi-query speculative attention requires an SM100-family GPU.
 
 ### 3.2 KV-cache and decode-time semantics

@@ -193,10 +193,15 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.attention.backends.fp4_mla import has_fp4_mla_cache_layout
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import (
+        DSATrtllmAttention,
+        DSAVanillaAttention,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
         MiniMaxM3MsaSparseAttention,
         MiniMaxM3SparseRuntimeBackend,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import QSATrtllmAttention
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.attention.metadata.base import (
         UnsupportedMetadataConfiguration,
@@ -237,12 +242,16 @@ def build_attention_metadata_v2(
     from tensorrt_llm._utils import is_sm_100f
 
     is_deepseek_v4 = issubclass(attention_backend, DeepseekV4TrtllmAttention)
+    is_dsa = issubclass(attention_backend, (DSATrtllmAttention, DSAVanillaAttention))
+    is_qsa = issubclass(attention_backend, QSATrtllmAttention)
     is_csa2 = issubclass(attention_backend, CSA2TrtllmAttention)
     is_minimax_m3_triton = issubclass(attention_backend, MiniMaxM3SparseRuntimeBackend)
     is_minimax_m3_msa = issubclass(attention_backend, MiniMaxM3MsaSparseAttention)
     # Backends with their own metadata can require state that v2 does not provide.
     if (
         not is_deepseek_v4
+        and not is_dsa
+        and not is_qsa
         and not is_csa2
         and not is_minimax_m3_triton
         and not is_minimax_m3_msa
@@ -250,7 +259,7 @@ def build_attention_metadata_v2(
     ):
         raise UnsupportedMetadataConfiguration(
             f"the attention backend {attention_backend.__name__} (only TrtllmAttention, "
-            "DeepSeek-V4, CSA2 and MiniMax-M3 are covered)"
+            "DSA, QSA, DeepSeek-V4, CSA2 and MiniMax-M3 are covered)"
         )
     modeling_v2_target = getattr(model_config, "modeling_v2_target", None)
     if modeling_v2_target is not None:
@@ -308,6 +317,14 @@ def build_attention_metadata_v2(
     # The metadata of a sparse algorithm requires the dense one.
     if is_deepseek_v4:
         metadata_types.append(DeepseekV4Metadata)
+    elif is_dsa:
+        from tensorrt_llm._torch.attention.metadata.dsa import DSAMlaMetadata
+
+        metadata_types.append(DSAMlaMetadata)
+    elif is_qsa:
+        from tensorrt_llm._torch.attention.metadata.qsa import QSAMetadata
+
+        metadata_types.append(QSAMetadata)
     elif is_csa2:
         metadata_types.append(CSA2Metadata)
     elif is_minimax_m3_triton:
@@ -341,6 +358,14 @@ def build_attention_metadata_v2(
             metadata_types.append(LinearDraftLengthsMetadata)
             if is_deepseek_v4:
                 metadata_types.append(DeepseekV4DraftMetadata)
+            elif is_dsa:
+                from tensorrt_llm._torch.attention.metadata.draft.dsa import DSADraftMetadata
+
+                metadata_types.append(DSADraftMetadata)
+            elif is_qsa:
+                from tensorrt_llm._torch.attention.metadata.draft.qsa import QSADraftMetadata
+
+                metadata_types.append(QSADraftMetadata)
         elif spec_dec_mode.is_eagle3_one_model():
             # The Eagle3 drafter is a dense model of its own.
             metadata_types.append(

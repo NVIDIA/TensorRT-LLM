@@ -27,6 +27,7 @@ from .params import QSASparseParams
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.attention import Attention
+    from tensorrt_llm._torch.attention.metadata.qsa import QSAMetadata
 
     from .metadata import QSAAttentionMetadata
 
@@ -80,7 +81,7 @@ def _position_coordinates(position_ids: torch.Tensor, num_tokens: int) -> torch.
 
 
 def _logical_to_pages(
-    metadata: "QSAAttentionMetadata",
+    metadata: "QSAAttentionMetadata | QSAMetadata",
     request_indices: torch.Tensor,
     logical_positions: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -337,7 +338,7 @@ class QSAIndexer(nn.Module):
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
         layer_idx: int,
-        metadata: "QSAAttentionMetadata",
+        metadata: "QSAAttentionMetadata | QSAMetadata",
     ) -> torch.Tensor:
         """Project the index Q/K and update its paged side cache.
 
@@ -422,7 +423,7 @@ class QSAIndexer(nn.Module):
         layer_idx: int,
         token_k: torch.Tensor,
         position_coordinates: torch.Tensor,
-        metadata: "QSAAttentionMetadata",
+        metadata: "QSAAttentionMetadata | QSAMetadata",
     ) -> None:
         """Store raw index keys and replace completed group anchors.
 
@@ -568,7 +569,7 @@ class QSAIndexer(nn.Module):
         within: torch.Tensor,
         index_cache: torch.Tensor,
         position_cache: torch.Tensor,
-        metadata: "QSAAttentionMetadata",
+        metadata: "QSAAttentionMetadata | QSAMetadata",
     ) -> None:
         """Snapshot QSA side-cache entries that target verification may reject.
 

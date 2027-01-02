@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from tensorrt_llm._torch.attention.metadata.base import Metadata
+from tensorrt_llm._torch.attention.metadata.qsa import QSAMetadata
 from tensorrt_llm._torch.modules.top_k import TopK
 from tensorrt_llm.logger import logger
 
 from ...fmha.combined import generation_rows_uniform
-from ...interface import AttentionMask, PredefinedAttentionMask
+from ...interface import AttentionMask, AttentionMetadata, PredefinedAttentionMask
 from ..hooks import AttentionSparseHooks, register_attention_sparse_hooks
 from .constants import (
     QSA_KEY_ROLE_INDEX,
@@ -160,7 +162,7 @@ def qsa_sparse_gqa(
     selected_tokens: torch.Tensor,
     request_idx: int | None = None,
     request_indices: torch.Tensor | None = None,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | QSAMetadata,
     softmax_scale: float,
     query_positions: torch.Tensor | None = None,
     compress_ratio: int | None = None,
@@ -223,7 +225,7 @@ def qsa_sparse_gqa_reference(
     v_cache: torch.Tensor,
     selected_tokens: torch.Tensor,
     request_indices: torch.Tensor,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | QSAMetadata,
     softmax_scale: float,
 ) -> torch.Tensor:
     """Torch reference sparse GQA over V2 paged K/V."""
@@ -261,7 +263,7 @@ def qsa_sparse_gqa_reference(
 
 
 def _capture_mtp_shared_topk(
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | QSAMetadata,
     slot: int,
     indices: torch.Tensor,
     visible_blocks: torch.Tensor,
@@ -367,7 +369,7 @@ def select_qsa_paged_tokens(
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
     request_indices: torch.Tensor,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | QSAMetadata,
     params: QSASparseParams,
     *,
     top_k: TopK | None = None,
@@ -518,7 +520,7 @@ class QSASparseHooks(AttentionSparseHooks):
         q: torch.Tensor,
         k: Optional[torch.Tensor],
         v: Optional[torch.Tensor],
-        attn_metadata: QSAAttentionMetadata,
+        attn_metadata: AttentionMetadata,
         attention_mask: AttentionMask,
         attention_window_size: Optional[int],
         attention_mask_data: Optional[torch.Tensor],
@@ -550,7 +552,12 @@ class QSASparseHooks(AttentionSparseHooks):
         # The model's QKNormRoPEAttention preprocesses q/k before this hook;
         # mrope_config is therefore backend state, not work for the QSA kernel.
         del mrope_config
-        if not isinstance(attn_metadata, QSAAttentionMetadata):
+        qsa_metadata = (
+            attn_metadata.get_metadata(QSAMetadata)
+            if isinstance(attn_metadata, Metadata)
+            else attn_metadata
+        )
+        if not isinstance(qsa_metadata, (QSAAttentionMetadata, QSAMetadata)):
             raise TypeError("QSA sparse attention received incompatible metadata")
         num_tokens = attn_metadata.num_tokens
         if num_tokens == 0:
@@ -592,7 +599,7 @@ class QSASparseHooks(AttentionSparseHooks):
             hidden_states,
             position_ids,
             attention.layer_idx,
-            attn_metadata,
+            qsa_metadata,
         )
 
         params = attention.sparse_params
@@ -623,8 +630,8 @@ class QSASparseHooks(AttentionSparseHooks):
             raise RuntimeError("QSA sparse attention requires adjacent paged HND K/V buffers")
         k_cache = kv_pool[:, QSA_KEY_ROLE_INDEX]
         v_cache = kv_pool[:, QSA_VALUE_ROLE_INDEX]
-        req_idx = attn_metadata.qsa_req_idx_per_token[:num_tokens]
-        logical = attn_metadata.qsa_logical_positions[:num_tokens]
+        req_idx = qsa_metadata.qsa_req_idx_per_token[:num_tokens]
+        logical = qsa_metadata.qsa_logical_positions[:num_tokens]
         tokens_per_block = attn_metadata.kv_cache_manager.tokens_per_block
         # Mask invalid rows inside the store kernel to avoid synchronizing
         # when compacting the valid rows in a prefill or mixed batch.
@@ -634,7 +641,7 @@ class QSASparseHooks(AttentionSparseHooks):
             and k_cache.is_cuda
             and v_cache.is_cuda
             and k_cache.shape[0] > 0
-            and attn_metadata.qsa_block_table.numel() > 0
+            and qsa_metadata.qsa_block_table.numel() > 0
         )
         if fused_kv_store:
             from .kernels import triton_qsa_paged_kv_store
@@ -650,7 +657,7 @@ class QSASparseHooks(AttentionSparseHooks):
                 v_cache=v_cache,
                 request_indices=req_idx,
                 logical_positions=logical,
-                block_table=attn_metadata.qsa_block_table,
+                block_table=qsa_metadata.qsa_block_table,
                 tokens_per_block=tokens_per_block,
             )
         else:
@@ -661,7 +668,7 @@ class QSASparseHooks(AttentionSparseHooks):
                 v_cache,
                 req_idx,
                 logical,
-                attn_metadata.qsa_block_table,
+                qsa_metadata.qsa_block_table,
                 tokens_per_block,
             )
 
@@ -692,7 +699,7 @@ class QSASparseHooks(AttentionSparseHooks):
             )
             prims_core = (
                 prims_ts_sparse_gqa,
-                attn_metadata.qsa_block_table.shape[1] * tokens_per_block,
+                qsa_metadata.qsa_block_table.shape[1] * tokens_per_block,
             )
 
         if is_decode:
@@ -708,9 +715,9 @@ class QSASparseHooks(AttentionSparseHooks):
             # KV-length mirror: speculative decoding advances the authoritative
             # lengths on device and the host mirror is not updated between its
             # sub-steps.
-            sequence_lengths = attn_metadata.qsa_sequence_lengths[:num_tokens]
+            sequence_lengths = qsa_metadata.qsa_sequence_lengths[:num_tokens]
             mtp_share_slot = None
-            if params.mtp_index_share and attn_metadata.qsa_in_mtp_draft_loop:
+            if params.mtp_index_share and qsa_metadata.qsa_in_mtp_draft_loop:
                 mtp_share_slot = attn_metadata.kv_cache_manager.qsa_shared_topk_slots[
                     attention.layer_idx
                 ]
@@ -720,12 +727,12 @@ class QSASparseHooks(AttentionSparseHooks):
                 logical,
                 sequence_lengths,
                 req_idx,
-                attn_metadata,
+                qsa_metadata,
                 params,
                 top_k=attention.indexer.top_k,
-                top_k_output=attn_metadata.qsa_topk_indices,
-                top_k_row_starts=attn_metadata.qsa_topk_row_starts,
-                visible_blocks=attn_metadata.qsa_visible_blocks[:num_tokens],
+                top_k_output=qsa_metadata.qsa_topk_indices,
+                top_k_row_starts=qsa_metadata.qsa_topk_row_starts,
+                visible_blocks=qsa_metadata.qsa_visible_blocks[:num_tokens],
                 mtp_share_slot=mtp_share_slot,
                 expand_blocks=not use_prims_ts,
             )
@@ -739,7 +746,7 @@ class QSASparseHooks(AttentionSparseHooks):
                         q,
                         k_cache,
                         v_cache,
-                        attn_metadata.qsa_block_table[:num_seqs],
+                        qsa_metadata.qsa_block_table[:num_seqs],
                         selected,
                         page_size=tokens_per_block,
                         max_seq_len_kv=max_seq_len_kv,
@@ -757,7 +764,7 @@ class QSASparseHooks(AttentionSparseHooks):
                         q,
                         k_cache,
                         v_cache,
-                        attn_metadata.qsa_block_table,
+                        qsa_metadata.qsa_block_table,
                         selected,
                         req_idx,
                         logical,
@@ -788,7 +795,7 @@ class QSASparseHooks(AttentionSparseHooks):
                     v_cache=v_cache,
                     selected_tokens=selected,
                     request_indices=req_idx,
-                    metadata=attn_metadata,
+                    metadata=qsa_metadata,
                     softmax_scale=softmax_scale,
                     output_gate=output_gate if fuse_output_gate else None,
                 )
@@ -800,9 +807,9 @@ class QSASparseHooks(AttentionSparseHooks):
         index_cache = attn_metadata.kv_cache_manager.get_index_k_buffer(attention.layer_idx)
         if index_cache is None:
             raise RuntimeError(f"QSA index cache is unavailable for layer {attention.layer_idx}")
-        sequence_lengths = attn_metadata.qsa_sequence_lengths[:num_tokens]
+        sequence_lengths = qsa_metadata.qsa_sequence_lengths[:num_tokens]
         score_columns = (
-            attn_metadata.qsa_block_table.shape[1] * tokens_per_block // params.compress_ratio
+            qsa_metadata.qsa_block_table.shape[1] * tokens_per_block // params.compress_ratio
         )
         chunk_size = _query_chunk_size(num_tokens, score_columns)
         if use_prims_ts:
@@ -819,12 +826,12 @@ class QSASparseHooks(AttentionSparseHooks):
                 logical[packed_slice],
                 sequence_lengths[packed_slice],
                 req_idx[packed_slice],
-                attn_metadata,
+                qsa_metadata,
                 params,
                 top_k=attention.indexer.top_k,
-                top_k_output=attn_metadata.qsa_topk_indices[packed_slice],
-                top_k_row_starts=attn_metadata.qsa_topk_row_starts[packed_slice],
-                visible_blocks=attn_metadata.qsa_visible_blocks[packed_slice],
+                top_k_output=qsa_metadata.qsa_topk_indices[packed_slice],
+                top_k_row_starts=qsa_metadata.qsa_topk_row_starts[packed_slice],
+                visible_blocks=qsa_metadata.qsa_visible_blocks[packed_slice],
                 context_rows=True,
                 expand_blocks=not use_prims_ts,
             )
@@ -853,7 +860,7 @@ class QSASparseHooks(AttentionSparseHooks):
                     q[start:end],
                     k_cache,
                     v_cache,
-                    attn_metadata.qsa_block_table,
+                    qsa_metadata.qsa_block_table,
                     selected,
                     req_idx[start:end],
                     logical[start:end],
@@ -873,7 +880,7 @@ class QSASparseHooks(AttentionSparseHooks):
                     v_cache=v_cache,
                     selected_tokens=selected,
                     request_indices=req_idx[start:end],
-                    metadata=attn_metadata,
+                    metadata=qsa_metadata,
                     softmax_scale=softmax_scale,
                     query_positions=logical[start:end],
                     compress_ratio=params.compress_ratio,
