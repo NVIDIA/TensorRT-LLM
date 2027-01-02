@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -4711,6 +4711,16 @@ class TestConversationAwareHybridPrefixRouting:
         routed_fb, _ = router_fb.route_requests(states_fb, [req2], max_num_active_requests=4)
         assert [r.id for r in routed_fb[3]] == [2]
         assert routed_fb[0] == [] and routed_fb[1] == [] and routed_fb[2] == []
+
+        # With no prefix hit, tracking tokens must not raise the round-robin soft cap.
+        router_rr, _, _ = self._make_hybrid_router(tp_size=3, fair_share_multiplier=1.0)
+        req3 = self._make_prompt_item(3, "round-robin", [1, 2, 3])
+        router_rr._route_avoid = {3: frozenset({0})}
+        router_rr._round_robin_cursor = 2
+        router_rr.gather_prefix_matches([req3])
+        states_rr = [RankState(0, 2), RankState(1, 3), RankState(2, 3)]
+        routed_rr, _ = router_rr.route_requests(states_rr, [req3], max_num_active_requests=4)
+        assert [r.id for r in routed_rr[1]] == [3]
 
     def test_gather_prefix_matches_propagates_local_probe_result(self) -> None:
         """A nonzero local probe flows intact through tp_allgather into placement."""

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1960,10 +1960,13 @@ class ConversationAwareADPRouter(ADPRouter):
             )
         tp_size = len(all_rank_states)
         num_active = [0] * tp_size
+        capacity = 0
         for state in all_rank_states:
             num_active[state.rank] = state.num_active_requests
+            capacity += max(0, max_num_active_requests - state.num_active_requests)
         ages = self._home_wait_age
-        budget = max_new_requests
+        limit = max_new_requests
+        admitted = 0
         chosen_idx: List[int] = []
         placement: Dict[int, int] = {}
         # Admission group of the request last examined, and the home ranks of the requests held in it.
@@ -1989,14 +1992,18 @@ class ConversationAwareADPRouter(ADPRouter):
                     group = groups[idx]
                     if held_homes:
                         for rank in held_homes:
+                            capacity -= max(0, max_num_active_requests - num_active[rank])
                             num_active[rank] = max(num_active[rank], max_num_active_requests)
+                        # A held home reduces physical capacity. The caller's limit
+                        # may already be smaller, and unplanned requests also use slots.
+                        limit = min(max_new_requests, capacity)
                         blocked |= held_homes
                         held_homes.clear()
                         if all(n >= max_num_active_requests for n in num_active):
                             stopped = True
                             break
                 need = 1 + (len(item.child_req_ids) if item.child_req_ids else 0)
-                if need > budget or passed >= self.HOME_WAIT_MAX_PASSED:
+                if admitted + need > limit or passed >= self.HOME_WAIT_MAX_PASSED:
                     stopped = True
                     break
                 conv_id = self._conversation_id(item)
@@ -2005,13 +2012,13 @@ class ConversationAwareADPRouter(ADPRouter):
                     # Not bound: admitted as without home-wait (an explicit strict rank needs room; without it, set
                     # aside as by the base pop).
                     if can_process_attention_dp_request(item, num_active, max_num_active_requests):
-                        budget -= need
+                        admitted += need
                         chosen_idx.append(idx)
                         if blocked:
                             avoid[item.id] = frozenset(blocked)
                 elif num_active[home] + need <= max_num_active_requests:
                     num_active[home] += need
-                    budget -= need
+                    admitted += need
                     placement[item.id] = home
                     chosen_idx.append(idx)
                 else:
@@ -2024,7 +2031,7 @@ class ConversationAwareADPRouter(ADPRouter):
                     if need > max_num_active_requests or (
                         other_room and ages.get(item.id, 0) >= self._home_wait_rounds
                     ):
-                        budget -= need
+                        admitted += need
                         chosen_idx.append(idx)
                         if blocked:
                             avoid[item.id] = frozenset(blocked)
@@ -2034,7 +2041,7 @@ class ConversationAwareADPRouter(ADPRouter):
                         held_homes.add(home)
                         passed += 1
                 idx += 1
-            if stopped or len(window) < size or budget <= 0:
+            if stopped or len(window) < size or admitted >= limit:
                 break
             if all(n >= max_num_active_requests for n in num_active):
                 break
@@ -2180,10 +2187,8 @@ class ConversationAwareADPRouter(ADPRouter):
 
         # Only allgathered state and broadcast requests enter the estimate;
         # local KV statistics would make ranks disagree on placement.
-        tracks_token_load = (
-            self._new_conv_placement in ("least_tokens", "least_prefill")
-            or self._kv_cache_manager is not None
-        )
+        token_placement = self._new_conv_placement in ("least_tokens", "least_prefill")
+        tracks_token_load = token_placement or self._kv_cache_manager is not None
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
@@ -2260,12 +2265,16 @@ class ConversationAwareADPRouter(ADPRouter):
                 # conversation_id -> spread under the soft cap using the
                 # configured count- or token-based placement strategy.
                 counts = all_ranks_num_active_requests
+                soft_cap = expected_num_active_requests
                 if avoid:
                     counts = [
                         max(n, max_num_active_requests) if r in avoid else n
                         for r, n in enumerate(counts)
                     ]
-                rank = self._pick_rank(counts, token_load, expected_num_active_requests)
+                    # Try ranks with free slots before token placement falls back to all ranks.
+                    if token_placement and min(counts) >= soft_cap:
+                        soft_cap = max_num_active_requests
+                rank = self._pick_rank(counts, token_load, soft_cap)
             if conv_id is not None and conv_id not in self._conv_to_rank:
                 # Bind this new conversation to its first-turn rank.
                 self._record_target_rank(conv_id, rank)
