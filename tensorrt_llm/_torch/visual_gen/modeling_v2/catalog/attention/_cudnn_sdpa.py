@@ -188,7 +188,13 @@ class CudnnSdpaRunner:
             cudnn.set_stream(handle=handle, stream=torch.cuda.current_stream(device).cuda_stream)
             graph.execute(bindings, workspace, handle=handle)
 
-    def run_dense(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    def run_dense(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attention_sinks: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if (
             q.ndim != 4
             or q.shape != k.shape
@@ -198,11 +204,18 @@ class CudnnSdpaRunner:
             raise ValueError(
                 "cuDNN attention requires matching [batch, rows, configured heads, head_dim] tensors."
             )
+        if attention_sinks is not None:
+            if self.quant_dtype is not None:
+                raise ValueError("cuDNN attention sinks require unquantized Q/K/V.")
+            if _library_version() < 91300:
+                raise ValueError("cuDNN attention sinks require cuDNN 9.13 or newer.")
         q, k, v = q.to(self.dtype), k.to(self.dtype), v.to(self.dtype)
         if self.quant_dtype is None:
             buffers = {
                 name: x.contiguous().transpose(1, 2) for name, x in (("q", q), ("k", k), ("v", v))
             }
+            if attention_sinks is not None:
+                buffers["sink_token"] = attention_sinks.float().view(1, self.num_heads, 1, 1)
         else:
             if self.quant_dtype == "fp8":
                 q_data, dq = _quantize_fp8(q)

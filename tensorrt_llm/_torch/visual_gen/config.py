@@ -651,7 +651,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 args=args,
             )
 
-        Supports two checkpoint formats:
+        Supports three checkpoint formats:
         * **Diffusers directory layout** -- ``model_index.json`` or
           ``modular_model_index.json`` with component sub-directories each
           containing ``config.json``.
@@ -660,6 +660,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
           transformer section is extracted as ``pretrained_config`` and the
           full dict is stored in ``extra_attrs["monolithic_safetensors_config"]``
           for use by component configurators.
+        * **Native layout of a registered family** -- detected by the
+          ``native_config`` of its registry entry.
 
         Args:
             checkpoint_dir: Path to checkpoint
@@ -683,7 +685,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
-        from .pipeline_registry import PipelineComponent
+        from .pipeline_registry import PipelineComponent, detect_native_checkpoint
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -813,12 +815,15 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                             cleaned.append(entry)
                         qc["ignore"] = cleaned
                     pretrained_config.quantization_config = qc
+            elif (native := detect_native_checkpoint(str(checkpoint_path))) is not None:
+                component_config_dicts["transformer"] = native[1]
+                pretrained_config = SimpleNamespace(**native[1], _name_or_path=str(checkpoint_path))
             else:
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "
                     "Expected model_index.json or modular_model_index.json "
-                    "(Diffusers), or "
-                    "safetensors with embedded config metadata."
+                    "(Diffusers), safetensors with embedded config metadata, "
+                    "or the native layout of a registered family."
                 )
 
         user_quant = args.quant_config if args else None

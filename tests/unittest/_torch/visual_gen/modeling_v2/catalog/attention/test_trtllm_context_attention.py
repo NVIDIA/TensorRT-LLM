@@ -35,6 +35,8 @@ def test_trtllm_context_attention(cell, monkeypatch):
 
     q, k, v = tensor(heads), tensor(kv_heads), tensor(kv_heads)
     kwargs = dict(num_heads=heads)
+    if spec.get("sinks"):
+        kwargs["attention_sinks"] = torch.linspace(2, 10, heads, device="cuda")
     if spec.get("sage"):
         k += 32 * torch.randn(
             1, 1, kv_heads, dim, dtype=k.dtype, device=k.device, generator=generator
@@ -124,4 +126,33 @@ def test_invalid_qkv_rejected_before_launch(q_heads, kv_length, blocks, error):
     with pytest.raises(ValueError, match=error):
         trtllm_context_attention(
             q, kv, kv, workspace, counters, num_heads=2, sage_block_sizes=blocks
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("separate_kv", "sinks"),
+    [
+        pytest.param(True, torch.zeros(2), id="separate-kv"),
+        pytest.param(False, torch.zeros(2, dtype=torch.bfloat16), id="bf16-sinks"),
+        pytest.param(False, torch.zeros(1), id="wrong-count"),
+        pytest.param(False, torch.zeros(4)[::2], id="noncontiguous"),
+    ],
+)
+def test_invalid_sinks_rejected_before_launch(separate_kv, sinks):
+    kv = torch.empty((1, 4, 2, 128), dtype=torch.bfloat16)
+    q, blocks = (kv, (1, 16, 1)) if separate_kv else (kv.repeat(1, 1, 3, 1), (0, 0, 0))
+    kv = kv if separate_kv else None
+    workspace = TrtllmContextWorkspace(1, 4, q.device)
+    counters = torch.zeros(2, dtype=torch.uint32)
+    with pytest.raises(ValueError, match="Attention sinks require"):
+        trtllm_context_attention(
+            q,
+            kv,
+            kv,
+            workspace,
+            counters,
+            num_heads=2,
+            sage_block_sizes=blocks,
+            attention_sinks=sinks,
         )

@@ -96,8 +96,8 @@ def _parse_size(size_str: str) -> tuple[Optional[int], Optional[int]]:
 )
 @click.option(
     "--fps",
-    type=int,
-    default=16,
+    type=float,
+    default=16.0,
     help="Frames per second.",
 )
 @click.option(
@@ -181,7 +181,7 @@ def visual_gen_command(
     num_prompts: int,
     size: str,
     seconds: float,
-    fps: int,
+    fps: float,
     num_frames: Optional[int],
     num_inference_steps: Optional[int],
     guidance_scale: Optional[float],
@@ -233,7 +233,7 @@ def visual_gen_command(
         seconds = num_frames / fps
         logger.info(f"Computed seconds={seconds:.3f} from num_frames={num_frames} / fps={fps}")
 
-    gen_params_kwargs: dict = {"seed": seed, "frame_rate": float(fps)}
+    gen_params_kwargs: dict = {"seed": seed, "frame_rate": fps}
     if height is not None:
         gen_params_kwargs["height"] = height
     if width is not None:

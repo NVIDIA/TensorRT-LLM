@@ -16,6 +16,7 @@ import threading
 import wave
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, cast, get_args
@@ -550,6 +551,8 @@ class _PurePythonEncoder(_VideoEncoder):
     ) -> None:
         num_frames = len(jpeg_frames)
         usec_per_frame = int(1000000 / frame_rate)
+        # The stream header stores the rate as an integer ratio, for example 25/2.
+        rate = Fraction(float(frame_rate)).limit_denominator(1001)
 
         movi_data = b""
         frame_index: List[Tuple[int, int]] = []
@@ -596,8 +599,8 @@ class _PurePythonEncoder(_VideoEncoder):
             0,
             0,
             0,
-            1,
-            int(frame_rate),
+            rate.denominator,
+            rate.numerator,
             0,
             num_frames,
             max(len(f) for f in jpeg_frames),

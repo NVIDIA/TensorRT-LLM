@@ -44,6 +44,11 @@ _VISUAL_GEN_SERVICES = {
     "ulysses_ce_context.HeadChunkedUlysses",
     "ulysses_ce_context.log_ulysses_ce_fallback",
     "utils.Modality",
+    "utils.SequenceSharder",
+    "utils.classify_worker_error",
+    "utils.make_noise_generator",
+    "utils.postprocess_video_tensor",
+    "utils.synchronize_media_prepare_status",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",
@@ -53,6 +58,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_AVAILABLE",
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
+    f"{_TORCH}.distributed.all_to_all_4d",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
     f"{_TORCH}.utils.last_positive_power_of_2",
@@ -154,6 +160,11 @@ _CATALOG_PROVIDERS = {
         f"{_PRIMTS}.variants.sage.config.validate_int8_qk_device",
         f"{_TORCH}.attention.kernels.sage_quant.sage_quantize",
     },
+    "moe/cutlass_bf16_moe.py": {
+        f"{_TORCH}.custom_ops",
+        f"{_TORCH}.utils.ActivationType",
+    },
+    "residual/hyper_connection.py": {"tensorrt_llm.deep_gemm.tf32_hc_prenorm_gemm"},
 }
 
 
@@ -169,21 +180,26 @@ def _imports(path: Path) -> Iterator[tuple[int, str]]:
                 yield node.lineno, f"{module}.{alias.name}"
 
 
-def test_v2_model_and_catalog_import_boundaries() -> None:
+def import_violations(package: str, providers: dict[str, set[str]]) -> list[str]:
+    """List the imports of ``package`` that Modeling V2 does not allow."""
     violations = []
-    for package in (_H3, f"{_V2}.catalog"):
-        roots = (*_CATALOGS, _H3) if package == _H3 else _CATALOGS
-        root = _REPO.joinpath(*package.split("."))
-        assert root.is_dir(), f"Missing source package: {package}"
-        providers = _H3_PROVIDERS if package == _H3 else _CATALOG_PROVIDERS
-        for path in sorted(root.rglob("*.py")):
-            allowed = _SHARED_SERVICES.union(providers.get(path.relative_to(root).as_posix(), ()))
-            for lineno, name in _imports(path):
-                if not (name == "tensorrt_llm" or name.startswith("tensorrt_llm.")):
-                    continue
-                if name in allowed or any(
-                    name == root or name.startswith(root + ".") for root in roots
-                ):
-                    continue
-                violations.append(f"{path.relative_to(_REPO)}:{lineno} imports {name}")
+    roots = (*_CATALOGS, package)
+    root = _REPO.joinpath(*package.split("."))
+    assert root.is_dir(), f"Missing source package: {package}"
+    for path in sorted(root.rglob("*.py")):
+        allowed = _SHARED_SERVICES.union(providers.get(path.relative_to(root).as_posix(), ()))
+        for lineno, name in _imports(path):
+            if not (name == "tensorrt_llm" or name.startswith("tensorrt_llm.")):
+                continue
+            if name in allowed or any(
+                name == root or name.startswith(root + ".") for root in roots
+            ):
+                continue
+            violations.append(f"{path.relative_to(_REPO)}:{lineno} imports {name}")
+    return violations
+
+
+def test_v2_model_and_catalog_import_boundaries() -> None:
+    violations = import_violations(_H3, _H3_PROVIDERS)
+    violations += import_violations(f"{_V2}.catalog", _CATALOG_PROVIDERS)
     assert not violations, "\n".join(violations)

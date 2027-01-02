@@ -8,6 +8,7 @@ Exercises real PNG round-trips, ``video_to_bytes``, the path-based
 
 import hashlib
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -127,6 +128,15 @@ def test_video_to_bytes_returns_nonempty_avi():
     # Minimal RIFF/AVI header sanity check.
     assert data[:4] == b"RIFF"
     assert data[8:12] == b"AVI "
+
+
+@pytest.mark.parametrize("frame_rate, ratio", [(24.0, (1, 24)), (12.5, (2, 25))])
+def test_python_avi_keeps_a_fractional_frame_rate(tmp_path, frame_rate, ratio):
+    """The stream header holds the rate as dwScale and dwRate."""
+    target = tmp_path / "out.avi"
+    encoding._PurePythonEncoder().encode_video(_dummy_video(), str(target), frame_rate)
+    data = target.read_bytes()
+    assert struct.unpack_from("<II", data, data.index(b"strh") + 28) == ratio
 
 
 def test_save_video_avi_writes_riff_container(tmp_path):
