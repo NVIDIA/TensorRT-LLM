@@ -101,6 +101,8 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 )
 from tensorrt_llm.logger import logger
 
+from ..kernels import three_kernel_routed as _three_kernel_routed
+
 #: Prefix of every knob of this target; every set variable with it is part of the rank-uniform
 #: check.
 KNOB_PREFIX = "TRTLLM_STAIRCASE_GLM_LL_"
@@ -397,10 +399,15 @@ def resolve(
             if a variable with the knob prefix that is not in ``KNOBS`` (or a knob of a path the
             target does not serve) is set.
     """
-    knobs = read_knobs(environ)
+    env = os.environ if environ is None else environ
+    knobs = read_knobs(env)
     served = FAST_PATH_NAMES if target is None else target.served
     _refuse_removed_knobs(knobs, served)
     disabled = parse_disable(dict(knobs).get(DISABLE_ENV), served)
+    # Opt-in three-kernel MoE replaces the custom routed kernel with hop_route + K2, so
+    # cross-layer expert prefetch (which predicts for the custom routed kernel) is skipped.
+    if "cross_layer_expert_prefetch" in served and env.get(_three_kernel_routed.ENV, "0") == "1":
+        disabled = disabled | frozenset({"cross_layer_expert_prefetch"})
     plan = Plan(
         mode=mode,
         disabled=disabled,
@@ -1036,7 +1043,12 @@ NUMERICAL_VARIANTS: Dict[str, Tuple[Optional[str], Tuple[str, ...]]] = {
 #: Prefixes of the set variables the record line lists (``side_selectors``).
 SIDE_SELECTOR_PREFIXES = (KNOB_PREFIX,)
 #: Shared TensorRT-LLM switches that the kernels also read.
-SHARED_ENV = ("TLLM_TEST_MNNVL", "TRTLLM_ENABLE_PDL", "TRTLLM_FORCE_MNNVL_AR")
+SHARED_ENV = (
+    "TLLM_TEST_MNNVL",
+    "TRTLLM_ENABLE_PDL",
+    "TRTLLM_FORCE_MNNVL_AR",
+    _three_kernel_routed.ENV,
+)
 
 
 def feature_variants(

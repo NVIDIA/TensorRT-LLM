@@ -259,7 +259,7 @@ class ModelingV2Glm52Nvfp4Sm103Tp8(GlmMoeDsaForCausalLM):
         mode = resolved_mode(type(self))
         knobs = dispatch.read_knobs()
         dispatch.check_rank_uniform(dispatch.rank_uniform_inputs(knobs, mode), world_size)
-        plan = dispatch.resolve(mode, dict(knobs), TP8_PATHS)
+        plan = dispatch.resolve(mode, {**dict(knobs), **dispatch.shared_env()}, TP8_PATHS)
         dispatch.install(plan)
         super().__init__(model_config)
         GlmMoeDsaModelingV2.adopt(self.model)
