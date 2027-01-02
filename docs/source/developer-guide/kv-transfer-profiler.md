@@ -162,3 +162,50 @@ active encoding. These CPU markers do not promise per-replay Python events
 under CUDA graphs, native transport coverage, or cross-process clock
 synchronization. Actual Python/C++ transfer and multi-rank validation are
 separate from CPU contract tests.
+
+## Native CPU/GPU cache offload and onboard
+
+With `kv` selected, PyTorch-enabled native builds emit `trtllm::kv_cache_offload`
+(GPU to host) and `trtllm::kv_cache_onboard` (host to GPU) at the existing copy
+submission boundaries. V1 emits one scope per direct GPU/host pool copy.
+Copies involving a managed-memory primary pool (`useUvm=true`) are
+excluded. V2 emits one scope per direct batch between the hot GPU level and a
+host tier. Transfers between a cold GPU tier and a host tier are excluded.
+These scopes work independently of the NCCL and nanobind profiling build
+options. The native shared library owns the cached selector and scope
+implementation. Non-PyTorch builds omit these probes.
+
+The `TRTLLM1` payload identifies `kv.operation`, `kv.source_tier`,
+`kv.destination_tier`, `kv.manager_version` (`v1` or `v2`), `kv.copy_count`,
+`kv.bytes_per_copy`, and aggregate `kv.payload_bytes`. Legacy pitched copies
+report row payload times layer count, excluding allocation pitches. Partial
+copies report the copied tokens; packed, scaled, and layer-first full-copy paths
+report the entire copied block even when a partial count was requested. Legacy
+metadata also includes local source/destination block IDs and pool block indices,
+pool index, requested/copied token counts, tokens per block, and layer count.
+These are local descriptors, not stable generation identities.
+
+V1 uses the same byte counts for `getAndResetTransferStats()` and profiler events.
+For layer-first pools, a partial request still copies a full block.
+For INT4 and FP4 pools, V1 counts the packed bytes in each block.
+
+V2 byte counts describe the device-backed hot-pool payload, excluding
+host-backed sparse pools. They do not measure a custom codec's encoded size or
+physical transfer volume.
+
+`kv.cuda_stream_id` is the numeric CUDA stream ID, never a raw handle or address.
+An active observer records it when the stream is outside CUDA graph capture,
+the runtime has no pending error, and the driver can supply the ID. Other KV
+metadata remains available when the stream ID is omitted. Chrome/CUPTI stream
+indices can differ from this ID.
+The native boundary has no reliable request/rank identity, so none is invented.
+
+These CPU scopes measure enqueue work, not asynchronous completion. Correlate
+them with the profiler's ordinary CUDA runtime, memcpy, and kernel events;
+profiling adds no GPU event or synchronization. Disk transfers (including host
+staging), device reuse, host-to-host copies, and empty/zero-byte work are not
+labeled CPU/GPU offload. No metadata or stream query is performed for inactive
+observers or observers that do not request inputs. Copy calls, streams, ready/
+finish events, eviction, and fallback behavior are unchanged.
+The disabled V1 path still performs cheap fixed copy-eligibility and payload
+size checks, without allocating metadata or querying CUDA streams.
