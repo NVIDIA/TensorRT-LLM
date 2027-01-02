@@ -168,6 +168,8 @@ class KernelBuilder:
         # The (op, key) of every build asked for so far.
         self._requested: set = set()
         self._stats: Dict[str, _OpStats] = {}
+        # Whether each build pass starts the workers at its entry (prestart_workers).
+        self._prestart = False
 
     @classmethod
     def get(cls) -> "KernelBuilder":
@@ -191,6 +193,8 @@ class KernelBuilder:
         t0 = time.perf_counter()
         try:
             with BuildPool.get().pass_scope():
+                if self._prestart:
+                    BuildPool.get().prestart()
                 yield
         finally:
             with self._lock:
@@ -211,6 +215,19 @@ class KernelBuilder:
     def active(self) -> bool:
         """Whether an op builds its kernels ahead now (build mode)."""
         return self.enabled and self._passes > 0
+
+    def prestart_workers(self) -> None:
+        """Start the build pool's workers at the entry of each build pass from now on, and at
+        once inside a pass, instead of with the first builds. For a model whose ops build on
+        the workers late in a pass: the workers start while the pass runs the steps before
+        those builds."""
+        if not self.enabled:
+            return
+        with self._lock:
+            self._prestart = True
+            inside = self._passes > 0
+        if inside:
+            BuildPool.get().prestart()
 
     # Registration.
 

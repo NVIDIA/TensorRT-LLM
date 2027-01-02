@@ -1506,9 +1506,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 torch_stream = torch.cuda.current_stream()
                 stream = cuda.CUstream(torch_stream.cuda_stream)
 
+            # The persistent grid holds as many clusters as this GPU runs at one
+            # time, less the SM reserve. The key holds this number: a process
+            # loads only the kernels compiled for its number.
+            max_active_clusters = _get_full_device_max_active_clusters(
+                torch.cuda.current_device(),
+                cluster_shape_mn[0] * cluster_shape_mn[1], sm_reserve())
             cache_key = (sf_vec_size, mma_tiler_mn, cluster_shape_mn, swap_ab,
                          use_prefetch, swizzle_size, raster_along_m, split_k,
-                         self.use_tvm_ffi)
+                         self.use_tvm_ffi, max_active_clusters)
             if swap_ab:
                 kernel_m = n
                 kernel_n = m
@@ -1579,10 +1585,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     raster_along_m,
                     split_k=split_k,
                 )
-                # Compute max active clusters on current device
-                hardware_info = cutlass.utils.HardwareInfo()
-                max_active_clusters = hardware_info.get_max_active_clusters(
-                    cluster_shape_mn[0] * cluster_shape_mn[1])
 
                 # Note: when tvm_ffi fake stream is used, at least one parameter shoube be tensor type,
                 # so we make alpha as the cute.Tensor type in the jit func.
@@ -1620,6 +1622,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # launch gemm kernel
             if self.use_tvm_ffi:
                 # call with torch pointer types and no need to pass stream.
+                # Pass all runtime parameters: a kernel that _jit_share
+                # loads from the share directory has no default values.
                 compiled_gemm(
                     kernel_m,
                     kernel_n,
@@ -1633,6 +1637,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     kernel_b_sf_tensor.data_ptr(),
                     c_tensor.data_ptr(),
                     alpha_tensor,
+                    None,  # stream_k_out
                 )
             else:
                 # call with cute types and need to pass torch stream.
@@ -5540,12 +5545,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # Profile with a cold L2 like the other CuTe DSL GEMMs: a decode-sized
         # weight fits in L2 and would otherwise rank tactics by L2 bandwidth.
+        # A tactic compiles one kernel for every shape (the ``kernel_cache``
+        # key holds no shape), so the ranks that share JIT builds split the
+        # compiles, and each rank of a tuning group times a share of the
+        # (tactic, shape) pairs. In the memory-profiling warmup the rank's
+        # build-pool workers compile the rank's share at once.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 0, get_last_power_of_2_num_tokens_buckets,
                 last_positive_power_of_2), ),
             constraint_specs=(ConstraintSpec(2, 1, fp8_scale_infer_shape), ),
             use_cold_l2_cache=True,
+            build_strategy=BuildStrategy.SHARED,
+            distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
+            use_build_pool_in_warmup=True,
         )
 
         def __init__(self,
@@ -5561,6 +5574,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         def tactic_space_key(self):
             return _nvmmh_tactic_space_key()
+
+        def build_key(self, profile: OptimizationProfile, tactic):
+            # A tactic's kernel takes M, N and K at run time (its kernel_cache
+            # key holds no shape), so one build serves every profile.
+            return str(tactic)
 
         def get_valid_tactics(
             self,
@@ -5712,6 +5730,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # get stream
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
+            # The persistent grid holds as many clusters as this GPU runs at one
+            # time, less the SM reserve. The key holds this number: a process
+            # loads only the kernels compiled for its number.
+            max_active_clusters = _get_full_device_max_active_clusters(
+                torch.cuda.current_device(),
+                cluster_shape_mn[0] * cluster_shape_mn[1], sm_reserve())
             cache_key = (
                 use_2cta_instrs,
                 mma_tiler_mn,
@@ -5720,6 +5744,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 swizzle_size,
                 split_k,
                 self.use_tvm_ffi,
+                max_active_clusters,
             )
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
@@ -5762,10 +5787,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     raster_along_m=raster_along == "m",
                     split_k=split_k,
                 )
-                # Compute max active clusters on current device
-                hardware_info = cutlass.utils.HardwareInfo()
-                max_active_clusters = hardware_info.get_max_active_clusters(
-                    cluster_shape_mn[0] * cluster_shape_mn[1])
 
                 compiled_gemm = cute.compile(
                     gemm.wrapper,
@@ -10739,7 +10760,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         # The output's M (inputs[2] dim 1) tracks input0's bucketed M, so the
         # profiling-cache key does not embed the raw tuning-time M (which every
-        # other runtime M would miss).
+        # other runtime M would miss). A tactic compiles one kernel for every
+        # shape (the ``kernel_cache`` key holds no shape), so the ranks that
+        # share JIT builds split the compiles, and each rank of a tuning group
+        # times a share of the (tactic, shape) pairs.
         tuning_config = TuningConfig(
             dynamic_tensor_specs=(DynamicTensorSpec(
                 0, 1, get_last_power_of_2_num_tokens_buckets,
@@ -10747,6 +10771,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             constraint_specs=(ConstraintSpec(
                 2, 1, lambda input_shapes: input_shapes[0][1]), ),
             use_cold_l2_cache=True,
+            build_strategy=BuildStrategy.SHARED,
+            distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
         )
 
         def __init__(self, use_tvm_ffi: bool = True):
@@ -10888,6 +10914,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
                 stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
+            # The persistent grid holds as many clusters as this GPU runs at one
+            # time, less the SM reserve. The key holds this number: a process
+            # loads only the kernels compiled for its number.
+            max_active_clusters = _get_full_device_max_active_clusters(
+                torch.cuda.current_device(),
+                cluster_shape_mn[0] * cluster_shape_mn[1], sm_reserve())
             cache_key = (
                 use_2cta_instrs,
                 mma_tiler_mn,
@@ -10895,6 +10927,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 raster_along,
                 swizzle_size,
                 self.use_tvm_ffi,
+                max_active_clusters,
             )
             if cache_key not in self.__class__.kernel_cache:
                 if self.use_tvm_ffi:
@@ -10923,9 +10956,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     swizzle_size=swizzle_size,
                     raster_along=raster_along,
                 )
-                hardware_info = cutlass.utils.HardwareInfo()
-                max_active_clusters = hardware_info.get_max_active_clusters(
-                    cluster_shape_mn[0] * cluster_shape_mn[1])
 
                 compiled_gemm = cute.compile(
                     gemm.wrapper_strided,
@@ -11074,8 +11104,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              assumed_align=16)
             stream = _current_cu_stream(a_tensor)
 
+            # The persistent grid holds as many clusters as this GPU runs at one
+            # time, less the SM reserve. The key holds this number: a process
+            # loads only the kernels compiled for its number.
+            max_active_clusters = _get_full_device_max_active_clusters(
+                torch.cuda.current_device(),
+                cluster_shape_mn[0] * cluster_shape_mn[1], sm_reserve())
             cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
-                         raster_along, swizzle_size)
+                         raster_along, swizzle_size, max_active_clusters)
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     cutlass.Float32,  # acc_dtype
@@ -11085,9 +11121,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     swizzle_size=swizzle_size,
                     raster_along=raster_along,
                 )
-                hardware_info = cutlass.utils.HardwareInfo()
-                max_active_clusters = hardware_info.get_max_active_clusters(
-                    cluster_shape_mn[0] * cluster_shape_mn[1])
                 compiled_gemm = cute.compile(
                     gemm.wrapper_strided_c,
                     m,

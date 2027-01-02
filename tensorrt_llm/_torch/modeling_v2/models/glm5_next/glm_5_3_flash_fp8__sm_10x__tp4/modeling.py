@@ -39,6 +39,7 @@ from tensorrt_llm._ipc_utils import can_access_peer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.metadata import Glm5NextMamba2Metadata
 from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
@@ -708,6 +709,9 @@ class ModelingV2Glm53FlashFp8Sm10xTp4(
             hidden_size=int(text.hidden_size),
             vocab_size=int(text.vocab_size),
         )
+        # The warmup tunes CuTe DSL GEMMs whose tactic kernels build on the build pool's
+        # workers: start them as the warmup's build pass begins.
+        KernelBuilder.get().prestart_workers()
         self.text_config = text
         # device='cpu' keeps the constant real when the engine constructs on the meta device.
         self._mm_token_ids = torch.tensor(

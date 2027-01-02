@@ -5158,6 +5158,39 @@ def prefill_ready(
     return True
 
 
+def prefill_kernels(
+    num_rows: int,
+    width: int,
+    row_stride: int,
+    top_k: int,
+    max_row_len: int | None = None,
+    device_index: int | None = None,
+) -> list[tuple]:
+    """The ``(compile function, arguments)`` pairs of the kernels that a deterministic
+    ``run_prefill`` call compiles: fp32 logits of ``num_rows`` rows of ``width`` columns at row
+    stride ``row_stride``, ``top_k`` indices per row, on device ``device_index`` (default: the
+    current device). ``KernelBuilder.build_kernels`` compiles them. Pass the same
+    ``max_row_len`` as the ``run_prefill`` call. Host-only: no compile and no launch."""
+    if num_rows <= 0:
+        return []
+    d = torch.cuda.current_device() if device_index is None else int(device_index)
+    npad = int(row_stride)
+    n_env = _index(max_row_len) if max_row_len is not None else int(width)
+    n_env = min(max(n_env, 1), npad)
+    n_bucket = _prefill_bucket(n_env)
+    num_sms, sm_version = _unpack_device_profile(_device_profile_key(d))
+    wave = _prefill_wave_sms(num_sms, sm_version)
+    kernels = []
+    for r0 in range(0, num_rows, _PREFILL_ROW_SLAB):
+        tier = _prefill_tier(min(r0 + _PREFILL_ROW_SLAB, num_rows) - r0, n_env, top_k, wave)
+        _, launch, _, _ = _prefill_launcher(
+            tier, top_k, n_bucket, torch.float32, True, False, num_sms, sm_version
+        )
+        # run_prefill passes n = 0 in ABI slot 4 and npad in slot 5.
+        kernels.append((_device()._get_compiled_lbm, launch.kernel_args(0, npad)))
+    return kernels
+
+
 def varlen_ready(
     logits: torch.Tensor,
     indices: torch.Tensor,

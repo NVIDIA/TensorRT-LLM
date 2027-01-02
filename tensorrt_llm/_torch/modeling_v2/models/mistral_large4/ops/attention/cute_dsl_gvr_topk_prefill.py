@@ -9,8 +9,12 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
-from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import WS_BYTES
+from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
+    WS_BYTES,
+    prefill_kernels,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: The DSA indexer of Mistral Large 4: 2048 positions per row.
@@ -66,16 +70,22 @@ def gvr_warmup(
     deterministic mode two variants of each chosen by row stride (bitmap-assisted up to
     256 x block_size columns, plain past it). So each tier is called once at a narrow stride
     and once at the widest its calls reach within `max_cols`. Blocks of at most `top_k`
-    columns need none (`__call__` answers them without the engine)."""
+    columns need none (`__call__` answers them without the engine). In build mode
+    (`KernelBuilder`), the worker processes compile the kernels of all the calls together
+    before the calls."""
     tier_rows = _tier_rows_for_device(device)
     calls = {(tier_rows[0], w) for w in _TIER0_WIDTHS}
     calls.add((tier_rows[0], max_cols))
     for rows in tier_rows[1:]:
         calls.add((rows, 2 * top_k))
         calls.add((rows, min(max_elems // rows, max_cols)))
-    calls = sorted((r, w) for r, w in calls if top_k < w <= max_cols)
-    for rows, width in calls:
-        stride = (width + 255) // 256 * 256 + 256
+    calls = sorted((r, w, (w + 255) // 256 * 256 + 256) for r, w in calls if top_k < w <= max_cols)
+    KernelBuilder.get().build_kernels(
+        kernel
+        for rows, width, stride in calls
+        for kernel in prefill_kernels(rows, width, stride, top_k, device_index=device.index)
+    )
+    for rows, width, stride in calls:
         scores = torch.zeros(rows, stride, dtype=torch.float32, device=device)
         starts = torch.zeros(rows, dtype=torch.int32, device=device)
         ends = torch.full((rows,), width, dtype=torch.int32, device=device)

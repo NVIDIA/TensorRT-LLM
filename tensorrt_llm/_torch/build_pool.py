@@ -167,7 +167,7 @@ class _Compiler(NamedTuple):
 
 
 def process_built(
-    name: str, use_build_pool_in_warmup: bool = False
+    name: str, use_build_pool_in_warmup: bool = False, sources: Sequence[str] = ()
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Memoize a CuTe DSL kernel compile function whose kernels worker processes can build.
 
@@ -186,6 +186,9 @@ def process_built(
             defines the function; unique per compile function.
         use_build_pool_in_warmup: In build mode, ``KernelBuilder.build_kernels`` builds the
             function's kernels on the workers. For compiles long enough to repay a worker.
+        sources: The other files that the kernels are compiled from, such as the file of the
+            kernel that the function compiles, relative to the function's directory. Their
+            digests name the kernels too.
     """
 
     def decorate(raw: Callable[..., Any]) -> Callable[..., Any]:
@@ -199,8 +202,13 @@ def process_built(
         num_params = len(signature.parameters)
         from tensorrt_llm import _jit_share
 
-        # A kernel compiled from another version of the function's file has another name.
-        store_name = f"{name}|{_jit_share.source_digest(raw)}"
+        # A kernel compiled from another version of the function's file, or of one of its
+        # sources, has another name.
+        folder = os.path.dirname(inspect.getsourcefile(raw) or "")
+        store_name = "|".join(
+            [name, _jit_share.source_digest(raw)]
+            + [_jit_share.path_digest(os.path.join(folder, source)) for source in sources]
+        )
         # The arguments of the calls that leave defaults out, by the arguments they pass.
         completed: Dict[tuple, tuple] = {}
 
@@ -400,9 +408,9 @@ class BuildPool:
     @contextlib.contextmanager
     def pass_scope(self) -> Iterator[None]:
         """A build pass: workers take the builds asked for inside it, and stop when the
-        outermost pass ends. Once a worker takes a build, the rank's shared kernel caches
-        (``tensorrt_llm._jit_share``) keep CuTe DSL kernels in the store the workers build into,
-        until the pass ends."""
+        outermost pass ends. Once workers start (with a build, or :meth:`prestart`), the rank's
+        shared kernel caches (``tensorrt_llm._jit_share``) keep CuTe DSL kernels in the store the
+        workers build into, until the pass ends."""
         from tensorrt_llm import _jit_share
 
         with self._lock:
@@ -421,6 +429,18 @@ class BuildPool:
     def accepting(self) -> bool:
         """Whether a worker takes a build asked for now."""
         return self.enabled and not self.in_worker and self._depth > 0
+
+    def prestart(self) -> None:
+        """Inside a pass, start the workers now, up to ``TLLM_KERNEL_BUILDER_WORKERS`` and while
+        the GPU has room, instead of with the first builds. A worker imports TensorRT LLM as it
+        starts, which takes seconds. It makes its CUDA context in its first build, so a worker
+        without a build takes no GPU memory."""
+        if not self.accepting():
+            return
+        with self._lock:
+            pool = self._ensure_pool()
+        if pool is not None:
+            pool.start_workers()
 
     def takes(self, args: tuple) -> bool:
         """Whether a worker takes a build asked for now with ``args`` (see :meth:`build`)."""
@@ -739,6 +759,24 @@ class _Pool:
                     self.queue.put(task)
                     return
         self._owner._settle(task, BuildResult(REFUSED, 0.0, "no worker process is running"))
+
+    def start_workers(self) -> None:
+        """Start workers up to the cap while the GPU has room for one more."""
+        with self._lock:
+            while (
+                not self._stopping
+                and len(self._processes) < self._max
+                and _gpu_has_room(self._reserved_bytes())
+            ):
+                try:
+                    self._start_worker()
+                except (OSError, RuntimeError) as e:
+                    self._max = len(self._processes)
+                    logger.warning(
+                        f"[BuildPool] a worker process did not start, and no other starts "
+                        f"in this pass: {e}"
+                    )
+                    return
 
     def stop(self, timeout: float) -> None:
         with self._lock:

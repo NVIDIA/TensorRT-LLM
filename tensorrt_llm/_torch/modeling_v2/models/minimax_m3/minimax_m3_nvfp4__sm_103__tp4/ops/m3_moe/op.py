@@ -48,9 +48,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
+
+from tensorrt_llm._torch.build_pool import process_built
 
 HIDDEN = 6144  # capacity: fixed: the checkpoint's hidden size
 INTER = 768
@@ -69,7 +71,6 @@ _ROW2_BYTES = INTER // 2 + INTER // 16  # one FC2 weight row's bytes (values + s
 _S1 = 6  # FC1 stages (items) per unit  # capacity: fixed: pipeline stages
 _ITEM_BYTES = _UNIT_BYTES // _S1  # capacity: fixed: a ring item's bytes
 _modules: Dict[tuple, object] = {}
-_compiled: Dict[tuple, object] = {}
 # m3_moe trace-time options by token count 1..8 (index num_tokens - 1).
 # ``sfa_cp``: 18 KB ring stages, the A scales copied by cp.async into the instruction layout (every token count).
 SFA_CP_BY_M: Tuple[int, ...] = (1, 1, 1, 1, 1, 1, 1, 1)
@@ -110,6 +111,41 @@ def _view(t: torch.Tensor, align: int):
     from cutlass.cute.runtime import from_dlpack
 
     return from_dlpack(t.detach(), assumed_align=align)
+
+
+def operand_specs(operands: Sequence[torch.Tensor], aligns: Sequence[int]) -> tuple:
+    """Each operand's (dtype name, shape, stride, assumed alignment): all that a compile reads of it."""
+    return tuple(
+        (str(t.dtype).rsplit(".", 1)[-1], tuple(t.shape), tuple(t.stride()), int(align))
+        for t, align in zip(operands, aligns)
+    )
+
+
+def compile_on_specs(path: str, config: tuple, operands: tuple):
+    """cute.compile the ``m3_moe`` of the kernel file ``path`` for the trace-time configuration ``config`` (its sorted
+    items) on uninitialized operands of the current device that have the ``operand_specs`` ``operands``."""
+    import cutlass.cute as cute
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    sig = [
+        _view(torch.empty_strided(shape, stride, dtype=getattr(torch, dtype), device=device), align)
+        for dtype, shape, stride, align in operands
+    ]
+    return cute.compile(
+        _kernel_module(dict(config), path).m3_moe,
+        *sig,
+        cute.runtime.make_fake_stream(),
+        options="--enable-tvm-ffi",
+    )
+
+
+@process_built("m3_moe", use_build_pool_in_warmup=True, sources=("m3_moe_kernel.py",))
+def compiled_kernel(config: tuple, operands: tuple):
+    """``m3_moe`` compiled for a state's trace-time configuration and a call's operand specs (``compile_on_specs``).
+
+    In KernelBuilder's build mode the rank's build-pool workers compile the kernels that ``KernelBuilder.build_kernels``
+    lists (``M3MoeState.kernel_build``)."""
+    return compile_on_specs(_ENGINE_PATH, config, operands)
 
 
 def is_supported(device: Optional[torch.device] = None) -> tuple:
@@ -433,6 +469,17 @@ class M3MoeState:
                 )
         return layer
 
+    def kernel_config(self) -> tuple:
+        """The kernel's trace-time configuration: each value has a kernel of its own."""
+        return tuple(sorted(self.config.items()))
+
+    def kernel_build(self, layer) -> tuple:
+        """The ``(compiled_kernel, arguments)`` pair that compiles the kernel of a call on ``layer``, for
+        ``KernelBuilder.build_kernels``."""
+        hidden = torch.empty(self.m, HIDDEN, dtype=torch.bfloat16, device=self.device)
+        operands = self._operands(layer, hidden, torch.empty_like(hidden), None)
+        return compiled_kernel, (self.kernel_config(), operand_specs(operands, _ALIGNS))
+
     def run(self, layer, hidden, out=None, arp=None) -> torch.Tensor:
         m = self.m
         if (
@@ -444,6 +491,18 @@ class M3MoeState:
             raise ValueError(
                 f"m3_moe (fused router): expects contiguous bf16 hidden states [{m}, {HIDDEN}]"
             )
+        if out is None:
+            out = torch.empty(m, HIDDEN, dtype=torch.bfloat16, device=self.device)
+        args = self._operands(layer, hidden, out, arp)
+        if self._fn is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("m3_moe compiles on its first call: call it once before capture")
+            self._fn = compiled_kernel(self.kernel_config(), operand_specs(args, _ALIGNS))
+        self._fn(*args, torch.cuda.current_stream(self.device).cuda_stream)
+        return out
+
+    def _operands(self, layer, hidden, out, arp) -> tuple:
+        """The kernel's operands of a call on ``layer`` (all but the stream)."""
         fz = (
             hidden.view(-1).view(torch.int32),
             layer.router_weight.view(-1),
@@ -451,10 +510,8 @@ class M3MoeState:
             self.lgbuf,
         )
         lgv, xq, xs = self._dummy.view(torch.float32), self._dummy, self._dummy
-        if out is None:
-            out = torch.empty(m, HIDDEN, dtype=torch.bfloat16, device=self.device)
         sh = layer.shared_weights if self.shared else (self._dummy.view(torch.uint8),) * 4
-        args = (
+        return (
             layer.w3_w1_weight,
             layer.w3_w1_weight_scale.view(-1),
             layer.w2_weight,
@@ -481,57 +538,11 @@ class M3MoeState:
             self.img32,
             self.cnt,
         )
-        if self._fn is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("m3_moe compiles on its first call: call it once before capture")
-            import cutlass.cute as cute
 
-            aligns = [
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                4,
-                16,
-                16,
-                16,
-                16,
-                16,
-                4,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-                16,
-            ]
-            sig = [_view(t, a) for t, a in zip(args, aligns)]
-            key = (_ENGINE_PATH,) + tuple(sorted(self.config.items()))
-            fn = _compiled.get(key)
-            if fn is None:
-                fn = _compiled[key] = cute.compile(
-                    self.mod.m3_moe,
-                    *sig,
-                    cute.runtime.make_fake_stream(),
-                    options="--enable-tvm-ffi",
-                )
-            self._fn = fn
-        self._fn(*args, torch.cuda.current_stream(self.device).cuda_stream)
-        return out
+
+# The assumed byte alignment of each operand, in ``M3MoeState._operands``'s order: 4 for the CTA epochs and the input
+# scale, 16 for the others.
+_ALIGNS = (16,) * 12 + (4,) + (16,) * 5 + (4,) + (16,) * 12
 
 
 class M3MoeLayer:

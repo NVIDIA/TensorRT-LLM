@@ -214,6 +214,25 @@ def _routing_key(num_experts: int, use_dp: bool, routing_method_type: int,
             dist_key)
 
 
+def _moe_tuning_strategy(ep_size: int,
+                         decode_tuning: bool = False
+                         ) -> DistributedTuningStrategy:
+    """How the ranks of the tuning group tune a TRTLLM-Gen MoE runner.
+
+    Without expert parallelism (``ep_size == 1``), every rank runs every
+    expert on the same routing and shapes: each rank times a share of the
+    tactics, and the ranks keep the fastest (PARALLEL). With expert
+    parallelism, the load on a rank's experts differs from the load on the
+    experts of another rank: each rank times every tactic itself, or, with
+    ``decode_tuning``, every rank runs the tactic of rank 0 (BROADCAST).
+    """
+    if ep_size == 1:
+        return DistributedTuningStrategy.PARALLEL
+    if decode_tuning:
+        return DistributedTuningStrategy.BROADCAST
+    return DistributedTuningStrategy.INDEPENDENT
+
+
 class _TrtllmGenMoERunner(TunableRunner):
     """A TRTLLM-Gen MoE runner, keyed by its kernel and by the routing its tactics are timed on."""
 
@@ -1186,8 +1205,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             dynamic_tensor_specs=dynamic_tensor_specs,
             constraint_specs=constraint_specs,
             tune_max_num_tokens=max(8192, tune_max_num_tokens),
-            distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST
-            if decode_tuning else DistributedTuningStrategy.INDEPENDENT)
+            distributed_tuning_strategy=_moe_tuning_strategy(
+                ep_size, decode_tuning))
 
         return tuning_config
 
@@ -1948,10 +1967,11 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
         return tuning_config
 
@@ -2464,10 +2484,11 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
         return tuning_config
 
@@ -3002,10 +3023,11 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
         return tuning_config
 
@@ -3324,10 +3346,11 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
         return tuning_config
 
@@ -3587,10 +3610,12 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
                           ep_size: int,
                           tune_max_num_tokens: int = 8192,
                           use_dp: bool = False) -> TuningConfig:
-        return TuningConfig(dynamic_tensor_specs=cls.get_dynamic_tensor_specs(
-            ep_size, tune_max_num_tokens, use_dp),
-                            constraint_specs=cls.get_constraint_specs(),
-                            tune_max_num_tokens=max(8192, tune_max_num_tokens))
+        return TuningConfig(
+            dynamic_tensor_specs=cls.get_dynamic_tensor_specs(
+                ep_size, tune_max_num_tokens, use_dp),
+            constraint_specs=cls.get_constraint_specs(),
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
 
 @torch.library.custom_op("trtllm::bf16_moe_runner", mutates_args=())
@@ -3916,10 +3941,11 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             ep_size, tune_max_num_tokens, use_dp)
         constraint_specs = cls.get_constraint_specs()
 
-        tuning_config = TuningConfig(dynamic_tensor_specs=dynamic_tensor_specs,
-                                     constraint_specs=constraint_specs,
-                                     tune_max_num_tokens=max(
-                                         8192, tune_max_num_tokens))
+        tuning_config = TuningConfig(
+            dynamic_tensor_specs=dynamic_tensor_specs,
+            constraint_specs=constraint_specs,
+            tune_max_num_tokens=max(8192, tune_max_num_tokens),
+            distributed_tuning_strategy=_moe_tuning_strategy(ep_size))
 
         return tuning_config
 
