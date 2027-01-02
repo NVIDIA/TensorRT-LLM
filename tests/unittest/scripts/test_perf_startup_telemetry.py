@@ -17,12 +17,51 @@ pytestmark = pytest.mark.cpu_only
 def _assignment() -> perf_sanity.CheckpointIoExperimentAssignment:
     return perf_sanity.CheckpointIoExperimentAssignment(
         version=perf_sanity.CHECKPOINT_IO_EXPERIMENT_VERSION,
-        bucket=1,
+        bucket=-1,
         assigned_arm="auto",
-        assignment_source="postmerge_build_number",
+        assignment_source="postmerge_default",
         pr_number=None,
         root_build_number=101,
     )
+
+
+@pytest.mark.parametrize(
+    ("job_info", "assignment_source", "root_build_number"),
+    [
+        ({"b_is_pr_job": True, "s_trigger_mr_id": "123"}, "premerge_default", None),
+        ({"b_is_post_merge": True, "s_job_id": "3072"}, "postmerge_default", 3072),
+        ({"b_is_post_merge": True, "s_job_id": "3073"}, "postmerge_default", 3073),
+        ({"b_is_post_merge": True, "s_job_id": ""}, "postmerge_default", None),
+    ],
+)
+def test_assign_checkpoint_io_experiment_requests_auto_in_every_pipeline(
+    job_info: dict, assignment_source: str, root_build_number: int | None
+) -> None:
+    config = {"backend": "pytorch"}
+
+    assignment = perf_sanity.assign_checkpoint_io_experiment(
+        [config], telemetry_eligible=True, environment={}, job_info=job_info
+    )
+
+    assert assignment.assigned_arm == "auto"
+    assert assignment.assignment_source == assignment_source
+    assert assignment.root_build_number == root_build_number
+    assert config["checkpoint_io_policy"] == "auto"
+
+
+def test_assign_checkpoint_io_experiment_override_requests_native() -> None:
+    config = {"backend": "pytorch"}
+
+    assignment = perf_sanity.assign_checkpoint_io_experiment(
+        [config],
+        telemetry_eligible=True,
+        environment={perf_sanity.CHECKPOINT_IO_EXPERIMENT_OVERRIDE_ENV: "native"},
+        job_info={"b_is_post_merge": True, "s_job_id": "3073"},
+    )
+
+    assert assignment.assigned_arm == "native"
+    assert assignment.assignment_source == "override"
+    assert config["checkpoint_io_policy"] == "native"
 
 
 def test_make_startup_observation_uses_legacy_logs_only_when_field_is_absent(
