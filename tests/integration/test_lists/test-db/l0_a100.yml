@@ -382,3 +382,19 @@ l0_a100:
       backend: fmha
   tests:
   - test_fmha.py::test_fmha TIMEOUT (180) # Longer timeout for A100 as it builds all the architectures
+
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+      - '*a100*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/visual_gen/test_token_sharded_reduce_kernel.py

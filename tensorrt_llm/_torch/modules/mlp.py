@@ -229,7 +229,7 @@ class MLP(nn.Module):
                 raise ValueError("defer_down_bias is not supported with LoRA.")
             return self.forward_lora(x, lora_params=lora_params)
 
-        down_proj = (self.down_proj.forward_without_bias
+        down_proj = (self._down_proj_without_bias
                      if defer_down_bias else self.down_proj)
 
         if self._use_fp8_gelu_fusion and isinstance(x, torch.Tensor):
@@ -267,16 +267,26 @@ class MLP(nn.Module):
         if self._unquantized_gelu_fusion_eligible(x):
             x_act = self._fused_up_proj_gelu(x)
         else:
-            x_up = self.up_proj(x)
-            # Weight loading may replace the quantization method after
-            # create_weights(), so do not rely on the cached eligibility alone.
-            if (self._use_fused_relu2_quant
-                    and is_static_nvfp4_input_eligible(self.down_proj)):
-                x_act = self._fused_relu2_quant(x_up)
-            else:
-                x_act = self.activation(x_up)
-
+            x_act = self._act_from_up(self.up_proj(x))
         return down_proj(x_act)
+
+    def _down_proj_without_bias(
+            self, x: Union[torch.Tensor, Fp4QuantizedTensor]) -> torch.Tensor:
+        """Apply the down projection with bias deferred to the caller."""
+        return self.down_proj.forward_without_bias(x)
+
+    def _act_from_up(
+            self,
+            x_up: torch.Tensor) -> Union[torch.Tensor, Fp4QuantizedTensor]:
+        """The activation (or the fused ReLU2 + NVFP4 quantize when the
+        down projection takes a static NVFP4 input) on the up projection's
+        output: the input ``down_proj`` takes."""
+        # Weight loading may replace the quantization method after
+        # create_weights(), so do not rely on the cached eligibility alone.
+        if (self._use_fused_relu2_quant
+                and is_static_nvfp4_input_eligible(self.down_proj)):
+            return self._fused_relu2_quant(x_up)
+        return self.activation(x_up)
 
     def _unquantized_gelu_fusion_eligible(self, x: torch.Tensor) -> bool:
         """Whether the unquantized up projection can use the cuBLASLt GELU

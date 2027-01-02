@@ -1,0 +1,705 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU tests for the copy-engine reduce-scatter of token-sharded TP (no GPU, no Triton): the
+bf16 region layout against a pure-Python reference and its ``[tp, m, N]`` partials view, the
+fixed-order reduce contract through the torch-chain reference (and the wrapper's CPU fallback),
+the row-consumer check, the adapters' route around the FP8 block-scale low-M GEMM, the
+fused op's fake under FakeTensorMode and torch.export, the
+transport's signal protocol and its recovery bookkeeping on a fake pool and fake streams
+(every rank in one process; a scheduler that fails where the pool would trap), and the
+per-group state's probe fallback and registry lifecycle on a gloo group (spawned ranks
+rendezvous through a file, no port).
+"""
+
+import os
+import sys
+import traceback
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from token_sharded_tp_test_utils import simulated_helper
+
+from tensorrt_llm._torch.modules.linear import (
+    Fp8BlockScaleLowMGemmRange,
+    Linear,
+    TensorParallelMode,
+)
+from tensorrt_llm._torch.visual_gen.parallel import (
+    ce_transport,
+    token_sharded_modules,
+    token_sharded_tp,
+)
+from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_reduce_scatter as tsr
+from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_workspace as ce_workspace
+from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import PoolLayout
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import packed_weight_scale_cols
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
+    SLOTS,
+    Bf16RowsRegionLayout,
+    CeReduceScatterState,
+    fixed_order_reduce_bf16,
+    get_rs_state,
+    reference_fixed_order_reduce,
+    register_rs_state,
+    release_rs_state,
+    validate_fp8_block_row_consumer,
+)
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardPlan, fp8_scale_cols
+from tensorrt_llm.math_utils import pad_up
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+_OP = torch.ops.trtllm.token_sharded_fp8_ce_gemm_reduce_scatter
+
+
+# =============================================================================
+# Region layout vs a pure-Python reference
+# =============================================================================
+
+
+def test_bf16_rows_region_layout_rejects_invalid():
+    with pytest.raises(ValueError, match="rows >= 1"):
+        Bf16RowsRegionLayout(0, 128)
+    with pytest.raises(ValueError, match="cols >= 1"):
+        Bf16RowsRegionLayout(8, 0)
+    with pytest.raises(ValueError, match="power of two"):
+        Bf16RowsRegionLayout(8, 128, align=24)
+    with pytest.raises(ValueError, match="power of two"):
+        Bf16RowsRegionLayout(8, 128, align=8)
+
+
+@pytest.mark.parametrize(
+    "m,n,tp,region_bytes",
+    [(1, 8, 2, 256), (5, 24, 3, 256), (105, 5120, 4, 1075200), (209, 136, 8, 57088)],
+)
+def test_region_views_round_trip(m, n, tp, region_bytes):
+    """A push through the producer view of every region is read back through the consumer
+    view and through the ``[tp, m, N]`` partials view, with no overlap between regions."""
+    layout = Bf16RowsRegionLayout(m, n)
+    assert layout.region_nbytes == region_bytes
+    assert layout.slot_nbytes(tp) == tp * region_bytes
+    slot = torch.zeros(layout.slot_nbytes(tp), dtype=torch.uint8)
+    gen = torch.Generator().manual_seed(m + n + tp)
+    want = []
+    for src in range(tp):
+        block = torch.randn((m, n), generator=gen).to(torch.bfloat16)
+        region = slot[src * layout.region_nbytes : (src + 1) * layout.region_nbytes]
+        dst = layout.producer_view(region)
+        assert dst.dtype == torch.uint8 and dst.numel() == layout.payload_nbytes
+        dst.copy_(block.view(torch.uint8).view(-1))
+        want.append(block)
+    view = layout.partials_view(slot, tp)
+    assert view.dtype == torch.bfloat16 and tuple(view.shape) == (tp, m, n)
+    assert view.stride() == (layout.src_stride, n, 1)
+    for src in range(tp):
+        region = slot[src * layout.region_nbytes : (src + 1) * layout.region_nbytes]
+        got = layout.consumer_view(region)
+        assert got.dtype == torch.bfloat16 and got.shape == (m, n) and got.is_contiguous()
+        assert torch.equal(got, want[src]) and torch.equal(view[src], want[src])
+    # The view also works from the first region alone (what the transport hands it).
+    view0 = layout.partials_view(slot[: layout.region_nbytes], tp)
+    assert view0.stride() == view.stride() and torch.equal(view0, view)
+    # Writing through the partials view lands in the regions (the own GEMM's target).
+    view[tp - 1].fill_(2.0)
+    assert bool((layout.consumer_view(slot[(tp - 1) * layout.region_nbytes :]) == 2.0).all())
+    with pytest.raises(ValueError, match="1-D uint8 region"):
+        layout.consumer_view(slot[: layout.region_nbytes - 1])
+    with pytest.raises(ValueError, match="1-D uint8 region"):
+        layout.producer_view(slot.view(torch.int32))
+    with pytest.raises(ValueError, match="apart from byte"):
+        layout.partials_view(slot, tp + 1)  # the storage holds tp regions only
+
+
+@pytest.mark.parametrize("m,n,tp", [(8, 640, 4), (5, 24, 3), (105, 5120, 2)])
+def test_partials_view_follows_the_pools_region_stride(m, n, tp):
+    """Inside a grow-only pool the regions sit the POOL's region stride apart, not the
+    layout's packed ``src_stride``: after a larger reservation (a bigger token shape in the
+    warm-up, a consumer with a larger N) a boundary's partials view must take that stride to
+    read sources 1 .. tp - 1 where the pushes and the own GEMM landed (the transport passes
+    ``pool.region_nbytes``)."""
+    big = Bf16RowsRegionLayout(4 * m + 3, n + 128)  # the earlier, larger reservation
+    pool = PoolLayout.for_request(big.slot_nbytes(tp), 1, tp)
+    layout = Bf16RowsRegionLayout(m, n)  # this boundary
+    assert pool.region_nbytes > layout.region_nbytes
+    buf = torch.zeros(pool.nbytes, dtype=torch.uint8)
+    gen = torch.Generator().manual_seed(m + n + tp)
+    want = []
+    for src in range(tp):  # what push (peer_region) and the own GEMM (region) write
+        start, stop = pool.region_span(0, src, 0, layout.region_nbytes)
+        block = torch.randn((m, n), generator=gen).to(torch.bfloat16)
+        layout.producer_view(buf[start:stop]).copy_(block.view(torch.uint8).view(-1))
+        want.append(block)
+    start, stop = pool.region_span(0, 0, 0, layout.region_nbytes)
+    region0 = buf[start:stop]
+    view = layout.partials_view(region0, tp, region_stride_nbytes=pool.region_nbytes)
+    assert view.stride() == (pool.region_nbytes // 2, n, 1)
+    assert all(torch.equal(view[src], want[src]) for src in range(tp))
+    out = torch.empty((m, n), dtype=torch.bfloat16)
+    fixed_order_reduce_bf16(view, None, out)
+    assert torch.equal(out, reference_fixed_order_reduce(want))
+    # The packed stride reads source 0 only from such a pool (the trap this test pins).
+    packed = layout.partials_view(region0, tp)
+    assert torch.equal(packed[0], want[0]) and not all(
+        torch.equal(packed[src], want[src]) for src in range(1, tp)
+    )
+    with pytest.raises(ValueError, match="region_stride_nbytes must be a multiple of"):
+        layout.partials_view(region0, tp, region_stride_nbytes=layout.region_nbytes - 256)
+    with pytest.raises(ValueError, match="region_stride_nbytes must be a multiple of"):
+        layout.partials_view(region0, tp, region_stride_nbytes=pool.region_nbytes + 2)
+    with pytest.raises(ValueError, match="apart from byte"):
+        layout.partials_view(region0, tp, region_stride_nbytes=2 * pool.region_nbytes)
+
+
+# =============================================================================
+# The reduce contract: the torch chain reference and the wrapper's CPU fallback
+# =============================================================================
+
+
+def test_reference_fixed_order_reduce_rounding():
+    partials = torch.tensor([[[256.0]], [[1.0]], [[-256.0]]], dtype=torch.bfloat16)
+    # Bias rounds with source zero before FP32 accumulation. Adding it afterward gives 2.
+    assert reference_fixed_order_reduce(partials, torch.ones(1, dtype=torch.bfloat16)).item() == 1.0
+    with pytest.raises(ValueError, match="at least one partial"):
+        reference_fixed_order_reduce([])
+    # Ties round to even: 1 + 2^-8 lies halfway between 1 and 1 + 2^-7 (bf16 ulp at 1 is 2^-7).
+    tie = torch.zeros((2, 1, 8), dtype=torch.bfloat16)
+    tie[0, 0, :4] = 1.0
+    tie[1, 0, :4] = 2.0**-8
+    tie[0, 0, 4:] = 1.0 + 2.0**-7
+    tie[1, 0, 4:] = 2.0**-8
+    r = reference_fixed_order_reduce(tie)
+    assert bool((r[0, :4] == 1.0).all()) and bool((r[0, 4:] == 1.0 + 2.0**-6).all())
+    # Sequential != tree in general (a 24-binade spread with ties): the fixed order is the
+    # contract, which is why the kernel never accumulates in arrival order.
+    s = torch.tensor([[[2.0**24]], [[1.0]], [[1.0]], [[-(2.0**24)]]], dtype=torch.bfloat16)
+    seq = reference_fixed_order_reduce(s)
+    tree = ((s[0].float() + s[1].float()) + (s[2].float() + s[3].float())).to(torch.bfloat16)
+    assert float(seq) == 0.0 and float(tree) == 1.0
+    # One rounding: the fp32 chain is exact for small-spread inputs where a bf16 ring is not.
+    ring_in = torch.tensor([[[1.0, 1.0]], [[2.0**-8, 2.0**-8]], [[2.0**-8, 2.0**-8]]]).to(
+        torch.bfloat16
+    )
+    one_rounding = reference_fixed_order_reduce(ring_in)
+    ring = ((ring_in[0] + ring_in[1]) + ring_in[2]).to(torch.bfloat16)  # two bf16 roundings
+    assert bool((one_rounding == 1.0 + 2.0**-7).all()) and bool((ring == 1.0).all())
+
+
+@pytest.mark.parametrize("tp,m,n", [(2, 3, 8), (4, 6, 16), (8, 5, 24)])
+def test_fixed_order_reduce_bf16_cpu_fallback(tp, m, n):
+    """On CPU the wrapper runs the chain (no Triton): bitwise the reference, strided input."""
+    layout = Bf16RowsRegionLayout(m, n)
+    slot = torch.zeros(layout.slot_nbytes(tp), dtype=torch.uint8)
+    view = layout.partials_view(slot, tp)
+    gen = torch.Generator().manual_seed(100 + tp)
+    for src in range(tp):
+        view[src].copy_(torch.randn((m, n), generator=gen) * (0.5 + src))
+    bias = torch.randn(2 * n, generator=gen).to(torch.bfloat16)[::2]
+    assert bias.stride(0) == 2
+    out = torch.empty((m, n), dtype=torch.bfloat16)
+    assert fixed_order_reduce_bf16(view, None, out) is out
+    assert torch.equal(out, reference_fixed_order_reduce(view))
+    fixed_order_reduce_bf16(view, bias, out)
+    assert torch.equal(out, reference_fixed_order_reduce(view, bias))
+    with pytest.raises(ValueError, match=r"partials must be bf16 \[tp, m, N\]"):
+        fixed_order_reduce_bf16(view[0], None, out)
+    with pytest.raises(ValueError, match=r"strides \(S, N, 1\)"):
+        fixed_order_reduce_bf16(view.transpose(1, 2), None, out)
+    with pytest.raises(ValueError, match="out must be a contiguous bf16"):
+        fixed_order_reduce_bf16(view, None, out.float())
+    with pytest.raises(ValueError, match="out must be a contiguous bf16"):
+        fixed_order_reduce_bf16(view, None, out.t())
+    with pytest.raises(ValueError, match=r"bias must be bf16 \["):
+        fixed_order_reduce_bf16(view, bias.float(), out)
+    with pytest.raises(ValueError, match=r"bias must be bf16 \["):
+        fixed_order_reduce_bf16(view, bias[:-1], out)
+
+
+# =============================================================================
+# The row-consumer check
+# =============================================================================
+
+
+def _fp8_block_linear(k=256, n=128, bias=False, **kwargs):
+    return Linear(
+        k,
+        n,
+        bias=bias,
+        dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        **kwargs,
+    )
+
+
+def _packed_weight_scale(n: int, k: int) -> torch.Tensor:
+    """The int32 (N, ceil(ceil(K/128)/4)) MN-major layout ``transform_weights`` produces."""
+    cols = packed_weight_scale_cols(k)
+    return torch.zeros((cols, pad_up(n, 4)), dtype=torch.int32).t()[:n]
+
+
+def test_validate_fp8_block_row_consumer():
+    lin = _fp8_block_linear(k=1280, n=5120, bias=True)
+    assert lin.weight.dtype == torch.float8_e4m3fn and lin.bias.dtype == torch.bfloat16
+    with pytest.raises(ValueError, match="copy-engine reduce-scatter: .* packed int32"):
+        validate_fp8_block_row_consumer(lin)  # the checkpoint's float32 scale, before loading
+    lin.weight_scale = torch.nn.Parameter(_packed_weight_scale(5120, 1280), requires_grad=False)
+    validate_fp8_block_row_consumer(lin)
+    no_bias = _fp8_block_linear(k=3456, n=5120)
+    no_bias.weight_scale = torch.nn.Parameter(_packed_weight_scale(5120, 3456), requires_grad=False)
+    validate_fp8_block_row_consumer(no_bias)
+    with pytest.raises(ValueError, match="must be a Linear with the FP8BlockScalesLinearMethod"):
+        validate_fp8_block_row_consumer(Linear(256, 128, bias=False, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="copy-engine reduce-scatter"):
+        validate_fp8_block_row_consumer(None)
+    with pytest.raises(ValueError, match="K=192 is not a multiple of 128"):
+        validate_fp8_block_row_consumer(_fp8_block_linear(k=192))
+    lin.bias = torch.nn.Parameter(torch.zeros(5120, dtype=torch.float32), requires_grad=False)
+    with pytest.raises(ValueError, match=r"bias must be bf16 \[5120\]; got torch.float32"):
+        validate_fp8_block_row_consumer(lin)
+    lin.bias = torch.nn.Parameter(torch.zeros(5121, dtype=torch.bfloat16), requires_grad=False)
+    with pytest.raises(ValueError, match=r"bias must be bf16 \[5120\]"):
+        validate_fp8_block_row_consumer(lin)
+
+
+# =============================================================================
+# The route around the FP8 block-scale low-M GEMM
+# =============================================================================
+
+
+def _ce_rs_helper(monkeypatch):
+    """A copy-engine reduce-scatter helper whose probe accepted the mode (no group), on a
+    simulated SM100 so that the FP8 block-scale rule holds for a CPU-built Linear."""
+    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
+    ts = simulated_helper(TokenShardPlan.build(2, 8, 2, 0), reduce_scatter_mode="copy_engine")
+    ts._rs_state = SimpleNamespace(effective=True, reason="")
+    return ts
+
+
+def test_low_m_gemm_rows_keep_the_module_gemm(monkeypatch):
+    """The stock Linear runs the FP8 block-scale low-M GEMM, not DeepGEMM, on the rows its
+    ``fp8_low_m_gemm`` range serves (``1 <= M <= max_m`` contiguous bf16 rows of the 2-D input
+    its prologue forms); the fused op's per-block GEMM is DeepGEMM, so those calls keep the
+    module's GEMM and the NCCL reduce-scatter. The default range (max_m 0: an unserved shape or
+    device) and a Linear without the attribute never block."""
+    ts = _ce_rs_helper(monkeypatch)
+    lin = _fp8_block_linear(bias=True)
+    assert lin.fp8_low_m_gemm == Fp8BlockScaleLowMGemmRange()  # create_weights: max_m 0
+
+    def rows(m, dtype=torch.bfloat16):
+        return torch.zeros(m, 256, dtype=dtype)
+
+    assert ts.uses_ce_reduce_scatter(lin, rows(16)) and ts.uses_ce_reduce_scatter(lin, rows(1))
+    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=256, kernel_max_m=64)
+    for m in range(1, 257):  # the whole range, both kernels of the GEMM
+        assert not ts.uses_ce_reduce_scatter(lin, rows(m)), m
+    for m in (257, 258, 512, 4096):
+        assert ts.uses_ce_reduce_scatter(lin, rows(m)), m
+    # The rows the stock prologue flattens a [B, S, K] input to, not its leading dim.
+    assert not ts.uses_ce_reduce_scatter(lin, rows(256).view(2, 128, 256))
+    assert ts.uses_ce_reduce_scatter(lin, rows(258).view(2, 129, 256))
+    # serves() wants a contiguous input (the stock Linear runs DeepGEMM otherwise).
+    assert ts.uses_ce_reduce_scatter(lin, torch.zeros(16, 512, dtype=torch.bfloat16)[:, :256])
+    # A non-bf16 input is out by the fused op's own rule (it quantizes bf16) before the range
+    # is read, in and above the range alike.
+    assert not ts.uses_ce_reduce_scatter(lin, rows(16, torch.float32))
+    assert not ts.uses_ce_reduce_scatter(lin, rows(512, torch.float32))
+    # The other rules still decide first.
+    assert not ts.uses_ce_reduce_scatter(lin, rows(512), {"adapter": 1})  # active LoRA
+    ts._rs_state = SimpleNamespace(effective=False, reason="probe failed")
+    assert not ts.uses_ce_reduce_scatter(lin, rows(512))
+    ts._rs_state = SimpleNamespace(effective=True, reason="")
+    # No attribute (a quant method without the GEMM): never blocked by it.
+    del lin.fp8_low_m_gemm
+    assert ts.uses_ce_reduce_scatter(lin, rows(16)) and ts.uses_ce_reduce_scatter(lin, rows(512))
+
+
+def test_row_adapter_decides_on_its_padded_input(monkeypatch):
+    """Use one padded input for low-M dispatch and the selected reduce-scatter path."""
+    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
+    plan = TokenShardPlan.build(2, 5, 2, 0, row_align=2)
+    assert plan.is_padded and plan.num_tokens == 10 and plan.padded_rows == 12
+    ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
+    ts._rs_state = SimpleNamespace(
+        effective=True, reason="", note_row_consumer=lambda k, out_features=None: None
+    )
+    calls = []
+    pad_row_input = ts.pad_row_input
+
+    def pad(act: torch.Tensor) -> torch.Tensor:
+        padded = pad_row_input(act)
+        calls.append(("pad", padded))
+        return padded
+
+    def quantize(act: torch.Tensor) -> token_sharded_tp.Fp8BlockScaledActivation:
+        calls.append(("quantize", act))
+        rows, width = act.shape
+        return token_sharded_tp.Fp8BlockScaledActivation(
+            act.to(torch.float8_e4m3fn),
+            torch.zeros(rows, fp8_scale_cols(width), dtype=torch.int32),
+        )
+
+    def fused(*args) -> torch.Tensor:
+        calls.append(("ce_gemm_reduce_scatter", args[0]))
+        return torch.zeros(plan.local_rows, 128, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(ts, "pad_row_input", pad)
+    monkeypatch.setattr(token_sharded_tp, "quantize_fp8_block", quantize)
+    monkeypatch.setattr(torch.ops.trtllm, "token_sharded_fp8_ce_gemm_reduce_scatter", fused)
+    ts.reduce_scatter = lambda partial: (
+        calls.append(("reduce_scatter", partial))
+        or torch.zeros(plan.local_rows, 128, dtype=torch.bfloat16)
+    )
+    # The module's GEMM cannot run on CPU: a stand-in keyed on the input it gets.
+    monkeypatch.setattr(
+        Linear,
+        "forward",
+        lambda self, x, *a, **kw: (
+            calls.append(("gemm", x)) or torch.zeros(x.shape[0], 128, dtype=torch.bfloat16)
+        ),
+    )
+    lin = _fp8_block_linear(bias=True)  # [128, 256]: K_local 256 at tp 2
+    lin.tp_size, lin.tp_mode = 2, TensorParallelMode.ROW
+    token_sharded_modules._convert(lin, "row", ts, "blocks.0.attn1.to_out.0")
+    x = torch.randn(2, 5, 256, dtype=torch.bfloat16)
+    wide = torch.randn(2, 5, 512, dtype=torch.bfloat16)[..., :256]
+    assert not wide.is_contiguous()
+
+    def check_forward(inp: torch.Tensor, expected_calls: list[str]) -> None:
+        calls.clear()
+        out = lin(inp)
+        assert [name for name, _ in calls] == expected_calls
+        padded = calls[0][1]
+        assert padded is calls[1][1]
+        assert padded.shape == (12, 256) and padded.is_contiguous()
+        by_sample = padded.view(2, 6, 256)
+        assert torch.equal(by_sample[:, :5], inp) and not by_sample[:, 5].any()
+        assert out.shape == (len(plan.entry_batch), plan.rows_per_entry, 128)
+
+    # Padding puts the 12 rows above the low-M range.
+    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=10, kernel_max_m=10)
+    assert not ts.uses_ce_reduce_scatter(lin, x)
+    for inp in (x, wide):
+        check_forward(inp, ["pad", "quantize", "ce_gemm_reduce_scatter"])
+
+    # Low-M GEMM serves the padded, contiguous inputs.
+    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=12, kernel_max_m=12)
+    assert ts.uses_ce_reduce_scatter(lin, wide)
+    for inp in (x, wide):
+        check_forward(inp, ["pad", "gemm", "reduce_scatter"])
+
+
+# =============================================================================
+# The fused op: fake shape and tracing
+# =============================================================================
+
+
+def _op_inputs(padded_rows, k, n, with_bias):
+    """CPU operands of the fused op in the shapes and dtypes it checks (never run here)."""
+    x = torch.zeros(padded_rows, k, dtype=torch.float8_e4m3fn)
+    sf = torch.empty_strided(
+        (padded_rows, fp8_scale_cols(k)), (1, pad_up(padded_rows, 4)), dtype=torch.int32
+    )
+    w = torch.zeros(n, k, dtype=torch.float8_e4m3fn)
+    ws = _packed_weight_scale(n, k)
+    bias = torch.zeros(n, dtype=torch.bfloat16) if with_bias else None
+    return x, sf, w, ws, bias
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize(
+    "batch,seq,tp", [(1, 8, 2), (2, 5, 2), (3, 7, 4), (1, 420, 4), (2, 105, 3)]
+)
+def test_rs_op_fake_shape(batch, seq, tp, with_bias):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    plan = TokenShardPlan.build(batch, seq, tp, 0)
+    k, n = 640, 256
+    with FakeTensorMode():
+        x, sf, w, ws, bias = _op_inputs(plan.padded_rows, k, n, with_bias)
+        out = _OP(x, sf, w, ws, bias, "tp", 0, tp, batch, seq, plan.padded_seq_len)
+    assert out.shape == (plan.local_rows, n) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_rs_op_traces_with_torch_export(with_bias):
+    """A graph through the op: the group name and the plan ints are constants of the call; the
+    bias is a graph input (or the None constant)."""
+    plan = TokenShardPlan.build(1, 5, 2, 0)  # padded: S_pad = 6, m = 3
+    assert plan.padded_seq_len == 6 and plan.local_rows == 3
+    k, n = 256, 128
+
+    class Boundary(torch.nn.Module):
+        def forward(self, x, sf, w, ws, bias):
+            return _OP(x, sf, w, ws, bias, "tp", 0, 2, 1, 5, 6) + 1.0
+
+    args = _op_inputs(plan.padded_rows, k, n, with_bias)
+    ep = torch.export.export(Boundary(), args)
+    calls = [node for node in ep.graph.nodes if node.target is _OP.default]
+    assert len(calls) == 1
+    assert list(calls[0].args[5:]) == ["tp", 0, 2, 1, 5, 6]
+    bias_arg = calls[0].args[4]
+    assert (bias_arg is None) == (not with_bias)
+    assert tuple(calls[0].meta["val"].shape) == (plan.local_rows, n)
+
+
+def test_rs_op_without_a_registered_state_raises():
+    with pytest.raises(KeyError):
+        get_rs_state("no-such-group")
+    x, sf, w, ws, bias = _op_inputs(8, 256, 128, True)
+    with pytest.raises(RuntimeError, match="no CeReduceScatterState is registered for TP group"):
+        _OP(x, sf, w, ws, bias, "no-such-group", 0, 2, 1, 8, 8)
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("m", [1, 2, 5])
+def test_rs_op_chunks_destination_rows(tp, m, monkeypatch):
+    """Run the op body with a CPU transport: tails, row offsets, staging reuse and bias.
+
+    Synthetic partials encode both source and destination row. The transport checks each
+    outgoing block and supplies the remote sources' bytes without a process group.
+    """
+    chunk_rows, n, k = 2, 8, 128
+    monkeypatch.setattr(tsr, "CHUNK_ROWS", chunk_rows)
+    monkeypatch.setattr(tsr, "mn_major_scales", lambda sf: sf)
+    row_ids = torch.arange(tp * m)
+    all_rows = torch.zeros((tp * m, k), dtype=torch.float8_e4m3fn)
+    all_rows[:, 0] = (row_ids // 8).to(torch.float8_e4m3fn)
+    all_rows[:, 1] = (row_ids % 8).to(torch.float8_e4m3fn)
+    row_values = row_ids.to(torch.bfloat16)
+    bias = torch.full((n,), 0.25, dtype=torch.bfloat16)
+
+    for rank in range(tp):
+
+        class Transport:
+            boundary = ce_workspace.CeWorkspace.boundary
+
+            tp_size = tp
+
+            def __init__(self):
+                self.rank = rank
+                self.dest_order = [(rank - i) % tp for i in range(1, tp)]
+                self.start = 0
+                self.active = False
+                self.capacity = 0
+                self.pointers = set()
+
+            def covers(self, layout):
+                return self.capacity >= layout.slot_nbytes(tp)
+
+            def reserve(self, layout):
+                assert layout.rows <= chunk_rows
+                self.capacity = layout.slot_nbytes(tp)
+
+            def begin(self, slot, layout):
+                assert not self.active and self.covers(layout)
+                self.active = True
+                self.count = layout.rows
+                rows = row_values[rank * m + self.start : rank * m + self.start + self.count]
+                self.parts = torch.stack(
+                    [(rows[:, None].expand(-1, n) + src).to(torch.bfloat16) for src in range(tp)]
+                )
+                self.pushed = []
+
+            def push(self, dst, slot, block):
+                rows = row_values[dst * m + self.start : dst * m + self.start + self.count]
+                assert torch.equal(block, (rows[:, None].expand(-1, n) + rank).to(torch.bfloat16))
+                self.pointers.add(block.untyped_storage().data_ptr())
+                self.pushed.append(dst)
+
+            def own_view(self, slot):
+                return self.parts[rank]
+
+            def wait_all(self, slot):
+                assert self.pushed == self.dest_order
+
+            def partials(self, slot):
+                return self.parts
+
+            def done(self, slot):
+                self.active = False
+                self.start += self.count
+
+            def reset(self):
+                pytest.fail("the chunked op unexpectedly reset the transport")
+
+        transport = Transport()
+        state = SimpleNamespace(transport=transport, next_slot=lambda: 0)
+        monkeypatch.setattr(tsr, "get_rs_state", lambda name: state)
+
+        def gemm(x, sf, w, ws, out):
+            # Verify scales were sliced with the same destination/chunk offsets as activations.
+            decoded = 8 * x[:, 0].float() + x[:, 1].float()
+            assert torch.equal(decoded, sf[:, 0].float())
+            out.copy_((decoded[:, None] + rank).expand_as(out))
+
+        monkeypatch.setattr(tsr, "fp8_block_gemm_out", gemm)
+        _, sf, w, ws, _ = _op_inputs(tp * m, k, n, False)
+        sf[:, 0] = row_values.to(torch.int32)
+        out = tsr.ce_gemm_reduce_scatter_impl(
+            all_rows, sf, w, ws, bias, "cpu", rank, tp, 1, tp * m, tp * m
+        )
+        local = row_values[rank * m : (rank + 1) * m, None].expand(-1, n)
+        expected = reference_fixed_order_reduce(
+            [(local + src).to(torch.bfloat16) for src in range(tp)], bias
+        )
+        assert torch.equal(out, expected)
+        assert transport.start == m and not transport.active
+        assert len(transport.pointers) == 1  # one bounded staging allocation, reused each round
+        assert transport.capacity == Bf16RowsRegionLayout(min(m, chunk_rows), n).slot_nbytes(tp)
+
+
+def test_rs_prepare_caps_workspace_at_large_token_counts(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    prepared_rows, reserved = [], []
+
+    def covers(layout):
+        return bool(reserved) and reserved[-1].region_nbytes >= layout.region_nbytes
+
+    state = SimpleNamespace(
+        probe=lambda: True,
+        group_name="cpu-cap-test",
+        world_size=4,
+        consumer_ns={5120},
+        begin_forward=lambda: None,
+        transport=SimpleNamespace(covers=covers, reserve=reserved.append, _captured=False),
+    )
+
+    def prepare(plan: TokenShardPlan) -> None:
+        prepared_rows.append(plan.local_rows)
+        CeReduceScatterState.prepare(state, plan)
+
+    state.prepare = prepare
+    plan = TokenShardPlan.build(1, 768, 4, 0)
+    tp = simulated_helper(plan, reduce_scatter_mode="auto")
+    tp._rs_state = state
+    monkeypatch.setattr(tp, "_check_rank_agreement", lambda *args: None)
+    for tokens, expected_reservations in ((768, 0), (32764, 0), (32768, 1), (65536, 1), (768, 1)):
+        tp.begin(1, tokens)
+        assert len(reserved) == expected_reservations
+    assert prepared_rows == [8192, 16384]
+    assert reserved[-1].rows == tsr.CHUNK_ROWS
+    assert reserved[-1].slot_nbytes(4) == 320 * 1024**2
+
+
+# =============================================================================
+# CeReduceScatterState on a gloo group: the probe falls back, the registry lifecycle
+# =============================================================================
+
+
+class _Recorder:
+    """Stands in for ``tensorrt_llm.logger.logger`` inside the worker."""
+
+    def __init__(self):
+        self.warnings: list[str] = []
+        self.infos: list[str] = []
+
+    def warning(self, msg, *args, **kwargs):
+        self.warnings.append(str(msg))
+
+    def info_once(self, msg, *args, **kwargs):
+        self.infos.append(str(msg))
+
+    def info(self, msg, *args, **kwargs):
+        self.infos.append(str(msg))
+
+
+def _state_logic(rank, world_size, device):
+    group = dist.group.WORLD
+    name = group.group_name
+    recorder = _Recorder()
+    tsr.logger = ce_workspace.logger = ce_transport.logger = recorder
+    with pytest.raises(ValueError, match="process group; got None"):
+        CeReduceScatterState(None, name)
+    with pytest.raises(ValueError, match="timeout_ms >= 0"):
+        CeReduceScatterState(group, name, timeout_ms=-1)
+    state = CeReduceScatterState(group, name)
+    assert state.tp_size == world_size and state.rank == rank
+    assert not state.effective and state.reason == "not probed yet"
+    assert register_rs_state(state) is state
+    assert register_rs_state(CeReduceScatterState(group, name)) is state  # two TPs share one
+    assert get_rs_state(name) is state
+    state.note_row_consumer(1280, 5120)
+    state.note_row_consumer(3456, 5120)
+    state.note_row_consumer(640)  # K only: the op sizes the pool at its first eager call
+    with pytest.raises(ValueError, match="positive multiple of 128"):
+        state.note_row_consumer(100, 5120)
+    with pytest.raises(ValueError, match="N must be >= 1"):
+        state.note_row_consumer(128, 0)
+    assert state.consumer_ns == {5120}
+    plan = TokenShardPlan.build(1, 8, world_size, rank)
+    state.prepare(plan)  # probes: a gloo group is not a CUDA NCCL group
+    assert not state.effective and "transport unavailable" in state.reason
+    assert state.transport is None and state.pool is None
+    assert len(recorder.warnings) == 1 and state.reason in recorder.warnings[0]
+    assert "CE transport unavailable" in recorder.warnings[0]
+    state.prepare(plan)  # probed once: no second warning, still a no-op
+    assert len(recorder.warnings) == 1 and not recorder.infos
+    assert SLOTS == 1 and [state.next_slot() for _ in range(3)] == [0, 0, 0]
+    state.begin_forward()
+    assert state.next_slot() == 0
+    # The op refuses (rank-symmetrically) when the state is registered but not effective.
+    x, sf, w, ws, bias = _op_inputs(plan.padded_rows, 256, 128, True)  # the bias on every rank
+    with pytest.raises(RuntimeError, match="not effective"):
+        _OP(x, sf, w, ws, bias, name, rank, world_size, 1, 8, plan.padded_seq_len)
+
+    release_rs_state(name)
+    with pytest.raises(KeyError):
+        get_rs_state(name)
+    state.close()  # idempotent
+    release_rs_state(name)  # no-op without a state
+    # A closed state refuses to start a forward (a sibling helper still holding it is told).
+    assert not state.effective and state.reason == "closed"
+    with pytest.raises(RuntimeError, match="is closed"):
+        state.prepare(plan)
+    # A fresh state for the same name probes again (and warns again, once).
+    fresh = register_rs_state(CeReduceScatterState(group, name))
+    assert fresh is not state and get_rs_state(name) is fresh
+    fresh.prepare(plan)
+    assert len(recorder.warnings) == 2
+    fresh.close()
+    # The RS registry is separate from the gather's.
+    from tensorrt_llm._torch.visual_gen.parallel import token_sharded_ce_gather as tsg
+
+    with pytest.raises(KeyError):
+        tsg.get_state(name)
+
+
+def _worker(rank, world_size, test_fn, init_file):
+    os.environ["TLLM_DISABLE_MPI"] = "1"
+    dist.init_process_group(
+        backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
+    )
+    try:
+        test_fn(rank, world_size, torch.device("cpu"))
+        dist.barrier()
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2, 3])
+def test_rs_state_on_gloo(world_size, tmp_path):
+    init_file = str(tmp_path / "rendezvous")
+    mp.spawn(_worker, args=(world_size, _state_logic, init_file), nprocs=world_size, join=True)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

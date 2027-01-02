@@ -971,6 +971,7 @@ search-path = [
     "tests",
     "tests/unittest",
     "tests/integration",
+    "tests/microbenchmarks",
     "examples",
     "examples/llm-api",
     "examples/llm-api/out_of_tree_example",

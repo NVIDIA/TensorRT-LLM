@@ -22,7 +22,7 @@ import torch.distributed as dist
 
 from tensorrt_llm.logger import logger
 
-from .symm_mem_pool import SymmMemPool, probe_symmetric_memory
+from .symm_mem_pool import DEFAULT_TIMEOUT_MS, SymmMemPool, probe_symmetric_memory
 
 
 class CeTransportUnrecoverableError(RuntimeError):
@@ -76,7 +76,12 @@ class CeTransport:
     @classmethod
     @torch.inference_mode(False)
     def create(
-        cls, group: dist.ProcessGroup, device: torch.device, min_channels: int
+        cls,
+        group: dist.ProcessGroup,
+        device: torch.device,
+        min_channels: int,
+        *,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
     ) -> "CeTransport | None":
         """Create on group at the local CUDA device, returning None on collective rejection.
 
@@ -99,7 +104,7 @@ class CeTransport:
             transport = None
             if not error:
                 try:
-                    transport = cls(SymmMemPool(group, device, probe_fused_waits=True))
+                    transport = cls(SymmMemPool(group, device, timeout_ms, probe_fused_waits=True))
                 except RuntimeError as exc:
                     error = str(exc)
             jit_error = ""
@@ -206,8 +211,7 @@ class CeTransport:
             self._completed += 1
             self._unfinished = False
         except BaseException:
-            if torch.cuda.is_current_stream_capturing():
-                self._join_copies()
+            self._join_copies()
             raise
         finally:
             self._expected = None
@@ -234,11 +238,11 @@ class CeTransport:
     ) -> tuple[torch.cuda.Event, ...]:
         """Run copy_to(peer) and signal on each peer's stream after preceding compute.
 
-        Keep each source alive and unmodified until its copies complete. For a temporary source,
-        call src.record_stream(torch.cuda.current_stream()) inside copy_to. Reuse the source on
-        the ordered compute stream only after normal boundary exit or successful collective eager
-        recovery. When requested, return one event per destination recorded immediately after its
-        signal.
+        Keep each source alive and unmodified until the boundary exits.
+        Every exit joins copy streams into the compute stream before sources can be released.
+        A source released inside the boundary needs src.record_stream(torch.cuda.current_stream()) inside copy_to.
+        Reuse symmetric storage only after normal completion or successful collective recovery.
+        When requested, return one event per destination after its signal.
         """
         if self._expected is None:
             raise RuntimeError("A CE push requires an active boundary.")
@@ -299,15 +303,18 @@ class CeTransport:
             self.wait_ready(src, channel)
 
     @torch.inference_mode(False)
-    def recover(self) -> bool:
+    def recover(self, *, control_group: dist.ProcessGroup | None = None) -> bool:
         """Recover collectively after all ranks interrupt the same eager boundary on the host.
 
         Call only when every rank stopped before entering the completion fence and every
         enqueued data wait has a matching signal. If one rank enters the fence while another
         aborts, a pending device wait can also block this recovery collective. Mixed completion,
         an unmatched wait, or a lost peer requires restarting the group at its deadline.
+
+        An optional CPU control group lets state agreement refuse mixed completion without
+        waiting behind the interrupted CUDA work. Its members must match the pool's ranks.
         """
-        if not self._enabled:
+        if not self._enabled and control_group is None:
             return False
         if self._expected is not None or torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Recover eagerly, outside the active CE boundary.")
@@ -318,9 +325,15 @@ class CeTransport:
             self._can_drain and not self._launch_pending,
             self._sent,
             self._received,
+            self._enabled,
         )
-        dist.all_gather_object(states, state, group=self.pool.group)
-        if not any(interrupted for _, interrupted, _, _, _ in states):
+        dist.all_gather_object(
+            states, state, group=self.pool.group if control_group is None else control_group
+        )
+        if not all(s[5] for s in states):
+            self._enabled = False
+            return False
+        if not any(s[1] for s in states):
             return True
         if len({s[0] for s in states}) != 1 or not all(s[1] and s[2] for s in states):
             self._enabled = False

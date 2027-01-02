@@ -814,6 +814,33 @@ class ParallelConfig(StrictBaseModel):
         ),
     )
 
+    tp_gather_mode: Literal["nccl", "auto", "copy_engine"] = Field(
+        "nccl",
+        status="prototype",
+        description=(
+            "Token-sharded TP input gather backend for eligible FP8 block-scale projections. "
+            "'nccl' uses NCCL. 'auto' uses NCCL when the backend or projection is ineligible. "
+            "'copy_engine' raises if the copy-engine backend is unavailable. "
+            "Pool allocation failures do not trigger NCCL fallback. "
+            "They fail warmup or the current request; during CUDA graph capture they require worker restart. "
+            "Non-default values require tp_layout='token_sharded'."
+        ),
+    )
+    tp_reduce_scatter_mode: Literal["nccl", "auto", "copy_engine"] = Field(
+        "nccl",
+        status="prototype",
+        description=(
+            "Token-sharded TP output reduction backend for eligible FP8 block-scale projections. "
+            "'nccl' uses NCCL. 'auto' uses NCCL when copy engines are unavailable "
+            "or a shard has fewer than 8192 rows per TP rank. "
+            "'copy_engine' requires copy-engine support at startup and permits smaller shards. "
+            "Both copy-engine modes use NCCL for shapes that exceed a captured pool. "
+            "Pool allocation failures do not trigger NCCL fallback. "
+            "They fail warmup or the current request; during CUDA graph capture they require worker restart. "
+            "Non-default values require tp_layout='token_sharded'."
+        ),
+    )
+
     @property
     def token_sharded_tp(self) -> bool:
         """True iff ``tp_layout`` is ``'token_sharded'`` (test this, not the field's truthiness)."""
@@ -900,6 +927,13 @@ class ParallelConfig(StrictBaseModel):
     @model_validator(mode="after")
     def _validate_tp_layout(self) -> "ParallelConfig":
         # async_ulysses is excluded transitively (it requires ulysses_size > 1).
+        if not self.token_sharded_tp and (
+            self.tp_gather_mode != "nccl" or self.tp_reduce_scatter_mode != "nccl"
+        ):
+            raise ValueError(
+                "parallel_config.tp_gather_mode and tp_reduce_scatter_mode require "
+                "tp_layout='token_sharded' for values other than 'nccl'."
+            )
         if self.token_sharded_tp:
             if self.tp_size == 1:
                 raise ValueError(

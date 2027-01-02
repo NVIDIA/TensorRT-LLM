@@ -1201,6 +1201,69 @@ def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None
         assert valid
 
 
+@pytest.mark.parametrize(
+    ("parallel_config", "valid"),
+    [
+        ({}, True),
+        ({"tp_gather_mode": "nccl", "tp_reduce_scatter_mode": "nccl"}, True),
+        ({"tp_layout": "replicated", "tp_gather_mode": "nccl"}, True),
+        ({"tp_layout": "token_sharded", "tp_size": 2}, True),
+        *[
+            (
+                {
+                    "tp_layout": "token_sharded",
+                    "tp_size": 4,
+                    "tp_gather_mode": gather,
+                    "tp_reduce_scatter_mode": reduce_scatter,
+                },
+                True,
+            )
+            for gather in ("nccl", "auto", "copy_engine")
+            for reduce_scatter in ("nccl", "auto", "copy_engine")
+        ],
+        *[
+            ({**layout, field: value}, False)
+            for layout in ({}, {"tp_layout": None}, {"tp_layout": "replicated"})
+            for field in ("tp_gather_mode", "tp_reduce_scatter_mode")
+            for value in ("auto", "copy_engine")
+        ],
+        *[
+            ({"tp_layout": "token_sharded", "tp_size": 4, field: value}, False)
+            for field, value in (
+                ("tp_gather_mode", "invalid"),
+                ("tp_gather_mode", None),
+                ("tp_reduce_scatter_mode", "invalid"),
+                ("tp_reduce_scatter_mode", None),
+                ("gather_mode", "nccl"),
+                ("reduce_scatter_mode", "nccl"),
+                ("row_align", 1),
+                ("tp_size", 1),
+                ("ulysses_size", 2),
+                ("ring_size", 2),
+                ("attn2d_size", [2, 1]),
+                ("async_ulysses", True),
+            )
+        ],
+        ({"tp_layout": "token_sharded"}, False),
+    ],
+)
+def test_visual_gen_collective_controls_match_runtime(
+    schemas: dict[str, dict], parallel_config: dict, valid: bool
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"parallel_config": parallel_config}
+    errors = list(Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+    if valid:
+        VisualGenArgs(**config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs(**config)
+
+
 def _tagged_unions(node: object):
     if isinstance(node, dict):
         if "discriminator" in node:

@@ -14,6 +14,7 @@
 # limitations under the License.
 """Base classes for VisualGen model components."""
 
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -27,6 +28,7 @@ from tensorrt_llm.visual_gen.sparse_attention import BaseSparseAttentionConfig
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner
+    from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 
 class BaseDiffusionModel(nn.Module):
@@ -34,6 +36,7 @@ class BaseDiffusionModel(nn.Module):
 
     # Set to True by models that implement parallel_config.tp_layout='token_sharded'.
     _supports_token_sharded_tp = False
+    sharder: "SequenceSharder | None" = None
     # Set to True by models that apply ``TokenReorder`` around their block stack, so
     # ``sparse_attention_config.token_order`` takes effect.
     _supports_token_order = False
@@ -53,6 +56,16 @@ class BaseDiffusionModel(nn.Module):
         self.component_name = model_config.component_name
         self.pretrained_config = model_config.pretrained_config
 
+    def cuda_graph_capture_guard(
+        self, *_args: object, **_kwargs: object
+    ) -> AbstractContextManager[None]:
+        """Guard model capture through the token-sharded helper when present."""
+        from ..parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+        if isinstance(self.sharder, TokenShardedSequenceSharder):
+            return self.sharder.graph_capture()
+        return nullcontext()
+
     def _apply_tp_layout(self) -> None:
         """Apply ``parallel_config.tp_layout``; call at the end of ``__init__``."""
         if not self.model_config.parallel.token_sharded_tp:
@@ -63,6 +76,9 @@ class BaseDiffusionModel(nn.Module):
         tp = TokenShardedTP.from_model_config(self.model_config)
         self.sharder = TokenShardedSequenceSharder(tp)
         convert_to_token_sharded_tp(self, tp)
+        if tp.copy_engine_requested:
+            # Module hooks run outside forward's CUDA graph wrapper, including cache hits.
+            self.register_forward_pre_hook(tp.before_forward)
 
     def forward(self, *args, timestep: torch.Tensor | None = None, **kwargs):
         """Run the diffusion transformer.

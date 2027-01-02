@@ -660,6 +660,53 @@
       "additionalProperties": false,
       "allOf": [
         {
+          "else": {
+            "properties": {
+              "tp_gather_mode": {
+                "const": "nccl"
+              },
+              "tp_reduce_scatter_mode": {
+                "const": "nccl"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "tp_layout": {
+                "const": "token_sharded"
+              }
+            },
+            "required": [
+              "tp_layout"
+            ]
+          },
+          "then": {
+            "properties": {
+              "async_ulysses": {
+                "const": false
+              },
+              "attn2d_size": {
+                "const": [
+                  1,
+                  1
+                ]
+              },
+              "ring_size": {
+                "const": 1
+              },
+              "tp_size": {
+                "minimum": 2
+              },
+              "ulysses_size": {
+                "const": 1
+              }
+            },
+            "required": [
+              "tp_size"
+            ]
+          }
+        },
+        {
           "if": {
             "properties": {
               "ulysses_head_plan": {
@@ -787,6 +834,18 @@
           "title": "Text Encoder Tp Size",
           "type": "integer"
         },
+        "tp_gather_mode": {
+          "default": "nccl",
+          "description": "Token-sharded TP input gather backend for eligible FP8 block-scale projections. 'nccl' uses NCCL. 'auto' uses NCCL when the backend or projection is ineligible. 'copy_engine' raises if the copy-engine backend is unavailable. Pool allocation failures do not trigger NCCL fallback. They fail warmup or the current request; during CUDA graph capture they require worker restart. Non-default values require tp_layout='token_sharded'.",
+          "enum": [
+            "nccl",
+            "auto",
+            "copy_engine"
+          ],
+          "status": "prototype",
+          "title": "Tp Gather Mode",
+          "type": "string"
+        },
         "tp_layout": {
           "anyOf": [
             {
@@ -804,6 +863,18 @@
           "description": "Activation layout between TP projections: 'replicated' (all-reduce TP; the default when unset) or 'token_sharded' (each TP rank holds 1/tp_size of the tokens; each all-reduce becomes a reduce-scatter plus an all-gather). 'token_sharded' requires tp_size > 1 and no ulysses/ring/attn2d.",
           "status": "prototype",
           "title": "Tp Layout"
+        },
+        "tp_reduce_scatter_mode": {
+          "default": "nccl",
+          "description": "Token-sharded TP output reduction backend for eligible FP8 block-scale projections. 'nccl' uses NCCL. 'auto' uses NCCL when copy engines are unavailable or a shard has fewer than 8192 rows per TP rank. 'copy_engine' requires copy-engine support at startup and permits smaller shards. Both copy-engine modes use NCCL for shapes that exceed a captured pool. Pool allocation failures do not trigger NCCL fallback. They fail warmup or the current request; during CUDA graph capture they require worker restart. Non-default values require tp_layout='token_sharded'.",
+          "enum": [
+            "nccl",
+            "auto",
+            "copy_engine"
+          ],
+          "status": "prototype",
+          "title": "Tp Reduce Scatter Mode",
+          "type": "string"
         },
         "tp_size": {
           "default": 1,

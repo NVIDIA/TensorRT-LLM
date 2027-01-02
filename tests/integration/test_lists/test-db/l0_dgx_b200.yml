@@ -100,7 +100,7 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_head_chunked_exchange[4]
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_whole_group_dynamic_fp8
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_vae_group_full_world_cfg2_tp2_copy_engine or test_tp2_attn2d_2x1_groups"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "not gpu2 and not gpu8"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "not (test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP)"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "not 8gpu"
@@ -204,7 +204,7 @@ l0_dgx_b200:
   # ------------- VisualGen multi-GPU tests ---------------
   - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (TestTPAttention or test_tp_ulysses_combined)"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"
-  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups)"
+  - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "not (test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_vae_group_full_world_cfg2_tp2_copy_engine or test_tp2_attn2d_2x1_groups)"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py -k "not test_cfg2_ulysses2_pvae2"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_transformer_parallel.py -k "8gpu"
@@ -269,6 +269,7 @@ l0_dgx_b200:
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_ulysses2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2_attn2d_2x1]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[cfg2_tp2_ts]
+  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_fp8_ce_reduce_scatter_quality
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_nixl[DeepSeek-V3-Lite-fp8]
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
   # The entries that test_moe_multi_gpu_premerge replaces before merge, and the CUTLASS FP8

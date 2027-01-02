@@ -110,6 +110,12 @@ class _TensorKeyName:
 KeyPart: TypeAlias = Tuple[str | _TensorKeyName, Hashable]
 # Full CUDA graph cache key, stored as a tuple so it can be used as a dict key.
 KeyType: TypeAlias = Tuple[KeyPart, ...]
+ReplayGuard: TypeAlias = Callable[[], contextlib.AbstractContextManager[None]]
+CaptureGuard: TypeAlias = Callable[..., contextlib.AbstractContextManager[None]]
+
+
+def _no_capture_guard(*_args: object, **_kwargs: object) -> contextlib.AbstractContextManager[None]:
+    return contextlib.nullcontext()
 
 
 class ExtraKeyFn(Protocol):
@@ -187,6 +193,8 @@ class CUDAGraphRunner:
         self._shared_pool = shared_pool
         self._extra_key_fns: Dict[str, ExtraKeyFn] = {}
         self._extra_key_capture_limits: Dict[str, int] = {}
+        self._replay_guard: ReplayGuard = contextlib.nullcontext
+        self._capture_guard: CaptureGuard = _no_capture_guard
         self._warned_max_graphs: bool = False
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
@@ -206,6 +214,8 @@ class CUDAGraphRunner:
         self._ce_replay_hook: Optional[Callable[[], None]] = None
         self._ce_use_counts: Optional[Callable[[], Dict["HeadChunkedUlysses", int]]] = None
         self._graph_ce_exchanges: Dict[KeyType, Tuple["HeadChunkedUlysses", ...]] = {}
+        self._replay_use_counts: Optional[Callable[[], Dict[object, int]]] = None
+        self._graph_requires_replay_guard: Dict[KeyType, bool] = {}
 
     def set_ce_replay_hook(
         self,
@@ -375,9 +385,16 @@ class CUDAGraphRunner:
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
             ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
+            replay_before = self._replay_use_counts() if self._replay_use_counts else {}
             with nccl_window_graph_capture(graph, graph_pool, stream=capture_stream):
                 output = fn(*static_args, **static_kwargs)
             self._record_ce_capture(key, ce_before)
+            if self._replay_use_counts is not None:
+                replay_after = self._replay_use_counts()
+                self._graph_requires_replay_guard[key] = any(
+                    count > replay_before.get(workspace, 0)
+                    for workspace, count in replay_after.items()
+                )
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -389,7 +406,18 @@ class CUDAGraphRunner:
         if self._shared_pool is not None and self._shared_pool.handle is None:
             self._shared_pool.handle = self.memory_pool
 
-    def replay(
+    def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+        # Include input copies: a peer may already have submitted device waits when a
+        # local copy fails, even though this rank has not submitted its graph yet.
+        guard = (
+            self._replay_guard
+            if self._graph_requires_replay_guard.get(key, True)
+            else contextlib.nullcontext
+        )
+        with guard():
+            return self._replay(key, args, kwargs)
+
+    def _replay(
         self,
         key: KeyType,
         args: Tuple[Any, ...],
@@ -413,7 +441,14 @@ class CUDAGraphRunner:
         self.graphs[key].replay()
         return self.graph_outputs[key]
 
-    def wrap(self, fn):
+    def wrap(
+        self,
+        fn,
+        *,
+        replay_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[CaptureGuard] = None,
+        replay_use_counts: Optional[Callable[[], Dict[object, int]]] = None,
+    ):
         """Wrap a callable with CUDA graph capture/replay.
 
         Returns a drop-in replacement that:
@@ -422,6 +457,10 @@ class CUDAGraphRunner:
         - On subsequent calls with the same graph key: replays the graph
         - Falls back to eager if disabled or past capture limits
         """
+
+        self._replay_guard = replay_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or _no_capture_guard
+        self._replay_use_counts = replay_use_counts
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -433,8 +472,9 @@ class CUDAGraphRunner:
             if key not in self.graphs:
                 if not self.allow_capture or not self._within_capture_limits(key):
                     return fn(*args, **kwargs)
-                self.capture(key, fn, args, kwargs)
-                return self.replay(key, args, kwargs)
+                with self._capture_guard(*args, **kwargs):
+                    self.capture(key, fn, args, kwargs)
+                    return self.replay(key, args, kwargs)
             else:
                 return self.replay(key, args, kwargs)
 
@@ -443,6 +483,7 @@ class CUDAGraphRunner:
     def clear(self):
         """Releases all captured graphs and the associated memory pool."""
         self._graph_ce_exchanges.clear()
+        self._graph_requires_replay_guard.clear()
         self._warned_max_graphs = False
         if not self.graphs:
             return
@@ -661,7 +702,7 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         self.replay(key, args, {})
         return output
 
-    def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+    def _replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         self._prepare_replay(key)
         static_args, _ = self.static_inputs[key]
         copies = [  # a chained input already is the graph's buffer
@@ -685,7 +726,18 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         self._eager_keys.clear()
         self._eager_keys_capped = False
 
-    def wrap(self, fn):
+    def wrap(
+        self,
+        fn,
+        *,
+        replay_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[CaptureGuard] = None,
+        replay_use_counts: Optional[Callable[[], Dict[object, int]]] = None,
+    ):
+        self._replay_guard = replay_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or _no_capture_guard
+        self._replay_use_counts = replay_use_counts
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             if not self.enabled:
@@ -761,7 +813,8 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
                     bound = inspect.BoundArguments(self._signature, tree_unflatten(rebuilt, spec))
                     return fn(*bound.args, **bound.kwargs)
 
-                return self.capture(key, call_with_tensors, tensors, {})
+                with self._capture_guard(*args, **kwargs):
+                    return self.capture(key, call_with_tensors, tensors, {})
             call = self._forward_context.current()
             if call is not None:
                 call.replayed = True
@@ -790,6 +843,19 @@ def wrap_blocks_with_cuda_graphs(
         shared_pool = SharedGraphPool()
     # Weak, so clearing the runners releases the buffers.
     block_outputs: "weakref.WeakValueDictionary[int, torch.Tensor]" = weakref.WeakValueDictionary()
+    sharder = getattr(model, "sharder", None)
+    from .parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+    if isinstance(sharder, TokenShardedSequenceSharder):
+        capture_guard = sharder.graph_capture_for_block
+        replay_guard = sharder.graph_replay
+        replay_use_counts = sharder.graph_ce_use_counts
+    else:
+        capture_guard = getattr(sharder, "graph_capture_for_block", None) or getattr(
+            sharder, "graph_capture", None
+        )
+        replay_guard = getattr(sharder, "graph_replay", None)
+        replay_use_counts = getattr(sharder, "graph_ce_use_counts", None)
 
     runners: Dict[str, BlockCUDAGraphRunner] = {}
     for block_attr in block_attrs:
@@ -805,6 +871,11 @@ def wrap_blocks_with_cuda_graphs(
                 shared_pool,
                 name=runner_name,
             )
-            block.forward = runner.wrap(block.forward)
+            block.forward = runner.wrap(
+                block.forward,
+                replay_guard=replay_guard,
+                replay_use_counts=replay_use_counts,
+                capture_guard=capture_guard,
+            )
             runners[runner_name] = runner
     return runners
