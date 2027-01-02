@@ -84,6 +84,9 @@ A batch is dispatched as soon as **any** of these fires: it reaches `--max_batch
 adding the next request would exceed the engine's `--max_num_tokens` budget, or the
 `--max_queue_delay` hold window elapses.
 
+Set `--max_queue_delay 0` to batch inputs already queued without waiting for more inputs.
+Batch-size and token-budget limits still apply.
+
 ### Migrating from the Triton Inference Server dynamic batcher
 
 If you currently serve an encoder model with the Triton `inflight_batcher_llm` backend
