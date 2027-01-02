@@ -712,6 +712,18 @@ def test_musespark_unclosed_json_string_falls_back_to_plain_text(
     assert normal.strip() == answer
 
 
+def test_musespark_unclosed_invoke_before_newline_in_answer_keeps_content(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """An unfinished invoke tag at EOF must not skip JSON-to-plain-text recovery."""
+    base_text, base_answer = MS_UNCLOSED_STRING_TEXTS["newline_in_answer"]
+    prefix = base_text[: base_text.index(base_answer)]
+    answer = 'Quote " <atem:invoke name=x "Done.\nBye.'
+    r = MuseSparkToolParser().detect_and_parse(prefix + answer, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {})]
+    assert r.normal_text == answer
+
+
 @pytest.mark.parametrize("space", ["\u00a0", "\u3000", "\x0b"], ids=["nbsp", "ideographic", "vtab"])
 def test_musespark_json_body_padded_with_other_white_space_is_json(
     space: str, musespark_sample_tools: list[ChatCompletionToolsParam]
@@ -1055,6 +1067,36 @@ def test_musespark_parameter_name_runs_to_its_closing_quote(musespark_parser, na
     expected = [(0, "lookup", {name: 7})]
     assert musespark_calls_as_dicts(musespark_parser.detect_and_parse(text, []).calls) == expected
     _, calls = musespark_stream_chunks(MuseSparkToolParser(), [], text, [3] * (len(text) // 3))
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+
+
+@pytest.mark.parametrize(
+    "invoke_attr,param_attr",
+    [
+        (' note="temp < 10"', ""),
+        ("", ' note="temp < 10"'),
+        (' note="temp < 10"', ' hint="a < b"'),
+    ],
+)
+def test_musespark_trailing_attributes_with_less_than(
+    musespark_parser, musespark_sample_tools, invoke_attr, param_attr
+):
+    """Trailing attributes containing '<' on invoke or parameter tags stay accepted."""
+    text = musespark_block(
+        f'<atem:invoke name="get_weather"{invoke_attr}>'
+        f'<atem:parameter name="city"{param_attr}>Paris</atem:parameter>'
+        "</atem:invoke>"
+    )
+    expected = [(0, "get_weather", {"city": "Paris"})]
+    assert (
+        musespark_calls_as_dicts(
+            musespark_parser.detect_and_parse(text, musespark_sample_tools).calls
+        )
+        == expected
+    )
+    _, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [4] * (len(text) // 4)
+    )
     assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
 
 
