@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1973,8 +1973,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and (pending_ctx or starved_ctx)
                 else {}
             )
-            if prefix_waits:
-                self.kv_cache_manager.count_prefix_waits(len(prefix_waits))
         if self._ctx_demote_exact and prefix_waits:
             # The probe of a waiting request predates the prefix it waits for;
             # it is probed again once it stops waiting.
@@ -2006,6 +2004,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         prior_waiter_ids: set[int] = {
             req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
         }
+        prefix_deferrals = 0
         starved_candidates = starved_ctx
         # Only lend the budget where an allocation failure cannot preempt the prefix owner.
         if (
@@ -2018,6 +2017,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             starved_candidates = [
                 req for req in starved_ctx if req.py_request_id not in prior_waiter_ids
             ]
+            # These waiters lend their reservations and bypass the admission loop.
+            prefix_deferrals = len(starved_ctx) - len(starved_candidates)
         # Reserve each remaining share before filling the budget in shortest-first order.
         starved_shares = self._starved_ctx_shares(starved_candidates, budget)
         budget.hold(sum(starved_shares), len(starved_candidates))
@@ -2080,6 +2081,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # the invariant below.
                     owner_id = prefix_waits[req.py_request_id]
                     if owner_id is None or any(r.py_request_id == owner_id for r in scheduled_ctx):
+                        prefix_deferrals += 1
                         # A waiting request can still have a reservation for this pass.
                         uncount(req)
                         continue
@@ -2259,6 +2261,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 defer_remote_tail_context=True,
                 prefix_waits=prefix_waits,
             )
+
+        # A retry reuses the plan. Report only the waits in the final attempt.
+        if prefix_deferrals:
+            self.kv_cache_manager.count_prefix_waits(prefix_deferrals)
 
         if self._ctx_demote_uncached_tokens:
             active_ids = {req.py_request_id for req in active_requests}
