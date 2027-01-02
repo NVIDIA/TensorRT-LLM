@@ -78,7 +78,7 @@ NVLink with EGM segments that the store host donor provides (see
 `MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
 EGM and the KV pool by NVLink copy, with no registration and no staging. Each
 load groups its copies by source segment, an asynchronous load of at least
-`EGM_LOAD_STREAMS` x `FANOUT_MIN_PAGES` pages is spread over that many copy
+`egm_load_streams` x `FANOUT_MIN_PAGES` pages is spread over that many copy
 threads, saves keep the store's placement, and the executor loop is asked to
 leave the legacy default stream.
 """
@@ -169,13 +169,26 @@ SAVE_DRAIN_TIMEOUT = 30.0
 
 # These per-key results from `batch_get_into_multi_buffers` guarantee that
 # no transfer can still write the destination. Mooncake reports a missing
-# object or invalid replica before it submits a transfer. It reports an
-# expired read lease before submission or after the transfer completes.
-# In the latter case the bytes may be stale, so recompute the page.
-_INVALID_REPLICA = -702
+# object, an invalid replica, and the replica lookup's REPLICA_IS_NOT_READY,
+# REPLICA_NOT_FOUND and REPLICA_IS_GONE before it submits a transfer. It
+# reports an expired read lease before submission or after the transfer
+# completes. In the latter case the bytes may be stale, so recompute the page.
 _OBJECT_NOT_FOUND = -704
+_INVALID_REPLICA = -702
+_REPLICA_IS_NOT_READY = -703
 _LEASE_EXPIRED = -707
-_QUIESCENT_GET_FAILURES = frozenset({_OBJECT_NOT_FOUND, _INVALID_REPLICA, _LEASE_EXPIRED})
+_REPLICA_NOT_FOUND = -710
+_REPLICA_IS_GONE = -712
+_QUIESCENT_GET_FAILURES = frozenset(
+    {
+        _OBJECT_NOT_FOUND,
+        _INVALID_REPLICA,
+        _REPLICA_IS_NOT_READY,
+        _LEASE_EXPIRED,
+        _REPLICA_NOT_FOUND,
+        _REPLICA_IS_GONE,
+    }
+)
 
 #: One parked request's load, as the load threads take it off their queue: the
 #: request id, its page transfers, when it was queued, and the allocation fence
@@ -263,10 +276,6 @@ def _batched(items: Sequence, size: int):
         yield items[start : start + size]
 
 
-#: Copy threads one asynchronous EGM load is spread over: Mooncake issues a
-#: caller's NVLink copies on that thread's own stream, and one stream does not
-#: reach the link's bandwidth.
-EGM_LOAD_STREAMS = 2
 #: Fewest pages a load range gets when one load is split over several streams.
 #: Smaller loads stay on one stream, where the extra handoffs cost more than
 #: the parallel reads save.
@@ -1504,6 +1513,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Arm the EGM path: copies go straight into the KV pages, grouped by
         segment, with nothing registered and nothing staged."""
         self._egm_direct = True
+        if self._config.egm_direct_batch is not None:
+            self._async_batch_size = self._config.egm_direct_batch
 
     def _warn_raised_to_one_page(
         self, labels: List[str], budget: int, page_bytes: int, *, split: bool = False
@@ -2227,7 +2238,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         before this reports or raises: a range that raised must not hide
         another one still writing KV pages.
         """
-        ranges = list(_fanout_ranges(len(keys), EGM_LOAD_STREAMS))
+        ranges = list(_fanout_ranges(len(keys), self._config.egm_load_streams))
         results: List[Any] = [None] * len(ranges)
 
         def run(slot: int) -> None:
