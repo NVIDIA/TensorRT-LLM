@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Inkling 2 route: the gated deployment is admitted, and each other one is
 refused with the condition it lacks."""
@@ -22,6 +22,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     KvCacheConnectorConfig,
     LoraConfig,
+    MoeConfig,
     MTPDecodingConfig,
     RocketSparseAttentionConfig,
     SkipSoftmaxAttentionConfig,
@@ -32,6 +33,14 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _determinism_env_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate routing tests from ambient deterministic-mode environment variables."""
+    for name in ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"):
+        monkeypatch.delenv(name, raising=False)
+
 
 _SM103 = (10, 3)
 _TEP4 = dict(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4)
@@ -59,6 +68,7 @@ def _model_config(
     pretrained: Optional[PretrainedConfig] = None,
     spec_config: Optional[MTPDecodingConfig] = None,
     sparse_attention_config: Optional[BaseSparseAttentionConfig] = None,
+    moe_disable_finalize_fusion: bool = False,
     **mapping: Any,
 ) -> ModelConfig:
     return ModelConfig(
@@ -67,6 +77,7 @@ def _model_config(
         spec_config=spec_config,
         quant_config=QuantConfig(),
         sparse_attention_config=sparse_attention_config,
+        moe_disable_finalize_fusion=moe_disable_finalize_fusion,
     )
 
 
@@ -342,6 +353,56 @@ def test_a_declined_deployment_fails_in_auto_and_require(
     )
     with pytest.raises(ValueError, match="no CUDA graphs") as refused:
         _router_index.modeling_v2_resolve(_model_config(pretrained), args)
+    if mode == "auto":
+        assert isinstance(refused.value, NoTarget)
+        assert "has no built-in fallback" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(model_config=_model_config(moe_disable_finalize_fusion=True)),
+        dict(moe_config=MoeConfig(disable_finalize_fusion=True)),
+        dict(env_overrides={"FORCE_DETERMINISTIC": "1"}),
+        dict(env_overrides={"FORCE_MOE_KERNEL_DETERMINISTIC": "1"}),
+    ],
+    ids=[
+        "model_config_moe_disable_finalize_fusion",
+        "llm_args_moe_disable_finalize_fusion",
+        "env_overrides_force_deterministic",
+        "env_overrides_force_moe_kernel_deterministic",
+    ],
+)
+def test_refuses_deterministic_moe_finalize_config(kwargs: dict) -> None:
+    """Routing declines deterministic MoE finalize because expert kernels reduce with atomics."""
+    message = _refusal(**kwargs)
+    assert _lacks(message, "no deterministic MoE finalize"), message
+
+
+@pytest.mark.parametrize("env_var", ["FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_refuses_deterministic_moe_finalize_env(
+    monkeypatch: pytest.MonkeyPatch, env_var: str, mode: str
+) -> None:
+    """Deterministic MoE environment flags decline routing in both auto and require modes."""
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
+    pretrained = _pretrained()
+    pretrained.architectures = ["Inkling2ForConditionalGeneration"]
+    args = TorchLlmArgs(model="/tmp/dummy_model", modeling_v2=mode, **_GATED)
+
+    monkeypatch.setenv(env_var, "0")
+    config = _model_config(pretrained)
+    assert not config.moe_disable_finalize_fusion
+    target = _router_index.modeling_v2_resolve(config, args)
+    assert target is not None and target.__name__ == _TARGET
+
+    monkeypatch.setenv(env_var, "1")
+    override = TorchLlmArgs(
+        model="/tmp/dummy_model", modeling_v2=mode, env_overrides={env_var: "0"}, **_GATED
+    )
+    assert _router_index.modeling_v2_resolve(config, override) is target
+    with pytest.raises(ValueError, match="no deterministic MoE finalize") as refused:
+        _router_index.modeling_v2_resolve(config, args)
     if mode == "auto":
         assert isinstance(refused.value, NoTarget)
         assert "has no built-in fallback" in str(refused.value)
