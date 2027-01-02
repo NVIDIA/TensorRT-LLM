@@ -522,6 +522,75 @@ class SparseCacheConfig:
     ``max_seq_len // unit_tokens`` exceeds 262,142. Layers sharing a ``selection_id`` or a
     life cycle must agree."""
 
+def merge_verify_selections_smem_bytes(width: int) -> int:
+    """Return dynamic shared memory bytes required per CTA by mergeVerifySelectionsKernel."""
+    ...
+
+def merge_verify_selections_smem_limit_bytes() -> int:
+    """Return available dynamic shared memory for mergeVerifySelectionsKernel."""
+    ...
+
+def merge_verify_selections_cuda(
+    topk_ptr: int,
+    lengths_ptr: int,
+    selected_ptr: int,
+    units_ptr: int,
+    remap_ptr: int,
+    batch: int,
+    q_len: int,
+    topk_width: int,
+    unit_tokens: int,
+    stride_b: int,
+    stride_q: int,
+    stride_k: int,
+    stride_l: int,
+    stride_sb: int,
+    stride_sk: int,
+    stride_u: int,
+    stride_rb: int,
+    stride_rq: int,
+    stride_rk: int,
+    stream: int = 0,
+) -> None:
+    """Launch linear O(Q * K) SMEM Fibonacci-hash deduplication of verify selections."""
+    ...
+
+def merge_and_select_verify_history_smem_limit_bytes() -> int:
+    """Return available dynamic shared memory for mergeAndSelectVerifyHistoryKernel."""
+    ...
+
+def merge_and_select_verify_history_cuda(
+    topk_ptr: int,
+    lengths_ptr: int,
+    batch_rows_ptr: int,
+    active_count_ptr: int,
+    history_lengths_ptr: int,
+    selected_history_ptr: int,
+    units_ptr: int,
+    remap_ptr: int,
+    batch: int,
+    num_rows: int,
+    q_len: int,
+    topk_width: int,
+    selected_width: int,
+    unit_tokens: int,
+    stride_b: int,
+    stride_q: int,
+    stride_k: int,
+    stride_l: int,
+    stride_br: int,
+    stride_h: int,
+    stride_sb: int,
+    stride_sk: int,
+    stride_u: int,
+    stride_rb: int,
+    stride_rq: int,
+    stride_rk: int,
+    stream: int = 0,
+) -> None:
+    """Launch fused O(Q * K) SMEM verify deduplication and Batch-row history scatter."""
+    ...
+
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
     PRIVATE = 1
@@ -1881,6 +1950,7 @@ class Batch:
         buffers: Sequence[BufferId],
         selected: DeviceArray,  # int32[batch, queries * topk]
         stream: CudaStream | None = None,
+        unit_masks: DeviceArray | None = None,
     ) -> None:
         """Resolve one selection, admitting what it names and listing what to copy.
 
@@ -1907,13 +1977,15 @@ class Batch:
         selected: DeviceArray,  # int32[batch, queries * topk]
         out: DeviceArray,  # int32[batch, len(buffers), queries * topk]
         stream: CudaStream | None = None,
+        write_out_indices: bool = True,
     ) -> None:
-        """Copy one layer's share of a resolved selection, and write its indices.
+        """Copy one layer's share of a resolved selection, and optionally write its indices.
 
         The second half of :meth:`fetch_sparse_pages`. ``selected`` must be the array the
         matching :meth:`resolve_sparse_selection` read, since the indices written are
         those units'; ``out`` is exactly as :meth:`fetch_sparse_pages` describes it, for
-        this layer's buffers alone.
+        this layer's buffers alone. Pass ``write_out_indices=False`` for group followers
+        that derive their slots by constant arena displacement.
 
         Every layer of the selection copies the same units, each into its own cells: the
         entry index is shared, the bytes behind it are not.
@@ -2378,6 +2450,9 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
+    def wait_for_sparse_registration(self, ranges: Iterable[tuple[MemAddress, int]]) -> None:
+        """Wait until each hot-level sparse DRAM KV extent is committed before registration."""
+        ...
     def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
         """Set up the pinned ring the last host-memory level copies its drops into.
 

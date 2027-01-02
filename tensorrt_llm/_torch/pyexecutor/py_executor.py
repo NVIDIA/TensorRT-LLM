@@ -14959,6 +14959,14 @@ class PyExecutor:
         succeeded. ``draft_reserve`` overrides the draft tokens reserved for
         the dummy; by default they follow the dummy role.
         """
+        manager = self.kv_cache_manager
+        verify_tokens = getattr(manager, "_sparse_verify_tokens", 1)
+        if isinstance(verify_tokens, int) and verify_tokens > 1:
+            # ADP dummies require a physical row even on an otherwise idle
+            # rank. A full Batch must first drain its previous forward.
+            if len(manager.seated_pending_sparse_flush_ids()
+                   ) >= manager.max_batch_size:
+                return False
         token_num = (token_nums[0] if token_nums is not None else 1 +
                      self.max_total_draft_tokens)
         mapping = getattr(self.kv_cache_manager, "mapping", None)

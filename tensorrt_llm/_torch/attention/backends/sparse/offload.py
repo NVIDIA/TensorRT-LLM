@@ -18,6 +18,7 @@ offloaded layer with ``_build_sparse_offload_descriptor``.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -83,6 +84,7 @@ def validate_sparse_offload_batch(
     seq_lens_kv: torch.Tensor,
     *,
     queries_per_request: int = 1,
+    verify_tokens: int = 1,
 ) -> None:
     """Reject unsupported rows on the host before any model or cache writes.
 
@@ -96,6 +98,14 @@ def validate_sparse_offload_batch(
         )
     if seq_lens.device.type != "cpu" or seq_lens_kv.device.type != "cpu":
         raise ValueError("Sparse offload batch validation requires host sequence lengths")
+    if verify_tokens > 1:
+        if (
+            not torch.equal(seq_lens, seq_lens_kv)
+            or not torch.all((seq_lens >= 1) & (seq_lens <= verify_tokens))
+            or (seq_lens.numel() and not torch.all(seq_lens == seq_lens[0]))
+        ):
+            raise NotImplementedError("Sparse verification requires a uniform decode width")
+        return
     if not torch.equal(seq_lens, seq_lens_kv) or not torch.all(
         (seq_lens >= 1) & (seq_lens <= queries_per_request)
     ):
@@ -147,6 +157,7 @@ class SparseOffloadLayerDescriptor:
     unit_tokens: int
     padding_regions: tuple[SparseOffloadPaddingRegion, ...] = ()
     selection_owner: int | None = None
+    selection_id: int | None = None
 
 
 @dataclass(kw_only=True)
@@ -216,13 +227,18 @@ class SparseOffloadState:
     write_layer: int | None = None
     #: Query tokens a request may feed a step, Q.
     queries_per_request: int = 1
+    next_follower: dict[int, int] = field(default_factory=dict)
+    expected_follower: int | None = None
+    resolve_stream: int | None = None
+    _batch_supports_write_out_indices: bool | None = field(default=None, repr=False)
+    _batch_write_out_checked_obj: object = field(default=None, repr=False)
 
     @staticmethod
     def device_bytes(
         *,
         max_batch_size: int,
         topk: int,
-        max_in_flight_units: int,
+        max_in_flight_units: int = 1,
         buffer_counts: Collection[int],
         nvfp4_head_dim: int | None,
         queries_per_request: int = 1,
@@ -259,16 +275,38 @@ class SparseOffloadState:
         return index_entries * torch.int32.itemsize + nvfp4_bytes
 
 
+def _verify_followers(layers: dict[int, SparseOffloadLayerDescriptor]) -> dict[int, int]:
+    """Order fetches sharing a native miss list by the first offloaded layer."""
+    followers: dict[int, int] = {}
+    owners: dict[tuple[LayerGroupId, int], int] = {}
+    previous: int | None = None
+    for layer, desc in sorted(layers.items()):
+        owner = desc.selection_owner
+        if owner is not None:
+            if desc.selection_id is None:
+                raise ValueError("Sparse selection must start at its first offloaded owner")
+            key = (desc.group_id, desc.selection_id)
+            if owners.setdefault(key, layer) != owner:
+                raise ValueError("Sparse selection must start at its first offloaded owner")
+            if owner != layer:
+                if previous is None or layers[previous].selection_owner != owner:
+                    raise ValueError("Sparse selection members must be fetched together")
+                followers[previous] = layer
+        previous = layer
+    return followers
+
+
 def allocate_sparse_offload_state(
     allocate: Callable[[str, tuple[int, ...], torch.dtype], torch.Tensor],
     layers: dict[int, SparseOffloadLayerDescriptor],
     *,
     max_batch_size: int,
     topk: int,
-    max_in_flight_units: int,
+    max_in_flight_units: int = 1,
     nvfp4_head_dim: int | None = None,
     queries_per_request: int = 1,
     unit_masks: bool = False,
+    verify_followers: bool = False,
 ) -> SparseOffloadState:
     """Allocate an attention metadata's persistent offload state.
 
@@ -284,6 +322,7 @@ def allocate_sparse_offload_state(
         queries_per_request: Query tokens a request may feed a step. Each selects
             ``topk`` units into its own segment of the request's selection row.
         unit_masks: Allocate the per-unit chunk masks a head-major layout fetches by.
+        verify_followers: Validate and track shared-selection follower fetch order.
     """
     if queries_per_request <= 0:
         raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
@@ -308,8 +347,12 @@ def allocate_sparse_offload_state(
         return flat[:rows].view(query_rows, topk, head_dim)
 
     buffer_counts = sorted({len(descriptor.buffer_ids) for descriptor in layers.values()})
+    track_followers = verify_followers or any(
+        getattr(descriptor, "selection_id", None) is not None for descriptor in layers.values()
+    )
     return SparseOffloadState(
         layers=layers,
+        next_follower=_verify_followers(layers) if track_followers else {},
         active_request_count=index_tensor("active_request_count", (1,), 0),
         batch_rows=index_tensor("batch_rows", (max_batch_size,), -1),
         selected_history_units=index_tensor(
@@ -347,32 +390,50 @@ def get_sparse_offload_metadata_layers(
     Offload runs single-beam, so per-batch beam values start at defaults. On a
     backend with multi-query offload support, speculative decoding is
     supported when its drafter keeps its KV in this manager (one-model MTP) and the
-    manager was sized for every query token a request feeds a step, drafts included.
+    manager was sized for every query token a request feeds a step, drafts included,
+    or when an opted-in DSpark verify manager runs with a separate dense draft.
     The manager's configured limits are checked before any offload buffer is
     allocated. History policies are bound after manager construction, before
     metadata initialization, so they are checked once here rather than on each
     batch. An empty result means this pipeline stage has no offloaded layer.
     """
     manager = metadata.kv_cache_manager
-    # Either count may be unset (None) on a metadata built without speculative decoding.
-    draft_tokens = max(
-        getattr(metadata, "max_draft_tokens", 0) or 0, metadata.max_total_draft_tokens or 0
-    )
-    speculative = bool(draft_tokens or manager.max_draft_len or manager.max_total_draft_tokens)
-    if (
-        metadata.beam_width != 1
-        or manager.max_beam_width != 1
-        or metadata.draft_kv_cache_manager is not None
-        or (speculative and not manager._sparse_offload_allows_speculation)
-    ):
-        raise NotImplementedError("Sparse offload requires single-beam, non-speculative execution")
-    if speculative:
-        queries = manager.impl.init_config.sparse_queries_per_request
-        if max(draft_tokens, manager.max_total_draft_tokens) + 1 > queries:
+    if manager._sparse_verify_tokens > 1:
+        draft = metadata.draft_kv_cache_manager
+        if (
+            not manager._supports_dspark_sparse_offload
+            or metadata.beam_width != 1
+            or manager.max_beam_width != 1
+            or manager.max_draft_len != 3
+            or manager.max_total_draft_tokens != 3
+            or draft is None
+            or draft is manager
+            or not draft.is_draft
+            or draft._sparse_kv_offload is not None
+        ):
+            raise NotImplementedError("Sparse verification requires a separate dense DSpark draft")
+    else:
+        # Either count may be unset (None) on a metadata built without speculative decoding.
+        draft_tokens = max(
+            getattr(metadata, "max_draft_tokens", 0) or 0, metadata.max_total_draft_tokens or 0
+        )
+        speculative = bool(draft_tokens or manager.max_draft_len or manager.max_total_draft_tokens)
+        if (
+            metadata.beam_width != 1
+            or manager.max_beam_width != 1
+            or metadata.draft_kv_cache_manager is not None
+            or (speculative and not manager._sparse_offload_allows_speculation)
+        ):
             raise NotImplementedError(
-                f"Sparse offload was sized for {queries} query tokens per request, fewer "
-                "than the sampled token and drafts this speculative decoding feeds a step"
+                "Sparse offload requires single-beam, non-speculative execution"
             )
+        if speculative:
+            queries = manager.impl.init_config.sparse_queries_per_request
+            if max(draft_tokens, manager.max_total_draft_tokens) + 1 > queries:
+                raise NotImplementedError(
+                    f"Sparse offload was sized for {queries} query tokens per request, fewer "
+                    "than the sampled token and drafts this speculative decoding feeds a step"
+                )
     manager._validate_sparse_history_policy()
     layers = manager.get_sparse_offload_descriptors()
     if topk is None:
@@ -435,7 +496,8 @@ class SparseOffloadCacheMixin(_OffloadBase):
     Mix in before ``KVCacheManagerV2``. Call ``_init_sparse_offload`` before the
     base constructor; it reads the selection width while building the config.
 
-    A request's sparse history advances right after each forward. Between
+    A request's sparse history advances right after each forward, except for
+    separate-draft verification, which waits for host acceptance. Between
     ``prepare_resources`` and the post-forward update, the scheduled requests
     are members of a native Batch, which owns their host page-index rows; every
     path that mutates a request's cache releases the Batch first.
@@ -450,6 +512,9 @@ class SparseOffloadCacheMixin(_OffloadBase):
       the history the next forward reads are then advanced on the device from
       that count, and the cache's own history follows in ``update_resources``,
       once the host has read the step's results.
+    - Separate-draft verification (``_sparse_verify_tokens > 1``) retains the
+      seated row across forwards and flushes each step's accepted prefix in FIFO
+      order in ``update_resources``.
 
     Either way the write-back is queued on the cache stream behind the forward,
     and the next forward waits for that stream, so a step starts with the units
@@ -463,6 +528,8 @@ class SparseOffloadCacheMixin(_OffloadBase):
 
     _enable_kv_cache_offload: bool = False
     _sparse_offload_topk: int | None = None
+    _sparse_verify_tokens: int = 1
+    _sparse_max_input_tokens: int = 1
     #: Whether this model fetches by chunk (KV head): its metadata then carries per-unit chunk
     #: masks and passes them to ``fetch_sparse_indices``. Layouts with one chunk per unit leave
     #: this off and fetch every unit whole.
@@ -472,12 +539,27 @@ class SparseOffloadCacheMixin(_OffloadBase):
     _sparse_history_follows_acceptance: bool = False
     _sparse_settlement: _SparseSettlement | None = None
 
-    def _init_sparse_offload(self, *, enabled: bool, topk: int | None) -> None:
+    def _init_sparse_offload(
+        self,
+        *,
+        enabled: bool,
+        topk: int | None,
+        verify_tokens: int = 1,
+        max_input_tokens: int = 1,
+    ) -> None:
         self._enable_kv_cache_offload = enabled
         self._sparse_offload_topk = topk
+        self._sparse_verify_tokens = verify_tokens if enabled else 1
+        self._sparse_max_input_tokens = max_input_tokens if enabled else 1
         self._sparse_batch = None
         self._sparse_batch_members: dict[int, _SparseBatchMember] = {}
         self._sparse_batch_prepared = False
+        self._sparse_forward_ids: frozenset[int] = frozenset()
+        # Only the newest admission can still be reverted. Older allocations
+        # have executed and must be reconciled in FIFO order after sampling.
+        self._sparse_pre_capacity: dict[int, int] = {}
+        self._sparse_pending: dict[int, llm_request.LlmRequest] = {}
+        self._sparse_dirty_group_leases: set[int] = set()
         self._sparse_settlement = _SparseSettlement() if enabled else None
 
     def allocate_sparse_offload_state(
@@ -497,6 +579,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
             queries_per_request=config.sparse_queries_per_request,
             unit_masks=self._sparse_offload_unit_masks,
+            verify_followers=self._sparse_verify_tokens > 1,
         )
 
     def _sparse_offload_nvfp4_head_dim(self) -> int | None:
@@ -580,6 +663,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
         }
         if not buffer_counts:
             return 0
+        assert self._sparse_offload_topk is not None
         return self._sparse_offload_state_copies() * SparseOffloadState.device_bytes(
             max_batch_size=self.max_batch_size,
             topk=self._sparse_offload_topk,
@@ -674,6 +758,24 @@ class SparseOffloadCacheMixin(_OffloadBase):
         else:
             self._prepare_sparse_batch(request_ids)
 
+    def has_pending_sparse_flush(self, request_id: int) -> bool:
+        """Only an executed verify with a live cache and row can block eviction."""
+        if self._sparse_verify_tokens == 1 or request_id not in self._sparse_pending:
+            return False
+        member = self._sparse_batch_members.get(request_id)
+        return (
+            member is not None
+            and member.cache is self.kv_cache_map.get(request_id)
+            and member.cache.is_active
+            and bool(self._inflight_draft_lens.get(request_id))
+        )
+
+    def seated_pending_sparse_flush_ids(self) -> frozenset[int]:
+        """Return IDs that occupy a physical row even when omitted from forward."""
+        if self._sparse_verify_tokens == 1:
+            return frozenset()
+        return frozenset(rid for rid in self._sparse_pending if self.has_pending_sparse_flush(rid))
+
     def _prepare_sparse_batch(self, request_ids: list[int]) -> None:
         """Publish the scheduled caches before a forward.
 
@@ -714,11 +816,28 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 self._check_sparse_history_settled(request_id)
             caches[request_id] = cache
 
+        pending = self.seated_pending_sparse_flush_ids()
+        if pending and len(pending.union(caches)) > self.max_batch_size:
+            raise ValueError("Scheduled and pending sparse requests exceed Batch capacity")
+        dirty = (
+            self._sparse_dirty_group_leases.intersection(self._sparse_batch_members)
+            if self._sparse_dirty_group_leases
+            else frozenset()
+        )
+        if dirty and dirty & pending & caches.keys():
+            raise RuntimeError("Interrupted sparse group left dirty leases with pending flushes")
         batch = self._ensure_sparse_batch()
         try:
             batch.wait_published()
+            stream = torch.cuda.current_stream(self._stream.device)
+            # Releasing rows and reusing the device mirror both follow the
+            # previous forward on ``stream``. Order ``self._stream`` after it
+            # before detaching departing rows or publishing the next batch.
+            self._stream.wait_stream(stream)
             self._release_sparse_batch(
-                request_id for request_id in self._sparse_batch_members if request_id not in caches
+                rid
+                for rid in self._sparse_batch_members
+                if rid not in pending and (rid in dirty or rid not in caches)
             )
             for request_id, cache in caches.items():
                 member = self._sparse_batch_members.get(request_id)
@@ -727,23 +846,25 @@ class SparseOffloadCacheMixin(_OffloadBase):
                         cache=cache, row=batch.add_kv_cache(cache), blocks=cache.num_blocks
                     )
                 else:
+                    if member.cache is not cache:
+                        raise RuntimeError("Sparse Batch row still belongs to another cache")
                     member.blocks = max(member.blocks, cache.num_blocks)
             self._refresh_sparse_page_index_bufs()
-            stream = torch.cuda.current_stream(self._stream.device)
-            # Reusing the device mirror follows the previous forward. Publish on
-            # the cache stream so metadata preparation can also join it there.
-            self._stream.wait_stream(stream)
             batch.publish()
             stream.wait_stream(self._stream)
+            if self._sparse_verify_tokens > 1:
+                self._sparse_forward_ids = frozenset(caches)
             self._sparse_batch_prepared = True
         finally:
             if not self._sparse_batch_prepared:
-                self._release_sparse_batch()
+                self._release_sparse_batch(
+                    rid for rid in self._sparse_batch_members if rid not in pending
+                )
 
     def get_sparse_batch(self, request_ids: list[int]) -> Batch:
         """Return the published Batch after checking the attention metadata's requests.
 
-        The live requests must be the Batch's members, each once, in any order: each
+        Live requests must match the published forward, excluding pending-only rows. Each
         keeps its own row, which ``prepare_sparse_offload`` maps from the input
         position. CUDA graph padding is a trailing suffix of dummy requests, which map
         to no row. Fetch inputs must use Batch.max_batch_size rows, even when a smaller
@@ -751,13 +872,17 @@ class SparseOffloadCacheMixin(_OffloadBase):
         """
         if self._sparse_batch is None or not self._sparse_batch_prepared:
             raise RuntimeError("Sparse Batch must be prepared before model execution")
-        members = self._sparse_batch_members
-        live_ids = request_ids[: len(members)]
+        forward = (
+            self._sparse_forward_ids
+            if self._sparse_verify_tokens > 1
+            else self._sparse_batch_members.keys()
+        )
+        live_ids = request_ids[: len(forward)]
         if (
             len(request_ids) > self._sparse_batch.max_batch_size
-            or len(live_ids) != len(members)
-            or set(live_ids) != members.keys()
-            or not all(is_cuda_graph_dummy_request_id(req) for req in request_ids[len(members) :])
+            or len(live_ids) != len(forward)
+            or set(live_ids) != forward
+            or not all(is_cuda_graph_dummy_request_id(req) for req in request_ids[len(forward) :])
         ):
             raise ValueError("Attention requests do not match the published sparse Batch")
         return self._sparse_batch
@@ -810,18 +935,26 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._sparse_batch_prepared = False
             self._sparse_batch.remove_kv_cache(member.cache)
             del self._sparse_batch_members[request_id]
+            self._sparse_dirty_group_leases.discard(request_id)
             # Removal restores the cache's internal indices. Rebind the runtime's
             # host table so subsequent resizes also reach the dense consumers.
             self._set_page_index_bufs(request_id, member.cache)
 
     def suspend_request(self, req: llm_request.LlmRequest) -> None:
-        self._release_sparse_batch([req.py_request_id])
+        if self.has_pending_sparse_flush(req.py_request_id):
+            raise RuntimeError("Cannot suspend a sparse cache awaiting verification")
         self._order_sparse_history_update([req])
+        self._release_sparse_batch([req.py_request_id])
         super().suspend_request(req)
 
     def free_resources(self, request: llm_request.LlmRequest, pin_on_release: bool = False) -> None:
-        self._release_sparse_batch([request.py_request_id])
+        # Cancellation or completion may race a younger forward. Order row
+        # release after its writes and discard its speculative suffix.
         self._order_sparse_history_update([request])
+        self._release_sparse_batch([request.py_request_id])
+        if self._sparse_verify_tokens > 1:
+            self._sparse_pending.pop(request.py_request_id, None)
+            self._sparse_pre_capacity.pop(request.py_request_id, None)
         if self._sparse_settlement is not None:
             # The cache goes with whatever the host had yet to take up for it.
             self._sparse_settlement.unsettled_steps.pop(request.py_request_id, None)
@@ -830,11 +963,18 @@ class SparseOffloadCacheMixin(_OffloadBase):
         super().free_resources(request, pin_on_release)
 
     def release_index_slot(self, request_id: int) -> None:
+        if self.has_pending_sparse_flush(request_id):
+            raise RuntimeError("Cannot release an index slot awaiting sparse verification")
         self._release_sparse_batch([request_id])
         super().release_index_slot(request_id)
 
     def shutdown(self) -> None:
+        if self._sparse_verify_tokens > 1:
+            self._order_sparse_history_update(self._sparse_pending.values())
+            self._sparse_pending.clear()
+            self._sparse_pre_capacity.clear()
         self._release_sparse_batch()
+        self._sparse_dirty_group_leases.clear()
         self._sparse_batch = None
         super().shutdown()
 
@@ -866,8 +1006,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
         super().try_commit_blocks(request)
 
     def _can_commit_generation_blocks(self, request: llm_request.LlmRequest) -> bool:
-        # Offloaded decode history advances in update_forward_resources, which commits
-        # nothing, so a cache stops committing once its received prompt is committed.
+        # A cache stops committing once its received prompt is committed.
         if self._enable_kv_cache_offload:
             return False
         return super()._can_commit_generation_blocks(request)
@@ -933,12 +1072,20 @@ class SparseOffloadCacheMixin(_OffloadBase):
 
         A step a KV-moving connector kept (`keep_generation_allocation`) also
         leaves capacity beyond history, but goes to the base manager, which
-        reuses the retained allocation when retrying the step.
+        reuses the retained allocation when retrying the step. Separate-draft
+        verification excludes KV-moving connectors at construction.
         """
         if self._enable_kv_cache_offload:
             if self._sparse_batch is not None:
                 self._sparse_batch.wait_published()
             cache = self.kv_cache_map.get(req.py_request_id)
+            if self._sparse_verify_tokens > 1:
+                if cache is None:
+                    self._last_gen_alloc_was_active = False
+                    return False
+                if req.py_request_id in self._retained_generation_allocations:
+                    raise RuntimeError("Cannot verify a connector-owned sparse reservation")
+                return self._reserve_sparse_verify(req, cache)
             if self._sparse_history_follows_acceptance:
                 if cache is not None and not self._resume_and_restore(req.py_request_id, cache):
                     return False
@@ -956,6 +1103,57 @@ class SparseOffloadCacheMixin(_OffloadBase):
             if already_reserved and req.py_request_id not in self._retained_generation_allocations:
                 return True
         return super().try_allocate_generation(req)
+
+    def _rollback_sparse_resume(self, req: llm_request.LlmRequest, was_active: bool) -> None:
+        if was_active:
+            return
+        # A pending load still owns its destination pages.
+        connector = self.kv_connector_manager
+        if connector is None or not connector.has_pending_load(req):
+            self.suspend_request(req)
+
+    def _reserve_sparse_verify(self, req: llm_request.LlmRequest, cache: _KVCache) -> bool:
+        if (
+            req.is_dummy
+            and cache.is_active
+            and cache.capacity >= cache.history_length + self._sparse_verify_tokens
+        ):
+            # Pre-sized dummy requests (e.g. ADP/graph warmup) are skipped in
+            # update_forward_resources and must not insert verify bookkeeping.
+            return True
+        rid = req.py_request_id
+        widths = self._inflight_draft_lens.get(rid, [])
+        if rid in self._sparse_pending and self._sparse_pending[rid] is not req:
+            raise RuntimeError("Cannot reassign a request ID awaiting sparse verification")
+        if rid in self._sparse_pre_capacity or len(widths) >= 2:
+            raise RuntimeError("Sparse verification supports two outstanding forwards")
+        # DSpark may restore the full graph width after admission without a
+        # second resize callback. Reserve that width before publishing any row.
+        draft = self._sparse_verify_tokens - 1
+        if not 0 <= self._generation_draft_slots(req) <= draft:
+            raise ValueError("Draft width exceeds the sparse verification limit")
+        was_active = cache.is_active
+        if not self._resume_and_restore(rid, cache):
+            self._last_gen_alloc_was_active = False
+            return False
+        if not self._ensure_generation_beam_width(req, cache):
+            self._last_gen_alloc_was_active = was_active
+            self._rollback_sparse_resume(req, was_active)
+            return False
+        before = cache.capacity
+        required = cache.history_length + sum(1 + width for width in widths) + 1 + draft
+        if before < required:
+            if not cache.resize(required):
+                self._last_gen_alloc_was_active = was_active
+                self._rollback_sparse_resume(req, was_active)
+                return False
+            self._fill_fresh_kv_pages(rid)
+            self._log_window_crossing(req, cache, before, required, "generation")
+        self._sparse_pre_capacity[rid] = before
+        if not req.is_dummy:
+            self._allocated_draft_lens[rid] = draft
+            self._inflight_draft_lens.setdefault(rid, []).append(draft)
+        return True
 
     def _resume_and_restore(
         self, req_id: int, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None
@@ -1010,6 +1208,30 @@ class SparseOffloadCacheMixin(_OffloadBase):
         # batch; keeping a skipped step's allocation frees no page.
         if self._sparse_batch is not None:
             self._sparse_batch.wait_published()
+        rid = req.py_request_id
+        if self._sparse_verify_tokens > 1 and rid in self._sparse_pre_capacity:
+            before = self._sparse_pre_capacity.pop(rid)
+            self._undo_generation_step(req)
+            widths = self._inflight_draft_lens.get(rid)
+            if widths:
+                widths.pop()
+                if widths:
+                    self._allocated_draft_lens[rid] = widths[-1]
+                else:
+                    del self._inflight_draft_lens[rid]
+                    self._allocated_draft_lens.pop(rid, None)
+            else:
+                self._inflight_draft_lens.pop(rid, None)
+                self._allocated_draft_lens.pop(rid, None)
+            cache = self.kv_cache_map.get(rid)
+            if cache is not None and cache.is_active and cache.capacity > before:
+                if not cache.resize(before):
+                    raise RuntimeError(f"Cannot undo sparse reservation for request {rid}")
+                self._after_shrink(rid, cache)
+            return
+        if self.has_pending_sparse_flush(rid):
+            # An already executed forward is never a rollback candidate.
+            return
         super().revert_allocate_generation(req)
 
     def update_forward_resources(
@@ -1028,9 +1250,27 @@ class SparseOffloadCacheMixin(_OffloadBase):
         With one input token per request the history advances by one and the host
         raises it here. Where a step keeps a prefix of its input tokens, the count is
         ``forward_outputs["new_tokens_lens"]`` and the device advances by it; see
-        ``_advance_sparse_history_on_device``.
+        ``_advance_sparse_history_on_device``. Separate-draft verification waits
+        for host acceptance while retaining the seated row and its published page
+        indices.
         """
         if not self._enable_kv_cache_offload or not scheduled_batch.generation_requests:
+            return
+        if self._sparse_verify_tokens > 1:
+            # No page mutation here. The executor joins the input copy before
+            # processing the previous batch and before the next schedule.
+            for request in scheduled_batch.generation_requests:
+                rid = request.py_request_id
+                if request.is_dummy:
+                    self._sparse_pre_capacity.pop(rid, None)
+                    continue
+                if request.is_disagg_generation_init_state:
+                    continue
+                if rid not in self._sparse_forward_ids or rid not in self._sparse_pre_capacity:
+                    raise RuntimeError(f"Missing sparse verify reservation for request {rid}")
+                del self._sparse_pre_capacity[rid]
+                self._sparse_pending[rid] = request
+            self._sparse_batch_prepared = False
             return
         if self._sparse_history_follows_acceptance:
             self._advance_sparse_history_on_device(scheduled_batch, forward_outputs)
@@ -1075,6 +1315,64 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 inflight.pop(0)
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
+        self._sparse_batch_prepared = False
+
+    def _flush_sparse_verification(self, requests: Iterable[llm_request.LlmRequest]) -> None:
+        """Flush only the oldest step's committed input prefix before shrinking it."""
+        # A completion may outlive cancellation or request ID reuse. Never settle
+        # a different request's row, even if its numeric ID is identical.
+        ready = [req for req in requests if self._sparse_pending.get(req.py_request_id) is req]
+        if not ready:
+            return
+        self._order_sparse_history_update(ready)
+        batch = self._sparse_batch
+        if batch is None:
+            raise RuntimeError("A pending sparse verify lost its Batch")
+        batch.wait_published()
+        histories = [0] * batch.max_batch_size
+        for member in self._sparse_batch_members.values():
+            histories[member.row] = member.cache.history_length
+        updates: dict[int, tuple[int, int]] = {}
+        for request in ready:
+            rid = request.py_request_id
+            if not self.has_pending_sparse_flush(rid) or rid in updates:
+                raise RuntimeError(f"Missing or duplicate pending sparse row for request {rid}")
+            member = self._sparse_batch_members[rid]
+            widths = self._inflight_draft_lens[rid]
+            # The newest sampled token has no KV. The same absolute frontier
+            # as dense generation also handles truncation at EOS or max_tokens.
+            history = self._generation_history_length(request)
+            old = member.cache.history_length
+            accepted = request.py_num_accepted_draft_tokens
+            if (
+                history is None
+                or not 0 <= accepted <= widths[0]
+                or not old <= history <= old + 1 + accepted
+            ):
+                raise ValueError(f"Invalid sparse acceptance frontier for request {rid}")
+            capacity = history + sum(1 + d for d in widths[1:])
+            if capacity > member.cache.capacity:
+                raise RuntimeError(f"Sparse verification exceeds capacity for request {rid}")
+            histories[member.row] = history
+            updates[rid] = (capacity, history)
+        batch.flush_sparse_units(histories)
+        for rid, (capacity, history) in updates.items():
+            cache = self.kv_cache_map[rid]
+            if not cache.resize(capacity, history):
+                raise RuntimeError(f"Cannot advance verified sparse history for request {rid}")
+            self._after_shrink(rid, cache)
+            widths = self._inflight_draft_lens[rid]
+            widths.pop(0)
+            if not widths:
+                del self._inflight_draft_lens[rid]
+                del self._allocated_draft_lens[rid]
+                del self._sparse_pending[rid]
+            elif rid in self._sparse_pre_capacity:
+                # The older step settled before the newer admission executed.
+                self._sparse_pre_capacity[rid] = history
+                del self._sparse_pending[rid]
+            if rid not in self._sparse_pending and rid in self._sparse_dirty_group_leases:
+                self._release_sparse_batch([rid])
         self._sparse_batch_prepared = False
 
     def _advance_sparse_history_on_device(
@@ -1168,6 +1466,9 @@ class SparseOffloadCacheMixin(_OffloadBase):
         kv_cache_dtype_byte_size: float | None = None,
     ) -> None:
         if self._enable_kv_cache_offload:
+            if self._sparse_verify_tokens > 1:
+                self._flush_sparse_verification(scheduled_batch.generation_requests)
+                return
             if not self._sparse_history_follows_acceptance:
                 # A step of one token per request has no speculative slots to rewind.
                 # History follows forward completion; delayed sampling updates must
@@ -1322,10 +1623,20 @@ class SparseOffloadCacheMixin(_OffloadBase):
         # only the sparse buffers: the dense ones are not fetched through the cache.
         layer_config = layout.layer_configs[layer_id]
         cache = layer_config.sparse_cache
+        init_config = self.impl.init_config
         if (
             cache is None
+            or self._sparse_offload_topk is None
             or cache.max_cached_units <= 0
             or cache.num_selected_blocks != self._sparse_offload_topk
+            or (
+                self._sparse_verify_tokens > 1
+                and (
+                    unit_tokens != 1
+                    or init_config.sparse_queries_per_request != self._sparse_verify_tokens
+                    or init_config.sparse_max_in_flight_tokens != self._sparse_max_input_tokens
+                )
+            )
         ):
             raise ValueError(
                 "A sparse layer must configure the runtime's selection width and cache capacity"
@@ -1388,6 +1699,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             unit_tokens=unit_tokens,
             padding_regions=tuple(padding_regions),
             selection_owner=selection_owner,
+            selection_id=cache.selection_id if self._sparse_verify_tokens > 1 else None,
         )
 
     def _initialize_sparse_arena_padding(
@@ -1457,22 +1769,36 @@ class SparseOffloadCacheMixin(_OffloadBase):
             if state.batch is None:
                 state.history_lengths = torch.from_dlpack(batch.history_lengths())
                 state.batch = batch
-            live = len(self._sparse_batch_members)
+            live = (
+                len(self._sparse_forward_ids)
+                if self._sparse_verify_tokens > 1
+                else len(self._sparse_batch_members)
+            )
+            if self._sparse_dirty_group_leases and self._sparse_dirty_group_leases.intersection(
+                self._sparse_forward_ids if self._sparse_verify_tokens > 1 else request_ids[:live]
+            ):
+                raise RuntimeError(
+                    "Interrupted sparse selection group requires releasing affected Batch leases"
+                )
+            state.expected_follower = state.resolve_stream = None
             rows = [self._sparse_batch_members[request_id].row for request_id in request_ids[:live]]
             rows += [-1] * (batch.max_batch_size - live)
-            # Pinned memory returns to the caching host allocator only after the copy runs.
-            state.batch_rows.copy_(
-                torch.tensor(rows, dtype=torch.int32, pin_memory=prefer_pinned()),
-                non_blocking=True,
+            host_rows = torch.tensor(
+                rows,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=prefer_pinned() and state.batch_rows.is_cuda,
             )
+            state.batch_rows.copy_(host_rows, non_blocking=True)
             state.active_request_count.fill_(live)
-            state.selected_history_units.fill_(BAD_PAGE_INDEX)
-            if state.selected_unit_masks is not None:
-                state.selected_unit_masks.fill_(0)
-            for out in state.fetched_indices.values():
-                out.fill_(BAD_PAGE_INDEX)
-            for out in state.write_indices.values():
-                out.fill_(BAD_PAGE_INDEX)
+            if self._sparse_verify_tokens <= 1:
+                state.selected_history_units.fill_(BAD_PAGE_INDEX)
+                if state.selected_unit_masks is not None:
+                    state.selected_unit_masks.fill_(0)
+                for out in state.fetched_indices.values():
+                    out.fill_(BAD_PAGE_INDEX)
+                for out in state.write_indices.values():
+                    out.fill_(BAD_PAGE_INDEX)
         state.prepared = True
 
     def prepare_sparse_write_indices(
@@ -1501,6 +1827,18 @@ class SparseOffloadCacheMixin(_OffloadBase):
             raise RuntimeError("Sparse writes require prepared decode metadata")
         descriptor = state.layers[layer_idx]
         out = state.write_indices[len(descriptor.buffer_ids)]
+        if self._sparse_verify_tokens > 1 and (
+            out.shape
+            != (
+                state.batch.max_batch_size,
+                len(descriptor.buffer_ids),
+                self._sparse_max_input_tokens,
+            )
+            or not out.is_contiguous()
+            or out.dtype != torch.int32
+            or not out.is_cuda
+        ):
+            raise ValueError("Sparse verification requires full contiguous CUDA int32 write slots")
         state.write_layer = None
         with torch.cuda.device(out.device):
             if layer_idx not in state.out_slots:
@@ -1524,6 +1862,9 @@ class SparseOffloadCacheMixin(_OffloadBase):
         request_indices: torch.Tensor,
         unit_lengths: torch.Tensor,
         unit_masks: torch.Tensor | None = None,
+        *,
+        preselected: bool = False,
+        write_out: bool = True,
     ) -> torch.Tensor:
         """Fetch one layer's history into compact per-buffer arena indices.
 
@@ -1537,6 +1878,13 @@ class SparseOffloadCacheMixin(_OffloadBase):
         read each selected unit, one bit per chunk. A layout that holds one chunk per unit passes
         None. Every reader of a unit must be named, because a resident cell is complete only for
         the chunks fetched into it; the fetch copies just the named chunks the cell lacks.
+
+        When ``preselected=True`` (for a single-chunk verify leader whose caller already
+        populated ``state.selected_history_units`` via fused deduplication and scatter), skips the
+        redundant ``select_sparse_history_units`` launch and chains directly into native resolve.
+        When ``write_out=False`` (for shared-selection followers that advance attention slots by
+        constant arena displacement), skips ``sparseOutIndexKernel`` inside
+        ``fetch_resolved_pages`` while still executing the layer's history cell copies.
 
         Return int32[B, F, Q*K] in Batch row order and descriptor.buffer_ids order,
         the i-th query of a request in columns [i*K, (i+1)*K). All of a request's
@@ -1560,8 +1908,20 @@ class SparseOffloadCacheMixin(_OffloadBase):
             raise RuntimeError("Sparse fetch requires prepared decode metadata")
         descriptor = state.layers[layer_idx]
         with torch.cuda.device(state.selected_history_units.device):
+            stream_id = torch.cuda.current_stream().cuda_stream
             owner = descriptor.selection_owner
-            if owner is None or owner == layer_idx:
+            follower = self._sparse_verify_tokens > 1 and owner is not None and owner != layer_idx
+            if self._sparse_verify_tokens > 1:
+                expected = state.expected_follower
+                if expected != (layer_idx if follower else None) or (
+                    follower and stream_id != state.resolve_stream
+                ):
+                    raise RuntimeError("Finish sparse group fetches in order on the resolve stream")
+            # Followers must use the exact same union as the owner. Their payload
+            # is copied independently before another resolve replaces the miss list.
+            if (owner is None or owner == layer_idx) and not (
+                preselected and unit_masks is None and state.selected_unit_masks is None
+            ):
                 select_sparse_history_units(
                     topk_indices,
                     request_indices,
@@ -1582,7 +1942,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 )
             # Fetch even for an empty selection so every output slot is refreshed
             # on graph replay. Native Batch supplies page tables and watermarks.
-            stream = CudaStream(torch.cuda.current_stream().cuda_stream)
+            stream = CudaStream(stream_id)
             # Layouts with one chunk per unit carry no masks and keep the unmasked call.
             mask_kwargs = (
                 {}
@@ -1610,10 +1970,63 @@ class SparseOffloadCacheMixin(_OffloadBase):
                         stream=stream,
                         **mask_kwargs,
                     )
-                state.batch.fetch_resolved_pages(
-                    buffers=descriptor.buffer_ids,
-                    selected=state.selected_history_units,
-                    out=out,
-                    stream=stream,
-                )
+                    if (
+                        self._sparse_verify_tokens > 1
+                        and state.next_follower.get(layer_idx) is not None
+                    ):
+                        self._sparse_dirty_group_leases.update(self._sparse_forward_ids)
+                if write_out:
+                    state.batch.fetch_resolved_pages(
+                        buffers=descriptor.buffer_ids,
+                        selected=state.selected_history_units,
+                        out=out,
+                        stream=stream,
+                    )
+                else:
+                    if (
+                        state._batch_supports_write_out_indices is None
+                        or state._batch_write_out_checked_obj is not state.batch
+                    ):
+                        state._batch_write_out_checked_obj = state.batch
+                        try:
+                            sig = inspect.signature(state.batch.fetch_resolved_pages)
+                            state._batch_supports_write_out_indices = (
+                                "write_out_indices" in sig.parameters
+                                or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD
+                                    for p in sig.parameters.values()
+                                )
+                            )
+                        except (TypeError, ValueError):
+                            # Nanobind C++ method without Python inspect signature: probe by call.
+                            state._batch_supports_write_out_indices = True
+                    if state._batch_supports_write_out_indices:
+                        try:
+                            state.batch.fetch_resolved_pages(
+                                buffers=descriptor.buffer_ids,
+                                selected=state.selected_history_units,
+                                out=out,
+                                stream=stream,
+                                write_out_indices=False,
+                            )
+                        except TypeError:
+                            state._batch_supports_write_out_indices = False
+                            state.batch.fetch_resolved_pages(
+                                buffers=descriptor.buffer_ids,
+                                selected=state.selected_history_units,
+                                out=out,
+                                stream=stream,
+                            )
+                    else:
+                        state.batch.fetch_resolved_pages(
+                            buffers=descriptor.buffer_ids,
+                            selected=state.selected_history_units,
+                            out=out,
+                            stream=stream,
+                        )
+            if self._sparse_verify_tokens > 1:
+                state.expected_follower = state.next_follower.get(layer_idx)
+                state.resolve_stream = stream_id if state.expected_follower is not None else None
+                if state.expected_follower is None:
+                    self._sparse_dirty_group_leases.difference_update(self._sparse_forward_ids)
         return out

@@ -3278,6 +3278,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # offload. Declared on the class so it is present even when an instance is
     # built without running __init__.
     _sparse_kv_offload: Optional[SparseKvCacheOffloadConfig] = None
+    # Only a model with the complete native, arena and transfer path may opt in.
+    _supports_dspark_sparse_offload: bool = False
+    _sparse_verify_tokens: int = 1
+    _sparse_max_input_tokens: int = 1
     # Query tokens a sparse member feeds one forward; one without speculative decoding.
     _sparse_queries_per_request: int = 1
     # A subclass whose sparse backend reads several query tokens per request
@@ -3505,14 +3509,6 @@ class KVCacheManagerV2(BaseResourceManager):
             and not spec_config.spec_dec_mode.is_mtp_one_model()
         ):
             window_provider = None
-        self._init_mixed_precision(
-            kv_cache_config,
-            kwargs.get("pretrained_config"),
-            max_seq_len,
-            dtype,
-            cold_page_codec_provider=window_provider,
-            enable_dkv=enable_dkv,
-        )
         # A subclass that declares sparse buffers whose history lives in host
         # memory passes their sizing; the manager then accounts for that memory.
         if sparse_kv_offload_config is not None:
@@ -3523,7 +3519,34 @@ class KVCacheManagerV2(BaseResourceManager):
                 spec_config=spec_config,
                 allow_speculation=self._sparse_offload_allows_speculation,
                 max_batch_size=max_batch_size,
+                allow_dspark=(
+                    self._supports_dspark_sparse_offload
+                    and self._sparse_verify_tokens == 4
+                    and self._sparse_max_input_tokens == 10
+                    and is_disagg
+                    and not is_draft
+                    and not joint_kv_cache_reuse
+                    and kv_connector_manager is None
+                    and not mapping.has_cp_helix()
+                    and max_beam_width == 1
+                    and self._is_sparse_dspark_length(
+                        max_seq_len, disable_overlap_scheduler=disable_overlap_scheduler
+                    )
+                    and tokens_per_block == 32
+                    and dtype == DataType.FP8
+                    and getattr(kv_cache_config, "mixed_precision_kv", None) is None
+                    and getattr(window_provider, "mixed_precision_high_window", None) is None
+                ),
+                extra_error=self._sparse_verify_device_error(spec_config),
             )
+        self._init_mixed_precision(
+            kv_cache_config,
+            kwargs.get("pretrained_config"),
+            max_seq_len,
+            dtype,
+            cold_page_codec_provider=window_provider,
+            enable_dkv=enable_dkv,
+        )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
         self.is_disagg = is_disagg
@@ -3850,28 +3873,35 @@ class KVCacheManagerV2(BaseResourceManager):
                 draft_kv_reserve_guard=draft_kv_reserve_guard,
             )
         )
-        # In ordinary decode, a sparse member's KV history advances by one token per step.
-        # With speculative decoding, it advances by one plus the number of accepted drafts.
-        # Advance history on the GPU so the next forward has its KV write position even
-        # when overlap scheduling enqueues that forward before the host reads the result.
-        self._sparse_history_follows_acceptance = spec_config is not None
+        if self._sparse_verify_tokens > 1:
+            self._generation_kv_capacity_headroom = self._sparse_max_input_tokens
+            # Separate-draft verification settles accepted prefixes on the host.
+            self._sparse_history_follows_acceptance = False
+            self._sparse_max_in_flight_tokens = self._sparse_max_input_tokens
+            self._sparse_queries_per_request = self._sparse_verify_tokens
+        else:
+            # In ordinary decode, a sparse member's KV history advances by one token per step.
+            # With speculative decoding, it advances by one plus the number of accepted drafts.
+            # Advance history on the GPU so the next forward has its KV write position even
+            # when overlap scheduling enqueues that forward before the host reads the result.
+            self._sparse_history_follows_acceptance = spec_config is not None
 
-        # Bound the gap between reserved capacity and the history length known to the host.
-        # A step holds the generation headroom: its input tokens and the extra KV positions
-        # the drafter writes past them. With overlap, the next step reserves its input
-        # tokens before the host updates the previous step's history.
-        self._sparse_max_in_flight_tokens = 1
-        if spec_config is not None:
-            self._sparse_max_in_flight_tokens = self._generation_kv_capacity_headroom
-            if not disable_overlap_scheduler:
-                self._sparse_max_in_flight_tokens += spec_config.tokens_per_gen_step
+            # Bound the gap between reserved capacity and the history length known to the host.
+            # A step holds the generation headroom: its input tokens and the extra KV positions
+            # the drafter writes past them. With overlap, the next step reserves its input
+            # tokens before the host updates the previous step's history.
+            self._sparse_max_in_flight_tokens = 1
+            if spec_config is not None:
+                self._sparse_max_in_flight_tokens = self._generation_kv_capacity_headroom
+                if not disable_overlap_scheduler:
+                    self._sparse_max_in_flight_tokens += spec_config.tokens_per_gen_step
 
-        # Query tokens a sparse member feeds one forward: the sampled token and its drafts.
-        # Each selects its own top-k, and one fetch resolves the request's selections
-        # together.
-        self._sparse_queries_per_request = (
-            1 if spec_config is None else spec_config.tokens_per_gen_step
-        )
+            # Query tokens a sparse member feeds one forward: the sampled token and its drafts.
+            # Each selects its own top-k, and one fetch resolves the request's selections
+            # together.
+            self._sparse_queries_per_request = (
+                1 if spec_config is None else spec_config.tokens_per_gen_step
+            )
 
         self.event_buffer_max_size = kv_cache_config.event_buffer_max_size
         self.enable_stats = enable_stats
@@ -4616,15 +4646,27 @@ class KVCacheManagerV2(BaseResourceManager):
         self.num_pools = len(self._layer_ids_by_group)
         self._pool_layer_ids_by_role: Dict[Tuple[int, DataRole], LayerId] = {}
         self._buffer_roles: set[tuple[int, DataRole]] = set()
+        sparse_representatives: Dict[Tuple[int, DataRole], LayerId] = {}
         for pool_group in self.impl.pool_group_descs:
             for variant in pool_group.slot_desc.variants:
                 pool_id = int(variant.layer_group_id)
                 for coalesced in variant.coalesced_buffers:
                     for buffer_id in coalesced.buffer_ids:
                         self._buffer_roles.add((int(buffer_id.layer_id), buffer_id.role))
+                        # Shared page tables must use a resident origin when a role
+                        # spans two memory types. Preserve sparse-only roles as well.
+                        if self._sparse_verify_tokens > 1 and self.impl.is_sparse(
+                            buffer_id.layer_id, buffer_id.role
+                        ):
+                            sparse_representatives.setdefault(
+                                (pool_id, buffer_id.role), buffer_id.layer_id
+                            )
+                            continue
                         self._pool_layer_ids_by_role.setdefault(
                             (pool_id, buffer_id.role), buffer_id.layer_id
                         )
+        for key, layer in sparse_representatives.items():
+            self._pool_layer_ids_by_role.setdefault(key, layer)
         groups_by_layer: dict[int, set[int]] = defaultdict(set)
         for group_id, buffers in enumerate(self.impl.buffer_grouping):
             for buffer in buffers:
@@ -4851,7 +4893,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 if not disable_overlap_scheduler:
                     net_max_seq_len -= draft_positions
             self._setup_sparse_kv_offload(
-                kv_cache_config, net_max_seq_len, num_reserved_index_slots
+                kv_cache_config,
+                net_max_seq_len,
+                num_reserved_index_slots,
+                configured_max_seq_len=max_seq_len,
             )
         if self._reserves_completion:
             # Permanent diagnostic allocations are not part of idle capacity.
@@ -8859,6 +8904,14 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request_id)
         return kv_cache is not None and kv_cache.is_active
 
+    def has_pending_sparse_flush(self, request_id: int) -> bool:
+        """Whether a sparse forward still needs this request's leased row."""
+        return False
+
+    def seated_pending_sparse_flush_ids(self) -> frozenset[int]:
+        """IDs retaining sparse Batch rows during the next scheduling pass."""
+        return frozenset()
+
     def _effective_draft_len(self, req: LlmRequest) -> int:
         """Draft token length to use for next-step KV capacity calculation.
 
@@ -11509,7 +11562,11 @@ class KVCacheManagerV2(BaseResourceManager):
         so at a history of at most ``prompt + max_tokens - 2``, and its capacity may run up
         to ``sparse_max_in_flight_tokens`` past history, which speculative decoding widens
         to cover the step's drafts and, with the overlap scheduler, the next step.
+        For separate-draft verification, reserve ``_sparse_max_input_tokens`` so both
+        outstanding verifies fit even at a page boundary.
         """
+        if self._sparse_verify_tokens > 1:
+            return self._sparse_max_input_tokens
         return max(self._kv_alloc_extra_tokens, self._sparse_max_in_flight_tokens - 2)
 
     def _get_host_history_blocks(self, req: LlmRequest) -> int:
@@ -13423,6 +13480,22 @@ class KVCacheManagerV2(BaseResourceManager):
             sum(pool.total for pool in stats),
         )
 
+    def _is_sparse_dspark_length(
+        self, max_seq_len: int, *, disable_overlap_scheduler: bool
+    ) -> bool:
+        """Accept the logical 1M limit or its exact executor allocation length."""
+        # py_executor_creator adds K per outstanding step and K-1 position
+        # tokens for the separate one-engine draft. Neither changes the user limit.
+        logical = 1 << 20
+        draft = self._sparse_verify_tokens - 1
+        steps = 1 if disable_overlap_scheduler else 2
+        return max_seq_len in (logical, logical + steps * draft + draft - 1)
+
+    def _sparse_verify_device_error(
+        self, spec_config: Optional["DecodingBaseConfig"]
+    ) -> Optional[Exception]:
+        return None
+
     @staticmethod
     def _check_sparse_kv_offload_config(
         offload_config: SparseKvCacheOffloadConfig,
@@ -13432,6 +13505,8 @@ class KVCacheManagerV2(BaseResourceManager):
         spec_config: Optional["DecodingBaseConfig"],
         allow_speculation: bool = False,
         max_batch_size: int | None = None,
+        allow_dspark: bool = False,
+        extra_error: Optional[Exception] = None,
     ) -> None:
         """Reject sparse KV cache offload settings any rank cannot honor.
 
@@ -13451,7 +13526,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 the pinned-memory limit.
             RuntimeError: Another rank cannot honor the settings.
         """
-        error: Optional[ValueError] = None
+        error: Optional[Exception] = None
         host_history_size = offload_config.host_history_size
         if kv_cache_config.enable_kv_pool_rebalance:
             error = ValueError(
@@ -13460,9 +13535,22 @@ class KVCacheManagerV2(BaseResourceManager):
                 "take their pool group's slot count, so a rebalance would resize pinned host "
                 "memory outside the host budget."
             )
-        elif spec_config is not None and (
-            reason := sparse_offload_speculation_error(
-                spec_config, allow_speculation=allow_speculation, max_batch_size=max_batch_size
+        elif (
+            spec_config is not None
+            and not (
+                allow_dspark
+                and spec_config.spec_dec_mode.is_dspark()
+                and spec_config.max_draft_len == spec_config.max_total_draft_tokens == 3
+                and not getattr(spec_config, "draft_is_embedded_in_target", False)
+                and not getattr(spec_config, "enable_confidence_scheduling", False)
+                and not spec_config._use_shared_kv_cache
+            )
+            and (
+                reason := sparse_offload_speculation_error(
+                    spec_config,
+                    allow_speculation=allow_speculation,
+                    max_batch_size=max_batch_size,
+                )
             )
         ):
             error = ValueError(reason)
@@ -13496,10 +13584,17 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"{pinned} exceeds the {limits.memlock_limit / (1 << 30):.2f}GiB "
                     "RLIMIT_MEMLOCK limit."
                 )
+        if error is None and extra_error is not None:
+            error = extra_error
         _raise_on_every_rank(error, mapping, "The sparse KV cache offload config check")
 
     def _setup_sparse_kv_offload(
-        self, kv_cache_config: KvCacheConfig, max_seq_len: int, num_reserved_index_slots: int
+        self,
+        kv_cache_config: KvCacheConfig,
+        max_seq_len: int,
+        num_reserved_index_slots: int,
+        *,
+        configured_max_seq_len: int | None = None,
     ) -> None:
         """Start host admission and report the capacity.
 
@@ -13513,6 +13608,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 manager clamps ``max_seq_len`` to what its pools hold.
             num_reserved_index_slots: Index slots reserved for persistent dummy
                 requests, such as CUDA-graph padding.
+            configured_max_seq_len: The manager's pre-clamp sequence limit when it
+                includes speculative padding above ``max_seq_len``.
         """
         host_pool_groups = self.get_host_backed_pool_groups()
         local_capacity_blocks = sys.maxsize
@@ -13524,6 +13621,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 min(int(pool_group.num_slots) for pool_group in host_pool_groups)
                 - self._get_dummy_history_blocks(num_reserved_index_slots),
             )
+        expected_max_seq_len = (
+            max_seq_len if configured_max_seq_len is None else configured_max_seq_len
+        )
+        if (
+            self._sparse_verify_tokens > 1
+            and not self.is_estimating_kv_cache
+            and (not host_pool_groups or self.max_seq_len != expected_max_seq_len)
+        ):
+            # Propagate a missing sparse pool or a device clamp through the
+            # same minimum as the host capacity, before any rank can serve.
+            local_capacity_blocks = 0
         # The executor rejects a request on arrival when its history can never
         # fit (get_request_kv_block_budget). Every rank must reject the same
         # requests, including a rank without sparse layers, or the ones that
@@ -13536,6 +13644,12 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if capacity_blocks < sys.maxsize:
             self._host_history_capacity_blocks = capacity_blocks
+            if self._sparse_verify_tokens > 1 and not self.is_estimating_kv_cache:
+                required = max_seq_len + self._host_history_lead()
+                if capacity_blocks * self.tokens_per_block < required:
+                    raise ValueError(
+                        "Sparse verification cannot preserve the full context on every rank"
+                    )
             if not self.is_estimating_kv_cache:
                 self._warn_if_host_history_rejects_requests(capacity_blocks, max_seq_len)
         if not host_pool_groups:
@@ -13560,11 +13674,18 @@ class KVCacheManagerV2(BaseResourceManager):
         an attention-DP dummy when attention DP is on, and the guard page when
         it is held. Each holds one token plus its draft and extra tokens.
         Offload rejects a variable draft length (``_check_sparse_kv_offload_config``),
-        so padding uses one draft length and needs one dummy; the count relies
-        on that.
+        so padding uses one draft length and needs one dummy; with multi-token
+        verification and a positive or unknown graph ceiling, the bound stays
+        conservative because the cache manager does not receive padding mode.
         """
+        graphs_disabled = getattr(self, "max_cuda_graph_batch_size", None) == 0
+        reserved_graph_dummies = (
+            max(num_reserved_index_slots, 2 * self._sparse_verify_tokens)
+            if self._sparse_verify_tokens > 1 and not graphs_disabled
+            else num_reserved_index_slots
+        )
         num_dummies = (
-            num_reserved_index_slots
+            reserved_graph_dummies
             + int(self.mapping.enable_attention_dp)
             + int(_GUARD_PAGE_REQUEST_ID in self.kv_cache_map)
         )
@@ -14842,7 +14963,10 @@ class KVCacheManagerV2(BaseResourceManager):
         skip_sparse = self._sparse_kv_offload is not None
         pool_handled = set()
         for layer_id, layer_offset in self.layer_offsets.items():
-            if skip_sparse and self.impl.is_sparse(LayerId(layer_offset), Role.KEY):
+            if skip_sparse and (
+                not self.has_buffer(layer_offset, Role.KEY)
+                or self.impl.is_sparse(LayerId(layer_offset), Role.KEY)
+            ):
                 continue
             if self.num_locality_domains > 1:
                 pool_id = self.layer_to_pool_mapping_dict[layer_offset]

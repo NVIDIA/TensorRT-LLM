@@ -591,6 +591,16 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         if not isinstance(sparse_params, DSAParams):
             raise ValueError("DSA cache requires DSA sparse parameters")
 
+        sparse_kv_offload_config = sparse_attention_config.get_kv_cache_offload_config()
+        verify_tokens, max_input_tokens = self._sparse_verify_widths(
+            sparse_kv_offload_config is not None, spec_config
+        )
+        self._init_sparse_offload(
+            enabled=sparse_kv_offload_config is not None,
+            topk=sparse_params.index_topk,
+            verify_tokens=verify_tokens,
+            max_input_tokens=max_input_tokens,
+        )
         self.quant_block_size = 128
         self.index_head_dim = sparse_params.index_head_dim
         self.use_fp4 = sparse_params.indexer_k_dtype == "fp4"
@@ -608,12 +618,12 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 mapping,
                 prefer_residual=_prefers_nvfp4_mla_residual_layout(modeling_v2_target, kwargs),
             )
-            if dtype == DataType.NVFP4
+            if dtype == DataType.NVFP4 and self._sparse_verify_tokens <= 1
             else None
         )
         self.mla_kv_cache_residual_dim = (
             get_nvfp4_mla_kv_cache_storage_extra_dim(rope_head_dim, self.mla_kv_cache_layout)
-            if dtype == DataType.NVFP4
+            if dtype == DataType.NVFP4 and self._sparse_verify_tokens <= 1
             else 0
         )
         if self.mla_kv_cache_residual_dim % 16 != 0:
@@ -627,15 +637,14 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 f"{self.mla_kv_cache_residual_dim} > {head_dim}"
             )
         self._unique_primary_pool: Optional[torch.Tensor] = None
-        self.use_fp8_ds_mla, head_dim = _resolve_fp8_ds_mla_head_dim(
-            kv_cache_config, tokens_per_block, head_dim, dtype
-        )
-        sparse_kv_offload_config = sparse_attention_config.get_kv_cache_offload_config()
-        self._init_sparse_offload(
-            enabled=sparse_kv_offload_config is not None, topk=sparse_params.index_topk
-        )
-        if sparse_kv_offload_config is not None:
-            self._check_dsa_offload_support(dtype)
+        if self._sparse_verify_tokens > 1:
+            self.use_fp8_ds_mla = getattr(kv_cache_config, "dtype", "auto") == "fp8_ds_mla"
+        else:
+            self.use_fp8_ds_mla, head_dim = _resolve_fp8_ds_mla_head_dim(
+                kv_cache_config, tokens_per_block, head_dim, dtype
+            )
+            if sparse_kv_offload_config is not None:
+                self._check_dsa_offload_support(dtype)
 
         from tensorrt_llm._torch.speculative import get_num_spec_layers
 
@@ -918,6 +927,37 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         ):
             cache_bytes += self.get_layer_bytes_per_token(local_layer_idx, Role.INDEX_KEY)
         return cache_bytes
+
+    def _sparse_verify_widths(self, enabled: bool, spec_config) -> tuple[int, int]:
+        if (
+            enabled
+            and self._supports_dspark_sparse_offload
+            and spec_config is not None
+            and spec_config.spec_dec_mode.is_dspark()
+            and self._sparse_verify_tokens > 1
+        ):
+            return self._sparse_verify_tokens, self._sparse_max_input_tokens
+        return 1, 1
+
+    def _sparse_verify_device_error(self, spec_config) -> Optional[Exception]:
+        if self._sparse_verify_tokens <= 1:
+            return None
+        if self.use_fp8_ds_mla:
+            return NotImplementedError(
+                "DSA KV cache offload does not support kv_cache_config.dtype='fp8_ds_mla'."
+            )
+        p = (
+            torch.cuda.get_device_properties(torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else None
+        )
+        if (
+            spec_config is None
+            or self._sparse_offload_topk != 2048
+            or (p is None or p.major * 10 + p.minor != 103)
+        ):
+            return NotImplementedError("Sparse verification requires SM103 DSpark and top-k 2048")
+        return None
 
     def _check_dsa_offload_support(self, dtype: DataType) -> None:
         """Refuse offload on the paths that have no arena read or write yet.

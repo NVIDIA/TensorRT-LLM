@@ -15,11 +15,38 @@ row, through a per-step map from each request's position to its Batch row.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
+
+try:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_and_select_verify_history_cuda as _merge_and_select_verify_history_cuda,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_and_select_verify_history_smem_limit_bytes as _merge_and_select_verify_history_smem_limit_bytes,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_cuda as _merge_verify_selections_cuda,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_bytes as _merge_verify_selections_smem_bytes,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_limit_bytes as _merge_verify_selections_smem_limit_bytes,
+    )
+except (ImportError, AttributeError):
+    _merge_and_select_verify_history_cuda = None
+    _merge_and_select_verify_history_smem_limit_bytes = None
+    _merge_verify_selections_cuda = None
+    _merge_verify_selections_smem_bytes = None
+    _merge_verify_selections_smem_limit_bytes = None
+
+_MERGE_VERIFY_CUDA_SMEM_LIMIT_BY_DEVICE: dict[int, int] = {}
+_MERGE_AND_SELECT_CUDA_SMEM_LIMIT_BY_DEVICE: dict[int, int] = {}
 
 if TYPE_CHECKING:
     from .offload import SparseOffloadState
@@ -30,14 +57,99 @@ SPARSE_ARENA_COVERAGE_MESSAGE = (
 )
 
 
-def check_sparse_offload_tensor(
-    tensor: torch.Tensor, name: str, ndim: int, device: torch.device
+def _check_sparse_offload_strides(
+    tensor: torch.Tensor, name: str, *, is_output: bool = False
 ) -> None:
-    """Require a CUDA int32 tensor of ``ndim`` dimensions on ``device``."""
+    """Reject negative strides on all tensors and zero or overlapping strides on outputs."""
+    if isinstance(tensor, torch.Tensor) and tensor.is_contiguous():
+        return
+    strides = tensor.stride()
+    if any(stride < 0 for stride in strides):
+        raise ValueError(f"{name} must have non-negative strides")
+    if not is_output or tensor.numel() <= 1:
+        return
+    # Any non-unit dimension must move forward in storage, and distinct logical
+    # indices must map to distinct storage offsets.
+    active = sorted((stride, size) for size, stride in zip(tensor.shape, strides) if size > 1)
+    if any(stride == 0 for stride, _ in active):
+        raise ValueError(f"{name} output tensor must not have zero/broadcast strides")
+    max_offset = 0
+    for idx, (stride, size) in enumerate(active):
+        if stride <= max_offset:
+            if idx == 1:
+                prev_stride, prev_size = active[0]
+                step = math.gcd(prev_stride, stride)
+                if not ((stride // step) < prev_size and (prev_stride // step) < size):
+                    max_offset += (size - 1) * stride
+                    continue
+            raise ValueError(f"{name} output tensor must have non-overlapping strides")
+        max_offset += (size - 1) * stride
+
+
+def _tensors_provably_disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if ``a`` and ``b`` can be proved not to share any storage byte."""
+    if a.numel() == 0 or b.numel() == 0:
+        return True
+    eb_a, eb_b = a.element_size(), b.element_size()
+    sa, sb = a.data_ptr(), b.data_ptr()
+    if a.is_contiguous() and b.is_contiguous():
+        return sa + a.numel() * eb_a <= sb or sb + b.numel() * eb_b <= sa
+    st_a, st_b = a.stride(), b.stride()
+    if any(st < 0 for st in (*st_a, *st_b)):
+        return False
+    aa = [(s, st * eb_a) for s, st in zip(a.shape, st_a) if s > 1 and st > 0]
+    ab = [(s, st * eb_b) for s, st in zip(b.shape, st_b) if s > 1 and st > 0]
+    if (
+        sa + sum((s - 1) * st for s, st in aa) + eb_a <= sb
+        or sb + sum((s - 1) * st for s, st in ab) + eb_b <= sa
+    ):
+        return True
+    sts = [st for _, st in (*aa, *ab)]
+    pitches = {*sts, *(math.gcd(x, y) for i, x in enumerate(sts) for y in sts[i + 1 :])}
+    if sts:
+        pitches.add(math.gcd(*sts))
+    diff = sb - sa
+    return any(
+        (span_a := eb_a + sum((s - 1) * st for s, st in aa if st % p != 0))
+        + (span_b := eb_b + sum((s - 1) * st for s, st in ab if st % p != 0))
+        <= p
+        and span_a <= (d := diff % p)
+        and d + span_b <= p
+        for p in pitches
+    )
+
+
+def _check_disjoint_outputs(
+    *outputs: tuple[torch.Tensor, str], inputs: tuple[tuple[torch.Tensor, str], ...] = ()
+) -> None:
+    """Reject writable outputs whose storage cannot be proved disjoint from outputs or inputs."""
+    checked: list[tuple[torch.Tensor, str]] = []
+    for tensor, name in outputs:
+        if tensor.numel() == 0:
+            continue
+        for other, other_name in (*checked, *inputs):
+            if not _tensors_provably_disjoint(tensor, other):
+                raise ValueError(
+                    f"Tensors {name} and {other_name} must not alias or use an unsupported "
+                    "overlapping strided layout"
+                )
+        checked.append((tensor, name))
+
+
+def check_sparse_offload_tensor(
+    tensor: torch.Tensor,
+    name: str,
+    ndim: int,
+    device: torch.device,
+    *,
+    is_output: bool = False,
+) -> None:
+    """Require a CUDA int32 tensor of ``ndim`` dimensions on ``device`` with valid strides."""
     if tensor.dtype != torch.int32 or tensor.ndim != ndim:
         raise ValueError(f"{name} must be a {ndim}D int32 tensor")
     if not tensor.is_cuda or tensor.device != device:
         raise ValueError(f"{name} must be on CUDA device {device}")
+    _check_sparse_offload_strides(tensor, name, is_output=is_output)
 
 
 def check_sparse_arena_merge_inputs(
@@ -90,7 +202,7 @@ def check_sparse_arena_merge_inputs(
     if unit_lengths.numel() > num_rows or num_queries > unit_lengths.numel() * queries_per_request:
         raise ValueError("Query and unit-length rows must fit the native Batch capacity")
     if coverage is not None:
-        check_sparse_offload_tensor(coverage, "coverage", 1, device)
+        check_sparse_offload_tensor(coverage, "coverage", 1, device, is_output=True)
         if coverage.shape != (1,):
             raise ValueError("coverage must be [1]")
 
@@ -208,11 +320,11 @@ def select_sparse_history_units(
     native Batch capacity B. ``history_lengths`` [B] is the Batch-owned,
     published history watermark in original tokens.
 
-    ``out`` is caller-owned [B, queries_per_request * K], disjoint from the
-    inputs. The i-th query of a request fills segment i of its row, columns
-    [i * K, (i + 1) * K); a request with fewer queries leaves the rest -1. Only
-    ordinals below both the unit length and history_lengths // unit_tokens are
-    fetched.
+    ``out`` (and ``masks_out`` when given) is caller-owned [B, queries_per_request * K],
+    disjoint from the inputs (including ``masks``). The i-th query of a request fills
+    segment i of its row, columns [i * K, (i + 1) * K); a request with fewer queries
+    leaves the rest -1. Only ordinals below both the unit length and
+    history_lengths // unit_tokens are fetched.
     Top-k order and padding positions are preserved; in-flight units and invalid
     selections become -1. Batch rows without a live query are overwritten with
     -1 on every call, including when a graph's Q is smaller than B. No tensor
@@ -223,23 +335,24 @@ def select_sparse_history_units(
     selection gets mask 0, and rows without a live query are cleared like ``out``.
     """
     device = out.device
-    for tensor, name, ndim in (
-        (topk_indices, "topk_indices", 2),
-        (request_indices, "request_indices", 1),
-        (batch_rows, "batch_rows", 1),
-        (active_request_count, "active_request_count", 1),
-        (unit_lengths, "unit_lengths", 1),
-        (history_lengths, "history_lengths", 1),
-        (out, "out", 2),
+    for tensor, name, ndim, is_output in (
+        (topk_indices, "topk_indices", 2, False),
+        (request_indices, "request_indices", 1, False),
+        (batch_rows, "batch_rows", 1, False),
+        (active_request_count, "active_request_count", 1, False),
+        (unit_lengths, "unit_lengths", 1, False),
+        (history_lengths, "history_lengths", 1, False),
+        (out, "out", 2, True),
     ):
-        check_sparse_offload_tensor(tensor, name, ndim, device)
+        check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
     num_rows, width = out.shape
     num_queries, topk = topk_indices.shape
     if (masks is None) != (masks_out is None):
         raise ValueError("masks and masks_out must be given together")
     if masks is not None:
+        assert masks_out is not None
         check_sparse_offload_tensor(masks, "masks", 2, device)
-        check_sparse_offload_tensor(masks_out, "masks_out", 2, device)
+        check_sparse_offload_tensor(masks_out, "masks_out", 2, device, is_output=True)
         if masks.shape != topk_indices.shape or masks_out.shape != out.shape:
             raise ValueError("masks and masks_out must have the shapes of topk_indices and out")
     if unit_tokens <= 0 or queries_per_request <= 0:
@@ -256,6 +369,8 @@ def select_sparse_history_units(
         raise ValueError("Every query must name a request with a unit length")
     if unit_lengths.numel() > num_rows:
         raise ValueError("Unit-length rows must fit the native Batch capacity")
+    if masks_out is not None:
+        _check_disjoint_outputs((out, "out"), (masks_out, "masks_out"))
 
     with torch.cuda.device(device):
         # Clear separately: padded queries can carry stale or invalid request IDs,
@@ -452,7 +567,9 @@ def merge_sparse_arena_indices(
     )
     device = fetched_indices.device
     check_sparse_offload_tensor(request_indices, "request_indices", 1, device)
-    check_sparse_offload_tensor(out, "out", 2, device)
+    check_sparse_offload_tensor(out, "out", 2, device, is_output=True)
+    if coverage is not None:
+        _check_disjoint_outputs((out, "out"), (coverage, "coverage"))
     num_rows = fetched_indices.shape[0]
     num_queries, topk = topk_indices.shape
     if unit_tokens <= 0:
@@ -552,7 +669,7 @@ def gather_sparse_batch_rows(
         out = torch.empty(shape, dtype=torch.int32, device=device)
     check_sparse_offload_tensor(values, "values", values.ndim, device)
     check_sparse_offload_tensor(batch_rows, "batch_rows", 1, device)
-    check_sparse_offload_tensor(out, "out", values.ndim, device)
+    check_sparse_offload_tensor(out, "out", values.ndim, device, is_output=True)
     if out.shape != shape:
         raise ValueError("out must have one entry, or one row of entries, per request")
     num_out = batch_rows.numel()
@@ -951,3 +1068,580 @@ def build_sparse_block_table(
     )
     if state.coverage is not None:
         torch._assert_async(state.coverage, SPARSE_ARENA_COVERAGE_MESSAGE)
+
+
+@triton.jit
+def _first_verify_key(left, right):
+    # Max by unit, breaking ties by the earliest original index.
+    return tl.where((left >> 13) == (right >> 13), tl.minimum(left, right), tl.maximum(left, right))
+
+
+@triton.jit
+def _merge_verify_kernel(
+    topk,
+    lengths,
+    selected,
+    units,
+    remap,
+    tb,
+    tq,
+    tk,
+    ls,
+    sb,
+    sk,
+    us,
+    rb,
+    rq,
+    rk,
+    K: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    UNIT: tl.constexpr,
+):
+    b = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    length = tl.maximum(tl.load(lengths + b * ls), 0)
+    limit = (length + UNIT - 1) // UNIT
+    tl.store(units + b * us, limit)
+    value = tl.load(topk + b * tb + (i // K) * tq + (i % K) * tk, i < WIDTH, other=-1)
+    # Up to 8192 candidates. Keep the original position in the low 13 bits
+    # and use int64 so a 1M-token ordinal survives the shift. Zero denotes padding.
+    ordinal = tl.where((value >= 0) & (value < limit), value + 1, 0)
+    keys = tl.sort((ordinal.to(tl.int64) << 13) | i.to(tl.int64))
+    first = tl.associative_scan(keys, 0, _first_verify_key)
+    pos = (keys & 8191).to(tl.int32)
+    canonical = (first & 8191).to(tl.int32)
+    unit = (keys >> 13).to(tl.int32) - 1
+    tl.store(selected + b * sb + pos * sk, tl.where(pos == canonical, unit, -1), pos < WIDTH)
+    tl.store(
+        remap + b * rb + (pos // K) * rq + (pos % K) * rk,
+        tl.where(unit >= 0, canonical, -1),
+        pos < WIDTH,
+    )
+
+
+def _can_use_native_merge_verify(width: int, device: torch.device) -> bool:
+    """Return whether the native O(Q * K) CUDA SMEM hash merge kernel can run on ``device``."""
+    if (
+        not callable(_merge_verify_selections_cuda)
+        or not callable(_merge_verify_selections_smem_bytes)
+        or not callable(_merge_verify_selections_smem_limit_bytes)
+    ):
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    limit = _MERGE_VERIFY_CUDA_SMEM_LIMIT_BY_DEVICE.get(dev_idx)
+    if limit is None:
+        if torch.cuda.is_current_stream_capturing():
+            # Avoid running first-time per-device SMEM opt-in on a cold device during capture.
+            return False
+        try:
+            with torch.cuda.device(device):
+                limit = int(_merge_verify_selections_smem_limit_bytes())
+        except (RuntimeError, ValueError):
+            return False
+        _MERGE_VERIFY_CUDA_SMEM_LIMIT_BY_DEVICE[dev_idx] = limit
+    try:
+        return int(_merge_verify_selections_smem_bytes(width)) <= limit
+    except (RuntimeError, ValueError):
+        return False
+
+
+def _can_use_native_merge_and_select_verify(width: int, device: torch.device) -> bool:
+    """Return whether the fused CUDA merge+select history kernel can run on ``device``."""
+    if (
+        not callable(_merge_and_select_verify_history_cuda)
+        or not callable(_merge_verify_selections_smem_bytes)
+        or not callable(_merge_and_select_verify_history_smem_limit_bytes)
+    ):
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    limit = _MERGE_AND_SELECT_CUDA_SMEM_LIMIT_BY_DEVICE.get(dev_idx)
+    if limit is None:
+        if torch.cuda.is_current_stream_capturing():
+            # Avoid first-time per-device SMEM opt-in on a cold device during capture.
+            return False
+        try:
+            with torch.cuda.device(device):
+                limit = int(_merge_and_select_verify_history_smem_limit_bytes())
+        except (RuntimeError, ValueError):
+            return False
+        _MERGE_AND_SELECT_CUDA_SMEM_LIMIT_BY_DEVICE[dev_idx] = limit
+    try:
+        return int(_merge_verify_selections_smem_bytes(width)) <= limit
+    except (RuntimeError, ValueError):
+        return False
+
+
+def merge_and_select_verify_history(
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    batch_rows: torch.Tensor,
+    active_request_count: torch.Tensor,
+    history_lengths: torch.Tensor,
+    selected_history: torch.Tensor,
+    units: torch.Tensor,
+    remap: torch.Tensor,
+    *,
+    unit_tokens: int,
+    scratch_selected: torch.Tensor | None = None,
+    request_indices: torch.Tensor | None = None,
+) -> bool:
+    """Fused deduplication and Batch-row history-unit scatter for speculative verification.
+
+    Combines :func:`merge_verify_selections` and :func:`select_sparse_history_units`
+    (when ``request_indices == arange(batch)`` and no chunk masks are used) into a single
+    PDL-enabled CUDA kernel launch. This avoids the intermediate ``selected`` buffer write,
+    the ``selected_history.fill_(-1)`` memset, and the Triton scatter launch.
+
+    Returns ``True`` when ``selected_history`` was written directly by the fused kernel
+    or by the unfused fallback when ``scratch_selected`` and ``request_indices`` are
+    provided. Returns ``False`` without modifying outputs when the native fused kernel is
+    unavailable and no fallback scratch is given.
+    """
+    device = topk_indices.device
+    for tensor, name, ndim, is_output in (
+        (topk_indices, "topk_indices", 3, False),
+        (seq_lens, "seq_lens", 1, False),
+        (batch_rows, "batch_rows", 1, False),
+        (active_request_count, "active_request_count", 1, False),
+        (history_lengths, "history_lengths", 1, False),
+        (selected_history, "selected_history", 2, True),
+        (units, "units", 1, True),
+        (remap, "remap", 3, True),
+    ):
+        check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
+    batch, queries, k = topk_indices.shape
+    width = queries * k
+    num_rows, selected_width = selected_history.shape
+    if (
+        unit_tokens <= 0
+        or not 0 < width <= 8192
+        or selected_width < width
+        or batch > num_rows
+        or seq_lens.numel() < batch
+        or units.numel() < batch
+        or remap.shape != topk_indices.shape
+        or active_request_count.shape != (1,)
+        or batch_rows.shape != (num_rows,)
+        or history_lengths.shape != (num_rows,)
+    ):
+        raise ValueError("Invalid fused sparse verify merge+select geometry")
+    live_outs = ((selected_history, "selected_history"), (units[:batch], "units"), (remap, "remap"))
+    live_ins = (
+        (topk_indices, "topk_indices"),
+        (seq_lens[:batch], "seq_lens"),
+        (batch_rows, "batch_rows"),
+        (active_request_count, "active_request_count"),
+        (history_lengths, "history_lengths"),
+    )
+    _check_disjoint_outputs(*live_outs, inputs=live_ins)
+    with torch.cuda.device(device):
+        native = _can_use_native_merge_and_select_verify(width, device)
+        fallback = not native and scratch_selected is not None and request_indices is not None
+        scratch_prefix = req_idx = None
+        if fallback:
+            assert scratch_selected is not None and request_indices is not None
+            check_sparse_offload_tensor(scratch_selected, "scratch_selected", 2, device)
+            check_sparse_offload_tensor(request_indices, "request_indices", 1, device)
+            if (
+                scratch_selected.shape[0] < batch
+                or scratch_selected.shape[1] < width
+                or request_indices.numel() < batch
+            ):
+                raise ValueError("Invalid fused sparse verify fallback geometry")
+            scratch_prefix, req_idx = scratch_selected[:batch, :width], request_indices[:batch]
+            _check_sparse_offload_strides(scratch_prefix, "scratch_selected", is_output=True)
+            _check_disjoint_outputs(
+                *live_outs,
+                (scratch_prefix, "scratch_selected"),
+                inputs=(*live_ins, (req_idx, "request_indices")),
+            )
+        if batch == 0:
+            if native or fallback:
+                if num_rows > 0:
+                    selected_history.fill_(-1)
+                return True
+            return False
+        if native:
+            assert _merge_and_select_verify_history_cuda is not None
+            stream = int(torch.cuda.current_stream(device).cuda_stream)
+            _merge_and_select_verify_history_cuda(
+                topk_indices.data_ptr(),
+                seq_lens.data_ptr(),
+                batch_rows.data_ptr(),
+                active_request_count.data_ptr(),
+                history_lengths.data_ptr(),
+                selected_history.data_ptr(),
+                units.data_ptr(),
+                remap.data_ptr(),
+                batch,
+                num_rows,
+                queries,
+                k,
+                selected_width,
+                unit_tokens,
+                topk_indices.stride(0),
+                topk_indices.stride(1),
+                topk_indices.stride(2),
+                seq_lens.stride(0),
+                batch_rows.stride(0),
+                history_lengths.stride(0),
+                selected_history.stride(0),
+                selected_history.stride(1),
+                units.stride(0),
+                remap.stride(0),
+                remap.stride(1),
+                remap.stride(2),
+                stream,
+            )
+            return True
+        if fallback:
+            assert scratch_prefix is not None and req_idx is not None
+            merge_verify_selections(
+                topk_indices,
+                seq_lens[:batch],
+                scratch_prefix,
+                units[:batch],
+                remap,
+                unit_tokens=unit_tokens,
+            )
+            select_sparse_history_units(
+                scratch_prefix,
+                req_idx,
+                batch_rows,
+                active_request_count,
+                units[:batch],
+                history_lengths,
+                selected_history[:, :width],
+                unit_tokens=unit_tokens,
+            )
+            if selected_width > width:
+                selected_history[:, width:].fill_(-1)
+            return True
+    return False
+
+
+def _merge_verify_selections_triton(
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    selected: torch.Tensor,
+    units: torch.Tensor,
+    remap: torch.Tensor,
+    *,
+    unit_tokens: int,
+) -> None:
+    """Triton bitonic-sort fallback for ``merge_verify_selections``."""
+    batch, queries, k = topk_indices.shape
+    width = queries * k
+    if batch:
+        _merge_verify_kernel[(batch,)](
+            topk_indices,
+            seq_lens,
+            selected,
+            units,
+            remap,
+            *topk_indices.stride(),
+            seq_lens.stride(0),
+            *selected.stride(),
+            units.stride(0),
+            *remap.stride(),
+            K=k,
+            WIDTH=width,
+            BLOCK=max(32, triton.next_power_of_2(width)),
+            UNIT=unit_tokens,
+            num_warps=8 if width >= 2048 else 1,
+        )
+
+
+def merge_verify_selections(
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    selected: torch.Tensor,
+    units: torch.Tensor,
+    remap: torch.Tensor,
+    *,
+    unit_tokens: int,
+) -> None:
+    """Union CUDA int32 [b,Q,K] selections, retaining each unit at its first flat index.
+
+    ``seq_lens`` [b] holds absolute KV lengths in tokens. Writes unit counts to ``units`` [b],
+    the union to ``selected`` [b,Q*K], and each entry's first index to ``remap`` [b,Q,K].
+    Larger ``selected`` rows are padded with -1 for a fixed-width native fetch.
+    Uses the native linear O(Q * K) PDL SMEM Fibonacci-hash CUDA kernel when
+    available and within device SMEM, falling back to Triton otherwise.
+    """
+    device = topk_indices.device
+    for tensor, name, ndim, is_output in (
+        (topk_indices, "topk_indices", 3, False),
+        (seq_lens, "seq_lens", 1, False),
+        (selected, "selected", 2, True),
+        (units, "units", 1, True),
+        (remap, "remap", 3, True),
+    ):
+        check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
+    batch, queries, k = topk_indices.shape
+    width = queries * k
+    if (
+        unit_tokens <= 0
+        or not 0 < width <= 8192
+        or selected.shape[1] < width
+        or min(seq_lens.numel(), selected.shape[0], units.numel()) < batch
+        or remap.shape != topk_indices.shape
+    ):
+        raise ValueError("Invalid sparse verify union geometry")
+    _check_disjoint_outputs(
+        (selected[:batch], "selected"),
+        (units[:batch], "units"),
+        (remap, "remap"),
+        inputs=((topk_indices, "topk_indices"), (seq_lens[:batch], "seq_lens")),
+    )
+    with torch.cuda.device(device):
+        if selected.shape[1] > width:
+            selected[:batch, width:].fill_(-1)
+        if batch:
+            if _can_use_native_merge_verify(width, device):
+                assert _merge_verify_selections_cuda is not None
+                stream = int(torch.cuda.current_stream(device).cuda_stream)
+                _merge_verify_selections_cuda(
+                    topk_indices.data_ptr(),
+                    seq_lens.data_ptr(),
+                    selected.data_ptr(),
+                    units.data_ptr(),
+                    remap.data_ptr(),
+                    batch,
+                    queries,
+                    k,
+                    unit_tokens,
+                    topk_indices.stride(0),
+                    topk_indices.stride(1),
+                    topk_indices.stride(2),
+                    seq_lens.stride(0),
+                    selected.stride(0),
+                    selected.stride(1),
+                    units.stride(0),
+                    remap.stride(0),
+                    remap.stride(1),
+                    remap.stride(2),
+                    stream,
+                )
+            else:
+                _merge_verify_selections_triton(
+                    topk_indices,
+                    seq_lens,
+                    selected,
+                    units,
+                    remap,
+                    unit_tokens=unit_tokens,
+                )
+
+
+@triton.jit
+def _remap_verify_kernel(
+    fetched,
+    writes,
+    rows,
+    history,
+    topk,
+    remap,
+    out,
+    fb,
+    fk,
+    wb,
+    wk,
+    rs,
+    hs,
+    tb,
+    tq,
+    tk,
+    rb,
+    rq,
+    rk,
+    ob,
+    ok,
+    B: tl.constexpr,
+    Q: tl.constexpr,
+    K: tl.constexpr,
+    WIDTH: tl.constexpr,
+    RESERVED: tl.constexpr,
+    UNIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    b, q = token // Q, token % Q
+    k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(rows + b * rs)
+    live = (row >= 0) & (row < B)
+    watermark = tl.load(history + row * hs, live, other=0) // UNIT
+    unit = tl.load(topk + b * tb + q * tq + k * tk, k < K, other=-1)
+    index = tl.load(remap + b * rb + q * rq + k * rk, k < K, other=-1)
+    valid = live & (unit >= 0) & (index >= 0) & (index < WIDTH)
+    offset = unit - watermark
+    old = tl.load(fetched + row * fb + index * fk, valid & (offset < 0), other=-1)
+    new = tl.load(
+        writes + row * wb + offset * wk,
+        valid & (offset >= 0) & (offset < RESERVED),
+        other=-1,
+    )
+    tl.store(out + token * ob + k * ok, tl.where(offset < 0, old, new), k < K)
+
+
+def remap_verify_slots(
+    fetched_slots: torch.Tensor,
+    in_flight_slots: torch.Tensor,
+    batch_rows: torch.Tensor,
+    history_lengths: torch.Tensor,
+    topk_indices: torch.Tensor,
+    remap: torch.Tensor,
+    out_slots: torch.Tensor,
+    *,
+    unit_tokens: int,
+) -> None:
+    """Map CUDA int32 top-k and remap [b,Q,K] to per-query arena slots [b*Q,K].
+
+    ``batch_rows`` [b] maps input positions to rows of ``history_lengths`` [B] in tokens,
+    ``fetched_slots`` [B,width], and ``in_flight_slots`` [B,reserved]. Invalid entries yield -1.
+    """
+    device = topk_indices.device
+    for tensor, name, ndim, is_output in (
+        (fetched_slots, "fetched_slots", 2, False),
+        (in_flight_slots, "in_flight_slots", 2, False),
+        (batch_rows, "batch_rows", 1, False),
+        (history_lengths, "history_lengths", 1, False),
+        (topk_indices, "topk_indices", 3, False),
+        (remap, "remap", 3, False),
+        (out_slots, "out_slots", 2, True),
+    ):
+        check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
+    batch, queries, k = topk_indices.shape
+    rows, width = fetched_slots.shape
+    if (
+        unit_tokens <= 0
+        or not 0 < queries * k <= width
+        or remap.shape != topk_indices.shape
+        or out_slots.shape != (batch * queries, k)
+        or batch_rows.numel() < batch
+        or in_flight_slots.shape[0] != rows
+        or history_lengths.numel() != rows
+    ):
+        raise ValueError("Invalid sparse verify remap geometry")
+    if batch:
+        with torch.cuda.device(device):
+            _remap_verify_kernel[(batch * queries, triton.cdiv(k, 256))](
+                fetched_slots,
+                in_flight_slots,
+                batch_rows,
+                history_lengths,
+                topk_indices,
+                remap,
+                out_slots,
+                *fetched_slots.stride(),
+                *in_flight_slots.stride(),
+                batch_rows.stride(0),
+                history_lengths.stride(0),
+                *topk_indices.stride(),
+                *remap.stride(),
+                *out_slots.stride(),
+                B=rows,
+                Q=queries,
+                K=k,
+                WIDTH=queries * k,
+                RESERVED=in_flight_slots.shape[1],
+                UNIT=unit_tokens,
+                BLOCK=256,
+            )
+
+
+@triton.jit
+def _verify_write_kernel(
+    writes,
+    rows,
+    positions,
+    history,
+    out,
+    wb,
+    wk,
+    rs,
+    ps,
+    hs,
+    os,
+    B: tl.constexpr,
+    Q: tl.constexpr,
+    RESERVED: tl.constexpr,
+    UNIT: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(rows + (token // Q) * rs, token < N, other=-1)
+    pos = tl.load(positions + token * ps, token < N, other=-1)
+    live = (row >= 0) & (row < B) & (pos >= 0)
+    watermark = tl.load(history + row * hs, live, other=0)
+    offset = pos // UNIT - watermark // UNIT
+    slot = tl.load(
+        writes + row * wb + offset * wk,
+        live & (offset >= 0) & (offset < RESERVED),
+        -1,
+    )
+    tl.store(out + token * os, slot, token < N)
+
+
+def gather_sparse_write_slots(
+    in_flight_data: torch.Tensor,
+    batch_rows: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    q_len: int,
+    positions: torch.Tensor,
+    history_lengths: torch.Tensor,
+    unit_tokens: int = 1,
+) -> torch.Tensor:
+    """Gather int32 writes [B,reserved] by absolute positions [b*Q] into out [b*Q].
+
+    CUDA positions may be int32 or int64. Batch row ids [b] and published
+    token watermarks [B] are CUDA int32. The next overlapping step can start
+    anywhere after the accepted prefix of its predecessor.
+    """
+    device = in_flight_data.device
+    for tensor, name, ndim, is_output in (
+        (in_flight_data, "in_flight_data", 2, False),
+        (batch_rows, "batch_rows", 1, False),
+        (history_lengths, "history_lengths", 1, False),
+        (out, "out", 1, True),
+    ):
+        check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
+    rows, reserved = in_flight_data.shape
+    n = out.numel()
+    if (
+        unit_tokens <= 0
+        or q_len <= 0
+        or n % q_len
+        or batch_rows.numel() < n // q_len
+        or history_lengths.numel() != rows
+        or not positions.is_cuda
+        or positions.device != device
+        or positions.dtype not in (torch.int32, torch.int64)
+        or positions.shape != out.shape
+    ):
+        raise ValueError("Invalid sparse verify write geometry")
+    _check_sparse_offload_strides(positions, "positions", is_output=False)
+    if n:
+        with torch.cuda.device(device):
+            _verify_write_kernel[(triton.cdiv(n, 128),)](
+                in_flight_data,
+                batch_rows,
+                positions,
+                history_lengths,
+                out,
+                *in_flight_data.stride(),
+                batch_rows.stride(0),
+                positions.stride(0),
+                history_lengths.stride(0),
+                out.stride(0),
+                B=rows,
+                Q=q_len,
+                RESERVED=reserved,
+                UNIT=unit_tokens,
+                N=n,
+                BLOCK=128,
+            )
+    return out

@@ -20,6 +20,7 @@ No GPU required.
 
 from collections import deque
 from collections.abc import Callable, Hashable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, PropertyMock, call, patch
@@ -29,9 +30,16 @@ import torch
 from test_common.interface_checks import verify_instance
 from test_common.llm_request_stubs import make_llm_request_mock
 
+from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
+from tensorrt_llm._torch.attention.backends.sparse.offload import (
+    SparseOffloadLayerDescriptor,
+    SparseOffloadState,
+    _SparseBatchMember,
+)
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay, encoder_replay_tokens
 from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    CUDA_GRAPH_DUMMY_REQUEST_ID,
     BlockReusePolicy,
     CompletionCapacityError,
     KVCacheManagerV2,
@@ -6773,6 +6781,655 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
     assert ids(credited.context_requests) == [1, 2]
     assert credited_charges == [32, 32]
     assert [call.args[1] for call in manager.resize_context.call_args_list] == [32, 32]
+
+
+def _sparse_verify_case() -> tuple[DSACacheManagerV2, Mock, SimpleNamespace]:
+    manager = object.__new__(DSACacheManagerV2)
+    cache = Mock(beam_width=1)
+    manager.kv_cache_map = {7: cache}
+    manager.impl = Mock()
+    manager.index_mapper = Mock()
+    manager.num_pools = 1
+    manager.is_draft = False
+    manager.kv_connector_manager = None
+    manager.is_estimating_kv_cache = False
+    manager.conversation_manager = None
+    manager._early_freed_index_requests = set()
+    manager._deferred_closes = deque()
+    manager._pending_preemption = {}
+    manager._allocated_draft_lens = {}
+    manager._retained_generation_allocations = {}
+    manager._inflight_draft_lens = {}
+    manager._request_stats_enabled_ids = set()
+    manager._fresh_pages_filled = {}
+    manager._disagg_receive_ready = {}
+    manager._on_allocation_stream = set()
+    manager._allocation_ready = {}
+    manager._init_sparse_offload(enabled=True, topk=2048, verify_tokens=4, max_input_tokens=10)
+    manager._sparse_batch = Mock(max_batch_size=2)
+    manager._sparse_forward_ids = frozenset({7})
+    manager._stream = Mock(cuda_stream=123)
+    manager._order_sparse_history_update = Mock()
+    manager._restore_page_index_bufs = Mock()
+    manager._set_page_index_bufs = Mock()
+    manager._ensure_generation_beam_width = Mock(return_value=True)
+    manager._fill_fresh_kv_pages = Mock()
+    manager._log_window_crossing = Mock()
+    manager._has_cp_helix = False
+    manager.kv_compression_manages_history = False
+    cache.is_active = True
+    cache.capacity = 33
+    cache.history_length = 31
+
+    def resize(capacity: int, history: int | None = None) -> bool:
+        cache.capacity = capacity
+        if history is not None:
+            cache.history_length = history
+        return True
+
+    cache.resize.side_effect = resize
+    request = SimpleNamespace(
+        py_request_id=7,
+        request_id=7,
+        py_draft_tokens=[1],
+        is_disagg_generation_init_state=False,
+        is_dummy_request=False,
+        is_generation_only_request=True,
+        is_dummy=False,
+    )
+    return manager, cache, request
+
+
+def test_sparse_overlap_flushes_only_the_oldest_accepted_prefix() -> None:
+    manager, cache, req = _sparse_verify_case()
+    batch = manager._sparse_batch
+    assert batch is not None
+    step = SimpleNamespace(generation_requests=[req])
+    assert manager.try_allocate_generation(req)
+    assert cache.capacity == 35  # Padded graph width, with two slots already reserved.
+    manager.revert_allocate_generation(req)
+    assert cache.capacity == 33
+    assert manager.try_allocate_generation(req)
+    manager._sparse_batch_members[7] = _SparseBatchMember(cache, 1, 2)
+    assert not manager.has_pending_sparse_flush(7)
+    manager.update_forward_resources(step, wait_for_input_copy=Mock())
+    assert manager.seated_pending_sparse_flush_ids() == {7}
+    assert manager.try_allocate_generation(req)
+    assert cache.capacity == 39
+    manager.revert_allocate_generation(req)
+    assert cache.capacity == 35 and manager.has_pending_sparse_flush(7)
+    assert manager.try_allocate_generation(req)
+    manager.update_forward_resources(step, wait_for_input_copy=Mock())
+    batch.flush_sparse_units.assert_not_called()
+
+    req.max_beam_num_tokens = 34  # Base plus one accepted draft, two rejected.
+    req.py_num_accepted_draft_tokens = 0
+    with pytest.raises(ValueError, match="acceptance frontier"):
+        manager.update_resources(step)
+    batch.flush_sparse_units.assert_not_called()
+    req.py_num_accepted_draft_tokens = 1
+    manager.update_resources(step)
+    assert (cache.history_length, cache.capacity) == (33, 37)
+    assert manager.has_pending_sparse_flush(7)
+    req.max_beam_num_tokens = 35  # No accepted drafts in the younger step.
+    req.py_num_accepted_draft_tokens = 0
+    manager.update_resources(step)
+    assert batch.flush_sparse_units.call_args_list == [call([0, 33]), call([0, 34])]
+    assert (cache.history_length, cache.capacity) == (34, 34)
+    assert not manager.seated_pending_sparse_flush_ids()
+    assert not manager._inflight_draft_lens
+
+
+def test_sparse_resize_failure_undoes_only_a_temporary_resume() -> None:
+    manager, cache, req = _sparse_verify_case()
+    cache.is_active = False
+
+    def resume(stream: int) -> bool:
+        cache.is_active = True
+        return True
+
+    cache.resume.side_effect = resume
+    cache.suspend.side_effect = lambda: setattr(cache, "is_active", False)
+    cache.resize.side_effect = None
+    cache.resize.return_value = False
+    assert not manager.try_allocate_generation(req)
+    assert not cache.is_active
+    assert not manager._last_gen_alloc_was_active
+    cache.is_active = True
+    assert not manager.try_allocate_generation(req)
+    assert cache.is_active
+    assert manager._last_gen_alloc_was_active
+    cache.suspend.assert_called_once_with()
+    assert not manager._sparse_pre_capacity and not manager._inflight_draft_lens
+
+
+def test_sparse_verify_keeps_the_logical_context_across_executor_padding() -> None:
+    manager, _, _ = _sparse_verify_case()
+    valid = manager._is_sparse_dspark_length
+    assert valid(1048576, disable_overlap_scheduler=False)
+    assert valid(1048581, disable_overlap_scheduler=True)
+    assert valid(1048584, disable_overlap_scheduler=False)
+    assert not valid(1048581, disable_overlap_scheduler=False)
+    assert not valid(1048584, disable_overlap_scheduler=True)
+    assert not valid(1048575, disable_overlap_scheduler=True)
+
+
+def test_sparse_verify_rejects_a_context_clamp_or_missing_last_page() -> None:
+    manager, _, _ = _sparse_verify_case()
+    manager.mapping = SimpleNamespace(world_size=1, enable_attention_dp=False)
+    manager.tokens_per_block = 32
+    manager.max_seq_len = 1048576
+    manager.impl.cache_tier_list = [Mock()]
+    manager._host_tier_follows_history = False
+    manager._log_sparse_kv_offload_capacity = Mock()
+    # 8 reserved graph dummy blocks leave 32768 < 32769 host pages for 1M + lead.
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32776)])
+    manager.max_total_draft_tokens = 3
+    manager.num_extra_kv_tokens = 2
+    with pytest.raises(ValueError, match="full context"):
+        manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+    # One more host slot satisfies the 1M + lead boundary when max_seq_len is unclamped.
+    manager.get_host_backed_pool_groups.return_value = [SimpleNamespace(num_slots=32777)]
+    manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+    assert manager._host_history_capacity_blocks == 32769
+    # Clamping max_seq_len below the requested 1M must still be rejected with sufficient slots.
+    manager.max_seq_len -= 1
+    with pytest.raises(ValueError, match="full context"):
+        manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+
+
+def test_sparse_pending_row_survives_padding_until_cancelled() -> None:
+    manager, cache, req = _sparse_verify_case()
+    batch = manager._sparse_batch
+    assert batch is not None
+    step = SimpleNamespace(generation_requests=[req])
+    assert manager.try_allocate_generation(req)
+    manager._sparse_batch_members[7] = _SparseBatchMember(cache, 1, 2)
+    manager.update_forward_resources(step, wait_for_input_copy=Mock())
+    with pytest.raises(RuntimeError, match="Cannot suspend"):
+        manager.suspend_request(req)
+    padding = CUDA_GRAPH_DUMMY_REQUEST_ID - 7
+    manager.max_batch_size = 2
+    manager._has_sparse_offload_layers = Mock(return_value=True)
+    manager._refresh_sparse_page_index_bufs = Mock()
+    with (
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("torch.cuda.current_stream"),
+    ):
+        manager.prepare_sparse_batch([padding])
+    batch.remove_kv_cache.assert_not_called()
+    assert manager.get_sparse_batch([padding]) is batch
+    with pytest.raises(ValueError, match="Attention requests"):
+        manager.get_sparse_batch([padding, 7])
+    manager.free_resources(req)
+    batch.remove_kv_cache.assert_called_once_with(cache)
+    assert not manager.seated_pending_sparse_flush_ids()
+    manager.update_resources(step)
+    batch.flush_sparse_units.assert_not_called()
+    cache.close.assert_called_once_with()
+
+
+def test_pending_sparse_rows_bound_admission_and_dummy_capacity() -> None:
+    manager = make_kv_cache_manager(can_evict=True)
+    manager._sparse_verify_tokens = 4
+    manager.max_batch_size = 2
+    pending = {1}
+    manager.seated_pending_sparse_flush_ids.side_effect = lambda: frozenset(pending)
+    manager.has_pending_sparse_flush.side_effect = pending.__contains__
+    scheduler = make_scheduler(manager, max_batch_size=2)
+    seated = make_gen_request(1)
+    assert not scheduler._is_evictable(seated, set())
+    assert not scheduler._is_recompute_pause_candidate(seated, set())
+    out = scheduler.schedule_request([make_gen_request(2), make_gen_request(3), seated], set())
+    assert ids(out.generation_requests) == [2, 1]
+    pending.add(2)
+    executor = SimpleNamespace(kv_cache_manager=manager)
+    assert not PyExecutor._has_adp_dummy_kv_capacity(executor, None)
+    manager.try_allocate_generation.side_effect = lambda request: False
+    scheduler._stalled_schedules = 1
+    out = scheduler.schedule_request([seated], set())
+    assert not out.paused_requests and not out.recompute_paused_requests
+    manager.suspend_request.assert_not_called()
+    assert scheduler._stalled_schedules == 1
+
+    # A refused resume after the flush frees no net capacity. Stall detection
+    # must resume even if the draft bookkeeping still contains a width.
+    pending.clear()
+    manager.kv_cache_map[1].is_active = False
+    manager._inflight_draft_lens = {1: [3]}
+    scheduler.schedule_request([seated], set())
+    assert scheduler._stalled_schedules == 2
+
+
+def test_sparse_prepare_offload_recovers_after_mid_group_error() -> None:
+    manager, cache, _ = _sparse_verify_case()
+    batch = manager._sparse_batch
+    assert batch is not None
+    manager._sparse_batch_prepared = True
+    batch.max_batch_size = 2
+    manager._sparse_batch_members[7] = _SparseBatchMember(cache, 0, 2)
+    batch.history_lengths.return_value = torch.zeros(2, dtype=torch.int32)
+    batch.sparse_out_slots.return_value = (0,)
+    descriptors = {
+        68: SparseOffloadLayerDescriptor(
+            buffer_ids=(0,),
+            arena_base_addresses=(0,),
+            arena_row_counts=(1,),
+            data_buffer_index=0,
+            scale_buffer_index=None,
+            group_id=0,
+            unit_tokens=1,
+            selection_owner=68,
+            selection_id=-69,
+        ),
+        69: SparseOffloadLayerDescriptor(
+            buffer_ids=(1,),
+            arena_base_addresses=(0,),
+            arena_row_counts=(1,),
+            data_buffer_index=0,
+            scale_buffer_index=None,
+            group_id=0,
+            unit_tokens=1,
+            selection_owner=68,
+            selection_id=-69,
+        ),
+    }
+    state = SparseOffloadState(
+        layers=descriptors,
+        next_follower={68: 69},
+        active_request_count=torch.zeros(1, dtype=torch.int32),
+        batch_rows=torch.full((2,), -1, dtype=torch.int32),
+        selected_history_units=torch.full((2, 4), -1, dtype=torch.int32),
+        fetched_indices={1: torch.full((2, 1, 4), -1, dtype=torch.int32)},
+        write_indices={1: torch.full((2, 1, 10), -1, dtype=torch.int32)},
+        scatter_start_positions=torch.zeros(2, dtype=torch.int32),
+    )
+    stream = Mock(cuda_stream=456)
+    dummy_tensor = torch.zeros(1, dtype=torch.int32)
+    with (
+        patch("torch.cuda.device", return_value=nullcontext()),
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("torch.cuda.current_stream", return_value=stream),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch("torch.cuda.Event"),
+        patch(
+            "tensorrt_llm._torch.attention.backends.sparse.offload.CudaStream",
+            side_effect=lambda s: s,
+        ),
+        patch(
+            "tensorrt_llm._torch.attention.backends.sparse.offload.prefer_pinned",
+            return_value=False,
+        ),
+        patch("tensorrt_llm._torch.attention.backends.sparse.offload.select_sparse_history_units"),
+    ):
+        manager.prepare_sparse_offload(state, [7], beam_width=1)
+        # Leader 68 advances state to expect follower 69 on stream 456.
+        manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+        assert state.expected_follower == 69
+        assert state.resolve_stream == 456
+        # Cross-stream follower fetch remains rejected under the single-stream contract.
+        other_stream = Mock(cuda_stream=789)
+        with patch("torch.cuda.current_stream", return_value=other_stream):
+            with pytest.raises(RuntimeError, match="resolve stream"):
+                manager.fetch_sparse_indices(state, 69, dummy_tensor, dummy_tensor, dummy_tensor)
+        # Reusing the same un-released Batch lease after a mid-group abort must fail.
+        with pytest.raises(RuntimeError, match="Interrupted sparse selection group"):
+            manager.prepare_sparse_offload(state, [7], beam_width=1)
+        # Re-publishing detaches the dirty lease; retiring row 7 keeps clean rows usable.
+        manager.max_batch_size, manager.max_blocks_per_seq = 2, 16
+        manager._has_sparse_offload_layers = Mock(return_value=True)
+        manager._refresh_sparse_page_index_bufs = manager._set_page_index_bufs = Mock()
+        cache.beam_width, cache.cuda_stream, cache.num_blocks = 1, manager._stream.cuda_stream, 2
+        batch.add_kv_cache.return_value = 0
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([7])
+        batch.remove_kv_cache.assert_called_once_with(cache)
+        batch.add_kv_cache.assert_called_once_with(cache)
+        manager.prepare_sparse_offload(state, [7], beam_width=1)
+        manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+        manager.fetch_sparse_indices(state, 69, dummy_tensor, dummy_tensor, dummy_tensor)
+        assert state.expected_follower is None
+        assert state.resolve_stream is None
+        # A completed group keeps row 7 attached for the next step.
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([7])
+        batch.remove_kv_cache.assert_called_once_with(cache)
+        manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+        c8 = Mock(is_active=True, beam_width=1, history_length=2, capacity=6, num_blocks=2)
+        c8.cuda_stream = manager._stream.cuda_stream
+        manager.kv_cache_map[8], batch.add_kv_cache.return_value = c8, 1
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([8])
+        manager.prepare_sparse_offload(state, [8], beam_width=1)
+        assert state.expected_follower is None and state.resolve_stream is None
+        # Padding-only forward keeps seated pending row 7 clean; active dirty pending row 7 stays seated.
+        req7 = SimpleNamespace(
+            py_request_id=7, is_dummy=False, is_disagg_generation_init_state=False
+        )
+        manager._sparse_pending[7], manager._inflight_draft_lens[7] = req7, [3]
+        manager._sparse_batch_members[7] = _SparseBatchMember(cache, 0, 2)
+        for reqs, expect_dirty in (([], False), ([7], True)):
+            manager._sparse_batch_prepared = False
+            manager.prepare_sparse_batch(reqs)
+            manager.prepare_sparse_offload(state, reqs, beam_width=1)
+            manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+            assert (7 in manager._sparse_dirty_group_leases) is expect_dirty
+            manager._sparse_batch_prepared = False
+            if expect_dirty:
+                with pytest.raises(RuntimeError, match="pending flushes"):
+                    manager.prepare_sparse_batch([7])
+            manager.prepare_sparse_batch([8])
+            assert 7 in manager._sparse_batch_members
+
+
+def test_sparse_verify_dummy_reuse_and_defensive_pop() -> None:
+    manager, cache, req = _sparse_verify_case()
+    req.is_dummy = True
+    req.is_dummy_request = True
+    cache.history_length = 3
+    cache.capacity = 9  # Already >= history_length + _sparse_verify_tokens (7).
+    step = SimpleNamespace(generation_requests=[req])
+
+    # Reusing a pre-sized dummy across steps must neither resize nor leak tracking.
+    for _ in range(3):
+        assert manager.try_allocate_generation(req)
+        assert not manager._sparse_pre_capacity
+        assert not manager._allocated_draft_lens
+        assert not manager._inflight_draft_lens
+        manager.update_forward_resources(step, wait_for_input_copy=Mock())
+    cache.resize.assert_not_called()
+
+    # Undersized dummies keep draft maps empty across growth, execution, resume, and veto.
+    maps = (
+        manager._sparse_pre_capacity,
+        manager._allocated_draft_lens,
+        manager._inflight_draft_lens,
+    )
+    cache.capacity = 3
+    assert manager.try_allocate_generation(req) and cache.capacity == 7 and not any(maps[1:])
+    manager.revert_allocate_generation(req)
+    assert cache.capacity == 3 and not any(maps)
+    assert manager.try_allocate_generation(req) and cache.capacity == 7
+    manager.update_forward_resources(step, wait_for_input_copy=Mock())
+    assert not any(maps)
+    for active in (True, False):
+        cache.is_active = active
+        assert manager.try_allocate_generation(req)
+        manager.revert_allocate_generation(req)
+        assert cache.capacity == 7 and not any(maps)
+
+
+def test_prepare_sparse_batch_waits_stream_before_releasing_departing_rows() -> None:
+    manager, cache, _ = _sparse_verify_case()
+    batch = manager._sparse_batch
+    assert batch is not None
+    manager.max_batch_size = 2
+    manager._has_sparse_offload_layers = Mock(return_value=True)
+    manager._refresh_sparse_page_index_bufs = Mock()
+    # Seat a non-pending departing member so _prepare_sparse_batch must release it.
+    manager._sparse_batch_members[7] = _SparseBatchMember(cache, 0, 2)
+    order: list[str] = []
+    current = Mock()
+    current.wait_stream.side_effect = lambda s: order.append("current_wait_cache")
+    manager._stream.wait_stream.side_effect = lambda s: order.append("cache_wait_current")
+    batch.remove_kv_cache.side_effect = lambda c: order.append("remove_kv_cache")
+    batch.publish.side_effect = lambda: order.append("publish")
+    with (
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("torch.cuda.current_stream", return_value=current),
+    ):
+        manager.prepare_sparse_batch([])
+    assert order == ["cache_wait_current", "remove_kv_cache", "publish", "current_wait_cache"]
+
+
+def test_sparse_verify_revert_handles_inactive_and_missing_cache() -> None:
+    # Suspended/inactive cache: unwinds all bookkeeping without calling resize.
+    manager, cache, req = _sparse_verify_case()
+    assert manager.try_allocate_generation(req)
+    assert req.py_request_id in manager._sparse_pre_capacity
+    cache.resize.reset_mock()
+    cache.is_active = False
+    manager.revert_allocate_generation(req)
+    cache.resize.assert_not_called()
+    assert not manager._sparse_pre_capacity
+    assert not manager._inflight_draft_lens
+    assert not manager._allocated_draft_lens
+
+    # Removed/missing cache: unwinds all bookkeeping without KeyError.
+    cache.is_active = True
+    assert manager.try_allocate_generation(req)
+    cache.resize.reset_mock()
+    del manager.kv_cache_map[req.py_request_id]
+    manager.revert_allocate_generation(req)
+    cache.resize.assert_not_called()
+    assert not manager._sparse_pre_capacity
+    assert not manager._inflight_draft_lens
+    assert not manager._allocated_draft_lens
+
+
+def test_sparse_pending_deadlock_grace_and_escalation() -> None:
+    manager = make_kv_cache_manager(can_evict=True, try_allocate_generation_fn=lambda req: False)
+    manager._sparse_verify_tokens = 4
+    manager.max_batch_size = 2
+    pending = {1}
+    manager.seated_pending_sparse_flush_ids.side_effect = lambda: frozenset(pending)
+    manager.has_pending_sparse_flush.side_effect = pending.__contains__
+    scheduler = make_scheduler(manager, max_batch_size=2)
+    scheduler._DEADLOCK_STALL_ITERS = 3
+    seated = make_gen_request(1)
+
+    # Grace passes for an unchanged pending set tolerate normal 1-step ADP drain
+    # without advancing _stalled_schedules.
+    for _ in range(scheduler._SPARSE_PENDING_STALL_GRACE_ITERS):
+        out = scheduler.schedule_request([seated], set())
+        assert scheduler._stalled_schedules == 0
+        assert out.failed_requests == []
+
+    # Once the unchanged pending set outlives the grace bound, deadlock
+    # detection resumes and escalates at _DEADLOCK_STALL_ITERS.
+    for expected in (1, 2):
+        out = scheduler.schedule_request([seated], set())
+        assert scheduler._stalled_schedules == expected
+        assert out.failed_requests == []
+    out = scheduler.schedule_request([seated], set())
+    assert ids(out.failed_requests) == [1]
+    assert scheduler._stalled_schedules == 0
+
+
+def test_sparse_verify_estimation_mode_and_eight_dummy_variants() -> None:
+    manager, _, _ = _sparse_verify_case()
+    manager.mapping = SimpleNamespace(world_size=1, enable_attention_dp=False)
+    manager.tokens_per_block = 32
+    manager.max_total_draft_tokens = 3
+    manager.num_extra_kv_tokens = 2
+    manager.impl.cache_tier_list = [Mock()]
+    manager._host_tier_follows_history = False
+
+    # _get_dummy_history_blocks accounts for all 2 * _sparse_verify_tokens = 8
+    # DSpark graph dummy variants even when num_reserved_index_slots == 1.
+    assert manager._get_dummy_history_blocks(1) == 8
+    assert manager._get_dummy_history_blocks(10) == 10
+    manager.mapping.enable_attention_dp = True
+    assert manager._get_dummy_history_blocks(1) == 9
+    manager.mapping.enable_attention_dp = False
+
+    # Estimation mode skips the 1M full-context enforcement even when max_seq_len
+    # was temporarily clamped or host pool slots are smaller than 1M.
+    manager.is_estimating_kv_cache = True
+    manager.max_seq_len = 1024
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=64)])
+    manager._setup_sparse_kv_offload(Mock(), 1048576, 1)
+    assert manager._host_history_capacity_blocks == 64 - 8
+
+    # When CUDA graphs are disabled, omit the 8 graph dummies; real default slot still holds 1 page.
+    manager.max_cuda_graph_batch_size, manager._log_sparse_kv_offload_capacity = 0, Mock()
+    assert manager._get_dummy_history_blocks(0) == 0 and manager._get_dummy_history_blocks(1) == 1
+    manager.mapping.enable_attention_dp = True
+    assert manager._get_dummy_history_blocks(1) == 2
+    manager.mapping.enable_attention_dp = False
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32770)])
+    for estimating in (True, False):
+        manager.is_estimating_kv_cache = estimating
+        manager.max_seq_len = 1024 if estimating else 1048576
+        manager._setup_sparse_kv_offload(Mock(), 1048576, 1)
+        assert manager._host_history_capacity_blocks == 32769
+
+
+def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() -> None:
+    import tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager as dsa_cm
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SparseKvCacheOffloadConfig
+    from tensorrt_llm.mapping import Mapping
+
+    m, off, kv = Mapping(1, 0, tp_size=1), SparseKvCacheOffloadConfig(), KvCacheConfig()
+    dspark = SimpleNamespace(spec_dec_mode=SimpleNamespace(is_dspark=lambda: True))
+    dspark.max_draft_len = dspark.max_total_draft_tokens = 3
+    dspark.draft_is_embedded_in_target = dspark.enable_confidence_scheduling = False
+    dspark._use_shared_kv_cache = False
+    check = KVCacheManagerV2._check_sparse_kv_offload_config
+    check(off, kv, m, spec_config=dspark, allow_dspark=True)
+    dspark.enable_confidence_scheduling = True
+    with pytest.raises(ValueError, match="speculative decoding"):
+        check(off, kv, m, spec_config=dspark, allow_dspark=True)
+    dspark.enable_confidence_scheduling = False
+
+    class _OptInDSAManager(DSACacheManagerV2):
+        _supports_dspark_sparse_offload = True
+        _sparse_verify_tokens = 4
+        _sparse_max_input_tokens = 10
+
+    sm_map = {
+        k: SimpleNamespace(major=M, minor=n) for k, M, n in ((0, 9, 0), (1, 9, 0), (3, 10, 3))
+    }
+    votes: list[dict] = []
+
+    def _capture(*_a, **kw):
+        votes.append(kw)
+        raise StopIteration
+
+    def _run_ctor(cur_dev, kv_cfg, dtype=DataType.FP8, topk=2048, spec=dspark):
+        sa = SimpleNamespace(
+            to_sparse_params=lambda **_: DSAParams(
+                index_head_dim=128, index_topk=topk, enable_kv_cache_offload=True
+            ),
+            get_kv_cache_offload_config=lambda: off,
+        )
+        with (
+            patch.multiple(
+                torch.cuda,
+                is_available=lambda: True,
+                current_device=lambda: cur_dev,
+                get_device_properties=sm_map.get,
+            ),
+            patch.multiple(dsa_cm, is_sm_100f=lambda: False, get_sm_version=lambda: 90),
+            patch("tensorrt_llm._torch.speculative.get_num_spec_layers", return_value=0),
+            patch.object(KVCacheManagerV2, "_check_sparse_kv_offload_config", _capture),
+        ):
+            with pytest.raises(StopIteration):
+                _OptInDSAManager(
+                    kv_cfg,
+                    CacheType.SELFKONLY,
+                    num_layers=1,
+                    num_kv_heads=1,
+                    head_dim=576,
+                    tokens_per_block=32,
+                    max_seq_len=1048576,
+                    max_batch_size=4,
+                    mapping=m,
+                    dtype=dtype,
+                    spec_config=spec,
+                    sparse_attention_config=sa,
+                    is_disagg=True,
+                )
+        return votes[-1]
+
+    v = _run_ctor(3, kv)
+    assert v["allow_dspark"] and v["extra_error"] is None
+    v_sm90 = _run_ctor(1, kv)
+    assert v_sm90["allow_dspark"] and isinstance(v_sm90["extra_error"], NotImplementedError)
+    with pytest.raises(NotImplementedError, match="SM103 DSpark"):
+        check(off, kv, m, spec_config=dspark, allow_dspark=True, extra_error=v_sm90["extra_error"])
+    assert isinstance(
+        _run_ctor(3, KvCacheConfig(dtype="fp8_ds_mla"))["extra_error"], NotImplementedError
+    )
+    assert isinstance(_run_ctor(3, kv, topk=1024)["extra_error"], NotImplementedError)
+    assert not _run_ctor(3, kv, dtype=DataType.NVFP4)["allow_dspark"]
+    with pytest.raises(NotImplementedError, match="SM100 family"):
+        _run_ctor(3, kv, spec=None)
+    stub = SimpleNamespace(_stalled_schedules=0, _lost_kv_requests=[])
+    stub._disagg_gen_init_state_value, stub._has_pending_connector_load = -1, lambda _: False
+    KVCacheV2Scheduler._detect_deadlock(stub, [], set(), [], set(), False)
+    assert stub._stalled_schedules == 0
+
+
+def test_dsa_metadata_disables_cross_stream_shared_prefetch_in_verify_mode() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+        DSAtrtllmAttentionMetadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.offload import SparseOffloadLayerDescriptor
+
+    layers = {
+        layer: SparseOffloadLayerDescriptor(
+            buffer_ids=(layer,),
+            arena_base_addresses=(0,),
+            arena_row_counts=(1,),
+            data_buffer_index=0,
+            scale_buffer_index=None,
+            group_id=0,
+            unit_tokens=1,
+            selection_owner=0,
+            selection_id=0,
+        )
+        for layer in (0, 1)
+    }
+
+    def _init_map(verify_tokens: int) -> dict[int, int]:
+        queries, in_flight = (4, 10) if verify_tokens > 1 else (1, 1)
+        mgr = SimpleNamespace(
+            _supports_dspark_sparse_offload=verify_tokens > 1,
+            _sparse_verify_tokens=verify_tokens,
+            _sparse_max_input_tokens=in_flight,
+            _sparse_offload_topk=64,
+            _sparse_offload_allows_speculation=False,
+            max_batch_size=2,
+            max_beam_width=1,
+            max_draft_len=3 if verify_tokens > 1 else 0,
+            max_total_draft_tokens=3 if verify_tokens > 1 else 0,
+            pp_layers=[0, 1],
+            indexer_k_cache_local_layer_mask=[True, False],
+            impl=SimpleNamespace(
+                init_config=SimpleNamespace(
+                    sparse_queries_per_request=queries,
+                    sparse_max_in_flight_tokens=in_flight,
+                )
+            ),
+            _validate_sparse_history_policy=lambda: None,
+            get_sparse_offload_descriptors=lambda: layers,
+            allocate_sparse_offload_state=lambda alloc, ls, topk: SimpleNamespace(layers=ls),
+        )
+        draft = (
+            SimpleNamespace(is_draft=True, _sparse_kv_offload=None) if verify_tokens > 1 else None
+        )
+        meta = object.__new__(DSAtrtllmAttentionMetadata)
+        meta.kv_cache_manager = mgr
+        meta.draft_kv_cache_manager = draft
+        meta.beam_width = 1
+        meta.max_draft_tokens = 3 if verify_tokens > 1 else 0
+        meta.max_total_draft_tokens = 3 if verify_tokens > 1 else 0
+        meta.sparse_mla_topk = 64
+        meta.enable_ragged_verification = False
+        meta.is_cuda_graph = False
+        meta.cuda_graph_buffers = {}
+        meta._offloads_dsa_latent = lambda: True
+        meta.get_empty = lambda _b, shape, dtype, **_kw: torch.empty(shape, dtype=dtype)
+        with patch.multiple(torch.cuda, Stream=Mock, Event=Mock):
+            meta._init_dsa_sparse_offload_state()
+        return meta.sparse_offload_next_shared_layer
+
+    assert _init_map(verify_tokens=4) == {}
+    assert _init_map(verify_tokens=1) == {0: 1}
 
 
 def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:

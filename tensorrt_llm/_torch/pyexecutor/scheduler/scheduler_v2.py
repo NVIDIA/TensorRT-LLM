@@ -324,6 +324,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     _uncharged_park_ids: frozenset[int] = frozenset()
     _ctx_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None
     _gen_paused_ids: frozenset[int] = frozenset()
+    _sparse_verify: bool = False
+    _sparse_pending_stall_ids: frozenset[int] = frozenset()
+    _sparse_pending_stall_passes: int = 0
 
     def __init__(
         self,
@@ -447,6 +450,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
         self.max_num_tokens = max_num_tokens
         self._stalled_schedules = 0
+        self._sparse_pending_stall_ids = frozenset()
+        self._sparse_pending_stall_passes = 0
         self.max_num_requests = (
             scheduler_capacity if scheduler_capacity is not None else max_batch_size
         )
@@ -456,6 +461,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
+        verify_tokens = getattr(kv_cache_manager, "_sparse_verify_tokens", 1)
+        self._sparse_verify = isinstance(verify_tokens, int) and verify_tokens > 1
         if kv_cache_manager.dkv is not None:
             if (
                 draft_kv_cache_manager is not None
@@ -1638,10 +1645,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        pending_rows = (
+            self.kv_cache_manager.seated_pending_sparse_flush_ids() if self._sparse_verify else None
+        )
+        free_rows = (
+            self.kv_cache_manager.max_batch_size - len(pending_rows)
+            if pending_rows is not None
+            else 0
+        )
         if (
             req_it_end > 2
             and self._schedule_generation_prefix is not None
             and not has_inflight
+            and pending_rows is None
             and exclusive_remote_mode is None
             and budget.max_num_requests - budget.num_requests > 2
             and requests_list[0].state_value == self._generation_in_progress_state_value
@@ -1818,6 +1834,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                     self._clear_request_runtime_state(req)
                     req_it += 1
                     continue
+                # GEN-init above has no forward. Only a decode without a pending
+                # seat consumes a new row, including first-token priority and ADP.
+                needs_row = pending_rows is not None and req.py_request_id not in pending_rows
+                if needs_row and free_rows <= 0:
+                    self._clear_request_runtime_state(req)
+                    req_it += 1
+                    continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
                     break
@@ -1840,6 +1863,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req_it += 1
                     continue
                 scheduled_gen.append(req)
+                if needs_row:
+                    free_rows -= 1
                 budget.commit(req, tokens, peft_pages)
 
             req_it += 1
@@ -4467,9 +4492,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] Helix request {req.py_request_id} found no pages or victim; waiting"
             )
             self._clear_request_runtime_state(req)
-        elif self.kv_cache_manager.is_request_active(
-            req.py_request_id
-        ) and not self._has_pending_connector_load(req):
+        elif (
+            self.kv_cache_manager.is_request_active(req.py_request_id)
+            and not self._has_pending_connector_load(req)
+            and not self._has_pending_sparse_flush(req)
+        ):
             if was_active:
                 logger.debug(
                     f"[V2Scheduler] Self-evicting request {req.py_request_id} "
@@ -4599,6 +4626,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 rollback_temporary_resume
                 and self.kv_cache_manager.is_request_active(req.py_request_id)
                 and not self._has_pending_connector_load(req)
+                and not self._has_pending_sparse_flush(req)
             ):
                 self._suspend_request(req)
             else:
@@ -4798,6 +4826,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # while transient one-iteration deferrals (multimodal chunk alignment,
     # PEFT budget, IndexMapper slots) clear long before.
     _DEADLOCK_STALL_ITERS = 1000
+    # Consecutive no-progress passes with an unchanged pending sparse-flush set
+    # tolerated before stall detection resumes.
+    _SPARSE_PENDING_STALL_GRACE_ITERS = 4
 
     # States in which an in-flight KV transfer still owns pages it is about to
     # release: a context-only request sending its cache after prefill, one
@@ -4840,7 +4871,32 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "scheduling resumed."
                 )
             self._stalled_schedules = 0
+            self._sparse_pending_stall_ids = frozenset()
+            self._sparse_pending_stall_passes = 0
             return
+
+        if getattr(self, "_sparse_verify", False):
+            pending_sparse = self.kv_cache_manager.seated_pending_sparse_flush_ids()
+            if pending_sparse:
+                if pending_sparse == self._sparse_pending_stall_ids:
+                    self._sparse_pending_stall_passes += 1
+                else:
+                    self._sparse_pending_stall_ids = pending_sparse
+                    self._sparse_pending_stall_passes = 1
+                if self._sparse_pending_stall_passes <= self._SPARSE_PENDING_STALL_GRACE_ITERS:
+                    # Wait within the grace window for the executor to harvest the
+                    # previous forward without advancing or clearing stall counts.
+                    return
+                if self._sparse_pending_stall_passes == self._SPARSE_PENDING_STALL_GRACE_ITERS + 1:
+                    logger.warning(
+                        "[V2Scheduler] Pending sparse verification flush set "
+                        f"{sorted(pending_sparse)} remained unharvested for "
+                        f"{self._sparse_pending_stall_passes} consecutive stalled passes; "
+                        "resuming deadlock detection."
+                    )
+            else:
+                self._sparse_pending_stall_ids = frozenset()
+                self._sparse_pending_stall_passes = 0
 
         num_gen_candidates = sum(
             1
@@ -5080,6 +5136,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         connector = self.kv_cache_manager.kv_connector_manager
         return connector is not None and connector.has_pending_load(req)
 
+    def _has_pending_sparse_flush(self, req: LlmRequest) -> bool:
+        return self._sparse_verify and self.kv_cache_manager.has_pending_sparse_flush(
+            req.py_request_id
+        )
+
     def _is_evictable(self, req: LlmRequest, inflight_request_ids: set[int]) -> bool:
         """A started request whose KV cache is still active on GPU.
 
@@ -5096,7 +5157,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
         if not self._is_started_request(req):
             return False
-        if self._has_pending_connector_load(req):
+        if self._has_pending_connector_load(req) or self._has_pending_sparse_flush(req):
             return False
         return self.kv_cache_manager.is_request_active(req.py_request_id)
 
@@ -5105,7 +5166,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> bool:
         if req.request_id in inflight_request_ids:
             return False
-        if self._has_pending_connector_load(req):
+        if self._has_pending_connector_load(req) or self._has_pending_sparse_flush(req):
             return False
         # is_generation_in_progress_state also includes GENERATION_TO_COMPLETE,
         # which is outside the schedulable range and may still be finalizing.

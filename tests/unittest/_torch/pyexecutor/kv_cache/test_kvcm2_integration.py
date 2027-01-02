@@ -7127,8 +7127,10 @@ def test_sparse_batch_buffers_come_from_a_provisional_config(offload: bool) -> N
 @pytest.mark.cpu_only
 def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
     manager = _offload_manager()
-    manager.max_seq_len = 262_143 * 4
     config = _sparse_arena_config(2, False)
+    layer = config.layers[0]
+    assert isinstance(layer, AttentionLayerConfig) and layer.sparse_cache is not None
+    manager.max_seq_len = layer.sparse_cache.unit_tokens * (layer.sparse_cache.max_unit_ordinal + 1)
     with (
         patch.object(
             KVCacheManagerV2,
@@ -7138,7 +7140,7 @@ def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
             )(lambda self, kv_cache_config, *, tokens_per_block, cache_tiers: config),
         ),
         patch.object(kv_cache_v2_module, "sparse_arena_bytes") as size_arena,
-        pytest.raises(ValueError, match="max_seq_len=1048572"),
+        pytest.raises(ValueError, match=f"max_seq_len={manager.max_seq_len}"),
     ):
         manager._get_sparse_arena_bytes(KvCacheConfig(), tokens_per_block=16, max_leases=2)
 
@@ -7150,7 +7152,6 @@ def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
 @pytest.mark.parametrize("local_overflow", [False, True])
 def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: bool) -> None:
     manager = _offload_manager()
-    manager.max_seq_len = 1_000_000
     manager.mapping = Mapping(world_size=2, rank=0 if local_overflow else 1, tp_size=2)
     config = _sparse_arena_config(2, False)
     # Only the token-sparse rank exceeds the limit; the four-token units fit.
@@ -7159,6 +7160,7 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     layer.sparse_cache = SparseCacheConfig(
         num_selected_blocks=2, max_cached_units=4, unit_tokens=1 if local_overflow else 4
     )
+    manager.max_seq_len = layer.sparse_cache.max_unit_ordinal + 1
     config.layers = [layer]
     dist = Mock()
     dist.allreduce.return_value = int(_KVCacheManagerInitStatus.ABORT)
@@ -9076,6 +9078,7 @@ def test_warmup_scan_leaves_host_backed_history_alone(offload: bool) -> None:
     manager.layer_offsets = {0: 0, 1: 1}
     manager.layer_to_pool_mapping_dict = {0: 0, 1: 1}
     manager.layer_specs = None
+    manager._buffer_roles = {(0, Role.KEY), (1, Role.KEY)}
     manager.get_buffers = lambda layer_idx, kv_layout="NHD": torch.ones(2)
     # Layer 0's KEY pages are offloaded history; layer 1's are device memory.
     manager.impl = SimpleNamespace(
