@@ -114,6 +114,117 @@ def test_strict_accept_one_variant_for_all_batches():
     assert len(caches[device][0]) == variants
 
 
+def _eager_kv_rewind(num_accepted, kv_lens, num_ctx, batch):
+    """DFlashWorker._prepare_kv_for_draft_forward's two lines."""
+    rewind = 1 - num_accepted[num_ctx:batch]
+    kv_lens[num_ctx:batch] += 1
+    return rewind
+
+
+@pytest.mark.parametrize(
+    "num_ctx,num_gens", [(0, 1), (2, 5), (1, 130), (200, 7), (0, 256), (3, 257)]
+)
+@pytest.mark.parametrize("count_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("kv_dtype", [torch.int32, torch.int64])
+def test_kv_rewind_matches_the_stock_lines(num_ctx, num_gens, count_dtype, kv_dtype):
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import dflash_kv_rewind
+
+    gen = torch.Generator(device="cuda").manual_seed(num_ctx * 1000 + num_gens)
+    batch = num_ctx + num_gens
+    # Buffers longer than the batch: the rows past it stay as they are.
+    num_accepted = torch.randint(0, 9, (batch + 3,), device="cuda", generator=gen).to(count_dtype)
+    kv_lens = torch.randint(0, 1 << 20, (batch + 3,), device="cuda", generator=gen).to(kv_dtype)
+    expected_kv = kv_lens.clone()
+    expected = _eager_kv_rewind(num_accepted, expected_kv, num_ctx, batch)
+    rewind = dflash_kv_rewind(num_accepted, kv_lens, num_ctx, batch)
+    assert rewind is not None
+    assert rewind.dtype == expected.dtype and torch.equal(rewind, expected)
+    assert torch.equal(kv_lens, expected_kv)
+
+
+def test_kv_rewind_through_the_worker():
+    """The hook gives the worker the stock rewind amount and kv_lens."""
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import dflash_kv_rewind
+
+    num_accepted = torch.tensor([1, 3, 2, 8, 1], dtype=torch.int32, device="cuda")
+
+    def run(rewind):
+        worker = object.__new__(DFlashWorker)
+        worker._fused_kv_rewind = rewind
+        calls = []
+        metadata = SimpleNamespace(
+            kv_lens_cuda=torch.arange(10, 16, dtype=torch.int32, device="cuda"),
+            update_for_spec_dec=lambda: calls.append("update"),
+        )
+        worker._prepare_kv_for_draft_forward(metadata, num_accepted, 2, 5)
+        return worker, metadata, calls
+
+    stock, stock_metadata, stock_calls = run(None)
+    fused, fused_metadata, fused_calls = run(dflash_kv_rewind)
+    assert torch.equal(fused_metadata.kv_lens_cuda, stock_metadata.kv_lens_cuda)
+    assert fused._kv_rewind_amount.dtype == stock._kv_rewind_amount.dtype
+    assert torch.equal(fused._kv_rewind_amount, stock._kv_rewind_amount)
+    assert fused_calls == stock_calls == ["update"]
+
+
+def test_kv_rewind_one_variant_for_all_batches():
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import (
+        _kv_rewind_kernel,
+        dflash_kv_rewind,
+    )
+
+    num_accepted = torch.ones(300, dtype=torch.int32, device="cuda")
+    kv_lens = torch.zeros(300, dtype=torch.int32, device="cuda")
+    assert dflash_kv_rewind(num_accepted, kv_lens, 0, 1) is not None
+    compiled = triton_num_compiled(_kv_rewind_kernel)
+    for offset in (0, 1):
+        for num_ctx, batch in [(0, 16), (1, 17), (16, 32), (3, 260), (0, 299)]:
+            rewind = dflash_kv_rewind(num_accepted[offset:], kv_lens[offset:], num_ctx, batch)
+            assert rewind is not None
+    assert triton_num_compiled(_kv_rewind_kernel) == compiled
+
+
+def test_kv_rewind_in_a_cuda_graph():
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import dflash_kv_rewind
+
+    num_accepted = torch.ones(8, dtype=torch.int32, device="cuda")
+    kv_lens = torch.zeros(8, dtype=torch.int32, device="cuda")
+    dflash_kv_rewind(num_accepted, kv_lens, 2, 7)  # compiles outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        rewind = dflash_kv_rewind(num_accepted, kv_lens, 2, 7)
+    for seed in range(3):
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        num_accepted.copy_(torch.randint(1, 9, (8,), device="cuda", generator=g))
+        kv_lens.copy_(torch.randint(0, 100, (8,), device="cuda", generator=g))
+        expected_kv = kv_lens.clone()
+        expected = _eager_kv_rewind(num_accepted, expected_kv, 2, 7)
+        graph.replay()
+        assert rewind.dtype == expected.dtype and torch.equal(rewind, expected)
+        assert torch.equal(kv_lens, expected_kv)
+
+
+def test_kv_rewind_declines_what_it_does_not_take():
+    """None, with nothing written, and the worker runs its stock lines."""
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import dflash_kv_rewind
+
+    counts = torch.ones(8, dtype=torch.int32, device="cuda")
+    kv_lens = torch.zeros(8, dtype=torch.int32, device="cuda")
+    strided = torch.zeros(16, dtype=torch.int32, device="cuda")
+    cases = {
+        "no generation row": (counts, kv_lens, 3, 3),
+        "cpu tensors": (counts.cpu(), kv_lens.cpu(), 0, 4),
+        "strided kv_lens": (counts, strided[::2], 0, 4),
+        "short counts": (counts[:3], kv_lens, 0, 4),
+        "float counts": (counts.float(), kv_lens, 0, 4),
+    }
+    for name, args in cases.items():
+        before = (kv_lens.clone(), strided.clone())
+        assert dflash_kv_rewind(*args) is None, name
+        assert torch.equal(kv_lens, before[0]) and torch.equal(strided, before[1]), name
+
+
 @pytest.mark.parametrize("block_offset", [0, 3])
 def test_decode_draft_block_table_matches_eager(block_offset: int) -> None:
     """The decoded table is the clamped, divided layer-relative offsets
