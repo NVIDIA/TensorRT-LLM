@@ -25,24 +25,24 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.typing import Float8E4M3FN
+from cutlass.experimental import primitives as prims
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
-from ...common.expmath import RN, bf16x2, pow2_ceil, u2f
+from ...common.expmath import RN, bf16_f32, bf16_means, bf16x2, pow2_ceil
 from ...common.mem import gptr, load_vector, sptr, store_vector
 from ...common.ptx import f32x8_to_e2m1x8
-from ...constants import E2M1_MAX, E4M3_MAX, V_MEAN_HEADROOM
+from ...constants import E2M1_MAX, E4M3_MAX
 from ..prep.basis import (
     EIG_THREADS,
     SM_VSTG,
     basis_cta,
-    bf16_f32,
+    fold_deviation,
     group16,
     key_count,
     scan_max,
     scan_max_word,
     store_slot,
-    tok_addr,
     v_rows,
     vpass_tiles,
     vscan_tiles,
@@ -64,15 +64,7 @@ def tensor_scale(c):
 def group_mean(sums, cnt):
     """vbar of the thread's channels, BF16 values as f32 (sums: their f32 sums over the cnt valid keys of its 16-key
     group): the sums divided by the key count, as the scan that sets v4_scale divides them."""
-    fc = Float32(cutlass.max(cnt, 1))
-    mbw = [
-        bf16x2(
-            cute.math.div(sums[2 * e], fc, rounding=RN),
-            cute.math.div(sums[2 * e + 1], fc, rounding=RN),
-        )
-        for e in range(len(sums) // 2)
-    ]
-    return [bf16_f32(w, j) for w in mbw for j in range(2)]
+    return bf16_means(sums, Float32(cutlass.max(cnt, 1)))
 
 
 def channel_codes(val, m, cnt, i4):
@@ -128,38 +120,20 @@ def store_codes(stg, img, thread, NT, NC):
         store_vector(gptr(Uint32, img + (SV_OFF + part * 2048 + ch * 16), 16), w4, cop="cs")
 
 
-def _fold(sums, vmx, vmn, fc, any_, mx):
-    """mx raised to max|v - vbar| over the 8 channels, vbar = BF16(sums / fc); any_: the lane has keys (None: all)."""
-    for c in range(8):
-        mb = u2f(bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16))
-        # the deviation, or |mean| times the headroom that keeps the scaled mean finite
-        d = cute.arch.fmax(
-            cute.arch.fmax(vmx[c] - mb, mb - vmn[c]),
-            cute.arch.fmax(mb, -mb) * Float32(V_MEAN_HEADROOM),
-        )
-        mx = cute.arch.fmax(
-            mx, d if any_ is None else Float32(cutlass.select_(any_ != 0, d, Float32(0.0)))
-        )
-    return mx
-
-
 @cute.jit
 def _vscan_gs(
-    v_p: Int64,
+    vr,
     vmax_p: Int64,
     B: Int32,
-    SK: Int32,
-    H: Int32,
-    VP: Int32,
-    head_groups: cutlass.Constexpr,
     cta: Int32,
     ncta: Int32,
     tid: Int32,
     sb: Int32,
     lens_p,
 ):
-    """max|v - vbar| over all of V, grid-stride: item = (batch, 16-key group, head, 8-channel chunk). Writes slot
-    cta. lens_p: as in _vscan. head_groups: as in stage_rows."""
+    """max|v - vbar| over all of V (through vr), grid-stride: item = (batch, 16-key group, head, 8-channel chunk).
+    Writes slot cta. lens_p: as in _vscan."""
+    SK, H = vr.SK, vr.H
     NG = (SK + 15) >> 4
     nitems = B * NG * H * 16
     mx = Float32(0.0)
@@ -173,13 +147,13 @@ def _vscan_gs(
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
-        hv = hh // head_groups
-        base = tok_addr(v_p, bb, k0, hv, SK, VP) + Int64(cc * 16)
+        hv = hh // vr.head_groups
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
-            sums, vmx, vmn = group16(base, Int64(VP), cnt)
-            mx = _fold(sums, vmx, vmn, Float32(cnt), None, mx)
+            t = vr.tile(bb, hv, gg >> 3)
+            sums, vmx, vmn = group16(cnt, vr.group(t, cc, gg & 7))
+            mx = fold_deviation(sums, vmx, vmn, Float32(cnt), None, mx)
     store_slot(mx, tid, sb, vmax_p, cta)
 
 
@@ -198,7 +172,7 @@ def _encode_tile(img_p, i4, stg, sfs, half, wv, sv, tile, tt, cnt, nk, tid_h):
     mean_at = mean_off(grp, cq >> 1) + (cq & 1) * 8
     store_means(img, tt, key_tiles(nk) - 1, mean_at, mean_words)
     stage_codes(stg, sfs, wv, mf, cnt, i4, cq, grp, NC=4)
-    cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+    prims.barrier_cta_sync(1 + half, thread_count=256)
     store_codes(stg, img, tid_h, NT=256, NC=4)
     if tid_h < 128:
         s2 = load_vector(sptr(Uint32, sfs + tid_h * 8, 8), 2)
@@ -272,6 +246,8 @@ def basis_kernel(
     lens,
     rows_mode,
     grams,
+    perm_p: Int64,
+    perm_stride: Int32,
     *,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
@@ -279,11 +255,13 @@ def basis_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     k_mean_p=None,
+    k_center_p=None,
 ):
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. head_groups: the Q heads
-    per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens)."""
+    per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens). perm_p, perm_stride:
+    global address and batch stride (0 or SK) of the key permutation."""
     lens_p = lens.keys if cutlass.const_expr(lens is not None) else None
-    vr = v_rows(v_p, SK, VP, H, head_groups, TK)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, perm_stride)
     basis_cta(
         q_p,
         k_p,
@@ -300,9 +278,7 @@ def basis_kernel(
         (ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode),
         grams,
         FUSED,
-        lambda cta, tid, sb: _vscan_gs(
-            v_p, vmax_p, B, SK, H, VP, head_groups, cta, nspare, tid, sb, lens_p
-        ),
+        lambda cta, tid, sb: _vscan_gs(vr, vmax_p, B, cta, nspare, tid, sb, lens_p),
         # thread = (16-key group, 8-channel chunk); the mean of a lane's group is over its own keys
         lambda ntiles, tid, sb: vscan_tiles(
             vr,
@@ -312,7 +288,7 @@ def basis_kernel(
             sb,
             lens_p,
             lambda u: (u >> 4, u & 15),
-            lambda sums, vmx, vmn, cnt, mx: _fold(
+            lambda sums, vmx, vmn, cnt, mx: fold_deviation(
                 sums, vmx, vmn, Float32(cutlass.max(cnt, 1)), Int32(cnt > 0), mx
             ),
         ),
@@ -321,7 +297,7 @@ def basis_kernel(
         rank,
         separate,
         head_groups,
-        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
+        (tr_p, k_mean_p, k_center_p) if cutlass.const_expr(qk_smoothing) else None,
     )
 
 
@@ -339,12 +315,14 @@ def v_kernel(
     nitems: Int32,
     ncta: Int32,
     lens_p,
+    perm_p: Int64,
+    perm_stride: Int32,
     *,
     head_groups: cutlass.Constexpr,
 ):
     """One 128-key tile of one (batch, head) per iteration: thread (group of 16 keys, 8-channel chunk) loads
     16 x 16 bytes; V' codes and scales are transposed through smem ([e][chunk][64 B] / [channel][8 B]). lens_p: as in
-    _vpass. head_groups: as in stage_rows."""
+    _vpass. head_groups: as in stage_rows. perm_p, perm_stride: global address and batch stride of perm."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     smem = SmemAllocator()
@@ -360,7 +338,7 @@ def v_kernel(
     warp = tid >> 5
     grp = lane & 7
     cc = (lane >> 3) + 4 * warp
-    rstride = Int64(VP)
+    vr = v_rows(v_p, SK, VP, H, head_groups, TK, perm_p, perm_stride)
     item_lo = (cta * nitems) // ncta
     item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):
@@ -372,16 +350,15 @@ def v_kernel(
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
         hv = hh // head_groups
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
+            t = vr.tile(bb, hv, tile)
             wv = cute.make_rmem_tensor((64,), Uint32)
             sums = [Float32(0.0)] * 8
             for kk in cutlass.range_constexpr(16):
-                w = ld_global_nc_b32_hint_pred(
-                    base + rstride * kk, Int32(kk < cnt), "evict_first", 4
-                )
+                src = vr.addr(t, vr.row(t, 16 * grp + kk), cc)
+                w = ld_global_nc_b32_hint_pred(src, Int32(kk < cnt), "evict_first", 4)
                 for e in cutlass.range_constexpr(4):
                     wv[kk * 4 + e] = w[e]
                     sums[2 * e] = sums[2 * e] + bf16_f32(w[e], 0)

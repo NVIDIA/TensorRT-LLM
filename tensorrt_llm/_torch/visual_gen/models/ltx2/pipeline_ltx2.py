@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import safetensors.torch
 import torch
@@ -22,7 +22,6 @@ from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.utils import make_weak_ref
 from tensorrt_llm._torch.visual_gen.cache.teacache import CacheContext, register_extractor
-from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_to_host_cache
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
@@ -40,11 +39,12 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, 
 from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
 from tensorrt_llm.logger import logger
 
+from ..ltx_common import find_safetensors_files, prefetch_ltx_safetensors_files
 from .ltx2_core.audio_vae import AudioDecoderConfigurator, VocoderConfigurator, decode_audio
 from .ltx2_core.connector import Embeddings1DConnectorConfigurator, GemmaFeaturesExtractorProjLinear
 from .ltx2_core.guiders import MultiModalGuider, MultiModalGuiderParams
 from .ltx2_core.modality import Modality
-from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, get_pixel_coords
+from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, prepare_video_positions
 from .ltx2_core.perturbations import (
     BatchedPerturbationConfig,
     PerturbationConfig,
@@ -64,6 +64,11 @@ from .transformer_ltx2 import LTXModel, LTXModelType
 
 LTX2_FORCE_ONE_STAGE_ENV = "TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE"
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
+_LTX_CACHE_DIT_GRAPH_ERROR = (
+    "LTX-2 and LTX-2.3 do not support Cache-DiT with CUDA graphs. "
+    "Whole-forward graph replay skips the host's cache decision at each denoising step. "
+    "Disable cuda_graph_config.enable or remove cache_config."
+)
 
 
 def ltx2_force_one_stage_enabled() -> bool:
@@ -168,23 +173,6 @@ def _assert_resolution(height: int, width: int, *, is_two_stage: bool = False) -
         )
 
 
-_LTX2_PREFETCHED_SAFETENSORS: Set[str] = set()
-
-
-def _prefetch_ltx2_safetensors_files(file_names: List[str]) -> bool:
-    """Warm LTX-2 safetensors files in the host page cache.
-
-    For distributed runs, local ranks split the file list and synchronize before
-    weight loading so ranks do not duplicate the prefetch work on the same node.
-    """
-    return prefetch_files_to_host_cache(
-        file_names,
-        description="LTX-2 checkpoint",
-        prefetched_paths=_LTX2_PREFETCHED_SAFETENSORS,
-        ignore_errors=True,
-    )
-
-
 def _load_ltx2_transformer_weights(
     checkpoint_dir: str,
     prefix: str,
@@ -203,16 +191,11 @@ def _load_ltx2_transformer_weights(
             Used to filter out non-transformer components that share the
             same checkpoint prefix (e.g. ``audio_embeddings_connector.``).
     """
-    d = Path(checkpoint_dir)
-    if d.is_file() and d.suffix == ".safetensors":
-        sft_paths = [str(d)]
-    else:
-        sft_paths = sorted(str(f) for f in d.glob("*.safetensors"))
-
+    sft_paths = find_safetensors_files(checkpoint_dir)
     if not sft_paths:
         raise ValueError(f"No safetensors files found in {checkpoint_dir}")
 
-    _prefetch_ltx2_safetensors_files(sft_paths)
+    prefetch_ltx_safetensors_files(sft_paths)
 
     exclude_prefixes = tuple(exclude_prefixes) if exclude_prefixes else ()
 
@@ -548,15 +531,6 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
 # ---------------------------------------------------------------------------
 
 
-def _find_safetensors_files(directory: str) -> List[str]:
-    """Return sorted list of .safetensors files in *directory*."""
-    d = Path(directory)
-    if d.is_file() and d.suffix == ".safetensors":
-        return [str(d)]
-    files = sorted(d.glob("*.safetensors"))
-    return [str(f) for f in files]
-
-
 def _read_safetensors_config(path: str) -> Optional[Dict[str, Any]]:
     """Read the ``config`` key from safetensors metadata header."""
     try:
@@ -654,6 +628,8 @@ class LTX2Pipeline(BasePipeline):
     _supports_quantized_attention = False
 
     def __init__(self, model_config):
+        if model_config.cache_backend == "cache_dit" and model_config.cuda_graph.enable:
+            raise ValueError(_LTX_CACHE_DIT_GRAPH_ERROR)
         _sa_cfg = model_config.attention.sparse_attention_config
         if _sa_cfg is not None and getattr(_sa_cfg, "algorithm", None) == "vsa":
             raise ValueError(
@@ -938,8 +914,8 @@ class LTX2Pipeline(BasePipeline):
 
         # --- Resolve native config ----------------------------------------
         native_config = self.pipeline_config.extra_attrs.get("monolithic_safetensors_config")
-        sft_paths = _find_safetensors_files(checkpoint_dir)
-        _prefetch_ltx2_safetensors_files(sft_paths)
+        sft_paths = find_safetensors_files(checkpoint_dir)
+        prefetch_ltx_safetensors_files(sft_paths)
 
         if native_config is None and sft_paths:
             native_config = _read_safetensors_config(sft_paths[0])
@@ -1720,17 +1696,9 @@ class LTX2Pipeline(BasePipeline):
         audio_latents = self.audio_patchifier.patchify(audio_latents)
 
         # ---- 5. Position embeddings (RoPE) ------------------------------
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape,
-            device=self.device,
-        )
-        video_positions = get_pixel_coords(
-            video_positions.float(),
-            VIDEO_SCALE_FACTORS,
-            causal_fix=True,
-        )
-        video_positions[:, 0, ...] = video_positions[:, 0, ...] / frame_rate
-        video_positions = video_positions.to(self.dtype)
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
+        ).to(self.dtype)
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape,
             device=self.device,

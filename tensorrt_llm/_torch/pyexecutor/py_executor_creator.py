@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.model_loader import (has_deferred_tensors,
                                                          is_deferred_tensor)
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, ResourceManagerType)
+    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -60,6 +60,7 @@ from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
+from ..host_completion import host_completion_policy
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import schema as monitor_schema
@@ -67,6 +68,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
+from ..memory.oom_kv_borrow import OomKvCacheBorrower
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -92,6 +94,7 @@ from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
+from .sampler.ops.flashinfer import start_sampling_module_build
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
 from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
@@ -802,6 +805,17 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(message)
 
 
+def _executor_dist(mapping: Mapping) -> Distributed:
+    """The executor's communicator, after this rank reads its host-completion setting.
+
+    Each rank reads TLLM_HOST_COMPLETION_EVENTS (host_completion.py) before
+    the communicator's first collective, so a bad value set on every rank
+    stops them all here, not one rank inside a collective its peers entered.
+    """
+    host_completion_policy()
+    return Distributed.get(mapping)
+
+
 def _create_scheduled_encoder_executor(
         llm_args: TorchLlmArgs,
         checkpoint_dir: Optional[str],
@@ -811,7 +825,7 @@ def _create_scheduled_encoder_executor(
         start_worker: bool = True) -> ScheduledEncoderExecutor:
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
     _check_scheduled_encoder_support(llm_args, mapping)
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
     startup_timer.mark_initialization("configuration_and_distributed_init")
     with startup_timer.phase("scheduled_encoder_creation",
                              metrics=creation_metrics,
@@ -843,6 +857,36 @@ def _get_mapping(_mapping: Mapping) -> Mapping:
         mapping = copy.deepcopy(_mapping)
         mapping.rank = tensorrt_llm.mpi_rank()
     return mapping
+
+
+def _validate_phi3_cache_window(model: torch.nn.Module,
+                                kv_cache_config: KvCacheConfig,
+                                max_seq_len: int) -> None:
+    windows = kv_cache_config.max_attention_window
+    if not windows:
+        return
+    from tensorrt_llm._torch.models.modeling_phi3 import (Phi3ForCausalLM,
+                                                          phi3_attention_window)
+
+    # Phi4MM embeds a Phi3 decoder whose window can differ from the outer config.
+    decoder = next(
+        (module
+         for module in model.modules() if isinstance(module, Phi3ForCausalLM)),
+        None)
+    if decoder is None:
+        return
+    config = decoder.config
+    window = phi3_attention_window(config)
+    if window is None:
+        return
+
+    # Phi3 passes an explicit window to attention, so the cache must not
+    # evict tokens inside that window between prefill and decode.
+    required = min(window, max_seq_len)
+    if min(windows[:config.num_hidden_layers]) < required:
+        raise ValueError(
+            f"Phi3 requires kv_cache_config.max_attention_window to be at least "
+            f"{required} for every layer, got {windows}.")
 
 
 def _extend_full_attention_windows_for_spec_decode(
@@ -1010,7 +1054,7 @@ def create_encoder_executor(
         llm_args, checkpoint_dir)
 
     mapping = _get_mapping(llm_args.parallel_config.to_mapping())
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     return EncoderExecutor.create(
         llm_args,
@@ -1279,11 +1323,15 @@ def _create_py_executor(
             "dwdp_rank": dwdp_rank
         })
 
-    dist = Distributed.get(mapping)
+    dist = _executor_dist(mapping)
 
     # Registers on background threads while the model loads.
-    store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
-                                               mapping.rank)
+    store_host_donor = _start_store_host_donor(
+        llm_args.store_host_donor,
+        dist,
+        mapping.rank,
+        environ=_donor_environ(llm_args),
+        connector_protocol=_connector_protocol(llm_args))
 
     vm_pools = {}
     sleep_config = llm_args.sleep_config
@@ -1294,8 +1342,7 @@ def _create_py_executor(
             and not is_disagg_enabled(cache_transceiver_config)):
         raise NotImplementedError(
             "Sparse KV cache offload runs only on disaggregated generation "
-            "servers: it admits one input token per request per step, so it "
-            "cannot serve context requests. Set cache_transceiver_config, or "
+            "servers. Set cache_transceiver_config, or "
             "disable sparse_attention_config.enable_kv_cache_offload.")
     if is_agg_helix(mapping, cache_transceiver_config):
         _validate_agg_helix_args(llm_args)
@@ -1409,6 +1456,10 @@ def _create_py_executor(
     _startup_timer.mark_initialization("configuration_and_distributed_init")
     mem_monitor = _ExecutorMemoryMonitor()
 
+    # The first step of the decoder warmup needs flashinfer's sampling kernels.
+    # Their nvcc build does not use the model, so it runs while the model loads.
+    start_sampling_module_build()
+
     @contextmanager
     def allocation_scope(current_stage: ExecutorMemoryType):
         timing_name = {
@@ -1505,6 +1556,8 @@ def _create_py_executor(
             raise NotImplementedError(_AGG_HELIX_SPARSE_ERROR)
 
     config = model_engine.model.model_config.pretrained_config
+    _validate_phi3_cache_window(model_engine.model, kv_cache_config,
+                                net_max_seq_len)
     max_num_seq_slots = model_engine.max_num_seq_slots
     if is_mla(config):
         fp4_mla = uses_fp4_mla_attention(model_engine.model.model_config)
@@ -1711,6 +1764,8 @@ def _create_py_executor(
         # donation is still taking.
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
+            # Before the connector adopts its segment from the donor.
+            _share_egm_stop(store_host_donor, dist)
 
     if kv_connector_config is not None:
         logger.info(
@@ -1771,6 +1826,17 @@ def _create_py_executor(
                     connector_scheduler = None
 
                 connector_worker = connector_worker_task.result()
+
+            if (llm_args.kv_cache_compression_config is not None
+                    or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                    in llm_args.extra_resource_managers):
+                from ..kv_cache_compression.runtime import validate_connector
+                try:
+                    validate_connector(llm_args, connector_worker,
+                                       speculative_prefill_only)
+                except Exception:
+                    connector_worker.shutdown()
+                    raise
 
             forward_pass_callable = connector_worker.register_forward_pass_callable(
             )
@@ -1874,13 +1940,16 @@ def _create_py_executor(
     # Get draft config for one-engine speculative decoding if available
     draft_config = getattr(model_engine.model, 'draft_config', None)
 
+    profile_sparse_decode = False
     if not skip_est and is_decode_only(sparse_attention_config):
-        # The estimation dry run prefills dummy prompts, which a
-        # decode-only worker cannot execute. Size the KV cache from free
-        # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.
-        logger.info("KV cache size estimation is not supported for a "
-                    "decode-only worker, disable it.")
-        skip_est = True
+        profile_sparse_decode = (
+            spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_eagle_one_model())
+        skip_est = not profile_sparse_decode
+        if skip_est:
+            logger.info(
+                "Skipping the dummy-prefill KV sizing pass on a decode-only worker."
+            )
 
     kv_cache_creator = KvCacheCreator(
         model_engine=model_engine,
@@ -1902,6 +1971,8 @@ def _create_py_executor(
         gen_preemption_headroom=getattr(model_engine, "gen_preemption_headroom",
                                         0),
         skip_est=skip_est,
+        profile_sparse_decode=profile_sparse_decode,
+        enable_cuda_graph=llm_args.cuda_graph_config is not None,
         is_disagg=is_disagg,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
@@ -2022,6 +2093,13 @@ def _create_py_executor(
         # would withdraw it before exit.
         if kv_cache_creator is not None:
             kv_cache_creator.close_remote_donor(error)
+        # No executor took ownership of the initial binding.
+        compression = resources.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if isinstance(compression, KVCacheCompressionManager):
+            from ..kv_cache_compression.runtime import \
+                release_compression_manager
+            release_compression_manager(compression)
         raise
 
     if estimating_kv_cache:
@@ -2119,10 +2197,38 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
-    torch_mem_fraction = _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
-    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
-        py_executor.register_torch_mem_fraction(torch_mem_fraction)
+    if store_host_donor is not None and store_host_donor.hbm_lend is not None:
+        # Before PyTorch's memory cap is set, so the cap counts the lent buffer.
+        try:
+            with _startup_timer.phase("store_hbm_lend"):
+                _fleet_vote(dist, store_host_donor.lend_hbm)
+        except BaseException:
+            # The final executor already runs its connector; stop it.
+            py_executor.shutdown()
+            raise
+
+    from .py_executor import _TORCH_MEM_FRACTION_LOCK
+    with _TORCH_MEM_FRACTION_LOCK:
+        torch_mem_fraction = _adjust_torch_mem_fraction(
+            runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        if torch_mem_fraction is not None and isinstance(
+                py_executor, PyExecutor):
+            py_executor.register_torch_mem_fraction(torch_mem_fraction)
+
+    # Attach the per-executor OOM borrower after startup/warmup and before
+    # _start_worker() launches the serving worker thread so the worker sees the
+    # borrower without a cross-thread publication race.
+    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
+    if (isinstance(py_executor, PyExecutor)
+            and isinstance(kv_mgr, KVCacheManagerV2)
+            and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
+        py_executor._oom_kv_borrower = OomKvCacheBorrower(
+            kv_mgr,
+            device=torch.cuda.current_device()
+            if torch.cuda.is_available() else None,
+            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
+        )
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
@@ -2152,6 +2258,7 @@ def _create_py_executor(
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
         if isinstance(py_executor, PyExecutor):
+            py_executor._oom_kv_borrower = None
             py_executor._release_torch_mem_fraction()
         raise
 
@@ -2191,13 +2298,54 @@ def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
                            "; ".join(failures))
 
 
-def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
-                            dist: Distributed,
-                            rank: int) -> Optional[StoreHostDonor]:
+def _donor_environ(llm_args: TorchLlmArgs) -> Optional[dict]:
+    """The environment the donor resolves its pool in, or None for the process's.
+
+    A rank that an external launcher started finds the KV connector's client
+    config in `mooncake_store.run_dir`, not in `MOONCAKE_CONFIG_PATH`. The
+    donor reads the same file, so it checks the pool's protocol before it
+    registers anything.
+    """
+    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
+                                                   provisioned_config_path)
+    if os.environ.get(CONFIG_PATH_ENV):
+        return None
+    pool = pool_config(llm_args)
+    path = provisioned_config_path(pool.run_dir if pool is not None else None)
+    return None if not path else {**os.environ, CONFIG_PATH_ENV: path}
+
+
+def _connector_protocol(llm_args: TorchLlmArgs) -> Optional[str]:
+    """The protocol this server's `mooncake-store` connector will use, if known.
+
+    Resolved as the connector resolves it (`MooncakeStoreConnectorConfig.resolve`),
+    from `MOONCAKE_CONFIG_PATH` or the config rendered into
+    `mooncake_store.run_dir`, where an absent protocol means rdma. None when
+    the server runs no such connector or its config cannot be read yet; the
+    connector then reports that itself.
+    """
+    if not uses_connector(llm_args.kv_connector_config, "mooncake-store"):
+        return None
+    from .connectors.mooncake_store.config import MooncakeStoreConnectorConfig
+    try:
+        return MooncakeStoreConnectorConfig.resolve(llm_args).protocol
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        # Read before the startup vote: a config the connector cannot use is
+        # reported by the connector, not here on one rank.
+        return None
+
+
+def _start_store_host_donor(
+        config: Optional["StoreHostDonorConfig"],
+        dist: Distributed,
+        rank: int,
+        environ: Optional[dict] = None,
+        connector_protocol: Optional[str] = None) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
 
     The vote runs only when the (rank-uniform) config is set, so executors
-    without a donor make no extra collective.
+    without a donor make no extra collective. ``environ`` replaces the
+    process environment for the donor; see `_donor_environ`.
     """
     if config is None:
         return None
@@ -2256,7 +2404,9 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
                                        rank=rank,
                                        local_rank=node_rank,
                                        local_size=node_size,
-                                       numa_nodes=numa_nodes)
+                                       numa_nodes=numa_nodes,
+                                       environ=environ,
+                                       connector_protocol=connector_protocol)
         owned = getattr(_construction_donors, "donors", None)
         if owned is not None and donor is not None:
             owned.append(donor)
@@ -2287,12 +2437,37 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     a no-op whose vote holds every rank until all have finished warmup. Then
     (with no late delay) the late ones run, each step followed by a vote so
     that one rank's failure fails all ranks instead of leaving them in a
-    collective.
+    collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)
+    _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
+
+
+def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
+    """Stop EGM lending on every rank of a node where an uncharged segment stopped a rank.
+
+    An uncharged segment stops lending only under an AUTO late size; with a
+    fixed one it is logged and lending goes on, and nothing is shared.
+
+    Ranks on one node lend from one memory budget, so a segment the job
+    cgroup missed on any of them makes the accounting of all of them unsafe.
+    Other stops stay on their rank. The
+    ranks on a node also agree on the scope of the marker that carries a stop
+    found later, during a late pass. A collective: every rank calls it, and
+    it is a no-op off EGM.
+    """
+    if not getattr(donor, "egm", False):
+        return
+    host = platform.node()
+    stops = dist.allgather((host, donor.egm_stop, donor.egm_scope_token))
+    peers = [(stop, token) for node, stop, token in stops if node == host]
+    # The first rank on the node names the scope, the same on every rank.
+    donor.set_egm_scope(peers[0][1])
+    if any(stop == "egm_uncharged" for stop, _ in peers):
+        donor.stop_lending("egm_uncharged")
 
 
 def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],

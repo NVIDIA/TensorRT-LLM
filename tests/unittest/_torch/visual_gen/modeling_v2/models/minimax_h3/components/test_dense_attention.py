@@ -40,6 +40,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
+    H3SolSdpaDenseAttention,
     H3StepContext,
     H3TrtllmContextAttention,
     H3TrtllmWorkspaceCache,
@@ -650,8 +651,43 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
+@pytest.mark.parametrize(
+    ("cute_fmha_supported", "dense_cls"),
+    [
+        pytest.param(True, H3CuteFMHAAttention, id="sm100"),
+        # SM120: the dense CuTe FMHA kernel rejects the device, so the scheduled
+        # dense steps must run SDPA or the schedule cannot run at all.
+        pytest.param(False, H3SolSdpaDenseAttention, id="sm120"),
+    ],
+)
+def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch, cute_fmha_supported, dense_cls):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import cute_fmha
+
+    monkeypatch.setattr(cute_fmha, "is_cute_fmha_supported", lambda: cute_fmha_supported)
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    dense_layer = create_h3_attention(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
+                backend="CUTEDSL",
+                sparse_attention_config=SolAttentionConfig(
+                    tau=0.5, thresh_type="exact", dense_layers=[0]
+                ),
+            )
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(dense_layer, dense_cls)
+    if dense_cls is H3SolSdpaDenseAttention:
+        # Same [B, S, H, D] layout as the SOL child, not VANILLA's heads-first one.
+        assert dense_layer.heads_first is False
+        q_in, k_in, v_in = (torch.randn(1, 8, 2, 128) for _ in range(3))
+        expected = F.scaled_dot_product_attention(
+            q_in.transpose(1, 2), k_in.transpose(1, 2), v_in.transpose(1, 2)
+        ).transpose(1, 2)
+        torch.testing.assert_close(dense_layer.forward(q_in, k_in, v_in), expected)
     attn = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(backend="CUTEDSL", sparse_attention_config=sol)
@@ -662,7 +698,7 @@ def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
         module_name="attn",
     )
     assert isinstance(attn, H3ScheduledSparseAttention)
-    assert isinstance(attn.dense, H3CuteFMHAAttention)
+    assert isinstance(attn.dense, dense_cls)
     assert isinstance(attn.sparse, H3SolAttention)
     calls: list[str] = []
     q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
@@ -1026,6 +1062,8 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
     v = torch.randn((1, DECO_MIN_SEQ_LEN, 2, 128), device=device, generator=gen).bfloat16()
     ref = deco_attention.reference(q, k, v, recipe=recipe)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     # Excluded step runs BF16 attention (CuTe FMHA on SM100/SM103, SDPA on SM120).
     with patch.object(kernels, "prepare", wraps=kernels.prepare) as prepare_ignored:
         ignored_out = layer.forward(
@@ -1034,6 +1072,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
     assert prepare_ignored.call_count == 0
@@ -1048,6 +1087,7 @@ def test_h3_deco_unpadded_ignore_steps_cuda(
             v,
             batch_size=1,
             seq_len=DECO_MIN_SEQ_LEN,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
     assert prepare_active.call_count == 1
@@ -1091,6 +1131,8 @@ def test_h3_deco_padded_ignore_steps_cuda(
     v[:, valid:] = float("nan")
     ref = deco_attention.reference(q, k, v, recipe=recipe, key_padding_mask=mask)
 
+    from tensorrt_llm._torch.visual_gen.utils import Modality
+
     with (
         patch.object(layer.unquantized, "forward", wraps=layer.unquantized.forward) as unquant_spy,
         patch.object(layer.quantized, "forward", wraps=layer.quantized.forward) as quant_spy,
@@ -1102,6 +1144,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(0, 2), attention_quant_ignored=True),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 0)
@@ -1118,6 +1161,7 @@ def test_h3_deco_padded_ignore_steps_cuda(
             batch_size=1,
             seq_len=seq_len,
             key_padding_mask=mask,
+            token_tags=Modality.VISUAL,
             step_context=H3StepContext(denoise_step=(1, 2), attention_quant_ignored=False),
         )
         assert (unquant_spy.call_count, quant_spy.call_count) == (1, 1)
@@ -1277,6 +1321,81 @@ def test_h3_attention_runtime_lru_eviction_and_validation() -> None:
     assert w_wake.scratch is None
     assert not thop_cache.workspaces
     assert not cudnn_cache.graphs
+
+    # H3PrimsDensePlanCache, H3PrimsRoutedPlanCache, H3CudnnCache, and H3FlashInferCache
+    # validate positive capacities and enforce bounded LRU eviction just like H3TrtllmWorkspaceCache.
+    for cache_cls, kwarg in (
+        (H3PrimsDensePlanCache, "max_plans"),
+        (H3PrimsRoutedPlanCache, "max_plans"),
+        (H3CudnnCache, "max_graphs"),
+        (H3FlashInferCache, "max_plans"),
+    ):
+        for invalid in (0, -1):
+            with pytest.raises(ValueError, match=f"{kwarg} must be >= 1"):
+                cache_cls(**{kwarg: invalid})
+        cap1 = cache_cls(**{kwarg: 1})
+        mapping: dict[tuple[object, ...], object]
+        if isinstance(cap1, H3FlashInferCache):
+            mapping = cap1.state.setdefault("v2_flashinfer_plans", {})
+        elif isinstance(cap1, H3CudnnCache):
+            mapping = cap1.graphs
+        else:
+            mapping = cap1.plans
+        mapping[("k1",)] = 1
+        mapping[("k2",)] = 2
+        assert list(mapping.keys()) == [("k2",)]
+
+    bounded_dense = H3PrimsDensePlanCache(max_plans=2)
+    bounded_dense.plans[("a",)] = 1
+    bounded_dense.plans[("b",)] = 2
+    assert bounded_dense.plans[("a",)] == 1  # refresh ("a",) so ("b",) is LRU
+    bounded_dense.plans[("c",)] = 3
+    assert list(bounded_dense.plans.keys()) == [("a",), ("c",)]
+
+    bounded_routed = H3PrimsRoutedPlanCache(max_plans=2)
+    bounded_routed.plans[("x",)] = 1
+    bounded_routed.plans[("y",)] = 2
+    assert bounded_routed.plans.get(("x",)) == 1
+    bounded_routed.plans[("z",)] = 3
+    assert list(bounded_routed.plans.keys()) == [("x",), ("z",)]
+
+    bounded_cudnn = H3CudnnCache(max_graphs=2)
+    bounded_cudnn.graphs[("g1",)] = 1
+    bounded_cudnn.graphs[("g2",)] = 2
+    assert bounded_cudnn.graphs[("g1",)] == 1
+    bounded_cudnn.graphs[("g3",)] = 3
+    assert list(bounded_cudnn.graphs.keys()) == [("g1",), ("g3",)]
+
+    bounded_fi = H3FlashInferCache(max_plans=2)
+    fi_plans = bounded_fi.state.setdefault("v2_flashinfer_plans", {})
+    fi_plans[("p1",)] = 1
+    fi_plans[("p2",)] = 2
+    assert fi_plans.get(("p1",)) == 1
+    fi_plans[("p3",)] = 3
+    assert list(fi_plans.keys()) == [("p1",), ("p3",)]
+    bounded_fi.cleanup()
+    assert not bounded_fi.state
+    # After cleanup(), setdefault() re-creates a bounded LRU sub-cache.
+    fi_plans_after = bounded_fi.state.setdefault("v2_flashinfer_plans", {})
+    for idx in range(4):
+        fi_plans_after[(idx,)] = idx
+    assert list(fi_plans_after.keys()) == [(2,), (3,)]
+
+    # Entries accessed during CUDA graph capture are pinned against eager LRU eviction
+    # and released only on cleanup().
+    pinned_fi = H3FlashInferCache(max_plans=2)
+    pinned_plans = pinned_fi.state.setdefault("v2_flashinfer_plans", {})
+    pinned_plans[("captured",)] = "graph_wrapper"
+    with patch.object(type(pinned_plans), "_is_capturing", staticmethod(lambda: True)):
+        assert pinned_plans.get(("captured",)) == "graph_wrapper"
+    pinned_plans[("eager1",)] = 1
+    pinned_plans[("eager2",)] = 2
+    pinned_plans[("eager3",)] = 3
+    assert ("captured",) in pinned_plans
+    assert ("eager1",) not in pinned_plans
+    assert ("eager2",) in pinned_plans and ("eager3",) in pinned_plans
+    pinned_fi.cleanup()
+    assert not pinned_fi.state
 
 
 @pytest.mark.cpu_only

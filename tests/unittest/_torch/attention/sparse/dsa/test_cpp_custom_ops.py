@@ -25,6 +25,8 @@
 - ``torch.ops.trtllm.cute_dsl_fp8_indexer_q_gemm_rope_fp4_blackwell``
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from utils.util import skip_pre_blackwell
@@ -1126,17 +1128,15 @@ def test_cute_dsl_fp8_indexer_q_gemm_rope_fp4_matches_unfused(num_tokens):
     runner = CuteDSLIndexerQBlackwellRunner(use_tvm_ffi=False)
     assert runner.tuning_config.exclude_from_cache
     assert runner.tuning_config.distributed_tuning_strategy == DistributedTuningStrategy.INDEPENDENT
-    tactics = runner.get_valid_tactics(
-        [
-            qr,
-            weight_fp8,
-            weight_scale_cutedsl,
-            position_ids,
-            cos_sin_cache.view(max_position, HEAD_DIM // 2),
-            alpha,
-        ],
-        OptimizationProfile(),
-    )
+    inputs = [
+        qr,
+        weight_fp8,
+        weight_scale_cutedsl,
+        position_ids,
+        cos_sin_cache.view(max_position, HEAD_DIM // 2),
+        alpha,
+    ]
+    tactics = runner.get_valid_tactics(inputs, OptimizationProfile())
     if num_tokens <= 16:
         assert all(tactic in tactics for tactic in runner._small_m_tactics)
     else:
@@ -1144,13 +1144,7 @@ def test_cute_dsl_fp8_indexer_q_gemm_rope_fp4_matches_unfused(num_tokens):
     assert ("native", (256, 128), (2, 1), False, 0) in tactics
 
     packed, scale = torch.ops.trtllm.cute_dsl_fp8_indexer_q_gemm_rope_fp4_blackwell(
-        qr,
-        weight_fp8,
-        weight_scale_cutedsl,
-        position_ids,
-        cos_sin_cache.view(max_position, HEAD_DIM // 2),
-        alpha,
-        use_tvm_ffi=False,
+        *inputs, use_tvm_ffi=False
     )
 
     q_ref = torch.ops.trtllm.fp8_swap_ab_gemm(
@@ -1177,6 +1171,20 @@ def test_cute_dsl_fp8_indexer_q_gemm_rope_fp4_matches_unfused(num_tokens):
     assert scale.shape == (num_tokens, n_heads)
     assert torch.equal(packed.view_as(packed_ref), packed_ref)
     assert torch.equal(scale.view_as(scale_ref), scale_ref)
+
+    if num_tokens == 8:
+        # One CTA processes all 64 tiles and reuses the shared epilogue stages.
+        # The runner cache key omits the cluster limit, so use a fresh cache.
+        tactic = ("swap_ab", (128, 16), (1, 1), False, 8)
+        assert tactic in tactics
+        with (
+            patch.object(CuteDSLIndexerQBlackwellRunner, "kernel_cache", {}),
+            patch("cutlass.utils.HardwareInfo.get_max_active_clusters", return_value=1) as limit,
+        ):
+            packed, scale = runner(inputs, tactic=tactic)
+            limit.assert_called_once_with(1)
+            assert torch.equal(packed.view_as(packed_ref), packed_ref)
+            assert torch.equal(scale.view_as(scale_ref), scale_ref)
 
 
 # ===================================================================

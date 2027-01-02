@@ -57,6 +57,15 @@ Perhaps the most important property is ```dtype``` which specifies what data typ
 
 Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.
 
+#### Runtime OOM Borrowing (V2)
+
+With KV cache manager V2, if a runtime buffer or attention workspace allocation hits `torch.OutOfMemoryError` during serving, an eligible rank can shrink its GPU KV cache tier in place and raise its PyTorch per-process CUDA memory cap by the released bytes so the allocation retry can succeed:
+
+- **Lasting quota reduction**: The smaller GPU KV quota and raised PyTorch cap are kept for subsequent steps so grown buffers/workspaces are not starved on the next step. Each reduction logs a `WARNING` with the allocation site, the reclaimed bytes, and the new GPU quota against the pre-borrow baseline. Shrinking enforces a floor that keeps room for at least one `max_seq_len` request.
+- **Tail-only, non-relocating reclaim**: Borrowing frees only unused tail slots and reusable cached blocks at the end of each pool above the highest live request page, never blocks held by running requests. On a busy server whose pools have active pages near the tail, a borrow can free 0 bytes (logged as a rate-limited `WARNING`) and let the OOM propagate as usual.
+- **Priority and host offload**: Reusable blocks in the reclaimed tail are discarded regardless of retention priority (`KvCacheRetentionConfig`) and without offloading to the host tier (unlike normal capacity eviction, which evicts lowest priority first and migrates to host).
+- **Eligibility and kill switch**: Borrowing applies only to base `KVCacheManagerV2` (and subclasses that opt in via `supports_oom_gpu_borrow = True`) on independently scheduled ranks (single rank or attention-DP). It is disabled for disaggregated serving, external KV connectors, cross-process KV sharing, sparse KV offload, prototype KV pool rebalance (`enable_kv_pool_rebalance=True`), beam search (`max_beam_width > 1`), draft/estimation managers, sleeping managers, and lockstep TP/PP/CP groups without attention-DP. Set `TLLM_ENABLE_OOM_KV_BORROW=0` (or `off`, `false`, `no`) to disable runtime OOM borrowing and keep fail-fast behavior.
+
 ### Enable/Disable Cross Request Reuse
 
 Block reuse across requests is enabled by default, but can be disabled by setting ```enable_block_reuse``` to False.
@@ -394,9 +403,17 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-When working with multimodal models (e.g., vision-language models), the KV cache system needs to identify which cached blocks correspond to which multimodal inputs (images, videos, etc.). By default, the system uses content-based hashing to generate unique identifiers for each multimodal input. However, this approach has limitations for cache management across sessions, as the same content must be re-processed to generate the same hash.
+The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by `load_image`, `async_load_image` or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the `image_url` input of the Triton `llmapi` backend also identify an image by its decoded pixels. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
 
-You can provide custom UUID strings for your multimodal data using the `multi_modal_uuids` parameter when creating requests. Both cache managers compute the item digest from **both** the UUID and content together for correctness. This also holds for embeddings attached with `multi_modal_embeddings`, whose content is the embedding rows together with any metadata passed with them, such as an image grid. V1 returns the original UUID in the KV cache event's `mm_keys[].hash` field when one is supplied. V2 always returns the derived digest in `mm_keys[].hash` and adds the original identity in the optional `mm_keys[].uuid` field.
+With item hashing enabled, HTTP chat, Responses and OpenEngine requests identify encoded audio by its received bytes. The Python API does the same for audio it decodes from bytes, a URL or a file. The decoded sample type does not affect this identity. The same sound encoded as WAV and FLAC gives two different items.
+
+When you submit an extracted audio track separately, its hash uses the samples and sample rate. The combined video hash also includes the attached samples and sample rate. The public helpers `load_audio`, `async_load_audio` and Python prompt builders return editable samples. These use the caller-supplied sample rule below.
+
+For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
+
+For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. A generation-only request uses its own media, attached embeddings or prepared item hashes. Prompt token IDs alone supply no media identity.
+
+You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.
 
 **Usage Example:**
 
@@ -413,16 +430,17 @@ prompt = TextPrompt(
 
 **Key Features:**
 
-- **Cache Correctness**: When a UUID is provided, the cache key is computed from both the UUID and content together using `BLAKE3(UUID || Content)`. This ensures different content always produces different cache entries, even with the same UUID.
+- Changing the content or processing settings produces a different item digest even when the UUID stays the same.
 - **User Isolation**: Same content with different UUIDs produces different cache entries, enabling per-user or per-session cache isolation.
-- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash` and the original UUID in the optional `uuid` field.
-- **Partial UUID Support**: You can provide UUIDs for some items and use `None` for others to fall back to content-only hashing.
+- A `cache_salt` scopes multimodal encoder cache entries as well as KV blocks.
+- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash`. A worker that received the caller's UUID also includes it in `uuid`.
+- Use `None` for an individual item or omit `multi_modal_uuids` altogether to key those items by content and processing settings alone.
 - **Cross-Modality Support**: Different modalities (images, videos) can each have their own UUIDs.
 
 **UUID Format:**
 
 - Can be any string (e.g., "image-123", "user-session-img-a", database keys)
-- Original UUID strings are preserved in request metadata and returned in KV cache events
+- The worker processing the original media preserves its UUID strings for KV cache events
 
 V2 derives `mm_keys` directly from the cached token sequence. Each entry identifies a continuous multimodal segment within that block: `hash` is the item's digest, optional `uuid` is the externally supplied identity, and `start_offset` is the segment's first token offset within the item. An item spanning multiple blocks retains the same digest and UUID with increasing offsets. Text may separate segments of the same item. Items are processed in prompt order; one item cannot resume after another item has started. The item digest is distinct from `block_hash`, which also depends on the preceding token sequence. Clients that require the externally supplied identity must read `uuid`; truncating or otherwise deriving an identity from `hash` does not recover the UUID.
 
@@ -795,6 +813,8 @@ KV cache manager V1 can reuse an unreferenced leaf directly, even with `copy_on_
 ### Attention Window Size
 
 Property ```max_attention_window``` specifies the maximum attention window size for each layer in the model as a list of integer values. If the length of this list is less than number of layers, the list is repeated as many times as necessary. For instance, if the model has only full attention layers and maximum sequence length is 4096, you can specify this as ```max_attention_window = [4096]```. If the first layer is full attention, the second layer is limited attention with window size 256 and then this repeats for the remaining layers, you specify this as ```max_attention_window = [4096,256]```. This means first layer is full attention, second layer is limited attention, third layer is full attention, fourth layer is limited attention and so on.
+
+In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger `max_attention_window` does not widen the model's window. The executor rejects a value below `min(2047, max_seq_len)` in any layer at startup.
 
 ### Debugging Aids
 

@@ -75,7 +75,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Wan 2.2** | Yes | Yes | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | Yes |
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
-| **LTX-2.3** | Yes | Yes | No | No | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
+| **LTX-2.3** | Yes | Yes | Single-stage T2V only | Single-stage T2V only | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
 | **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
@@ -89,7 +89,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
-\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+\*\*\* FLUX.1 and FLUX.2 capture each block separately, so Cache-DiT can decide which blocks to run between graph replays. LTX-2 and LTX-2.3 reject Cache-DiT with CUDA graphs. Other pipelines that capture the whole transformer forward warn that replay reuses the cache decision from capture. Set `cuda_graph_config.enable: false` to use Cache-DiT on pipelines with whole-forward graphs. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
 
 \*\*\*\* `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and `trtllm-serve` are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
 
@@ -97,7 +97,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 ‡ FastH3 runs text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
 
-SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
+SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` backend (SM100/SM103) and the `CUTEDSL` backend (SM100/SM103/SM120), for bfloat16 self-attention with `head_dim=128`; it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
 ## Quick Start
 
@@ -215,6 +215,60 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
+## LTX-2.3 Two-Stage Generation
+
+For two-stage generation, set both `pipeline_config.spatial_upsampler_path` and
+`pipeline_config.distilled_lora_path` in the YAML file for the example or server.
+Use the x2 spatial upscaler and distilled LoRA from [Lightricks/LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3).
+Two-stage generation does not support the 1.5x upscaler.
+
+```bash
+python examples/visual_gen/models/ltx23.py \
+    --visual_gen_args examples/visual_gen/configs/ltx23-t2v-two-stage-bf16-1gpu.yaml
+```
+
+Use `ltx23-t2v-two-stage-bf16-2gpu.yaml` for two GPUs.
+The one-GPU FP8 and NVFP4 recipes are `ltx23-t2v-two-stage-fp8-1gpu.yaml` and `ltx23-t2v-two-stage-fp4-1gpu.yaml`.
+Each recipe uses exact `.safetensors` filenames relative to the local checkpoint or the same Hugging Face repository and revision.
+For other local files or shard directories, use absolute paths or paths relative to the working directory, such as `./weights.safetensors`.
+
+Omit both paths for single-stage generation, even when the directory contains both files.
+Supplying only one path is an error. Remove both paths to use Retake, TeaCache, or Cache-DiT.
+
+Pass one prompt per request. Both height and width must be multiples of 64.
+Use `output_type="pt"` for decoded tensors or `"latent"` for final latents.
+
+Stage 1 runs `num_inference_steps` at half the requested height and width.
+Its video token count must be divisible by the sequence parallel size.
+Stage 2 doubles both dimensions and refines the video for three steps without changing the audio.
+
+The pipeline prepares LoRA-merged weights at load time and keeps both original and
+merged weights for each active precision.
+The FP8 and NVFP4 examples exclude layers, not steps.
+Using Linear `quant_config.ignore_steps` instead adds a BF16 transformer and a BF16 merged copy of the LoRA targets.
+For the 22B dev model with distilled LoRA 384-1.1, the merged copy alone needs about 35 GiB per GPU.
+This estimate covers only the merged weights, not peak GPU memory.
+For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
+LTX-2 instead uses BF16 for those merged weights.
+
+The table shows peak memory per NVIDIA B200 from model loading through the first request, including warmup.
+Each recipe generated 33 frames at 512 × 768 with 8 + 3 steps, `torch.compile`, and CUDA graphs.
+The two-GPU row lists rank 0 and rank 1 separately.
+
+| Two-stage recipe | Peak PyTorch allocation (GiB) | Peak GPU memory use (GiB) |
+| --- | ---: | ---: |
+| BF16, one GPU | 104.84 | 108.91 |
+| FP8, one GPU | 81.43 | 85.14 |
+| NVFP4, one GPU | 93.52 | 97.05 |
+| BF16, two GPUs (Ulysses and parallel VAE) | 104.82 / 104.82 | 110.26 / 110.06 |
+
+`nvidia-smi` sampled total GPU memory use every 250 ms and can miss short peaks.
+Memory use depends on the input size and runtime.
+
+Two-stage generation does not support retake, caching, runtime LoRA, or CPU offloading.
+TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
+Cache-DiT, as described in the feature matrix above.
+
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
@@ -230,6 +284,9 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 - `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
   tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
   which every rank must be able to read.
+- With CuTe DSL 4.9 and FlashInfer 0.7.3, the fused `fp8r` GEMMs use FlashInfer's static tile
+  scheduler, and `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE` is ignored with a warning: FlashInfer's CLC
+  scheduler needs the exit barrier that FlashInfer 0.7.8 adds.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster
@@ -430,6 +487,9 @@ Projections that are not eligible run the regular GEMM and then an all-reduce. T
 - At load, no binding is free, the memory is not sufficient or NVLS is not supported.
 - The output of a call is larger than the output buffer.
 - An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+- An `FP8_BLOCK_SCALES` call matches an H100 eager fallback shape: 4096 rows, output width 3072, and
+  `(TP size, global input width)` of `(2, 3072)`, `(2, 12288)`, or `(4, 12288)` (see
+  `Linear._fused_gemm_allreduce_applies`).
 
 ### Quantized Attention
 
@@ -461,8 +521,8 @@ cache_config:
 | `use_ret_steps` | bool | `false` | Enable retention-step caching variant. |
 | `coefficients` | list[float] | per-model | Polynomial coefficients used by the TeaCache decision function. When not supplied, filled automatically at load time if a built-in coefficient table matches the checkpoint; otherwise, set explicitly. |
 
-Wan 2.2 and LTX-2 have no built-in TeaCache coefficient tables. Set
-`cache_config.coefficients` explicitly for LTX-2 and Wan 2.2 TI2V-5B. Wan 2.2
+Wan 2.2, LTX-2, and LTX-2.3 have no built-in TeaCache coefficient tables. Set
+`cache_config.coefficients` explicitly for LTX-2, LTX-2.3, and Wan 2.2 TI2V-5B. Wan 2.2
 A14B models require both `cache_config.coefficients` for the high-noise
 transformer and `cache_config.coefficients_2` for the low-noise transformer.
 
@@ -536,7 +596,7 @@ MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It require
 Attention dominates a denoising step at high resolution or long video length. VisualGen ships three sparse attention algorithms, all configured through `attention_config.sparse_attention_config` and all served by the `TRTLLM` and `CUTEDSL` attention backends:
 
 - **Skip Softmax Attention** (`algorithm: skip_softmax`) skips negligible softmax blocks inside the FlashAttention-style kernel. It is plug-and-play for existing checkpoints; a ModelOpt-calibrated checkpoint can additionally map a `target_sparsity` to the kernel threshold.
-- **SOL Attention** (`algorithm: sol_attn`) routes attention blocks at runtime: blocks whose scores stand out are computed exactly and the rest are folded in from compact K/V proxies. It needs no dedicated checkpoint and applies to bfloat16 self-attention with `head_dim=128` on SM100/SM103 GPUs.
+- **SOL Attention** (`algorithm: sol_attn`) routes attention blocks at runtime: blocks whose scores stand out are computed exactly and the rest are folded in from compact K/V proxies. It needs no dedicated checkpoint and applies to bfloat16 self-attention with `head_dim=128`: the `TRTLLM` backend runs it on SM100/SM103 GPUs, the `CUTEDSL` backend on SM100/SM103/SM120. On SM120 the dense steps run torch SDPA, so `backend: VANILLA` is the dense baseline there.
 - **Video Sparse Attention (VSA)** (`algorithm: vsa`) combines a coarse mean-pooled branch with a top-K block-sparse fine branch and requires a VSA-fine-tuned checkpoint such as [`FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers`](https://huggingface.co/FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers).
 
 Skip Softmax and SOL share the `disabled_until_timestep` schedule that keeps the high-noise prefix dense, and every algorithm participates in the CUDA Graph key so dense and sparse phases never share a graph. Configuration, requirements and Python/YAML examples for each algorithm are in [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md).
@@ -559,7 +619,7 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
       With the MiniMax-H3 BF16 configuration, the cross-host receive buffers reserve about 3.12 GiB per rank at Ulysses size 2, 1.56 GiB at size 4, and 0.78 GiB at size 8.
 
 - **Parallel VAE** (`parallel_vae_size: N`): Parallelizes the final VAE decode (constraint: `parallel_vae_size ≤ world_size`). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.
-- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL` without DeCo-Attention, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
+- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL`, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
     - **Attention2D** (`attn2d_size: [N, M]`): Shards the sequence axis across an `N × M` device mesh (CP degree = `N · M`; total SP degree = `N · M · ulysses_size`).
     - **Ring Attention** (`ring_size: N`): Shards the sequence axis across a 1D ring of `N` ranks, streaming K/V blocks (CP degree = `N`; total SP degree = `N · ulysses_size`; mutually exclusive with Attention2D).
 - **Tensor Parallelism** (`tp_size: N`): Splits attention heads and transformer MLPs across GPUs for faster compute and reduced memory usage.

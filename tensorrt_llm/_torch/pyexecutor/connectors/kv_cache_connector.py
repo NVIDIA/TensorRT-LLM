@@ -37,7 +37,19 @@ To implement a custom KV connector, you need to implement both the scheduler and
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Protocol,
+    Set,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -62,8 +74,13 @@ if TYPE_CHECKING:
 
 _SchedulerResult = TypeVar("_SchedulerResult")
 
-#: See `KvCacheConnectorWorker.get_allocation_fence`.
-AllocationFence = Callable[[Iterable[int]], None]
+
+class AllocationFence(Protocol):
+    """See `KvCacheConnectorWorker.get_allocation_fence`."""
+
+    def __call__(
+        self, request_ids: Iterable[int], *, wait_kind: Literal["result", "background"] = "result"
+    ) -> None: ...
 
 
 def _is_dummy_request(request: LlmRequest) -> bool:
@@ -259,6 +276,13 @@ class KvCacheConnectorWorker(ABC):
     #: `__init__`, since the manager is built after the connector. Must be the
     #: same on every rank.
     requires_completion_reservation: bool = False
+    #: Ask the executor to run its loop on a private CUDA stream instead of
+    #: the legacy default stream. Set it when the connector's transfer engine
+    #: host-waits on its own thread's per-thread default stream, which the
+    #: legacy default stream would order behind every forward. Only an
+    #: explicit True counts, and a `capacity_only` worker's is ignored. May be
+    #: set per instance in `__init__`. Must be the same on every rank.
+    wants_private_loop_stream: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -351,7 +375,9 @@ class KvCacheConnectorWorker(ABC):
         """A callable that blocks until the named requests' pages are free of earlier GPU work.
 
         A writer no CUDA stream orders, such as the NIC, must call it with the
-        requests it is about to write into first.
+        requests it is about to write into first. A call from a thread other
+        than the executor's passes ``wait_kind="background"``, so its host wait
+        is a helper's (see ``host_completion``).
 
         Returns:
             The fence, or None when the KV cache manager offers none.
@@ -1039,6 +1065,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     requires_block_aligned_reuse: bool = False
     drops_reuse_match_backoff: bool = False
     requires_completion_reservation: bool = False
+    wants_private_loop_stream: bool = False
     shares_prefixes_across_ranks: bool = False
 
     def __init__(
@@ -1126,6 +1153,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         )
         self.requires_completion_reservation = (
             worker.requires_completion_reservation is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.wants_private_loop_stream`.
+        self.wants_private_loop_stream = (
+            getattr(worker, "wants_private_loop_stream", False) is True and not self.capacity_only
         )
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
@@ -1278,6 +1309,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 self.drops_reuse_match_backoff,
                 self.requires_completion_reservation,
                 self.reports_failed_loads,
+                self.wants_private_loop_stream,
             )
             # Attention-DP owners check only their own probe, since their
             # connector callbacks are owner-local.
@@ -1305,6 +1337,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 "reports_failed_loads": (
                     "Some ranks would poll for failed loads and restart the request "
                     "while the others raise on the same failure."
+                ),
+                "wants_private_loop_stream": (
+                    "Ranks would run their executor loops on different CUDA streams, so "
+                    "the transfer engine's waits would order differently on each rank."
                 ),
             }
             for index, (declaration, consequence) in enumerate(split_consequences.items(), start=1):

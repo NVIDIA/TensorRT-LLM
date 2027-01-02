@@ -598,7 +598,6 @@ _COLD_PAGE_FORMAT_CASES = [
                         "q_channels": 48,
                         "k_channels": 16,
                         "q_sample_rate": 0.01,
-                        "min_sample_rows": 128,
                     },
                 }
             },
@@ -939,12 +938,10 @@ _DECO_FIELD_CASES = [
     ({"basis": "shared"}, True),
     ({"basis": "separate"}, True),
     ({"visual_weight": 0.7}, False),
-    ({"min_sample_rows": None}, False),
+    ({"min_sample_rows": 64}, False),
     ({"v_dtype": None}, False),
-    ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
+    ({"v_dtype": "fp8"}, True),
     ({"v_dtype": "auto"}, False),
-    ({"min_sample_rows": 0}, False),
-    ({"min_sample_rows": True}, False),
     ({"q_sample_rate": True}, False),
     ({"k_channels": "16"}, False),
     ({"q_channels": 16, "k_channels": 112}, True),
@@ -953,10 +950,9 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8"}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
-    ({"basis": "separate", "qk_smoothing": True}, True),
-    ({"qk_smoothing": False}, True),
+    ({"qk_smoothing": True}, False),
+    ({"qk_smoothing": False}, False),
     ({"basis": "unknown"}, False),
-    ({"qk_smoothing": "yes"}, False),
     ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
 ]
 
@@ -1727,6 +1723,33 @@ def test_load_balancer_schema_defaults_match_runtime(
         ({"output_length_prediction": {"predictor": "ema"}}, False),
         ({"output_length_prediction": {"unknown": 1}}, False),
         ({"output_length_prediction": {}, "schedule_style": "generation_first"}, False),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "priority",
+                    }
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "max_queue_wait_s": 30,
+                        "queue_order": "shortest_previous_turn",
+                    }
+                },
+            },
+            False,
+        ),
     ],
 )
 def test_output_length_prediction_schema_matches_runtime(
@@ -2165,6 +2188,9 @@ def test_cross_field_rules_match_runtime(
         ({"exclusive_pool": False}, True),
         ({"exclusive_pool": True}, False),
         ({"host_tier_chain": False, "exclusive_pool": True}, False),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": 20}, True),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": 0}, False),
+        ({"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": -1}, False),
     ],
 )
 def test_mooncake_chain_options_need_the_chain(
@@ -2207,11 +2233,27 @@ _DONOR_LATE_AUTO = {
         ({"startup_size_per_node": "64GiB", "numa_nodes": []}, False),
         ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 0]}, False),
         ({"startup_size_per_node": "64GiB", "protocol": "tcp"}, False),
+        ({"startup_size_per_node": "64GiB", "protocol": "nvlink"}, True),
         ({"startup_size_per_node": "64GiB", "master_timeout": 0.5}, True),
         ({"startup_size_per_node": "64GiB", "master_timeout": 0}, False),
         ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
         ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
         ({"startup_size_per_node": -1}, False),
+        ({"hbm_lend_size_per_gpu": "16GiB"}, True),
+        ({"startup_size_per_node": "64GiB", "hbm_lend_size_per_gpu": 0}, True),
+        ({"hbm_lend_size_per_gpu": -1}, False),
+        ({"hbm_lend_size_per_gpu": "16GiB", "hbm_lend_bridge_path": "/opt/bridge.so"}, True),
+        # Some amount is lent: a zero GPU lend is fine beside a host one.
+        ({"late_size_per_node": "64GiB", "hbm_lend_size_per_gpu": 0}, True),
+        ({"hbm_lend_size_per_gpu": 0}, False),
+        ({"startup_size_per_node": "0GiB"}, False),
+        ({}, False),
+        # String sizes are a magnitude with a binary unit, as parse_size reads them.
+        ({"hbm_lend_size_per_gpu": "16GB"}, False),
+        ({"hbm_lend_size_per_gpu": "auto"}, False),
+        ({"hbm_lend_size_per_gpu": "-1"}, False),
+        ({"startup_size_per_node": "0.5GiB"}, True),
+        ({"hbm_lend_size_per_gpu": "16GiB", "hbm_lend_bridge_path": 5}, False),
         (
             {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
             False,
@@ -2871,10 +2913,91 @@ def test_minimax_m3_offload_schema_matches_validation(
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"max_draft_len": 3}, None),
+        ({"num_nextn_predict_layers": 3}, None),
+        ({"max_draft_len": 3, "num_nextn_predict_layers": 0}, None),
+        ({"max_draft_len": 0}, "max_draft_len must be > 0"),
+        ({"num_nextn_predict_layers": 0}, "max_draft_len must be > 0"),
+        ({"max_draft_len": 3, "use_mtp_vanilla": True}, "Sparse KV cache offload"),
+        ({"max_draft_len": 3, "draft_len_schedule": {1: 3, 2: 1}}, "Sparse KV cache offload"),
+    ],
+)
+def test_sparse_offload_linear_mtp_launch(schemas, filename, options, error):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    launch = {
+        "sparse_attention_config": {"algorithm": "dsa", "enable_kv_cache_offload": True},
+        "speculative_config": {"decoding_type": "MTP", **options},
+    }
+    # The YAML mapping uses strings for keys in JSON Schema.
+    schema_input = json.loads(json.dumps(launch))
+    validator = Draft202012Validator(schemas[filename])
+    assert validator.is_valid(schema_input) == (error is None)
+    if filename == generator.DISAGG_SCHEMA:
+        assert validator.is_valid({"generation_servers": schema_input}) == (error is None)
+    if error is None:
+        args = TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+        assert args.speculative_config.max_draft_len == 3
+    else:
+        with pytest.raises(ValueError, match=error):
+            TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    ("factor", "draft", "valid"),
+    [(0.8, 1, True), (0.1, 6, True), (0.8, None, False), (1.0, None, True), (0.0, 1, False)],
+)
+def test_sparse_offload_fractional_factor(schemas, filename, factor, draft, valid):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    launch = {
+        "sparse_attention_config": {
+            "algorithm": "dsa",
+            "enable_kv_cache_offload": True,
+            "kv_cache_offload_config": {"gpu_cache_factor": factor},
+        },
+    }
+    launch["speculative_config"] = (
+        {"decoding_type": "MTP", "max_draft_len": draft} if draft is not None else None
+    )
+    validator = Draft202012Validator(schemas[filename])
+    assert validator.is_valid(launch) == valid
+    if filename == generator.DISAGG_SCHEMA:
+        assert validator.is_valid({"generation_servers": launch}) == valid
+        if valid and draft is not None:
+            assert validator.is_valid(
+                {
+                    "speculative_config": launch["speculative_config"],
+                    "generation_servers": {
+                        "sparse_attention_config": launch["sparse_attention_config"]
+                    },
+                }
+            )
+    if valid:
+        TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+    else:
+        with pytest.raises(ValueError, match="gpu_cache_factor"):
+            TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
     "config_name", ["DeepSeekSparseAttentionConfig", "DeepSeekV4SparseAttentionConfig"]
 )
 @pytest.mark.parametrize("enabled", [None, False, True])
-@pytest.mark.parametrize("sizing", [{}, {"gpu_cache_factor": 3.0}, {"host_history_size": 1 << 30}])
+@pytest.mark.parametrize(
+    "sizing",
+    [
+        {},
+        {"gpu_cache_factor": None},
+        {"gpu_cache_factor": 2.0},
+        {"gpu_cache_factor": 3.0},
+        {"host_history_size": 1 << 30},
+    ],
+)
 def test_shared_sparse_offload_sizing_rule(
     schemas: dict[str, dict],
     filename: str,
@@ -2888,7 +3011,7 @@ def test_shared_sparse_offload_sizing_rule(
     values = {"kv_cache_offload_config": sizing}
     if enabled is not None:
         values["enable_kv_cache_offload"] = enabled
-    valid = not sizing or enabled is True
+    valid = sizing in ({}, {"gpu_cache_factor": None}, {"gpu_cache_factor": 2.0}) or enabled is True
     schema = {"$ref": f"#/$defs/{config_name}", "$defs": schemas[filename]["$defs"]}
     assert Draft202012Validator(schema).is_valid(values) == valid
     if valid:
@@ -3245,6 +3368,104 @@ _LB = "load_balancing"
         ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
         ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
         ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
+            True,
+        ),
+        ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "fifo"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": 30,
+                "queue_order": "Shortest_Previous_Turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": True,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "PRIORITY"}, True),
+        ("generation_servers", {"type": "round_robin", "queue_order": "priority"}, True),
+        (
+            "generation_servers",
+            {
+                "type": "round_robin",
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": 5},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ""},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ["priority"]},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "priority\n"},
+            False,
+        ),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
+        ("context_servers", {"type": _LB, "queue_order": None}, True),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        # A null option is unset, also for a router that takes neither option.
+        (
+            "context_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
     ],
 )
 def test_pooled_router_keys_match_runtime(
@@ -3266,6 +3487,20 @@ def test_pooled_router_keys_match_runtime(
             start()
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid({section: {"router": router}}) == valid
+
+
+@pytest.mark.parametrize("section", ["context_servers", "generation_servers"])
+def test_a_router_plugin_keeps_its_queue_options(schemas: dict[str, dict], section: str) -> None:
+    """A custom router plugin gets queue_order and a null option as written, and the schema accepts them."""
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    router = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo", "max_queue_wait_s": None}
+    config = extract_disagg_cfg(**{section: {"router": copy.deepcopy(router)}})
+    role = config.ctx_router_config if section == "context_servers" else config.gen_router_config
+    assert role.args == {"queue_order": "fifo", "max_queue_wait_s": None}
+    assert Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(
+        {section: {"router": router}}
+    )
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
@@ -3419,6 +3654,7 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
     ("filename", "directory", "pattern"),
     [
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
+        (generator.SERVE_SCHEMA, "examples/serve/checkpoint", "resident-tp1.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
         (generator.VISUAL_GEN_SCHEMA, "examples/visual_gen/configs", "*.yaml"),
@@ -3816,3 +4052,54 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
             },
         }
     )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig
+
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run"}
+    assert not validator.is_valid({"engram_config": base})
+    with pytest.raises(ValidationError):
+        EngramRuntimeConfig.model_validate(base)
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({}, True),
+        ({"discovery_timeout_s": 0}, True),
+        ({"role": "ctx_import"}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"directory": "/shared/../run"}, False),
+        ({"directory": "/shared//run"}, False),
+        ({"directory": "/shared/$USER"}, False),
+        ({"directory": "/shared/.private/run-42/"}, True),
+        ({"discovery_timeout_s": -1}, False),
+        ({"discovery_timeout_s": float("inf")}, False),
+        ({"discovery_timeout_s": 3600}, True),
+        ({"discovery_timeout_s": 3601}, False),
+        ({"replicas": 0}, False),
+        ({"num_export_shards": 4}, True),
+        ({"export_tp": 2}, False),
+        ({"num_export_shards": False}, False),
+        ({"num_export_shards": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        settings = {"fabric_sharing": value}
+        config = {"engram_config": settings}
+        if filename == generator.DISAGG_SCHEMA:
+            section = (
+                "generation_servers" if value.get("role") == "gen_export" else "context_servers"
+            )
+            config = {section: config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            runtime = EngramRuntimeConfig.model_validate(settings)
+            assert runtime.fabric_sharing is not None
+            assert runtime.fabric_sharing.role == value.get("role")
+        else:
+            with pytest.raises(ValidationError):
+                EngramRuntimeConfig.model_validate(settings)

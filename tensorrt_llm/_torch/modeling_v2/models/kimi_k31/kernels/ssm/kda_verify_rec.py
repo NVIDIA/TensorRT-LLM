@@ -60,6 +60,7 @@ import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_v2 import (
     gaddr,
@@ -1917,7 +1918,7 @@ def kda_verify_rec_ws8_kernel(
             if (warp == NW) & (lane < a):
                 sBeta[lane] = bc_r
             cp_async_wait_all()
-            cute.arch.barrier(barrier_id=2, number_of_threads=2 * K)
+            prims.barrier_cta_sync(2, thread_count=2 * K)
             # Only replay readers use sGc until the join. Reuse it for k/P.
             if warp < NW + 4:
                 key = tidx - WS8_THREADS
@@ -1933,12 +1934,12 @@ def kda_verify_rec_ws8_kernel(
                 sPc[key] = decay[0]
                 # Old caches are local after the first replay barrier. Publish
                 # only the decay prefix here; the state still replays in registers.
-                _asm("bar.arrive 4, 288;", "", [])
+                _asm("barrier.cta.arrive 4, 288;", "", [])
             elif warp == NW + 4:
                 for i in cutlass.range_constexpr(NUM_SPEC):
                     if i < a:
                         sV[i * R + lane] = cutlass.Float32(sVc[i * R + lane])
-            cute.arch.barrier(barrier_id=2, number_of_threads=2 * K)
+            prims.barrier_cta_sync(2, thread_count=2 * K)
             if a > 0:
                 vrow = (lr // ((LPR // 2) // RHO)) % RHO * GRP + group
                 replay_ctx = (
@@ -2001,7 +2002,7 @@ def kda_verify_rec_ws8_kernel(
     cp_async_wait_all()
     if cutlass.const_expr(SPLIT_REPLAY):
         if warp < NW:
-            cute.arch.barrier(barrier_id=1, number_of_threads=WS8_THREADS)
+            prims.barrier_cta_sync(1, thread_count=WS8_THREADS)
         cute.arch.cluster_arrive_relaxed()
     else:
         cute.arch.barrier()
@@ -2166,13 +2167,13 @@ def kda_verify_rec_ws8_kernel(
     if cutlass.const_expr(SPLIT_REPLAY):
         if is_half0:
             # Publish the prefix gate to the tail without waiting for its convolution.
-            _asm("bar.arrive 3, 256;", "", [])
+            _asm("barrier.cta.arrive 3, 256;", "", [])
         if (warp >= 4) & (warp < 8):
-            cute.arch.barrier(barrier_id=3, number_of_threads=256)
+            prims.barrier_cta_sync(3, thread_count=256)
         elif warp < NW:
             # Four decay producers, four key warps and the value warp.
             # Barrier 5 joins the state readers before the golden update.
-            cute.arch.barrier(barrier_id=4, number_of_threads=288)
+            prims.barrier_cta_sync(4, thread_count=288)
     else:
         cute.arch.barrier()
 
@@ -2302,13 +2303,13 @@ def kda_verify_rec_ws8_kernel(
         # Each group of four producers signals eight state readers and the
         # cache writer. The latter needs both panels before publishing K/G.
         if is_half0:
-            _asm("bar.arrive 5, 416;", "", [])
+            _asm("barrier.cta.arrive 5, 416;", "", [])
         elif is_key:
-            _asm("bar.arrive 6, 416;", "", [])
+            _asm("barrier.cta.arrive 6, 416;", "", [])
         else:
-            cute.arch.barrier(barrier_id=5, number_of_threads=416)
+            prims.barrier_cta_sync(5, thread_count=416)
             if warp == 8:
-                cute.arch.barrier(barrier_id=6, number_of_threads=416)
+                prims.barrier_cta_sync(6, thread_count=416)
     else:
         cute.arch.barrier()
 
@@ -2362,7 +2363,7 @@ def kda_verify_rec_ws8_kernel(
             for j in cutlass.range_constexpr(1, 3):
                 if cutlass.const_expr(j == 2):
                     # Consume the first tail panel alongside the last prefix dot.
-                    cute.arch.barrier(barrier_id=6, number_of_threads=416)
+                    prims.barrier_cta_sync(6, thread_count=416)
                 _crossed_step(cutlass.Int32(j), ctx, pre, True)
             for j in cutlass.range(3, NT - 1, 1):
                 _crossed_step(j, ctx, pre, True)

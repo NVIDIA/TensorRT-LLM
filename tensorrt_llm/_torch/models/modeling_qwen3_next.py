@@ -1898,11 +1898,24 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         # (cache_derived_state); its residual output is then the fc sum.
         self._fc_zero_residual: Optional[torch.Tensor] = None
 
+    # Generation-only batches have their own kept_rows layout.
+    pick_rows_context_only = True
+
+    @property
+    def supports_pick_rows(self) -> bool:
+        """Allow MTP-Eagle context row selection only with TP=CP=PP=1."""
+        mapping = self.model_config.mapping
+        spec = self.model_config.spec_config
+        return (spec is not None
+                and spec.spec_dec_mode.is_mtp_eagle_one_model()
+                and mapping.tp_size == mapping.cp_size == mapping.pp_size == 1
+                and not mapping.enable_attention_dp)
+
     @staticmethod
     def takes_kept_rows(model_config: ModelConfig) -> bool:
-        """Whether the draft loop hands pass 0 its kept rows (``forward``'s
-        ``kept_rows``): the decode kernels, with CUDA-graph decode steps of
-        more than one request."""
+        """Allow generation-only row selection with the decode kernels
+        when CUDA graphs cover batches with more than one request.
+        """
         return (_uses_decode_kernels(model_config)
                 and _decode_step_rows(model_config)
                 > _rows_per_request(model_config))
@@ -1939,6 +1952,7 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         kv_lens_increment: int = 0,
         kept_rows: Optional[DraftKeptRows] = None,
         prompt_embeds_rows: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        pick_rows: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         """``kv_lens_increment``: ``attn_metadata.kv_lens_cuda[:n] += 1`` with
@@ -1946,8 +1960,13 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         applied before anything reads kv_lens (inside the fused input launch
         when this pass takes it). ``kept_rows``: past attention only these rows
         are computed; they come back compact or at their positions (the other
-        rows zero). ``prompt_embeds_rows`` (``(dst, rows)``, draft step 0 only):
-        those input rows take ``rows`` in place of their token embeddings."""
+        rows zero). ``pick_rows`` supplies int64 indices [batch] for compact
+        output in request order. With ``prompt_embeds_rows=(dst, rows)``,
+        the rows at ``dst`` use the supplied embeddings on draft step 0."""
+        if pick_rows is not None:
+            assert kept_rows is None, "pick_rows and kept_rows are exclusive"
+            kept_rows = DraftKeptRows(pick_rows, None, compact=True)
+
         # Install this draft step's attention-DP token distribution: the draft
         # loop passes it as a kwarg and leaves attn_metadata alone, matching
         # Eagle3DraftModel.forward. The MoE below reads the per-rank counts off

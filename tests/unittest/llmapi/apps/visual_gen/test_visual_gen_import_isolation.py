@@ -169,6 +169,10 @@ ALLOWED_NON_VG_TESTS: Dict[str, str] = {
         "checks that role_group_of rejects ServerRole.VISUAL_GEN for OpenAIServer; starts no "
         "VisualGen serving"
     ),
+    "tests/unittest/serve/test_layering.py": (
+        "checks static import contracts forbidding serve/exception_handling and "
+        "serve/_base/errors from importing serve.api.visual_gen; starts no VisualGen serving"
+    ),
 }
 
 

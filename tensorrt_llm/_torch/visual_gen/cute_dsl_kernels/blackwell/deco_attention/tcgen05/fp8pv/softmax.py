@@ -53,6 +53,7 @@ from ...common.expmath import (
 )
 from ...common.mem import sptr, store_vector
 from ...constants import SUBNORMAL_ULPS
+from ..ptx import opaque_i32
 from ..tmem import ld_tmem_f32, st_tmem_f32
 
 # The score-scale floor of this family: log2 of the smallest multiplier of the raw scores the landing takes exactly,
@@ -480,10 +481,14 @@ class SoftmaxRole:
                 )
             _, mma_si_consumer, si_epi_producer, pi_mma_producer, o_phase = pipeline_args_
             # the open batch's block sums once the last PV completed, for the means MMA of the last batch, and the
-            # row sum of P into column 128 of O_j for the epilogue
+            # row sum of P into column 128 of O_j for the epilogue (with lse, the final anchor first, into column
+            # 136, where the PVs add zero)
             cute.arch.mbarrier_wait(o_done_ptr, o_phase ^ 1)
             tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
             row_max, row_sum = stats_args
+            if cutlass.const_expr(self.lse and not self.split):
+                # from an opaque address: the compiler does not keep it live across work tiles
+                st_tmem_f32(opaque_i32(vs_row[2]) + 8, [row_max])
             sums = self.vs_load(vs_row)
             self.vs_put(vs_row, sums)
             cute.arch.fence_view_async_shared()
@@ -491,7 +496,7 @@ class SoftmaxRole:
             cute.arch.fence_view_async_tmem_store()
             tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.barrier_arrive(
-                barrier_id=self.vs_bar_id + wg, number_of_threads=self.vs_bar_threads
+                barrier_id=self.vs_bar_id + wg, number_of_threads=self.vs_bar_threads, aligned=False
             )
             # final stats for the epilogue
             vec_i_handle = si_epi_producer.acquire_and_advance()
@@ -500,7 +505,9 @@ class SoftmaxRole:
                 sVecRow[0, vec_i_handle.index] = row_max
             vec_i_handle.commit()
             cute.arch.barrier_arrive(
-                barrier_id=self.stats_bar_id + wg, number_of_threads=self.stats_bar_threads
+                barrier_id=self.stats_bar_id + wg,
+                number_of_threads=self.stats_bar_threads,
+                aligned=False,
             )
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()

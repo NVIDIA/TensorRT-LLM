@@ -142,6 +142,21 @@ in MTP-Eagle. Dynamic-tree drafting (`use_dynamic_tree=True`) requires an explic
 `max_draft_len` and a positive `dynamic_tree_max_topK`; it has no omitted-length
 default.
 
+By default, MTP-Eagle skips unused MLP rows on the first linear draft step for eligible batches with context requests.
+This applies to Qwen3-Next and the dense and MoE variants of Qwen3.5, including their multimodal models.
+For example, `max_draft_len=3` lets MTP-Eagle reuse one layer for three draft steps.
+Attention still writes the KV cache for every input row.
+The MLP processes the last prompt row of each context request and the last accepted row of each generation request.
+The layer returns one row per request to the LM head and the next draft step.
+
+Use BF16 hidden states. Set tensor, context and pipeline parallelism to one.
+Leave attention data parallelism, guided decoding and the suffix automaton off.
+You can leave decode CUDA graphs enabled. They do not capture the context draft step.
+
+Set `TLLM_LOG_LEVEL=INFO` before startup.
+Look for `Draft step 0 picks` to check the row count and whether the epilogue ran.
+See [Draft layer row picking](#draft-layer-row-picking) for the opt-out switch.
+
 MTP can be combined with the [Suffix Automaton enhancement](#suffix-automaton-sa-enhancement) for improved acceptance rates on repetitive content. See the SA section below for details.
 
 ### PARD
@@ -609,6 +624,18 @@ the native operator is unavailable or declines the call. The engine requires
 a build that supports its GPU. CUDA Graph replay keeps the path selected at
 capture time.
 
+On SM103, the following paths run automatically for eligible draft steps.
+
+- For single-token queries with 64 heads and 128-token pages, K64 attention runs
+  above half the available SM count in requests per rank. If compilation fails,
+  that grid size and PDL mode use ordinary attention for the rest of the process.
+- Strict acceptance and generation preparation use multiple CTAs from 64
+  requests for draft lengths 1 and 3.
+- The BF16 add-base argmax head uses a wider tile from 256 rows.
+- With attention DP, eligible local MoE post updates fold into the next stage
+  at 64–1,023 rows or into the final head at 64–1,536 rows. Only a split
+  stage entry can consume unreduced local expert rows.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
@@ -705,17 +732,24 @@ serving workload before enabling wave simulation.
 
 ### Draft layer row picking
 
-On the first draft step of MTP-Eagle and single-layer EAGLE 3 one-model
-drafting, and on every MTP layer of vanilla MTP, a draft layer that supports it
-runs its attention on every input row (writing the draft KV cache of each) but
-the rest of the layer (norms, MLP or MoE) only on the one row per request the
-drafter reads: the last prompt row of a context request, the last accepted row
-of a generation request. Vanilla MTP does not pick rows under attention data
-parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
-`TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` turns this off. The picked rows
-are numerically equivalent to the full layer's but not bitwise identical for
-MoE draft layers, whose kernels may round differently at another row count, so
-an occasional draft token can differ.
+Draft layers that support `pick_rows` write the draft KV cache for every input
+row. After attention, they process the last prompt row of each context request
+and the last accepted row of each generation request. This applies to the first draft step of
+MTP-Eagle and single-layer EAGLE 3 one-model drafting, and to each layer of
+vanilla MTP. Vanilla MTP skips `pick_rows` under attention data parallelism.
+MTP-Eagle skips `pick_rows` with the step-0 epilogue unless the layer supports compact output in that path.
+
+For eligible batches with context requests, [Qwen3Next-based MTP-Eagle](#mtp) can use
+`pick_rows` with or without the step-0 epilogue.
+The draft loop uses the original row indices for position IDs, including in the step-0 epilogue.
+
+Set `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` before model creation to disable
+`pick_rows`, including Qwen context row selection.
+The switch also accepts `true`, `yes` and `on`.
+An unset or empty value, `0`, `false`, `no` or `off` permits row selection.
+The parser ignores case and surrounding whitespace. Other values raise `ValueError`.
+The switch leaves generation-only `kept_rows` unchanged. Dense MLP and MoE kernels can round
+differently when the row count changes. This can change draft tokens.
 
 ### Native host loop acceleration (opt-in)
 

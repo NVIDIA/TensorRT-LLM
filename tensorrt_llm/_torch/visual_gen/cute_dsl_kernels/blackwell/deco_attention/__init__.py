@@ -15,6 +15,9 @@
 """DeCo-Attention kernels in CuTe DSL: NVFP4 or MXFP8 QK with FP8 PV on B200, GB300 and Rubin, NVFP4 QK with NVFP4 PV
 or FP8 PV on RTX PRO 6000 (README.md)."""
 
+import math
+from typing import Literal, overload
+
 import torch
 
 from .api import (
@@ -36,15 +39,17 @@ from .api import (
 from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
-    capture_graph,
+    key_order,
     modality_grams,
     modality_grams_and_k_mean,
     modality_k_mean,
+    prefix_lengths,
     rank_pair,
     sample_count,
     sample_rows,
     smoothing_basis_inputs,
 )
+from .runtime import capture_graph
 from .target import default_rank
 
 
@@ -59,6 +64,7 @@ def _as_kernel_input(x: torch.Tensor) -> torch.Tensor:
     return x.clone(memory_format=torch.contiguous_format)
 
 
+@overload
 def run_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -68,7 +74,7 @@ def run_attention(
     qk: str | None = None,
     rank: int | tuple[int, int] | list[int] | None = None,
     bases: str = "shared",
-    qk_smoothing: bool = False,
+    qk_smoothing: bool = True,
     q_sample_rate: float = 1.0 / SAMPLE_FRAC,
     k_sample_rate: float = 1.0 / SAMPLE_FRAC,
     min_sample_rows: int = MIN_SAMPLE_ROWS,
@@ -76,7 +82,73 @@ def run_attention(
     token_tags: torch.Tensor | None = None,
     kv_token_tags: torch.Tensor | None = None,
     shared_sequence: bool = True,
-) -> torch.Tensor:
+    with_lse: Literal[False] = False,
+) -> torch.Tensor: ...
+
+
+@overload
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: Literal[True],
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@overload
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: bool,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def run_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    pv: str | None = None,
+    qk: str | None = None,
+    rank: int | tuple[int, int] | list[int] | None = None,
+    bases: str = "shared",
+    qk_smoothing: bool = True,
+    q_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    k_sample_rate: float = 1.0 / SAMPLE_FRAC,
+    min_sample_rows: int = MIN_SAMPLE_ROWS,
+    key_padding_mask: torch.Tensor | None = None,
+    token_tags: torch.Tensor | None = None,
+    kv_token_tags: torch.Tensor | None = None,
+    shared_sequence: bool = True,
+    with_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Validate operands, allocate a per-call workspace, prepare operands, and run DeCo attention.
 
     Args:
@@ -99,9 +171,11 @@ def run_attention(
         kv_token_tags: Optional 1-D ``[SK]`` key modality tags for cross-attention.
         shared_sequence: Whether Q and K belong to the same sequence (uses ``valid_seq_lens`` and
             shared ``token_tags``; ``False`` uses ``valid_kv_lens`` and separate key tags).
+        with_lse: Whether to also return the FP32 natural-log LSE ``[B, H, SQ]`` of every query row.
 
     Returns:
-        BF16 attention output of shape ``[B, SQ, H, 128]``. Allocates a fresh workspace per call.
+        BF16 attention output of shape ``[B, SQ, H, 128]``, or ``(output, lse)`` when ``with_lse``
+        is ``True``. Allocates a fresh workspace per call.
     """
     capture_graph(q.device)
     batch_size, seq_len, num_heads, _ = q.shape
@@ -120,13 +194,13 @@ def run_attention(
             f"DeCo-Attention got {kv_token_tags.numel()} key token tags for {seq_len_kv} keys."
         )
     if not shared_sequence and token_tags is not None and kv_token_tags is None:
-        # The Gram helper shares tags by default. Zero tags sample K uniformly.
-        kv_token_tags = torch.zeros(seq_len_kv, dtype=torch.int32, device=q.device)
+        # The Gram helper shares tags by default. Cached zero tags sample K uniformly.
+        from ....utils import Modality, modality_tags
+
+        kv_token_tags = modality_tags((Modality.VISUAL, seq_len_kv), device=q.device)
     valid_lengths = None
     if key_padding_mask is not None:
-        valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
-            dim=1, dtype=torch.int32
-        )
+        valid_lengths = prefix_lengths(key_padding_mask, q.device)
 
     # The kernels take grouped K/V heads as they are: Q head i attends K/V head
     # i // (num_heads // num_kv_heads).
@@ -145,6 +219,15 @@ def run_attention(
         qk=qk,
         qk_smoothing=qk_smoothing,
         kv_token_tags=kv_token_tags,
+    )
+    key_tags = kv_token_tags if kv_token_tags is not None else token_tags
+    if key_tags is not None and key_tags.device != q.device:
+        key_tags = key_tags.to(device=q.device)
+    perm = key_order(
+        seq_len_kv,
+        q.device,
+        key_tags=key_tags,
+        valid_kv_lens=valid_lengths,
     )
     with torch.cuda.device(q.device):
         num_bytes = workspace_size(
@@ -174,8 +257,27 @@ def run_attention(
             qk_smoothing=qk_smoothing,
             k_mean=k_mean,
             valid_kv_lens=None if shared_sequence else valid_lengths,
+            perm=perm,
         )
-        return attention(operands, torch.empty_like(q))
+        if not with_lse:
+            return attention(operands, torch.empty_like(q))
+        lse = torch.empty(q.shape[:3], dtype=torch.float32, device=q.device)
+        out = attention(operands, torch.empty_like(q), lse=lse)
+        # the kernels write log2 units in [B, SQ, H] order
+        lse = lse.transpose(1, 2) * math.log(2.0)
+        if operands.k_mean is not None:
+            # The scores of the centered K lack q k_mean^T / sqrt(D). Split k_mean / sqrt(D) into
+            # BF16 hi/lo parts and accumulate in FP32 via bmm to avoid an FP32 copy of Q.
+            scaled = operands.k_mean / math.sqrt(q.shape[3])
+            hi = scaled.bfloat16()
+            lo = (scaled - hi.float()).bfloat16()
+            k_pair = torch.stack((hi, lo), dim=-1)
+            empty = lse == -math.inf
+            for b in range(q.shape[0]):
+                shift = torch.bmm(q[b].transpose(0, 1), k_pair[b], out_dtype=torch.float32)
+                lse[b].add_(shift.sum(dim=-1))
+            lse.masked_fill_(empty, -math.inf)
+        return out, lse
 
 
 def run_self_attention(
@@ -187,7 +289,7 @@ def run_self_attention(
     qk: str | None = None,
     rank: int | tuple[int, int] | list[int] | None = None,
     bases: str = "shared",
-    qk_smoothing: bool = False,
+    qk_smoothing: bool = True,
     q_sample_rate: float = 1.0 / SAMPLE_FRAC,
     k_sample_rate: float = 1.0 / SAMPLE_FRAC,
     min_sample_rows: int = MIN_SAMPLE_ROWS,
@@ -223,6 +325,7 @@ __all__ = [
     "capture_graph",
     "default_rank",
     "ineligible_reason",
+    "key_order",
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",

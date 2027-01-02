@@ -43,6 +43,7 @@ _VISUAL_GEN_SERVICES = {
     "sleep.SleepRestoreMode",
     "ulysses_ce_context.HeadChunkedUlysses",
     "ulysses_ce_context.log_ulysses_ce_fallback",
+    "utils.Modality",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",
@@ -116,10 +117,14 @@ _CATALOG_PROVIDERS = {
     },
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
     "gemm/gate_up_swiglu_quack.py": {f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility"},
-    "attention/sol_attention.py": {f"{_VG_CUTE}.blackwell.sol_attn.sol_attn"},
+    "attention/sol_attention.py": {
+        f"{_VG_CUTE}.blackwell.sol_attn.sol_attn",
+        f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility",
+    },
     "attention/deco_attention.py": {
         f"{_VG_CUTE}.blackwell._deco_eligibility",
         f"{_VG_CUTE}.blackwell.deco_attention",
+        f"{_VG}.utils.kernel_tags",
     },
     "attention/sol_predictor.py": {
         f"{_VG}.attention.backends.sparse.sol.kernels.visual_gen_sol_predictor"

@@ -323,6 +323,7 @@ def _run_ltx2_two_stage_generation(directory: Path, settings: dict) -> None:
         STAGE_2_DISTILLED_SIGMA_VALUES,
         LTX2TwoStagesPipeline,
     )
+    from tensorrt_llm._torch.visual_gen.models.ltx_common import _LTX2_PREFETCHED_SAFETENSORS
 
     request = {
         key: settings[key]
@@ -379,6 +380,8 @@ def _run_ltx2_two_stage_generation(directory: Path, settings: dict) -> None:
         reference_pipeline.cleanup()
         del reference_pipeline
         _cleanup_cuda()
+        # The reference run may have evicted the checkpoint from the host page cache.
+        _LTX2_PREFETCHED_SAFETENSORS.clear()
     _save_lpips_video_mp4(
         reference_video, directory / "bf16.mp4", frame_rate=settings["frame_rate"]
     )

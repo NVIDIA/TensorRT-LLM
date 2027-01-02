@@ -15,7 +15,7 @@
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
     workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
-    prepare(q, k, v, workspace, pv, lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    prepare(q, k, v, workspace, pv, lens, comp, perm, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
     attention(buffers, o, sk, pv, rank, ...)              # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -115,6 +115,7 @@ def prepare(
     pv: str,
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
@@ -126,7 +127,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp, qk)
+    kernel.prepare(q, k, v, buffers, lens, comp, perm, qk)
     return buffers
 
 
@@ -139,10 +140,11 @@ def attention(
     lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run the attention on the buffers of prepare into BF16 o [B, SQ, H, 128], on the current stream. sk: the sequence
-    length of k and v."""
-    _KERNELS[pv].attention(buffers, o, sk, rank, lens, rescale_threshold, qk)
+    length of k and v; lse: None, or FP32 [B, SQ, H] for the log2 LSE of every query row."""
+    _KERNELS[pv].attention(buffers, o, sk, rank, lens, rescale_threshold, qk, lse)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

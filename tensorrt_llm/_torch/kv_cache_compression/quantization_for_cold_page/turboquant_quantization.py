@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import torch
 
+from tensorrt_llm._utils import binding_to_torch_dtype, current_cuda_stream
 from tensorrt_llm.math_utils import pad_up
 
 from ...pyexecutor.resource_manager import DataType
+from ..buffers import KVCCBuffers
 from . import turboquant_math as tq_math
 from .quantization_for_cold_page import (
     _DEEPSEEK_V4_COMPRESS,
@@ -19,7 +21,8 @@ from .quantization_for_cold_page import (
     _DEEPSEEK_V4_NOPE_DIM,
     _DEEPSEEK_V4_ROPE_DIM,
     _DEEPSEEK_V4_ROW_STRIDE,
-    _RUNTIME_TYPES,
+    _ELEMENT_BYTES,
+    _RUNTIME_DTYPES,
     ColdPageQuantizationCompression,
     _ColdPageBufferLayout,
     _ColdPageCodecState,
@@ -29,10 +32,10 @@ from .quantization_for_cold_page import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm.bindings.internal.kv_cache_compression import ResolvedHotLifecycle
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, KVCacheManagerConfig
 
-_TORCH_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
 _ALIGNMENT = 16
 _MAX_PIECES = 4
 _MAX_INSTANCE_WIDTH = 512
@@ -56,7 +59,7 @@ _COLD_PAGE_FORMAT_VERSION = 1
 _ADDRESS = 1 << 40
 
 
-def _centroid_table(constants: dict[str, Any], device: torch.device) -> torch.Tensor:
+def _centroid_table(constants: dict[str, Any]) -> torch.Tensor:
     """The kernels' centroid table: signed codebooks 0 and 1 in code order, fp32.
 
     Built from the positive centroids of the CB constants and their negations, so a lookup returns
@@ -67,7 +70,7 @@ def _centroid_table(constants: dict[str, Any], device: torch.device) -> torch.Te
         half = 1 << (constants[f"BITS{name}"] - 1)
         positive = torch.tensor(constants[f"CB{name}"][7 : 7 + half], dtype=torch.float32)
         table[row, : 2 * half] = torch.cat((-positive.flip(0), positive))
-    return table.to(device)
+    return table
 
 
 def _power_of_two_pieces(width: int) -> tuple[int, ...]:
@@ -134,10 +137,6 @@ class _TurboQuantGeometry:
         return tuple(width for width, _ in self.groups)
 
     @property
-    def element_bytes(self) -> int:
-        return 1 if self.runtime_type == 2 else 2
-
-    @property
     def raw_elements(self) -> int:
         return self.stride - self.width
 
@@ -156,7 +155,9 @@ class _TurboQuantGeometry:
             offsets["mask"] = cursor
             cursor += pad_up(self.rows // self.tokens_per_page * self.width // 8, _ALIGNMENT)
         offsets["raw"] = cursor
-        cursor += pad_up(self.rows * self.raw_elements * self.element_bytes, _ALIGNMENT)
+        cursor += pad_up(
+            self.rows * self.raw_elements * _ELEMENT_BYTES[self.runtime_type], _ALIGNMENT
+        )
         offsets["end"] = cursor
         return offsets
 
@@ -458,11 +459,11 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         else:
             self._mode = "integer"
             self._group_bits = (int(bits),)
-        self._parameters: dict[tuple, tuple[torch.Tensor, ...]] = {}
+        self._rotations: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def build_codec_state(
         self,
-        cache_config: object,
+        cache_config: "KVCacheManagerConfig",
         *,
         runtime_dtype: DataType,
         pp_layers: Sequence[int],
@@ -470,19 +471,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
     ) -> _ColdPageCodecState:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
-
-        runtime_type = _RUNTIME_TYPES.get(runtime_dtype)
-        attention_layers = [
-            layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)
-        ]
-        if attention_layers and runtime_type is None:
-            raise RuntimeError(
-                "TurboQuant cold-page compression supports FP16, BF16, or FP8 "
-                f"Attention KV, not {runtime_dtype}"
-            )
-        runtime_type = runtime_type if runtime_type is not None else 0
-
+        attention_layers, runtime_type = self._attention_layers(cache_config, runtime_dtype)
         skip_rope = self._skip_rope(is_draft)
 
         layouts: dict[int, _ColdPageLayerLayout] = {}
@@ -646,66 +635,99 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         return native.ColdPageIndexLocation.DEVICE
 
     def build_lifecycle_metadata(
-        self, codec_state: _ColdPageCodecState, lifecycle: object
-    ) -> _TurboQuantColdPageMetadata:
-        element_bytes = 1 if codec_state.runtime_type == 2 else 2
-        quantized: dict[_TurboQuantGeometry, list[tuple[int, int, int]]] = {}
-        copied: list[tuple[int, int, int, int]] = []
-        cursor = 0
-        for layer_id, hot_buffers in lifecycle.layers.items():
-            layout = codec_state.layer_layouts[int(layer_id)]
-            if set(hot_buffers) != {buffer.role for buffer in layout.buffers}:
-                raise ValueError(f"Cold-page layer {layer_id} roles do not match its KVCM layout")
-            rows = layout.num_kv_heads * layout.tokens_per_page
-            for buffer in layout.buffers:
-                hot = hot_buffers[buffer.role]
-                raw_base, raw_slot_bytes = int(hot.raw_base), int(hot.raw_slot_bytes)
-                raw_bytes = int(hot.raw_bytes)
-                if raw_base <= 0 or raw_bytes <= 0 or raw_bytes > raw_slot_bytes:
-                    raise ValueError("Cold-page hot buffer has invalid address or size")
-                if not buffer.quantized_range_elements:
-                    copied.append((raw_base, raw_slot_bytes, raw_bytes, cursor))
-                    cursor += pad_up(raw_bytes, _ALIGNMENT)
-                    continue
-                if raw_bytes != rows * layout.raw_row_stride_elements * element_bytes:
-                    raise ValueError("Hot buffer size does not match TurboQuant geometry")
-                if raw_base % _ALIGNMENT or raw_slot_bytes % _ALIGNMENT:
-                    raise ValueError(
-                        "TurboQuant hot address and Slot stride must be 16-byte aligned"
+        self,
+        buffers: KVCCBuffers,
+        codec_state: _ColdPageCodecState,
+        lifecycles: Sequence["ResolvedHotLifecycle"],
+    ) -> tuple[_TurboQuantColdPageMetadata, ...]:
+        # Geometry determines table and mask sizes. Reserve all groups before compiling kernels.
+        # All launches in this codec use the same bit widths. Equal vector widths
+        # share the read-only codebook, even across different page lengths.
+        element_bytes = _ELEMENT_BYTES[codec_state.runtime_type]
+        capability = torch.cuda.get_device_capability()
+        codebooks = {}
+        layouts = []
+        for index, lifecycle in enumerate(lifecycles):
+            quantized: dict[_TurboQuantGeometry, list[tuple[int, int, int]]] = {}
+            copied: list[tuple[int, int, int, int]] = []
+            cursor = 0
+            for layer_id, hot_buffers in lifecycle.layers.items():
+                layout = codec_state.layer_layouts[int(layer_id)]
+                rows = layout.num_kv_heads * layout.tokens_per_page
+                for buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
+                    layout, hot_buffers, element_bytes
+                ):
+                    if not buffer.quantized_range_elements:
+                        copied.append((raw_base, raw_slot_bytes, raw_bytes, cursor))
+                        cursor += pad_up(raw_bytes, _ALIGNMENT)
+                        continue
+                    geometry = _TurboQuantGeometry(
+                        runtime_type=codec_state.runtime_type,
+                        mode=self._mode,
+                        group_bits=self._group_bits,
+                        width=buffer.quantized_range_elements,
+                        stride=layout.raw_row_stride_elements,
+                        start=buffer.quantized_range_start,
+                        rows=rows,
+                        tokens_per_page=layout.tokens_per_page,
                     )
-                geometry = _TurboQuantGeometry(
-                    runtime_type=codec_state.runtime_type,
-                    mode=self._mode,
-                    group_bits=self._group_bits,
-                    width=buffer.quantized_range_elements,
-                    stride=layout.raw_row_stride_elements,
-                    start=buffer.quantized_range_start,
-                    rows=rows,
-                    tokens_per_page=layout.tokens_per_page,
-                )
-                quantized.setdefault(geometry, []).append((raw_base, raw_slot_bytes, cursor))
-                cursor += geometry.regions()["end"]
-        cold_page_bytes = pad_up(cursor, _ALIGNMENT)
-        if cold_page_bytes == 0:
-            raise ValueError("TurboQuant cold-page lifecycle has no buffers")
+                    quantized.setdefault(geometry, []).append((raw_base, raw_slot_bytes, cursor))
+                    cursor += geometry.regions()["end"]
+            cold_page_bytes = pad_up(cursor, _ALIGNMENT)
+            if cold_page_bytes == 0:
+                raise ValueError("TurboQuant cold-page lifecycle has no buffers")
 
-        device = torch.device("cuda", torch.cuda.current_device())
-        launches = [
-            self._quantized_launch(geometry, entries, device)
-            for geometry, entries in quantized.items()
-        ]
-        if copied:
-            launches.append(self._copy_launch(copied, device))
-        return _TurboQuantColdPageMetadata(
-            launches=tuple(launches), cold_page_bytes=cold_page_bytes
-        )
+            groups = []
+            for geometry, entries in quantized.items():
+                key = (index, geometry)
+                hot_base = min(base for base, _, _ in entries)
+                table_rows = [
+                    ((base - hot_base) // element_bytes, slot_bytes // element_bytes, offset_bytes)
+                    for base, slot_bytes, offset_bytes in entries
+                ]
+                constants = geometry.kernel_constants(True, capability)
+                buffers.constant((key, "table"), table_rows, torch.int64)
+                codebooks[geometry.width] = constants
+                if geometry.mode == "fractional":
+                    heads = geometry.rows // geometry.tokens_per_page
+                    buffers.reserve(
+                        (key, "split"), (len(entries), heads, geometry.width // 8), torch.uint8
+                    )
+                    buffers.reserve((key, "chosen"), (len(entries), heads))
+                groups.append((geometry, hot_base, constants))
+            copy_args = None
+            if copied:
+                word_bytes = 4 if all(value % 4 == 0 for entry in copied for value in entry) else 1
+                copy_rows = [
+                    (base, slot_bytes, raw_bytes // word_bytes, offset_bytes)
+                    for base, slot_bytes, raw_bytes, offset_bytes in copied
+                ]
+                buffers.constant((index, "copy"), copy_rows, torch.int64)
+                copy_args = word_bytes, max(row[2] for row in copy_rows)
+            layouts.append((groups, copy_args, cold_page_bytes))
 
-    def _group_parameters(self, geometry: _TurboQuantGeometry, device: torch.device) -> tuple:
-        """Device matrices and codebooks of a geometry, shared by every KVCM of this provider."""
+        for width, constants in codebooks.items():
+            buffers.constant(("centroids", width), _centroid_table(constants))
+        buffers.allocate()
+        metadata = []
+        for index, (groups, copy_args, cold_page_bytes) in enumerate(layouts):
+            launches = [
+                self._quantized_launch(buffers, index, geometry, hot_base, constants, capability)
+                for geometry, hot_base, constants in groups
+            ]
+            if copy_args is not None:
+                launches.append(self._copy_launch(buffers[index, "copy"], *copy_args))
+            metadata.append(_TurboQuantColdPageMetadata(tuple(launches), cold_page_bytes))
+        return tuple(metadata)
+
+    def _rotation_matrices(
+        self, geometry: _TurboQuantGeometry, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Share rotation matrices across this provider's codecs for each vector width and device."""
 
         key = (geometry.width, device)
-        if key in self._parameters:
-            return self._parameters[key]
+        if key in self._rotations:
+            return self._rotations[key]
         widths = list(geometry.instances)
         if self._mode == "fractional":
             # The high-bit group (its channels in channel order) is rotated by R_hi, the other by
@@ -717,40 +739,33 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         else:
             rotation = torch.block_diag(*(tq_math.haar_rotation(self._seed, w) for w in widths))
         encode, decode = rotation.T, rotation
-        parameters = (
+        rotations = (
             encode.to(device=device, dtype=torch.float16).contiguous(),
             decode.to(device=device, dtype=torch.bfloat16).contiguous(),
         )
-        self._parameters[key] = parameters
-        return parameters
+        self._rotations[key] = rotations
+        return rotations
 
     def _quantized_launch(
         self,
+        buffers: KVCCBuffers,
+        index: int,
         geometry: _TurboQuantGeometry,
-        entries: list[tuple[int, int, int]],
-        device: torch.device,
+        hot_base: int,
+        encode_constants: dict[str, Any],
+        capability: tuple[int, int],
     ) -> _TurboQuantLaunch:
         from . import turboquant_kernels as kernels
 
-        encode_w, decode_w = self._group_parameters(geometry, device)
-        element_bytes = geometry.element_bytes
-        hot_base = min(base for base, _, _ in entries)
-        table = torch.tensor(
-            [
-                ((base - hot_base) // element_bytes, slot_bytes // element_bytes, cold_offset)
-                for base, slot_bytes, cold_offset in entries
-            ],
-            dtype=torch.int64,
-            device=device,
-        )
-        capability = torch.cuda.get_device_capability(device)
-        encode_constants = geometry.kernel_constants(True, capability)
+        key = (index, geometry)
+        table, centroids = buffers[key, "table"], buffers["centroids", geometry.width]
+        device = table.device
+        encode_w, decode_w = self._rotation_matrices(geometry, device)
         decode_constants = geometry.kernel_constants(False, capability)
         passes = geometry.decode_passes(decode_constants.pop("HALVES", False))
-        centroids = _centroid_table(encode_constants, device)
         encode_args = (table, encode_w, centroids)
         launch = _TurboQuantLaunch(
-            num_buffers=len(entries),
+            num_buffers=len(table),
             table=table,
             encode_args=encode_args,
             decode_args=(table, decode_w, centroids),
@@ -760,23 +775,21 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         )
         # Compile now: configure() runs at KVCM construction, not on migration. The pointer
         # arguments are compiled for 16-byte aligned addresses, which every launch checks.
-        pages = torch.zeros(2, dtype=torch.int32, device=device)
-        cold = torch.empty(_ALIGNMENT, dtype=torch.uint8, device=device)
-        hot = torch.empty(_ALIGNMENT, dtype=_TORCH_DTYPES[geometry.runtime_type], device=device)
+        # Triton warmup accepts dtypes for aligned pointer arguments.
+        pages, cold, hot = (
+            torch.int32,
+            torch.uint8,
+            binding_to_torch_dtype(_RUNTIME_DTYPES[geometry.runtime_type]),
+        )
         if geometry.mode == "fractional":
-            heads = geometry.rows // geometry.tokens_per_page
-            mask_bytes = geometry.width // 8
-            # Until a head's split is chosen, its high-bit group is the lowest-numbered quarter of
-            # the channels.
-            split = torch.zeros(len(entries), heads, mask_bytes, dtype=torch.uint8, device=device)
-            split[..., : mask_bytes // _HIGH_GROUP_DIVISOR] = 0xFF
+            split, chosen = buffers[key, "split"], buffers[key, "chosen"]
+            split.zero_()
+            split[..., : split.size(-1) // _HIGH_GROUP_DIVISOR] = 0xFF
             launch.split = split
-            launch.chosen = torch.zeros(len(entries), heads, dtype=torch.int32, device=device)
+            launch.chosen = chosen.zero_()
             launch.encode_args = (*encode_args, split)
             # Order the first migration stream after split/chosen initialization on this stream.
-            init_done = torch.cuda.Event()
-            init_done.record(torch.cuda.current_stream(device))
-            launch.split_event = init_done
+            launch.split_event = current_cuda_stream(device.index).record_event()
             sample = (pages, cold, 1 << 20, hot)
             launch.encode_kernel = kernels._tq_encode_fractional_kernel.warmup(
                 *sample, *launch.encode_args, grid=(1, 1, 1), **launch.encode_constants
@@ -821,24 +834,21 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         return launch
 
     def _copy_launch(
-        self, entries: list[tuple[int, int, int, int]], device: torch.device
+        self, table: torch.Tensor, word_bytes: int, max_words: int
     ) -> _TurboQuantLaunch:
         import triton.language as tl
 
         from . import turboquant_kernels as kernels
 
-        word_bytes = 4 if all(value % 4 == 0 for entry in entries for value in entry) else 1
-        rows = [(base, slot, raw // word_bytes, offset) for base, slot, raw, offset in entries]
-        table = torch.tensor(rows, dtype=torch.int64, device=device)
         block = 2048
         constants = dict(
             UNIT=tl.int32 if word_bytes == 4 else tl.uint8,
             BLOCK=block,
-            ROWS=-(-max(row[2] for row in rows) // block),
+            ROWS=-(-max_words // block),
             num_warps=4,
         )
         launch = _TurboQuantLaunch(
-            num_buffers=len(entries),
+            num_buffers=len(table),
             table=table,
             encode_args=(table,),
             decode_args=(table,),

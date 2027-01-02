@@ -714,20 +714,42 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
-        """Compile the fused query RoPE GEMM, and native FP8 staging's FP8 fixup kernel, before
-        serving."""
+        """Compile the fused query RoPE, FP8 fixup, and grouped MXFP8 O-A kernels before serving."""
+        compiled = 0
         if (
-            max_num_tokens < 1024
-            or not self._supports_fused_query_rope()
-            or self.wq_b.weight is None
-            or not self.wq_b.weight.is_cuda
+            max_num_tokens >= 1024
+            and self._supports_fused_query_rope()
+            and self.wq_b.weight is not None
+            and self.wq_b.weight.is_cuda
         ):
-            return 0
-        from .query_projection import prewarm_query_gemm_rope
+            from .query_projection import prewarm_query_gemm_rope
 
-        return prewarm_query_gemm_rope(
-            self.wq_b.weight.device, quantize=True, fixup=self.backend.native_fp8
-        )
+            compiled += prewarm_query_gemm_rope(
+                self.wq_b.weight.device,
+                quantize=True,
+                fixup=self.backend.native_fp8 or self.backend.fused_context,
+            )
+        o_a_scale = getattr(self, "_o_a_mxfp8_scale", None)
+        if (
+            max_num_tokens > 0
+            and self._o_a_fp8_block128
+            and o_a_scale is not None
+            and self.o_a_proj is not None
+            and self.o_a_proj.is_cuda
+            and self.qk_nope_head_dim == 448
+            and self.qk_rope_head_dim == 64
+            and not self.inverse_rotary_emb.is_neox
+        ):
+            from .projection import prewarm_grouped_output_mxfp8
+
+            compiled += prewarm_grouped_output_mxfp8(
+                self.o_a_proj,
+                o_a_scale,
+                self._fp8_alpha,
+                quantize_output=self._o_b_quantizes_mxfp8(),
+                max_rows=max_num_tokens,
+            )
+        return compiled
 
     def _project_query_and_swa(
         self,
@@ -2014,10 +2036,23 @@ class DeepseekV41Attention(nn.Module):
                 True,
                 self.inverse_rotary_emb.is_neox,
             )
-        grouped = output.reshape(output.shape[0], self.n_local_groups, -1)
+        return self._project_grouped_mxfp8(output)
+
+    def _project_grouped_mxfp8(
+        self,
+        output: torch.Tensor,
+        prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Apply native block-32 O-A and O-B. Prequantized data and scales bypass BF16 output."""
+        if prequantized is None:
+            output = output.reshape(output.shape[0], self.n_local_groups, -1)
         projections = []
         for group in range(self.n_local_groups):
-            data, scales = torch.ops.trtllm.mxfp8_quantize(grouped[:, group].contiguous(), True)
+            if prequantized is None:
+                data, scales = torch.ops.trtllm.mxfp8_quantize(output[:, group].contiguous(), True)
+            else:
+                data = prequantized[0][group]
+                scales = prequantized[1].view(self.n_local_groups, -1)[group]
             if self._o_a_flashinfer:
                 projection = torch.ops.trtllm.flashinfer_mm_mxfp8(
                     data, scales, self.o_a_proj[group], self.o_a_proj_scale[group], self.dtype
@@ -2373,8 +2408,7 @@ class DeepseekV41Attention(nn.Module):
         if publish_rows:
             # On this stream: a slot resolution it may launch precedes the side stream's fork.
             attn_metadata.enter_layer(self.layer)
-        # A context-only batch whose tile the fused context kernel serves, under either provider:
-        # it writes the grouped128 FP8 O-A input (``output_fp8``), never PrimTS's MXFP8 one.
+        # A fused context tile may supply grouped O-A inputs when the projection layout matches.
         rows = hidden_states.shape[0]
         native_context = (
             0 < attn_metadata.num_ctx_tokens == rows
@@ -2580,20 +2614,31 @@ class DeepseekV41Attention(nn.Module):
                     positions.reshape(-1),
                     self.inverse_rotary_emb.rotary_cos_sin,
                 )
-        # A generation forward of the fused decode kernel or of the ``gen_fmha`` core, and a
-        # context-only or generation-only PrimTS forward whose output takes the grouped MXFP8 o_a
-        # projection, get that projection's input (inverse RoPE applied) straight from the
-        # attention kernel. The core's epilogue writes eight groups of 4096 channels; PrimTS gets
-        # them only for a tile whose plan can write them (writes_mxfp8_output) and then sets
-        # output_mxfp8_written.
+        from .backend import CSA2TrtllmAttention
+
+        backend = self.backend
+        native_mxfp8 = (
+            native_context
+            and self.projection_quantization == "mxfp8"
+            and not self._o_a_fp8_block128
+            and self.o_a_proj_scale is not None
+            and not inverse_rope_applied
+            and not self.inverse_rotary_emb.is_neox
+            and positions.is_contiguous()
+            and isinstance(backend, CSA2TrtllmAttention)
+            and backend.fused_context_writes_mxfp8(unit_q, self.n_local_groups, q.get_device())
+        )
+        # Native SWA context, fused decode, gen_fmha and compatible PrimTS plans can write
+        # MXFP8 projection inputs. Only consume the buffers when the writer marks them ready.
         output_mxfp8 = None
         if (
             not self._small_m(q.shape[0])
-            and getattr(self, "_o_a_mxfp8_scale", None) is not None
+            and (native_mxfp8 or getattr(self, "_o_a_mxfp8_scale", None) is not None)
             and not self.inverse_rotary_emb.is_neox
             and positions.dtype == torch.int32
             and (
-                (
+                native_mxfp8
+                or (
                     attn_metadata.num_ctx_tokens == 0
                     and not direct
                     and (
@@ -2627,6 +2672,7 @@ class DeepseekV41Attention(nn.Module):
         prefetch_ctas = (
             self._output_prefetch_ctas(q.shape[0])
             if output_mxfp8 is not None
+            and not native_mxfp8
             and not gen_fmha
             and self.backend.fused_decode
             and do_multi_stream()
@@ -2787,6 +2833,8 @@ class DeepseekV41Attention(nn.Module):
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out, streamk_mhc=streamk_mhc
             )
+        elif native_mxfp8 and state.output_mxfp8_written:
+            projected = self._project_grouped_mxfp8(output, output_mxfp8[:2])
         # Every writer of the MXFP8 input says so; otherwise the attention wrote the BF16 output.
         elif (output_mxfp8 is not None and state.output_mxfp8_written) or (
             direct_h8_mxfp8 is not None

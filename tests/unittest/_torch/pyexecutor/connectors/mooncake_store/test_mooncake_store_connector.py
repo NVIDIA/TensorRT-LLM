@@ -31,7 +31,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -40,6 +40,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.host_completion import HostCompletionKind
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
     KvCacheConnectorShutdownIncomplete,
@@ -135,6 +136,8 @@ class FakeStore:
         #: The arguments of every put past the three buffers, as `(args, kwargs)`.
         self.put_options = []
         self.get_calls = []
+        #: The positional arguments of every get past the sizes (Mooncake's grouping flag).
+        self.get_grouped = []
         self.exist_calls = []
         self.closed = False
         #: Keys whose get fails as a miss found before any transfer.
@@ -168,8 +171,9 @@ class FakeStore:
         self.objects.update(keys)
         return [sum(size) for size in sizes]
 
-    def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+    def batch_get_into_multi_buffers(self, keys, addresses, sizes, *grouped):
         self.get_calls.append((list(keys), [list(a) for a in addresses], [list(s) for s in sizes]))
+        self.get_grouped.append(grouped)
         return [
             TRANSFER_FAIL
             if key in self.fail_transfers_for
@@ -362,8 +366,6 @@ def make_llm_args(
             connector="mooncake-store",
             mooncake_store=SimpleNamespace(
                 run_dir=run_dir,
-                host_tier_chain=False,
-                exclusive_pool=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
             admission_query=admission_query,
@@ -1368,7 +1370,7 @@ def test_worker_zero_copy_load_refuses_to_run_unordered(store_config, fake_store
 
 
 class AllocationFence:
-    """Stands in for the KV cache manager's fence, noting each wait."""
+    """Stands in for the KV cache manager's fence, noting each wait and its kind."""
 
     def __init__(self, store, codec=None):
         self._store = store
@@ -1376,12 +1378,14 @@ class AllocationFence:
         self.reads_before_wait = []
         self.decodes_before_wait = []
         self.waited_for = []
+        self.wait_kinds = []
 
-    def __call__(self, request_ids):
+    def __call__(self, request_ids, *, wait_kind="result"):
         self.reads_before_wait.append(len(self._store.get_calls))
         if self._codec is not None:
             self.decodes_before_wait.append(len(self._codec.calls))
         self.waited_for.append(set(request_ids))
+        self.wait_kinds.append(wait_kind)
 
 
 def bind_one_load(worker, fake_store, block_hash):
@@ -1401,6 +1405,8 @@ def test_worker_zero_copy_load_waits_for_the_allocation_first(store_config, fake
     assert fence.reads_before_wait == [0]
     # Only the loading request's pages, so other requests' pending work is not waited for.
     assert fence.waited_for == [{7}]
+    # On the executor thread, the fence's default: a result wait.
+    assert fence.wait_kinds == ["result"]
     assert len(fake_store.get_calls) == 1
 
 
@@ -1454,6 +1460,9 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
     """Only saves `wait_for_save` handed to the save thread are reported, once."""
 
     class FakeEvent:
+        def __init__(self, **flags: bool) -> None:
+            pass
+
         def record(self, stream):
             pass
 
@@ -1461,6 +1470,10 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
             pass
 
     monkeypatch.setattr(worker_module.torch.cuda, "Event", FakeEvent)
+    kinds = []
+    monkeypatch.setattr(
+        worker_module, "host_completion_event", lambda kind: kinds.append(kind) or FakeEvent()
+    )
     with make_worker(fake_store, layout=make_layout()) as worker:
         # Bound but never run: nothing is reported.
         worker.bind_connector_meta(
@@ -1483,12 +1496,17 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
         assert worker.take_submitted_saves() == {7}
         # Cleared on return.
         assert worker.take_submitted_saves() == set()
+    # The save thread, not the executor, waits on the pass's handoff event: a background wait.
+    assert kinds == ["background"]
 
 
 def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store, monkeypatch):
     """A pass with nothing to save still reports the requests it was bound to confirm."""
 
     class FakeEvent:
+        def __init__(self, **flags: bool) -> None:
+            pass
+
         def record(self, stream):
             pass
 
@@ -2377,7 +2395,9 @@ def staged_copies(monkeypatch):
         lambda dst, src, size, kind, stream: copies.append((int(dst), int(src), int(size))),
     )
     # Imported into the worker by name, so replace the worker's binding.
-    monkeypatch.setattr(worker_module, "_sync_stream", lambda _stream: None)
+    monkeypatch.setattr(
+        worker_module, "synchronize_stream", lambda _stream, _kind, device=None: None
+    )
     return copies
 
 
@@ -2413,6 +2433,29 @@ def fake_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Stream", lambda *_args, **_kwargs: SimpleNamespace())
     monkeypatch.setattr(worker_module, "HostStagingPool", StubStagingPool)
     return recorded
+
+
+def test_staged_waits_wrap_the_raw_stream_for_the_workers_device(
+    store_config: Path,
+    fake_store: FakeStore,
+    staged_copies: list[tuple[int, int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The staged load's scatter and the staged save's gather wait on the staging stream by its raw
+    handle, which the wait wraps for a device: the one the worker captured, not the thread's current
+    one. Fail-before: neither wait passed a device."""
+    waits = []
+    monkeypatch.setattr(
+        worker_module,
+        "synchronize_stream",
+        lambda _stream, kind, device=None: waits.append((kind, device)),
+    )
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        worker._device_index = 7  # as a worker on device 7 captures it
+        bind_one_load(worker, fake_store, b"\x0d" * 16)
+        worker.start_load_kv(None)
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x0e" * 16, 0, 1)])])
+    assert waits == [("result", 7), ("background", 7)]
 
 
 def test_staging_put_hands_the_store_one_host_buffer_per_page(
@@ -2519,7 +2562,7 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         elif failing == "scatter":
             monkeypatch.setattr(staging_module, "_memcpy_async", fail)
         else:
-            monkeypatch.setattr(worker_module, "_sync_stream", fail)
+            monkeypatch.setattr(worker_module, "synchronize_stream", fail)
         worker.bind_connector_meta(
             SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
         )
@@ -2533,6 +2576,39 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         assert not fake_store.closed
         assert fake_store.unregistered == []
         assert worker._load_staging is staging
+
+
+@pytest.mark.parametrize("path", ["executor", "load_thread"])
+def test_a_staged_scatter_waits_with_its_callers_kind(
+    store_config: Path,
+    fake_store: FakeStore,
+    staged_copies: list[tuple[int, int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """A staged scatter's host wait takes the kind of the wait it serves: "result" on the executor's
+    synchronous load, whose forward pass reads the pages, and "background" on a load thread, a
+    connector handoff off the executor thread."""
+    waits = []
+
+    def record_wait(stream: int, kind: HostCompletionKind, device: int | None = None) -> None:
+        waits.append((kind, threading.current_thread().name.startswith("mooncake-store-load-")))
+
+    monkeypatch.setattr(worker_module, "synchronize_stream", record_wait)
+    if path == "load_thread":
+        enable_async_load(store_config, workers=1)
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        block_hash = b"\x0c" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        transfers = RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])
+        if path == "executor":
+            worker.bind_connector_meta(SimpleNamespace(loads=[transfers], saves=[]))
+            worker.start_load_kv(None)
+        else:
+            queue_async(worker, transfers)
+            wait_async_idle(worker)
+    assert waits == ([("result", False)] if path == "executor" else [("background", True)])
+    assert len(staged_copies) == 1
 
 
 def test_staging_scatters_only_the_pages_that_landed(store_config, fake_store, staged_copies):
@@ -2821,9 +2897,11 @@ def test_worker_async_load_waits_on_the_fence_off_the_executor_thread(store_conf
         fake_store.batch_get_into_multi_buffers = recording_get
         released = threading.Event()
         fence_threads = []
+        fence_kinds = []
 
-        def blocking_fence(request_ids):
+        def blocking_fence(request_ids, *, wait_kind="result"):
             fence_threads.append(threading.current_thread().name)
+            fence_kinds.append(wait_kind)
             assert released.wait(5.0), "the test never released the fence"
             calls.append(("fence", set(request_ids)))
 
@@ -2842,6 +2920,8 @@ def test_worker_async_load_waits_on_the_fence_off_the_executor_thread(store_conf
         assert calls == [("fence", {12}), "get"]
         assert len(fence_threads) == 1
         assert fence_threads[0].startswith("mooncake-store-load-")
+        # Off the executor thread, a background wait.
+        assert fence_kinds == ["background"]
         assert worker.get_finished([], []) == ([], [12])
 
 
@@ -2930,6 +3010,88 @@ def test_worker_async_load_failure_is_handed_to_the_executor(store_config, fake_
         assert fetched == [namespace.key(present), namespace.key(missing)]
         # Three batches were planned; the stats count the two store calls made.
         assert worker._load_stats.batches == 2
+
+
+def test_an_exclusive_pool_keeps_what_an_async_load_landed(store_config, fake_store):
+    """A parked request commits its pages only after its forward, so its pool copies stay."""
+    enable_async_load(store_config)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        removed = []
+        worker._chain = SimpleNamespace(
+            exclusive=True, on_loaded=removed.extend, shutdown=lambda: True
+        )
+        hashes = [bytes([1]) * 16, bytes([2]) * 16]
+        for block_hash in hashes:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        pages = [PageTransfer(block_hash, 0, slot) for slot, block_hash in enumerate(hashes)]
+        queue_async(worker, RequestTransfers(4, pages))
+        wait_async_idle(worker)
+        assert worker.get_finished([], [4]) == ([], [4])
+    assert removed == []
+
+
+def _register_with_a_recording_chain(fake_store, monkeypatch):
+    """Register a layout on a chain-mode worker; return it and the options it built its chain with."""
+    built = []
+
+    class RecordingChain:
+        def __init__(self, worker, manager, layout, **options):
+            built.append((manager, options))
+
+        @staticmethod
+        def pinned_bytes():
+            return 0
+
+        def shutdown(self):
+            return True
+
+    manager = object()
+    monkeypatch.setattr(worker_module, "HostChain", RecordingChain)
+    monkeypatch.setattr(
+        MooncakeStoreConnectorWorker, "_chain_manager", lambda self, layout: manager
+    )
+    llm_args = make_llm_args()
+    # Chain mode keeps the host tier, which the node budget counts.
+    llm_args.kv_cache_config.host_cache_size = None
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        assert worker.accepts_cache_tiers_below_gpu
+        worker.register_kv_cache_layout(make_layout())
+    finally:
+        worker.shutdown()
+    assert [chain_manager for chain_manager, _ in built] == [manager]
+    return worker, built[0][1]
+
+
+def test_worker_takes_the_chain_from_the_client_config(store_config, fake_store, monkeypatch):
+    """A launcher that renders the client config itself can only state the chain there.
+
+    The block in `make_llm_args` leaves the chain off, so only the client
+    config can have turned it on.
+    """
+    set_pool_setting(
+        store_config, host_tier_chain=True, exclusive_pool=True, exclusive_delete_delay_s=3.0
+    )
+    _, options = _register_with_a_recording_chain(fake_store, monkeypatch)
+    assert options == {"exclusive": True, "delete_delay_s": 3.0, "put_config": None}
+
+
+@pytest.mark.parametrize("group_blocks", [False, True])
+def test_worker_gives_the_chain_its_put_config(store_config, fake_store, monkeypatch, group_blocks):
+    """The chain's puts soft-pin as the worker's own do.
+
+    Grouped puts name one group per key and build their config per call, so
+    the chain, whose puts name none, keeps the store's defaults there.
+    """
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(
+        store_config, host_tier_chain=True, soft_pin_ttl_ms=5000, group_blocks=group_blocks
+    )
+    worker, options = _register_with_a_recording_chain(fake_store, monkeypatch)
+    assert worker._put_config is built[0]
+    assert built[0].soft_pin_ttl_ms == 5000
+    assert options["put_config"] is (None if group_blocks else built[0])
 
 
 def test_worker_async_load_with_nothing_to_load_completes_at_once(store_config, fake_store):
@@ -5002,6 +5164,8 @@ def test_codec_load_waits_for_the_allocation_then_alternates_halves(store_config
     assert fence.reads_before_wait == [1]
     assert fence.decodes_before_wait == [0]
     assert fence.waited_for == [{7}]
+    # On the executor thread, the fence's default: a result wait.
+    assert fence.wait_kinds == ["result"]
     assert [addresses for _, addresses, _ in fake_store.get_calls] == [
         [[arena]],
         [[arena + half]],
@@ -5042,24 +5206,26 @@ def test_codec_load_treats_a_short_read_as_a_failure(store_config, fake_store, m
 
 
 def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, monkeypatch):
-    """Batches before the failure are decoded and drained on the load stream; nothing after it is
-    read or decoded."""
+    """Batches before the failure are decoded and drained on the load stream, in a result wait
+    (synchronize_stream); nothing after it is read or decoded. Fail-before: the drain called the
+    load stream's synchronize, which spins under every mode."""
     set_pool_setting(store_config, transfer_batch_size=1)
     codec = FakeCodec({0: 24})
     events: list[str] = []
-    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream, _kind: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+    load_stream = SimpleNamespace(cuda_stream=23)
 
-    class RecordingLoadStream:
-        cuda_stream = 23
+    def synchronize_stream(stream: object, kind: str) -> None:
+        assert stream is load_stream
+        events.append(f"{kind} wait")
 
-        def synchronize(self):
-            events.append("sync")
+    monkeypatch.setattr(worker_module, "synchronize_stream", synchronize_stream)
 
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         # A rank that cannot restart the request, so the miss is fatal.
         worker._recover_failed_loads = False
-        worker._load_stream = RecordingLoadStream()
+        worker._load_stream = load_stream
         hashes = [bytes([index + 20]) * 16 for index in range(3)]
         for block_hash in hashes:
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
@@ -5078,7 +5244,7 @@ def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, mo
         with pytest.raises(RuntimeError, match="already reported as computed"):
             worker.start_load_kv(None)
         events.append("raised")
-        assert events == ["sync", "raised"]
+        assert events == ["result wait", "raised"]
     assert len(fake_store.get_calls) == 2
     assert [call[3] for call in codec.calls] == [[1]]
 
@@ -5125,8 +5291,15 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
     codec = FakeCodec({0: 24})
     sync_entered = threading.Event()
     release_sync = threading.Event()
-    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream, _kind: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+    drains = []
+
+    def drain(stream: torch.cuda.Stream, kind: HostCompletionKind) -> None:
+        drains.append(kind)
+        stream.synchronize()
+
+    monkeypatch.setattr(worker_module, "synchronize_stream", drain)
 
     class GatedStream:
         cuda_stream = 17
@@ -5161,6 +5334,167 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
         while worker._outstanding_saves.get(1) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert worker.get_finished([], []) == ([1], [])
+    # The save thread drains the stream as a background wait.
+    assert drains == ["background"]
+
+
+class TimelineCodec(FakeCodec):
+    """A FakeCodec that also logs each decode as ("decode",) and each encode as ("encode",)."""
+
+    def __init__(self, page_bytes: dict[int, int], log: list[tuple]) -> None:
+        super().__init__(page_bytes)
+        self._log = log
+
+    def encode(
+        self,
+        layer_group_id: int,
+        base: int,
+        slots: Sequence[int],
+        pages: Sequence[int],
+        stream: int,
+    ) -> None:
+        super().encode(layer_group_id, base, slots, pages, stream)
+        self._log.append(("encode",))
+
+    def decode(
+        self,
+        layer_group_id: int,
+        base: int,
+        pages: Sequence[int],
+        slots: Sequence[int],
+        stream: int,
+    ) -> None:
+        super().decode(layer_group_id, base, pages, slots, stream)
+        self._log.append(("decode",))
+
+
+def _host_wait_events(monkeypatch: pytest.MonkeyPatch, log: list[tuple]) -> list[Mock]:
+    """Stand in for the worker's event factory and for plain CUDA events.
+
+    Each factory event is logged with its kind and index when it is recorded,
+    and as ("wait", index) when the host synchronizes on it. A plain event is
+    logged as ("plain",) and reads as complete, so no host wait reaches it.
+    """
+    events = []
+
+    def make_event(kind: HostCompletionKind) -> Mock:
+        index = len(events)
+        event = Mock(name=f"{kind}_event{index}")
+        event.query.return_value = False
+        event.record.side_effect = lambda _stream: log.append((kind, index))
+        event.synchronize.side_effect = lambda: log.append(("wait", index))
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(worker_module, "host_completion_event", make_event)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **_flags: log.append(("plain",)) or Mock())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    return events
+
+
+def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each batch's event is recorded after its decode, and the store reads into an arena half
+    again only after the host waits on the event of the decode that last read it."""
+    log = []
+    events = _host_wait_events(monkeypatch, log)
+    decode_stream = SimpleNamespace(cuda_stream=23)
+    worker = SimpleNamespace(
+        _resolve_pages=lambda _transfers: [(f"k{page}", 0, page) for page in (1, 2, 3)],
+        get_allocation_fence=lambda: lambda _request_ids: None,
+        _load_stream=decode_stream,
+        _load_arena=SimpleNamespace(base=0x1000, device_base=0x9000, capacity=512),
+        _codec=TimelineCodec({0: 24}, log),
+        _batch_size=1,
+        _store=SimpleNamespace(
+            batch_get_into_multi_buffers=lambda keys, _addresses, sizes: (
+                log.append(("get", keys[0])) or [size for (size,) in sizes]
+            )
+        ),
+        _load_half_ready=[None, None],
+        _rank=0,
+    )
+    forward = Mock(name="forward_stream")
+    pages = [SimpleNamespace(layer_group_id=0, page_index=page) for page in (1, 2, 3)]
+
+    MooncakeStoreConnectorWorker._load_encoded(
+        worker, [SimpleNamespace(request_id=7, pages=pages)], forward, recover=False
+    )
+
+    # Batches alternate halves 0, 1, 0: each event is recorded after its batch's
+    # decode, and the third read refills half 0 only after the wait on the first
+    # batch's event.
+    assert log == [
+        ("get", "k1"),
+        ("decode",),
+        ("result", 0),
+        ("get", "k2"),
+        ("decode",),
+        ("result", 1),
+        ("wait", 0),
+        ("get", "k3"),
+        ("decode",),
+        ("result", 2),
+    ]
+    for event in events:
+        event.record.assert_called_once_with(decode_stream)
+    forward.wait_event.assert_called_once_with(events[2])
+
+
+def test_codec_save_lets_the_store_read_a_half_after_a_host_wait_on_its_background_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each batch's event is recorded after its encode, the store writes a batch from the arena
+    only after the host waits on that event, and the save stream is drained as a background
+    wait."""
+    log = []
+    events = _host_wait_events(monkeypatch, log)
+    monkeypatch.setattr(
+        worker_module, "synchronize_stream", lambda _stream, kind: log.append(("drain", kind))
+    )
+    save_stream = SimpleNamespace(cuda_stream=17, synchronize=lambda: log.append(("sync",)))
+    worker = SimpleNamespace(
+        _resolve_pages=lambda _transfers: [(f"k{page}", 0, page) for page in (1, 2, 3)],
+        _store=SimpleNamespace(
+            batch_is_exist=lambda keys: [0] * len(keys),
+            batch_put_from_multi_buffers=lambda keys, _addresses, _sizes: (
+                log.append(("put", keys[0])) or [0] * len(keys)
+            ),
+        ),
+        _save_arena=SimpleNamespace(base=0x2000, device_base=0xA000, capacity=512),
+        _save_stream=save_stream,
+        _codec=TimelineCodec({0: 24}, log),
+        _batch_size=1,
+        _group_blocks=False,
+        _put_config=None,
+        _rank=0,
+    )
+    worker._put_staged = lambda batch, base, groups: MooncakeStoreConnectorWorker._put_staged(
+        worker, batch, base, groups
+    )
+
+    MooncakeStoreConnectorWorker._put_encoded(worker, [SimpleNamespace(request_id=1)])
+
+    # Each event is recorded after its batch's encode, and each batch's write
+    # follows the wait on that event.
+    assert log == [
+        ("encode",),
+        ("background", 0),
+        ("wait", 0),
+        ("encode",),
+        ("background", 1),
+        ("put", "k1"),
+        ("wait", 1),
+        ("encode",),
+        ("background", 2),
+        ("put", "k2"),
+        ("wait", 2),
+        ("put", "k3"),
+        ("drain", "background"),
+    ]
+    for event in events:
+        event.record.assert_called_once_with(save_stream)
 
 
 def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monkeypatch):
@@ -5885,3 +6219,538 @@ def test_encoded_key_namespace_adds_the_encoding_last():
     assert namespace.prefix == (
         "trtllm/m/k2/w2r1/lg0/t32b1168/equantization_for_cold_page-0011223344556677.r4096"
     )
+
+
+# ---- the store over NVLink with EGM segments ----
+
+
+@pytest.fixture
+def egm_env(store_config, monkeypatch):
+    """Make the pool an NVLink pool of EGM segments, from a process with no client yet."""
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    set_pool_setting(store_config, protocol="nvlink")
+    for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+        # setenv first, so teardown restores keys the latch creates.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
+    # Saves build a put config, which needs the bindings' ReplicateConfig.
+    _fake_mooncake_store(
+        monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
+    )
+    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *pool, **_kw: size)
+    monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
+
+
+def test_store_transport_must_agree_across_ranks(monkeypatch):
+    def resolve(protocol, chain=False, saves=True):
+        config = SimpleNamespace(
+            protocol=protocol,
+            host_tier_chain=chain,
+            role=SimpleNamespace(saves=saves),
+            capacity_only=False,
+        )
+        return lambda: (config, 1)
+
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: [answer, (("nvlink", (False, False)), None)]
+    )
+    agree = worker_module._agreed_store_transport(resolve("nvlink"), 2)
+    assert agree[0].protocol == "nvlink"
+    with pytest.raises(ValueError, match="disagree on the store protocol"):
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
+    # A rank that fails alone still joins the exchange, so its peers fail too.
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: [(("rdma", (False, False)), None), (None, "half-switched")],
+    )
+    with pytest.raises(RuntimeError, match="rank 1: half-switched"):
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
+
+
+@pytest.mark.parametrize(
+    "mine, peer, agreed",
+    [
+        ((True, True), (True, True), True),
+        ((False, True), (False, True), True),
+        # A reader's chain setting does nothing, so it never disagrees.
+        ((True, False), (False, False), True),
+        # A peer whose client config predates the chain keys.
+        ((True, True), (False, True), False),
+    ],
+    ids=["both_chain", "both_default", "readers", "mixed"],
+)
+def test_store_ranks_must_agree_on_the_host_tier_chain(monkeypatch, mine, peer, agreed):
+    """A chaining rank joins the host-tier quota collective; a peer that does not would stall it."""
+    sent = []
+
+    def config(chain, saves):
+        return SimpleNamespace(
+            protocol="rdma",
+            host_tier_chain=chain,
+            role=SimpleNamespace(saves=saves),
+            capacity_only=False,
+        )
+
+    peer_answer = (("rdma", (peer[0] and peer[1], False)), None)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, peer_answer]
+    )
+    prepare = lambda: (config(*mine), 1)  # noqa: E731
+    if agreed:
+        assert worker_module._agreed_store_transport(prepare, 2)[0].protocol == "rdma"
+    else:
+        with pytest.raises(ValueError, match="host_tier_chain or the capacity role"):
+            worker_module._agreed_store_transport(prepare, 2)
+    # Every rank joins the one exchange, before any store opens.
+    assert len(sent) == 1
+
+
+@contextlib.contextmanager
+def make_async_worker(fake_store, store_config, **settings):
+    enable_async_load(store_config)
+    if settings:
+        set_pool_setting(store_config, **settings)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        yield worker
+
+
+def _put_pages(worker, fake_store, hashes):
+    for block_hash in hashes:
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+
+
+def _load_parked(worker, request_id, hashes):
+    """Park one request's pages on the load threads and report it finished."""
+    pages = [PageTransfer(block_hash, 0, index) for index, block_hash in enumerate(hashes)]
+    queue_async(worker, RequestTransfers(request_id, pages))
+    wait_async_idle(worker)
+    _saving, finished = worker.get_finished([], [request_id])
+    return finished
+
+
+def test_worker_over_egm_shares_a_failed_setup_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose node budget refuses the segment still joins the setup
+    # exchange, so the ranks that passed fail with it instead of waiting.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "ValueError: node cannot afford the segment")
+
+    # A rank whose own setup passed still raises when a peer's failed, and
+    # never opens the store.
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+
+    def peer_fails_setup(answer):
+        sent.append(answer)
+        # The transport exchange agrees; the setup exchange carries the peer's failure.
+        peer = answer if len(sent) == 1 else (None, "ValueError: node cannot afford the segment")
+        return [answer, peer]
+
+    monkeypatch.setattr(worker_module, "mpi_allgather", peer_fails_setup)
+    with pytest.raises(RuntimeError, match="Mooncake store setup failed on other ranks: rank 1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+@pytest.mark.parametrize("nvlink", [True, False], ids=["nvlink", "off_nvlink"])
+def test_node_budget_counts_the_segment_the_donor_mounts(
+    store_config, fake_store, monkeypatch, nvlink
+):
+    """Over NVLink 1.5 GiB and 1 GiB per rank both mount 1 GiB and count so.
+
+    Off NVLink the budget counts the configured size, as before.
+    """
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    gib = 1 << 30
+    counted = {}
+    for segment in (3 * gib // 2, gib):
+        budgets = []
+        set_pool_setting(store_config, global_segment_size=segment)
+        if nvlink:
+            set_pool_setting(store_config, protocol="nvlink")
+            for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+                monkeypatch.setenv(name, "")
+                monkeypatch.delenv(name)
+            monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
+            _fake_mooncake_store(
+                monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
+            )
+            monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *a, **kw: size)
+            monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
+            monkeypatch.setattr(worker_module, "egm_lending_stopped", lambda: False)
+        monkeypatch.setattr(
+            worker_module,
+            "validate_node_budget",
+            lambda config, **_kw: budgets.append(config.global_segment_size),
+        )
+        with make_worker(fake_store):
+            pass
+        counted[segment] = budgets[0]
+    if nvlink:
+        assert counted == {3 * gib // 2: gib, gib: gib}
+    else:
+        assert counted == {3 * gib // 2: 3 * gib // 2, gib: gib}
+
+
+def test_a_zero_byte_connector_over_egm_still_checks_the_donors_pool(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    checked, adopted = [], []
+    set_pool_setting(store_config, global_segment_size=0)
+    monkeypatch.setattr(worker_module, "check_store_pool", lambda *pool: checked.append(pool))
+    monkeypatch.setattr(
+        worker_module, "adopt_store_segment", lambda size, *a, **kw: adopted.append(size) or size
+    )
+    with make_worker(fake_store):
+        pass
+    # The pool is checked; only the adoption is skipped.
+    assert checked == [("127.0.0.1:50051", "http://127.0.0.1:8080/metadata")] and adopted == []
+
+
+def test_worker_over_egm_counts_no_segment_once_lending_stopped(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    budgets, adopted = [], []
+    monkeypatch.setattr(worker_module, "egm_lending_stopped", lambda: True)
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **_kw: budgets.append(config.global_segment_size),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool, **_kw: adopted.append(size) or 0,
+    )
+    with make_worker(fake_store):
+        pass
+    # Adoption still runs, so the donor reports the segment it does not lend.
+    assert budgets == [0] and len(adopted) == 1
+
+
+def test_worker_over_egm_shares_a_failed_adoption_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose donor cannot provide its segment joins the setup exchange
+    # before raising, so its peers fail with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def no_room(size, *pool, **_kw):
+        raise MemoryError("no room for the segment")
+
+    monkeypatch.setattr(worker_module, "adopt_store_segment", no_room)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(MemoryError, match="no room"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "MemoryError: no room for the segment")
+
+
+def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store, monkeypatch):
+    # Off EGM a failed setup still joins the exchange, and a healthy rank
+    # fails with a peer instead of continuing into later startup collectives.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent == [
+        (("tcp", (False, False)), None),
+        (None, "ValueError: node cannot afford the segment"),
+    ]
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) == 1 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="setup failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+def test_open_store_closes_a_client_whose_setup_failed(monkeypatch):
+    closed = []
+
+    class Store:
+        def setup(self, *args, **kwargs):
+            return -1
+
+        def close(self):
+            closed.append(True)
+
+    _fake_mooncake_store(monkeypatch, MooncakeDistributedStore=Store)
+    config = SimpleNamespace(
+        protocol="tcp",
+        local_hostname="10.0.0.2",
+        tenant_id=None,
+        metadata_server="P2PHANDSHAKE",
+        global_segment_size=1 << 30,
+        local_buffer_size=0,
+        device_name="",
+        master_server_address="10.0.0.1:50051",
+    )
+    with pytest.raises(RuntimeError, match="status -1"):
+        worker_module._open_store(config)
+    assert closed == [True]
+
+
+def test_a_rank_whose_store_open_fails_still_joins_the_open_exchange(
+    store_config, fake_store, monkeypatch
+):
+    # Connecting can fail on one rank alone; that rank joins the exchange
+    # before raising, and a healthy rank closes its store and fails with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config):
+        raise RuntimeError("setup failed with status -1")
+
+    monkeypatch.setattr(worker_module, "_open_store", refuse)
+    with pytest.raises(RuntimeError, match="status -1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "RuntimeError: setup failed with status -1")
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "_open_store", lambda _config: (fake_store, "10.0.0.1"))
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) < 3 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="open failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None) and fake_store.closed
+
+
+@pytest.mark.parametrize("broken", ["no_model_key", "unreadable_manifest"])
+def test_a_rank_whose_config_fails_still_joins_the_transport_exchange(
+    store_config, fake_store, monkeypatch, broken
+):
+    # Reading, validating and keying the config are voted with the transport,
+    # so a rank that fails there fails its peers instead of stranding them.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer]
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda *_a, **_kw: pytest.fail("budget checked")
+    )
+    if broken == "no_model_key":
+        set_pool_setting(store_config, model_key="")
+    else:
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config) + ".missing")
+    with pytest.raises(Exception) as raised:
+        with make_worker(fake_store):
+            pass
+    assert sent == [(None, f"{type(raised.value).__name__}: {raised.value}")]
+
+
+def test_worker_over_egm_moves_its_segment_to_the_donor(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    opened, adopted, budgets, recorded = [], [], [], []
+    monkeypatch.setattr(
+        worker_module, "_open_store", lambda config: opened.append(config) or (fake_store, "h")
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool, hostname=None: adopted.append((size, hostname)) or size - (1 << 20),
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda config, **_kw: budgets.append(config)
+    )
+    monkeypatch.setattr(
+        worker_module, "record_segment", lambda *_a, **kw: recorded.append(kw["segment_size"])
+    )
+    with make_worker(fake_store):
+        pass
+    (config,) = opened
+    assert (config.protocol, config.device_name, config.global_segment_size) == ("nvlink", "", 0)
+    assert not config.stage_through_host and os.environ["MC_USE_TENT"] == "0"
+    # The donor provides the segment; the ledger records what it mounted and
+    # the node budget still counts the store bytes this rank stands for.
+    # Adopted under the address the worker registers and records this rank by.
+    assert adopted == [(1 << 30, worker_module.local_address(config.master_server_address))]
+    assert recorded == [(1 << 30) - (1 << 20)]
+    assert budgets[0].global_segment_size == 1 << 30
+
+
+def test_egm_copies_go_straight_to_the_kv_pages_grouped_by_segment(
+    store_config, fake_store, egm_env
+):
+    hashes = [bytes([index]) * 16 for index in range(1, 4)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=2) as worker:
+        assert worker.wants_private_loop_stream
+        assert worker._async_stagings == [] and worker._save_staging is None
+        _put_pages(worker, fake_store, hashes)
+        assert _load_parked(worker, 7, hashes) == [7]
+        loaded = [worker._addressing.buffers(0, index)[0] for index in range(len(hashes))]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+        saved = worker._addressing.buffers(0, 3)[0]
+    assert fake_store.registered == []
+    assert [len(keys) for keys, _, _ in fake_store.get_calls] == [2, 1]
+    assert [a for _, addresses, _ in fake_store.get_calls for a in addresses] == loaded
+    assert fake_store.get_grouped == [(True,), (True,)]
+    ((_, addresses, _),) = fake_store.put_calls
+    # Saves keep the store's placement: no same-node preference, which would
+    # make every writer that sorts next to a node write into it at once.
+    assert addresses == [saved] and fake_store.put_options == [((), {})]
+
+
+def test_off_egm_loads_and_saves_are_unchanged(store_config, fake_store):
+    block_hash = b"\x07" * 16
+    with make_async_worker(fake_store, store_config) as worker:
+        assert not worker.wants_private_loop_stream and not worker._egm_direct
+        _put_pages(worker, fake_store, [block_hash])
+        assert _load_parked(worker, 7, [block_hash]) == [7]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+    assert fake_store.get_grouped == [()] and fake_store.put_options == [((), {})]
+
+
+def test_fanout_ranges_split_evenly_and_keep_small_loads_whole(monkeypatch):
+    assert list(worker_module._fanout_ranges(40, 2)) == [(0, 40)]
+    assert list(worker_module._fanout_ranges(64, 4)) == [(0, 32), (32, 64)]
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    assert list(worker_module._fanout_ranges(7, 3)) == [(0, 3), (3, 5), (5, 7)]
+
+
+def test_egm_fanout_merges_both_ranges(store_config, fake_store, monkeypatch, egm_env):
+    # Two ranges, each grouped; the page missing from the second range fails
+    # the request, which a merge that kept one range's result would miss.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes[:3])
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        assert worker.get_finished([], [7]) == ([], [7])
+        assert worker.take_failed_async_load_requests() == {7}
+    assert sorted(len(keys) for keys, _, _ in fake_store.get_calls) == [2, 2]
+    assert fake_store.get_grouped == [(True,), (True,)]
+
+
+def test_egm_refuses_a_cold_page_codec(store_config, fake_store, egm_env):
+    # Over EGM the store copies straight into the KV pages, so a codec is
+    # refused even without async_load, before any encoded staging opens.
+    with pytest.raises(NotImplementedError, match="EGM"):
+        with make_worker(fake_store, layout=codec_layout(FakeCodec({0: 24}))):
+            pass
+
+
+def test_egm_fanout_fails_the_request_when_a_range_exits(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A copy thread that stops with SystemExit must fail the request, not
+    # report it loaded with pages that range never wrote.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes)
+        exiting_key = worker._namespaces[0].key(hashes[-1])
+
+        def get(keys, addresses, sizes, *grouped):
+            if exiting_key in keys:
+                raise SystemExit("copy thread stopped")
+            return [sum(size) for size in sizes]
+
+        fake_store.batch_get_into_multi_buffers = get
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [7])
+
+
+def test_egm_fanout_retires_every_range_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    calls = []
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes)
+        broken_key = worker._namespaces[0].key(hashes[0])
+
+        failed, release = threading.Event(), threading.Event()
+
+        def get(keys, addresses, sizes, *grouped):
+            calls.append(list(keys))
+            if broken_key in keys:
+                failed.set()
+                raise RuntimeError("transport lost")
+            # The healthy range still writes its pages after its sibling failed.
+            assert release.wait(10)
+            return [sum(size) for size in sizes]
+
+        fake_store.batch_get_into_multi_buffers = get
+        # Set once the failed range has unwound and the load thread waits on
+        # its sibling.
+        joining = threading.Event()
+
+        class CheckpointedThread(threading.Thread):
+            def join(self, timeout=None):
+                if self.name.startswith("mooncake-store-fanout"):
+                    joining.set()
+                super().join(timeout)
+
+        monkeypatch.setattr(worker_module.threading, "Thread", CheckpointedThread)
+        try:
+            queue_async(
+                worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+            )
+            assert failed.wait(10)
+            assert joining.wait(10)
+            # Its sibling still owns pages, so neither the error nor the request surfaces.
+            assert 7 not in worker.get_finished([], [7])[1]
+        finally:
+            release.set()
+        wait_async_idle(worker)
+        assert sorted(len(keys) for keys in calls) == [2, 2]
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [7])

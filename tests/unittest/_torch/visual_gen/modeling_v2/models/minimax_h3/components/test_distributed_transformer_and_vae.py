@@ -97,8 +97,7 @@ def _make_model_config(
                 qk_dtype="nvfp4",
                 v_dtype="fp8",
                 q_channels=16,
-                k_sample_rate=1 / 32,
-                min_sample_rows=192,
+                k_sample_rate=1 / 4,
             ),
         )
         if backend == "DECO"
@@ -307,9 +306,10 @@ def _logic_h3_ulysses_and_parallel_vae(
                 # Every joint block sees the whole padded sequence for its head shard; only the
                 # padded row is excluded, and the bases come from the tagged Grams.
                 assert len(calls) == len(candidate.transformer_blocks) == build_grams.call_count
-                # At S=8194 the floor raises Q to 192 rows, while K takes 1/32 of the sequence.
+                # At S=8194 the 1,024-row floor sets Q to 1,024 rows, while K takes 1/4 of the
+                # sequence (2,048 rows).
                 for call in build_grams.call_args_list:
-                    assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (192, 256)
+                    assert (call.kwargs["q_rows"], call.kwargs["k_rows"]) == (1024, 2048)
                 for lens, finite_grams in calls:
                     assert lens.tolist() == [8193] and finite_grams
             elif ce_context is not None and backend == "VANILLA":

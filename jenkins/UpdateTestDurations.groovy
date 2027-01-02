@@ -116,12 +116,12 @@ def createKubernetesPodConfig(image, arch = "amd64")
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -243,7 +243,7 @@ pipeline {
                             """
                             sanityCheckItemCount(
                                 "${LLM_ROOT}/target_test_durations.json",
-                                "${LLM_ROOT}/new_test_durations.json")
+                                "${LLM_ROOT}/new_test_durations.queried.json")
                             def stageBaseline = sh(
                                 script: """curl -sSf "https://raw.githubusercontent.com/${TARGET_REPO}/${params.TARGET_BRANCH}/${STAGE_DURATION_FILE_PATH}" \
                                     -o ${LLM_ROOT}/target_stage_test_durations.json""",
@@ -342,7 +342,7 @@ pipeline {
                                 // (post-reset workspace, not SOURCE_REPO or a separate HTTP fetch).
                                 if (sanityCheckItemCount(
                                         "${LLM_ROOT}/${DURATION_FILE_PATH}",
-                                        "${LLM_ROOT}/new_test_durations.json")) {
+                                        "${LLM_ROOT}/new_test_durations.queried.json")) {
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}"
                                     trackedPaths << DURATION_FILE_PATH

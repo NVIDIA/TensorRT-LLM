@@ -10,6 +10,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 from cutlass.cute.arch import store_async_dsmem
+from cutlass.experimental import primitives as prims
 
 from ...k3r_common.ull.primitives import (
     alloc,
@@ -381,7 +382,7 @@ class KdaSplit:
                                 reductions[advance(warp + 4, 8 * u)] = squares[
                                     2 * u + 1
                                 ]
-                cute.arch.barrier(barrier_id=1, number_of_threads=128)
+                prims.barrier_cta_sync(1, thread_count=128)
 
                 def factors(t):
                     r = lambda i: reductions[8 * t + i]
@@ -396,7 +397,7 @@ class KdaSplit:
                         fq, fk = factors(t)
                         shared_q[128 * t + thread] = qks[2 * t] * fq
                         shared_k[128 * t + thread] = qks[2 * t + 1] * fk
-                    cute.arch.barrier(barrier_id=1, number_of_threads=128)
+                    prims.barrier_cta_sync(1, thread_count=128)
 
                 def operands(t):
                     fq, fk = factors(t) if at_load else (None, None)

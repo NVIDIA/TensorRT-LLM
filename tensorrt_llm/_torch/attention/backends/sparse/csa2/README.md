@@ -184,11 +184,28 @@ instead of the trtllm-gen context FMHA, which serves every other tile. Staging
 is unchanged; the kernel reads FP8 Q, or quantizes BF16 Q with the staging scale
 on load to the bytes the context FP8 quantizer writes, and follows the trtllm-gen
 FP8 softmax (P rounded to E4M3 after scaling by 448, FP32 row sums, sink in the
-denominator). On SM103 with a compiled `sm_103a` image (`isSm103EngineSupported()`), SWA-128
-(`maxKeys <= 128`) FP8-Q context tiles with grouped FP8 output dispatch to the
-exact-softmax 2-epilogue-WG `csa2Sm103Swa2EpiKernel`; without the `sm_103a`
-image, or for larger / BF16-output context tiles, they keep the legacy
-overlapped-rescale / TMA-store kernel.
+denominator). On SM103 with a compiled `sm_103a` image, the context kernel
+reduces complete 64-score halves with `tcgen05.ld.red` and masks partial
+halves before reducing them.
+
+The backend sets `full_swa_window=True` for one sliding-window request
+with at least 127 readable history rows after recovery clipping. Generic
+index lists, multi-request tiles and growing prefixes keep the static
+schedule. This spreads partial windows across CTAs when many queries
+need a full reload.
+
+Window reuse requires the hint, SM103, E4M3 queries and block-128 FP8
+output. With at least 3,072 queries and 128 key columns, each CTA then
+handles consecutive queries. Each shared-memory window advances by two
+rows when all 126 retained indices match. A short row, a mismatch or a
+window reset triggers a full reload. Keys stay in their original order
+for both softmax and PV.
+Block-128 weights keep their FP32 scales.
+
+Native block-32 projections with eight local groups use the static SWA schedule.
+The kernel fuses inverse RoPE and quantization and writes MXFP8 data and
+swizzled UE8M0 scales directly. Other devices and builds without the SM103
+image keep the existing context path.
 
 Generation steps of at most 16 query rows per rank can instead attend the selected
 rows straight from the persistent caches (`direct_decode.py`): one CuTe DSL launch
@@ -557,6 +574,16 @@ The cache manager reads this switch when it creates the page tables.
 The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,
 where the width comes from the configured context limit divided by the ratio.
+
+### Native GVR V2 for DeepSeek-V4.1 Flash NVFP4 prefill
+
+On the Modeling V2 SM103 CEP2 target, set `TLLM_CSA2_PREFILL_TOPK=GVR_V2_Fused` on **both ranks before model load** to fuse MXFP4 scoring and Top-512 selection.
+The default is off. Unset the variable and reload to roll back. `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` also disables this path.
+
+The original prompt must contain at least 262,144 tokens. Fusion requires a single request, fully mapped pages and an eligible ratio-2 self-sampling group.
+Short groups, generation, dummy warmup and KV sizing keep the standard selector. To warm the fused kernels, send a representative long request after startup.
+With 16,384-token chunks the model reserves up to about 593 MiB of workspace tensors per rank before KV sizing. Allocator rounding can increase this amount.
+See [kernel limits and memory use](../../../kernels/blackwell/gvr_v2_fused/README.md).
 
 ## Cache lifecycle and speculation
 

@@ -47,6 +47,7 @@ pytestmark = pytest.mark.cpu_only
         ("nemotron4", "grammar"),
         ("nemotron4_text", "grammar"),
         ("mistral_large_4", "native"),
+        ("mistral_5_flash", "native"),
         ("ergo", None),
         ("qwen3", None),
         ("qwen3_next", None),
@@ -326,6 +327,7 @@ class TestBuiltinExtensions:
             ("kimi_k3", "template"),
             ("nemotron_h", "grammar"),
             ("mistral_large_4", "native"),
+            ("mistral_5_flash", "native"),
         ],
     )
     def test_required_tool_choice_loads_builtins(self, clean_registry, model_type, expected):
@@ -389,11 +391,75 @@ class TestBuiltinExtensions:
 
     def test_mistral_large_4_declares_its_ids_and_template_handling(self, clean_registry) -> None:
         extension = serving_extensions.get_serving_extension("mistral_large_4")
+        assert serving_extensions.get_serving_extension("mistral_5_flash") is extension
         assert extension.tool_call_id_type == "mistral"
         assert extension.ignores_server_chat_template is True
         default = serving_extensions.get_serving_extension("unknown")
         assert default.tool_call_id_type is None
         assert default.ignores_server_chat_template is False
+
+    def test_mistral_large_4_forced_tool_call_decoding(self, clean_registry) -> None:
+        from tensorrt_llm.sampling_params import GuidedDecodingParams
+        from tensorrt_llm.serve.openai_protocol.chat import (
+            ChatCompletionNamedToolChoiceParam,
+            ChatCompletionRequest,
+        )
+
+        extension = serving_extensions.get_serving_extension("mistral_5_flash")
+        tool = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
+        calls = []
+
+        class _FakeMistralTokenizer:
+            def llguidance_tool_grammar(self, tools, choice, parallel_tool_calls):
+                calls.append((choice, parallel_tool_calls))
+                return "start: /[a-z]+/"
+
+        tok = _FakeMistralTokenizer()
+        msg = [{"role": "user", "content": "Weather?"}]
+        req_req = ChatCompletionRequest(
+            model="m", messages=msg, tools=[tool], tool_choice="required"
+        )
+        guided = extension.forced_tool_call_decoding(
+            req_req, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+        )
+        assert isinstance(guided, GuidedDecodingParams) and guided.grammar == "start: /[a-z]+/"
+        assert calls[-1] == ("required", True)
+
+        req_named = ChatCompletionRequest(
+            model="m",
+            messages=msg,
+            tools=[tool],
+            tool_choice=ChatCompletionNamedToolChoiceParam(
+                type="function", function={"name": "get_weather"}
+            ),
+        )
+        assert isinstance(
+            extension.forced_tool_call_decoding(
+                req_named, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+            ),
+            GuidedDecodingParams,
+        )
+        assert calls[-1][1] is False
+
+        for backend in ("xgrammar", None):
+            with pytest.raises(ValueError, match="llguidance"):
+                extension.forced_tool_call_decoding(
+                    req_req, tok, tool_parser="mistral_large_4", guided_decoding_backend=backend
+                )
+
+        req_auto = ChatCompletionRequest(model="m", messages=msg, tools=[tool], tool_choice="auto")
+        assert (
+            extension.forced_tool_call_decoding(
+                req_auto, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
+        assert (
+            extension.forced_tool_call_decoding(
+                req_req, tok, tool_parser="qwen3", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
 
     @pytest.mark.parametrize("chat_template_kwargs", [None, {"reasoning_effort": "high"}])
     def test_mistral_large_4_constrains_from_the_first_token(
@@ -594,10 +660,23 @@ class TestOpenAIChatIntegration:
 
         rendered["create_chat_response"] = server._create_chat_response
 
+        from tensorrt_llm.serve.api.anthropic.api_router import anthropic_messages
+        from tensorrt_llm.serve.api.anthropic.serving import AnthropicMessagesServing
+        from tensorrt_llm.serve.exception_handling.register import (
+            OPENAI,
+            default_error_renderers,
+            install_exception_handlers,
+        )
+        from tensorrt_llm.serve.openai_server import _AggregatedChatBackend
+
         app = FastAPI()
         app.state.server = server
+        install_exception_handlers(app, renderers=default_error_renderers(), default_dialect=OPENAI)
         app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
-        app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
+        app.state.anthropic_serving_messages = AnthropicMessagesServing(
+            _AggregatedChatBackend(server)
+        )
+        app.add_api_route("/v1/messages", anthropic_messages, methods=["POST"])
         return TestClient(app), events, rendered
 
     def test_extension_runs_before_prompt_rendering(self, chat_client) -> None:
@@ -1017,9 +1096,7 @@ class TestOpenAIChatIntegration:
     def test_required_rejects_conflicting_requests(self, required_chat_client, change):
         client, server, rendered = required_chat_client
         response = client.post("/v1/chat/completions", json={**self.required_body(), **change})
-        # The bare app uses FastAPI's 422 for request-schema errors.
-        expected_status = 422 if change.get("tools") == [] else 400
-        assert response.status_code == expected_status, response.text
+        assert response.status_code == 400, response.text
         assert "generation" not in rendered
 
     @pytest.mark.parametrize(

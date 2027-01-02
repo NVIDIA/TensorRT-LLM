@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 import cutlass
 import cutlass.cute as cute
 import torch
+from cutlass.base_dsl.common import DSLBaseError
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -702,6 +704,29 @@ def _probe_cubin_cluster_support(
             driver.cuLibraryUnload(lib)
 
 
+_UNSUPPORTED_CLUSTER_SIZE_RE = re.compile(
+    r"cluster shape must contain at most \d+ ctas?",
+    re.IGNORECASE,
+)
+
+
+def _is_unsupported_cluster_compile_error(exc: BaseException) -> bool:
+    """Return whether a CuTe DSL compile error reports an exceeded cluster CTA limit."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if _UNSUPPORTED_CLUSTER_SIZE_RE.search(str(cur)):
+            return True
+        for nxt in (getattr(cur, "cause", None), cur.__cause__):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+    return False
+
+
 def build_cluster(
     device_id: int,
     *,
@@ -753,16 +778,24 @@ def build_cluster(
         )
         if cluster > _PORTABLE_MAX_CLUSTER:
             with tempfile.TemporaryDirectory() as dump_dir:
-                launch = cute.compile(
-                    kernel,
-                    fake_logits,
-                    fake_lens,
-                    fake_aux_i,
-                    fake_aux_l,
-                    fake_out,
-                    stream,
-                    options=f"--enable-tvm-ffi --dump-dir={dump_dir} --keep-cubin",
-                )
+                try:
+                    launch = cute.compile(
+                        kernel,
+                        fake_logits,
+                        fake_lens,
+                        fake_aux_i,
+                        fake_aux_l,
+                        fake_out,
+                        stream,
+                        options=f"--enable-tvm-ffi --dump-dir={dump_dir} --keep-cubin",
+                    )
+                except DSLBaseError as exc:
+                    if _is_unsupported_cluster_compile_error(exc):
+                        raise RuntimeError(
+                            f"cluster size {cluster} (threads={threads}) is not supported by "
+                            f"CuTe DSL on cuda:{device_id}"
+                        ) from exc
+                    raise
             cubin = getattr(getattr(launch, "artifacts", None), "CUBIN", None)
             supported = _probe_cubin_cluster_support(
                 cubin, int(device_id), int(cluster), int(threads)

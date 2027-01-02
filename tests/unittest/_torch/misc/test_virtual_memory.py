@@ -178,7 +178,8 @@ def test_restore():
     del pool
 
 
-@pytest.mark.parametrize("is_v2", [True, False])
+@pytest.mark.parametrize(
+    "is_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
 def test_kv_cache_creator_keeps_v2_manager_metadata(is_v2):
     from types import SimpleNamespace
 
@@ -251,7 +252,9 @@ class _KVCacheManagerV2WithColdGpu(KVCacheManagerV2):
 
 
 @pytest.mark.parametrize("manager_cls,restore_mode", [
-    (KVCacheManager, virtual_memory.RestoreMode.NONE),
+    pytest.param(KVCacheManager,
+                 virtual_memory.RestoreMode.NONE,
+                 marks=pytest.mark.post_merge),
     (KVCacheManagerV2, virtual_memory.RestoreMode.NONE),
     (KVCacheManagerV2, virtual_memory.RestoreMode.MEMSET),
     (KVCacheManagerV2, virtual_memory.RestoreMode.CPU),
@@ -412,21 +415,35 @@ def test_cuda_graph(process_gpu_memory_info_available, restore_mode):
     g = torch.cuda.CUDAGraph()
     tag = "cuda_graph"
 
+    def make_manager() -> KVCacheManagerV2:
+        return KVCacheManagerV2(
+            kv_cache_config=KvCacheConfig(max_gpu_total_bytes=4 << 20,
+                                          host_cache_size=8 << 20),
+            kv_cache_type=CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=4,
+            head_dim=64,
+            tokens_per_block=4,
+            max_seq_len=16,
+            max_batch_size=1,
+            mapping=Mapping(world_size=1, tp_size=1, rank=0),
+            dtype=tensorrt_llm.bindings.DataType.FLOAT,
+        )
+
+    # Warm one-time process-wide native page migration resources (e.g.
+    # CudaStreamPool) before measuring GPU memory released by this 4 MiB cache.
+    warmup_mgr = make_manager()
+    try:
+        warmup_mgr.add_dummy_requests([123], token_nums=[4], is_gen=True)
+        warmup_mgr.release_memory(restore_mode)
+        warmup_mgr.materialize_memory()
+    finally:
+        warmup_mgr.shutdown()
+    del warmup_mgr
+
     with virtual_memory.scope(tag, restore_mode) as pool:
         with virtual_memory.preserve_contents():
-            manager = KVCacheManagerV2(
-                kv_cache_config=KvCacheConfig(max_gpu_total_bytes=4 << 20,
-                                              host_cache_size=8 << 20),
-                kv_cache_type=CacheType.SELF,
-                num_layers=1,
-                num_kv_heads=4,
-                head_dim=64,
-                tokens_per_block=4,
-                max_seq_len=16,
-                max_batch_size=1,
-                mapping=Mapping(world_size=1, tp_size=1, rank=0),
-                dtype=tensorrt_llm.bindings.DataType.FLOAT,
-            )
+            manager = make_manager()
         hole = manager.add_dummy_requests([122], token_nums=[4], is_gen=True)[0]
         dummy = manager.add_dummy_requests([123], token_nums=[4],
                                            is_gen=True)[0]

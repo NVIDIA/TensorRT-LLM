@@ -700,6 +700,29 @@ def _parse_clock_sync_timestamps(
     return (receive_time, transmit_time)
 
 
+def clock_sync_from_headers(
+    headers: Mapping[str, str],
+    originate_time: float,
+    destination_time: float,
+) -> tuple[AdjustedSteadyClock, Optional[float]]:
+    """Parse ``X-TRTLLM-Clock-Sync`` once into ``(adjusted_clock, error_bound_s)``.
+
+    Assumes equal steady-clock rates across the orchestrator and worker. If worker
+    dwell exceeds client elapsed time, returns the midpoint offset clock and sets
+    ``error_bound_s`` to ``None``.
+    """
+    parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
+    if parsed is None:
+        return AdjustedSteadyClock(), None
+    receive_time, transmit_time = parsed
+    # NTP offset is worker clock minus client clock. Metrics need the inverse
+    # correction because combined disaggregated records use the client clock.
+    offset = ((receive_time - originate_time) + (transmit_time - destination_time)) / 2
+    excess = (destination_time - originate_time) - (transmit_time - receive_time)
+    error_bound_s = None if excess < 0.0 else excess / 2.0
+    return AdjustedSteadyClock(-offset), error_bound_s
+
+
 def clock_sync_error_bound_from_headers(
     headers: Mapping[str, str],
     originate_time: float,
@@ -711,14 +734,8 @@ def clock_sync_error_bound_from_headers(
     ``None`` when the worker dwell exceeds the client elapsed time (indicating
     differing clock rates or a worker clock-offset step during the request).
     """
-    parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
-    if parsed is None:
-        return None
-    receive_time, transmit_time = parsed
-    excess = (destination_time - originate_time) - (transmit_time - receive_time)
-    if excess < 0.0:
-        return None
-    return excess / 2.0
+    _, error_bound_s = clock_sync_from_headers(headers, originate_time, destination_time)
+    return error_bound_s
 
 
 def build_clock_sync_header(receive_time: float, transmit_time: float) -> str:
@@ -732,15 +749,8 @@ def adjusted_clock_from_headers(
     destination_time: float,
 ) -> AdjustedSteadyClock:
     """Build a clock that maps response timestamps to the client clock."""
-    parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
-    if parsed is None:
-        return AdjustedSteadyClock()
-    receive_time, transmit_time = parsed
-
-    # NTP offset is worker clock minus client clock. Metrics need the inverse
-    # correction because combined disaggregated records use the client clock.
-    offset = ((receive_time - originate_time) + (transmit_time - destination_time)) / 2
-    return AdjustedSteadyClock(-offset)
+    adjusted_clock, _ = clock_sync_from_headers(headers, originate_time, destination_time)
+    return adjusted_clock
 
 
 def _limit_metrics_headers(headers: Dict[str, str]) -> Dict[str, str]:
