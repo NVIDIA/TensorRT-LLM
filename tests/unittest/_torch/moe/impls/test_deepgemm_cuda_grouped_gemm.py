@@ -441,3 +441,144 @@ def test_fused_gather_and_expand_large_dispatch_offsets() -> None:
         group_size=GROUP_SIZE,
     )
     torch.testing.assert_close(out_q[0, :2].bfloat16(), h3[0], rtol=0, atol=0)
+
+
+@pytest.mark.no_xdist
+@skip_unsupported
+def test_deepgemm_moe_triton_kernels_int64_offsets() -> None:
+    """Guard against int32 offset overflow in expert and source/token addressing."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 9 * (1024**3):
+        pytest.skip("Requires at least 9 GiB free GPU memory")
+
+    device = "cuda"
+    num_experts, col_size, dim_size = 32, 10240, 7168  # 2,348,810,240 > INT32_MAX
+    expert_id = 30  # idx = 307200 -> idx * dim_size = 2,202,009,600 > INT32_MAX
+    large_src_row = expert_id * col_size  # 307200
+
+    # 1. Large destination expert offset on both fused and unfused quant kernels
+    src = torch.full((1, dim_size), 2.0, dtype=torch.bfloat16, device=device)
+    perm_to_unperm = torch.tensor([0], dtype=torch.int32, device=device)
+    start_offsets = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
+    start_offsets[expert_id + 1 :] = 1
+    row_indices = torch.tensor([expert_id], dtype=torch.int32, device=device)
+
+    out_q, out_s = _alloc_outputs(num_experts, col_size, dim_size, device=device)
+    out_s_fused = fused_expand_group_quant_fp8(
+        out_q,
+        out_s,
+        src,
+        perm_to_unperm,
+        start_offsets,
+        row_indices,
+        experts_per_token=1,
+        group_size=GROUP_SIZE,
+    )
+    fused_q_row = out_q[expert_id, 0].view(torch.int8).clone()
+    fused_s_row = out_s_fused[expert_id, 0].clone()
+    assert out_q[expert_id, 0].float().min().item() > 0.0
+
+    out_q[expert_id, 0].zero_()
+    out_s[expert_id, :, 0].zero_()
+    out_s_unfused = masked_index_copy_group_quant_fp8(
+        out_q,
+        out_s,
+        src,
+        start_offsets,
+        row_indices,
+        group_size=GROUP_SIZE,
+    )
+    assert torch.equal(fused_q_row, out_q[expert_id, 0].view(torch.int8))
+    assert torch.equal(fused_s_row, out_s_unfused[expert_id, 0])
+    del out_s_fused, out_s_unfused
+
+    # 2. Large source/token input offset (> INT32_MAX) on both quant kernels,
+    # reusing h3 as both the 2D source tensor and the 3D gather buffer.
+    ref_src = torch.full((1, dim_size), 3.5, dtype=torch.bfloat16, device=device)
+    ref_q_buf, ref_s_buf = _alloc_outputs(1, 4, dim_size, device=device)
+    ref_s_res = masked_index_copy_group_quant_fp8(
+        ref_q_buf,
+        ref_s_buf,
+        ref_src,
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([0], dtype=torch.int32, device=device),
+        group_size=GROUP_SIZE,
+    )
+    ref_q_row = ref_q_buf[0, 0].view(torch.int8).clone()
+    ref_s_row = ref_s_res[0, 0].clone()
+
+    h3 = torch.zeros((num_experts, col_size, dim_size), dtype=torch.bfloat16, device=device)
+    h3[expert_id, 0, :] = 3.5
+    src_big = h3.view(-1, dim_size)[: large_src_row + 1]
+
+    # 2a. Fused kernel: expert 0 output (offset 0), source_row * dim_size = 307200 * 7168 > INT32_MAX
+    small_q, small_s = _alloc_outputs(1, 4, dim_size, device=device)
+    small_s_res = fused_expand_group_quant_fp8(
+        small_q,
+        small_s,
+        src_big,
+        torch.tensor([large_src_row], dtype=torch.int32, device=device),
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        torch.tensor([0], dtype=torch.int32, device=device),
+        experts_per_token=1,
+        group_size=GROUP_SIZE,
+    )
+    assert torch.equal(small_q[0, 0].view(torch.int8), ref_q_row)
+    assert torch.equal(small_s_res[0, 0], ref_s_row)
+    del small_q, small_s, small_s_res, ref_q_buf, ref_s_buf, ref_s_res
+
+    # 2b. Unfused kernel: token_index * dim_size = 307200 * 7168 > INT32_MAX reading from src_big
+    out_q[expert_id, 0].zero_()
+    out_s[expert_id, :, 0].zero_()
+    full_starts = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
+    full_starts[: expert_id + 1] = torch.arange(
+        0, large_src_row + 1, col_size, dtype=torch.int32, device=device
+    )
+    full_starts[expert_id + 1 :] = large_src_row + 1
+    full_row_indices = torch.cat(
+        [
+            torch.arange(expert_id, dtype=torch.int32, device=device).repeat_interleave(col_size),
+            torch.tensor([expert_id], dtype=torch.int32, device=device),
+        ]
+    )
+    out_s_high = masked_index_copy_group_quant_fp8(
+        out_q,
+        out_s,
+        src_big,
+        full_starts,
+        full_row_indices,
+        group_size=GROUP_SIZE,
+    )
+    assert torch.equal(out_q[expert_id, 0].view(torch.int8), ref_q_row)
+    assert torch.equal(out_s_high[expert_id, 0], ref_s_row)
+    del out_s, out_s_high, src_big
+
+    # 3. Large expert offset on gather and fused gather-finalize kernels
+    gather_out = torch.empty((1, dim_size), dtype=torch.bfloat16, device=device)
+    triton_masked_index_gather(gather_out, h3, start_offsets, row_indices)
+    torch.testing.assert_close(gather_out, torch.full_like(gather_out, 3.5))
+
+    out_fin = triton_fused_gather_finalize(
+        h3=h3,
+        token_final_scales=torch.tensor([[0.5]], dtype=torch.float32, device=device),
+        unpermuted_row_to_permuted_row=torch.tensor([0], dtype=torch.int32, device=device),
+        token_to_expert_map=row_indices,
+        expert_first_token_offset=start_offsets,
+        token_selected_experts=torch.tensor([[expert_id]], dtype=torch.int32, device=device),
+        num_rows=1,
+        hidden_size=dim_size,
+        unpadded_hidden_size=dim_size,
+        experts_per_token=1,
+        num_experts_per_node=num_experts,
+        ep_rank=0,
+    )
+    torch.testing.assert_close(out_fin, torch.full_like(out_fin, 1.75))
+
+    # 4. Large output token offset (pid * dim_size > INT32_MAX) on unfused gather
+    del h3, gather_out, out_fin
+    torch.cuda.empty_cache()
+    gather_out_big = torch.zeros(
+        (large_src_row + 1, dim_size), dtype=torch.float8_e4m3fn, device=device
+    )
+    triton_masked_index_gather(gather_out_big, out_q, full_starts, full_row_indices)
+    assert torch.equal(gather_out_big[large_src_row].view(torch.int8), ref_q_row)

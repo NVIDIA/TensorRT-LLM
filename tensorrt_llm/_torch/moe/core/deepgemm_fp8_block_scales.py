@@ -139,7 +139,7 @@ def _fused_expand_group_quant_fp8(
             output_s_int32 += output_s << (group_index * 8)
 
             # store quantized values
-            tl.store(out_q_ptr + idx * dim_size + dim_offset, output_q, mask=valid)
+            tl.store(out_q_ptr + idx.to(tl.int64) * dim_size + dim_offset, output_q, mask=valid)
         tl.store(output_s_offs + idx_s, output_s_int32)
 
 
@@ -305,7 +305,8 @@ def fused_gather_finalize_kernel(
             col_idx = expanded_permuted_row - expert_start
 
             # Read from h3[local_expert_idx, col_idx, hidden_offsets]
-            h3_offset = local_expert_idx * col_size * dim_size + col_idx * dim_size + hidden_offsets
+            h3_row = (local_expert_idx * col_size + col_idx).to(tl.int64)
+            h3_offset = h3_row * dim_size + hidden_offsets
             h3_val = tl.load(h3_ptr + h3_offset, mask=valid_hidden, other=0.0)
 
             # Load routing weight and apply
