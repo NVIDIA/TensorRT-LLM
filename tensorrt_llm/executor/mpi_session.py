@@ -233,7 +233,9 @@ def _mpi_pool_worker_options(
     # An override is the caller's own value, also when it is equal to a value
     # that TensorRT-LLM gives: the workers and their child processes keep it.
     kernel_cache.disown(env, overrides)
-    explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV in overrides)
+    # An empty override counts as unset: the workers then get workspaces as
+    # they do without a workspace.
+    explicit_workspace_override = bool(overrides.get(_FLASHINFER_WORKSPACE_ENV))
     # Every pool is isolated, a single-worker one included, so concurrent
     # instances on one node never share a FlashInfer workspace. The kernel
     # cache decides as it does for trtllm-llmapi-launch.
