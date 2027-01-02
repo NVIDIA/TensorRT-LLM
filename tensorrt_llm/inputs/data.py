@@ -35,8 +35,8 @@ class TextPrompt(TypedDict):
     """
     Optional multi-modal processor kwargs to be forwarded to the
     input processor for mm input processing. Video sampling options select
-    frames of a complete clip, or at decode when the loader received them.
-    They have no effect on a clip that is already sampled.
+    frames at decode or from delivered frames. Sparse clips keep their
+    frames unless a target is set or they exceed the model's frame limit.
     """
 
     chat_template_applied: NotRequired[bool]
@@ -76,8 +76,8 @@ class TokensPrompt(TypedDict):
     """
     Optional multi-modal processor kwargs to be forwarded to the
     input processor for mm input processing. Video sampling options select
-    frames of a complete clip, or at decode when the loader received them.
-    They have no effect on a clip that is already sampled.
+    frames at decode or from delivered frames. Sparse clips keep their
+    frames unless a target is set or they exceed the model's frame limit.
     """
 
     multi_item_part_lens: NotRequired[List[int]]
