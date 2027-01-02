@@ -247,8 +247,8 @@ def _batch(batch_size, *, can_run_cuda_graph=True):
 def _run_loop_head(group, executors):
     def step(ex):
         result = ex._adp_loop_head_exchange()
-        ex._adp_apply_loop_head_actions(result)
-        return result
+        flush_transfer_errors = ex._adp_apply_loop_head_actions(result)
+        return result, flush_transfer_errors
 
     return group.run([lambda ex=ex: step(ex) for ex in executors])
 
@@ -259,7 +259,9 @@ def test_loop_head_steady_state_is_one_gather_and_stashes_rank_states():
         _make_executor(group, 0, active_requests=[_req(1), _req(2)]),
         _make_executor(group, 1, active_requests=[_req(3, prompt_len=10)]),
     ]
-    results = _run_loop_head(group, executors)
+    outcomes = _run_loop_head(group, executors)
+    results = [r for r, _ in outcomes]
+    assert [flush for _, flush in outcomes] == [False, False]
     for rank, ex in enumerate(executors):
         assert group.ops[rank] == ["allgather_ints"]
         assert not results[rank].any_error and not results[rank].any_timeout
@@ -278,7 +280,7 @@ def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():
         _make_executor(group, 0, active_requests=[_req(1)]),
         _make_executor(group, 1, active_requests=[_req(3), _req(4, error=True)]),
     ]
-    results = _run_loop_head(group, executors)
+    results = [r for r, _ in _run_loop_head(group, executors)]
     for rank, ex in enumerate(executors):
         assert results[rank].any_error
         ex._disagg_coordinator.handle_errors_synced.assert_called_once_with()
@@ -298,8 +300,10 @@ def test_loop_head_timeout_vote_fails_drained_buffer_on_every_rank():
         _make_executor(group, 0, active_requests=[], coordinator=coord0),
         _make_executor(group, 1, active_requests=[_req(3)], coordinator=coord1),
     ]
-    results = _run_loop_head(group, executors)
+    outcomes = _run_loop_head(group, executors)
+    results = [r for r, _ in outcomes]
     assert all(r.any_timeout for r in results)
+    assert [flush for _, flush in outcomes] == [True, True]
     # Rank 0 fails its drained request, rank 1 enters the same path with an
     # empty list (rank-symmetric like handle_timeouts_synced).
     assert coord0.failed_synced == [[timed_out]]
