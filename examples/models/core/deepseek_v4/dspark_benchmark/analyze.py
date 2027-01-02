@@ -114,7 +114,7 @@ def iso_gain(fixed: list[dict], conf: list[dict]) -> list[tuple[float, float, fl
         return []
     lo = max(fixed[0]["tps_user"], conf[0]["tps_user"])
     hi = min(fixed[-1]["tps_user"], conf[-1]["tps_user"])
-    if not lo < hi:
+    if lo > hi:
         return []
     xs = {lo, hi} | {p["tps_user"] for p in fixed + conf if lo <= p["tps_user"] <= hi}
     out = []
