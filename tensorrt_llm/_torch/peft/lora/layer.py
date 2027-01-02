@@ -367,15 +367,12 @@ class LoraLayer(torch.nn.Module):
         # b [input_hidden_size, lora_rank]
         ldb = lda
 
-        # a_prime / d [num_layer_modules, bs, max_rank]
-        ldd = torch.full(shape_2d,
-                         input.max_rank,
-                         dtype=CudaGraphLoraParams.LD_DTYPE,
-                         device=device)
+        # a_prime / d [num_layer_modules, bs, lora_rank], packed rows
+        ldd = input.slot_ranks.unsqueeze(0).to(
+            dtype=CudaGraphLoraParams.LD_DTYPE).repeat(shape_2d[0], 1)
 
         # b_prime [lora_rank, module_output_size]
-        ldb_prime = input.slot_ranks.unsqueeze(0).to(
-            dtype=CudaGraphLoraParams.LD_DTYPE).repeat(shape_2d[0], 1)
+        ldb_prime = ldd
 
         # d_prime [bs, sum_of_each_module_output_sizes]
         ldd_prime = torch.full(shape_2d,
