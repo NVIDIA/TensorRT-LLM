@@ -240,7 +240,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     m, inter = cell.spec["tokens"], cell.spec["inter"]
     ops = _make_operands(inter, seed=1000 + inter + m)
     st = _state(m, inter)
-    sms_all = torch.cuda.get_device_properties(0).multi_processor_count
+    sms_all = torch.cuda.get_device_properties(st.device).multi_processor_count
     assert st.locality_mode == "none"
     assert st.nsh == default_shared_ctas(inter, m, num_sms=sms_all)
     assert st.num_ctas + st.nsh <= sms_all
