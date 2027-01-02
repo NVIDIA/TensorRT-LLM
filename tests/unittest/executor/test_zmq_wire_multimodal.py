@@ -2879,6 +2879,62 @@ def test_worker_publish_responses_pre_encode_abort_error_releases_sibling_export
     assert sorted(handle["ref_counter_offset"] for handle in released) == [99, 100]
 
 
+@pytest.mark.parametrize("failure", ["later_response", "encode"])
+def test_worker_publish_responses_releases_a_failed_prompt_logprobs_response_once(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    # Preparation answers a response whose prompt logprobs cannot be computed with an
+    # ErrorResponse and releases its exports; rolling back the batch must not release them again.
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    released: list[dict] = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        staticmethod(lambda handle: released.append(handle)),
+    )
+    queue = _Queue()
+    worker = _publishing_worker(queue, {120, 121})
+    responses = [
+        ZmqStepResponse(
+            cid,
+            cid,
+            result=ZmqStepResult(
+                output_token_ids=[[]],
+                is_final=True,
+                is_request_done=True,
+                mm_embedding_handles=[_distinct_cuda_handle(cid)],
+            ),
+        )
+        for cid in (120, 121)
+    ]
+    orig_get_logprobs = base_worker._get_logprobs
+
+    def _get_logprobs(worker_arg: object, response: ZmqStepResponse) -> object:
+        if response.client_id == 120:
+            raise base_worker.IncompleteContextLogitsError("no prompt rows")
+        if failure == "later_response":
+            raise RuntimeError("later response boom")
+        return orig_get_logprobs(worker_arg, response)
+
+    def _encode_boom(*_a: object, **_kw: object) -> bytes:
+        raise RuntimeError("encode boom")
+
+    monkeypatch.setattr(base_worker, "_get_logprobs", _get_logprobs)
+    if failure == "encode":
+        monkeypatch.setattr(worker_bridge, "encode_step_responses_bytes", _encode_boom)
+    worker_bridge.reset_worker_wire_state()
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            worker_publish_responses(worker, responses, mode="strict")
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+    assert queue.sent == []
+    assert sorted(handle["ref_counter_offset"] for handle in released) == [120, 121]
+
+
 @pytest.mark.parametrize(
     "bad_embeddings",
     [
