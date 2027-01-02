@@ -74,7 +74,7 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
 from ..mapping import CpType
-from ..sampling_params import SamplingParams
+from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
                                                load_post_processor_hook)
@@ -234,6 +234,16 @@ class EncoderOutput:
     logits: torch.Tensor
     prompt_token_ids: List[int]
     prompt: Optional[str] = None
+
+
+def _has_active_guided_decoding(guided_decoding: GuidedDecodingParams) -> bool:
+    return bool(guided_decoding.json_object) or any(
+        field is not None for field in (
+            guided_decoding.json,
+            guided_decoding.regex,
+            guided_decoding.grammar,
+            guided_decoding.structural_tag,
+        ))
 
 
 def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
@@ -971,6 +981,13 @@ class BaseLLM:
         """Generate output for the given prompts in the synchronous mode.
         Synchronous generation accepts either single prompt or batched prompts.
 
+        Guided-decoding batch preflight applies only to two or more prompts.
+        If it rejects, no request is dispatched and the caller retains all
+        multimodal exports. A one-prompt call follows ``generate_async()``
+        cleanup on guided-admission failure and releases its exports.
+        Do not resubmit or release those exports again. Once individual calls
+        reach ``generate_async()``, its export-ownership rules apply.
+
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs, Sequence[tensorrt_llm.inputs.data.GenerationInputs]): The prompt text, token ids, or prompt embeddings.
                 It can be single prompt or batched prompts.
@@ -995,6 +1012,9 @@ class BaseLLM:
 
         Returns:
             Union[tensorrt_llm.llmapi.llm.RequestOutput, List[tensorrt_llm.llmapi.llm.RequestOutput]]: The output data of the completion request to the LLM.
+
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission.
         """
         unbatched = self._is_unbatched_optional_inputs(inputs)
         if inputs is not None and not unbatched:
@@ -1042,6 +1062,23 @@ class BaseLLM:
                     f"disaggregated_params length ({len(disaggregated_params)}) "
                     f"does not match number of prompts ({len(request_inputs_list)})"
                 )
+
+        if (isinstance(sampling_params,
+                       (SamplingParams, list)) and len(request_inputs_list) > 1
+                and not getattr(self, "_paused", False)
+                and not self._encode_only and self._executor is not None
+                and not self._executor.is_shutdown()):
+            if isinstance(sampling_params, SamplingParams):
+                self._validate_guided_decoding_backend(sampling_params)
+            else:
+                for request_sampling_params in sampling_params[:len(
+                        request_inputs_list)]:
+                    if request_sampling_params is None:
+                        continue
+                    if not isinstance(request_sampling_params, SamplingParams):
+                        break
+                    self._validate_guided_decoding_backend(
+                        request_sampling_params)
 
         futures = []
         for i, request_input in enumerate(request_inputs_list):
@@ -1091,6 +1128,8 @@ class BaseLLM:
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         _keep_prompt_int32: bool = False,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -1114,6 +1153,9 @@ class BaseLLM:
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
 
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission.
+
         Note:
             If this call raises during frontend setup before submitting to the executor,
             the multimodal exports carried by ``disaggregated_params`` (or
@@ -1132,6 +1174,11 @@ class BaseLLM:
                 raise RuntimeError("LLM is shutting down")
 
             sampling_params = self._prepare_sampling_params(sampling_params)
+            self._validate_guided_decoding_backend(
+                sampling_params,
+                allow_unenforced_guided_decoding=
+                _allow_unenforced_guided_decoding,
+            )
 
             # With pytorch backend, py_executor has logic to handle max_tokens of 1,
             # so set to 1 to avoid allocating unnecessary KV cache blocks for single request
@@ -1724,6 +1771,8 @@ class BaseLLM:
         inputs: GenerationInputs,
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> PreprocessedInputs:
         """Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.
 
@@ -1737,11 +1786,16 @@ class BaseLLM:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
                 passed directly to :meth:`generate_async` as `inputs`.
 
+        Raises:
+            ValueError: If a local LLM receives an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. Remote engines validate guides against their advertised capabilities at submission.
+
         Note:
             If this call raises, the multimodal exports carried by
-            ``disaggregated_params`` are released; do not resubmit or release them.
+            ``disaggregated_params`` (or ``inputs.multimodal_params``) are released;
+            do not resubmit or release them.
         """
-        multimodal_params = None
+        multimodal_params = (inputs.multimodal_params if isinstance(
+            inputs, PreprocessedInputs) else None)
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
             if (isinstance(inputs, PreprocessedInputs)
@@ -1749,6 +1803,11 @@ class BaseLLM:
                     and not _has_mm_handoff(disaggregated_params)):
                 # Only generate_async accepts prepared text prompts.
                 prompt_inputs(inputs)
+            self._validate_guided_decoding_backend(
+                sampling_params,
+                allow_unenforced_guided_decoding=
+                _allow_unenforced_guided_decoding,
+            )
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
@@ -2265,6 +2324,40 @@ class BaseLLM:
             reason = spec_sampler_base.UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG
         if reason is not None:
             raise RequestRejectedError(reason)
+
+    def _validate_guided_decoding_backend(
+        self,
+        sampling_params: SamplingParams,
+        *,
+        allow_unenforced_guided_decoding: bool = False,
+    ) -> None:
+        guided_decoding = sampling_params.guided_decoding
+        if (self._is_remote_engine_frontend or guided_decoding is None
+                or self.args.guided_decoding_backend is not None):
+            return
+        if allow_unenforced_guided_decoding:
+            if _has_active_guided_decoding(guided_decoding):
+                logger.warning_once(
+                    "Guided decoding was requested without "
+                    "`guided_decoding_backend` configured; the constraint will not "
+                    "be enforced and the output will be unconstrained. Set "
+                    "`guided_decoding_backend` to 'xgrammar' (or 'llguidance' for "
+                    "non-structural-tag guides) to enforce guided decoding.",
+                    key="unenforced_guided_decoding_without_backend",
+                )
+            return
+        guided_params = sampling_params._get_guided_decoding_params()
+        if guided_params is None:
+            return
+        if guided_params.guide_type == type(
+                guided_params).GuideType.STRUCTURAL_TAG:
+            raise ValueError("Guided decoding with structural tags requires "
+                             "`guided_decoding_backend` to be configured (set "
+                             "`guided_decoding_backend` to 'xgrammar').")
+        raise ValueError(
+            "Guided decoding requires `guided_decoding_backend` to be "
+            "configured (set `guided_decoding_backend` to 'xgrammar' or "
+            "'llguidance').")
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
