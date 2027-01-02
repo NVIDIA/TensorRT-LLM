@@ -866,13 +866,14 @@ class T5ForConditionalGeneration(nn.Module, metaclass=PostInitCaller):
         )
 
         # T5 ties lm_head to shared embedding by default
-        if getattr(config, "tie_word_embeddings", True):
+        tie_word_embeddings = getattr(config, "tie_word_embeddings", True)
+        if tie_word_embeddings:
             self.lm_head.weight = self.model.shared_embedding.weight
 
         self.logits_processor = LogitsProcessor()
 
-        # T5 convention: scale logits by 1/sqrt(d_model)
-        self.rescale_before_lm_head = True
+        # Newer T5Config versions store the scaling choice separately from weight tying.
+        self.rescale_before_lm_head = getattr(config, "scale_decoder_outputs", tie_word_embeddings)
         self.d_model = config.d_model
 
     def __post_init__(self):
