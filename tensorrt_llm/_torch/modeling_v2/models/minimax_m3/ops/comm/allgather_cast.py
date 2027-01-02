@@ -95,6 +95,43 @@ def pick_grid(rows: int, device=None, world: int = 8) -> int:
     return min(MAX_GRID, sms, grid)
 
 
+def same_on_every_rank(agree: Callable[[bool], bool], value: int, bits: int) -> bool:
+    """Whether ``value`` is the same on every rank. ``agree(flag)`` tells whether ``flag`` holds on every rank.
+
+    The value is equal on every rank when each of its ``bits`` low bits is set on every rank or clear on every rank.
+    A value outside ``[0, 2**bits)`` on any rank gives False. Collective: every rank makes the same ``2 * bits + 1``
+    calls to ``agree`` and gets the same answer.
+    """
+    in_range = agree(0 <= value < (1 << bits))
+    same = in_range
+    for bit in range(bits):
+        is_set = in_range and bool((value >> bit) & 1)
+        all_set = agree(is_set)
+        all_clear = agree(not is_set)
+        same = same and (all_set or all_clear)
+    return same
+
+
+def sm_count_agreed(mapping, sms: int, max_grid: int = MAX_GRID) -> bool:
+    """Whether every rank of ``mapping``'s TP group has the same SM count, capped at ``max_grid``.
+
+    ``pick_grid`` uses two device properties: this capped count and the architecture. One target runs on one
+    architecture, so ranks that agree on the count pick the same grid for every call. Collective over the TP group,
+    outside CUDA-graph capture. It gets the TP communicator once for all its ``agree`` calls.
+    """
+    from tensorrt_llm._torch.distributed.ops import (
+        _get_mnnvl_workspace_comm,
+        _mnnvl_workspace_all_succeeded,
+    )
+
+    comm = _get_mnnvl_workspace_comm(mapping)
+    return same_on_every_rank(
+        lambda ok: _mnnvl_workspace_all_succeeded(comm, ok),
+        min(int(sms), max_grid),
+        max_grid.bit_length(),
+    )
+
+
 def workspace_args(mapping, shard_cols: int, group=None) -> dict:
     """This TP group's workspace as the call's ``ws_*``, ``rank`` and ``world`` arguments.
 
