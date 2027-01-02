@@ -30,6 +30,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.moe.fused_moe.cutlass import CutlassMoELoraMixin
+from tensorrt_llm._torch.peft.lora.adapter_slot_manager import AdapterSlotManager
 from tensorrt_llm._torch.peft.lora.cuda_graph_lora_manager import CudaGraphLoraManager
 from tensorrt_llm._torch.peft.lora.cuda_graph_lora_params import CudaGraphLoraParams
 from tensorrt_llm._torch.peft.lora.layer import LoraModuleType
@@ -404,3 +405,48 @@ def test_extract_rejects_a_layer_with_only_one_of_fc1_fc2():
         CutlassMoELoraMixin._extract_moe_lora_tensors_cuda_graph(
             _ExtractStub(0), {"cuda_graph_params": fc1_only, "num_seqs": 1}
         )
+
+
+@requires_cuda
+def test_pointers_follow_an_adapter_that_was_reloaded_into_its_slot():
+    """An adapter that the device cache evicted and loaded again keeps its slot but not its address."""
+    params, _, module_ids = _make_params(max_lora_size=2, max_rank=16, max_batch_size=4)
+    manager = CudaGraphLoraManager.__new__(CudaGraphLoraManager)
+    manager.adapter_slot_manager = AdapterSlotManager(2)
+    manager._slot_configs = {}
+    manager.cuda_graph_lora_params = params
+    manager.lora_aux_stream = None
+    requests = SimpleNamespace(
+        num_context_requests=0, generation_requests=[SimpleNamespace(lora_task_id=7)]
+    )
+    metadata = SimpleNamespace(host_request_types=None, prompt_lens_cpu=None, num_seqs=1)
+
+    def prepare(address: int) -> set[int]:
+        # New config objects in each step, as from the bindings of the cache manager.
+        table = {
+            7: [
+                SimpleNamespace(
+                    layer_id=0,
+                    module_id=module_id,
+                    adapter_size=16,
+                    weights_in_pointer=address,
+                    weights_out_pointer=address,
+                )
+                for module_id in module_ids
+            ]
+        }
+        cache = SimpleNamespace(
+            get_and_reset_batch_peft_table=lambda: table,
+            is_task_cached_device=lambda task_id: True,
+            data_type=torch.bfloat16,
+        )
+        manager.prepare_cuda_graph_lora_params(requests, metadata, cache)
+        return {p for layer in params.layer_params.values() for p in layer.h_b_ptrs[:, 0].tolist()}
+
+    with patch.object(
+        params, "update_weight_pointers", wraps=params.update_weight_pointers
+    ) as update:
+        assert prepare(0x1000) == {0x1000}
+        assert prepare(0x1000) == {0x1000}
+        assert update.call_count == 1  # no update while the addresses stay the same
+        assert prepare(0x2000) == {0x2000}

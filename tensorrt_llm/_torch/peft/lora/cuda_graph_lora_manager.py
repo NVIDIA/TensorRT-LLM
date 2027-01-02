@@ -71,6 +71,8 @@ class CudaGraphLoraManager:
         self.max_tokens_per_seq = max_tokens_per_seq
         self.max_num_tokens = max_num_tokens
         self.adapter_slot_manager = AdapterSlotManager(max_lora_size)
+        # Cache entries whose weight pointers the slots hold, per task.
+        self._slot_configs: Dict[int, Optional[list]] = {}
         self.lora_model_config = lora_model_config
         self.lora_aux_stream = torch.cuda.Stream(device=device) if overlap_lora_and_base else None
         lora_target_modules = lora_model_config.lora_target_modules
@@ -219,10 +221,13 @@ class CudaGraphLoraManager:
         # Get current slot to task mapping
         slot2task = self.adapter_slot_manager.get_slot_to_task_mapping()
 
-        # Update weight pointers if slot assignments changed
-        if self.adapter_slot_manager.has_slots_changed():
+        # Update weight pointers if slot assignments changed, or if the device cache evicted an adapter
+        # and loaded it again at another address while the adapter kept its slot.
+        configs = {**self._slot_configs, **(peft_table or {})}
+        if self.adapter_slot_manager.has_slots_changed() or configs != self._slot_configs:
             cuda_graph_lora_params.update_weight_pointers(peft_table, slot2task)
             self.adapter_slot_manager.reset_slots_changed()
+            self._slot_configs = {task: configs.get(task) for task in slot2task if task is not None}
 
         # Update GEMM sizes and prefix sums using batch
         cuda_graph_lora_params.update_slots_params(
