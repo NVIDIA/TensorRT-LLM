@@ -299,6 +299,7 @@ l0_b200:
   - unittest/_torch/modeling/test_modeling_afmoe.py
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
+  - unittest/_torch/modeling/test_gemma4_kv_shared_last_rows.py -k "not prefill_speedup"
   - unittest/_torch/modeling/test_gemma4_multimodal.py
   # One -k entry runs the non-31B Gemma4 dummy E2E cases in one inner pytest session.
   # The cases share one MPI worker, and CBTS tracks each listed name.

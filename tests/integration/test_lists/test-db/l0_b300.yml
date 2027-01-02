@@ -330,6 +330,8 @@ l0_b300:
   # Same sm100f routing kernel as the B200 entry; this is the SM103 run.
   # Too heavy for pre_merge, and it does not need the 4-GPU stage.
   - unittest/_torch/moe/impls/test_moe_impl.py -k "kimi_k3_shape"
+  # The E4B timing test uses about 8 GB of random weights and asserts a speedup.
+  - unittest/_torch/modeling/test_gemma4_kv_shared_last_rows.py -k "prefill_speedup"
   # ---- moved to post-merge (MoE CI optimization) ----
   - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
   - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "trtllm.trtllm_gen.fused_moe."

@@ -410,6 +410,29 @@ class AttentionMetadata:
         """Whether ``prepare_steady_gen_step`` may advance this metadata."""
         return False
 
+    def can_present_last_rows(self) -> bool:
+        """Whether ``presented_last_rows`` can present this prepared step."""
+        return False
+
+    def presented_last_rows(
+            self) -> contextlib.AbstractContextManager["AttentionMetadata"]:
+        """Yield metadata for one query per sequence over the full KV cache.
+
+        Check ``can_present_last_rows()`` before entering the context manager.
+        Use only the yielded object inside the block, after all layers that write K/V have run.
+        Pass the last row of each sequence in batch order to layers that only read K/V.
+
+        The view has no context requests and one token per sequence. The KV lengths and block
+        tables are those of the full step. Take the KV lengths from the prepared state, because
+        ``seq_lens`` and ``kv_cache_params`` can still describe the full step. Do not nest the
+        block, and do not capture it in a CUDA graph.
+
+        Raises:
+            NotImplementedError: The backend does not support last-row queries.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot present the last rows of a step.")
+
     def _has_mixed_precision_staging(self) -> bool:
         """Whether this backend runs attention on a staging copy of the mixed-precision layers."""
         manager = self.kv_cache_manager

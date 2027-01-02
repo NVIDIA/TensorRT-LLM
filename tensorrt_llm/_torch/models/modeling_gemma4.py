@@ -33,7 +33,7 @@ from tensorrt_llm._torch.moe.fused_moe.activation import SimpleActivation
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
-from tensorrt_llm._utils import get_sm_version, is_sm_100f
+from tensorrt_llm._utils import env_switch, get_sm_version, is_sm_100f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -78,6 +78,7 @@ from ..modules.linear import (
     WeightsLoadingConfig,
 )
 from ..modules.rms_norm import RMSNorm
+from ..pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..speculative.interface import SpecMetadata
 from ..utils import ActivationType, Fp4QuantizedTensor, is_torch_compiling
@@ -100,6 +101,9 @@ if TYPE_CHECKING:
     from .modeling_gemma4mm import Gemma4ForConditionalGeneration
 
 _MIN_TRANSFORMERS_FOR_GEMMA4 = "5.5.0"
+
+# Runs the trailing KV-shared layers on the last row of each sequence during prefill.
+KV_SHARED_LAST_ROWS_ENV = "TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED"
 if Version(transformers.__version__) < Version(_MIN_TRANSFORMERS_FOR_GEMMA4):
     raise ImportError(
         f"Gemma4 requires transformers>={_MIN_TRANSFORMERS_FOR_GEMMA4}, "
@@ -1445,6 +1449,11 @@ class Gemma4TextModel(DecoderModel):
         for prev_layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             object.__setattr__(prev_layer, "_next_input_layernorm", next_layer.input_layernorm)
             object.__setattr__(prev_layer, "_next_qkv_proj", next_layer.self_attn.qkv_proj)
+        # The first layer that shares K/V starts the read-only part of the stack.
+        self.num_kv_writing_layers = next(
+            (idx for idx, layer in enumerate(self.layers) if layer.is_kv_shared_layer),
+            len(self.layers),
+        )
 
         self.norm = RMSNorm(
             hidden_size=pretrained.hidden_size,
@@ -1556,10 +1565,33 @@ class Gemma4TextModel(DecoderModel):
         local_variable_window_token_starts: Optional[torch.Tensor] = None,
         local_variable_window_token_ends: Optional[torch.Tensor] = None,
         ple_input_ids: Optional[torch.IntTensor] = None,
+        last_rows_only: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        """Run the decoder layers and the final norm.
+
+        Args:
+            last_rows_only: Run the trailing KV-shared layers on one row per sequence.
+                This requires causal attention and a backend that supports
+                ``attn_metadata.can_present_last_rows()``.
+
+        Returns:
+            Normalized hidden states of shape [num_tokens, hidden_size].
+            With ``last_rows_only``, the first dimension is num_seqs.
+        """
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        num_layers = len(self.layers)
+        num_all_rows_layers = self.num_kv_writing_layers if last_rows_only else num_layers
+        if last_rows_only and (
+            not 0 < num_all_rows_layers < num_layers
+            or local_attention_mask_data is not None
+            or local_variable_window_token_starts is not None
+        ):
+            raise ValueError(
+                "last_rows_only needs causal attention and trailing, but not only, "
+                "KV-shared layers."
+            )
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -1577,8 +1609,69 @@ class Gemma4TextModel(DecoderModel):
         ple_ids = ple_input_ids if ple_input_ids is not None else input_ids
         per_layer_inputs = self._compute_per_layer_inputs(ple_ids, hidden_states)
 
-        pre_normed = None
-        for i, decoder_layer in enumerate(self.layers):
+        hidden_states, pre_normed = self._forward_layers(
+            range(num_all_rows_layers),
+            hidden_states,
+            None,
+            attn_metadata,
+            position_ids,
+            per_layer_inputs,
+            local_attention_mask_data,
+            local_variable_window_token_starts,
+            local_variable_window_token_ends,
+            **kwargs,
+        )
+        if last_rows_only:
+            # Earlier layers have written all K/V. The remaining layers need only
+            # the query for the last token of each sequence.
+            last_rows = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
+            hidden_states = hidden_states.index_select(0, last_rows)
+            if pre_normed is not None:
+                pre_normed = pre_normed.index_select(0, last_rows)
+            if per_layer_inputs is not None:
+                per_layer_inputs = per_layer_inputs.index_select(0, last_rows)
+            if position_ids is not None:
+                position_ids = position_ids[..., last_rows]
+            with attn_metadata.presented_last_rows() as last_rows_metadata:
+                hidden_states, _ = self._forward_layers(
+                    range(num_all_rows_layers, num_layers),
+                    hidden_states,
+                    pre_normed,
+                    last_rows_metadata,
+                    position_ids,
+                    per_layer_inputs,
+                    **kwargs,
+                )
+
+        if hidden_states.dtype != self.dtype:
+            hidden_states = hidden_states.to(self.dtype)
+        hidden_states = self.norm(hidden_states)
+        return hidden_states
+
+    def _forward_layers(
+        self,
+        layer_indices: range,
+        hidden_states: torch.Tensor,
+        pre_normed: Optional[torch.Tensor],
+        attn_metadata: AttentionMetadata,
+        position_ids: Optional[torch.IntTensor],
+        per_layer_inputs: Optional[torch.Tensor],
+        local_attention_mask_data: Optional[torch.Tensor] = None,
+        local_variable_window_token_starts: Optional[torch.Tensor] = None,
+        local_variable_window_token_ends: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Run the layers of ``layer_indices`` on rows that ``attn_metadata`` describes.
+
+        Args:
+            pre_normed: The first layer's input norm of ``hidden_states``, if already computed.
+            per_layer_inputs: [num_rows, num_layers, ple_dim], or None without per-layer inputs.
+
+        Returns:
+            The hidden states and, from a fused layer tail, the input norm of the next layer.
+        """
+        for i in layer_indices:
+            decoder_layer = self.layers[i]
             per_layer_input = per_layer_inputs[:, i, :] if per_layer_inputs is not None else None
 
             layer_out = decoder_layer(
@@ -1604,11 +1697,7 @@ class Gemma4TextModel(DecoderModel):
                 hidden_states, pre_normed = layer_out
             else:
                 hidden_states, pre_normed = layer_out, None
-
-        if hidden_states.dtype != self.dtype:
-            hidden_states = hidden_states.to(self.dtype)
-        hidden_states = self.norm(hidden_states)
-        return hidden_states
+        return hidden_states, pre_normed
 
 
 @register_auto_model("Gemma4ForCausalLM")
@@ -1659,6 +1748,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         )
         super().__init__(Gemma4TextModel(model_config), model_config)
         self.logits_processor.allow_context_logits_plan = False
+        self.kv_shared_last_rows_enabled = self._resolve_kv_shared_last_rows()
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
@@ -1860,6 +1950,56 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             metadata=attn_metadata,
         )
 
+    def _resolve_kv_shared_last_rows(self) -> bool:
+        """Whether the switch is on and this model can run KV-shared layers on last rows."""
+        if env_switch(KV_SHARED_LAST_ROWS_ENV) is not True:
+            return False
+        if not 0 < self.model.num_kv_writing_layers < len(self.model.layers):
+            reason = "the model has no trailing KV-shared layers"
+        elif self.spec_worker is not None:
+            reason = "speculative decoding can read all rows"
+        elif self.model_config.mapping.enable_attention_dp:
+            reason = "attention DP can pad the rows"
+        else:
+            return True
+        logger.warning_once(
+            f"{KV_SHARED_LAST_ROWS_ENV} has no effect: {reason}.",
+            key="gemma4_kv_shared_last_rows_unused",
+        )
+        return False
+
+    def _reads_last_rows_only(
+        self,
+        attn_metadata: AttentionMetadata,
+        return_context_logits: bool,
+        spec_metadata: Optional[SpecMetadata],
+        has_local_mask: bool,
+        has_lora: bool,
+    ) -> bool:
+        """Check whether the KV-shared layers can process one row per sequence.
+
+        Context logits and speculative decoding can consume intermediate rows.
+        Keep the full layout for masks, adapters, attention DP and graph execution.
+        The forwards that size the KV cache also keep all rows. Their memory peak must cover the
+        later steps that keep all rows.
+        Only backends with the AttentionMetadata interface can present last rows.
+        """
+        return (
+            self.kv_shared_last_rows_enabled
+            and isinstance(attn_metadata, AttentionMetadata)
+            and not getattr(attn_metadata.kv_cache_manager, "is_estimating_kv_cache", False)
+            and attn_metadata.num_contexts > 0
+            and attn_metadata.num_tokens > attn_metadata.num_seqs
+            and not return_context_logits
+            and spec_metadata is None
+            and not has_local_mask
+            and not has_lora
+            and attn_metadata.padded_num_tokens is None
+            and not is_torch_compiling()
+            and not is_in_breakable_cuda_graph()
+            and attn_metadata.can_present_last_rows()
+        )
+
     @torch.inference_mode()
     def forward(
         self,
@@ -1911,6 +2051,13 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
                     effective_sliding_window=self.config.sliding_window,
                 )
 
+        last_rows_only = self._reads_last_rows_only(
+            attn_metadata,
+            return_context_logits,
+            spec_metadata,
+            has_local_mask=needs_bidir,
+            has_lora=bool(kwargs.get("lora_params")),
+        )
         output = self.model(
             input_ids=input_ids,
             attn_metadata=attn_metadata,
@@ -1920,6 +2067,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             local_variable_window_token_starts=local_variable_window_token_starts,
             local_variable_window_token_ends=local_variable_window_token_ends,
             ple_input_ids=kwargs.pop("ple_input_ids", None),
+            last_rows_only=last_rows_only,
             **kwargs,
         )
 
@@ -1943,7 +2091,8 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             output,
             self.lm_head,
             attn_metadata,
-            return_context_logits,
+            # With last_rows_only the model returned the last row of every sequence already.
+            return_context_logits or last_rows_only,
         )
 
         # Logit softcapping

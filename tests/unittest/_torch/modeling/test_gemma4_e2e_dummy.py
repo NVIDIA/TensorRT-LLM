@@ -296,13 +296,21 @@ def test_e2e_text_e2b_dummy_small_max_seq_len(max_seq_len: int) -> None:
     not 100 <= getSMVersion() < 110,
     reason="Gemma4 defaults to the TRTLLM backend (trtllm-gen kernels) only on SM100-family GPUs",
 )
-@pytest.mark.parametrize("variant", ["E2B", "E4B"])
-def test_e2e_text_kv_shared_trtllm_dummy(variant: str) -> None:
+@pytest.mark.parametrize(
+    "variant, last_rows",
+    [("E2B", False), ("E4B", False), ("E2B", True)],
+    ids=["E2B", "E4B", "E2B-last_rows"],
+)
+def test_e2e_text_kv_shared_trtllm_dummy(
+    monkeypatch: pytest.MonkeyPatch, variant: str, last_rows: bool
+) -> None:
     """E2E text generation for E2B/E4B on the TRTLLM backend.
 
     Their KV-shared layers hand over only Q and attend to K/V an earlier layer wrote, which the
-    native trtllm-gen kernels must serve.
+    native trtllm-gen kernels must serve. With ``last_rows``, prefill runs these layers on the last
+    row of each sequence.
     """
+    monkeypatch.setenv("TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED", "1" if last_rows else "0")
     dummy_dir = _make_dummy_config_dir(MODEL_PATHS[variant])
     try:
         engine_kwargs = _E2E_ENGINE_KWARGS | {"attn_backend": "TRTLLM"}
