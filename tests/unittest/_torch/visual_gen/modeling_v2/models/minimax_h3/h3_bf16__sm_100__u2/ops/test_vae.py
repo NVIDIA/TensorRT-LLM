@@ -224,3 +224,24 @@ def test_u2_vae_swiglu_cells_cuda(cell) -> None:
     torch.testing.assert_close(
         vae.h3_vae_swiglu(y), vae.h3_vae_swiglu.reference(y), atol=2e-2, rtol=2e-2
     )
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+@pytest.mark.parametrize("cell", vae.h3_vae_cudnn_sdpa.CELLS, ids=lambda c: c.why)
+def test_u2_vae_cudnn_sdpa_cells_cuda(cell) -> None:
+    if not vae.h3_vae_cudnn_sdpa.available():
+        pytest.skip("Requires cuDNN SDPA support")
+    torch.manual_seed(8)
+    dev = torch.device("cuda")
+    b, seq, h, d = cell.spec["batch"], cell.spec["seq"], cell.spec["heads"], cell.spec["dim"]
+    q = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    k = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    v = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    assert vae.h3_vae_cudnn_sdpa.can_use(q, k, v)
+    vae.h3_vae_cudnn_sdpa.is_valid(q, k, v)
+    torch.testing.assert_close(
+        vae.h3_vae_cudnn_sdpa(q, k, v),
+        vae.h3_vae_cudnn_sdpa.reference(q, k, v),
+        atol=2e-2,
+        rtol=2e-2,
+    )

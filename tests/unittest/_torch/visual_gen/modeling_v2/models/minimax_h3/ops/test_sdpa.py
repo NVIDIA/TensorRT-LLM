@@ -10,12 +10,13 @@ import torch
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import sdpa
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.sdpa import (
+    cleanup_flashinfer_cute_sdpa_caches,
     h3_flashinfer_cute_dsl_sdpa,
 )
+from tensorrt_llm._utils import get_sm_version
 
-pytestmark = pytest.mark.cpu_only
 
-
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("cell", h3_flashinfer_cute_dsl_sdpa.CELLS, ids=lambda c: c.why)
 def test_sdpa_cells_cpu_reference_and_validation(cell) -> None:
     spec = cell.spec
@@ -35,6 +36,7 @@ def test_sdpa_cells_cpu_reference_and_validation(cell) -> None:
     assert torch.isfinite(out).all()
 
 
+@pytest.mark.cpu_only
 def test_flashinfer_cute_plan_caches_are_lru_bounded() -> None:
     import sys
     from contextlib import nullcontext
@@ -83,3 +85,35 @@ def test_flashinfer_cute_plan_caches_are_lru_bounded() -> None:
                 cpu, ind, ind, ind, ind, 16 + i, 16 + i, 4, 128, torch.bfloat16, 0.125, state=st
             )
         assert len(st.ragged_cache) == fi_mod._MAX_PLAN_CACHE_ENTRIES
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and get_sm_version() == 100),
+    reason="Requires SM100 CUDA",
+)
+@pytest.mark.parametrize("cell", h3_flashinfer_cute_dsl_sdpa.CELLS, ids=lambda c: c.why)
+def test_sdpa_cells_match_reference_cuda(cell) -> None:
+    spec = cell.spec
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    q = (
+        torch.randn(
+            int(spec["batch"]),
+            int(spec["seq_len"]),
+            int(spec["heads"]),
+            int(spec["dim"]),
+            device=dev,
+            dtype=spec["dtype"],
+        )
+        * 0.25
+    )
+    k = torch.randn_like(q) * 0.25
+    v = torch.randn_like(q) * 0.25
+    scale = int(spec["dim"]) ** -0.5
+    try:
+        h3_flashinfer_cute_dsl_sdpa.is_valid(q, k, v, scale)
+        actual = h3_flashinfer_cute_dsl_sdpa(q, k, v, scale)
+        expected = h3_flashinfer_cute_dsl_sdpa.reference(q, k, v, scale)
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    finally:
+        cleanup_flashinfer_cute_sdpa_caches()

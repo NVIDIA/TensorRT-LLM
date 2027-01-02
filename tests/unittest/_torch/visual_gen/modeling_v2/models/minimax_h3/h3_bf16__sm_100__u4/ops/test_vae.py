@@ -386,3 +386,18 @@ def test_u4_vae_attention_d64_multi_task_repair_cuda() -> None:
     assert torch.isfinite(out).all()
     ref = vae.h3_vae_attention_d64_cute.reference(q, k, v).float()
     assert ((out - ref).norm() / ref.norm()).item() < 1.5e-2
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+@pytest.mark.parametrize("cell", vae.h3_vae_attention.CELLS, ids=lambda c: c.why)
+def test_u4_vae_attention_wrapper_cells_cuda(cell) -> None:
+    torch.manual_seed(15)
+    dev = torch.device("cuda")
+    b, seq, h, d = cell.spec["batch"], cell.spec["seq"], cell.spec["heads"], cell.spec["dim"]
+    q = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    k = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    v = torch.randn(b, seq, h, d, device=dev, dtype=torch.float16) * 0.5
+    vae.h3_vae_attention.is_valid(q, k, v)
+    actual = vae.h3_vae_attention(q, k, v)
+    expected = vae.h3_vae_attention.reference(q, k, v)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)

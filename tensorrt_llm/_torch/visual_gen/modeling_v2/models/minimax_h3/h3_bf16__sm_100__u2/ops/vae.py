@@ -450,7 +450,12 @@ class H3VaeCudnnSdpa(OpWrapper):
     """cuDNN SDPA dense BSHD attention wrapper (FP16)."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
-    CELLS = ()
+    CELLS = (
+        Cell(
+            "Video VAE FP16 cuDNN SDPA B=4, S=1797, H=32, D=64",
+            dict(batch=4, seq=VAE_QKV_SEQ_LEN, heads=32, dim=64),
+        ),
+    )
 
     def available(self) -> bool:
         return torch.cuda.is_available() and torch.backends.cuda.cudnn_sdp_enabled()
