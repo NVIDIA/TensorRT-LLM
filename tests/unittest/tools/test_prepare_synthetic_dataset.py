@@ -20,8 +20,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from click.testing import CliRunner
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bench.dataset import prepare_synthetic_data
+from tensorrt_llm.bench.dataset.utils import gen_random_tokens
 
 pytestmark = pytest.mark.cpu_only
 
@@ -30,10 +34,17 @@ _NUM_REQUESTS = 200
 
 class _Tokenizer:
     vocab_size = 100000
-    eos_token = "</s>"
+    eos_token_id = vocab_size - 1
 
-    def encode(self, text, add_special_tokens=True):
-        return [self.vocab_size - 1]
+
+def test_random_tokens_with_optional_eos():
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"end": 0, "hi": 1})))
+    tokens = gen_random_tokens([16], tokenizer, random_seed=420)
+    assert len(tokens[0]) == 16
+    assert set(tokens[0]) == {0, 1}
+
+    tokenizer.eos_token = "end"
+    assert gen_random_tokens([16], tokenizer, random_seed=420) == [[1] * 16]
 
 
 def _lengths(tmp_path, command, args, random_seed=420):
