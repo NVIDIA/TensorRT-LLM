@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import weakref
+from copy import deepcopy
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
@@ -22,7 +23,8 @@ from tensorrt_llm.llmapi import tracing
 
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
-from ...disaggregated_params import DisaggregatedParams
+from ...disaggregated_params import (DisaggregatedParams, DisaggScheduleStyle,
+                                     is_text_only_handoff)
 from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   TokenLogprobs, compute_prompt_logprobs,
                                   prompt_logprobs_from_reduced,
@@ -856,6 +858,14 @@ class GenerationResultBase:
                     ctx_usage=ctx_usage,
                 )
             if isinstance(context_phase_params, DisaggregatedParams):
+                # The remote engine encodes empty spans as absent.
+                if (is_text_only_handoff(self._disaggregated_params)
+                        and context_phase_params.multimodal_positions is None
+                        and context_phase_params.multimodal_input is None):
+                    context_phase_params = dataclasses.replace(
+                        context_phase_params,
+                        multimodal_positions=[],
+                        multimodal_lengths=[])
                 self._disaggregated_params = context_phase_params
             elif context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params
@@ -965,11 +975,26 @@ class GenerationResultBase:
             #    were already computed in encode phase, but mrope still needs forwarding)
             if (getattr(response_result, "mrope_position_ids_handle", None)
                     is not None and self.disaggregated_params is not None):
-                self._disaggregated_params.mrope_position_ids_handle = (
-                    response_result.mrope_position_ids_handle)
-                self._disaggregated_params.mrope_position_deltas_handle = (
-                    getattr(response_result, "mrope_position_deltas_handle",
-                            None))
+                from ..._torch.shared_tensor import (
+                    SharedTensorContainer, _SharedTensorRebuildMethodRegistry)
+
+                # Consume local wire exports before relaying the handoff to another host.
+                for name in ("mrope_position_ids_handle",
+                             "mrope_position_deltas_handle"):
+                    handle = getattr(response_result, name, None)
+                    if (self.disaggregated_params.request_type == "context_only"
+                            and isinstance(handle, dict)
+                            and handle.get("method_key")
+                            == _SharedTensorRebuildMethodRegistry.REBUILD_CPU):
+                        from ...executor.zmq_wire.tensor_handles import \
+                            VerifiedTensorHandle
+                        if isinstance(handle, VerifiedTensorHandle):
+                            container = SharedTensorContainer.from_dict(handle)
+                            # Import consumed the lease even if postprocessing fails.
+                            setattr(response_result, name, None)
+                            handle = SharedTensorContainer.from_tensor_bytes(
+                                container.get_local_view()).dump_to_dict()
+                    setattr(self._disaggregated_params, name, handle)
 
             # Processing background errors here ASAF during generation.
             if self._background_error_handler and (
@@ -1531,9 +1556,23 @@ class GenerationResult(GenerationResultBase):
             # Seed before postprocessing workers receive the request metadata.
             self._disaggregated_params = dataclasses.replace(
                 disaggregated_params,
+                multimodal_input=deepcopy(mm_input),
+                multimodal_prompt_length=generation_request.num_prompt_tokens,
                 multimodal_positions=list(mm_input.multimodal_positions),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
             )
+        elif (disaggregated_params is not None
+              and disaggregated_params.request_type == "context_only"
+              and disaggregated_params.schedule_style
+              != DisaggScheduleStyle.GENERATION_FIRST and params is None
+              and disaggregated_params.multimodal_positions is None
+              and disaggregated_params.multimodal_embedding_handles is None):
+            # A literal placeholder can occur in text. Mark only the reply,
+            # after the context request has crossed the engine wire.
+            self._disaggregated_params = dataclasses.replace(
+                disaggregated_params,
+                multimodal_positions=[],
+                multimodal_lengths=[])
 
     @property
     def request_id(self) -> int:

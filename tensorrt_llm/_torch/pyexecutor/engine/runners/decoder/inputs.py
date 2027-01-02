@@ -89,6 +89,7 @@ from tensorrt_llm._utils import (
     prefer_pinned,
     wait_event,
 )
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
@@ -2259,23 +2260,19 @@ class DecoderInputPreparer:
                 request.py_multimodal_data = multimodal_params.multimodal_data
             multimodal_params_list.append(multimodal_params)
 
-            # Re-register mrope tensors for context-only requests (EPD disaggregated serving).
-            # This creates new IPC handles owned by the prefill worker, so the decode worker
-            # can access them even after the encode worker's GC deallocates the original memory.
-            # Without this, the decode worker would receive handles pointing to freed memory.
+            # Only the final context response carries the full host snapshot.
             if (
-                request.is_context_only_request
-                and _use_mrope
-                and "mrope_config" in multimodal_params.multimodal_data
+                _use_mrope
+                and request.is_context_only_request
+                and request.is_last_context_chunk
+                and request._host_mrope_positions is not None
             ):
-                mrope_config = multimodal_params.multimodal_data["mrope_config"]
-                _mrope_position_ids = mrope_config.get("mrope_position_ids")
-                _mrope_position_deltas = mrope_config.get("mrope_position_deltas")
-                if _mrope_position_ids is not None and _mrope_position_deltas is not None:
-                    # Clone to allocate new memory owned by this (prefill) worker.
+                params = request.py_disaggregated_params
+                if params is None or params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
                     request.py_result.set_mrope_position(
-                        _mrope_position_ids.clone(), _mrope_position_deltas.clone()
+                        *request._host_mrope_positions, portable=True
                     )
+                request._host_mrope_positions = None
 
     def _classify_generation_requests(
         self,

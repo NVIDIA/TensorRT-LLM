@@ -381,7 +381,8 @@ def test_disaggregated_params_session_id_must_be_int() -> None:
         oe_disagg.disaggregated_params_from_request(request)
 
 
-def test_prefill_ready_round_trip() -> None:
+@pytest.mark.parametrize("input_kind", ["token_ids", "prompt"])
+def test_prefill_ready_round_trip(input_kind: str) -> None:
     """A context handoff packs into PrefillReady and decodes back identically."""
     params = oe_disagg.DisaggregatedParams(
         request_type="context_only",
@@ -390,6 +391,8 @@ def test_prefill_ready_round_trip() -> None:
         ctx_info_endpoint="1.2.3.4:5555",
         opaque_state=b"state-bytes",
         first_gen_tokens=[11, 12],
+        multimodal_positions=[],
+        multimodal_lengths=[],
     )
 
     resp = oe_disagg.prefill_ready_response("req-1", params, transfer_backend="NIXL")
@@ -403,13 +406,83 @@ def test_prefill_ready_round_trip() -> None:
     assert session.endpoints[0].port == 5555
 
     follow_up = generation_pb2.GenerateRequest()
+    if input_kind == "prompt":
+        follow_up.prompt = "hello"
+    else:
+        follow_up.token_ids.ids.extend([10, 20])
     follow_up.kv.session.CopyFrom(session)
     decoded = oe_disagg.disaggregated_params_from_request(follow_up)
     assert decoded.request_type == "generation_only"
+    assert decoded.multimodal_positions == [] and decoded.multimodal_lengths == []
     assert decoded.ctx_request_id == 99
     assert decoded.ctx_dp_rank == 2
     assert decoded.opaque_state == b"state-bytes"
     assert decoded.first_gen_tokens == [11, 12]
+
+
+def test_text_only_prompt_rejects_media_positions() -> None:
+    request = generation_pb2.GenerateRequest(prompt="hello")
+    request.kv.session.session_id = "99"
+    request.kv.session.attributes_struct.update(
+        {"opaque_state": "c3RhdGU=", "trtllm_text_only": True, "multimodal_positions": "[1]"}
+    )
+    with pytest.raises(ValueError, match="text-only"):
+        oe_disagg.disaggregated_params_from_request(request)
+
+
+def test_prefill_ready_round_trip_multimodal() -> None:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+    ids = torch.tensor([0, 1, 1, 2]).expand(3, 1, 4)
+    delta = torch.tensor([[-1]], dtype=torch.int32)
+    params = oe_disagg.DisaggregatedParams(
+        request_type="context_only",
+        ctx_request_id=7,
+        opaque_state=b"state",
+        first_gen_tokens=[17],
+        multimodal_input=MultimodalInput([[-1] * 8], [1], [2], ["image"]),
+        multimodal_prompt_length=4,
+        mrope_position_ids_handle=SharedTensorContainer.from_tensor_bytes(ids).dump_to_dict(),
+        mrope_position_deltas_handle=SharedTensorContainer.from_tensor_bytes(delta).dump_to_dict(),
+    )
+    response = oe_disagg.prefill_ready_response("req", params, transfer_backend="NIXL")
+    handoff = generation_pb2.GenerateResponse.FromString(response.SerializeToString())
+    request = generation_pb2.GenerateRequest()
+    request.token_ids.ids.extend([10, 101, 102, 20])
+    request.kv.session.CopyFrom(handoff.prefill_ready.kv_session)
+    decoded = oe_disagg.disaggregated_params_from_request(request)
+    assert decoded is not None and decoded.request_type == "generation_only"
+    assert decoded.multimodal_input == params.multimodal_input
+    assert decoded.multimodal_prompt_length == 4
+    assert decoded.mrope_position_ids_handle == params.mrope_position_ids_handle
+    assert decoded.mrope_position_deltas_handle == params.mrope_position_deltas_handle
+
+    request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"other")
+    local = oe_disagg.disaggregated_params_from_request(request)
+    assert local is not None and local.multimodal_input == params.multimodal_input
+    assert local.multimodal_prompt_length == 4
+    assert local.mrope_position_ids_handle is None and local.mrope_position_deltas_handle is None
+
+
+def test_prefill_ready_keeps_spans_without_hashes() -> None:
+    params = oe_disagg.DisaggregatedParams(
+        request_type="context_only",
+        ctx_request_id=7,
+        opaque_state=b"state",
+        multimodal_positions=[1, 4],
+        multimodal_lengths=[2, 1],
+    )
+    response = oe_disagg.prefill_ready_response("req", params, transfer_backend="NIXL")
+    request = generation_pb2.GenerateRequest()
+    request.token_ids.ids.extend([10, 101, 102, 20, 101])
+    request.kv.session.CopyFrom(response.prefill_ready.kv_session)
+    decoded = oe_disagg.disaggregated_params_from_request(request)
+    assert decoded is not None and decoded.multimodal_input is None
+    assert decoded.multimodal_positions == [1, 4]
+    assert decoded.multimodal_lengths == [2, 1]
 
 
 def test_prefill_ready_round_trip_full_handoff() -> None:

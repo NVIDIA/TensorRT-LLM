@@ -25,6 +25,8 @@ from pydantic import (BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt,
                       model_validator)
 from typing_extensions import TypeAlias
 
+from tensorrt_llm.disaggregated_params import MULTIMODAL_HANDOFF_FIELDS
+from tensorrt_llm.inputs.multimodal import MultimodalInput
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import DisaggScheduleStyle
@@ -171,6 +173,25 @@ class ResponseFormat(OpenAIBaseModel):
     format: Optional[xgrammar.structural_tag.Format] = None
 
 
+class TensorBytesHandle(OpenAIBaseModel):
+    """Copy tensor values between hosts without a local storage handle."""
+    method_key: int = Field(description="Portable tensor rebuild method.")
+    tensor_size: list[NonNegativeInt] = Field(description="Tensor shape.")
+    dtype: str = Field(description="PyTorch data type.")
+    data: str = Field(description="Base64-encoded tensor bytes.")
+
+    @model_validator(mode="after")
+    def validate_bytes_handle(self) -> "TensorBytesHandle":
+        from tensorrt_llm._torch.shared_tensor.shared_tensor import (
+            _SharedTensorRebuildMethodRegistry, str_to_torch_dtype)
+
+        if self.method_key != _SharedTensorRebuildMethodRegistry.REBUILD_BYTES:
+            raise ValueError(
+                "Tensor handles must be copied by value (REBUILD_BYTES)")
+        str_to_torch_dtype(self.dtype)
+        return self
+
+
 class DisaggregatedParams(OpenAIBaseModel):
     request_type: str
     first_gen_tokens: Optional[List[int]] = None
@@ -200,10 +221,20 @@ class DisaggregatedParams(OpenAIBaseModel):
         description="Prompt-token offset of each multimodal item.")
     multimodal_lengths: Optional[List[PositiveInt]] = Field(
         default=None, description="Prompt-token count of each multimodal item.")
-    # TODO(TRTLLM-12407): Multimodal E/PD over trtllm-serve needs these protocol fields too:
-    # encoder embedding handles, multimodal hashes, and optional mRoPE handles.
-    # Add them here and in to_disaggregated_params()/to_llm_disaggregated_params()
-    # before routing MM encoder -> context -> generation through OpenAI protocol.
+    multimodal_input: Optional[MultimodalInput] = Field(
+        default=None,
+        description="Multimodal KV cache identity of the context request.")
+    multimodal_prompt_length: Optional[PositiveInt] = Field(
+        default=None,
+        strict=True,
+        description="Token count of the expanded multimodal prompt.")
+    mrope_position_ids_handle: Optional[TensorBytesHandle] = Field(
+        default=None, description="mRoPE position IDs of the context request.")
+    mrope_position_deltas_handle: Optional[TensorBytesHandle] = Field(
+        default=None,
+        description="mRoPE position deltas of the context request.")
+    # TODO(TRTLLM-12407): Add encoder embedding handles, hashes and prompt
+    # layout for the encoder-to-context handoff over trtllm-serve.
     # Orchestrator -> context-worker instruction: return prompt_token_ids as a
     # base64 int32 buffer (prompt_token_ids_b64) instead of a JSON int array.
     return_prompt_token_ids_b64: bool = False
@@ -235,6 +266,16 @@ class DisaggregatedParams(OpenAIBaseModel):
                 "multimodal_positions and multimodal_lengths must have the same length"
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_multimodal_handoff(self, handler: Any) -> Any:
+        # Older routers and workers reject unknown fields, even nulls.
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in MULTIMODAL_HANDOFF_FIELDS:
+                if data.get(key, ...) is None:
+                    data.pop(key)
+        return data
 
 
 class ConversationParams(OpenAIBaseModel):

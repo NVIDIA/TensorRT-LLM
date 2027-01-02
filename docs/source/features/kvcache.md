@@ -411,7 +411,11 @@ When you submit an extracted audio track separately, its hash uses the samples a
 
 For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
 
-For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. A generation-only request uses its own media, attached embeddings or prepared item hashes. Prompt token IDs alone supply no media identity.
+For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. Generation uses its own media, attached embeddings or prepared multimodal state when available.
+With `context_first` and only expanded IDs, generation uses the [context worker's identity](disagg-serving.md#multimodal-context-to-generation-handoff).
+With `context_first` or a supplied `multimodal_input`, local media need a matching context identity for KV reuse.
+Otherwise, `generation_first` uses the local media identity. Media without the required identity get a private cache salt.
+With `generation_first`, IDs alone can represent literal text and retain the caller's cache salt.
 
 You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.
 

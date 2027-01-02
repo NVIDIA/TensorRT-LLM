@@ -836,51 +836,6 @@ def _load_inputs(llm: LLM, prompts, media, mm_embeddings=None):
     return inputs
 
 
-def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
-    # Helper function for checking that two SharedTensorContainer dict representations of the same
-    # underlying data are different. Certain metadata should stay the same (basically those describing
-    # the tensor's contents), while others should actually differ (those pertaining to the underlying
-    # storage).
-    matching_keys = [
-        "device_uuid",
-        "dtype",
-        "event_sync_required",
-        "method_key",
-        "requires_grad",
-        # NOTE: this assumes the workers are on the same physical device, which is the case in
-        # the tests in this file since `LLM` API does not expose a way to select the device ID.
-        "storage_device",
-        "storage_size_bytes",
-        "tensor_offset",
-        "tensor_size",
-        "tensor_stride",
-    ]
-    optional_matching_keys = [
-        "host_id",
-    ]
-
-    different_keys = [
-        "event_handle",
-        "ref_counter_handle",
-        "ref_counter_offset",
-        "storage_handle",
-        "storage_offset_bytes",
-    ]
-
-    required_keys = set(matching_keys + different_keys)
-    assert x.keys() == y.keys()
-    assert required_keys <= x.keys(
-    ) <= required_keys | set(optional_matching_keys)
-
-    for key in matching_keys:
-        assert x[key] == y[key]
-    for key in optional_matching_keys:
-        if key in x:
-            assert x[key] == y[key]
-    for key in different_keys:
-        assert x[key] != y[key]
-
-
 @pytest.mark.threadleak(enabled=False)
 def test_single_request_chat_multiple_images(
     pd_disagg: bool,
@@ -938,11 +893,21 @@ def test_single_request_chat_multiple_images(
         assert len(outputs) == 1
         pd_disaggregated_params = outputs[0].disaggregated_params
 
-        ep_handle = ep_disaggregated_params.mrope_position_ids_handle
-        pd_handle = pd_disaggregated_params.mrope_position_ids_handle
-        assert type(ep_handle) is type(pd_handle)
-        if ep_handle is not None:
-            _assert_handles_are_different(ep_handle, pd_handle)
+        # Prefill consumed the encoder IPC handles. Only read their metadata.
+        assert pd_disaggregated_params is not None
+        for name in ("mrope_position_ids_handle",
+                     "mrope_position_deltas_handle"):
+            encoder_handle = getattr(ep_disaggregated_params, name)
+            context_handle = getattr(pd_disaggregated_params, name)
+            if encoder_handle is None:
+                assert context_handle is None
+                continue
+            assert context_handle is not None
+            assert "data" in context_handle and "storage_handle" not in context_handle
+            tensor = SharedTensorContainer.from_dict(
+                context_handle).get_local_view()
+            assert list(tensor.shape) == encoder_handle["tensor_size"]
+            assert str(tensor.dtype) == encoder_handle["dtype"]
         pd_disaggregated_params.request_type = "generation_only"
         sampling_params = SamplingParams(max_tokens=max_tokens)
         # remove multimodal data from input as decoder worker doesn't need it

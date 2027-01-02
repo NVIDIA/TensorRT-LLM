@@ -2653,6 +2653,60 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["resize", "null_video", "video", "float_tuple"])
+def test_qwen2_item_identity_across_requests(case: str) -> None:
+    from transformers import Qwen2VLImageProcessor
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen2")
+    hf_processor: Any = processor.processor
+    hf_processor.image_processor = Qwen2VLImageProcessor()
+    hf_processor.video_processor = Qwen2VLVideoProcessor()
+    process = create_input_processor_with_hash(processor)
+    image = "<|vision_start|><|image_pad|><|vision_end|>"
+    video = "<|vision_start|><|video_pad|><|vision_end|>"
+    pixels = np.full((224, 224, 3), 0.5, dtype=np.float32)
+    control = {"prompt": image, "multi_modal_data": {"image": [pixels]}}
+    request = dict(control)
+    if case == "resize":
+        request["mm_processor_kwargs"] = {"size": {"shortest_edge": 3136, "longest_edge": 12544}}
+    elif case == "null_video":
+        request["multi_modal_data"] = {"image": [pixels], "video": None}
+    elif case == "video":
+        frames = np.zeros((4, 224, 224, 3), dtype=np.uint8)
+        request = {"prompt": video, "multi_modal_data": {"video": [VideoData(frames, {})]}}
+    else:
+        request = {
+            "prompt": image * 2,
+            "multi_modal_data": {"image": (pixels, np.full_like(pixels, 128))},
+        }
+
+    def prepare(inputs):
+        ids, extra = process(inputs, SamplingParams())
+        identity = extra["multimodal_input"]
+        assert sum(identity.multimodal_lengths) == sum(
+            token in (processor.config.image_token_id, processor.config.video_token_id)
+            for token in ids
+        )
+        return identity, extra["multimodal_data"]
+
+    first, data = prepare(request)
+    single, reference = prepare(control)
+    assert prepare(request)[0] == first
+    if case == "resize":
+        assert first.multimodal_lengths != single.multimodal_lengths
+    elif case == "video":
+        assert first.multimodal_lengths == [288]
+    else:
+        assert first.multimodal_hashes[0] == single.multimodal_hashes[0]
+        expected = reference["image"]["pixel_values"]
+        assert torch.equal(data["image"]["pixel_values"][: len(expected)], expected)
+
+
+@pytest.mark.cpu_only
 def test_qwen_uint8_tensor_is_rescaled_like_pil() -> None:
     processor = _make_qwen_media_processor("qwen2.5")
     pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
@@ -2969,6 +3023,31 @@ def test_qwen2_5_clip_is_keyed_by_the_metadata_of_its_slot() -> None:
     options = {"video_metadata": [slow] * 3, "videos_kwargs": dict(sampling)}
     first, second, third = keys(options, [4, 4, 4])
     assert first == second == third
+
+
+@pytest.mark.cpu_only
+def test_exaone_empty_media_generation_first() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+
+    llm = _make_prepared_llm()
+    llm.input_processor = _make_qwen_media_processor("exaone4_5")
+    llm.args.kv_cache_config = SimpleNamespace(enable_block_reuse=True)
+    llm.args.disable_mm_encoder = False
+    llm._is_encoder_decoder_model = MagicMock(return_value=False)
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        disagg_request_id=1,
+    )
+    prepared = llm.preprocess({"prompt": "hello", "multi_modal_data": {}}, None, params)
+    media = prepared.multimodal_params
+    assert media is not None
+    try:
+        media.to_tensor("multimodal_data")
+        assert media.multimodal_input is None
+        assert not media.multimodal_data["multimodal_embed_mask_cumsum"].any()
+    finally:
+        media.release_handles()
 
 
 @pytest.mark.cpu_only

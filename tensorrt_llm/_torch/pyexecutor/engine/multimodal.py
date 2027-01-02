@@ -303,6 +303,12 @@ def validate_mrope_positions(
     else:
         lowest, highest = torch.aminmax(positions)
         first, last = int(lowest), int(highest)
+        if (
+            request.is_generation_only_request
+            and delta is not None
+            and last + 1 != prompt_length + int(delta.item())
+        ):
+            raise ValueError("Inconsistent mRoPE positions and delta")
     if first < 0 or last >= table_size:
         raise ValueError(
             f"M-RoPE positions [{first}, {last}] of the prompt exceed the model's rotary table "

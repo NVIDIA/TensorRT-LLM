@@ -8,8 +8,10 @@ a generation worker resumes it by echoing that session back on its request.
 """
 
 import base64
+import json
 import secrets
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -18,10 +20,13 @@ from google.protobuf.json_format import MessageToDict
 
 from tensorrt_llm.disaggregated_params import (
     MIN_GLOBAL_ID,
+    MULTIMODAL_HANDOFF_FIELDS,
     SIGNED_HANDOFF_OPAQUE_MAGIC,
     DisaggregatedParams,
     DisaggScheduleStyle,
+    is_text_only_handoff,
 )
+from tensorrt_llm.inputs.multimodal import _MM_SPAN_FIELDS
 from tensorrt_llm.llmapi.engine_client.result import Logprob
 
 from .bindings import generation_pb2, kv_pb2
@@ -271,7 +276,43 @@ def disaggregated_params_from_request(
         session = request.kv.session
         attrs = _struct_to_dict(session.attributes_struct)
         _validate_kv_session(session, attrs, is_remote=is_remote)
-        params = DisaggregatedParams(request_type="generation_only")
+        handoff = {}
+        if attrs.get("trtllm_text_only") is True:
+            if "multimodal_input" in attrs or any(name in attrs for name in _MM_SPAN_FIELDS):
+                raise ValueError("A text-only kv.session cannot carry a multimodal identity")
+            if not request.media:
+                handoff.update(multimodal_positions=[], multimodal_lengths=[])
+        use_context = not request.media and request.WhichOneof("input") == "token_ids"
+        if use_context or "multimodal_input" in attrs:
+            from tensorrt_llm._torch.shared_tensor import _SharedTensorRebuildMethodRegistry
+
+            for name in (*MULTIMODAL_HANDOFF_FIELDS, *_MM_SPAN_FIELDS):
+                # Local media keep their own positions. Compare only the item identity.
+                if not use_context and name not in ("multimodal_input", "multimodal_prompt_length"):
+                    continue
+                if name not in attrs:
+                    continue
+                if not isinstance(attrs[name], str):
+                    raise ValueError(f"kv.session {name} must be a JSON string")
+                value = json.loads(attrs[name])
+                if name in _MM_SPAN_FIELDS:
+                    if not isinstance(value, list) or any(type(x) is not int for x in value):
+                        raise ValueError(f"kv.session {name} must contain an integer list")
+                    handoff[name] = value
+                    continue
+                if name == "multimodal_prompt_length":
+                    if type(value) is not int or value <= 0:
+                        raise ValueError("kv.session requires a positive multimodal prompt length")
+                    handoff[name] = value
+                    continue
+                if not isinstance(value, dict):
+                    raise ValueError(f"kv.session {name} must contain a JSON object")
+                if name != "multimodal_input" and (
+                    value.get("method_key") != _SharedTensorRebuildMethodRegistry.REBUILD_BYTES
+                ):
+                    raise ValueError("kv.session requires portable mRoPE handles")
+                handoff[name] = value
+        params = DisaggregatedParams(request_type="generation_only", **handoff)
         if session.session_id:
             try:
                 params.ctx_request_id = int(session.session_id)
@@ -403,6 +444,22 @@ def prefill_ready_response(
     attributes: dict[str, Any] = {}
     if decode_preparation is not None:
         attributes["trtllm_decode_preparation"] = decode_preparation
+    if is_text_only_handoff(disaggregated_params):
+        attributes["trtllm_text_only"] = True
+    elif (
+        getattr(disaggregated_params, "multimodal_positions", None)
+        and getattr(disaggregated_params, "multimodal_input", None) is None
+    ):
+        # Preserve spans for validation even when the context has no item hashes.
+        for name in _MM_SPAN_FIELDS:
+            attributes[name] = json.dumps(getattr(disaggregated_params, name))
+    # Struct stores numbers as doubles. JSON preserves int32 hash words and tensor shapes.
+    for name in MULTIMODAL_HANDOFF_FIELDS:
+        value = getattr(disaggregated_params, name, None)
+        if value is not None:
+            if name == "multimodal_input":
+                value = asdict(value)
+            attributes[name] = json.dumps(value, separators=(",", ":"), allow_nan=False)
     endpoint = disaggregated_params.ctx_info_endpoint
     if endpoint:
         # Carried verbatim as well as split: the generation worker connects a

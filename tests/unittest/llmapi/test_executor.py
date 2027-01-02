@@ -276,7 +276,7 @@ def test_context_result_preserves_multimodal_spans() -> None:
                                multimodal_run_positions=[1, 3, 5],
                                multimodal_run_lengths=[1, 1, 1])
     media = MultimodalParams(mm_input, {"special_token_offsets": [1]})
-    request = GenerationRequest(prompt_token_ids=ids,
+    request = GenerationRequest(prompt_token_ids=np.array(ids, dtype=np.int32),
                                 sampling_params=SamplingParams(max_tokens=1),
                                 multimodal_params=media)
     request.set_id(42)
@@ -314,6 +314,11 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert params.multimodal_lengths == [2, 1]
     assert params.multimodal_hashes is None
     assert params.multimodal_input_layout is None
+    assert params.multimodal_input == mm_input
+    assert params.multimodal_prompt_length == len(ids)
+    mm_input.multimodal_hashes[0][0] = 99
+    assert params.multimodal_input.multimodal_hashes[0][0] == 0
+    assert request._prompt_token_ids is None
     assert request.prompt_token_ids == ids
 
 
@@ -417,16 +422,83 @@ def _sparse_decode_inputs(
     return PreprocessedInputs(ids, MultimodalParams(local)), handoff
 
 
+@pytest.mark.parametrize("generation_first", [False, True])
+def test_decode_requires_context_identity_for_reuse(
+        generation_first: bool) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    from tensorrt_llm.conversation_params import ConversationParams
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.scheduling_params import SchedulingParams
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    reply = DisaggregatedParams(request_type="generation_only")
+    if generation_first:
+        reply.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
+    ids = [10, 101, 102, 20]
+    local = MultimodalInput([[9] * 8], [1], [2])
+    conversation = ConversationParams(conversation_id="session")
+    scheduling = SchedulingParams(subagent_affinity_id="agent")
+    different = MultimodalInput([[8] * 8], [1], [2])
+    prepared = PreprocessedInputs(ids, MultimodalParams(local))
+    unkeyed = MultimodalParams(multimodal_data={"image": {}})
+    salts = set()
+    for inputs, context, reuse in (
+        (ids, None, generation_first),
+        (PreprocessedInputs(ids), None, generation_first),
+        (prepared, None, generation_first),
+        (prepared, local, True),
+        (prepared, different, False),
+        (PreprocessedInputs(ids, unkeyed), None, False),
+    ):
+        reply.multimodal_input = context
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(inputs,
+                               disaggregated_params=reply,
+                               conversation_params=conversation,
+                               scheduling_params=scheduling,
+                               cache_salt="tenant")
+        submitted = llm._executor.generate_async.call_args.kwargs
+        affinity = submitted["scheduling_params"].subagent_affinity_id
+        if reuse:
+            assert submitted["cache_salt"] == "tenant"
+            assert submitted["conversation_params"] == conversation
+            assert affinity == "agent"
+        else:
+            assert submitted["conversation_params"] is None
+            assert affinity is None
+            salt = submitted["cache_salt"]
+            assert salt and salt != "tenant" and salt not in salts
+            salts.add(salt)
+
+
 def test_decode_keeps_prepared_image_identity() -> None:
     llm = _decode_llm()
     ids = [1, 7, 2, 7, 3, 7]
     keys = []
     for value in (9, 6):
         prepared, handoff = _sparse_decode_inputs(ids, value)
+        # Prepared inputs keep their own identity even if the context differs.
+        handoff.multimodal_input = MultimodalInput([[9] * 8, [8] * 8], [1, 5],
+                                                   [2, 1])
         tokens = _decode_keys(llm, prepared, handoff)
+        assert llm._executor.generate_async.call_args.kwargs["cache_salt"]
         assert tokens[1].digest == value.to_bytes(4, "big") * 8
         keys.append(tokens)
     assert keys[0] != keys[1]
+
+
+def test_decode_keeps_empty_spans_with_prepared_media() -> None:
+    llm = _decode_llm()
+    prepared, _ = _sparse_decode_inputs([1, 7, 2, 7, 3, 7])
+    reply = DisaggregatedParams(request_type="generation_only",
+                                multimodal_positions=[],
+                                multimodal_lengths=[])
+    _decode_keys(llm, prepared, reply)
+    submitted = llm._executor.generate_async.call_args.kwargs
+    assert submitted["disaggregated_params"] == reply
+    assert reply.multimodal_positions == reply.multimodal_lengths == []
 
 
 def test_decode_keeps_media_identity_with_empty_embeddings() -> None:
@@ -471,15 +543,18 @@ def test_decode_preserves_text_between_video_runs() -> None:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import MmItemContext
 
     llm = _decode_llm()
+    salts = set()
     for ids in ([1, 7, 2, 7, 3, 7], [1, 7, 4, 7, 3, 7]):
         local, handoff = _sparse_decode_inputs(ids)
         # The first span would cover text at index 2. IDs alone stay unkeyed.
         prepared = llm.preprocess(ids, disaggregated_params=handoff)
         assert _decode_keys(llm, prepared, handoff) == ids
+        salts.add(llm._executor.generate_async.call_args.kwargs["cache_salt"])
         # A prepared request with its own video runs keys only the media.
         tokens = _decode_keys(llm, local, handoff)
         assert isinstance(tokens[1], MmItemContext)
         assert tokens[2] == ids[2]
+    assert None not in salts and len(salts) == 2
 
 
 def _mrope_handoff(length: int) -> DisaggregatedParams:
@@ -487,6 +562,321 @@ def _mrope_handoff(length: int) -> DisaggregatedParams:
         request_type="generation_only",
         mrope_position_ids_handle={"tensor_size": [3, 1, length]},
         mrope_position_deltas_handle={"tensor_size": [1, 1]})
+
+
+def _context_handoff(mrope: bool) -> DisaggregatedParams:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    params = DisaggregatedParams(request_type="context_only",
+                                 first_gen_tokens=[17],
+                                 multimodal_positions=[1],
+                                 multimodal_lengths=[2])
+    if mrope:
+        ids = torch.tensor([0, 1, 1, 2]).expand(3, 1, 4)
+        delta = torch.tensor([[-1]], dtype=torch.int32)
+        params.mrope_position_ids_handle = SharedTensorContainer.from_tensor_bytes(
+            ids).dump_to_dict()
+        params.mrope_position_deltas_handle = SharedTensorContainer.from_tensor_bytes(
+            delta).dump_to_dict()
+    return params
+
+
+@pytest.mark.parametrize("resend", [False, True])
+def test_decode_restores_context_with_empty_media_or_prompt_embeds(
+        resend: bool) -> None:
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    llm.args.backend = "pytorch"
+    handoff = _context_handoff(True)
+    handoff.request_type = "generation_only"
+    handoff.multimodal_input = MultimodalInput([[1] * 8], [1], [2])
+    inputs: dict = {"prompt_token_ids": [10, 101, 102, 20]}
+    if resend:
+        inputs.update(prompt_embeds=torch.ones(1, 8),
+                      prompt_embeds_mask=[True, False, False, False])
+        snapshot = llm.preprocess(inputs).prompt_embeds
+        assert snapshot is not None
+        handoff.prompt_embeds = snapshot.identity_only()
+    else:
+        inputs["multi_modal_data"] = {"image": None}
+    prepared = llm.preprocess(inputs, disaggregated_params=handoff)
+    for prompt in (inputs, prepared):
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(prompt, disaggregated_params=handoff)
+        submitted = llm._executor.generate_async.call_args.kwargs
+        assert submitted["cache_salt"] is None
+        assert submitted["prompt_embeds"] is handoff.prompt_embeds
+        media = submitted["multimodal_params"]
+        assert media.multimodal_input == handoff.multimodal_input
+        assert media.multimodal_data["mrope_config"] == {
+            "mrope_position_ids": handoff.mrope_position_ids_handle,
+            "mrope_position_deltas": handoff.mrope_position_deltas_handle,
+        }
+
+
+def test_decode_keeps_expanded_ids_with_original_prompt() -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor(call_with_text_prompt=Mock(
+        return_value=([10, 101, 20], None)))
+    handoff = _context_handoff(True)
+    handoff.request_type = "generation_only"
+    handoff.multimodal_input = MultimodalInput([[1] * 8], [1], [2])
+    handoff.multimodal_prompt_length = 4
+    with patch.object(RequestOutput, "_from_generation_result"):
+        for media in (None, {}):
+            inputs: dict = {
+                "prompt": "Describe <image>.",
+                "prompt_token_ids": [10, 101, 102, 20],
+                "multi_modal_data": media,
+            }
+            llm.generate_async(inputs, disaggregated_params=handoff)
+    control, empty = llm._executor.generate_async.call_args_list
+    assert empty == control
+
+
+def test_decode_releases_restored_handles_on_rejection() -> None:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    llm = _decode_llm()
+    llm.args.backend = "pytorch"
+    prompt = llm.preprocess({"prompt_embeds": torch.ones(4, 8)})
+    handoff = _context_handoff(False)
+    handoff.request_type = "generation_only"
+    assert prompt.prompt_embeds is not None
+    handoff.prompt_embeds = prompt.prompt_embeds.identity_only()
+    ids = SharedTensorContainer.from_tensor(torch.zeros(3, 1, 4)).dump_to_dict()
+    delta = SharedTensorContainer.from_tensor(torch.zeros(1, 1)).dump_to_dict()
+    handoff.mrope_position_ids_handle = ids
+    handoff.mrope_position_deltas_handle = delta
+    llm._check_arguments.side_effect = ValueError("reject")
+    with patch.object(SharedTensorContainer,
+                      "release_dict",
+                      wraps=SharedTensorContainer.release_dict) as release:
+        with pytest.raises(ValueError, match="reject"):
+            llm.generate_async(prompt, disaggregated_params=handoff)
+    assert [call.args[0] for call in release.call_args_list] == [ids, delta]
+
+
+@pytest.mark.parametrize("reply_mrope", [False, True])
+def test_prepared_decode_mrope_handles(reply_mrope: bool) -> None:
+    llm = _decode_llm()
+    local = _context_handoff(True)
+    config = {
+        "mrope_position_ids": local.mrope_position_ids_handle,
+        "mrope_position_deltas": local.mrope_position_deltas_handle,
+    }
+    media = MultimodalParams(multimodal_data={"mrope_config": config})
+    prepared = PreprocessedInputs([10, 101, 102, 20], media)
+    handoff = _context_handoff(reply_mrope)
+    handoff.request_type = "generation_only"
+    expected = handoff if reply_mrope else local
+    ids = expected.mrope_position_ids_handle
+    deltas = expected.mrope_position_deltas_handle
+    _decode_keys(llm, prepared, handoff)
+    params = llm._executor.generate_async.call_args.kwargs[
+        "disaggregated_params"]
+    # The ZeroMQ worker checks handle identity, even for equal tensor values.
+    assert params.mrope_position_ids_handle is ids
+    assert params.mrope_position_deltas_handle is deltas
+
+
+@pytest.mark.parametrize("mrope,reuse", [(True, True), (False, False)])
+def test_openai_decode_handoff(mrope: bool, reuse: bool) -> None:
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.serve.openai_protocol import \
+        DisaggregatedParams as OpenAIParams
+    from tensorrt_llm.serve.openai_protocol import (to_disaggregated_params,
+                                                    to_llm_disaggregated_params)
+
+    llm = _decode_llm()
+    llm.args.kv_cache_config.enable_block_reuse = reuse
+    llm.input_processor = _KwargsHashFakeProcessor()
+    process = create_input_processor_with_hash(llm.input_processor)
+    keys = []
+    for value in (0, 1):
+        image = torch.full((3, 2, 2), value, dtype=torch.uint8)
+        inputs = {"prompt": "", "multi_modal_data": {"image": [image]}}
+        ids, extra = process(inputs, None)
+        context = _context_handoff(mrope)
+        context.multimodal_input = extra["multimodal_input"]
+        context.multimodal_prompt_length = len(ids)
+        wire = to_disaggregated_params(context).model_dump_json()
+        request = OpenAIParams.model_validate_json(wire)
+        request.request_type = "generation_only"
+        handoff = to_llm_disaggregated_params(request)
+        keys.append(_decode_keys(llm, {"prompt_token_ids": ids}, handoff))
+        submitted = llm._executor.generate_async.call_args.kwargs
+        assert submitted["cache_salt"] is None
+        assert handoff.multimodal_prompt_length == len(ids)
+        assert submitted[
+            "disaggregated_params"].multimodal_prompt_length is None
+        media = submitted["multimodal_params"]
+        assert media.multimodal_input == context.multimodal_input
+        assert handoff.mrope_position_ids_handle == context.mrope_position_ids_handle
+        assert handoff.mrope_position_deltas_handle == context.mrope_position_deltas_handle
+    assert keys[0] != keys[1]
+
+
+@pytest.mark.parametrize("mrope", [True, False])
+def test_decode_without_identity_uses_private_salt(mrope: bool) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    handoff = _context_handoff(mrope)
+    handoff.request_type = "generation_only"
+    salts = []
+    ids = [10, 101, 102, 20]
+    prepared = llm.preprocess(ids, disaggregated_params=handoff)
+    assert prepared.multimodal_params is None
+    for inputs in (ids, prepared):
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(inputs,
+                               disaggregated_params=handoff,
+                               cache_salt="tenant")
+        submitted = llm._executor.generate_async.call_args.kwargs
+        salts.append(submitted["cache_salt"])
+        if mrope:
+            media = submitted["multimodal_params"]
+            try:
+                media.to_tensor("multimodal_data")
+                assert media.item_metadata is None
+                assert media.multimodal_input is None
+                assert set(media.multimodal_data) == {"mrope_config"}
+                state = media.multimodal_data["mrope_config"]
+                positions = state["mrope_position_ids"].tolist()
+                assert positions == [[[0, 1, 1, 2]]] * 3
+                assert state["mrope_position_deltas"].item() == -1
+            finally:
+                media.release_handles()
+    assert all(salts) and len({"tenant", *salts}) == 3
+
+
+def test_decode_legacy_mrope_without_processor() -> None:
+    llm = _decode_llm()
+    handoff = _context_handoff(True)
+    handoff.request_type = "generation_only"
+    handoff.multimodal_positions = handoff.multimodal_lengths = None
+    _decode_keys(llm, {"prompt_token_ids": [10, 101, 102, 20]}, handoff)
+    assert llm._executor.generate_async.call_args.kwargs["cache_salt"]
+
+
+def test_context_text_with_literal_placeholder() -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    ids = [10, 101, 20]
+    request = GenerationRequest(prompt_token_ids=ids,
+                                sampling_params=SamplingParams(max_tokens=1))
+    original = DisaggregatedParams(request_type="context_only")
+    result = GenerationResult(request, disaggregated_params=original)
+    assert original.multimodal_positions is None
+    reply = result.disaggregated_params
+    assert reply is not None
+    assert reply.multimodal_positions == reply.multimodal_lengths == []
+    reply.request_type = "generation_only"
+    _decode_keys(llm, {"prompt_token_ids": ids}, reply)
+    submitted = llm._executor.generate_async.call_args.kwargs
+    assert submitted["cache_salt"] is None
+    assert submitted["disaggregated_params"].multimodal_positions is None
+    assert submitted["disaggregated_params"].multimodal_lengths is None
+
+
+@pytest.mark.parametrize("empty_media,with_mask", [(False, False),
+                                                   (True, False), (True, True)])
+def test_decode_consumes_text_marker_for_string(empty_media: bool,
+                                                with_mask: bool) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    inputs = {
+        "prompt": "text",
+        "multi_modal_data": {}
+    } if empty_media else "text"
+    # The hashing wrapper adds a zero mask to empty processor output.
+    extra = {"multimodal_data": {}} if with_mask else None
+    llm.input_processor = _KwargsHashFakeProcessor()
+    reply = DisaggregatedParams(request_type="generation_only",
+                                multimodal_positions=[],
+                                multimodal_lengths=[])
+    with (patch.object(llm.input_processor,
+                       "call_with_text_prompt",
+                       return_value=([10, 20], extra)),
+          patch.object(MultimodalParams, "to_handle"),
+          patch.object(RequestOutput, "_from_generation_result")):
+        llm.generate_async(inputs, disaggregated_params=reply)
+    submitted = llm._executor.generate_async.call_args.kwargs
+    if with_mask:
+        data = submitted["multimodal_params"].multimodal_data
+        assert data["multimodal_embed_mask_cumsum"].tolist() == [0, 0]
+    params = submitted["disaggregated_params"]
+    assert params.multimodal_positions is params.multimodal_lengths is None
+    assert submitted["cache_salt"] is None
+    assert reply.multimodal_positions == reply.multimodal_lengths == []
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_decode_rejects_overlapping_items(exact: bool) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    runs = ([0, 1, 2], [3, 3], [2, 2]) if exact else ()
+    identity = MultimodalInput.from_components([[1] * 8, [2] * 8], [3, 3],
+                                               [2, 2], None, *runs)
+    with pytest.raises(ValueError, match="prompt order|overlap"):
+        params = DisaggregatedParams(request_type="generation_only",
+                                     multimodal_input=identity)
+        llm.generate_async([10, 11, 12, 101, 102], disaggregated_params=params)
+    llm._executor.generate_async.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "digest", "count", "text", "bounds", "length", "no_ids", "no_delta",
+    "plain_length"
+])
+def test_decode_rejects_inconsistent_handoff(case: str) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    params = _context_handoff(case != "plain_length")
+    params.request_type = "generation_only"
+    identity = MultimodalInput([[1] * 8], [1], [2])
+    params.multimodal_input = identity
+    ids = [10, 101, 102, 20]
+    if case == "plain_length":
+        params.multimodal_prompt_length = len(ids) + 1
+    elif case == "digest":
+        identity.multimodal_hashes[0].pop()
+    elif case == "count":
+        identity.multimodal_hashes.append([2] * 8)
+    elif case == "text":
+        ids[2] = 11
+    elif case == "bounds":
+        params.multimodal_positions = identity.multimodal_positions = [3]
+    elif case == "no_ids":
+        params.mrope_position_ids_handle = None
+    elif case == "no_delta":
+        params.mrope_position_deltas_handle = None
+    else:
+        ids.append(30)
+    with pytest.raises(ValueError):
+        llm.generate_async(ids, disaggregated_params=params)
+    llm._executor.generate_async.assert_not_called()
 
 
 def test_decode_keys_attached_embeddings() -> None:
@@ -513,6 +903,7 @@ def test_decode_keys_attached_embeddings() -> None:
             }
         }
         tokens = _decode_keys(llm, inputs, handoff)
+        assert llm._executor.generate_async.call_args.kwargs["cache_salt"]
         assert isinstance(tokens[2], bytes) and len(tokens[2]) == 32
         keys.append(tokens[2])
     assert keys[0] != keys[1]

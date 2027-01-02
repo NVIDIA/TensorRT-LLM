@@ -73,6 +73,13 @@ def test_unprotected_request_does_not_require_internal_auth():
     request = _make_request()
 
     assert not request_requires_internal_disagg_auth(request)
+    payload = request.model_dump()["disaggregated_params"]
+    assert {
+        "multimodal_input",
+        "multimodal_prompt_length",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
+    }.isdisjoint(payload)
     assert build_internal_disagg_auth_headers(None, request) == {}
     validate_internal_disagg_request(None, request, {})
 
@@ -81,6 +88,10 @@ def test_protected_fields_come_from_protocol_metadata():
     assert set(get_internal_disagg_auth_fields()) == {
         "ctx_info_endpoint",
         "encoded_opaque_state",
+        "multimodal_input",
+        "multimodal_prompt_length",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
     }
 
 
@@ -172,6 +183,84 @@ def test_opaque_state_rejects_tampered_payload():
 
     with pytest.raises(ValueError, match="Invalid internal"):
         validate_internal_disagg_request("secret", request, headers)
+
+
+def test_text_only_handoff_is_signed() -> None:
+    request = _make_request()
+    params = request.disaggregated_params
+    assert params is not None
+    params.multimodal_positions = []
+    params.multimodal_lengths = []
+    assert request_requires_internal_disagg_auth(request)
+    headers = build_internal_disagg_auth_headers("secret", request)
+    validate_internal_disagg_request("secret", request, headers)
+
+    endpoint = "tcp://10.0.0.1:5000"
+    headers = build_internal_disagg_auth_headers(
+        "secret", _make_request(ctx_info_endpoint=endpoint)
+    )
+    params.ctx_info_endpoint = endpoint
+    with pytest.raises(ValueError, match="Invalid internal"):
+        validate_internal_disagg_request("secret", request, headers)
+
+
+def test_multimodal_handoff_is_signed() -> None:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+    request = _make_request()
+    ids = torch.tensor([0, 1, 1, 2]).expand(3, 1, 4)
+    delta = torch.tensor([[-1]], dtype=torch.int32)
+    request.disaggregated_params = DisaggregatedParams.model_validate(
+        {
+            "request_type": "generation_only",
+            "encoded_opaque_state": "AQ==",
+            "ctx_info_endpoint": "tcp://10.0.0.1:5000",
+            "multimodal_input": MultimodalInput([[1] * 8], [1], [2]),
+            "multimodal_prompt_length": 4,
+            "mrope_position_ids_handle": SharedTensorContainer.from_tensor_bytes(
+                ids
+            ).dump_to_dict(),
+            "mrope_position_deltas_handle": SharedTensorContainer.from_tensor_bytes(
+                delta
+            ).dump_to_dict(),
+        }
+    )
+    with pytest.warns(FutureWarning):
+        assert build_internal_disagg_auth_headers(None, request) == {}
+    headers = build_internal_disagg_auth_headers("secret", request)
+    wire = CompletionRequest.model_validate_json(request.model_dump_json(exclude_unset=True))
+    with pytest.warns(FutureWarning):
+        validate_internal_disagg_request(None, wire, {})
+    validate_internal_disagg_request("secret", wire, headers)
+    with pytest.raises(ValueError, match="Invalid internal"):
+        validate_internal_disagg_request("secret", wire, {})
+    params = wire.disaggregated_params
+    assert params is not None and params.multimodal_input is not None
+    for field in get_internal_disagg_auth_fields():
+        changed = wire.model_copy(deep=True)
+        assert changed.disaggregated_params is not None
+        assert getattr(changed.disaggregated_params, field) is not None
+        setattr(changed.disaggregated_params, field, None)
+        with pytest.raises(ValueError, match="Invalid internal"):
+            validate_internal_disagg_request("secret", changed, headers)
+    for handle in (params.mrope_position_ids_handle, params.mrope_position_deltas_handle):
+        assert handle is not None
+        original = handle.data
+        handle.data = "AAAAAA=="
+        with pytest.raises(ValueError, match="Invalid internal"):
+            validate_internal_disagg_request("secret", wire, headers)
+        handle.data = original
+    assert params.multimodal_prompt_length == 4
+    params.multimodal_prompt_length = 5
+    with pytest.raises(ValueError, match="Invalid internal"):
+        validate_internal_disagg_request("secret", wire, headers)
+    params.multimodal_prompt_length = 4
+    params.multimodal_input.multimodal_hashes[0][0] = 2
+    with pytest.raises(ValueError, match="Invalid internal"):
+        validate_internal_disagg_request("secret", wire, headers)
 
 
 def test_ctx_info_endpoint_rejects_tampered_payload():

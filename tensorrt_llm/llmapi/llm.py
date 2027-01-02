@@ -16,7 +16,9 @@
 import atexit
 import copy
 import json
+import math
 import os
+import secrets
 import socket
 import threading
 import time
@@ -51,7 +53,8 @@ from .._utils import nvtx_range_debug
 from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
-from ..disaggregated_params import DisaggregatedParams
+from ..disaggregated_params import (DisaggregatedParams, DisaggScheduleStyle,
+                                    is_text_only_handoff)
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
@@ -67,7 +70,10 @@ from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
-from ..inputs.multimodal import (MultimodalParams, _conflicting_mm_field,
+from ..inputs.multimodal import (_MM_SPAN_FIELDS, MultimodalInput,
+                                 MultimodalParams, _as_cpu_tensor,
+                                 _compute_mm_masks, _conflicting_mm_field,
+                                 _mm_token_layout,
                                  _validate_multimodal_run_order)
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
@@ -299,6 +305,159 @@ class PreprocessedInputs:
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
     prompt_embeds: Optional[PromptEmbeds] = None
+
+
+def _context_first_decode(params: DisaggregatedParams | None) -> bool:
+    return (params is not None and params.request_type == "generation_only"
+            and params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST)
+
+
+def _empty_media(media: object) -> bool:
+    return media is None or (isinstance(media, Mapping) and all(
+        items is None or isinstance(items, (list, tuple)) and not items
+        for items in media.values()))
+
+
+def _normalize_decode_inputs(
+    inputs: GenerationInputs | PreprocessedInputs,
+    params: DisaggregatedParams | None,
+) -> GenerationInputs | PreprocessedInputs:
+    """Keep expanded IDs on the token path when the caller sends no media."""
+    if (not _context_first_decode(params) or not isinstance(inputs, dict)
+            or inputs.get("prompt_token_ids") is None):
+        return inputs
+    for key in ("multi_modal_data", "multi_modal_embeddings"):
+        if key in inputs and _empty_media(inputs[key]):
+            inputs = dict(inputs)
+            del inputs[key]
+    return inputs
+
+
+def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
+    """Check the handle metadata. Admission checks the decoded positions."""
+    ids = params.mrope_position_ids_handle
+    delta = params.mrope_position_deltas_handle
+    if ids is None and delta is None:
+        return {}
+    from tensorrt_llm._torch.shared_tensor import \
+        _SharedTensorRebuildMethodRegistry
+
+    portable = 0
+    for handle, shape in ((ids, [3, 1, prompt_len]), (delta, [1, 1])):
+        if (not isinstance(handle, dict) or handle.get("tensor_size") != shape
+                or any(type(dim) is not int for dim in handle["tensor_size"])):
+            raise ValueError(
+                f"Expected mRoPE position IDs and deltas for {prompt_len} tokens"
+            )
+        method = handle.get("method_key")
+        if (params.multimodal_input is None and method
+                in (_SharedTensorRebuildMethodRegistry.REBUILD_CPU,
+                    _SharedTensorRebuildMethodRegistry.REBUILD_CUDA)):
+            # Only the worker can consume an older context worker's IPC lease.
+            continue
+        if (method != _SharedTensorRebuildMethodRegistry.REBUILD_BYTES
+                or handle.get("dtype") not in ("torch.int32", "torch.int64")):
+            raise ValueError("Expected portable integer mRoPE positions")
+        length = math.prod(shape) * (4
+                                     if handle["dtype"] == "torch.int32" else 8)
+        data = handle.get("data")
+        if not isinstance(data, str) or len(data) != (length + 2) // 3 * 4:
+            raise ValueError("Invalid mRoPE payload length")
+        portable += 1
+    if portable and (portable != 2 or not prompt_len):
+        raise ValueError("Expected two portable mRoPE tensors")
+    return {
+        "mrope_config": {
+            "mrope_position_ids": copy.deepcopy(ids),
+            "mrope_position_deltas": copy.deepcopy(delta),
+        }
+    }
+
+
+def _matches_context(local: MultimodalInput | None, params: DisaggregatedParams,
+                     prompt_len: int) -> bool:
+    """Check local media against a required or supplied context identity."""
+    context = params.multimodal_input
+    return (local is not None and context is not None
+            and bool(context.multimodal_hashes)
+            and local.multimodal_hashes == context.multimodal_hashes
+            and _conflicting_mm_field(local, context) is None
+            and _conflicting_mm_field(context, params,
+                                      (*_MM_SPAN_FIELDS, "multimodal_hashes"))
+            is None and params.multimodal_prompt_length in (None, prompt_len))
+
+
+def _context_identity(
+        processor: InputProcessor | None, tokens: list[int],
+        params: DisaggregatedParams) -> tuple[MultimodalInput | None, bool]:
+    """Return the checked item identity and whether to isolate the request."""
+    identity = params.multimodal_input
+    length = params.multimodal_prompt_length
+    if length is not None and (type(length) is not int
+                               or length != len(tokens)):
+        raise ValueError("Multimodal context prompt length mismatch")
+    if identity is not None:
+        # Recheck caller-owned lists and give the executor a separate snapshot.
+        identity = replace(copy.deepcopy(identity))
+        if (_conflicting_mm_field(identity, params, _MM_SPAN_FIELDS) or
+            (params.multimodal_hashes is not None
+             and identity.multimodal_hashes != params.multimodal_hashes)):
+            raise ValueError("Inconsistent multimodal context identity")
+        if any(
+                len(digest) != 8 or any(
+                    type(word) is not int or not -(2**31) <= word < 2**31
+                    for word in digest)
+                for digest in identity.multimodal_hashes):
+            raise ValueError("Expected eight int32 words per multimodal digest")
+        layout = _mm_token_layout(identity)
+        _validate_multimodal_run_order(layout.multimodal_positions,
+                                       layout.multimodal_item_run_cu_offsets,
+                                       layout.multimodal_run_positions,
+                                       layout.multimodal_run_lengths,
+                                       len(tokens))
+    elif params.multimodal_positions:
+        # Older replies have item spans but no complete identity.
+        if (params.multimodal_hashes is not None and len(
+                params.multimodal_hashes) != len(params.multimodal_positions)):
+            raise ValueError("Multimodal hash count does not match item spans")
+        _validate_multimodal_run_order(None, None, params.multimodal_positions,
+                                       params.multimodal_lengths, len(tokens))
+        return None, True
+
+    # A legacy sender can supply hashes or positions without any spans.
+    legacy = bool(params.multimodal_hashes or params.mrope_position_ids_handle)
+    if (identity is None and not legacy
+            and params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST):
+        # Without a context reply, placeholder IDs can be literal text.
+        return None, False
+    if not isinstance(processor, BaseMultimodalInputProcessor):
+        if identity is not None:
+            raise ValueError(
+                "Cannot verify multimodal slots without a processor")
+        return None, legacy
+    mm_ids = processor.get_mm_token_ids()
+    vocab = processor.get_vocab_size() if mm_ids is None else None
+    if mm_ids is None and vocab is None:
+        if identity is not None:
+            raise ValueError("Cannot identify multimodal slots in this prompt")
+        return None, legacy
+    mask, slots, _ = _compute_mm_masks(_as_cpu_tensor(tokens), vocab, mm_ids,
+                                       processor.get_mm_special_token_ids())
+    if identity is None:
+        return None, bool(slots.any())
+
+    covered = torch.zeros_like(mask)
+    vision_start = getattr(processor.config, "vision_start_token_id", None)
+    for start, end in multimodal_run_spans(identity):
+        # Prefill without an encoder layout can include the opening vision token.
+        if (vision_start is not None and start + 1 < end
+                and tokens[start] == vision_start and slots[start + 1]):
+            mask[start] = True
+        covered[start:end] = True
+    if (slots & ~covered).any() or (covered & ~mask).any():
+        raise ValueError(
+            "Multimodal runs do not match the prompt's media slots")
+    return identity, False
 
 
 def _read_config_eos_token_id(
@@ -1119,6 +1278,7 @@ class BaseLLM:
             the multimodal exports carried by ``disaggregated_params`` (or
             ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
+        restored_mrope = False
         multimodal_params = (inputs.multimodal_params if isinstance(
             inputs, PreprocessedInputs) else None)
         try:
@@ -1144,6 +1304,7 @@ class BaseLLM:
                     sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
+            inputs = _normalize_decode_inputs(inputs, disaggregated_params)
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
@@ -1201,8 +1362,7 @@ class BaseLLM:
                                                      multimodal_params,
                                                      disaggregated_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
-                # The context result carries the identity; resent rows must match
-                # it, and the worker gets only the identity.
+                # The worker needs only the matching context identity.
                 identity = disaggregated_params.prompt_embeds
                 if (prompt_embeds is not None
                         and prompt_embeds.digest != identity.digest):
@@ -1217,7 +1377,76 @@ class BaseLLM:
                     "prompt_embeds of a generation-only request must match "
                     "the context request's.")
 
-            if (disaggregated_params is not None
+            if is_gen_only and disaggregated_params is not None:
+                params = disaggregated_params
+                local = multimodal_params.multimodal_input if multimodal_params else None
+                data = (multimodal_params.multimodal_data
+                        or {}) if multimodal_params else {}
+                # An empty media map can still add a mask and block flag.
+                has_media = (local is not None or bool(
+                    data.keys() - {
+                        "multimodal_embed_mask_cumsum",
+                        "mm_bidirectional_blocks", "mrope_config"
+                    }) or isinstance(inputs, dict)
+                             and any(not _empty_media(inputs.get(key))
+                                     for key in ("multi_modal_data",
+                                                 "multi_modal_embeddings")))
+                if has_media:
+                    if (_context_first_decode(params)
+                            or params.multimodal_input is not None):
+                        private = not _matches_context(local, params,
+                                                       len(prompt_token_ids))
+                    else:
+                        private = local is None
+                elif (is_text_only_handoff(params)
+                      and params.mrope_position_ids_handle is None
+                      and params.mrope_position_deltas_handle is None):
+                    private = False
+                    if _context_first_decode(
+                            params) and "mrope_config" not in data:
+                        disaggregated_params = replace(
+                            params,
+                            multimodal_positions=None,
+                            multimodal_lengths=None)
+                else:
+                    identity, private = _context_identity(
+                        getattr(self, "input_processor", None),
+                        prompt_token_ids, params)
+                    # An HTTP frontend can preprocess the expanded IDs before submission.
+                    if (_context_first_decode(params)
+                            and multimodal_params is None and prompt is None
+                            and encoder_input_token_ids is None
+                            and (prompt_embeds is None
+                                 or params.prompt_embeds is not None)):
+                        data = _context_mrope(params, len(prompt_token_ids))
+                        restored_mrope = bool(data)
+                        if data or identity is not None:
+                            multimodal_params = MultimodalParams(
+                                multimodal_input=identity, multimodal_data=data)
+                    elif identity is not None:
+                        private = True
+                if private:
+                    # A later turn can never reuse this request's private KV.
+                    cache_salt = secrets.token_hex(16)
+                    conversation_params = None
+                    if scheduling_params is not None and scheduling_params.subagent_affinity_id:
+                        scheduling_params = replace(scheduling_params,
+                                                    subagent_affinity_id=None)
+                # Postprocessing workers relay these params with each output chunk.
+                if (restored_mrope
+                        or disaggregated_params.multimodal_input is not None
+                        or disaggregated_params.multimodal_prompt_length
+                        is not None):
+                    disaggregated_params = replace(
+                        disaggregated_params,
+                        multimodal_input=None,
+                        multimodal_prompt_length=None)
+                    # The worker checks handle identity for local multimodal inputs.
+                    if restored_mrope:
+                        disaggregated_params.mrope_position_ids_handle = None
+                        disaggregated_params.mrope_position_deltas_handle = None
+
+            if (disaggregated_params is not None and not restored_mrope
                     and disaggregated_params.mrope_position_ids_handle is None
                     and disaggregated_params.mrope_position_deltas_handle
                     is None and multimodal_params is not None
@@ -1270,7 +1499,7 @@ class BaseLLM:
                 _postproc_params.postproc_args.num_prompt_tokens = len(
                     prompt_token_ids)
         except BaseException:
-            if (isinstance(inputs, PreprocessedInputs)
+            if (not restored_mrope and isinstance(inputs, PreprocessedInputs)
                     and inputs.prompt_embeds is not None):
                 multimodal_params = inputs.multimodal_params
             _release_unsubmitted_exports(multimodal_params,
@@ -1548,8 +1777,10 @@ class BaseLLM:
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
             multimodal_data = {}
-            # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.
-            if disaggregated_params is not None and disaggregated_params.mrope_position_ids_handle is not None:
+            # Restore the context reply at submission, also for preprocessed IDs.
+            if (disaggregated_params is not None
+                    and not _context_first_decode(disaggregated_params) and
+                    disaggregated_params.mrope_position_ids_handle is not None):
                 # ModelEngine assumes both are present when using mrope.
                 if disaggregated_params.mrope_position_deltas_handle is None:
                     if not is_gen_only:
@@ -1725,7 +1956,13 @@ class BaseLLM:
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> PreprocessedInputs:
-        """Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.
+        """Preprocess raw prompts into token IDs, multimodal parameters and prompt embeddings.
+
+        For generation-only requests, pass the same ``disaggregated_params`` to
+        this method and :meth:`generate_async`, as ``trtllm-serve`` and OpenEngine do.
+        Without these parameters, generation treats state prepared from an
+        empty media map as local input. This state can contain text positions
+        even when prefill used image positions.
 
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs): The prompt text, token ids or prompt embeddings; it must be single prompt.
@@ -1749,6 +1986,7 @@ class BaseLLM:
                     and not _has_mm_handoff(disaggregated_params)):
                 # Only generate_async accepts prepared text prompts.
                 prompt_inputs(inputs)
+            inputs = _normalize_decode_inputs(inputs, disaggregated_params)
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):

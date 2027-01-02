@@ -885,6 +885,7 @@ def test_context_first_paired_pd_e2e_and_max_tokens_1_context_done(
 
         p_dp = ctx_res.outputs[0].disaggregated_params
         assert p_dp is not None
+        assert p_dp.multimodal_positions == p_dp.multimodal_lengths == []
         assert p_dp.disagg_request_id == did and p_dp.ctx_dp_rank == 0
         assert p_dp.first_gen_tokens == [21] and p_dp.draft_tokens == [22, 23]
         assert p_dp.opaque_state is not None

@@ -291,6 +291,9 @@ def test_prepared_long_video_decode_gets_the_aggregated_cap():
     aggregated = admit(mrope_config, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION)
     # Decoding starts at 5 + 96 and stops at the last table position, 127.
     assert prepared == aggregated == 128 + 1 - (5 + 96)
+    mrope_config["mrope_position_deltas"] = torch.tensor([[95]])
+    with pytest.raises(ValueError, match="Inconsistent mRoPE"):
+        admit(mrope_config, LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY)
 
 
 @pytest.mark.parametrize("last", [127, 126])
