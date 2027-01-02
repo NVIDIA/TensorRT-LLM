@@ -48,6 +48,10 @@ classify_error = _ERROR_CLASSIFICATION.classify_error
         "Unrecoverable error in the engine",
         "ncclCommAbort returned during communicator teardown",
         "NCCL communicator was aborted during PP send",
+        (
+            "ncclCommWindowRegister failed: unhandled cuda error. "
+            "NCCL communicator abort required; cannot fall back to allreduce."
+        ),
         "NVSHMEM peer unreachable for EP rank 12",
         "MPI rank terminated with signal 9",
         "MPI worker exited unexpectedly",

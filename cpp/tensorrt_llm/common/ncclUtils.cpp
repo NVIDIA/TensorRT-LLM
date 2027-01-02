@@ -1397,15 +1397,15 @@ NCCLWindowBuffer NCCLWindowAllocator::allocateAndRegisterBuffer(
         return NCCLWindowBuffer{}; // ncclGuard frees ncclPtr
     }
 
-    // Register with NCCL as a window. This is collective, so all ranks must reach it.
-    // Failure here is non-fatal: warn and fall back to regular allreduce.
-    // ncclGuard frees ncclPtr on return.
+    // Registration errors can invalidate the communicator or leave peers inside registration.
+    // Propagate the error to the worker failure handler instead of continuing with another collective.
     ncclWindow_t window = nullptr;
     ncclResult_t const regResult = ncclCommWindowRegister(comm, ncclPtr, size, &window, NCCL_WIN_COLL_SYMMETRIC);
-    TLLM_NCCL_CHECK_WARN(regResult);
     if (regResult != ncclSuccess)
     {
-        return NCCLWindowBuffer{};
+        TLLM_THROW(
+            "ncclCommWindowRegister failed: %s. NCCL communicator abort required; cannot fall back to allreduce.",
+            ncclGetErrorString(regResult));
     }
 
     // Success. Transfer ownership to the returned buffer.

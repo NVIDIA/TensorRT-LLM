@@ -48,6 +48,7 @@ from tensorrt_llm._torch.nccl_window_graph import (
     nccl_window_graph_capture, release_nccl_window_graph_owner)
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     nccl_window_tensor_scope
+from tensorrt_llm._torch.pyexecutor.error_classification import classify_error
 from tensorrt_llm._utils import (confidential_compute_enabled, local_mpi_size,
                                  mpi_disabled, nvtx_range)
 from tensorrt_llm.bindings.internal.runtime import (delay_kernel,
@@ -2053,6 +2054,8 @@ class AutoTuner:
                     torch.cuda.current_stream().synchronize()
                     ran += 1
                 except Exception as e:  # noqa: BLE001 - profiling reports failures
+                    if classify_error(str(e)) == "immediate_fatal":
+                        raise
                     busy += jit_share.is_busy(e)
                 finally:
                     sweep.done(k)
@@ -2184,6 +2187,8 @@ class AutoTuner:
                     runner(tensors, tactic=tactic, **kwargs)
                 self._primed_cached_tactics.add(key)
             except Exception as e:
+                if classify_error(str(e)) == "immediate_fatal":
+                    raise
                 try:
                     torch.cuda.synchronize()
                 except RuntimeError:
@@ -2418,6 +2423,8 @@ class AutoTuner:
                 # timing.
                 min_time = 0.0
             except Exception as e:
+                if classify_error(str(e)) == "immediate_fatal":
+                    raise
                 if jit_share.is_busy(e):
                     raise  # Not a failure: the caller runs this profile later.
                 shapes = self._get_input_sizes(input_tensors)
@@ -2489,6 +2496,8 @@ class AutoTuner:
                     except _CollectiveReplayError:
                         raise
                     except Exception as e:
+                        if classify_error(str(e)) == "immediate_fatal":
+                            raise
                         # Synchronize to clear any pending CUDA errors left by the
                         # failed tactic.  Without this, the stale error propagates
                         # to subsequent CUDA/cuBLAS calls in the forward pass
@@ -2654,6 +2663,8 @@ class AutoTuner:
                             runner(tensors, tactic=tactic, **kwargs)
                     stream.synchronize()
             except Exception as exc:  # noqa: BLE001 - the profiling loop reports it
+                if classify_error(str(exc)) == "immediate_fatal":
+                    raise
                 with failure_lock:
                     failure_count += 1
                     is_first_failure = failure_count == 1
