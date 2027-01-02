@@ -105,6 +105,7 @@ class Cohere2Attention(Attention):
             pos_embd_params = PositionalEmbeddingParams(
                 type=PositionEmbeddingType.rope_gptj,
                 rope=rope_params,
+                is_neox=False,
             )
             self.attention_window_size = config.sliding_window
         else:
@@ -139,6 +140,10 @@ class Cohere2Attention(Attention):
                 (FlashInferAttentionMetadata, TrtllmAttentionMetadata, TrtllmCoreMetadata),
             ), "Only FlashInfer and TRTLLM backends support custom attention masks."
             assert attention_mask == CustomAttentionMask.CUSTOM
+        # NoPE layers, and all layers of a backend that fuses RoPE, have no
+        # rotary_emb for Attention.apply_rope to call.
+        if self.rotary_emb is None:
+            position_ids = None
         return super().forward(
             position_ids=position_ids,
             hidden_states=hidden_states,
@@ -183,7 +188,7 @@ class Cohere2DecoderLayer(DecoderLayer):
         hidden_states = self.input_layernorm(hidden_states)
 
         hidden_states_attention = self.self_attn(
-            position_ids=None,
+            position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
             **kwargs,
