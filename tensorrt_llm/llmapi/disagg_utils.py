@@ -228,7 +228,7 @@ class DisaggClusterConfig:
 
 
 # The output-length predictors (serve/output_length_predictor.py implements them).
-OutputLengthPredictorName = Literal["ridge", "ridge_gbm"]
+OutputLengthPredictorName = Literal["ridge", "ridge_gbm", "previous_turn"]
 
 
 class OutputLengthPredictionConfig(StrictBaseModel):
@@ -251,7 +251,8 @@ class OutputLengthPredictionConfig(StrictBaseModel):
             "refit every 120 s. 'ridge_gbm': also a gradient-boosted tree "
             "ensemble refit every 300 s in a separate process, which needs "
             "numpy and scikit-learn in the server's Python environment "
-            "(checked at startup)."))
+            "(checked at startup). 'previous_turn': the length of the "
+            "conversation's previous reply; nothing is fitted."))
 
 
 @dataclass
