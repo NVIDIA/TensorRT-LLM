@@ -17,7 +17,6 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv imp
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_prefill import (
     ergo_paged_prefill,
-    prepare_plane_table,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_verify import (
     ergo_paged_verify,
@@ -316,7 +315,7 @@ def _prefill(cell: Cell, rng: torch.Generator) -> None:
     table = table.gather(1, torch.minimum(cols, last[:, None]))
     capacity = count + 3
     kv = torch.randn(2, capacity, h, 32, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
-    table = prepare_plane_table(table, capacity, enable_pdl=get_env_enable_pdl())
+    table = torch.stack((table, table + capacity), dim=1)
     if qs == (1,):
         _probe(q, kv[0, 0], kv[1, 0])
     _check_attention(

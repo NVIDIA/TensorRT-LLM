@@ -680,13 +680,12 @@ private:
     }
 
 public:
-    // A nonzero Q stride requests the cubin TMA path. Decline before launching an NVRTC kernel.
-    bool run(RunnerParams const& params, int32_t qTokenStrideElements = 0)
+    void run(RunnerParams const& params)
     {
         if (params.mMaxSeqLenQ == 0 || params.mBatchSize == 0
             || (!isContextKernel(params.mKernelType) && params.mMaxSeqLenKv == 0))
         {
-            return true;
+            return;
         }
 
         bool const hasVariableWindowStarts = params.variableWindowTokenStartsPtr != nullptr;
@@ -758,10 +757,6 @@ public:
 
         if (usesNvrtc(params, options))
         {
-            if (qTokenStrideElements != 0)
-            {
-                return false;
-            }
             // nvrtc path - uses mFmhaInterface member for kernel caching
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
@@ -834,8 +829,7 @@ public:
                 fmhaData.mOutputBuffers.softmaxStatsD, fmhaData.mOutputBuffers.oDebugPtrD,
                 fmhaData.mScales.softmaxScale, fmhaData.mMetaData.inflateMax, fmhaData.mMetaData.skipCorrThreshold,
                 fmhaData.mScales.kvSfScale, fmhaData.mScales.oSfScale, fmhaData.mMetaData.startTokenIdxSfO,
-                options.mUseBlockSparseAttention, options.mUsesSharedPagedKvIdx, vTokenStrideElements,
-                qTokenStrideElements);
+                options.mUseBlockSparseAttention, options.mUsesSharedPagedKvIdx, vTokenStrideElements);
 
             launchFmhaKernel(kernelParams, kernelMeta, func, grid, options, params.stream);
             // Run the separate reduction kernel if needed.
@@ -843,7 +837,6 @@ public:
                 = fmha::getSoftmaxPScale(fmha::getDtypeBmm2(options), kernelParams.mSkipCorrThreshold);
             runFmhaReduction(kernelMeta, kernelParams, softmaxPScale, params.mMultiProcessorCount, params.stream);
         }
-        return true;
     }
 
 private:

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from itertools import accumulate
 
 import torch
 import triton
@@ -15,24 +14,18 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import prefer_pinned
 
+from ...context_plan import Call, Piece
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE
-from .ergo_paged_prefill import ergo_paged_prefill, prepare_plane_table
+from .ergo_paged_prefill import ergo_paged_prefill
 from .mixed_kv_append import ContextRows
-
-
-@dataclass(frozen=True)
-class _Piece:
-    row: int
-    count: int
-    kv: int
-    first_page: int
 
 
 @dataclass(frozen=True)
 class ScratchGroup:
     # Each gather descriptor is (request index, page count, first scratch page).
     gather: tuple[tuple[int, int, int], ...]
-    calls: tuple[tuple[_Piece, ...], ...]
+    calls: tuple[Call, ...]
+    scratch_pages: int
 
 
 def plan_groups(
@@ -82,15 +75,15 @@ def plan_groups(
                 row = c.start + start
                 tiles = triton.cdiv(n, tile)
                 if call and (
-                    tiles != triton.cdiv(call[0].count, tile)
-                    or row != call[-1].row + call[-1].count
+                    tiles != triton.cdiv(call[0].rows, tile)
+                    or row != call[-1].step_row + call[-1].rows
                     or (len(call) + 1) * tiles * heads > sms
                 ):
-                    calls.append(tuple(call))
+                    calls.append(Call(tuple(call)))
                     call = []
-                call.append(_Piece(row, n, c.kv_length - c.count + start + n, first))
-        calls.append(tuple(call))
-        result.append(ScratchGroup(tuple(group), tuple(calls)))
+                call.append(Piece(i, row, n, c.kv_length - c.count + start + n, first))
+        calls.append(Call(tuple(call)))
+        result.append(ScratchGroup(tuple(group), tuple(calls), capacity))
     return tuple(result)
 
 
@@ -273,53 +266,56 @@ class PreparedScratchGroup:
     calls: tuple[_ContextCall, ...]
 
     @classmethod
-    def prepare(
-        cls, group: ScratchGroup, device: torch.device, *, capacity: int, enable_pdl: bool
-    ) -> PreparedScratchGroup:
+    def prepare(cls, group: ScratchGroup, device: torch.device) -> PreparedScratchGroup:
         # All host descriptors of this group use one upload. The gathered pages are layer-local.
         ints = [i for entry in group.gather for i in entry]
         outlines = []
         for call in group.calls:
-            qs = [p.count for p in call]
-            kv = [p.kv for p in call]
-            outlines.append((len(ints), len(call), max(qs), max(kv)))
+            kv = [p.visible_keys for p in call.pieces]
+            outlines.append((len(ints), max(p.rows for p in call.pieces), max(kv)))
             ints.extend(kv)
-            ints.extend(accumulate(qs, initial=0))
-            ints.extend(accumulate(kv, initial=0))
-            ints.extend(p.first_page for p in call)
-            ints.extend(p.first_page + triton.cdiv(p.kv, PAGE) - 1 for p in call)
+            ints.extend(call.query_offsets)
+            ints.extend(call.kv_offsets)
         if max(ints) >= 2**31:
             raise ValueError("Context call exceeds the int32 length or scratch index range")
-        packed = torch.tensor(
-            ints,
+        packed = torch.empty(
+            len(ints) + sum(call.table_words for call in group.calls),
             dtype=torch.int32,
             device="cpu",
             pin_memory=device.type == "cuda" and prefer_pinned(),
         )
+        packed[: len(ints)].numpy()[:] = ints
+        max_pages = max(g[1] for g in group.gather)
+        ordinals = torch.arange(max_pages, dtype=torch.int32, device="cpu")
+        start = len(ints)
+        tables = []
+        for call in group.calls:
+            end = start + call.table_words
+            call.pack_table(packed[start:end], ordinals, group.scratch_pages)
+            tables.append(slice(start, end))
+            start = end
         if device.type == "cuda":
             from .step_copy import copy_scratch_descriptors
 
             packed = copy_scratch_descriptors(packed, device)
         calls = []
-        for call, (pos, n, mq, mkv) in zip(group.calls, outlines):
-            seq, cu_q, cu_kv, first, last = packed[pos : pos + 5 * n + 2].split(
-                (n, n + 1, n + 1, n, n)
-            )
-            # A masked lane of the final 128-token tile can still load a page.
-            # Repeat each request's last visible page in every padding column.
-            cols = torch.arange(4 * triton.cdiv(mkv, 4 * PAGE), device=device, dtype=torch.int32)
-            ids = torch.minimum(first[:, None] + cols[None, :], last[:, None])
-            table = prepare_plane_table(ids, capacity, enable_pdl=enable_pdl)
+        for call, (pos, mq, mkv), table in zip(group.calls, outlines, tables, strict=True):
+            n = len(call.pieces)
+            seq, cu_q, cu_kv = packed[pos : pos + 3 * n + 2].split((n, n + 1, n + 1))
+            first, last = call.pieces[0], call.pieces[-1]
             calls.append(
                 _ContextCall(
-                    call[0].row, call[-1].row + call[-1].count, mq, mkv, seq, cu_q, cu_kv, table
+                    first.step_row,
+                    last.step_row + last.rows,
+                    mq,
+                    mkv,
+                    seq,
+                    cu_q,
+                    cu_kv,
+                    packed[table].view(n, 2, -1),
                 )
             )
-        return cls(
-            packed[: 3 * len(group.gather)].view(-1, 3),
-            max(g[1] for g in group.gather),
-            tuple(calls),
-        )
+        return cls(packed[: 3 * len(group.gather)].view(-1, 3), max_pages, tuple(calls))
 
 
 @dataclass(frozen=True)

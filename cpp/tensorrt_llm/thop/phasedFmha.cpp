@@ -941,19 +941,9 @@ void TrtllmGenFmha<AttentionVariant>::runContext(AttentionVariant const& op, Fmh
             auto params = preparedContextParams(p, stream);
             auto const& query = p.getQueryInput();
             auto const aligned = reinterpret_cast<std::uintptr_t>(query.data_ptr()) % 16 == 0;
-            auto const direct = aligned && !query.is_alias_of(*p.output);
-            if (direct && query.is_contiguous())
+            if (aligned && query.is_contiguous() && !query.is_alias_of(*p.output))
             {
                 mContextRunner->run(params);
-                return;
-            }
-            // Ergo slices the contiguous Q heads from each packed BF16 QKV row.
-            // Only the selected cubin can consume that row stride through its Q tensor map.
-            auto const stride = query.stride(0);
-            if (direct && query.scalar_type() == torch::kBFloat16 && query.size(2) == 128 && query.stride(2) == 1
-                && query.stride(1) == query.size(2) && stride >= query.size(1) * query.size(2) && stride <= INT_MAX
-                && stride % 8 == 0 && mContextRunner->tryRunWithQueryStride(params, static_cast<int32_t>(stride)))
-            {
                 return;
             }
             auto const packed = query.clone(at::MemoryFormat::Contiguous);

@@ -117,9 +117,7 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
         rows.append(ContextRows(start, n, length))
         start += n
     (group,) = scratch.plan_groups(tuple(rows), frozenset(), 4, 152, kv_heads=heads)
-    (call,) = scratch.PreparedScratchGroup.prepare(
-        group, device, capacity=4, enable_pdl=False
-    ).calls
+    (call,) = scratch.PreparedScratchGroup.prepare(group, device).calls
     buffers = scratch.ScratchContextReader.prepare(device, 4, kv_heads=heads)
     rng = torch.Generator().manual_seed(789)
     for dst in buffers.kv.unbind():

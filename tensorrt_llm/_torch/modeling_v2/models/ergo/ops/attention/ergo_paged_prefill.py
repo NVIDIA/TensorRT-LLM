@@ -7,16 +7,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
     trtllm_gen_paged_context,
 )
-from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-
-
-def prepare_plane_table(ids: torch.Tensor, capacity: int, *, enable_pdl: bool) -> torch.Tensor:
-    """Build both planes once per step. V starts after the entire allocated K plane."""
-    table = torch.stack((ids, ids + capacity), dim=1)
-    if table.is_cuda:
-        pdl_wait_barrier(table, enable_pdl=enable_pdl)
-    return table
 
 
 class ErgoPagedPrefill(OpWrapper):

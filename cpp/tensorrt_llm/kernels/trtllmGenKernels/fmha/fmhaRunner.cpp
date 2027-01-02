@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2027, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -64,13 +64,6 @@ TllmGenFmhaRunner::TllmGenFmhaRunner(Data_type dtypeQ, Data_type dtypeK, Data_ty
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-
-bool TllmGenFmhaRunner::tryRunWithQueryStride(TllmGenFmhaRunnerParams const& params, int32_t strideElements)
-{
-    TLLM_CHECK(mKernel != nullptr && strideElements > 0);
-    TLLM_CHECK(params.mKernelType == FmhaKernelType::Context && params.mQkvLayout == QkvLayout::PagedKv);
-    return mKernel->run(params, strideElements);
-}
 
 void TllmGenFmhaRunner::run(TllmGenFmhaRunnerParams const& runnerParams)
 {
