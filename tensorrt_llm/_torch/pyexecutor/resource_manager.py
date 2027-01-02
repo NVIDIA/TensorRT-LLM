@@ -2901,11 +2901,7 @@ class KVCacheManager(BaseResourceManager):
                         non_blocking=True)
             return
 
-        self.impl.copy_batch_block_offsets(self.host_kv_cache_block_offsets,
-                                           request_ids[:num_context], 1, 0)
-        self.impl.copy_batch_block_offsets(self.host_kv_cache_block_offsets,
-                                           request_ids[num_context:],
-                                           beam_width, num_context)
+        self._fill_host_block_offsets(request_ids, beam_width, num_context)
 
         # The H2D copies below are asynchronous, so their source is read at copy
         # execution time, not enqueue time. With the overlap scheduler the CPU
@@ -2925,6 +2921,15 @@ class KVCacheManager(BaseResourceManager):
         for pool_idx in range(self.num_pools):
             dst_tensor[pool_idx, :num_seqs, :, :width].copy_(
                 host_block_offsets[pool_idx], non_blocking=True)
+
+    def _fill_host_block_offsets(self, request_ids: List[int], beam_width: int,
+                                 num_context: int) -> None:
+        """Copy the current physical page mappings into the persistent host table."""
+        self.impl.copy_batch_block_offsets(self.host_kv_cache_block_offsets,
+                                           request_ids[:num_context], 1, 0)
+        self.impl.copy_batch_block_offsets(self.host_kv_cache_block_offsets,
+                                           request_ids[num_context:],
+                                           beam_width, num_context)
 
     def _stage_block_offsets_for_copy(
             self,

@@ -308,6 +308,13 @@ llm = LLM(
 )
 ```
 
+Set `TRTLLM_FLOODGATE=1` before model construction to enable Floodgate for generic DSA generation. The default is off.
+Floodgate supports SM100 and SM103, uniform query groups, uncompressed FP8 indexer keys, and FP8 MLA caches with 32 or 64 tokens per page.
+It maps short prefixes directly. For longer prefixes it estimates a threshold from sampled scores.
+The number and set of retained keys can differ from exact Top-K, especially for ties.
+Floodgate and TRTLLM-Gen FP8 sparse MLA round softmax weights to E4M3 for the value product, so identical keys can yield different results.
+Incompatible layers, ragged batches, absolute FMHA pins, deterministic execution, and temporal or deterministic GVR use the standard DSA path.
+
 On supported Blackwell and Rubin configurations, Guess-Verify-Refine (GVR) can replace the regular decode Top-K dispatcher. The current implementation accepts `index_topk` values `512`, `1024`, and `2048`, and indexer compression ratios `1` and `4`. Unsupported combinations fall back to the production insertion/radix Top-K path.
 
 On Rubin (SM107), the self-sampling decode entry applies shape-based tuning for FP32, FP16, and BF16 logits. FP16/BF16 use the native Rubin router and decode wave with tuned register, sampling and launch options. Ordinary allocations use this global path without probing locality ownership or creating domain resources.

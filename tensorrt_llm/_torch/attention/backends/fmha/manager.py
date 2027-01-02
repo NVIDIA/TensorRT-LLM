@@ -401,6 +401,8 @@ class FmhaManager:
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
+        entries = registry._parse_fmha_libs_env() if use_fmha_libs_env else ()
+        self.has_absolute_fmha_pin = fmha_libs is not None or bool(entries and not entries[0][0])
         self.fmha_libs: list[Fmha] = []
         candidates = get_enabled_fmha_lib_classes(
             fmha_libs,

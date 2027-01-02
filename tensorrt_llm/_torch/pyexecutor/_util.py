@@ -2339,6 +2339,76 @@ class KvCacheCreator:
         """Drop the retained encoder output when profiling or startup ends."""
         self._encoder_profile_output = None
 
+    def _validate_dsa_windows(self) -> None:
+        """Check the global window patterns before either manager projects them onto PP ranks."""
+        from ..attention.backends.sparse.dsa.cache_manager import (
+            DSACacheManager, DSACacheManagerV2)
+
+        managers = (DSACacheManager, DSACacheManagerV2)
+        # The creator already includes verification and overlap in this permanent limit.
+        end = self._unification_max_seq_len
+
+        def check(windows, *, draft=False):
+            if windows and any(w is not None and w < end for w in windows):
+                setting = "kv_cache_config.max_attention_window"
+                if draft:
+                    setting += " and the draft model's sliding_window"
+                raise ValueError(
+                    f"Generic DSA requires full history through {end} tokens. "
+                    f"Remove {setting} or set every window to at least {end}.")
+
+        if self._kv_cache_manager_cls in managers:
+            check(self._kv_cache_config.max_attention_window)
+        if self._should_create_separate_draft_kv_cache():
+            draft = self._get_effective_draft_config()
+            if getattr(draft.sparse_attention_config, "algorithm",
+                       None) != "dsa":
+                return
+            draft_cls = get_kv_cache_manager_cls(
+                draft,
+                self._kv_cache_config,
+                is_disagg=self._is_disagg,
+                cache_transceiver_config=self._cache_transceiver_config)
+            if draft_cls in managers:
+                check(self._get_draft_max_attention_window(
+                    end, self._kv_cache_config),
+                      draft=True)
+
+    def _dsa_workspace_bytes(self, *, allocate: bool) -> int:
+        engine = self._model_engine
+        runner = engine.cuda_graph_runner
+        sparse = self._sparse_attention_config
+        return get_attention_workspace_fixed_bytes(
+            engine.model.model_config,
+            self._mapping,
+            max_batch_size=self._max_batch_size,
+            max_num_tokens=self._max_num_tokens,
+            max_seq_len=self._unification_max_seq_len,
+            enable_cuda_graph=runner is not None and runner.enabled,
+            graph_runner=runner,
+            execution_stream=self._execution_stream,
+            tokens_per_block=self._tokens_per_block,
+            enable_kv_cache_offload=sparse.enable_kv_cache_offload,
+            final_max_seq_len=min(
+                self._unification_max_seq_len, self._max_kv_tokens_in
+                or self._unification_max_seq_len),
+            allocate=allocate,
+        )
+
+    def _prepare_dsa(self) -> None:
+        """Keep CUDA allocations live across the profiling and serving KV bindings."""
+        error = None
+        try:
+            self._validate_dsa_windows()
+            with torch.cuda.stream(self._execution_stream):
+                self._dsa_workspace_bytes(allocate=True)
+        except Exception as exc:
+            # Every worker must join the vote before any worker starts KV construction.
+            error = exc
+        if _any_rank_failed(error is not None, self._mapping):
+            raise error or ResourceError(
+                "Another rank failed to prepare DSA before KV sizing.")
+
     def try_prepare_estimation(
         self,
         encoder_profile_scope: Callable[
@@ -2353,6 +2423,8 @@ class KvCacheCreator:
         """
         self.release_encoder_profile_output()
         self._encoder_transient_bytes = 0
+        if getattr(self._sparse_attention_config, "algorithm", None) == "dsa":
+            self._prepare_dsa()
         if self._skip_est:
             return False
 
@@ -2659,14 +2731,19 @@ class KvCacheCreator:
         agg_helix = self._is_agg_helix
         reserve_max_seq_len = (self._unification_max_seq_len
                                if agg_helix else self._max_seq_len)
-        fixed_workspace_reserve = get_attention_workspace_fixed_bytes(
-            self._model_engine.model.model_config,
-            self._mapping,
-            max_batch_size=self._max_batch_size,
-            max_num_tokens=self._max_num_tokens,
-            max_seq_len=reserve_max_seq_len,
-            enable_cuda_graph=self._llm_args.cuda_graph_config is not None,
-        )
+        # DSA generation graphs use the permanent table even if profiling used a smaller pool.
+        model_config = self._model_engine.model.model_config
+        if getattr(self._sparse_attention_config, "algorithm", None) == "dsa":
+            fixed_workspace_reserve = self._dsa_workspace_bytes(allocate=False)
+        else:
+            fixed_workspace_reserve = get_attention_workspace_fixed_bytes(
+                model_config,
+                self._mapping,
+                max_batch_size=self._max_batch_size,
+                max_num_tokens=self._max_num_tokens,
+                max_seq_len=reserve_max_seq_len,
+                enable_cuda_graph=self._llm_args.cuda_graph_config is not None,
+            )
         # A decode arena can first appear after the peak prefill step. Reserve
         # its full capacity for coexistence with the profiled transient peak.
         peak_memory += fixed_workspace_reserve

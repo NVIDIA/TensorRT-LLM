@@ -4458,19 +4458,26 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     def runtime_workspace_fixed_bytes(cls, model_config: "ModelConfig",
                                       mapping: "Mapping", *,
                                       max_batch_size: int, max_num_tokens: int,
-                                      max_seq_len: int,
-                                      enable_cuda_graph: bool) -> int:
-        if getattr(model_config.sparse_attention_config, "algorithm",
-                   None) != "csa2":
+                                      max_seq_len: int, enable_cuda_graph: bool,
+                                      **dsa_options) -> int:
+        algorithm = getattr(model_config.sparse_attention_config, "algorithm",
+                            None)
+        if algorithm == "csa2":
+            from .sparse.csa2.backend import CSA2TrtllmAttention
+            backend = CSA2TrtllmAttention
+        elif algorithm == "dsa":
+            from .sparse.dsa.backend import DSATrtllmAttention
+            backend = DSATrtllmAttention
+        else:
             return 0
-        from .sparse.csa2.backend import CSA2TrtllmAttention
-        return CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+        return backend.runtime_workspace_fixed_bytes(
             model_config,
             mapping,
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
             max_seq_len=max_seq_len,
-            enable_cuda_graph=enable_cuda_graph)
+            enable_cuda_graph=enable_cuda_graph,
+            **dsa_options)
 
     @classmethod
     def runtime_workspace_is_chunked_prefill_bounded(

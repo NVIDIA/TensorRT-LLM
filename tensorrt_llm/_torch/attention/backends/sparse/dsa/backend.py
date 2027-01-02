@@ -99,6 +99,12 @@ class DSATrtllmAttention(TrtllmAttention):
 
     Metadata = DSAtrtllmAttentionMetadata
 
+    @classmethod
+    def runtime_workspace_fixed_bytes(cls, model_config, mapping, **capacities) -> int:
+        from .floodgate import workspace_bytes
+
+        return workspace_bytes(model_config, **capacities)
+
     def __init__(
         self,
         layer_idx: int,

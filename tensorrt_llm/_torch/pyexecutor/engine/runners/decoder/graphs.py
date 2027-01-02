@@ -1038,26 +1038,38 @@ class DecoderCudaGraphs:
             capture_outputs = None
             if needs_capture:
 
+                def clear_step() -> None:
+                    if getattr(attn_metadata, "_floodgate_step", None) is not None:
+                        attn_metadata._floodgate_step = None
+
                 def capture_model(model_inputs: dict[str, Any]) -> Any:
                     with self._torch_compile_bypass():
-                        return run_model(model_inputs)
+                        try:
+                            return run_model(model_inputs)
+                        finally:
+                            # Record cudaMallocAsync frees inside capture after the last follower.
+                            clear_step()
 
-                capture_outputs = self.cuda_graph_runner.capture(
-                    key,
-                    capture_model,
-                    inputs,
-                    enable_spec_decode=enable_spec_decode,
-                    postprocess_fn=postprocess_inputs,
-                    # Serving replays the timeouts current at capture.
-                    capture_scope=functools.partial(moe_comm_serving_timeouts, quiet=True),
-                    record_tensor_ptrs=self._capturing_in_one_pass,
-                    allow_steady=(
-                        self._inputs is not None
-                        and self.cuda_graph_runner.keep_steady_graphs is True
-                        and self._inputs.guided_decoder is None
-                        and _allow_steady_capture(self.model, attn_metadata)
-                    ),
-                )
+                try:
+                    capture_outputs = self.cuda_graph_runner.capture(
+                        key,
+                        capture_model,
+                        inputs,
+                        enable_spec_decode=enable_spec_decode,
+                        postprocess_fn=postprocess_inputs,
+                        # Serving replays the timeouts current at capture.
+                        capture_scope=functools.partial(moe_comm_serving_timeouts, quiet=True),
+                        record_tensor_ptrs=self._capturing_in_one_pass,
+                        allow_steady=(
+                            self._inputs is not None
+                            and self.cuda_graph_runner.keep_steady_graphs is True
+                            and self._inputs.guided_decoder is None
+                            and _allow_steady_capture(self.model, attn_metadata)
+                        ),
+                    )
+                finally:
+                    # Capture setup and postprocessing can also exit before replay.
+                    clear_step()
 
             if self.cuda_graph_runner.is_warmup_only:
                 if not needs_capture:
