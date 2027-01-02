@@ -1509,10 +1509,11 @@ async def test_kv_cache_aware_router_prepare_server_adopts_worker_tpb_when_unset
     assert "server-a" in router._prepared_ready_servers
     assert router._tokens_per_block == 128
     assert router._tpb_auto is False
+    assert _kv_state(router, "server-a")._tokens_per_block == 128
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("worker_tpb", [32, 64, 128])
+@pytest.mark.parametrize("worker_tpb", [16, 32, 64, 128])
 async def test_kv_cache_aware_router_auto_tpb_equals_worker(worker_tpb):
     router = KvCacheAwareRouter(server_role=None, servers=["server-a"])
 
@@ -1527,7 +1528,89 @@ async def test_kv_cache_aware_router_auto_tpb_equals_worker(worker_tpb):
         await router._prepare_server("server-a")
 
     assert router._tokens_per_block == worker_tpb
+    assert _kv_state(router, "server-a")._tokens_per_block == worker_tpb
     assert "server-a" in router._prepared_ready_servers
+
+
+@pytest.mark.asyncio
+async def test_kv_cache_aware_router_adopted_tpb_syncs_static_and_late_joining_servers(
+) -> None:
+    router = KvCacheAwareRouter(server_role=None, servers=["server-a"])
+    server_info = {
+        "tokens_per_block": 128,
+        "kv_cache_hash_algo": KV_CACHE_HASH_ALGO_V1,
+    }
+    with mock.patch.object(router,
+                           "_fetch_server_info",
+                           return_value=server_info):
+        await router._prepare_server("server-a")
+        router._on_servers_updated(["server-a"], ["server-a", "server-b"])
+        router._servers = ["server-a", "server-b"]
+        await router._prepare_server("server-b")
+
+    assert _kv_state(router, "server-a")._tokens_per_block == 128
+    assert _kv_state(router, "server-b")._tokens_per_block == 128
+
+    prompt = list(range(30 * 128 + 1))
+    hashes = router._compute_block_hashes([prompt], KV_CACHE_HASH_ALGO_V1)[0]
+    _kv_state(router, "server-a").add_blocks(hashes[:30])
+    _kv_state(router, "server-b").add_blocks(hashes[:10])
+
+    winner, info = await router.get_next_server(
+        CompletionRequest(model="TinyLlama", prompt=[prompt]))
+    assert winner == "server-a"
+    assert info["match_length"] == 30 * 128
+    assert info["matches"] == [30 * 128, 10 * 128]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker_tpb,prompt_len,cached_blocks,expected_match_length",
+    [(128, 1024, 8, 1024), (16, 256, 8, 128)])
+async def test_kv_cache_aware_router_adopted_tpb_match_length_for_conditional_disagg(
+        worker_tpb: int, prompt_len: int, cached_blocks: int,
+        expected_match_length: int) -> None:
+    router = KvCacheAwareRouter(server_role=None, servers=["server-a"])
+    server_info = {
+        "tokens_per_block": worker_tpb,
+        "kv_cache_hash_algo": KV_CACHE_HASH_ALGO_V1,
+    }
+    with mock.patch.object(router,
+                           "_fetch_server_info",
+                           return_value=server_info):
+        await router._prepare_server("server-a")
+
+    prompt = list(range(prompt_len))
+    hashes = router._compute_block_hashes([prompt], KV_CACHE_HASH_ALGO_V1)[0]
+    _kv_state(router, "server-a").add_blocks(hashes[:cached_blocks])
+
+    _, info = await router.get_next_server(
+        CompletionRequest(model="TinyLlama", prompt=[prompt]))
+    assert info["match_length"] == expected_match_length
+    assert info["num_tokens"] == prompt_len
+
+
+@pytest.mark.asyncio
+async def test_kv_cache_aware_router_set_routing_key_config_syncs_server_states(
+) -> None:
+    router = KvCacheAwareRouter(server_role=None,
+                                servers=["server-a", "server-b"])
+    router.set_routing_key_config({
+        "tokens_per_block": 128,
+        "kv_cache_hash_algo": KV_CACHE_HASH_ALGO_V1,
+    })
+
+    assert router._tokens_per_block == 128
+    assert router._tpb_auto is False
+    assert _kv_state(router, "server-a")._tokens_per_block == 128
+    assert _kv_state(router, "server-b")._tokens_per_block == 128
+
+    prompt = list(range(2 * 128 + 1))
+    hashes = router._compute_block_hashes([prompt], KV_CACHE_HASH_ALGO_V1)[0]
+    state = _kv_state(router, "server-a")
+    state.add_blocks(hashes, hash_algo=KV_CACHE_HASH_ALGO_V1)
+    assert await state.matched_tokens([hashes],
+                                      hash_algo=KV_CACHE_HASH_ALGO_V1) == 256
 
 
 @pytest.mark.asyncio
