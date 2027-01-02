@@ -2134,6 +2134,28 @@ def test_certified_cells(cell, certifying, many_expert_layer):  # noqa: F811
     if ml4:
         active = ((ids >= off) & (ids < off + n)).any(dim=1)
         assert torch.isfinite(y).all() and y[~active].count_nonzero() == 0
+        if n == 8 and tokens == 4096:
+            part, _scales, permuted = _call(
+                data,
+                sf,
+                win_args,
+                num_experts,
+                top_k,
+                local_expert_offset=off,
+                local_num_experts=n,
+                topk_ids=ids,
+                topk_weights=wts,
+                do_finalize=False,
+                **kwargs,
+            )
+            comb = torch.zeros(tokens, hidden, dtype=torch.float32, device=DEV)
+            for j in range(top_k):
+                local_mask = (ids[:, j] >= off) & (ids[:, j] < off + n)
+                if local_mask.any():
+                    comb[local_mask] += part[permuted[local_mask, j].long()].float() * wts[
+                        local_mask, j
+                    ].float().unsqueeze(1)
+            torch.testing.assert_close(comb.to(torch.bfloat16), y, rtol=0.0, atol=0.0)
         if tokens == 8193:
             # Changing the batch size across a kernel boundary must preserve the prefix.
             boundaries = (4, 12, 49, 128, 256, 512, 1024, 2048)

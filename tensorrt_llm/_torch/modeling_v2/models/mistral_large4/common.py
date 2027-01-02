@@ -19,6 +19,9 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 _LATENT_LAYOUT = "fp8_ds_mla"
 # The query heads FlashMLA's sm100 sparse kernels run; this rank's heads go first.
 _FLASH_MLA_HEADS = 64
+# FlashMLA processes the 64 query heads as two independent 32-head tiles ([0, 32) and [32, 64));
+# padding heads inside [h_out, 32) must be zero when h_out < 32, while [32, 64) may hold stale data.
+_FLASH_MLA_HEAD_TILE = 32
 # The pre-routed MoE call: the runner's routing method is inert once ids and weights are
 # given; 1 (renormalize) is the value its cells drive.
 _MOE_ROUTING_METHOD = 1
@@ -247,18 +250,41 @@ def _yarn_lerope_inv_freq(cfg, alpha: torch.Tensor) -> torch.Tensor:
     return interpolated * (1 - extrapolation) + extrapolated * extrapolation
 
 
-def _rope_tables(cfg, alpha: torch.Tensor, positions: int, dtype, device) -> SimpleNamespace:
+def _rope_tables(
+    cfg,
+    alpha: torch.Tensor,
+    positions: int,
+    dtype,
+    device,
+    *,
+    identity_rows: int | None = None,
+) -> SimpleNamespace:
     """The rotary cos/sin tables built from one fp32 angle grid and rounded to `dtype`."""
     inv = _yarn_lerope_inv_freq(cfg, alpha)
     t = torch.arange(positions, dtype=torch.float32)
     angle = torch.einsum("i,j -> ij", t, inv)
     cos = angle.cos().to(dtype).float()
     sin = angle.sin().to(dtype).float()
-    identity = torch.cat([torch.ones_like(cos), torch.zeros_like(sin)], dim=1)
+    id_rows = positions if identity_rows is None else int(identity_rows)
+    if id_rows <= 0:
+        identity = None
+    else:
+        half = inv.shape[0]
+        identity = (
+            torch.cat(
+                [
+                    torch.ones((id_rows, half), dtype=torch.float32),
+                    torch.zeros((id_rows, half), dtype=torch.float32),
+                ],
+                dim=1,
+            )
+            .to(device)
+            .contiguous()
+        )
     return SimpleNamespace(
         rows=positions,
         indexer=torch.cat([cos, sin], dim=1).to(device).contiguous(),
-        identity=identity.to(device).contiguous(),
+        identity=identity,
     )
 
 

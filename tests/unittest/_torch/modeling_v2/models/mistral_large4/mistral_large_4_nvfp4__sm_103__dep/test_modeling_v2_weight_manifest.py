@@ -39,8 +39,8 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
 
 pytestmark = pytest.mark.cpu_only
 
-#: The worlds the table serves: four ranks on one node, eight over two nodes of four (dep8).
-WORLDS = (4, 8)
+#: The worlds the table serves: four ranks on one node, eight over two nodes, sixteen over four (dep16).
+WORLDS = (4, 8, 16)
 #: Devices per GB300 node on this cluster: one node holds four ranks, two hold eight.
 GPUS_PER_NODE = 4
 
@@ -57,7 +57,7 @@ _each_rank = pytest.mark.parametrize(
 
 #: Per world, a rank's declared routed experts and all its language-model parameters with the
 #: whole lm_head (GiB), as the table declares them at `_CONFIG`.
-_DECLARED_GIB = {4: (134.79, 156.80), 8: (67.39, 89.41)}
+_DECLARED_GIB = {4: (134.79, 156.80), 8: (67.39, 89.41), 16: (33.70, 55.71)}
 
 #: The language-model configuration surface the table reads, at the checkpoint's values. The
 #: checkpoint's configuration adds its vision encoder, whose rows are checked against the
@@ -210,7 +210,9 @@ def _layers_of(declared, name: str) -> dict[int, tuple]:
 
 
 @pytest.mark.parametrize(
-    "world, rank", [(4, 0), (8, 0), (8, 7)], ids=["world4-rank0", "world8-rank0", "world8-rank7"]
+    "world, rank",
+    [(4, 0), (8, 0), (8, 7), (16, 0), (16, 15)],
+    ids=["world4-rank0", "world8-rank0", "world8-rank7", "world16-rank0", "world16-rank15"],
 )
 def test_layer_sets_and_per_rank_shapes(world, rank):
     """Which layers carry which weight, at what per-rank shape: all 64 heads of `wq`, `wkv_b`,
@@ -771,7 +773,7 @@ def test_tiny_load_refuses_a_vocab_parallel_lm_head(world):
         W.MODEL_WEIGHTS.load(model, _tiny_checkpoint(world))
 
 
-@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("world", [4, 8, 16])
 def test_native_dspark_manifest_shards_and_off_coverage(world):
     native = {
         "n_layers": 3,
@@ -786,8 +788,6 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         "wq": (8192, 6144, 0),
         "wkv_b": (12288, 512, 0),
         "wo": (6144, 8192, 1),
-        "w1": (24576, 6144, 0),
-        "w3": (24576, 6144, 0),
         "w2": (6144, 24576, 1),
     }
     shards = {key: [] for key in projections}
@@ -799,8 +799,8 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         )
         manifest = W.MODEL_WEIGHTS.manifest(core)
         added = set(manifest) - set(off)
-        assert len(added) == 38
-        keys = {manifest[name][0][0] for name in added}
+        assert len(added) == 35
+        keys = {src[0] for name in added for src in manifest[name]}
         assert len(keys) == 38 and all(key.startswith("mtp_dspark.") for key in keys)
         assert not keys.intersection(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
         with torch.device("meta"):
@@ -809,6 +809,15 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         assert tuple(declared["draft_joint"].shape) == (1536, 7168)
         assert tuple(declared["draft_joint_bias"].shape) == (1536,)
         assert tuple(declared["draft_mask"].shape) == (2, 6144)
+        for layer_idx in range(3):
+            name = f"l{layer_idx}_draft_w13"
+            assert tuple(declared[name].shape) == (49152, 6144)
+            sources = manifest[name]
+            assert len(sources) == 2
+            assert sources[0][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w1.weight"
+            assert sources[0][1] == (slice(0, 24576),)
+            assert sources[1][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w3.weight"
+            assert sources[1][1] == (slice(24576, 49152),)
         assert all(declared[name].dtype == torch.bfloat16 for name in added)
         for role, (rows, cols, axis) in projections.items():
             ids = torch.arange((rows, cols)[axis])

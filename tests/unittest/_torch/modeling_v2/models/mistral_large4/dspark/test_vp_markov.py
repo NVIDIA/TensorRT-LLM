@@ -19,8 +19,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import (
 )
 from tensorrt_llm._torch.speculative import vocab_parallel as vp
 
-_IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
-_requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
+_IS_SUPPORTED_SM = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+    (10, 3),
+    (10, 7),
+)
+_requires_supported_sm = pytest.mark.skipif(not _IS_SUPPORTED_SM, reason="requires SM103 or SM107")
 
 VOCAB = 204800
 SOFTCAP = 30.0
@@ -54,6 +57,22 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert local.shape == (2, 4)
     assert head.consume_last_local_hidden() is h
     assert head.consume_last_local_hidden() is None
+
+    # Pending h_proj handoff validates pointer+numel match and clears cleanly on drain.
+    proj_stub = torch.randn(2, 12)
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_event = None
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(h.reshape(1, 2, 6)) is proj_stub
+    assert head.consume_last_h_proj(h) is None
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(torch.randn(2, 6)) is None
+    head._pending_h_proj = proj_stub
+    head.drain_pending_h_proj()
+    assert head._pending_h_proj is None
 
     monkeypatch.setattr(
         vp_markov, "allgather", lambda t, mapping, dim=-1: torch.cat([t, t], dim=dim)
@@ -89,8 +108,55 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert torch.equal(seen["out_rows"], full_out_w[8:12])
     assert seen["col_base"] == 8 and seen["softcap"] == SOFTCAP
 
+    # build_symm_pair_exchange cleanly declines ineligible mappings and CPU environments.
+    fallback = vp._PairExchange(None, 4, 0)
+    assert vp_markov.build_symm_pair_exchange(None, fallback) is None
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=1,
+                tp_rank=0,
+                world_size=1,
+                enable_attention_dp=False,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=4,
+                tp_rank=0,
+                world_size=4,
+                enable_attention_dp=True,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    # SymmPairExchange falls back to _PairExchange on CPU or when rows > max_rows.
+    symm_stub = vp_markov.SymmPairExchange(
+        tp_size=4,
+        tp_rank=0,
+        max_rows=2,
+        uc_buf=torch.zeros((3, 2, 4, 4), dtype=torch.int32),
+        peer_buffers=[],
+        peer_ptrs=torch.zeros((4,), dtype=torch.int64),
+        state=torch.zeros((8,), dtype=torch.int32),
+        multicast_base=0,
+        compiled=lambda *args: (_ for _ in ()).throw(AssertionError("should not invoke")),
+        fallback=fallback,
+    )
+    cpu_layout = symm_stub.layout(2, 1024, torch.device("cpu"))
+    assert cpu_layout.buffer.shape == (2, 2 * 4 * cpu_layout.splits)
+    assert symm_stub._uses_symm(2, torch.device("cpu")) is False
+    assert symm_stub._uses_symm(3, torch.device("cuda", 0)) is False
 
-@_requires_sm107
+
+@_requires_supported_sm
 @pytest.mark.parametrize("tp_size", [4, 8, 16])
 def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
     """Single-GPU TP-simulated bitwise verification of soft-cap argmax and RNN-Markov chain."""
@@ -199,3 +265,100 @@ def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
             n_slots = tp_size * rank_layouts[0].splits
     for r in range(tp_size):
         assert torch.equal(rank_tokens[r], ref_tokens)
+
+
+@pytest.mark.cpu_only
+def test_build_symm_pair_exchange_coordinates_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank-local setup/compile failure coordinates fallback; broken collective raises."""
+    import sys
+    from unittest.mock import MagicMock
+
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import kernels as ml4_k
+
+    orig_t, orig_z = torch.tensor, torch.zeros
+    monkeypatch.setattr(vp_markov, "_SYMM_EXCHANGE_CACHE", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=0: (10, 3))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: MagicMock())
+    monkeypatch.setattr(torch, "tensor", lambda d, **k: orig_t(d, **{**k, "device": "cpu"}))
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: orig_z(*a, **{**k, "device": "cpu"}))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD="world"))
+    hdl = SimpleNamespace(multicast_ptr=0, get_buffer=lambda _p, s, dt: orig_z(s, dtype=dt))
+    symm = SimpleNamespace(
+        empty=lambda s, dtype, device: orig_z(s, dtype=dtype), rendezvous=lambda _b, group: hdl
+    )
+    cut = MagicMock(Float32=int, Int32=int, Int64=int, BFloat16=int)
+    spk = MagicMock(PING_PONG=3, SENTINEL_I32=-1, STATE_WORDS=4, MARKOV_RANK=512)
+    monkeypatch.setattr(dist, "_symmetric_memory", symm, raising=False)
+    monkeypatch.setattr(ml4_k, "_symm_pair_exchange_kernel", spk, raising=False)
+    for name, mod in (
+        ("torch.distributed._symmetric_memory", symm),
+        ("cutlass", cut),
+        ("cutlass.cute", cut.cute),
+        ("cutlass.cute.runtime", cut.cute.runtime),
+        (f"{ml4_k.__name__}._symm_pair_exchange_kernel", spk),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    mapping = SimpleNamespace(
+        tp_size=2, tp_rank=0, world_size=2, enable_attention_dp=False, has_cp=lambda: False
+    )
+
+    def _run_stage(fail_stage: int, local: bool) -> None:
+        calls = 0
+        rdzv_entered = False
+        compile_entered = False
+
+        def _empty(s, dtype, device):
+            if local and fail_stage == 1:
+                raise RuntimeError("alloc boom")
+            return orig_z(s, dtype=dtype)
+
+        def _rendezvous(_b, group):
+            nonlocal rdzv_entered
+            rdzv_entered = True
+            if local and fail_stage == 2:
+                raise RuntimeError("rdzv boom")
+            return hdl
+
+        def _compile(*a, **k):
+            nonlocal compile_entered
+            compile_entered = True
+            if local and fail_stage == 4:
+                raise RuntimeError("compile boom")
+            return object()
+
+        def _vote(t, op=None, group=None):
+            nonlocal calls
+            calls += 1
+            if calls == fail_stage:
+                assert int(t.item()) == (0 if local else 1)
+                if not local:
+                    t.zero_()
+            elif calls != 3:
+                assert int(t.item()) == 1
+
+        symm.empty, symm.rendezvous = _empty, _rendezvous
+        cut.cute.compile = _compile
+        monkeypatch.setattr(dist, "all_reduce", _vote)
+        assert vp_markov.build_symm_pair_exchange(mapping, object(), use_pdl=False) is None
+        assert calls == fail_stage
+        assert rdzv_entered is (fail_stage >= 2)
+        assert compile_entered is (fail_stage >= 4)
+
+    for stage in (1, 2, 4):
+        _run_stage(stage, local=True)
+        _run_stage(stage, local=False)
+    symm.empty = lambda s, dtype, device: orig_z(s, dtype=dtype)
+    monkeypatch.setattr(dist, "all_reduce", MagicMock(side_effect=RuntimeError("nccl")))
+    with pytest.raises(RuntimeError, match="nccl"):
+        vp_markov.build_symm_pair_exchange(mapping, object(), use_pdl=False)

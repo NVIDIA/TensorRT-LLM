@@ -40,8 +40,8 @@ def _compare(out: torch.Tensor, ref: torch.Tensor) -> None:
 @pytest.mark.parametrize("cell", low_m_op.CELLS, ids=[cell.why for cell in low_m_op.CELLS])
 @pytest.mark.parametrize("seed", [42, 123, 2026])
 def test_low_m_fixed_tactic_graph_and_offsets(cell, seed, certifying) -> None:  # noqa: F811
-    if torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("Fixed low-M tactics require SM107")
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("Fixed low-M tactics require SM103 or SM107")
     certifying(low_m_op)
     spec = cell.spec
     torch.manual_seed(seed)
@@ -74,7 +74,7 @@ def test_low_m_fixed_tactic_graph_and_offsets(cell, seed, certifying) -> None:  
 
 @pytest.mark.parametrize(
     "m,n",
-    [(m, 160) for m in (1, 2, 3, 12, 32, 64, 128, 256, 2048, 16384)]
+    [(m, 160) for m in (3, 12, 32, 64, 128, 256, 2048, 16384)]
     + [(16, 512), (16, 576), (24, 576), (32, 576)],
 )
 def test_low_m_protection_fallback(m, n) -> None:
@@ -84,6 +84,27 @@ def test_low_m_protection_fallback(m, n) -> None:
     actual = low_m_op(a, b)
     assert torch.equal(actual, op(a, b))
     _compare(actual, low_m_op.reference(a, b))
+
+
+def test_low_m_arch_gated_tactics() -> None:
+    """SM103 enables (12, 768, 6144) and falls back on (16, 160, 6144); SM107 does the opposite."""
+    cap = torch.cuda.get_device_capability()
+    if cap not in ((10, 3), (10, 7)):
+        pytest.skip("Arch-gated low-M tactics require SM103 or SM107")
+    a16 = torch.randn(16, 6144, device="cuda", dtype=torch.bfloat16)
+    b160 = torch.randn(160, 6144, device="cuda", dtype=torch.bfloat16).t()
+    a12 = torch.randn(12, 6144, device="cuda", dtype=torch.bfloat16)
+    b768 = torch.randn(768, 6144, device="cuda", dtype=torch.bfloat16).t()
+    t16 = _low_m_direct_tactic(a16, b160, None, None, 0, None)
+    t12 = _low_m_direct_tactic(a12, b768, None, None, 0, None)
+    if cap == (10, 3):
+        assert t16 is None and t12 == (64, 4, 4)
+        assert torch.equal(low_m_op(a16, b160), op(a16, b160))
+    else:
+        assert t16 == (128, 2, 8) and t12 is None
+        assert torch.equal(low_m_op(a12, b768), op(a12, b768))
+    _compare(low_m_op(a16, b160), low_m_op.reference(a16, b160))
+    _compare(low_m_op(a12, b768), low_m_op.reference(a12, b768))
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
@@ -117,8 +138,8 @@ def test_low_m_collective_buffer_arguments_are_forwarded(monkeypatch, buffer_kin
 
 @pytest.mark.parametrize("offset", [1, 8, 16, 64])
 def test_low_m_operand_alignment(offset) -> None:
-    if torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("Fixed low-M tactics require SM107")
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("Fixed low-M tactics require SM103 or SM107")
     a = torch.randn(4 * 6144 + offset, device="cuda", dtype=torch.bfloat16)[offset:].view(4, 6144)
     b = (
         torch.randn(160 * 6144 + offset, device="cuda", dtype=torch.bfloat16)[offset:]

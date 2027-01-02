@@ -590,8 +590,9 @@ class _TpTarget(_Nvfp4Target):
 
     # Tensor parallel throughout: the attention heads sharded over every rank and every routed
     # expert on every rank, cut to its share of the width, attention DP off -- four ways on one
-    # node, or eight over two nodes of four. Routing derives the target *from* these: expert
-    # parallelism is the tep target. A bare tensor_parallel_size resolves to the same split.
+    # node, eight over two nodes of four, or sixteen over four nodes of four. Routing derives the
+    # target *from* these: expert parallelism is the tep target. A bare tensor_parallel_size
+    # resolves to the same split.
     LAYOUT = "tp"
     LAYOUTS = {
         4: dict(
@@ -603,6 +604,12 @@ class _TpTarget(_Nvfp4Target):
         8: dict(
             tensor_parallel_size=8,
             moe_tensor_parallel_size=8,
+            moe_expert_parallel_size=1,
+            enable_attention_dp=False,
+        ),
+        16: dict(
+            tensor_parallel_size=16,
+            moe_tensor_parallel_size=16,
             moe_expert_parallel_size=1,
             enable_attention_dp=False,
         ),

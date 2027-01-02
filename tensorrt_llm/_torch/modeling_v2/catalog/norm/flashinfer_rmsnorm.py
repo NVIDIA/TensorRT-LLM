@@ -19,6 +19,8 @@ from .._op import Arch, Cell, OpWrapper
 
 if IS_FLASHINFER_AVAILABLE:
     from flashinfer.norm import rmsnorm as _rmsnorm_into
+else:
+    _rmsnorm_into = None
 
 
 class FlashinferRmsnorm(OpWrapper):
@@ -71,9 +73,12 @@ class FlashinferRmsnorm(OpWrapper):
     The cells drive both at width 512 and the compact one at every other
     width.
 
-    PDL is controlled by `TRTLLM_ENABLE_PDL` (default on) inside the trtllm
-    custom op; it changes scheduling, not results, and is not a cell axis.
-    The cells run with it on.
+    When `use_pdl` is `None` (the default), PDL follows `TRTLLM_ENABLE_PDL`
+    (default on) inside the trtllm custom op and `out=` path. Passing
+    `use_pdl=False` or `use_pdl=True` invokes `flashinfer.norm.rmsnorm`
+    directly with that cached choice so eager callers avoid per-call
+    environment lookups. PDL changes scheduling, not results, and is not a
+    cell axis. The cells run with it on.
 
     Row-strided input. `x` may be a view whose last dim is contiguous, whose
     row stride is a multiple of 8 elements and whose data is 16-byte aligned:
@@ -152,24 +157,48 @@ class FlashinferRmsnorm(OpWrapper):
     """
 
     def __call__(
-        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        out: torch.Tensor | None = None,
+        *,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
+        if use_pdl is None:
+            if out is None:
+                return torch.ops.trtllm.flashinfer_rmsnorm(x, weight, eps)
+            return _rmsnorm_into(x, weight, eps, out=out, enable_pdl=get_env_enable_pdl())
         if out is None:
-            return torch.ops.trtllm.flashinfer_rmsnorm(x, weight, eps)
-        return _rmsnorm_into(x, weight, eps, out=out, enable_pdl=get_env_enable_pdl())
+            return _rmsnorm_into(x, weight, eps, enable_pdl=bool(use_pdl))
+        return _rmsnorm_into(x, weight, eps, out=out, enable_pdl=bool(use_pdl))
 
     def reference(
-        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        out: torch.Tensor | None = None,
+        *,
+        use_pdl: bool | None = None,
     ) -> torch.Tensor:
         """fp32-accumulated; the kernel reduces in fp32 and rounds once at the end. A new
         tensor either way; `out` is not read."""
+        del out, use_pdl
         xf = x.float()
         normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
         return (normed * weight.float()).to(x.dtype)
 
     def is_valid(
-        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        out: torch.Tensor | None = None,
+        *,
+        use_pdl: bool | None = None,
     ) -> None:
+        del use_pdl
         # Only the case the op takes and answers wrongly. Shape, dtype and
         # layout mismatches it rejects itself, loudly (the `note` quotes the
         # layout errors), and duplicating that here would only swap its error

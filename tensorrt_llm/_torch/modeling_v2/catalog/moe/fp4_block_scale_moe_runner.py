@@ -135,6 +135,7 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     # The DeepSeek target certifies its TP slices and static EPLB placements
     # through trtllm_gen_nvfp4_moe.
     R1 = dict(hidden=7168, intermediate=2048, num_experts=256, top_k=8)
+    ML4 = dict(hidden=6144, intermediate=6144, num_experts=128, top_k=4, routing="renormalized")
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -148,6 +149,14 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         Cell(
             why="the single-rank shape: all 256 experts local, and one token, the decode row count",
             spec=dict(tokens=1, local_expert_offset=0, local_num_experts=256, **R1),
+        ),
+        Cell(
+            why="ML4 DEP16 8-wide expert window at offset 0 (4096 gathered decode rows)",
+            spec=dict(tokens=4096, local_expert_offset=0, local_num_experts=8, **ML4),
+        ),
+        Cell(
+            why="ML4 DEP16 8-wide expert window at offset 120 (32768 prefill chunk rows)",
+            spec=dict(tokens=32768, local_expert_offset=120, local_num_experts=8, **ML4),
         ),
     )
 

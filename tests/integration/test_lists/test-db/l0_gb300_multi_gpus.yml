@@ -68,6 +68,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops -m "gpu2 or gpu4"
   - accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_dep4_mtp2_long_context TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/dsa/test_modeling_v2_cute_hist_topk_op_matrix.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/dspark/test_modeling_v2_symm_vp_markov_ops.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/ops/comm TIMEOUT (30)
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
   - unittest/_torch/multi_gpu/test_allreduce.py::test_mhc_allreduce_boundary_matches_allreduce_then_boundary

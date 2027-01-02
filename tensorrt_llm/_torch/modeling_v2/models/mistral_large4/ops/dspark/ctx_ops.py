@@ -25,10 +25,12 @@ __all__ = [
     "ComputeGenCtxPositions",
     "FusedSpecOffsets",
     "PrepareNextNewTokens",
+    "RebaseCtxBlockTables",
     "ScatterContextLatents",
     "compute_gen_ctx_positions",
     "fused_spec_offsets_op",
     "prepare_next_new_tokens",
+    "rebase_ctx_block_tables",
     "scatter_context_latents",
 ]
 
@@ -78,6 +80,9 @@ class ScatterContextLatents(OpWrapper):
             positions,
             table,
             table.stride(0),
+            table.shape[0],
+            min(table.shape[1], table.stride(0)),
+            pool0.shape[0],
             page_size,
             head_dim,
             BLOCK_D=triton.next_power_of_2(head_dim),
@@ -97,10 +102,17 @@ class ScatterContextLatents(OpWrapper):
         del pool_ptrs
         out_pools = [p.clone() for p in pools]
         num_tokens, num_layers, _ = latent.shape
+        table_rows, table_cols = table.shape[0], min(table.shape[1], table.stride(0))
+        num_pages = pools[0].shape[0]
         for t in range(num_tokens):
             r = int(rows[t])
             pos = int(positions[t])
-            page = int(table[r, pos // page_size])
+            page_idx = pos // page_size
+            if r < 0 or r >= table_rows or pos < 0 or page_idx >= table_cols:
+                continue
+            page = int(table[r, page_idx])
+            if page < 0 or page >= num_pages:
+                continue
             off = pos % page_size
             for layer in range(num_layers):
                 out_pools[layer][page, 0, 0, off] = latent[t, layer]
@@ -157,16 +169,24 @@ class ComputeGenCtxPositions(OpWrapper):
         ),
     )
 
-    def __call__(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> torch.Tensor:
+    def __call__(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> torch.Tensor:
         num_gens = slots.shape[0]
         out = torch.empty((num_gens * width,), dtype=torch.int64, device=ctx_len.device)
         if num_gens == 0:
             return out
+        max_pos = -1 if max_ctx is None else max(int(max_ctx) - 1, 0)
         _kernels.gen_ctx_positions_kernel[(1,)](
             slots,
             ctx_len,
             out,
             num_gens,
+            max_pos,
             WIDTH=width,
             BLOCK_G=triton.next_power_of_2(num_gens),
             BLOCK_W=triton.next_power_of_2(max(width, 1)),
@@ -174,15 +194,32 @@ class ComputeGenCtxPositions(OpWrapper):
         )
         return out
 
-    def reference(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> torch.Tensor:
+    def reference(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> torch.Tensor:
         offsets = torch.arange(width, dtype=torch.int64, device=ctx_len.device)
-        return (ctx_len[slots.long()].to(torch.int64)[:, None] + offsets[None, :]).reshape(-1)
+        out = (ctx_len[slots.long()].to(torch.int64)[:, None] + offsets[None, :]).reshape(-1)
+        if max_ctx is not None:
+            out = out.clamp(0, max(int(max_ctx) - 1, 0))
+        return out
 
-    def is_valid(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> None:
+    def is_valid(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> None:
         if slots.dim() != 1 or ctx_len.dim() != 1:
             raise ValueError("compute_gen_ctx_positions: slots and ctx_len must be 1-D")
         if width <= 0:
             raise ValueError(f"compute_gen_ctx_positions: width must be positive, got {width}")
+        if max_ctx is not None and max_ctx <= 0:
+            raise ValueError(f"compute_gen_ctx_positions: max_ctx must be positive, got {max_ctx}")
 
 
 class PrepareNextNewTokens(OpWrapper):
@@ -364,7 +401,83 @@ class FusedSpecOffsets(OpWrapper):
             raise ValueError("fused_spec_offsets_op: kv_lens and kv_lens_offsets mismatch")
 
 
+_REBASE_BLOCK_W = 256
+
+
+class RebaseCtxBlockTables(OpWrapper):
+    """Single-launch in-place shift of ``src[row_offset:row_offset+G]`` by ``base_pages`` into ``dst``."""
+
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="DSpark B4 block table rebase (4 gens, 256 cols)",
+            spec=dict(num_rows=8, row_offset=0, num_gens=4, width=256),
+        ),
+        Cell(
+            why="DSpark mixed-step block table rebase (offset=2, 16 gens, 2048 cols)",
+            spec=dict(num_rows=32, row_offset=2, num_gens=16, width=2048),
+        ),
+    )
+
+    def __call__(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        row_offset: int,
+        base_pages: torch.Tensor,
+    ) -> torch.Tensor:
+        num_gens = base_pages.shape[0]
+        width = src.shape[1]
+        if num_gens == 0 or width == 0:
+            return dst
+        grid = (num_gens, triton.cdiv(width, _REBASE_BLOCK_W))
+        _kernels.rebase_ctx_block_tables_kernel[grid](
+            src,
+            src.stride(0),
+            dst,
+            dst.stride(0),
+            base_pages,
+            int(row_offset),
+            int(width),
+            BLOCK_W=_REBASE_BLOCK_W,
+            num_warps=4,
+        )
+        return dst
+
+    def reference(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        row_offset: int,
+        base_pages: torch.Tensor,
+    ) -> torch.Tensor:
+        out = dst.clone()
+        num_gens = base_pages.shape[0]
+        width = src.shape[1]
+        if num_gens == 0 or width == 0:
+            return out
+        rows = src[row_offset : row_offset + num_gens]
+        index = torch.arange(width, device=src.device).unsqueeze(0) + base_pages.view(-1, 1).long()
+        out[row_offset : row_offset + num_gens] = rows.gather(1, index.clamp(0, width - 1))
+        return out
+
+    def is_valid(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        row_offset: int,
+        base_pages: torch.Tensor,
+    ) -> None:
+        if src.dim() != 2 or dst.dim() != 2 or src.stride(1) != 1 or dst.stride(1) != 1:
+            raise ValueError("rebase_ctx_block_tables: src and dst must be 2-D unit last stride")
+        if src.shape[1] != dst.shape[1]:
+            raise ValueError("rebase_ctx_block_tables: src and dst width mismatch")
+        if row_offset < 0 or row_offset + base_pages.shape[0] > min(src.shape[0], dst.shape[0]):
+            raise ValueError("rebase_ctx_block_tables: row_offset + num_gens out of bounds")
+
+
 scatter_context_latents = ScatterContextLatents()
 compute_gen_ctx_positions = ComputeGenCtxPositions()
 prepare_next_new_tokens = PrepareNextNewTokens()
 fused_spec_offsets_op = FusedSpecOffsets()
+rebase_ctx_block_tables = RebaseCtxBlockTables()
