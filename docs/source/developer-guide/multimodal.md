@@ -525,6 +525,21 @@ written as `.cpu().tolist()`.
 
 ## Encoder/Prefill Handoff
 
+On a `trtllm-serve mm_embedding_serve` server, `POST /v1/chat/completions`
+returns `choices[0].mm_embedding_handle`. For one media item, the value is a
+single handle object. For multiple items, it is a list of handle objects,
+one per item in prompt order.
+
+The server releases the embedding exports if it cannot build the reply or
+detects a disconnect before sending it. After the send, the client owns the
+handles. The server might not detect a disconnect during the send.
+An unopened handle keeps its export allocated on the encoder host until
+the client releases it or the server stops.
+
+On the encoder host, open or release each handle exactly once.
+Use `SharedTensorContainer.from_dict(handle).get_local_view()` to open it.
+Use `SharedTensorContainer.release_dict(handle)` to release it without opening it.
+
 For encoder/prefill disaggregation (E/P), model processor hooks return
 `(prompt_token_ids, MultimodalParams)`. Use `MultimodalParams.from_embeddings`
 to attach embeddings or shared-tensor handles. See
