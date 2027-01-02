@@ -28,7 +28,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskIoError, RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
@@ -47,7 +47,9 @@ from .scheduler import (
     _get_forced_context_chunk_size,
     _get_lora_task_id,
     _is_forced_context_chunk_boundary,
+    drop_context_requests_waiting_for_kv_onboard,
     drop_decoder_context_requests_waiting_for_encoder_output,
+    is_context_request_waiting_for_kv_onboard,
 )
 
 if TYPE_CHECKING:
@@ -279,10 +281,10 @@ class KVCacheV2Scheduler(RequestScheduler):
     assignment into one unified loop.
     """
 
-    # The RemoteMemError a resume raised because the request's KV pages were on a remote cache level that failed: set
-    # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
-    # _on_lost_kv_cache.
-    _lost_kv_error: Optional[RemoteMemError] = None
+    # The RemoteMemError/DiskIoError raised by resume when KV pages are lost on a failed
+    # remote/disk tier; set by _try_allocate_generation and context/disagg-gen-init admissions,
+    # consumed by _on_lost_kv_cache.
+    _lost_kv_error: Optional[Exception] = None
     # Active state of the target cache before the last refused generation admission.
     # Separates genuine self-eviction from rollback of a temporary resume.
     _failed_gen_was_active: bool = True
@@ -294,6 +296,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
     _schedule_generation_prefix: Callable | None = None
+    # (manager, baseline_failure_count) for disk-enabled managers on lock-step ranks.
+    _lockstep_disk_managers: tuple = ()
 
     _block_aligned_context_chunks = False
     _ctx_decoder_held = False
@@ -324,6 +328,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _uncharged_park_ids: frozenset[int] = frozenset()
     _ctx_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None
     _gen_paused_ids: frozenset[int] = frozenset()
+    _onboard_held_ctx_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -483,6 +488,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 manager
                 for manager in (kv_cache_manager, draft_kv_cache_manager, cross_kv_cache_manager)
                 if manager is not None and manager.has_remote_cache_level
+            )
+            self._lockstep_disk_managers = tuple(
+                (manager, int(manager.impl.disk_failure_count))
+                for manager in (kv_cache_manager, draft_kv_cache_manager, cross_kv_cache_manager)
+                if manager is not None and getattr(manager, "_disk_tier_enabled", False) is True
             )
         # Disaggregated generation-init requests admitted per pass (None: all that fit).
         self.max_gen_init_admissions_per_pass = max_gen_init_admissions_per_pass
@@ -927,6 +937,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._adp_prefill_hold = False
         self._adp_prefill_cap: Optional[int] = None
         self._adp_cap_held_tokens = 0
+        self._onboard_held_ctx_ids: frozenset[int] = frozenset()
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
 
@@ -1332,6 +1343,25 @@ class KVCacheV2Scheduler(RequestScheduler):
                     self._ctx_srpt_hold_start_s = time.monotonic()
             else:
                 self._advance_ctx_srpt_clock(active_requests)
+        gating_onboards = (
+            getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
+        )
+        protected_req_id: int | None = None
+        self._onboard_held_ctx_ids = frozenset()
+        if gating_onboards:
+            filtered_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
+            if len(filtered_requests) != len(active_requests):
+                kept_ids = {r.py_request_id for r in filtered_requests}
+                self._onboard_held_ctx_ids = frozenset(
+                    r.py_request_id for r in active_requests if r.py_request_id not in kept_ids
+                )
+            active_requests = filtered_requests
+            cand = getattr(self.kv_cache_manager, "_protected_ready_onboard_req_id", None)
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                protected_req_id = cand
+                active_requests = sorted(
+                    active_requests, key=lambda r: r.py_request_id != protected_req_id
+                )
         if self._ctx_only_preempt:
             self._track_launched_context(active_requests)
         # Checked per pass: the manager answers False under attention DP, for a
@@ -1345,6 +1375,22 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._admission_pass_active:
             self.kv_cache_manager.begin_connector_admission_pass()
         # Main scheduling loop
+        try:
+            loop_out = self._schedule_loop(
+                active_requests,
+                inflight_request_ids,
+                transfer_held_requests=held_requests,
+                pending_multistep_request_id=pending_multistep_request_id,
+                protected_onboard_req_id=protected_req_id,
+            )
+        finally:
+            self._onboard_held_ctx_ids = frozenset()
+            if protected_req_id is not None and hasattr(
+                self.kv_cache_manager, "end_ready_onboard_admission_protection"
+            ):
+                self.kv_cache_manager.end_ready_onboard_admission_protection(
+                    attempted=not self._adp_prefill_hold
+                )
         (
             scheduled_encoder,
             scheduled_ctx,
@@ -1353,12 +1399,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             recompute_paused,
             disagg_candidates,
             has_chunking,
-        ) = self._schedule_loop(
-            active_requests,
-            inflight_request_ids,
-            transfer_held_requests=held_requests,
-            pending_multistep_request_id=pending_multistep_request_id,
-        )
+        ) = loop_out
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
         if self._ctx_only_preempt:
@@ -1512,6 +1553,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         transfer_held_requests=(),
         prefix_waits=None,
         pending_multistep_request_id: int | None = None,
+        protected_onboard_req_id: int | None = None,
     ):
         scheduled_ctx: RequestList = []
         scheduled_remote_mode = None
@@ -1949,6 +1991,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
+        if protected_onboard_req_id is not None:
+            demoted_ids.discard(protected_onboard_req_id)
+            self._ctx_unverified_short.discard(protected_onboard_req_id)
+            protected_starved = [
+                r for r in starved_ctx if r.py_request_id == protected_onboard_req_id
+            ]
+            if protected_starved:
+                starved_ctx = [
+                    r for r in starved_ctx if r.py_request_id != protected_onboard_req_id
+                ]
+                pending_ctx = protected_starved + pending_ctx
+            elif any(r.py_request_id == protected_onboard_req_id for r in pending_ctx):
+                pending_ctx = sorted(
+                    pending_ctx, key=lambda r: r.py_request_id != protected_onboard_req_id
+                )
         # After any reordering: pre-grown requests go first in each pass so no
         # other request takes the budget their replay needs (stable sort).
         if self._swa_scratch_reuse:
@@ -2018,9 +2075,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             starved_candidates = [
                 req for req in starved_ctx if req.py_request_id not in prior_waiter_ids
             ]
-        # Reserve each remaining share before filling the budget in shortest-first order.
-        starved_shares = self._starved_ctx_shares(starved_candidates, budget)
-        budget.hold(sum(starved_shares), len(starved_candidates))
+        protected_ctx: RequestList = []
+        regular_ctx = pending_ctx
+        if protected_onboard_req_id is not None and starved_candidates:
+            protected_ctx = [r for r in pending_ctx if r.py_request_id == protected_onboard_req_id]
+            if protected_ctx:
+                regular_ctx = [
+                    r for r in pending_ctx if r.py_request_id != protected_onboard_req_id
+                ]
+        starved_shares: list[int] = []
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
@@ -2051,8 +2114,21 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         self._phase2_gpu_can_resume = None
         self._phase2_ctx_scheduled = False
-        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
-            if starved_pass:
+        ctx_stages: list[tuple[str, RequestList]] = []
+        if protected_ctx:
+            ctx_stages.append(("protected", protected_ctx))
+        ctx_stages.append(("regular", regular_ctx))
+        ctx_stages.append(("starved", starved_candidates))
+
+        for ctx_stage, ctx_requests in ctx_stages:
+            starved_pass = ctx_stage == "starved"
+            if ctx_stage == "regular":
+                if ctx_stopped:
+                    break
+                # Reserve each remaining share before filling the budget in shortest-first order.
+                starved_shares = self._starved_ctx_shares(starved_candidates, budget)
+                budget.hold(sum(starved_shares), len(starved_candidates))
+            elif starved_pass:
                 if not ctx_requests:
                     break
                 held = sum(starved_shares)
@@ -2166,7 +2242,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         action, tokens, chunking_flag = self._try_schedule_context(
                             req, budget, preempt_for_pages, token_cap
                         )
-                    except RemoteMemError as error:
+                    except (RemoteMemError, DiskIoError) as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._phase2_gpu_can_resume = None
                         self._lost_kv_error = error
@@ -2258,10 +2334,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 inflight_request_ids,
                 defer_remote_tail_context=True,
                 prefix_waits=prefix_waits,
+                protected_onboard_req_id=protected_onboard_req_id,
             )
 
         if self._ctx_demote_uncached_tokens:
-            active_ids = {req.py_request_id for req in active_requests}
+            held_ids = self._onboard_held_ctx_ids
+            active_ids = {req.py_request_id for req in active_requests} | held_ids
             if self._adp_prefill_hold:
                 # Preserve demotion counters on hold passes while pruning departed requests.
                 self._ctx_demote_skips = {
@@ -2269,10 +2347,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 }
             else:
                 # Iterations spent demoted. Rebuilt every iteration from the
-                # requests demoted in it, so it cannot leak.
-                self._ctx_demote_skips = {
-                    rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
-                }
+                # requests demoted in it, preserving counts for held onboards.
+                prev_skips = self._ctx_demote_skips
+                self._ctx_demote_skips = {rid: prev_skips.get(rid, 0) + 1 for rid in demoted_ids}
+                for rid in held_ids:
+                    if rid in prev_skips and rid not in self._ctx_demote_skips:
+                        self._ctx_demote_skips[rid] = prev_skips[rid]
             self._ctx_demote_released.intersection_update(active_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
@@ -2925,9 +3005,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         except CompletionCapacityError as error:
             self._reject_request(req, str(error))
             return ScheduleAction.SKIP, 0
-        except RemoteMemError as error:
-            # Its prefix match resumed pages a failed remote cache level took with it: drop the match, and the next
-            # pass matches again without them.
+        except (RemoteMemError, DiskIoError) as error:
+            # Drop a prefix match whose pages failed on a remote or disk tier so the next pass
+            # matches again without them.
             self._lost_kv_error = error
             return self._on_lost_kv_cache(req, set(), []), 0
         if not prepared:
@@ -3015,6 +3095,23 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._oop_gate_fail_replay = 0
         self._oop_gate_fail_position = 0
         gate = False
+        if (
+            first_chunk
+            and req.py_request_id not in self.kv_cache_manager.kv_cache_map
+            and getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
+            and (
+                self._has_context_chunk_budget(budget, req)
+                if self.chunking_enabled
+                else (
+                    self.enable_prefix_aware_scheduling
+                    or budget.can_fit_tokens(
+                        req.context_remaining_length + get_draft_token_length(req)
+                    )
+                )
+            )
+            and self.kv_cache_manager.should_defer_context_for_disk_onboard(req)
+        ):
+            return ScheduleAction.SKIP, 0, False
         if self.chunking_enabled:
             if (
                 self._ctx_shortest_first
@@ -4496,9 +4593,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         The draft pool mirrors the target pool's requests and token counts (a
         standalone drafter's pool may use its own ``tokens_per_block``). A
-        target ``RemoteMemError`` records ``self._lost_kv_error`` and returns
-        False. A draft refusal or draft ``RemoteMemError`` rolls the target
-        growth back and leaves the target active for the scheduler retry ladder.
+        target ``RemoteMemError`` or ``DiskIoError`` records
+        ``self._lost_kv_error`` and returns False. A draft refusal, draft
+        ``RemoteMemError``, or draft ``DiskIoError`` rolls the target growth
+        back and leaves the target active for the scheduler retry ladder.
         ``_try_schedule_generation`` suspends both pools once it gives up on
         the request, or rolls back a temporary resume if lost-KV recovery fails
         the request alone.
@@ -4522,8 +4620,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     else self.kv_cache_manager._last_gen_alloc_was_active
                 )
                 return False
-        except RemoteMemError as error:
-            # Its resume read pages a failed remote cache level took with it: no room brings them back.
+        except (RemoteMemError, DiskIoError) as error:
+            # Its resume read pages a failed remote or disk tier took with it: no room brings them back.
             self._lost_kv_error = error
             self._failed_gen_was_active = (
                 target_was_active
@@ -4542,7 +4640,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if draft_manager is None
                 else draft_manager.try_allocate_generation(req)
             )
-        except RemoteMemError as error:
+        except (RemoteMemError, DiskIoError) as error:
             self._lost_kv_error = error
             ok = False
         if ok:
@@ -4563,7 +4661,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         rollback_temporary_resume: bool = False,
     ) -> ScheduleAction:
         """Handle *req* after its cache's resume raised ``_lost_kv_error``: pages it needs were on a remote cache
-        level that failed, which the manager retires and unlinks from the reuse tree.
+        level or disk tier that failed, which the manager unlinks from the reuse tree.
 
         A request that computed nothing yet matches its prompt again next pass. A started one re-prefills through
         recompute pause where this executor can, and is failed (``take_lost_kv_requests``) where it cannot.
@@ -4571,29 +4669,37 @@ class KVCacheV2Scheduler(RequestScheduler):
         Without ``recover_lost_kv_per_rank`` the error is re-raised: lock-step peers did not see it.
         """
         error, self._lost_kv_error = self._lost_kv_error, None
+        is_disk = isinstance(error, DiskIoError)
+        tier_label = "disk tier" if is_disk else "remote cache level"
+        summary = str(error).splitlines()[0] if error is not None else tier_label
         if not self.recover_lost_kv_per_rank:
+            if is_disk:
+                raise DiskIoError(
+                    f"Request {req.py_request_id} lost KV pages to a failed disk tier on this rank, whose "
+                    f"TP/CP/PP peers schedule in lock step and did not see the failure; stopping the executor"
+                ) from error
             raise RemoteMemError(
                 f"Request {req.py_request_id} lost KV pages to a failed remote cache level on this rank, whose "
                 f"TP/CP/PP peers schedule in lock step and did not see the failure; stopping the executor"
             ) from error
         if not self._is_started_request(req):
             logger.warning(
-                f"[V2Scheduler] Request {req.py_request_id} matched KV pages on a failed remote cache level; "
-                f"matching it again: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} matched KV pages on a failed {tier_label}; "
+                f"matching it again: {summary}"
             )
             self.release_context_admission(req)
         elif self.enable_recompute_pause and self._is_recompute_pause_candidate(
             req, inflight_request_ids
         ):
             logger.warning(
-                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed remote cache level; "
-                f"recomputing it: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed {tier_label}; "
+                f"recomputing it: {summary}"
             )
             self._preempt_or_defer(req, recompute_paused)
         else:
             logger.error(
-                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed remote cache level and "
-                f"cannot recompute them here; failing it: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed {tier_label} and "
+                f"cannot recompute them here; failing it: {summary}"
             )
             if (
                 rollback_temporary_resume
@@ -4604,20 +4710,26 @@ class KVCacheV2Scheduler(RequestScheduler):
             else:
                 self._clear_request_runtime_state(req)
             if all(lost is not req for lost, _ in self._lost_kv_requests):
-                message = f"KV cache pages lost with a failed remote cache level: {error}"
+                message = f"KV cache pages lost on a failed {tier_label}: {summary}"
                 self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
         return ScheduleAction.SKIP
 
     def _raise_if_lockstep_remote_level_failed(self) -> None:
-        """Stop a lock-step rank once any of its remote cache levels failed.
+        """Stop a lock-step rank once any of its remote cache levels or disk tiers failed.
 
-        The failure is rank-local (a donor this rank's chunks sat on, or this rank's transfer timeout), and the level's
-        pages leave only this rank's reuse tree, so the group's matches, admissions and collectives would diverge.
+        The failure is rank-local, and the failed pages leave only this rank's reuse tree, so the group's
+        matches, admissions and collectives would diverge.
         """
         for manager in self._lockstep_remote_managers:
             if manager.any_remote_level_failed:
                 raise RemoteMemError(
                     "A remote KV cache level failed on this rank. Its TP/CP/PP peers schedule in lock step and cannot "
+                    "drop the same pages or requests, so the executor stops instead of diverging from them."
+                )
+        for manager, baseline in self._lockstep_disk_managers:
+            if int(manager.impl.disk_failure_count) > baseline:
+                raise DiskIoError(
+                    "A disk KV cache transfer failed on this rank. Its TP/CP/PP peers schedule in lock step and cannot "
                     "drop the same pages or requests, so the executor stops instead of diverging from them."
                 )
 
@@ -4853,7 +4965,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         num_ctx_candidates = sum(
             1
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.request_id not in inflight_request_ids
+            and not is_context_request_waiting_for_kv_onboard(r)
         )
         num_gen_init_candidates = sum(
             r.state_value == self._disagg_gen_init_state_value
@@ -4996,6 +5110,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req.py_request_id not in failed_ids
                 and req.py_request_id not in preempted_ids
                 and req.request_id not in inflight_request_ids
+                and not is_context_request_waiting_for_kv_onboard(req)
             ):
                 candidates.append(req)
                 failed_ids.add(req.py_request_id)
@@ -5045,7 +5160,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx = [
             r
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.request_id not in inflight_request_ids
+            and not is_context_request_waiting_for_kv_onboard(r)
         ]
         gen_init = [
             r
