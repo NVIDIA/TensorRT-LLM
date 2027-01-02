@@ -312,7 +312,8 @@ class S4WorkerMixin:
         block = int(self.max_draft_len)
         shard = vocab // tp
         rows = chain.padded_rows(shard, MAX_FAST_BATCH, w1.device) if eligible else 0
-        if not self._s4_ranks_agree(eligible and rows != 0 and block <= chain.MAX_BLOCK):
+        mc_ok = getattr(self, "_mc_supported", False)
+        if not self._s4_ranks_agree(eligible and mc_ok and rows != 0 and block <= chain.MAX_BLOCK):
             return False
         offset = mapping.tp_rank * shard
         w2s = chain.pad_w2_shard(w2[offset : offset + shard].contiguous(), rows)

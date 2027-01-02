@@ -335,21 +335,76 @@ def tp_agree_built(mapping, built, what: str):
     return None
 
 
-def get_workspace(mapping, hidden: int):
-    """Process-wide workspace (created collectively on first eager use); None while capturing before creation.
+def get_workspace(mapping, hidden: int, *, store=None, mc_supported=None):
+    """Multicast workspace for ``hidden`` (created collectively on first eager use); None while capturing before
+    creation or when the TP group does not support CUDA multicast.
 
-    The first eager call for a hidden size (the warmup forward, before any CUDA-graph capture) creates one
-    McAllReduceWorkspace per bucket in BUCKETS on every TP rank (MPI collective over the TP group) plus each
-    bucket's 8-CTA-cluster call counters; later calls, captured or not, return the same McBuckets. The workspaces
-    live until process exit.
+    Deployments pass their own ``store`` dict and load-time ``mc_supported`` decision so workspaces live with the
+    deployment and warm hits perform a single dict lookup without reading environment variables.
     """
-    ws = _WORKSPACE.get(hidden)
-    if ws is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        wss = [McAllReduceWorkspace.create(mapping, hidden, b) for b in BUCKETS]
+    if store is not None:
+        ws = store.get(hidden)
+        if ws is not None:
+            return ws
+    else:
+        ws = _WORKSPACE.get(hidden)
+        if ws is not None:
+            owner_ref = getattr(ws, "_owner_ref", None)
+            if owner_ref is None:
+                return ws
+            from tensorrt_llm._torch.distributed import ops as dist_ops
+
+            current_owner = dist_ops._borrow_tp_collective_comm(mapping)
+            if (
+                current_owner is not None
+                and ws._tp_group == tuple(mapping.tp_group)
+                and owner_ref() is current_owner
+            ):
+                return ws
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+
+    if mc_supported is None:
+        mc_supported = dist_ops.mcast_group_supported(mapping, mapping.is_multi_node())
+    if not mc_supported:
+        return None
+    comm = dist_ops._borrow_tp_collective_comm(mapping)
+    if comm is None:
+        raise RuntimeError(
+            "get_workspace requires a validated full-world MPI communicator "
+            "or matching TP ProcessGroup"
+        )
+    wss = []
+    try:
+        for b in BUCKETS:
+            wss.append(McAllReduceWorkspace.create(mapping, hidden, b, comm=comm))
+        flag_err = None
+        try:
+            for w in wss:
+                w.flags_for(8)
+        except Exception as exc:
+            flag_err = exc
+        if not dist_ops._mnnvl_workspace_all_succeeded(comm, flag_err is None):
+            if flag_err is not None:
+                raise flag_err
+            raise RuntimeError("get_workspace flag allocation failed on another rank")
+    except Exception:
         for w in wss:
-            w.flags_for(8)
-        ws = McBuckets(wss)
-        _WORKSPACE[hidden] = ws
+            w.handle = None
+            w.comm = None
+        wss.clear()
+        raise
+    ws = McBuckets(wss)
+    if store is not None:
+        store[hidden] = ws
+    else:
+        import weakref
+
+        try:
+            ws._owner_ref = weakref.ref(comm)
+            ws._tp_group = tuple(mapping.tp_group)
+            _WORKSPACE[hidden] = ws
+        except TypeError:
+            pass
     return ws

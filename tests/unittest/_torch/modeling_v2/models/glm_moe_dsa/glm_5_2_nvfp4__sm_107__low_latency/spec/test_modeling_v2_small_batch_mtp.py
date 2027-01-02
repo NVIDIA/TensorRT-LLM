@@ -10,6 +10,7 @@ import contextlib
 import importlib
 import inspect
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -440,19 +441,30 @@ def test_tp16_inline_dispatch_precedes_small_batch_branch():
     assert result == ("inline", None)
 
 
+def _single_rank_comm(votes: list[bool]) -> SimpleNamespace:
+    return SimpleNamespace(
+        Get_size=lambda: 1,
+        allreduce=lambda value: (votes.append(bool(value & 0xFFFF)), int(value))[1],
+    )
+
+
 @pytest.mark.parametrize("error_type", [MemoryError, OSError, RuntimeError])
 @pytest.mark.parametrize("tp_size", [4, 8])
 def test_local_draft_state_failure_reaches_group_vote(monkeypatch, error_type, tp_size):
-    comm = object()
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+
     votes = []
+    comm = _single_rank_comm(votes)
     decode = SimpleNamespace(
-        mapping=SimpleNamespace(tp_size=tp_size),
+        mapping=SimpleNamespace(tp_size=tp_size, is_multi_node=lambda: False),
         core=SimpleNamespace(
             model_config=SimpleNamespace(
                 spec_config=SimpleNamespace(max_draft_len=3 if tp_size == 8 else 5)
             )
         ),
     )
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
     monkeypatch.setattr(small, "_get_mnnvl_workspace_comm", lambda mapping: comm)
     monkeypatch.setattr(small, "_static_layout_supported", lambda *args: True)
 
@@ -475,8 +487,11 @@ def test_local_draft_state_failure_reaches_group_vote(monkeypatch, error_type, t
 
 
 def test_tp8_token_table_build_failure_reaches_group_vote(monkeypatch):
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+
     votes = []
-    mapping = SimpleNamespace(tp_size=8, tp_rank=0)
+    comm = _single_rank_comm(votes)
+    mapping = SimpleNamespace(tp_size=8, tp_rank=0, is_multi_node=lambda: False)
     norm = SimpleNamespace(weight=torch.ones(8, dtype=torch.bfloat16), variance_epsilon=1e-5)
     decode = SimpleNamespace(
         mapping=mapping,
@@ -493,7 +508,9 @@ def test_tp8_token_table_build_failure_reaches_group_vote(monkeypatch):
     layer = SimpleNamespace(enorm=norm, hnorm=norm)
     weights = SimpleNamespace(w3_w1=object(), w2=object(), eh_proj=object())
     lm_head = SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16))
-    monkeypatch.setattr(small, "_get_mnnvl_workspace_comm", lambda mapping: object())
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(small, "_get_mnnvl_workspace_comm", lambda mapping: comm)
     monkeypatch.setattr(small, "_static_layout_supported", lambda *args: True)
     monkeypatch.setattr(small, "_all_succeeded", lambda comm, ok: votes.append(ok) or ok)
     monkeypatch.setattr(small, "get_env_enable_pdl", lambda: True)
@@ -586,9 +603,12 @@ def test_worker_checks_configured_runtime_and_allocated_draft_shape(
 
 @pytest.mark.parametrize("configured_k", [None, 5, 8, [7]])
 def test_unsupported_tp8_draft_config_votes_before_workspace_allocation(monkeypatch, configured_k):
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+
     votes = []
+    comm = _single_rank_comm(votes)
     decode = SimpleNamespace(
-        mapping=SimpleNamespace(tp_size=8),
+        mapping=SimpleNamespace(tp_size=8, is_multi_node=lambda: False),
         core=SimpleNamespace(
             model_config=SimpleNamespace(
                 spec_config=None
@@ -597,7 +617,9 @@ def test_unsupported_tp8_draft_config_votes_before_workspace_allocation(monkeypa
             )
         ),
     )
-    monkeypatch.setattr(small, "_get_mnnvl_workspace_comm", lambda mapping: object())
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(small, "_get_mnnvl_workspace_comm", lambda mapping: comm)
     monkeypatch.setattr(small, "_all_succeeded", lambda comm, ok: votes.append(ok) or ok)
     monkeypatch.setattr(small, "_static_layout_supported", lambda *args: True)
 
@@ -608,3 +630,288 @@ def test_unsupported_tp8_draft_config_votes_before_workspace_allocation(monkeypa
     monkeypatch.setattr(small.DraftExchangeWorkspace, "for_ehproj_table", forbidden)
     assert small.build_small_batch_draft(decode, object(), object(), object()) is None
     assert votes == [False]
+
+
+def test_small_batch_draft_gates_on_multicast_capability(monkeypatch):
+    """TP4 draft setup agrees on eligibility + handle mode, avoids unused folding, and reuses load decisions."""
+    from test_common.rank_barrier import FullWorldMpiParent, run_ranks
+
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency import (
+        _small_batch_draft as prod_sbd,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency import (
+        modeling as prod_glm,
+    )
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+    from tensorrt_llm.mapping import Mapping
+
+    tp_size, draft_len = 4, 5
+    parent = FullWorldMpiParent(tp_size, forbid_create_group=False)
+    rank_tls = threading.local()
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    fold_calls: list[int] = []
+    comm_calls: list[int] = []
+    alloc_calls: list[str] = []
+    orig_get_comm = prod_sbd._get_mnnvl_workspace_comm
+    monkeypatch.setattr(
+        prod_sbd,
+        "_get_mnnvl_workspace_comm",
+        lambda m: (comm_calls.append(m.rank), orig_get_comm(m))[1],
+    )
+    monkeypatch.setattr(
+        prod_sbd.DraftExchangeWorkspace,
+        "for_ehproj_table",
+        classmethod(lambda cls, m: (alloc_calls.append("table"), SimpleNamespace(kind="table"))[1]),
+    )
+    monkeypatch.setattr(
+        prod_sbd.DraftExchangeWorkspace,
+        "for_sample_glue",
+        classmethod(
+            lambda cls, m: (alloc_calls.append("sample"), SimpleNamespace(kind="sample"))[1]
+        ),
+    )
+    monkeypatch.setattr(
+        prod_sbd,
+        "SmallBatchDraftKernels",
+        lambda decode, layer, lm_head, weights, sample_ex, table_ex, draft_len: SimpleNamespace(
+            sample_exchange=sample_ex, table_exchange=table_ex, draft_len=draft_len
+        ),
+    )
+
+    def _fake_cuda_tensor(shape: tuple[int, ...], dtype=torch.bfloat16):
+        return SimpleNamespace(
+            dtype=dtype,
+            shape=shape,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 32,
+        )
+
+    def _make_norm():
+        return SimpleNamespace(
+            weight=_fake_cuda_tensor((6144,)),
+            use_gemma=False,
+            use_cuda_tile=False,
+            return_hp_output=False,
+            is_nvfp4=False,
+            variance_epsilon=1e-5,
+        )
+
+    def _make_eligible_inputs(*, mtp_index_share: bool):
+        hidden, experts, inter, vocab = 6144, 256, 2048 // tp_size, 32 * tp_size
+        layer = SimpleNamespace(
+            mlp=SimpleNamespace(
+                gate=SimpleNamespace(
+                    weight=_fake_cuda_tensor((experts, hidden)),
+                    e_score_correction_bias=_fake_cuda_tensor((experts,), dtype=torch.float32),
+                )
+            ),
+            enorm=_make_norm(),
+            hnorm=_make_norm(),
+            input_layernorm=_make_norm(),
+            post_attention_layernorm=_make_norm(),
+            shared_head=SimpleNamespace(norm=_make_norm()),
+            self_attn=SimpleNamespace(
+                mqa=SimpleNamespace(indexer=SimpleNamespace(mtp_index_share=mtp_index_share))
+            ),
+            eh_proj=SimpleNamespace(
+                tp_mode=TensorParallelMode.ROW,
+                reduce_output=True,
+                bias=None,
+                weight=_fake_cuda_tensor((hidden, 2 * hidden // tp_size)),
+            ),
+        )
+        lm_head = SimpleNamespace(
+            tp_mode=TensorParallelMode.COLUMN,
+            padding_size=0,
+            num_embeddings=vocab,
+            weight=_fake_cuda_tensor((vocab // tp_size, hidden)),
+        )
+        weights = SimpleNamespace(
+            w3_w1=_fake_cuda_tensor((experts, 2 * inter, hidden)),
+            w2=_fake_cuda_tensor((experts, hidden, inter)),
+            eh_proj=_fake_cuda_tensor((hidden, 2 * hidden)),
+        )
+        embed = _fake_cuda_tensor((vocab, hidden))
+        return layer, lm_head, weights, embed
+
+    def _build_decode(rank: int, mc_ok: bool, *, req_draft_len: int = draft_len, embed=None):
+        m = Mapping(world_size=tp_size, rank=rank, gpus_per_node=tp_size, tp_size=tp_size)
+        core = prod_glm.Glm52Nvfp4Sm107LowLatencyCore.__new__(
+            prod_glm.Glm52Nvfp4Sm107LowLatencyCore
+        )
+        core.embed_tokens = SimpleNamespace(weight=embed)
+        core.model_config = SimpleNamespace(
+            mapping=m,
+            spec_config=SimpleNamespace(max_draft_len=req_draft_len),
+            pretrained_config=SimpleNamespace(
+                hidden_size=6144,
+                n_routed_experts=256,
+                n_group=1,
+                num_experts_per_tok=8,
+                moe_intermediate_size=2048,
+            ),
+        )
+        decode = SimpleNamespace(
+            mapping=m,
+            _logits_mc_supported=mc_ok,
+            _small_batch_draft=None,
+            core=core,
+            _check_attention=lambda layer: None,
+            _check_shared_expert=lambda layer: None,
+            _fold_attention_weights=lambda layer: fold_calls.append(rank),
+        )
+        core._decode = decode
+        return core, decode
+
+    def _run_rank(
+        rank: int,
+        mc_ok: bool,
+        *,
+        req_draft_len: int = draft_len,
+        mtp_index_share: bool = True,
+    ):
+        rank_tls.rank = rank
+        parent.set_rank(rank)
+        layer, lm_head, weights, embed = _make_eligible_inputs(mtp_index_share=mtp_index_share)
+        core, decode = _build_decode(rank, mc_ok, req_draft_len=req_draft_len, embed=embed)
+        core.build_draft(layer, lm_head, weights)
+        return decode._small_batch_draft
+
+    # Verify the shared layout fixture discriminates solely on indexer.mtp_index_share.
+    layer_on, lm_on, w_on, emb_on = _make_eligible_inputs(mtp_index_share=True)
+    layer_off, lm_off, w_off, emb_off = _make_eligible_inputs(mtp_index_share=False)
+    _, dec_on = _build_decode(0, True, embed=emb_on)
+    _, dec_off = _build_decode(0, True, embed=emb_off)
+    assert prod_sbd._static_layout_supported(dec_on, layer_on, lm_on, w_on) is True
+    assert prod_sbd._static_layout_supported(dec_off, layer_off, lm_off, w_off) is False
+
+    # 1. Multicast unsupported (_logits_mc_supported=False): skips draft folding, comm, and workspaces.
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda dev, use_fabric_handle=False: False
+    )
+    off_out = run_ranks(
+        [lambda r=r: _run_rank(r, False) for r in range(tp_size)],
+        on_error=parent.abort,
+    )
+    assert off_out == [None] * tp_size
+    assert fold_calls == []
+    assert comm_calls == []
+    assert alloc_calls == []
+
+    # 2. Single-node TP4 with TRTLLM_FORCE_MNNVL_AR=1 and a failing fabric probe:
+    # ineligible draft length (1) or mtp_index_share=False on the otherwise eligible layout
+    # must return None with ZERO fabric queries, ZERO folds, and ZERO workspace requests.
+    monkeypatch.setenv("TRTLLM_FORCE_MNNVL_AR", "1")
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda dev, use_fabric_handle=False: (_ for _ in ()).throw(
+            RuntimeError("unexpected fabric query for ineligible draft")
+        ),
+    )
+    len1_out = run_ranks(
+        [lambda r=r: _run_rank(r, True, req_draft_len=1) for r in range(tp_size)],
+        on_error=parent.abort,
+    )
+    assert len1_out == [None] * tp_size
+    assert fold_calls == []
+    assert alloc_calls == []
+
+    no_share_out = run_ranks(
+        [
+            lambda r=r: _run_rank(r, True, req_draft_len=5, mtp_index_share=False)
+            for r in range(tp_size)
+        ],
+        on_error=parent.abort,
+    )
+    assert no_share_out == [None] * tp_size
+    assert fold_calls == []
+    assert alloc_calls == []
+
+    # 3. Single-node TP4 with TRTLLM_FORCE_MNNVL_AR=1, eligible draft_len=5 + layout:
+    # - Uniformly unavailable fabric returns None with ZERO folds and ZERO workspace requests,
+    #   including when _all_succeeded is wrapped transparently (single production voting path).
+    # - Asymmetric TRTLLM_FORCE_MNNVL_AR=1 on rank 0 only agrees in the single TP eligibility
+    #   exchange and returns None cleanly on all 4 ranks (no hang, zero folds, zero workspaces).
+    # - Uniformly available fabric folds once per rank and builds the helper.
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda dev, use_fabric_handle=False: not use_fabric_handle,
+    )
+    fold_calls.clear()
+    comm_calls.clear()
+    orig_all_ok = prod_sbd._all_succeeded
+    for wrap in (False, True):
+        with monkeypatch.context() as mp:
+            if wrap:
+                mp.setattr(prod_sbd, "_all_succeeded", lambda c, ok: orig_all_ok(c, ok))
+            no_fabric_out = run_ranks(
+                [lambda r=r: _run_rank(r, True) for r in range(tp_size)],
+                on_error=parent.abort,
+            )
+        assert no_fabric_out == [None] * tp_size
+        assert fold_calls == []
+        assert alloc_calls == []
+
+    class _Rank0ForcedEnv:
+        def get(self, key: str, default=None):
+            if key == "TRTLLM_FORCE_MNNVL_AR":
+                return "1" if rank_tls.rank == 0 else "0"
+            return default
+
+    with monkeypatch.context() as mp:
+        mp.setattr(prod_sbd, "os", SimpleNamespace(environ=_Rank0ForcedEnv()))
+        asym_out = run_ranks(
+            [lambda r=r: _run_rank(r, True) for r in range(tp_size)],
+            on_error=parent.abort,
+        )
+    assert asym_out == [None] * tp_size
+    assert fold_calls == []
+    assert alloc_calls == []
+
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda dev, use_fabric_handle=False: True
+    )
+    fabric_on_out = run_ranks(
+        [lambda r=r: _run_rank(r, True) for r in range(tp_size)],
+        on_error=parent.abort,
+    )
+    assert all(item is not None and item.draft_len == draft_len for item in fabric_on_out)
+    assert len(fold_calls) == tp_size
+    assert alloc_calls.count("sample") == tp_size
+
+    # 4. Capable control (TRTLLM_FORCE_MNNVL_AR unset, multicast supported): reuses load-time
+    # _logits_mc_supported with zero extra mcast_device_supported queries and verifies construction
+    # requests and returned state through test doubles.
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    fold_calls.clear()
+    comm_calls.clear()
+    alloc_calls.clear()
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda *a, **kw: pytest.fail("must reuse load-time decision when handle modes match"),
+    )
+    on_out = run_ranks(
+        [lambda r=r: _run_rank(r, True) for r in range(tp_size)],
+        on_error=parent.abort,
+    )
+    assert all(
+        item is not None
+        and item.draft_len == draft_len
+        and item.sample_exchange.kind == "sample"
+        and item.table_exchange is None
+        for item in on_out
+    )
+    assert len(fold_calls) == tp_size
+    assert len(comm_calls) == tp_size
+    assert alloc_calls.count("sample") == tp_size

@@ -28,6 +28,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy, allgather
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import m31_capture_fork
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import native_swiglu
@@ -607,6 +608,8 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
     padding-row zeroing in captured batch-1 graphs, bitwise (spec_metadata's tail_bookkeep; switch
     ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the in-tree path."""
 
+    _mc_supported: bool = False
+
     def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
         """TP4_ANCESTRAL (off by default): the in-tree ancestral draft only when opted in or with the Gumbel block
         sampler installed; otherwise the S4 route through _refine_block_logits, as measured on the original TP4
@@ -1122,6 +1125,8 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
         w = shard.w_shard
         if k <= 0 or w.dtype != torch.bfloat16 or w.shape[0] % 8 != 0:
             return None
+        if not self._mc_supported:
+            return None
         cols = w.shape[0] // 2
         if not _allgather_cast.precompile_f32(
             mapping, cols, (rows,), w.device, agree=self._a1_all_ok
@@ -1269,6 +1274,9 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
                 f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark worker paths run"
             )
             return None
+        self._mc_supported = (
+            mcast_group_supported(self.mapping) if self.mapping is not None else False
+        )
         # Lean drafter glue: the drafter's strided-view glue (bitwise; kill switch TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE,
         # read at import).
         k = getattr(getattr(self, "spec_config", None), "max_draft_len", 0) or 0
@@ -1605,6 +1613,7 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
             return None
         cols = int(getattr(lm_head, "out_features", 0))
         sms = torch.cuda.get_device_properties(lm_head.weight.device).multi_processor_count
+        mc_ok = self._mc_supported
         # Why this rank would not set A1 up (empty: it would). The grid is a function of rows and the SM count:
         # requiring every SM up to the workspace's MAX_GRID makes it a function of rows alone, the same on every rank.
         off = [
@@ -1638,6 +1647,10 @@ class M3DSparkWorker(TailBookkeepMixin, S4WorkerMixin, DSparkWorker):
                 (
                     f"{sms} SMs (fewer than {_allgather_cast.MAX_GRID})",
                     sms < _allgather_cast.MAX_GRID,
+                ),
+                (
+                    "device does not support CUDA multicast",
+                    not mc_ok,
                 ),
             )
             if bad
@@ -1850,6 +1863,7 @@ def build_dspark(
         + ("" if DRAFT_AR_ONESHOT_MAX_ROWS else " (off: TRTLLM_M31_DISABLE_S9BVR)")
     )
     worker = M3DSparkWorker(spec, model_config.mapping, use_separate_draft_kv_cache=use_separate)
+    worker._mc_workspaces = shell.model._mc_workspaces
     worker.set_draft_model(draft)
     shell.epilogue.append(draft)
     shell.epilogue.append(worker)

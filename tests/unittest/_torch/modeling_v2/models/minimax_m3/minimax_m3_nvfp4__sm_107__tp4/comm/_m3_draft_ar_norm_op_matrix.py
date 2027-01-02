@@ -237,17 +237,19 @@ class _McCalls:
 def _no_workspace() -> Iterator[None]:
     """``get_workspace`` returning None, as the target sees it with no multicast workspace: the method's decline."""
     real = ar_module.get_workspace
-    ar_module.get_workspace = lambda mapping, hidden: None
+    ar_module.get_workspace = lambda mapping, hidden, **kwargs: None
     try:
         yield
     finally:
         ar_module.get_workspace = real
 
 
-def _stand_ins(mapping: Any, ar: Any, w: torch.Tensor) -> Tuple[Any, Any]:
+def _stand_ins(mapping: Any, ar: Any, w: torch.Tensor, workspace_store: dict) -> Tuple[Any, Any]:
     """(worker, drafter) with what ``M3Eagle3Worker._m3_draft_ar_norm`` reads: the worker's ``mapping``; the
     drafter's norm weights, ``rms_eps``, its all-reduce and its own ``ar_norm`` (the target's method, bound)."""
-    worker = types.SimpleNamespace(mapping=mapping)
+    worker = types.SimpleNamespace(
+        mapping=mapping, _mc_workspaces=workspace_store, _mc_supported=True
+    )
     draft = types.SimpleNamespace(
         w={key: w for key in NORM_KEYS}, rms_eps=EPS, allreduce=ar, dtype=torch.bfloat16
     )
@@ -264,11 +266,12 @@ def _target(
     norm_key: str,
     mc: _McCalls,
     declined: bool,
+    workspace_store: dict,
 ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
     """The draft loop's boundary as the target runs it (``M3Eagle3Worker._m3_draft_ar_norm``, ``pushed`` False);
     with ``declined`` the multicast workspace is unavailable. Returns (normed, residual sum, whether the multicast
     drafter form ran)."""
-    worker, draft = _stand_ins(mapping, ar, w)
+    worker, draft = _stand_ins(mapping, ar, w, workspace_store)
     before = mc.ran
     with _no_workspace() if declined else contextlib.nullcontext():
         out, res = modeling.M3Eagle3Worker._m3_draft_ar_norm(
@@ -332,9 +335,9 @@ def _register_workspace(mapping: Any) -> Any:
         ws.flags_for(CLUSTER)
         wss.append(ws)
     buckets = ar_module.McBuckets(wss)
-    ar_module._WORKSPACE[HIDDEN] = buckets
-    assert ar_module.get_workspace(mapping, HIDDEN) is buckets
-    return buckets
+    store = {HIDDEN: buckets}
+    assert ar_module.get_workspace(mapping, HIDDEN, store=store, mc_supported=True) is buckets
+    return store
 
 
 def _run_matrix() -> None:
@@ -360,7 +363,7 @@ def _run_matrix() -> None:
     )
     # A declined multicast boundary logs (``missed``) and falls back instead of raising.
     modeling.set_require(False)
-    _register_workspace(mapping)
+    workspace_store = _register_workspace(mapping)
     mc = _McCalls(ar_module.m3_mc_allreduce_norm)
     ar_module.m3_mc_allreduce_norm = mc
     if RANK == 0:
@@ -391,7 +394,15 @@ def _run_matrix() -> None:
                 for i, m in enumerate(TOKENS):
                     xs, residual, w = build(m)
                     target_out, target_res, ran_mc = _target(
-                        mapping, ar, xs[RANK], residual, w, NORM_KEYS[i % 2], mc, declined
+                        mapping,
+                        ar,
+                        xs[RANK],
+                        residual,
+                        w,
+                        NORM_KEYS[i % 2],
+                        mc,
+                        declined,
+                        workspace_store,
                     )
                     expect_mc = not declined and m in covered
                     stock_ar = oneshot if expect_mc and strategy == AllReduceStrategy.NCCL else ar

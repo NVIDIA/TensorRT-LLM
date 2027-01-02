@@ -10,11 +10,17 @@ small buffers. All eligibility decisions precede the first draft KV write.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
-from tensorrt_llm._torch.distributed.ops import _get_mnnvl_workspace_comm
+from tensorrt_llm._torch.distributed.ops import (
+    _get_mnnvl_workspace_comm,
+    _mnnvl_workspace_allreduce_int,
+    _mnnvl_workspace_size,
+    mcast_group_supported,
+)
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
@@ -39,6 +45,16 @@ if TYPE_CHECKING:
     from .weights import DraftWeights
 
 DRAFT_SHAPES = {(4, 5): 3, (8, 3): 2, (8, 7): 1}  # (TP, draft length): maximum batch
+
+
+def _vote_eligibility_and_force_fabric(
+    comm: Any, eligible: bool, force_fabric: bool
+) -> tuple[bool, int, int]:
+    """Single-collective TP vote returning ``(all_eligible, force_count, group_size)``."""
+    code = (1 if eligible else 0) + ((1 << 16) if force_fabric else 0)
+    total = _mnnvl_workspace_allreduce_int(comm, code)
+    size = _mnnvl_workspace_size(comm)
+    return (total & 0xFFFF) == size, total >> 16, size
 
 
 class FirstDraftRowSelect:
@@ -437,7 +453,12 @@ class SmallBatchDraftKernels:
 
 @torch.no_grad()
 def build_small_batch_draft(
-    decode: DecodeTarget, layer, lm_head, weights: DraftWeights
+    decode: DecodeTarget,
+    layer,
+    lm_head,
+    weights: DraftWeights,
+    *,
+    prepare_layer: Callable[[], None] | None = None,
 ) -> SmallBatchDraftKernels | None:
     """Construct the helper before KV profiling, with group-uniform setup failure."""
     if decode.mapping.tp_size not in (4, 8):
@@ -454,7 +475,26 @@ def build_small_batch_draft(
     except Exception as exc:
         # A rank-local layout/inspection failure must still reach the vote.
         logger.warning(f"Small-batch MTP eligibility check failed: {exc!r}")
-    if not _all_succeeded(comm, eligible):
+    # DraftExchangeWorkspace honors TRTLLM_FORCE_MNNVL_AR in addition to is_multi_node().
+    # Agree on both eligibility and the requested handle mode within one TP-group exchange
+    # so every rank takes the same next step, reusing DecodeTarget.__init__'s capability
+    # decision whenever handle modes match.
+    force_fabric = (
+        os.environ.get("TRTLLM_FORCE_MNNVL_AR", "0") == "1" and not decode.mapping.is_multi_node()
+    )
+    all_eligible, force_count, group_size = _vote_eligibility_and_force_fabric(
+        comm, eligible, force_fabric
+    )
+    if not all_eligible:
+        return None
+    if 0 < force_count < group_size:
+        logger.warning(
+            "Small-batch MTP disabled: TP ranks disagree on TRTLLM_FORCE_MNNVL_AR handle mode"
+        )
+        return None
+    if force_count == group_size and not mcast_group_supported(
+        decode.mapping, use_fabric_handle=True
+    ):
         return None
     # The collective workspace completes on all ranks before local allocations.
     table_exchange = (
@@ -465,6 +505,8 @@ def build_small_batch_draft(
     sample_exchange = DraftExchangeWorkspace.for_sample_glue(decode.mapping)
     error, state = None, None
     try:
+        if prepare_layer is not None:
+            prepare_layer()
         state = SmallBatchDraftKernels(
             decode, layer, lm_head, weights, sample_exchange, table_exchange, draft_len=draft_len
         )
