@@ -14429,6 +14429,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Nothing of the id is left to free, so a new request with the same id takes the normal path.
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
         kv_cache.discard_pending_stats()
         if isinstance(self._deferred_closes, tuple):
             self._deferred_closes = deque()
@@ -14450,6 +14451,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     self._sharing._on_free(request_id, kv_cache)
                 kv_cache.close()
             finally:
+                if getattr(self, "num_locality_domains", 1) > 1:
+                    self._locality_domain_load[kv_cache.locality_domain_id] -= 1
                 self.impl.clear_stats_excluded(request_id)
         return True
 
