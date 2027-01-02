@@ -97,7 +97,10 @@ class JsonModeEval(Evaluator):
                 all_corrections.append(False)
                 all_grammar_corrections.append(False)
                 continue
-            all_corrections.append(output_json == json.loads(ref))
+            # JSON booleans are distinct from numeric values, even in containers.
+            reference_validator = jsonschema.Draft202012Validator(
+                {"const": json.loads(ref)})
+            all_corrections.append(reference_validator.is_valid(output_json))
             all_grammar_corrections.append(True)
 
         acc = np.mean(all_corrections) * 100
