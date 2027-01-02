@@ -362,6 +362,7 @@ async def test_protected_ctx_lease_covers_reservation_and_post(
     monkeypatch: pytest.MonkeyPatch, cancel_reserve: bool
 ) -> None:
     """Charge one delegated placement until CTX finishes, even across its original expiry."""
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", Mock())
     service = _service(monkeypatch)
     service._config.ctx_router_config = RouterConfig(
         type="load_balancing", server_role=ServerRole.CONTEXT
