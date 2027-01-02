@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 from dataclasses import replace
 
 import pytest
@@ -87,6 +88,8 @@ def _route(
     load_format=None,
     checkpoint_format=None,
     max_batch_size: int | None = None,
+    max_num_tokens: int | None = None,
+    kv_cache_dtype: str = "auto",
     **recipe,
 ):
     text_settings = dict(
@@ -124,6 +127,7 @@ def _route(
             gpus_per_node=gpus_per_node,
         ),
         quant_config=QuantConfig(quant_algo=quant, **recipe),
+        **({} if max_num_tokens is None else {"max_num_tokens": max_num_tokens}),
     )
     if quant in (QuantAlgo.MIXED_PRECISION, QuantAlgo.MXFP8):
         layout = WeightLayout.from_config(replace(model, moe_load_balancer=None))
@@ -158,6 +162,7 @@ def _route(
         lm_head_output_dtype=lm_head_output_dtype,
         force_dynamic_quantization=force_dynamic_quantization,
         kv_cache_config=KvCacheConfig(
+            dtype=kv_cache_dtype,
             tokens_per_block=tokens_per_block,
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
@@ -165,7 +170,12 @@ def _route(
             max_attention_window=max_attention_window,
         ),
     )
-    if load_format is not None or checkpoint_format is not None or max_batch_size is not None:
+    if (
+        load_format is not None
+        or checkpoint_format is not None
+        or max_batch_size is not None
+        or max_num_tokens is not None
+    ):
         update = {}
         if load_format is not None:
             update["load_format"] = load_format
@@ -173,6 +183,8 @@ def _route(
             update["checkpoint_format"] = checkpoint_format
         if max_batch_size is not None:
             update["max_batch_size"] = max_batch_size
+        if max_num_tokens is not None:
+            update["max_num_tokens"] = max_num_tokens
         args = args.model_copy(update=update)
     return route(model, args, capability)
 
@@ -1994,3 +2006,408 @@ def test_num_mtp_layers_declaration(
         assert spec.num_nextn_predict_layers == expected_spec_layers
         assert spec.spec_dec_mode.is_mtp_eagle_one_model() is expect_eagle
         assert spec.max_draft_len == num_layers
+
+
+# FP8 KV pages: the family checks admit them and the text class of the routed target decides.
+# The MXFP8 SM90 target declares FP8 pages in its modeling.py, on the TP4 class that routing
+# returns for the deployments and settings of its accuracy evidence. A test that changes the
+# declaration does so for itself.
+_FP8_KV = {"kv_cache_dtype": "fp8"}
+_VLM = {"media_config": {"vision_config": {}, "image_token_id": 1}}
+
+
+def _mxfp8_sm90_text() -> type:
+    """The text class that routing returns for MXFP8 attention TP4 with MoE TP4 on SM90."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
+        ShortcutMxfp8Sm90Tp4ForCausalLM,
+    )
+
+    return ShortcutMxfp8Sm90Tp4ForCausalLM
+
+
+def _declare(monkeypatch: pytest.MonkeyPatch, target: type, kv: set[QuantAlgo]) -> None:
+    """Declare the KV page formats of one text target for one test, as its modeling.py would."""
+    monkeypatch.setattr(target, "kv_cache_quant_algos", frozenset(kv))
+
+
+@pytest.mark.parametrize("media", [False, True], ids=["causal_lm", "vlm"])
+def test_sm90_fp8_kv_requires_a_declaring_target(
+    monkeypatch: pytest.MonkeyPatch, media: bool
+) -> None:
+    deployment = dict(
+        capability=(9, 0), settings=_VLM if media else None, disable_mm_encoder=media, **_FP8_KV
+    )
+    # Without the declaration the target refuses FP8 pages.
+    _declare(monkeypatch, _mxfp8_sm90_text(), set())
+    with pytest.raises(NoTarget, match="FP8 pages requires a target that declares them"):
+        _route(QuantAlgo.MXFP8, 4, 4, **deployment)
+    # A composite reads the declaration of its text class.
+    _declare(monkeypatch, _mxfp8_sm90_text(), {QuantAlgo.FP8})
+    cls = _route(QuantAlgo.MXFP8, 4, 4, **deployment)
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    assert cls.__name__.endswith("ForConditionalGenerationV2") is media
+
+
+@pytest.mark.parametrize("tokens_per_block", [16, 32, 64, 128])
+def test_sm90_fp8_kv_admits_certified_page_sizes(tokens_per_block: int) -> None:
+    deployment = dict(capability=(9, 0), tokens_per_block=tokens_per_block, **_FP8_KV)
+    if tokens_per_block > 64:
+        with pytest.raises(NoTarget, match="tokens_per_block of 16, 32 or 64, not 128"):
+            _route(QuantAlgo.MXFP8, 4, 4, **deployment)
+        return
+    cls = _route(QuantAlgo.MXFP8, 4, 4, **deployment)
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+
+
+@pytest.mark.parametrize(
+    "world,moe_tp,attn_dp",
+    [(4, 2, False), (4, 1, False), (8, 8, False), (8, 4, False), (4, 4, True), (8, 1, True)],
+    ids=["tp4-moe_tp2", "tp4-moe_tp1", "tp8", "tp8-moe_tp4", "adp4-moe_tp4", "adp8"],
+)
+def test_sm90_mxfp8_fp8_kv_admits_only_the_layout_of_its_evidence(
+    world: int, moe_tp: int, attn_dp: bool
+) -> None:
+    """FP8 pages run on attention TP4 with MoE TP4 x EP1; other layouts keep BF16 KV.
+
+    Routing gives the other layouts the family class of the ModelCore, which declares no FP8
+    pages. A request for FP8 pages there names the layout.
+    """
+    layout = (world, attn_dp, moe_tp, world // moe_tp)
+    with pytest.raises(NoTarget) as refused:
+        _route(QuantAlgo.MXFP8, world, moe_tp, capability=(9, 0), attn_dp=attn_dp, **_FP8_KV)
+    assert "runs FP8 KV pages (kv_cache_config.dtype fp8) only on the deployments" in str(
+        refused.value
+    )
+    assert f"(world size, attention DP, MoE TP, MoE EP) is {layout}" in str(refused.value)
+    cls = _route(QuantAlgo.MXFP8, world, moe_tp, capability=(9, 0), attn_dp=attn_dp)
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    assert cls.__name__ == "ShortcutMxfp8Sm90ForCausalLM"
+
+
+@pytest.mark.parametrize(
+    "spec,field",
+    [
+        (None, None),
+        (_mtp(3), None),
+        (_mtp(3, {1: 3, 4: 2}), "draft_len_schedule"),
+        (_mtp(c=2), "max_concurrency"),
+    ],
+    ids=["no_mtp", "mtp3", "draft_len_schedule", "max_concurrency"],
+)
+def test_sm90_mxfp8_fp8_kv_requires_a_fixed_draft_length(
+    spec: MTPDecodingConfig | None, field: str | None
+) -> None:
+    if field is None:
+        cls = _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), spec=spec, **_FP8_KV)
+        assert cls.__name__ == "ShortcutMxfp8Sm90Tp4ForCausalLM"
+        return
+    with pytest.raises(NoTarget, match=f"speculative_config.{field} changes the MTP draft length"):
+        _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), spec=copy.deepcopy(spec), **_FP8_KV)
+    # The same deployment with BF16 KV runs the family class of the ModelCore.
+    cls = _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), spec=copy.deepcopy(spec))
+    assert cls.__name__ == "ShortcutMxfp8Sm90ForCausalLM"
+
+
+def test_fp8_kv_requires_sparse_attention() -> None:
+    with pytest.raises(NoTarget, match="Quantized KV requires sparse attention"):
+        _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), settings={"index_topk": None}, **_FP8_KV)
+
+
+def test_sm90_mxfp8_fp8_kv_refuses_force_deterministic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The accuracy evidence of FP8 pages does not cover FORCE_DETERMINISTIC=1."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="does not run FP8 KV pages under FORCE_DETERMINISTIC=1"):
+        _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), state="float32", **_FP8_KV)
+    cls = _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), state="float32")
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+
+
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,state",
+    [(None, 8, 2, "auto"), (QuantAlgo.MIXED_PRECISION, 4, 2, "float32")],
+    ids=["bf16", "nvfp4"],
+)
+def test_sm90_bf16_and_nvfp4_targets_refuse_fp8_kv(
+    quant: QuantAlgo | None, world: int, moe_tp: int, state: str
+) -> None:
+    with pytest.raises(NoTarget, match="Quantized KV with FP8 pages requires a target"):
+        _route(quant, world, moe_tp, capability=(9, 0), state=state, **_FP8_KV)
+
+
+def test_sm10x_targets_keep_their_cache_formats(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
+        ShortcutMxfp8ForCausalLM,
+    )
+
+    with pytest.raises(NoTarget, match="Quantized KV with FP8 pages requires a target"):
+        _route(QuantAlgo.MXFP8, 4, 2, capability=(10, 3), **_FP8_KV)
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MXFP8, 4, 2, capability=(10, 3), state="float16")
+    # A declaration does not reach kernels that the SM10x decoder does not bind.
+    _declare(monkeypatch, ShortcutMxfp8ForCausalLM, {QuantAlgo.FP8})
+    with pytest.raises(NoTarget, match="requires FP8 kernels; Mxfp8Decoder binds none"):
+        _route(QuantAlgo.MXFP8, 4, 2, capability=(10, 3), **_FP8_KV)
+
+
+def test_auto_cache_formats_stay_lossless_on_a_declaring_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The checkpoint names no KV algorithm: auto runs BF16 KV, which every target serves."""
+    text = _mxfp8_sm90_text()
+    refusal = text.cache_format_refusal.__func__
+    seen = []
+
+    def spy(cls, kv_quant, cache, *, mapping, spec, deterministic):
+        seen.append(kv_quant)
+        return refusal(
+            cls, kv_quant, cache, mapping=mapping, spec=spec, deterministic=deterministic
+        )
+
+    monkeypatch.setattr(text, "cache_format_refusal", classmethod(spy))
+    cls = _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0))
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    assert seen == [None]
+
+
+_MXFP8_SM90 = ("ShortcutMxfp8Sm90ForCausalLM", "Mxfp8Sm90Decoder")
+_MXFP8_SM90_TP4 = ("ShortcutMxfp8Sm90Tp4ForCausalLM", "Mxfp8Sm90Tp4Decoder")
+_LAYOUT = "(world size, attention DP, MoE TP, MoE EP) is "
+
+
+@pytest.mark.parametrize(
+    "world,moe_tp,attn_dp,options,target,decoder,unmet",
+    [
+        (4, 4, False, {}, *_MXFP8_SM90_TP4, None),
+        (4, 4, False, {"spec": _mtp(3)}, *_MXFP8_SM90_TP4, None),
+        (
+            4,
+            4,
+            False,
+            {"settings": _valid_media_settings(), "disable_mm_encoder": True},
+            "ShortcutMxfp8Sm90Tp4ForConditionalGenerationV2",
+            "Mxfp8Sm90Tp4Decoder",
+            None,
+        ),
+        (
+            4,
+            4,
+            False,
+            {"settings": _valid_media_settings()},
+            "ShortcutMxfp8Sm90ForConditionalGenerationV2",
+            "Mxfp8Sm90Decoder",
+            "the multimodal encoder tower runs (disable_mm_encoder is false)",
+        ),
+        (
+            4,
+            4,
+            False,
+            {"lora_config": LoraConfig(lora_target_modules=["attn_q"])},
+            *_MXFP8_SM90,
+            "lora_config sets LoRA adapters",
+        ),
+        (4, 2, False, {}, *_MXFP8_SM90, _LAYOUT + "(4, False, 2, 2)"),
+        (4, 1, False, {}, *_MXFP8_SM90, _LAYOUT + "(4, False, 1, 4)"),
+        (8, 8, False, {}, *_MXFP8_SM90, _LAYOUT + "(8, False, 8, 1)"),
+        (4, 1, True, {}, *_MXFP8_SM90, _LAYOUT + "(4, True, 1, 4)"),
+        (4, 4, True, {}, *_MXFP8_SM90, _LAYOUT + "(4, True, 4, 1)"),
+        (8, 1, True, {}, *_MXFP8_SM90, _LAYOUT + "(8, True, 1, 8)"),
+    ],
+    ids=[
+        "tp4",
+        "tp4-mtp",
+        "tp4-media_without_encoder",
+        "tp4-media_with_encoder",
+        "tp4-lora",
+        "tp4_moe_tp2_ep2",
+        "tp4_moe_ep4",
+        "tp8",
+        "adp4",
+        "adp4_moe_tp4",
+        "adp8",
+    ],
+)
+def test_sm90_mxfp8_binds_the_tp4_recipe_only_where_declared(
+    monkeypatch: pytest.MonkeyPatch,
+    world: int,
+    moe_tp: int,
+    attn_dp: bool,
+    options: dict[str, object],
+    target: str,
+    decoder: str,
+    unmet: str | None,
+) -> None:
+    """The SM90 MXFP8 ModelCore binds `Mxfp8Sm90Tp4Decoder` only for the deployments it declares.
+
+    These are attention TP4 with MoE TP4 x EP1 on one pipeline stage, without LoRA adapters and
+    without an encoder tower. They run the W8A8 recipe by default, can run FP8 KV pages and run
+    the chunked GDP prefill. Every other deployment that routes to the ModelCore keeps W8A16, BF16
+    KV pages and the family GDP prefill. It refuses TRTLLM_SHORTCUT_SM90_MXFP8_W8A8=1 and FP8 KV
+    pages, and the refusal names the condition that the deployment misses.
+    """
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import pack_substeps
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default import (
+        weights,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp import gdp_recurrent
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
+        gdp_chunk_prefill,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_pack import gdp_pack
+
+    def route(**extra: object) -> type:
+        return _route(
+            QuantAlgo.MXFP8,
+            world,
+            moe_tp,
+            capability=(9, 0),
+            attn_dp=attn_dp,
+            **copy.deepcopy(options),
+            **extra,
+        )
+
+    declared = decoder == "Mxfp8Sm90Tp4Decoder"
+    assert (unmet is None) is declared
+    monkeypatch.delenv(weights.W8A8_ENV, raising=False)
+    cls = route()
+    assert cls.__module__.split(".")[-2] == "mxfp8__sm_90__default"
+    assert cls.__name__ == target
+    text = getattr(cls, "llm_class", cls)
+    assert text.decoder_cls.__name__ == decoder
+    # The W8A8 recipe: on by default only where declared; elsewhere routing refuses "1".
+    assert text.decoder_cls.w8a8_recipe is declared
+    with monkeypatch.context() as mp:
+        mp.setenv(weights.W8A8_ENV, "1")
+        if declared:
+            assert route() is cls
+        else:
+            with pytest.raises(NoTarget) as refused:
+                route()
+            assert f"runs the W8A8 recipe ({weights.W8A8_ENV}=1) only on" in str(refused.value)
+            assert unmet in str(refused.value)
+    # FP8 KV pages: only the TP4 class declares them.
+    assert (QuantAlgo.FP8 in text.kv_cache_quant_algos) is declared
+    if declared:
+        assert route(**_FP8_KV) is cls
+    else:
+        with pytest.raises(NoTarget) as refused:
+            route(**_FP8_KV)
+        assert "runs FP8 KV pages (kv_cache_config.dtype fp8) only on" in str(refused.value)
+        assert unmet in str(refused.value)
+    # The GDP prefill: gdp_mixer reads the bindings off the decoder instance.
+    core = object.__new__(text.decoder_cls)
+    assert core.gdp_prefill_recurrence is (gdp_chunk_prefill if declared else gdp_recurrent)
+    assert core.gdp_prefill_pack is (gdp_pack if declared else pack_substeps)
+
+
+# Checkpoint settings at the bounds of the CELLS of the TP4 bindings. At attention TP4, 128 query
+# heads and 160 GDP heads are 32 and 40 per rank.
+_AT_THE_BOUNDS = {
+    "settings": {
+        "index_topk": 4096,
+        "num_attention_heads": 128,
+        "gdp_num_heads": 160,
+        "gdp_num_groups": 160,
+    },
+    "max_num_tokens": 32768,
+}
+
+
+@pytest.mark.parametrize(
+    "options,fp8_only,unmet",
+    [
+        ({}, False, None),
+        ({"spec": _mtp(3)}, False, None),
+        (_AT_THE_BOUNDS, False, None),
+        (
+            {"settings": {"gdp_g_clamp_value": 40.0}},
+            False,
+            "gdp_g_clamp_value is 40.0, not at most 20",
+        ),
+        (
+            {"settings": {"gdp_num_householder": 2}},
+            False,
+            "(gdp_num_householder, gdp_key_head_dim, gdp_head_dim) is (2, 128, 64), not (3, 128, 64)",
+        ),
+        (
+            {"settings": {"gdp_head_dim": 128}},
+            False,
+            "(gdp_num_householder, gdp_key_head_dim, gdp_head_dim) is (3, 128, 128), not (3, 128, 64)",
+        ),
+        (
+            {"settings": {"gdp_num_heads": 164, "gdp_num_groups": 164}},
+            False,
+            "41 GDP heads per rank exceed 40",
+        ),
+        ({"max_num_tokens": 32769}, False, "max_num_tokens is 32769, above 32768"),
+        (
+            {"spec": _mtp(3, {1: 3, 4: 2})},
+            False,
+            "speculative_config.draft_len_schedule changes the MTP draft length",
+        ),
+        (
+            {"spec": _mtp(c=2)},
+            False,
+            "speculative_config.max_concurrency changes the MTP draft length",
+        ),
+        ({"settings": {"index_head_dim": 64}}, True, "index_head_dim is 64, not 128"),
+        ({"settings": {"index_topk": 4100}}, True, "index_topk is 4100, above 4096"),
+        ({"settings": {"num_attention_heads": 132}}, True, "33 query heads per rank exceed 32"),
+    ],
+    ids=[
+        "in_domain",
+        "in_domain-mtp",
+        "in_domain-at_the_bounds",
+        "gdp_clamp_40",
+        "gdp_householder_2",
+        "gdp_value_dim_128",
+        "gdp_heads_41_per_rank",
+        "max_num_tokens_32769",
+        "draft_len_schedule",
+        "max_concurrency",
+        "fp8-index_head_dim_64",
+        "fp8-index_topk_4100",
+        "fp8-query_heads_33_per_rank",
+    ],
+)
+def test_sm90_mxfp8_tp4_class_serves_only_the_domains_of_its_bindings(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, object],
+    fp8_only: bool,
+    unmet: str | None,
+) -> None:
+    """Attention TP4 with MoE TP4 x EP1 runs the TP4 class only in the domains of its bindings.
+
+    The chunked GDP prefill and, with FP8 KV pages, the FP8 ops bound the checkpoint and the
+    engine limits. The accuracy evidence of the class also needs a fixed MTP draft length. Out of
+    a bound, the deployment runs the family class of the ModelCore with BF16 KV pages. A request
+    for FP8 KV pages or for TRTLLM_SHORTCUT_SM90_MXFP8_W8A8=1 is refused, and the refusal names
+    the condition.
+    """
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default import (
+        weights,
+    )
+
+    def route(**extra: object) -> type:
+        return _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), **copy.deepcopy(options), **extra)
+
+    monkeypatch.delenv(weights.W8A8_ENV, raising=False)
+    # The FP8 ops bound only FP8 KV pages: with BF16 KV pages the TP4 class serves.
+    served = unmet is None or fp8_only
+    cls = route()
+    assert (cls.__name__, cls.decoder_cls.__name__) == (_MXFP8_SM90_TP4 if served else _MXFP8_SM90)
+    with monkeypatch.context() as mp:
+        mp.setenv(weights.W8A8_ENV, "1")
+        if served:
+            assert route() is cls
+        else:
+            with pytest.raises(NoTarget) as refused:
+                route()
+            assert f"runs the W8A8 recipe ({weights.W8A8_ENV}=1) only on" in str(refused.value)
+            assert unmet in str(refused.value)
+    if unmet is None:
+        assert route(**_FP8_KV) is cls
+        return
+    with pytest.raises(NoTarget) as refused:
+        route(**_FP8_KV)
+    assert "runs FP8 KV pages (kv_cache_config.dtype fp8) only on" in str(refused.value)
+    assert unmet in str(refused.value)

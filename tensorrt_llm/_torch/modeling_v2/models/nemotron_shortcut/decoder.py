@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import nn
@@ -44,17 +44,20 @@ from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 from . import archs
 from .attention_metadata import attention_step_args
-from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
+from .gdp import GdpStep, _verify_conv, gdp_mixer, pack_substeps, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
-from .indexer import IndexPlan, IndexState
+from .indexer import Fp8KvOps, IndexPlan, IndexState
 from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
 from .kernels.moe.router import supports_fused_router
 from .lora import ShortcutLoraOwner
-from .moe import clamped_relu2_q, grouped_experts, routing_weights
+from .moe import _ACT_ROWS, clamped_relu2_q, grouped_experts, routing_weights
+from .ops.attention.index_scores import index_scores
+from .ops.attention.index_topk_rows import index_topk_rows
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -94,6 +97,7 @@ from .ops.residual.wide_residual_reads import wide_residual_reads
 from .ops.residual.wide_residual_reads_fp8 import wide_residual_reads_fp8
 from .ops.residual.wide_residual_reads_nvfp4 import wide_residual_reads_nvfp4
 from .ops.residual.wide_residual_reads_nvfp4_fp8 import wide_residual_reads_nvfp4_fp8
+from .ops.ssm.gdp import gdp_recurrent
 
 # Disaggregated context-only workers size ragged DEP Lamport workspaces for longer prompt chunks.
 # Default is unset (general serving); TRTLLM_DISAGG_ROLE=context is set by disaggregated launchers.
@@ -371,6 +375,46 @@ class ShortcutDecoder(DecoderModel):
     bf16_triton_kv = False
     nvfp4_kv_store = qsa_paged_kv_store_nvfp4
     nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4
+    #: The kernels of FP8 KV pages, or None when the decoder cannot run an FP8 KV cache.
+    fp8_kv_ops: ClassVar[Fp8KvOps | None] = None
+    #: Scores the BF16 index keys of a score pass, with the arguments and result of
+    #: `index_scores`. Each score pass of an index plan calls it, and a plan without a score pass
+    #: does not. NVFP4 index keys take `index_scores_nvfp4`. A target can bind a faster op of
+    #: that contract and keeps its inputs in the domain of that op. Bind an op instance or a
+    #: `functools.partial`, not a plain function.
+    index_scores_op: ClassVar[Callable[..., Any]] = index_scores
+    #: Keeps the top-k positions of each FP32 logits row in ascending order, with the arguments
+    #: and result of `index_topk_rows`. `IndexPlan.select` calls it for each pass after it scores
+    #: the keys. FP16 logits take `index_topk_rows_fp16`. The union attention of NVFP4 KV pages
+    #: selects with `_run_unsorted_topk` and does not call it. The attention layers and the MTP
+    #: layer share the op. A target can bind an op of that contract with a bitwise equal result,
+    #: such as the SM90 op `index_topk_rows_sm90`. The target keeps the inputs in the domain of
+    #: that op. Bind an op instance, not a plain function.
+    index_topk_op: ClassVar[Callable[..., torch.Tensor]] = index_topk_rows
+    #: Lays out a prefill step's GDP inputs as the substeps of `gdp_prefill_recurrence`, with the
+    #: arguments and result of `gdp.pack_substeps`. The GDP mixer reads it only for a bound
+    #: recurrence, so a layout bound alone does not change the prefill order. A target can bind a
+    #: kernel with a bitwise equal result, such as the SM90 copy kernel `gdp_pack`. Bind an op
+    #: instance, or a function as a staticmethod.
+    gdp_prefill_pack: ClassVar[Callable[..., tuple[torch.Tensor, ...]]] = staticmethod(
+        pack_substeps
+    )
+    #: Runs the recurrence over a prefill step's packed GDP substeps, with the arguments and result
+    #: of `gdp_recurrent`. Bind an op instance or a `functools.partial`, not a plain function. Where
+    #: the cuDNN chunked kernel does not run, the GDP mixer calls a bound recurrence in place of
+    #: the ordered kernel. The target keeps the inputs in the domain of the op: the mixer passes
+    #: an FP32 state. A target can bind the SM90 op `gdp_chunk_prefill`, which computes long steps
+    #: in chunked form and rounds differently, once its own accuracy runs pass. Under
+    #: FORCE_DETERMINISTIC=1 the constructor keeps `gdp_recurrent`.
+    gdp_prefill_recurrence: Callable[..., torch.Tensor] = gdp_recurrent
+    #: Convolves the candidates of an MTP verify step, with the arguments and result of
+    #: `gdp._verify_conv`. The GDP mixer calls it only when `tokens_per_decode > 1`. Plain decode
+    #: rows take `causal_conv_update`, and prefill rows take the prefill convolution. The default
+    #: calls the C++ convolution once per candidate position. A target can bind an op of that
+    #: contract with a bitwise equal result, such as the SM90 op `causal_conv_verify`. That op
+    #: convolves every candidate in one launch. The target keeps the inputs in the domain of that
+    #: op. Bind an op instance, or a function as a staticmethod.
+    gdp_verify_conv: ClassVar[Callable[..., torch.Tensor]] = staticmethod(_verify_conv)
 
     def __init__(self, model_config: Any) -> None:
         super().__init__(model_config)
@@ -392,6 +436,10 @@ class ShortcutDecoder(DecoderModel):
         # prompt_logprobs and return_context_logits project all prompt rows at once in FP32.
         # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        if self.batch_invariant:
+            # The chunked recurrence picks its kernel by the rows of the whole step. A request's
+            # GDP state would then depend on the requests batched with it.
+            self.gdp_prefill_recurrence = gdp_recurrent
         self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
         # Batched torch.matmul changes its kernel and reduction order with row count on SM107;
         # the ordered FP32 sum keeps each row independent of its co-batched rows.
@@ -405,9 +453,19 @@ class ShortcutDecoder(DecoderModel):
             if self.deterministic_allreduce
             else self._allreduce
         )
+        quant_config = model_config.quant_config
+        self.fp8_kv = quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache()
+        if self.fp8_kv and self.fp8_kv_ops is None:
+            raise ValueError(f"{type(self).__name__} binds no kernels for an FP8 KV cache.")
+        if self.fp8_kv and cfg.index_topk is None:
+            raise ValueError(
+                "An FP8 KV cache keeps its scales in the index-key pages and requires index_topk."
+            )
         self._attend = (
             self._attention_nvfp4
             if self.nvfp4_kv
+            else self._attention_fp8
+            if self.fp8_kv
             else self._attention_bf16_triton
             if (self.bf16_triton_kv and cfg.index_topk is not None)
             else self._attention_bf16
@@ -594,6 +652,9 @@ class ShortcutDecoder(DecoderModel):
                 bf16_triton_kv=self.bf16_triton_kv,
                 nvfp4_kv_store=self.nvfp4_kv_store,
                 nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+                fp8_kv_ops=self.fp8_kv_ops if self.fp8_kv else None,
+                index_scores_op=self.index_scores_op,
+                index_topk_op=self.index_topk_op,
             )
             if (self.index_topk is not None and attention_layers)
             else None
@@ -692,13 +753,12 @@ class ShortcutDecoder(DecoderModel):
                 out_buf.zero_()
                 return
             p = self._layer_by_id[layer_idx]
-            out_live = gdp_mixer(
-                self,
+            out_live = self._gdp_mixer(
                 p,
                 proj[:live],
                 bcg.md,
                 layer_idx,
-                step=bcg.gdp_step,
+                bcg.gdp_step,
                 projection=proj[:live],
                 out_buf=out_buf[:live],
             )
@@ -1203,6 +1263,42 @@ class ShortcutDecoder(DecoderModel):
             layer,
         )
 
+    def _gdp_mixer(
+        self,
+        p: Mapping[str, Any],
+        x: torch.Tensor,
+        md: Any,
+        layer_idx: int,
+        step: GdpStep | None,
+        *,
+        projection: torch.Tensor | None = None,
+        out_buf: torch.Tensor | None = None,
+        x_q: Any = None,
+    ) -> torch.Tensor:
+        """Mix the T rows ``x`` through GDP block ``layer_idx``; returns [T, gdp_v] in ``x.dtype``.
+
+        The Targets call it for each GDP block of each step, with the [T, hidden] block input as
+        ``x``. The GDP break of the breakable CUDA graph passes the projected live rows as ``x``
+        and as ``projection``. The mixer also advances the block's convolution and recurrent
+        state in the cache. A target's decoder can override it, for example to run a fused kernel
+        on decode steps and call super() on prefill steps. The override calls super() for each
+        step outside the domain of its kernel. The Targets also call it inside CUDA graph
+        capture, so an override keeps the shapes and dtypes of gdp_mixer. The default is
+        gdp_mixer with the same arguments. A given ``projection`` replaces the input projection
+        of ``x``, ``out_buf`` receives the output, and ``x_q`` is the quantized form of ``x``.
+        """
+        return gdp_mixer(
+            self,
+            p,
+            x,
+            md,
+            layer_idx,
+            step=step,
+            projection=projection,
+            out_buf=out_buf,
+            x_q=x_q,
+        )
+
     def attention(
         self,
         local_layer: int,
@@ -1258,6 +1354,22 @@ class ShortcutDecoder(DecoderModel):
             plan_o=p.get("plan_o") if return_quantized else None,
             return_quantized=True,
         )
+
+    @staticmethod
+    def _attention_fp8(
+        local_layer: int,
+        p: dict[str, Any],
+        qkv: torch.Tensor,
+        iq: torch.Tensor | None,
+        step: dict[str, Any],
+        md: Any,
+        plan: IndexPlan,
+        layer: int,
+        *,
+        return_quantized: bool = True,
+    ) -> tuple[torch.Tensor, None]:
+        del return_quantized
+        return plan.attend_fp8(layer, qkv, iq), None
 
     @staticmethod
     def _attention_bf16_triton(
@@ -1754,12 +1866,17 @@ class Sm90ShortcutDecoder(ShortcutDecoder):
 
     def _moe_views(self, prefix: str) -> dict:
         views = super()._moe_views(prefix)
-        if self.batch_invariant:
+        if isinstance(views["experts_up"], torch.Tensor):
+            # A prefill step can route many more expert rows than a decode graph. The bound keeps
+            # the activation temporaries of such a step to _ACT_ROWS rows, with a bitwise equal
+            # result. The SM90 quantized experts bound theirs in grouped_chunked_experts.
             views["expert_op"] = (
-                partial(grouped_experts, mm_fn=grouped_mm_sm90)
-                if isinstance(views["experts_up"], torch.Tensor)
-                else partial(views["expert_op"], batch_invariant=True)
+                partial(grouped_experts, mm_fn=grouped_mm_sm90, act_rows=_ACT_ROWS)
+                if self.batch_invariant
+                else partial(grouped_experts, act_rows=_ACT_ROWS)
             )
+        elif self.batch_invariant:
+            views["expert_op"] = partial(views["expert_op"], batch_invariant=True)
         return views
 
     def _read_streams(
@@ -1959,7 +2076,7 @@ class _DecoderTarget:
                     else:
                         u = tp_reduce(
                             core.mm(
-                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                 p["gdp_out"],
                             )
                         )
@@ -2014,7 +2131,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2061,7 +2178,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2182,7 +2299,7 @@ class _DecoderTarget:
                         else:
                             u = tp_reduce(
                                 core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step, x_q=x_q),
+                                    core._gdp_mixer(p, x, md, i, prepared.gdp_step, x_q=x_q),
                                     p["gdp_out"],
                                 )
                             )
@@ -2510,9 +2627,61 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
         return logits if keep_lm_head_dtype else widen_logits_to_fp32(logits)
 
 
+# The CELLS of the FP8 KV ops certify these page sizes.
+_FP8_KV_TOKENS_PER_BLOCK = frozenset({16, 32, 64})
+
+
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    #: The quantized KV page formats this target serves, apart from the NVFP4 pages of the
+    #: mixed-precision checkpoint, which the family routing admits. A target that declares FP8
+    #: pages binds their kernels on its decoder (`ShortcutDecoder.fp8_kv_ops`).
+    kv_cache_quant_algos: ClassVar[frozenset[QuantAlgo]] = frozenset()
+
+    @classmethod
+    def cache_format_refusal(
+        cls,
+        kv_quant: QuantAlgo | None,
+        cache: Any,
+        *,
+        mapping: Any,
+        spec: Any,
+        deterministic: bool,
+    ) -> str | None:
+        """Return why this target cannot serve the KV cache format, or None when it can.
+
+        Routing calls this before any weight loads, after the family checks, on the text
+        class of the routed target. A target that declares FP8 pages can refuse the
+        deployments that its accuracy evidence does not cover, by layout (`mapping`), by
+        speculative decoding (`spec`) or under FORCE_DETERMINISTIC=1 (`deterministic`).
+
+        Args:
+            kv_quant: The KV algorithm the engine runs (`engine_kv_cache_quant_algo`); None
+                for a BF16 KV cache.
+            cache: The `kv_cache_config` of the deployment.
+            mapping: The `Mapping` of the deployment.
+            spec: The speculative-decoding config of the deployment, or None.
+            deterministic: Whether FORCE_DETERMINISTIC=1 requires batch-invariant kernels.
+        """
+        if kv_quant != QuantAlgo.FP8:
+            return None
+        if QuantAlgo.FP8 not in cls.kv_cache_quant_algos:
+            return (
+                "Quantized KV with FP8 pages requires a target that declares them; "
+                f"{cls.__name__} does not."
+            )
+        decoder = getattr(cls, "decoder_cls", None)
+        if decoder is not None and decoder.fp8_kv_ops is None:
+            return (
+                f"Quantized KV with FP8 pages requires FP8 kernels; {decoder.__name__} binds none."
+            )
+        if cache.tokens_per_block not in _FP8_KV_TOKENS_PER_BLOCK:
+            return (
+                "Quantized KV with FP8 pages requires kv_cache_config.tokens_per_block of "
+                f"16, 32 or 64, not {cache.tokens_per_block}."
+            )
+        return None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> str:

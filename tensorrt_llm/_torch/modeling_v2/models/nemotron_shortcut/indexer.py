@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import os
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +58,34 @@ _DENSE_KV_ALL_TOKENS = 1 << 19
 _DENSE_KV_TOKENS = 1 << 21
 
 
+@dataclass(frozen=True)
+class Fp8KvOps:
+    """The kernels that write and read FP8 KV pages. A decoder class binds them at load.
+
+    An FP8 KV cache stores K and V as E4M3 HND pages (`get_fp8_kv_buffers`) and one packed
+    FP8 index-key page per token block (`get_fp8_index_page`). That page holds the E4M3
+    index keys and the FP32 index-key, K and V scales of its tokens. Every op takes the
+    packed page where the BF16 ops take the BF16 index-key view:
+
+    - `kv_store(k, v, k_cache, v_cache, index_page, requests, positions, block_table, tpb)`
+      quantizes the `[N, 1, D]` K/V rows and writes their pages and scales;
+    - `index_store(keys, index_page, k_offsets, slot_scale, requests, positions)` quantizes
+      the `[N, index_dim]` index keys, as `index_key_store` writes BF16 keys;
+    - `index_scores(q, index_page, k_offsets, slot_scale, requests, lengths, tile_row0,
+      tile_rows, logits, splits, block_m)` fills FP32 logits, as `index_scores` does;
+    - `sparse_gqa(q, k_cache, v_cache, index_page, block_table, selected, requests, tpb,
+      softmax_scale, *, batch_invariant)` returns `[N, heads, D]` attention outputs.
+
+    A binding fixes the other constants of an op with `functools.partial`, for example
+    `partial(index_scores_fp8, q_fp8=True)`.
+    """
+
+    kv_store: Callable[..., Any]
+    index_store: Callable[..., Any]
+    index_scores: Callable[..., Any]
+    sparse_gqa: Callable[..., Any]
+
+
 class _Layout:
     """The physical index-key views and K/V page addressing for one cache manager."""
 
@@ -68,18 +97,23 @@ class _Layout:
         index_dim: int,
         nvfp4_kv: bool,
         bf16_triton_kv: bool = False,
+        fp8_kv: bool = False,
     ) -> None:
         self.manager = weakref.ref(manager)
-        self.nvfp4_index = bool(getattr(manager, "nvfp4_index_key", False))
+        # FP8 KV pages keep their index keys in the packed FP8 index page.
+        self.nvfp4_index = not fp8_kv and bool(getattr(manager, "nvfp4_index_key", False))
         self.views = {}
         self.nvfp4_planes = {}
         self.bf16_planes = {}
+        self.fp8_planes = {}
         self.layer_in_pool = {}
         pools = set()
         for layer in layers:
             if layer not in manager.layer_offsets:
                 continue
-            if self.nvfp4_index:
+            if fp8_kv:
+                view = manager.get_fp8_index_page(layer)
+            elif self.nvfp4_index:
                 view = manager.get_index_k_buffer(
                     layer, head_dim=index_dim // 2 + index_dim // 16, dtype=torch.uint8
                 )
@@ -91,6 +125,9 @@ class _Layout:
             if nvfp4_kv:
                 data, scales = manager.get_nvfp4_kv_buffers(layer)
                 self.nvfp4_planes[layer] = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
+            elif fp8_kv:
+                # The packed index page also holds the K and V scales of its tokens.
+                self.fp8_planes[layer] = (*manager.get_fp8_kv_buffers(layer), view)
             elif bf16_triton_kv:
                 self.bf16_planes[layer] = manager.get_bf16_kv_buffers(layer)
             row = manager.layer_offsets[layer]
@@ -283,17 +320,6 @@ def _run_unsorted_topk(
     return index_topk_rows_unsorted(logits, lengths, indices, row_starts=row_starts)
 
 
-def _run_sorted_topk(
-    logits: torch.Tensor,
-    lengths: torch.Tensor,
-    indices: torch.Tensor,
-) -> torch.Tensor:
-    """Dispatch ascending causal top-k to the single-format FP16 or FP32 OpWrapper."""
-    if logits.dtype == torch.float16:
-        return index_topk_rows_fp16(logits, lengths, indices, sorting="ascending")
-    return index_topk_rows(logits, lengths, indices)
-
-
 class IndexPlan:
     """One step shared by the attention layers. Each row names a request and an absolute position."""
 
@@ -318,6 +344,9 @@ class IndexPlan:
         enable_pdl: bool = True,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        fp8_kv_ops: Fp8KvOps | None = None,
+        index_scores_op: Any = index_scores,
+        index_topk_op: Any = index_topk_rows,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -336,10 +365,18 @@ class IndexPlan:
         self.enable_pdl = enable_pdl
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
+        self.fp8_kv_ops = fp8_kv_ops
+        # BF16 index keys take the decoder's op; FP8 index pages take the FP8 one.
+        self._index_scores = index_scores_op if fp8_kv_ops is None else fp8_kv_ops.index_scores
+        self._index_topk = index_topk_op
         self.causal_indices = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
-            if (getattr(layout, "nvfp4_planes", None) or getattr(layout, "bf16_planes", None))
+            if (
+                getattr(layout, "nvfp4_planes", None)
+                or getattr(layout, "bf16_planes", None)
+                or fp8_kv_ops is not None
+            )
             else None
         )
         self.union = bool(getattr(layout, "nvfp4_planes", None)) and (
@@ -366,6 +403,16 @@ class IndexPlan:
 
     def store(self, layer: int, keys: torch.Tensor) -> None:
         """Store this layer's [tokens, index_dim] keys, including those from dense steps."""
+        if self.fp8_kv_ops is not None:
+            self.fp8_kv_ops.index_store(
+                keys,
+                self.layout.views[layer],
+                self.offsets[:, 0],
+                self.layout.slot_scale,
+                self.requests,
+                self.positions,
+            )
+            return
         store_fn = index_key_store_nvfp4 if self.layout.nvfp4_index else index_key_store
         store_fn(
             keys,
@@ -407,7 +454,8 @@ class IndexPlan:
                 is_decode=is_decode,
             )
             return
-        index_scores(
+        # BF16 index keys take the decoder's op; FP8 index pages take the FP8 one.
+        self._index_scores(
             q,
             self.layout.views[layer],
             self.offsets[:, 0],
@@ -469,7 +517,11 @@ class IndexPlan:
                 work.block_m,
                 is_decode=work.is_decode,
             )
-            _run_sorted_topk(logits, self.lengths[rows], indices[rows])
+            # FP16 logits take `index_topk_rows_fp16`; FP32 logits take the decoder's op.
+            if logits.dtype == torch.float16:
+                index_topk_rows_fp16(logits, self.lengths[rows], indices[rows], sorting="ascending")
+            else:
+                self._index_topk(logits, self.lengths[rows], indices[rows])
             if out is not None:
                 index_pool_rows(
                     indices[rows],
@@ -536,6 +588,37 @@ class IndexPlan:
             enable_pdl=self.enable_pdl,
         ).flatten(1)
         return (flat_out, None) if return_quantized else flat_out
+
+    def attend_fp8(self, layer: int, qkv: torch.Tensor, index_q: torch.Tensor) -> torch.Tensor:
+        """Append E4M3 K/V and their scales to FP8 pages and attend to the selected tokens."""
+        k_cache, v_cache, index_page = self.layout.fp8_planes[layer]
+        _, kv_heads, page_size, head_dim = k_cache.shape
+        heads = qkv.view(qkv.shape[0], -1, head_dim)
+        q, k, v = heads.split((heads.shape[1] - 2 * kv_heads, kv_heads, kv_heads), dim=1)
+        self.fp8_kv_ops.kv_store(
+            k,
+            v,
+            k_cache,
+            v_cache,
+            index_page,
+            self.requests,
+            self.positions,
+            self.block_table,
+            page_size,
+        )
+        selected = self.select(layer, index_q)
+        return self.fp8_kv_ops.sparse_gqa(
+            q,
+            k_cache,
+            v_cache,
+            index_page,
+            self.block_table,
+            selected,
+            self.requests,
+            page_size,
+            head_dim**-0.5,
+            batch_invariant=self.batch_invariant,
+        ).flatten(1)
 
     def attend_bf16(self, layer: int, qkv: torch.Tensor, index_q: torch.Tensor) -> torch.Tensor:
         """Append BF16 K/V into HND pages and attend to the selected logical token indices."""
@@ -898,6 +981,9 @@ class IndexState:
         bf16_triton_kv: bool = False,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        fp8_kv_ops: Fp8KvOps | None = None,
+        index_scores_op: Any = index_scores,
+        index_topk_op: Any = index_topk_rows,
     ) -> None:
         if topk <= 0 or topk % 4:
             raise ValueError("Token-sparse attention requires a positive top-k divisible by four")
@@ -909,7 +995,7 @@ class IndexState:
         # TRTLLM_ENABLE_PDL defaults on ("1"); resolve once at load so per-step QSA never reads os.environ.
         self.enable_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
         self.nvfp4_kv = nvfp4_kv
-        self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv
+        self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv and fp8_kv_ops is None
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
         self.union = (
@@ -925,6 +1011,12 @@ class IndexState:
         self.item_rows = 0
         if self.union and _context_kernel.supports(heads_per_kv, head_dim):
             self.item_rows = _context_kernel.rows_per_item(heads_per_kv)
+        # Set only for an FP8 KV cache: its kernels read packed FP8 index pages and logical indices.
+        self.fp8_kv_ops = fp8_kv_ops
+        # Scores BF16 index keys with `index_scores`' arguments; unused with FP8 index pages.
+        self.index_scores_op = index_scores_op
+        # Keeps each row's top-k positions in ascending order with `index_topk_rows`' arguments.
+        self.index_topk_op = index_topk_op
         self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
         self._decode_tiles: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -995,7 +1087,7 @@ class IndexState:
         self._buffers = _DecodeBuffers(
             torch.empty(rows, self.topk, dtype=torch.int32, device=device),
             None
-            if (self.nvfp4_kv or self.bf16_triton_kv)
+            if (self.nvfp4_kv or self.bf16_triton_kv or self.fp8_kv_ops is not None)
             else torch.empty(1, rows, 2, self.topk, dtype=torch.int32, device=device),
             torch.empty(
                 score_rows,
@@ -1071,7 +1163,13 @@ class IndexState:
         layout = self._layouts.get(manager)
         if layout is None:
             layout = _Layout(
-                manager, md, self.layers, self.index_dim, self.nvfp4_kv, self.bf16_triton_kv
+                manager,
+                md,
+                self.layers,
+                self.index_dim,
+                self.nvfp4_kv,
+                self.bf16_triton_kv,
+                fp8_kv=self.fp8_kv_ops is not None,
             )
             self._layouts[manager] = layout
         return layout
@@ -1327,6 +1425,9 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            fp8_kv_ops=self.fp8_kv_ops,
+            index_scores_op=self.index_scores_op,
+            index_topk_op=self.index_topk_op,
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -1443,4 +1544,7 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            fp8_kv_ops=self.fp8_kv_ops,
+            index_scores_op=self.index_scores_op,
+            index_topk_op=self.index_topk_op,
         )

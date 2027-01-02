@@ -636,6 +636,7 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.multimodal import (
         ShortcutMxfp8Sm90ForConditionalGenerationV2,
+        ShortcutMxfp8Sm90Tp4ForConditionalGenerationV2,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.multimodal import (
         ShortcutNvfp4ForConditionalGenerationV2,
@@ -649,6 +650,7 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
         ShortcutBf16Sm90ForConditionalGenerationV2,
         ShortcutMxfp8ForConditionalGenerationV2,
         ShortcutMxfp8Sm90ForConditionalGenerationV2,
+        ShortcutMxfp8Sm90Tp4ForConditionalGenerationV2,
         ShortcutNvfp4ForConditionalGenerationV2,
         ShortcutNvfp4Sm90ForConditionalGenerationV2,
     ):

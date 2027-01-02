@@ -29,9 +29,14 @@ from tensorrt_llm._torch.pyexecutor._util import (
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import disagg_gen_prefetch_leases
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    Role,
     _compute_index_mapper_capacity,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    resolve_mamba_layer_masks,
+    resolve_mamba_state_layout,
+)
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig, MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
@@ -144,6 +149,58 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
         )
         is False
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "kv_algo, dtype, kv_bytes, index_bytes",
+    [
+        (None, DataType.BF16, 2 * 64 * 2, 32 * 2),
+        (QuantAlgo.NVFP4, DataType.NVFP4, 72, 32 * 2),
+        # E4M3 K and V; the index page packs an E4M3 key with four FP32 scale words.
+        (QuantAlgo.FP8, DataType.FP8, 2 * 64, 32 + 16),
+    ],
+)
+def test_index_page_registers_the_estimated_bytes(
+    monkeypatch: pytest.MonkeyPatch, kv_algo, dtype, kv_bytes, index_bytes
+) -> None:
+    """The estimate, the registered INDEX_KEY page and the per-token bytes agree per KV dtype."""
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
+    model = ModelConfig(
+        pretrained_config=_config(["linear_attention", "shortcut_moe_attn"]),
+        mapping=Mapping(),
+        quant_config=QuantConfig(kv_cache_quant_algo=kv_algo),
+    )
+    assert index_key_bytes_per_token(32, kv_dtype=dtype) == index_bytes
+    assert index_key_bytes_per_token(0, kv_dtype=dtype) == 0
+    assert NemotronShortcutCacheManager._estimate_attention_cache_cost(model, model.mapping) == (
+        kv_bytes + index_bytes,
+        0,
+        0,
+    )
+    spec = model.get_recurrent_state_spec()
+    mamba_mask, attention_mask = resolve_mamba_layer_masks(spec)
+    manager = NemotronShortcutCacheManager(
+        model_config=model,
+        dtype=dtype,
+        state_layout=resolve_mamba_state_layout(
+            spec,
+            model.mapping,
+            mamba_layer_mask=mamba_mask,
+            full_attention_layer_mask=attention_mask,
+            max_batch_size=1,
+        ),
+        mapping=model.mapping,
+        kv_cache_config=KvCacheConfig(),
+        tokens_per_block=16,
+    )
+    manager.num_local_layers = 2
+    manager.is_local_recurrent_layer = lambda local: local == 0
+    buffers = manager._extra_buffers_per_layer(tokens_per_block=16)
+    assert sorted(buffers) == [1]
+    assert [(str(b.role), b.size) for b in buffers[1]] == [(str(Role.INDEX_KEY), 16 * index_bytes)]
+    assert manager.get_layer_bytes_per_token(1, Role.INDEX_KEY) == index_bytes
+    assert manager.get_layer_bytes_per_token(0, Role.INDEX_KEY) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
@@ -266,6 +323,60 @@ def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index(
             for role in view.pool_role
         }
         assert {"key", "value", "key_block_scale", "value_block_scale", "index_key"} <= roles
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
+def test_fp8_kv_and_packed_index_views_share_slot_indices() -> None:
+    config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
+    model = ModelConfig(
+        pretrained_config=config,
+        mapping=Mapping(),
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+    )
+    cache = KvCacheConfig(max_tokens=128, enable_block_reuse=False, use_kv_cache_manager_v2=True)
+    manager = _disagg_manager(model, cache, NemotronShortcutCacheManager, None)
+    try:
+        planes = []
+        for layer in (1, 2):
+            k_view, v_view = manager.get_fp8_kv_buffers(layer)
+            page = manager.get_fp8_index_page(layer)
+            assert k_view.shape[1:] == (1, 32, config.head_dim)
+            assert v_view.shape == k_view.shape
+            assert k_view.dtype == v_view.dtype == torch.float8_e4m3fn
+            assert page.shape == (k_view.shape[0], 32, 1, config.index_head_dim + 16)
+            assert page.dtype == torch.uint8
+            planes.extend((k_view.view(torch.uint8), v_view.view(torch.uint8), page))
+        with pytest.raises(ValueError, match="require a BF16 KV cache"):
+            manager.get_bf16_kv_buffers(1)
+
+        # Two adjacent lifecycle slots must address distinct K, V and packed index pages
+        # even when both layers' pages are coalesced into the same physical pools.
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                plane[slot].fill_(2 * plane_id + slot)
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                assert (plane[slot] == 2 * plane_id + slot).all()
+
+        # Each attention layer stores two E4M3 64-element rows and a 32-byte E4M3 index key
+        # with four FP32 scale words.
+        expected_bytes = 2 * (2 * 64 + 32 + 16)
+        assert manager.get_cache_bytes_per_token() == expected_bytes
+        assert manager._estimate_attention_cache_cost(model, model.mapping) == (
+            expected_bytes,
+            0,
+            0,
+        )
+        roles = {
+            role
+            for group in build_page_table_from_manager(manager).layer_groups
+            for view in group.pool_views
+            for role in view.pool_role
+        }
+        assert {"key", "value", "index_key"} <= roles
+        assert "key_block_scale" not in roles
     finally:
         manager.shutdown()
 
