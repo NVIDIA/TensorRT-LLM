@@ -4771,6 +4771,28 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     return diskBlocksMigrated;
 }
 
+void StorageManager::setDiskHostReserveFraction(float fraction)
+{
+    TLLM_CHECK_WITH_INFO(fraction >= 0.0F && fraction <= 0.5F,
+        "Disk host reserve fraction must be in [0.0, 0.5], got %f", static_cast<double>(fraction));
+    if (!mHasDiskLevel || mLockStepDiskIo)
+    {
+        return;
+    }
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) == CacheTier::DISK)
+        {
+            mHostReserveFractionAt.at(level) = fraction;
+        }
+    }
+}
+
+float StorageManager::diskHostReserveFraction(CacheLevel level) const
+{
+    return mHostReserveFractionAt.at(level);
+}
+
 // ---------------------------------------------------------------------------
 // Query helpers
 // ---------------------------------------------------------------------------

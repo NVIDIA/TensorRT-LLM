@@ -18,6 +18,7 @@ import hashlib
 import math
 import os
 import sys
+import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from contextlib import AbstractContextManager
@@ -157,6 +158,7 @@ from ..conversation_activity import request_conversation_key
 from ..disagg_gen_prefetch import disagg_gen_prefetch_leases
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
+    DiskCalibIterationStats,
     KVCacheV2IterationStatsReport,
     KVCacheV2LifeCycleIterationStats,
     KVCacheV2PoolGroupIterationStats,
@@ -184,6 +186,11 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .disk_reserve_aimd import (
+    AdaptiveDiskReserveController,
+    DiskCalibDecision,
+    DiskCalibWindowStats,
+)
 from .dkv import Dkv, PeerRegion, make_dkv, map_peer_regions
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
@@ -3369,6 +3376,16 @@ class KVCacheManagerV2(BaseResourceManager):
     _enable_kv_pool_rebalance: bool = False
 
     _prefix_windows: _PrefixWindowRetention | None = None
+    _disk_reserve_controller: Optional[AdaptiveDiskReserveController] = None
+    _disk_calib_log_interval_s: float = 60.0
+    _disk_calib_log_start: float = 0.0
+    _disk_calib_window_start: float = 0.0
+    _disk_calib_window_required_write_bytes: int = 0
+    _disk_calib_window_background_write_bytes: int = 0
+    _disk_calib_window_deferred_pages: int = 0
+    _disk_calib_last_req_w_ratio: float = 0.0
+    _disk_calib_last_deferred_pages: int = 0
+    _disk_calib_last_host_immediate_free_bytes: int = 0
 
     def enable_prefix_window_retention(self) -> None:
         """Limit stale windows on a context worker that publishes its prompt."""
@@ -4853,6 +4870,11 @@ class KVCacheManagerV2(BaseResourceManager):
             self._setup_sparse_kv_offload(
                 kv_cache_config, net_max_seq_len, num_reserved_index_slots
             )
+        self._init_disk_reserve_controller(
+            kv_cache_config,
+            kv_cache_type=kv_cache_type,
+            host_quota=host_quota,
+        )
         if self._reserves_completion:
             # Permanent diagnostic allocations are not part of idle capacity.
             stats = self._get_storage_statistics(GPU_LEVEL)
@@ -12045,6 +12067,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # would cost a page index gather per context request for nothing.
         if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
             self._run_kv_connector_hooks(scheduled_batch)
+        if self._disk_reserve_controller is not None:
+            self._poll_disk_calib_step()
 
     def _run_kv_connector_hooks(self, scheduled_batch: ScheduledRequests) -> None:
         """Serve final-batch queries for connectors without source reservations."""
@@ -13813,6 +13837,7 @@ class KVCacheManagerV2(BaseResourceManager):
             suspended_requests=suspended_requests,
             resumed_requests=resumed_requests,
             disk_prefetch_blocks=disk_prefetch_blocks,
+            disk_calib_stats=self._collect_disk_calib_iteration_stats(),
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
             num_conversations=(
@@ -13846,6 +13871,222 @@ class KVCacheManagerV2(BaseResourceManager):
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
             alignment_forfeited_tokens=self._take_alignment_forfeit(),
+        )
+
+    def _init_disk_reserve_controller(
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        kv_cache_type: CacheTypeCpp,
+        host_quota: int,
+    ) -> None:
+        """Initialize the online disk-reserve controller from Layer-1 calibration params."""
+        now = time.monotonic()
+        self._disk_reserve_controller = None
+        self._disk_calib_log_start = now
+        self._disk_calib_window_start = now
+        self._disk_calib_window_required_write_bytes = 0
+        self._disk_calib_window_background_write_bytes = 0
+        self._disk_calib_window_deferred_pages = 0
+        self._disk_calib_last_req_w_ratio = 0.0
+        self._disk_calib_last_deferred_pages = 0
+        self._disk_calib_last_host_immediate_free_bytes = 0
+
+        params = getattr(self, "_disk_auto_calibrate_params", None)
+        if params is None:
+            return
+        if getattr(self, "_lock_step_disk_io", False):
+            return
+        if (
+            bool(getattr(kv_cache_config, "disk_write_through", False))
+            or float(params.reserve_fraction) <= 0.0
+        ):
+            return
+        owns_pool_stats = bool(
+            getattr(
+                self,
+                "_owns_disk_pool_stats",
+                not self.is_draft and kv_cache_type != CacheTypeCpp.CROSS,
+            )
+        )
+        if not owns_pool_stats:
+            return
+
+        effective_host_quota = int(host_quota)
+        impl = getattr(self, "impl", None)
+        get_quota = getattr(impl, "get_quota", None)
+        if callable(get_quota):
+            effective_host_quota = int(get_quota(CACHE_LEVEL1))
+        if effective_host_quota <= 0:
+            return
+
+        self._disk_reserve_controller = AdaptiveDiskReserveController(
+            host_quota_bytes=effective_host_quota,
+            initial_reserve_fraction=float(params.reserve_fraction),
+            initial_onboard_share=float(params.onboard_share),
+        )
+        self._disk_onboard_share = self._disk_reserve_controller.onboard_share
+        self._disk_evict_floor_fraction = self._disk_reserve_controller.evict_floor_fraction
+        self._disk_evict_floor_bytes = int(
+            self._disk_reserve_controller.host_quota_bytes
+            * self._disk_reserve_controller.evict_floor_fraction
+        )
+
+    def _sample_disk_calib_host_headroom(
+        self, secondary_stats_by_level: Optional[Sequence[Sequence[Any]]] = None
+    ) -> tuple[float, int]:
+        """Sample ``(min_group_free_fraction, immediate_free_bytes)`` across the host tier."""
+        snapshot_fn = getattr(getattr(self, "impl", None), "host_headroom_snapshot", None)
+        if callable(snapshot_fn):
+            snapshot = snapshot_fn()
+            if snapshot is not None and int(getattr(snapshot, "total_bytes", 0)) > 0:
+                min_free_frac = float(snapshot.min_group_free_fraction)
+                free_bytes = int(snapshot.immediate_free_bytes)
+                self._disk_calib_last_host_immediate_free_bytes = free_bytes
+                return min_free_frac, free_bytes
+
+        cache_tiers = getattr(self.impl, "cache_tier_list", ())
+        min_free_frac = 1.0
+        found_group = False
+        free_bytes = 0
+        for level, tier in enumerate(cache_tiers):
+            if tier != CacheTier.HOST_MEM:
+                continue
+            if (
+                secondary_stats_by_level is not None
+                and level >= 1
+                and (level - 1) < len(secondary_stats_by_level)
+            ):
+                level_stats = secondary_stats_by_level[level - 1]
+            else:
+                level_stats = self._get_storage_statistics(CacheLevel(level))
+            for stat in level_stats:
+                total = int(stat.total)
+                free = int(stat.free)
+                page_bytes = sum(int(sz) for sz in getattr(stat, "slot_sizes", ()))
+                free_bytes += free * page_bytes
+                if total > 0:
+                    min_free_frac = min(min_free_frac, free / total)
+                    found_group = True
+        if not found_group:
+            min_free_frac = 0.0
+        self._disk_calib_last_host_immediate_free_bytes = free_bytes
+        return min_free_frac, free_bytes
+
+    def _accumulate_disk_calib_sample(self, sample: Any) -> None:
+        """Fold one DiskIoIterationStats sample into the active calibration window."""
+        if self._disk_reserve_controller is None or getattr(self, "_lock_step_disk_io", False):
+            return
+        self._disk_calib_window_required_write_bytes += max(
+            0, int(getattr(sample, "required_write_bytes", 0))
+        )
+        self._disk_calib_window_background_write_bytes += max(
+            0, int(getattr(sample, "background_write_bytes", 0))
+        )
+        self._disk_calib_window_deferred_pages = max(
+            self._disk_calib_window_deferred_pages,
+            max(0, int(getattr(sample, "reserve_deferred_pages", 0))),
+        )
+
+    def _apply_disk_calib_decision(self, decision: DiskCalibDecision) -> None:
+        """Apply calibration outputs, guarding the C++ setter against lock-step and secondary roles."""
+        self._disk_onboard_share = decision.onboard_share
+        self._disk_evict_floor_fraction = decision.evict_floor_fraction
+        ctrl = self._disk_reserve_controller
+        if ctrl is not None:
+            self._disk_evict_floor_bytes = int(
+                ctrl.host_quota_bytes * decision.evict_floor_fraction
+            )
+        if getattr(self, "_lock_step_disk_io", False):
+            return
+        if not getattr(self, "_owns_disk_pool_stats", True):
+            return
+        if decision.reserve_changed:
+            self.impl.set_disk_host_reserve_fraction(decision.reserve_fraction)
+            self._host_reserve_fraction = decision.reserve_fraction
+
+    def _maybe_step_disk_reserve_controller(
+        self, *, now: Optional[float] = None
+    ) -> Optional[DiskCalibDecision]:
+        """Step the disk-reserve controller once at least ``fast_interval_s`` has elapsed."""
+        ctrl = self._disk_reserve_controller
+        if ctrl is None or getattr(self, "_lock_step_disk_io", False):
+            return None
+        current_time = time.monotonic() if now is None else now
+        elapsed = current_time - self._disk_calib_window_start
+        if elapsed < ctrl.fast_interval_s:
+            return None
+
+        min_free_frac, _ = self._sample_disk_calib_host_headroom()
+        req_writes = self._disk_calib_window_required_write_bytes
+        bg_writes = self._disk_calib_window_background_write_bytes
+        window_stats = DiskCalibWindowStats(
+            elapsed_s=elapsed,
+            required_write_bytes=req_writes,
+            background_write_bytes=bg_writes,
+            reserve_deferred_pages=self._disk_calib_window_deferred_pages,
+            min_group_free_fraction=min_free_frac,
+        )
+        self._disk_calib_last_req_w_ratio = req_writes / max(1, req_writes + bg_writes)
+        self._disk_calib_last_deferred_pages = self._disk_calib_window_deferred_pages
+
+        self._disk_calib_window_start = current_time
+        self._disk_calib_window_required_write_bytes = 0
+        self._disk_calib_window_background_write_bytes = 0
+        self._disk_calib_window_deferred_pages = 0
+
+        decision = ctrl.update(window_stats)
+        self._apply_disk_calib_decision(decision)
+        return decision
+
+    def _format_disk_calib_log(self) -> Optional[str]:
+        """Format the compact calibration summary line when auto-calibration is active."""
+        ctrl = self._disk_reserve_controller
+        if ctrl is None or getattr(self, "_lock_step_disk_io", False):
+            return None
+        if not getattr(self, "_owns_disk_pool_stats", True):
+            return None
+        gib = float(1 << 30)
+        return (
+            f"calib: reserve={ctrl.reserve_fraction:.3f} "
+            f"onboard_share={ctrl.onboard_share:.3f} "
+            f"host_free={self._disk_calib_last_host_immediate_free_bytes / gib:.2f}GiB "
+            f"deferred={self._disk_calib_last_deferred_pages} "
+            f"req_w_ratio={self._disk_calib_last_req_w_ratio:.3f}"
+        )
+
+    def _poll_disk_calib_step(self) -> None:
+        """Drive periodic calibration updates and compact logging from prepare_resources."""
+        ctrl = self._disk_reserve_controller
+        if ctrl is None or getattr(self, "_lock_step_disk_io", False):
+            return
+        owns_pool_stats = bool(getattr(self, "_owns_disk_pool_stats", True))
+        now = time.monotonic()
+        if now - self._disk_calib_window_start >= ctrl.fast_interval_s:
+            collect_io = getattr(self, "_collect_disk_io_stats", None)
+            if callable(collect_io):
+                collect_io(include_pool_stats=owns_pool_stats)
+            else:
+                drain_native = getattr(self.impl, "get_and_reset_disk_io_stats", None)
+                if callable(drain_native):
+                    self._accumulate_disk_calib_sample(
+                        drain_native(include_pool_stats=owns_pool_stats)
+                    )
+            self._maybe_step_disk_reserve_controller(now=now)
+        if owns_pool_stats and now - self._disk_calib_log_start >= self._disk_calib_log_interval_s:
+            self._disk_calib_log_start = now
+            calib_line = self._format_disk_calib_log()
+            if calib_line is not None:
+                logger.info(f"KV cache manager v2 disk {calib_line}")
+
+    def _collect_disk_calib_iteration_stats(self) -> Optional[DiskCalibIterationStats]:
+        """Snapshot disk-reserve calibration gauges while the controller is active."""
+        ctrl = self._disk_reserve_controller
+        if ctrl is None:
+            return None
+        return DiskCalibIterationStats(
+            host_reserve_fraction=ctrl.reserve_fraction,
+            onboard_reserve_share=ctrl.onboard_share,
         )
 
     def _connector_reports_cached_tokens(self) -> bool:

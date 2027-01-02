@@ -14,7 +14,7 @@
 # limitations under the License.
 """Unit tests for MetricsCollector and process_req_perf_metrics."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Dict
 
@@ -22,7 +22,10 @@ import pytest
 from prometheus_client import REGISTRY
 
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
-from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
+    DiskCalibIterationStats,
+    KVCacheV2IterationStatsReport,
+)
 from tensorrt_llm.bindings.executor import IterationStats
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import MAX_SPEC_DECODE_POSITION_LABELS, MetricsCollector
@@ -2184,3 +2187,30 @@ def test_worker_conversation_overflow_preserves_refresh_and_recovers(collector, 
         assert scrape(
             "conversation_tracking_overflow_total", dp_rank=2, window="10m", reason=limit
         ) == [1]
+
+
+def test_kv_disk_calib_gauges(
+    collector: MetricsCollector, scrape: Callable[..., list[float]]
+) -> None:
+    """Disk-reserve calibration gauges round-trip through iteration stats and omit when absent."""
+    empty_report = KVCacheV2IterationStatsReport(by_window_size={}, by_pool_group={})
+    empty_record = IterationStatsRecord(
+        IterationStats(), kv_iteration_stats=empty_report, attention_dp_rank=0
+    )
+    assert "iterDiskCalib" not in empty_record.to_dict()
+    collector.log_iteration_stats(empty_record.to_dict())
+    assert not scrape("kv_cache_host_reserve_fraction")
+    assert not scrape("kv_cache_disk_onboard_reserve_share")
+
+    report = KVCacheV2IterationStatsReport(
+        by_window_size={},
+        by_pool_group={},
+        disk_calib_stats=DiskCalibIterationStats(
+            host_reserve_fraction=0.14,
+            onboard_reserve_share=0.42,
+        ),
+    )
+    record = IterationStatsRecord(IterationStats(), kv_iteration_stats=report, attention_dp_rank=1)
+    collector.log_iteration_stats(record.to_dict())
+    assert scrape("kv_cache_host_reserve_fraction", dp_rank=1) == [pytest.approx(0.14)]
+    assert scrape("kv_cache_disk_onboard_reserve_share", dp_rank=1) == [pytest.approx(0.42)]

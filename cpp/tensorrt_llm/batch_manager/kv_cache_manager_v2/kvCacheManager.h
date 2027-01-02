@@ -463,6 +463,9 @@ public:
     void recordDiskPrefetchBlocks(int64_t numBlocks);
     // Return the number of disk-prefetched blocks since the last drain and reset it.
     int64_t getAndResetIterationDiskPrefetchBlocks();
+    // Dynamically update the disk tier's host reserve fraction (in [0.0, 0.5]) for subsequent
+    // maintainHostReserve() calls. No-op without a disk tier or under lock-step disk I/O.
+    void setDiskHostReserveFraction(float fraction);
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.
