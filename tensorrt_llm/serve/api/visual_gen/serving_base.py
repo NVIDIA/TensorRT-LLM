@@ -48,6 +48,13 @@ class VisualGenBaseServing:
         self._adjusted_steady_clock = adjusted_clock
         self._media_load_executor = media_load_executor
 
+    def _busy_response(self, exc: Exception) -> Response:
+        return self.create_error_response(
+            message=str(exc) or "A streaming session is currently active",
+            err_type="ServiceUnavailableError",
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+
     async def _generate(self, prompt: str,
                         params: "VisualGenParams") -> "VisualGenResult":
         """Submit one generation off the event loop; return its handle.

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The worker executor and the client of an engine that serves streaming sessions.
 
@@ -241,6 +241,10 @@ class StreamingDiffusionExecutor(DiffusionExecutor):
         for at most ``timeout`` seconds (``None``: no limit)."""
         if self._sender_failure_callback is not None:
             timeout = POLL_TIMEOUT if timeout is None else min(timeout, POLL_TIMEOUT)
+        # Bound each poll to a signed 32-bit millisecond count. The caller
+        # rechecks the original deadline after each poll.
+        if timeout is not None:
+            timeout = min(timeout, (2**31 - 1) // 1000)
         self._command_poller.poll(None if timeout is None else max(1, math.ceil(timeout * 1000)))
 
     def _drain_controls(self) -> List[Any]:
@@ -346,6 +350,12 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         # Populated from the READY signal.
         self.supports_sessions: bool = False
         super().__init__(args)
+        if self._ce_batch_collector is not None and self.supports_dynamic_batching:
+            logger.warning(
+                "With parallel_config.ulysses_head_plan, the streaming engine sends generation "
+                "requests one at a time. Set batching_config.max_batch_size to 1 to avoid "
+                "waiting max_queue_delay_ms per request."
+            )
 
     def _control_endpoint(self) -> Tuple[str, str]:
         """The control socket's bind address and the address a worker connects

@@ -934,6 +934,32 @@ def test_visual_gen_ulysses_mode_schema_matches_runtime(
             VisualGenArgs.model_validate(config)
 
 
+@pytest.mark.parametrize(
+    ("session_config", "valid"),
+    [
+        ({}, True),
+        ({"delivery_slots": 1, "idle_timeout": None}, True),
+        ({"delivery_slots": 0}, False),
+        ({"idle_timeout": 0}, False),
+        ({"unknown": True}, False),
+    ],
+)
+def test_visual_gen_session_schema_matches_streaming_runtime(
+    schemas: dict[str, dict], session_config: dict, valid: bool
+) -> None:
+    from tensorrt_llm.visual_gen.streaming_args import StreamingVisualGenArgs
+
+    config = {"session_config": session_config}
+    schema = schemas[generator.VISUAL_GEN_SCHEMA]
+    assert "--visual_gen_streaming" in schema["properties"]["session_config"]["description"]
+    assert Draft202012Validator(schema).is_valid(config) is valid
+    if valid:
+        StreamingVisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValueError):
+            StreamingVisualGenArgs.model_validate(config)
+
+
 _DECO_FIELD_CASES = [
     ({"basis": "shared"}, True),
     ({"basis": "separate"}, True),

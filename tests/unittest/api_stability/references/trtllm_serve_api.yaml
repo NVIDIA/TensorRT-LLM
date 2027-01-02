@@ -1951,6 +1951,438 @@ models:
         default: null
         status: prototype
         required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionOpenRequest:
+    fields:
+      type:
+        kind: extension
+        type: Literal['open']
+        default: open
+        status: prototype
+        required: false
+      prompt:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      seed:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      image_reference:
+        kind: extension
+        type: Optional[Union[MediaReferenceItem, List[MediaReferenceItem]]]
+        default: null
+        status: prototype
+        required: false
+      video_reference:
+        kind: extension
+        type: Optional[Union[MediaReferenceItem, List[MediaReferenceItem]]]
+        default: null
+        status: prototype
+        required: false
+      audio_reference:
+        kind: extension
+        type: Optional[Union[MediaReferenceItem, List[MediaReferenceItem]]]
+        default: null
+        status: prototype
+        required: false
+      size:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      width:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      height:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      num_frames:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      seconds:
+        kind: extension
+        type: Optional[float]
+        default: null
+        status: prototype
+        required: false
+      frame_rate:
+        kind: extension
+        type: Optional[float]
+        default: null
+        status: prototype
+        required: false
+      num_inference_steps:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      guidance_scale:
+        kind: extension
+        type: Optional[float]
+        default: null
+        status: prototype
+        required: false
+      max_sequence_length:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      negative_prompt:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      extra_params:
+        kind: extension
+        type: Optional[Dict[str, Any]]
+        default: null
+        status: prototype
+        required: false
+      model:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionSubmitInputItem:
+    fields:
+      name:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      value:
+        kind: extension
+        type: Any
+        default: null
+        status: prototype
+        required: false
+      bytes:
+        kind: extension
+        type: Optional[StrictInt]
+        default: null
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionSubmitRequest:
+    fields:
+      type:
+        kind: extension
+        type: Literal['submit']
+        default: submit
+        status: prototype
+        required: false
+      inputs:
+        kind: extension
+        type: List[SessionSubmitInputItem]
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionCloseRequest:
+    fields:
+      type:
+        kind: extension
+        type: Literal['close']
+        default: close
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionCapabilityInput:
+    fields:
+      name:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      type:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      policy:
+        kind: extension
+        type: Literal['queued', 'live']
+        default: queued
+        status: prototype
+        required: false
+      dtype:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      shape:
+        kind: extension
+        type: Optional[List[int]]
+        default: null
+        status: prototype
+        required: false
+      default:
+        kind: extension
+        type: Any
+        default: null
+        status: prototype
+        required: false
+      description:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionCapabilityStream:
+    fields:
+      name:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      kind:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      dtype:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      max_shape:
+        kind: extension
+        type: List[int]
+        default: null
+        status: prototype
+        required: true
+      axis:
+        kind: extension
+        type: int
+        default: 1
+        status: prototype
+        required: false
+      rate:
+        kind: extension
+        type: Optional[float]
+        default: null
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionCapabilitiesPayload:
+    fields:
+      inputs:
+        kind: extension
+        type: List[SessionCapabilityInput]
+        default: <factory:list>
+        status: prototype
+        required: false
+      streams:
+        kind: extension
+        type: List[SessionCapabilityStream]
+        default: null
+        status: prototype
+        required: true
+      initial_result:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
+      length:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      lockstep:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
+      queue_depth:
+        kind: extension
+        type: int
+        default: 8
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionOpenedResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['opened']
+        default: opened
+        status: prototype
+        required: false
+      session_id:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      capabilities:
+        kind: extension
+        type: SessionCapabilitiesPayload
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionAdmittedResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['admitted']
+        default: admitted
+        status: prototype
+        required: false
+      advance_index:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionRejectedResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['rejected']
+        default: rejected
+        status: prototype
+        required: false
+      reason:
+        kind: extension
+        type: SessionRejectedReason
+        default: null
+        status: prototype
+        required: true
+      message:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionResultStreamMeta:
+    fields:
+      name:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      dtype:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      shape:
+        kind: extension
+        type: List[int]
+        default: null
+        status: prototype
+        required: true
+      start:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      count:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionResultHeader:
+    fields:
+      type:
+        kind: extension
+        type: Literal['result']
+        default: result
+        status: prototype
+        required: false
+      sequence:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      advance_index:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      streams:
+        kind: extension
+        type: List[SessionResultStreamMeta]
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionDoneResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['done']
+        default: done
+        status: prototype
+        required: false
+      sequence:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      error:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionClosedResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['closed']
+        default: closed
+        status: prototype
+        required: false
+  tensorrt_llm.serve.api.visual_gen.protocol.SessionErrorResponse:
+    fields:
+      type:
+        kind: extension
+        type: Literal['error']
+        default: error
+        status: prototype
+        required: false
+      code:
+        kind: extension
+        type: SessionErrorCode
+        default: null
+        status: prototype
+        required: true
+      message:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
   tensorrt_llm.serve.decision.systemone.SystemOneRequest:
     fields:
       model:

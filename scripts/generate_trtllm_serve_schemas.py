@@ -1146,9 +1146,11 @@ def generate_disagg_schema() -> dict:
 
 def generate_visual_gen_schema() -> dict:
     """Describe the separate VisualGen engine-args YAML file."""
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VisualGenArgs
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.streaming_args import StreamingVisualGenArgs
 
-    schema = _schema_for(VisualGenArgs)
+    schema = _schema_for(StreamingVisualGenArgs)
+    schema["properties"]["session_config"]["description"] += " Requires --visual_gen_streaming."
     # Validation reads `algorithm` before choosing a branch of quant_attention_config: a mapping
     # that names it is the config of that algorithm, one without it a QuantAttentionConfig.
     # Require it on the other branches; the definitions keep their Python defaults.

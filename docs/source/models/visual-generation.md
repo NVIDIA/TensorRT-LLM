@@ -117,7 +117,7 @@ See [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/m
 
 ### Serving Endpoints
 
-When served via `trtllm-serve`, the following OpenAI-compatible endpoints are available:
+The VisualGen server provides the following endpoints:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
@@ -130,6 +130,11 @@ When served via `trtllm-serve`, the following OpenAI-compatible endpoints are av
 | `/v1/videos/{id}/content` | GET | Download generated video |
 | `/v1/videos/{id}` | DELETE | Delete generated video |
 | `/v1/videos` | GET | List all videos |
+| `/v1/sessions` | WebSocket | Prototype streaming sessions with `--visual_gen_streaming` |
+
+The session route requires a session-capable pipeline with host outputs.
+An active session reserves the model instance. Other generation requests on
+that instance receive HTTP 503. See the [session protocol](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/visual_gen/serve/README.md#interactive-sessions-over-websocket).
 
 The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (model inference) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks the end of inference; the video is downloadable via `/content` once `completed`.
 

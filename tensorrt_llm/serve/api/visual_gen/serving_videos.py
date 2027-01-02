@@ -47,10 +47,10 @@ from tensorrt_llm.serve.api.visual_gen.serving_base import (
     VisualGenServingArgs,
 )
 from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
+from tensorrt_llm.visual_gen.session_errors import EngineBusy
 
 if TYPE_CHECKING:
-    # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
-    # whole visual_gen tree into every LLM serving process.
+    # Keep the engine and media dependencies out of the protocol import path.
     from tensorrt_llm.visual_gen.output import VisualGenOutput
     from tensorrt_llm.visual_gen.params import VisualGenParams
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
@@ -463,6 +463,8 @@ class VideoServing(VisualGenBaseServing):
                 output = await handle.aresult()
             except ValidationError as exc:
                 return render_visual_gen_validation_error(exc, self.create_error_response)
+            except EngineBusy as exc:
+                return self._busy_response(exc)
             except ValueError as exc:
                 logger.error(f"Video request error: {exc}")
                 return self.create_error_response(str(exc), status_code=HTTPStatus.BAD_REQUEST)
@@ -735,6 +737,8 @@ class VideoServing(VisualGenBaseServing):
 
         except ValidationError as exc:
             return render_visual_gen_validation_error(exc, self.create_error_response)
+        except EngineBusy as exc:
+            return self._busy_response(exc)
         except ValueError as e:
             logger.error(f"Async video request error: {e}")
             return self.create_error_response(str(e), status_code=HTTPStatus.BAD_REQUEST)

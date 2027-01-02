@@ -21,10 +21,11 @@ CI keeps only test entries containing ``visual_gen/``, still run it.
 import inspect
 
 import pytest
-from test_common.serve.app_factory import isolated_serve_env
+from test_common.serve.app_factory import VisualGenConfig, isolated_serve_env
 from test_common.serve.routes import (
     VISUAL_GEN_CONFIGS,
     compare,
+    effective_routes,
     format_failure,
     read_reference,
     snapshot_config,
@@ -67,6 +68,8 @@ def test_visual_gen_routes_use_plain_api_route(config, tmp_path):
         methods, path, cls = record.split(" ")[:3]
         if path in _DOC_ROUTES:
             assert cls == "Route", record
+        elif path == "/v1/sessions":
+            assert (methods, cls) == ("WEBSOCKET", "APIWebSocketRoute"), record
         else:
             assert cls == "APIRoute", (
                 f"{record}: standalone VisualGenServer registers FastAPI's plain APIRoute "
@@ -99,3 +102,18 @@ def test_visual_gen_openapi_descriptions_match_handlers(config, tmp_path):
     assert paths["/v1/videos/sync"]["post"]["description"].startswith(
         "Synchronous video generation endpoint"
     )
+
+
+def test_session_route_is_local_to_the_streaming_app(tmp_path):
+    def session_routes(enable_sessions):
+        with isolated_serve_env(tmp_path) as env:
+            app = env.build_visual_gen_server(VisualGenConfig(enable_sessions=enable_sessions)).app
+            return [
+                type(route).__name__
+                for path, route in effective_routes(app)
+                if path == "/v1/sessions"
+            ]
+
+    assert session_routes(True) == ["APIWebSocketRoute"]
+    # Building one streaming app must leave the default router unchanged.
+    assert session_routes(False) == []
