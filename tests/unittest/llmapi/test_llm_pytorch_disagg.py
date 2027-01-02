@@ -226,12 +226,16 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
     )
 
     backend = "NIXL"
+    # The first KV handoff includes transport setup. Cancellation requires live decode.
+    transfer_timeout_ms = 30_000
     llm_ctx = LLM(
         model=llama_model_path,
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend,
+            kv_transfer_timeout_ms=transfer_timeout_ms,
+            transceiver_runtime=transceiver_runtime,
         ),
         **llm_args_extra,
     )
@@ -241,7 +245,9 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend,
+            kv_transfer_timeout_ms=transfer_timeout_ms,
+            transceiver_runtime=transceiver_runtime,
         ),
         **llm_args_extra,
     )
@@ -288,6 +294,11 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
                 ):
                     break
             else:
+                # Surface a queued transfer error before reporting a missing stats sample.
+                try:
+                    await asyncio.wait_for(gen_output.aresult(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
                 pytest.fail(
                     "Generation worker never reported active decode with allocated KV blocks"
                 )
