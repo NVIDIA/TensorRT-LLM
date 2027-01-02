@@ -38,6 +38,14 @@ def test_rope_2d_cells(cell, certifying) -> None:  # noqa: F811
     table = moonvit_rope_table(head_dim, TABLE_SIDE, TABLE_SIDE, THETA, torch.device("cuda"))
     freqs_cis = moonvit_rope_angles(table, grids)
     q_out, k_out = moonvit_rope_2d(q, k, freqs_cis)
-    q_ref, k_ref = moonvit_rope_2d.reference(q, k, freqs_cis)
+    # Derive each token's (column, row) from its flat offset, independently of the angle table.
+    positions = []
+    for t, h, w in grids:
+        pos = torch.arange(h * w, device=q.device)
+        positions.append(torch.stack((pos % w, pos // w), dim=-1).repeat(t, 1))
+    coords = torch.cat(positions).float()
+    inv_freq = THETA ** (-torch.arange(0, head_dim, 4, device=q.device).float() / head_dim)
+    phase = (coords[:, None, :] * inv_freq[None, :, None]).flatten(1)
+    q_ref, k_ref = moonvit_rope_2d.reference(q, k, torch.polar(torch.ones_like(phase), phase))
     torch.testing.assert_close(q_out, q_ref, **BF16_BAND)
     torch.testing.assert_close(k_out, k_ref, **BF16_BAND)

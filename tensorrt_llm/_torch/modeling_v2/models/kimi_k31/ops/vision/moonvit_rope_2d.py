@@ -10,31 +10,34 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: Kimi K3.1's MoonViT attention: 12 heads of 128, a 512 x 512 angle table, theta 1e4.
+#: Kimi K3.1's MoonViT attention: 12 heads of 128, 512 positions per axis, theta 1e4.
 HEADS, HEAD_DIM, TABLE_SIDE, THETA = 12, 128, 512, 10000.0
 
 
 def moonvit_rope_table(
     head_dim: int, max_height: int, max_width: int, theta: float, device: torch.device
 ) -> torch.Tensor:
-    """The ``[max_height, max_width, head_dim / 2]`` complex64 angle table: per position, the column angles and the
-    row angles of each frequency, interleaved (column first)."""
-    flat_pos = torch.arange(max_height * max_width, device=device).float()
-    x_pos = flat_pos % max_width
-    y_pos = flat_pos // max_width
+    """Shared complex64 axis angles of shape [max(max_height, max_width), head_dim // 4]."""
+    pos = torch.arange(max(max_height, max_width), device=device).float()
     dim_range = torch.arange(0, head_dim, 4, device=device)[: head_dim // 4].float()
     freqs = 1.0 / (theta ** (dim_range / head_dim))
-    x_cis = torch.polar(torch.ones_like(torch.outer(x_pos, freqs)), torch.outer(x_pos, freqs))
-    y_cis = torch.polar(torch.ones_like(torch.outer(y_pos, freqs)), torch.outer(y_pos, freqs))
-    freqs_cis = torch.cat([x_cis.unsqueeze(-1), y_cis.unsqueeze(-1)], dim=-1)
-    return freqs_cis.reshape(max_height, max_width, -1)
+    angles = torch.outer(pos, freqs)
+    return torch.polar(torch.ones_like(angles), angles)
 
 
 def moonvit_rope_angles(table: torch.Tensor, grids: Sequence[Tuple[int, int, int]]) -> torch.Tensor:
-    """The ``[sum t*h*w, head_dim / 2]`` angles of the patches of ``grids``: each frame's ``h x w`` corner of
-    ``table``, row-major."""
-    width = table.shape[-1]
-    return torch.cat([table[:h, :w].reshape(-1, width).repeat(t, 1) for t, h, w in grids], dim=0)
+    """Interleave column then row angles in row-major order, returning [sum(t * h * w), 2 * table.shape[1]]."""
+    rows = sum(t * h * w for t, h, w in grids)
+    freqs = table.shape[-1]
+    angles = table.new_empty((rows, freqs, 2))
+    offset = 0
+    for t, h, w in grids:
+        end = offset + t * h * w
+        grid = angles[offset:end].view(t, h, w, freqs, 2)
+        grid[..., 0].copy_(table[:w])
+        grid[..., 1].copy_(table[:h, None])
+        offset = end
+    return angles.flatten(1)
 
 
 class MoonViTRope2d(OpWrapper):
@@ -51,8 +54,12 @@ class MoonViTRope2d(OpWrapper):
             spec=dict(grids=((1, 64, 64),), heads=HEADS, head_dim=HEAD_DIM),
         ),
         Cell(
-            why="three images of one call, the smallest 2x2 grid among them",
-            spec=dict(grids=((1, 2, 2), (1, 32, 48), (1, 20, 34)), heads=HEADS, head_dim=HEAD_DIM),
+            why="a two-frame portrait grid, both axis limits and a landscape image",
+            spec=dict(
+                grids=((2, 4, 2), (1, TABLE_SIDE, 1), (1, 2, TABLE_SIDE), (1, 20, 34)),
+                heads=HEADS,
+                head_dim=HEAD_DIM,
+            ),
         ),
         Cell(
             why="the table's far corner: a 512x512 grid",
@@ -63,9 +70,9 @@ class MoonViTRope2d(OpWrapper):
     The engine's MoonViT rotary embedding, call for call: q and k are made
     fp32 (`.float()`, so strided head views of the qkv projection are read as
     they are), viewed as complex pairs, multiplied by the complex64 angles and
-    cast back with `type_as`. `moonvit_rope_table` builds the angle table the
-    way the engine's MoonViT does (on the device, once per tower) and
-    `moonvit_rope_angles` gathers a call's rows from it. No metadata; eager
+    cast back with `type_as`. `moonvit_rope_table` builds shared axis angles
+    on the device once per tower; `moonvit_rope_angles` expands the coordinates
+    of the current grids. No metadata; eager
     torch elementwise kernels, never captured.
     """
 
