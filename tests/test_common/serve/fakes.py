@@ -261,6 +261,7 @@ class ScriptedOutput:
     hold_after_steps: bool = False  # wait until release(), abort() or cancellation
     prompt_token_ids: Optional[tuple] = None  # default: derived from the inputs
     prompt_logprobs: Optional[tuple] = None  # what the engine returns for prompt_logprobs
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -333,6 +334,7 @@ class ScriptedRequestOutput(GenerationResultBase):
         if script.prompt_logprobs is not None:
             for output in self._outputs:
                 output.prompt_logprobs = list(script.prompt_logprobs)
+        self.cached_tokens = script.cached_tokens
         self._pending = collections.deque(script.steps)
         self._release_event = asyncio.Event()
         self._after_steps_raised = False
