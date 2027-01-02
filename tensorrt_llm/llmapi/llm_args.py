@@ -7700,6 +7700,11 @@ class MixedPrecisionKV(NamedTuple):
 @PybindMirror.mirror_pybind_fields(_KvCacheConfig)
 class KvCacheConfig(StrictBaseModel, PybindMirror):
     """Configuration for the KV cache."""
+    # Maximum automatic host tier bytes for each device KV cache byte.
+    # The executor sets it on integrated GPUs, where both share one memory pool.
+    # A ratio stays correct when managers split the device budget.
+    _auto_host_tier_device_ratio: Optional[float] = PrivateAttr(default=None)
+
     enable_block_reuse: bool = Field(
         default=True,
         description=

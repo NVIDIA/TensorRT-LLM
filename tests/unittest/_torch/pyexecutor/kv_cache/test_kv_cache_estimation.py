@@ -691,6 +691,7 @@ def _no_gpu():
     huge = 100 * (1 << 30)
     with (
         patch("torch.cuda.mem_get_info", return_value=(huge, huge)),
+        patch("tensorrt_llm._torch.pyexecutor._util.is_device_integrated", return_value=False),
         patch.object(KvCacheCreator, "_get_kv_size_per_token", return_value=CacheCost(slope=1)),
     ):
         yield
@@ -3471,6 +3472,34 @@ def test_agg_helix_syncs_context_mla_admission_cap(other_rank_cap: int) -> None:
     assert agreed_cap <= reserve < agreed_cap + 2
 
 
+@pytest.mark.parametrize("w_bytes_per_token", [0, 1], ids=["no_reserve", "workspace_reserve"])
+def test_integrated_gpu_profile_bounds_the_auto_host_tier(w_bytes_per_token: int) -> None:
+    """The host tier gets half of what the profiled peak, the reserves, the KV
+    cache and the safety margin leave of the 1024 bytes before the fraction."""
+    with (
+        patch("tensorrt_llm._torch.pyexecutor._util.is_device_integrated", return_value=True),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util.runtime_hooks_of",
+            return_value=RuntimeHooks(torch_mem_safety_margin=12),
+        ),
+    ):
+        run = _configure_context_mla_capacity(Mapping(), w_bytes_per_token=w_bytes_per_token)
+
+    device_quota = run.kv_cache_config.max_gpu_total_bytes
+    assert (device_quota < 512) is (w_bytes_per_token > 0)
+    # A workspace reserve comes out of the KV budget, not out of the host tier.
+    host_bytes = run.kv_cache_config._auto_host_tier_device_ratio * device_quota
+    assert host_bytes == pytest.approx((1024 - 512 - 12) / 2)
+    assert run.creator.min_torch_bytes == 256
+
+
+def test_discrete_gpu_profile_leaves_host_tier_sizing_alone() -> None:
+    run = _configure_context_mla_capacity(Mapping())
+
+    assert run.kv_cache_config._auto_host_tier_device_ratio is None
+    assert run.creator.min_torch_bytes is None
+
+
 def test_agg_helix_uncapped_when_no_rank_has_a_cap() -> None:
     """A rank that needs no reserve still joins the MIN exactly once, and the
     result is uncapped when no rank has a cap."""
@@ -3684,6 +3713,29 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         igpu_mgr.expand_from_estimation(igpu_cfg, max_seq_len=2048)
     expected_igpu_host = int(((32 << 30) + (64 << 20)) * 0.5)
     igpu_mgr.impl.resize.assert_any_call(CACHE_LEVEL1, expected_igpu_host)
+
+    #     The profiled ratio lowers that size. Without room for a tier the
+    #     manager is rebuilt, since expansion cannot remove the estimation tier.
+    for ratio, expected_host in ((0.05, int((60 << 30) * 0.05)), (0.0, None)):
+        ratio_mgr = _make_v2_stub(with_host_tier=True, initial_gpu_quota=16 << 30)
+        igpu_cfg._auto_host_tier_device_ratio = ratio
+        with (
+            patch(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+                return_value=(1, 32 << 30, float("inf")),
+            ),
+            patch(
+                "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+                return_value=True,
+            ),
+        ):
+            expanded = ratio_mgr.expand_from_estimation(igpu_cfg, max_seq_len=2048)
+        assert expanded is (expected_host is not None)
+        if expected_host is None:
+            assert ratio_mgr.impl.get_quota(GPU_LEVEL) == 16 << 30
+            assert ratio_mgr.is_estimating_kv_cache is True
+        else:
+            assert ratio_mgr.impl.get_quota(CACHE_LEVEL1) == expected_host
 
     # 2c. Host-resize rejection after successful GPU growth restores both GPU and
     #     host quotas, keeps estimation mode enabled, returns False (so caller

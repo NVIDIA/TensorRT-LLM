@@ -145,6 +145,8 @@ class _DummyPyExecutor:
 class _DummyKvCacheCreator:
     """Mock KV cache creator that builds a dummy KV cache manager with reuse settings."""
 
+    min_torch_bytes = None
+
     def __init__(self, **kwargs):
         """Initialize with KV cache configuration.
 
