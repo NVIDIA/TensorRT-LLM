@@ -811,49 +811,60 @@ class _B12xRefitCase:
     not torch.cuda.is_available() or not is_sm_120f(), reason="The B12x kernels need SM120 or SM121"
 )
 @pytest.mark.parametrize(
-    "quant_algo,intermediate",
+    "quant_algo,intermediate,inference",
     [
-        (QuantAlgo.W4A16_NVFP4, 256),
+        (QuantAlgo.W4A16_NVFP4, 256, True),
         # FlashInfer pads these sizes and keeps the padded copies. It makes the
         # copies for 192 only at the first run.
-        (QuantAlgo.NVFP4, 128),
-        (QuantAlgo.NVFP4, 192),
+        (QuantAlgo.NVFP4, 128, True),
+        (QuantAlgo.NVFP4, 192, True),
+        (QuantAlgo.NVFP4, 128, False),
     ],
 )
-@torch.inference_mode()
-def test_b12x_refit_updates_captured_graph(quant_algo: QuantAlgo, intermediate: int) -> None:
+def test_b12x_refit_updates_captured_graph(
+    quant_algo: QuantAlgo, intermediate: int, inference: bool
+) -> None:
     """A graph that was captured before the refits gives the output of a new load.
 
     Two full refits use different weights. The last refit sends only the FC2
     weight and block scales of one expert.
     """
-    case = _B12xRefitCase(quant_algo, intermediate)
-    ctx = case.run_context()
-    weights = case.checkpoint(seed=0)
-    layer = case.layer(weights)
-    old_output = layer.run_moe(ctx).clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        graph_output = layer.run_moe(ctx)
-    wrapper, live = layer.b12x_wrapper, layer._b12x_weights
-    if intermediate == 192:
-        assert wrapper._weight_views.legacy_materialized
-        assert wrapper._weight_views._padded_w13_sf_storage is not None
+    with torch.inference_mode() if inference else torch.no_grad():
+        case = _B12xRefitCase(quant_algo, intermediate)
+        ctx = case.run_context()
+        weights = case.checkpoint(seed=0)
+        layer = case.layer(weights)
+        old_output = layer.run_moe(ctx).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_output = layer.run_moe(ctx)
+        wrapper, live = layer.b12x_wrapper, layer._b12x_weights
+        folded = getattr(wrapper, "_folded_w1_alpha", None)
+        views = wrapper._weight_views
+        if intermediate == 192:
+            assert views.legacy_materialized
+            assert views._padded_w13_sf_storage is not None
 
-    other = case.checkpoint(seed=3)
-    one_expert = {key: other[key] for key in ("0.w2.weight", "0.w2.weight_scale")}
-    hooks = []
-    for update in (case.checkpoint(seed=1), case.checkpoint(seed=2), one_expert):
-        weights = {**weights, **update}
-        expected = case.layer(weights).run_moe(ctx).clone()
-        assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
+        other = case.checkpoint(seed=3)
+        one_expert = {key: other[key] for key in ("0.w2.weight", "0.w2.weight_scale")}
+        hooks = []
+        for update in (case.checkpoint(seed=1), case.checkpoint(seed=2), one_expert):
+            weights = {**weights, **update}
+            expected = case.layer(weights).run_moe(ctx).clone()
+            assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
 
-        refit_moe_in_buckets(layer, [update])
-        graph.replay()
-        assert torch.equal(graph_output, expected)
-        assert torch.equal(layer.run_moe(ctx), expected)
-        assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
-        old_output = expected
-        # A leaked cache eviction hook is a weak reference to a live tensor.
-        hooks.append({name: weakref.getweakrefcount(t) for name, t in live.items()})
-    assert hooks[0] == hooks[1] == hooks[2]
+            refit_moe_in_buckets(layer, [update])
+            graph.replay()
+            assert torch.equal(graph_output, expected)
+            assert torch.equal(layer.run_moe(ctx), expected)
+            assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
+            assert wrapper._weight_views is views
+            if folded is not None:
+                assert wrapper._folded_w1_alpha is folded
+            old_output = expected
+            # A leaked cache eviction hook is a weak reference to a live tensor.
+            counts = {name: weakref.getweakrefcount(t) for name, t in live.items()}
+            if folded is not None:
+                counts["folded"] = weakref.getweakrefcount(folded)
+            hooks.append(counts)
+        assert hooks[0] == hooks[1] == hooks[2]

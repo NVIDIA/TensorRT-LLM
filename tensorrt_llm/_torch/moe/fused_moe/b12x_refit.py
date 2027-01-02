@@ -20,6 +20,7 @@ into the same GPU memory, so the captured graphs stay valid and use the new weig
 
 FlashInfer has no public function for this operation. This module thus uses private
 names of ``flashinfer.fused_moe.cute_dsl.blackwell_sm12x`` in flashinfer-python 0.7.3.
+The wrapper caches the folded alpha in ``_folded_w1_alpha`` and its key in ``_folded_w1_alpha_key``.
 A FlashInfer update that adds another copy or cache can leave stale data without an
 error. ``test_b12x_refit_updates_captured_graph`` detects such a change.
 """
@@ -45,7 +46,7 @@ _PACKED_INPUTS = (
     "w2_alpha",
 )
 # The refit writes only these entries. Extend the refit before you add an entry.
-_REFIT_INPUTS = frozenset({*_PACKED_INPUTS, "fc2_input_scale"})
+_REFIT_INPUTS = frozenset({*_PACKED_INPUTS, "fc2_input_scale", "input_global_scale"})
 _W4A16_PACKED_FIELDS = (
     "w13",
     "w13_scale",
@@ -137,6 +138,17 @@ def _refit_w4a16(
         _copy_into(getattr(packed, name), getattr(fresh, name))
 
 
+def _folded_alpha_key(
+    w1_alpha: torch.Tensor, input_global_scale: torch.Tensor
+) -> tuple[int, int, int | None, int | None]:
+    return (
+        w1_alpha.data_ptr(),
+        input_global_scale.data_ptr(),
+        None if w1_alpha.is_inference() else w1_alpha._version,
+        None if input_global_scale.is_inference() else input_global_scale._version,
+    )
+
+
 def _refit_nvfp4(
     moe_dispatch: ModuleType, wrapper: "B12xMoEWrapper", live: B12xWeights, updated: B12xWeights
 ) -> None:
@@ -147,7 +159,24 @@ def _refit_nvfp4(
     )
     views = wrapper._weight_views
     _copy_inputs(live, updated)
+    input_global_scale = live.get("input_global_scale")
+    folded = getattr(wrapper, "_folded_w1_alpha", None)
+    use_folded = wrapper.quant_mode == "nvfp4" and input_global_scale is not None
+    if use_folded:
+        if folded is not None:
+            refolded = (
+                live["w1_alpha"].to(torch.float32) * input_global_scale.to(torch.float32)
+            ).contiguous()
+            _copy_into(folded, refolded)
+            wrapper._folded_w1_alpha_key = _folded_alpha_key(live["w1_alpha"], input_global_scale)
+        elif views is not None:
+            raise RuntimeError(
+                "b12x refit expected wrapper._folded_w1_alpha for NVFP4 input_global_scale."
+            )
+
     pointers = {live[name].data_ptr() for name in _PACKED_INPUTS}
+    if folded is not None:
+        pointers.add(folded.data_ptr())
     # The cached copies are stale now. ``views`` keeps the memory that the graphs use.
     _drop_cached_copies(caches, pointers)
     if views is None:
@@ -155,6 +184,8 @@ def _refit_nvfp4(
     # FlashInfer attaches cache eviction hooks to the tensors that it gets. Short-lived
     # views have the same addresses, and their hooks do not accumulate on ``live``.
     source = {name: live[name].detach() for name in _PACKED_INPUTS}
+    if use_folded:
+        source["w1_alpha"] = folded.detach()
     fresh = moe_dispatch._prepare_weight_views(
         w1_fp4=source["w1_weight"],
         w1_blockscale=source["w1_weight_sf"],

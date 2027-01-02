@@ -17,6 +17,7 @@
 import dataclasses
 import gc
 import inspect
+import math
 import sys
 import types
 import weakref
@@ -27,7 +28,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.moe.fused_moe import quantization
+from tensorrt_llm._torch.moe.fused_moe import b12x_refit, quantization
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassNvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
     CuteDslB12xFusedMoE,
@@ -311,18 +312,27 @@ def test_w4a16_applies_the_awq_pre_quant_scale(has_pre_quant_scale):
         assert out is x
 
 
-def test_w4a16_nvfp4_post_load_uses_modelopt_scale_contract(monkeypatch):
-    class _RoutingMethod:
-        experts_per_token = 4
+@pytest.fixture
+def fake_b12x_flashinfer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[str, object]]:
+    """Capture ``B12xMoEWrapper`` kwargs without building the real wrapper."""
+    calls: list[dict[str, object]] = []
 
     class _FakeB12xWrapper:
-        calls = []
-
-        def __init__(self, **kwargs):
+        def __init__(self, **kwargs: object) -> None:
+            """Record the configuration the production code passes in."""
             self._moe_output = None
-            self.calls.append(kwargs)
+            calls.append(kwargs)
 
-    def _convert_sf_to_mma_layout(scales, *, m, k, num_groups):
+    def _convert_sf_to_mma_layout(
+        scales: torch.Tensor,
+        *,
+        m: int,
+        k: int,
+        num_groups: int,
+    ) -> torch.Tensor:
+        """Return ``scales`` unchanged; the real swizzle needs a GPU."""
         return scales
 
     flashinfer = types.ModuleType("flashinfer")
@@ -333,11 +343,28 @@ def test_w4a16_nvfp4_post_load_uses_modelopt_scale_contract(monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
     monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl", cute_dsl)
     monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", utils)
+    return calls
 
-    num_experts = 2
-    hidden_size = 128
-    logical_intermediate_size = 1856
-    padded_intermediate_size = 1920
+
+def _b12x_module(
+    *,
+    quant_algo: QuantAlgo,
+    num_experts: int,
+    hidden_size: int,
+    logical_intermediate_size: int,
+    padded_intermediate_size: int,
+    w3_w1_weight_scale: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+    fc31_alpha: torch.Tensor,
+    fc2_alpha: torch.Tensor,
+    fc31_input_scale: torch.Tensor,
+    fc2_input_scale: torch.Tensor,
+) -> torch.nn.Module:
+    """Build the module attributes ``transform_weights`` reads."""
+
+    class _RoutingMethod:
+        experts_per_token = 4
+
     module = torch.nn.Module()
     module.num_experts = num_experts
     module.hidden_size = hidden_size
@@ -346,7 +373,7 @@ def test_w4a16_nvfp4_post_load_uses_modelopt_scale_contract(monkeypatch):
     module._b12x_shared_buffers = b12x_shared_buffers(None)
     module.routing_method = _RoutingMethod()
     module.activation_type = ActivationType.Swiglu
-    module.quant_config = QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4)
+    module.quant_config = QuantConfig(quant_algo=quant_algo)
     module.w3_w1_weight = torch.empty(
         num_experts,
         2 * padded_intermediate_size,
@@ -359,49 +386,186 @@ def test_w4a16_nvfp4_post_load_uses_modelopt_scale_contract(monkeypatch):
         padded_intermediate_size // 16,
         dtype=torch.int64,
     )
-    w3_w1_weight_scale = torch.ones(
-        num_experts,
-        2 * padded_intermediate_size,
-        hidden_size // 16,
-        dtype=torch.float8_e4m3fn,
+    module.w3_w1_weight_scale = w3_w1_weight_scale
+    module.w2_weight_scale = w2_weight_scale
+    module.fc31_alpha = fc31_alpha
+    module.fc2_alpha = fc2_alpha
+    module.fc31_input_scale = fc31_input_scale
+    module.fc2_input_scale = fc2_input_scale
+    return module
+
+
+def test_w4a16_nvfp4_post_load_uses_modelopt_scale_contract(
+    fake_b12x_flashinfer: list[dict[str, object]],
+) -> None:
+    """W4A16 keeps the ModelOpt alpha contract and no FC1 input grid."""
+    num_experts = 2
+    hidden_size = 128
+    logical_intermediate_size = 1856
+    padded_intermediate_size = 1920
+    module = _b12x_module(
+        quant_algo=QuantAlgo.W4A16_NVFP4,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        logical_intermediate_size=logical_intermediate_size,
+        padded_intermediate_size=padded_intermediate_size,
+        w3_w1_weight_scale=torch.ones(
+            num_experts,
+            2 * padded_intermediate_size,
+            hidden_size // 16,
+            dtype=torch.float8_e4m3fn,
+        ),
+        w2_weight_scale=torch.ones(
+            num_experts,
+            hidden_size,
+            padded_intermediate_size // 16,
+            dtype=torch.float8_e4m3fn,
+        ),
+        fc31_alpha=torch.tensor([0.25, 0.5], dtype=torch.float32),
+        fc2_alpha=torch.tensor([0.125, 0.25], dtype=torch.float32),
+        fc31_input_scale=torch.tensor(2.0, dtype=torch.float32),
+        fc2_input_scale=torch.tensor(4.0, dtype=torch.float32),
     )
-    w2_weight_scale = torch.ones(
-        num_experts,
-        hidden_size,
-        padded_intermediate_size // 16,
-        dtype=torch.float8_e4m3fn,
-    )
-    module.w3_w1_weight_scale = w3_w1_weight_scale.clone()
-    module.w2_weight_scale = w2_weight_scale.clone()
-    module.fc31_alpha = torch.tensor([0.25, 0.5], dtype=torch.float32)
-    module.fc2_alpha = torch.tensor([0.125, 0.25], dtype=torch.float32)
-    module.fc31_input_scale = torch.tensor(2.0, dtype=torch.float32)
-    module.fc2_input_scale = torch.tensor(4.0, dtype=torch.float32)
 
     with patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None):
         NVFP4CuteDslB12xFusedMoEMethod().transform_weights(module)
 
-    assert _FakeB12xWrapper.calls
-    wrapper_kwargs = _FakeB12xWrapper.calls[0]
+    assert fake_b12x_flashinfer
+    wrapper_kwargs = fake_b12x_flashinfer[0]
     assert wrapper_kwargs.get("quant_mode") == "w4a16", wrapper_kwargs
     assert wrapper_kwargs["intermediate_size"] == padded_intermediate_size
-    assert module._b12x_weights["fc2_input_scale"] is None
+    weights = module._b12x_weights
+    assert weights is not None
+    assert weights["fc2_input_scale"] is None
+    assert weights["input_global_scale"] is None
     assert torch.equal(
-        module._b12x_weights["w1_weight_sf"].float(),
-        w3_w1_weight_scale.float(),
+        weights["w1_weight_sf"].float(),
+        module.w3_w1_weight_scale.float(),
     )
     assert torch.equal(
-        module._b12x_weights["w2_weight_sf"].float(),
-        w2_weight_scale.float(),
+        weights["w2_weight_sf"].float(),
+        module.w2_weight_scale.float(),
     )
-    assert torch.allclose(
-        module._b12x_weights["w1_alpha"],
+    torch.testing.assert_close(
+        weights["w1_alpha"],
         torch.tensor([0.5, 1.0], dtype=torch.float32),
+        rtol=1e-6,
+        atol=0,
     )
-    assert torch.allclose(
-        module._b12x_weights["w2_alpha"],
+    torch.testing.assert_close(
+        weights["w2_alpha"],
         torch.tensor([0.5, 1.0], dtype=torch.float32),
+        rtol=1e-6,
+        atol=0,
     )
+
+
+def _e4m3_block_scales(
+    shape: tuple[int, ...],
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """Log-normal E4M3 block scales around the issue layer's median (180)."""
+    return (
+        (torch.randn(shape, generator=generator) * 0.55 + math.log(180.0))
+        .exp()
+        .clamp(2**-6, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+
+
+def test_nvfp4_post_load_uses_checkpoint_scale_contract(
+    fake_b12x_flashinfer: list[dict[str, object]],
+) -> None:
+    """FC1's grid stays separate from the E4M3 block scales.
+
+    The b12x kernel dequantizes a weight block as
+    ``fp4_code * stored_sf * alpha / input_global_scale``. Keeping the
+    checkpoint's normalized block scales and passing the FC1 grid as
+    ``input_global_scale`` makes ``stored_sf * w1_alpha`` reproduce
+    ``sf * weight_scale_2`` up to fp32 rounding.
+    """
+    num_experts = 2
+    hidden_size = 128
+    padded_intermediate_size = 1920
+    fc1_input_global_scale = torch.tensor(0.0020461310632526875, dtype=torch.float32)
+    fc2_input_global_scale = torch.tensor(0.0340401791036129, dtype=torch.float32)
+    fc31_input_scale = 1.0 / fc1_input_global_scale
+    fc2_input_scale = 1.0 / fc2_input_global_scale
+    w1_weight_scale_2 = torch.tensor([2e-5, 1.8e-5], dtype=torch.float32)
+    w2_weight_scale_2 = torch.tensor([2e-5, 1.9e-5], dtype=torch.float32)
+
+    generator = torch.Generator().manual_seed(0)
+    w1_sf = _e4m3_block_scales(
+        (num_experts, 2 * padded_intermediate_size, hidden_size // 16),
+        generator,
+    )
+    w2_sf = _e4m3_block_scales(
+        (num_experts, hidden_size, padded_intermediate_size // 16),
+        generator,
+    )
+
+    module = _b12x_module(
+        quant_algo=QuantAlgo.NVFP4,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        logical_intermediate_size=padded_intermediate_size,
+        padded_intermediate_size=padded_intermediate_size,
+        w3_w1_weight_scale=w1_sf.clone(),
+        w2_weight_scale=w2_sf.clone(),
+        fc31_alpha=w1_weight_scale_2 * fc1_input_global_scale,
+        fc2_alpha=w2_weight_scale_2 * fc2_input_global_scale,
+        fc31_input_scale=fc31_input_scale,
+        fc2_input_scale=fc2_input_scale,
+    )
+    # The checkpoint has two local experts out of four global experts.
+    module.num_experts = 4
+
+    with patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None):
+        NVFP4CuteDslB12xFusedMoEMethod().transform_weights(module)
+
+    assert fake_b12x_flashinfer
+    wrapper_kwargs = fake_b12x_flashinfer[0]
+    assert wrapper_kwargs.get("quant_mode") == "nvfp4", wrapper_kwargs
+    assert wrapper_kwargs["num_experts"] == 4
+    assert wrapper_kwargs["intermediate_size"] == padded_intermediate_size
+    weights = module._b12x_weights
+    assert weights is not None
+    assert torch.equal(weights["w1_weight_sf"].float(), w1_sf.float())
+    assert torch.equal(weights["w2_weight_sf"].float(), w2_sf.float())
+    torch.testing.assert_close(
+        weights["input_global_scale"],
+        (1.0 / module.fc31_input_scale).expand(num_experts),
+        rtol=1e-6,
+        atol=0,
+    )
+    assert weights["input_global_scale"].shape == (num_experts,)
+    assert weights["input_global_scale"].dtype == torch.float32
+    assert weights["input_global_scale"].is_contiguous()
+    torch.testing.assert_close(
+        weights["fc2_input_scale"],
+        1.0 / module.fc2_input_scale,
+        rtol=1e-6,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        weights["w1_alpha"],
+        w1_weight_scale_2,
+        rtol=1e-6,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        weights["w2_alpha"],
+        w2_weight_scale_2 * (1.0 / module.fc2_input_scale),
+        rtol=1e-6,
+        atol=0,
+    )
+
+    assert weights["w1_weight_sf"].float().min() >= 2**-6
+    assert weights["w1_weight_sf"].float().max() <= 448.0
+    # Folding weight_scale_2 into the block scales would put every one below
+    # the E4M3 normal range.
+    folded = w1_sf.float() * w1_weight_scale_2.view(-1, 1, 1)
+    assert folded.max() < 2**-6
 
 
 def test_dispatch_rejects_non_tensor():
@@ -1010,6 +1174,107 @@ def test_shared_output_buffer_released_after_last_wrapper_is_collected(
     assert len(pool) == 0
 
 
+def test_b12x_refit_input_global_scale() -> None:
+    live = dict(w1_weight=torch.ones(1), w2_weight=torch.ones(1), input_global_scale=torch.ones(2))
+    assert b12x_refit.can_refit_in_place(live, dict(live, input_global_scale=torch.zeros(2)))
+    for scale in (torch.ones(1), torch.ones(2, dtype=torch.float16), None):
+        assert not b12x_refit.can_refit_in_place(live, dict(live, input_global_scale=scale))
+    w4a16 = dict(live, input_global_scale=None)
+    assert b12x_refit.can_refit_in_place(w4a16, w4a16.copy())
+    assert not b12x_refit.can_refit_in_place(w4a16, live)
+
+
+@torch.no_grad()
+def test_b12x_refit_preserves_folded_alpha_across_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    @dataclasses.dataclass
+    class Views:
+        w1_alpha: torch.Tensor
+        w1_sf: torch.Tensor
+        legacy_materialized = False
+        _padded_w13_sf_storage = None
+
+    cache = {}
+
+    def prepare(**inputs) -> Views:
+        tensors = [value for value in inputs.values() if isinstance(value, torch.Tensor)]
+        key = tuple(t.data_ptr() for t in tensors)
+        if key not in cache:
+            cache[key] = Views(inputs["w1_alphas"].clone(), inputs["w1_blockscale"].clone())
+            for tensor in tensors:
+                weakref.finalize(tensor, cache.pop, key, None)
+        return cache[key]
+
+    dispatch = types.SimpleNamespace(
+        _WEIGHT_CACHE=cache,
+        _PADDED_SCALE_CACHE={},
+        _PADDED_FP4_CACHE={},
+        _prepare_weight_views=prepare,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x",
+        types.SimpleNamespace(moe_dispatch=dispatch),
+    )
+
+    class Wrapper:
+        quant_mode = "nvfp4"
+        activation = "silu"
+        intermediate_size = hidden_size = 128
+        _folded_w1_alpha_key = _weight_key = None
+
+        def run(self, weights: b12x_refit.B12xWeights) -> None:
+            alpha, scale = weights["w1_alpha"], weights["input_global_scale"]
+            fold_key = (alpha.data_ptr(), scale.data_ptr(), alpha._version, scale._version)
+            if self._folded_w1_alpha_key != fold_key:
+                self._folded_w1_alpha = (alpha.float() * scale.float()).contiguous()
+                self._folded_w1_alpha_key = fold_key
+            packed = dict(
+                w1_fp4=weights["w1_weight"],
+                w1_blockscale=weights["w1_weight_sf"],
+                w2_fp4=weights["w2_weight"],
+                w2_blockscale=weights["w2_weight_sf"],
+                w1_alphas=self._folded_w1_alpha,
+                w2_alphas=weights["w2_alpha"],
+            )
+            key = tuple(t.data_ptr() for t in packed.values())
+            if self._weight_key != key:
+                self._weight_views = prepare(**packed)
+                self._weight_key = key
+
+    live = {name: torch.ones(2) for name in b12x_refit._PACKED_INPUTS}
+    live["input_global_scale"] = torch.ones(2)
+    wrapper = Wrapper()
+    wrapper.run(live)
+    folded, views = wrapper._folded_w1_alpha, wrapper._weight_views
+    address = folded.data_ptr()
+    tracked = (*live.values(), folded)
+    hooks = [weakref.getweakrefcount(t) for t in tracked]
+    alpha, scale = live["w1_alpha"], live["input_global_scale"]
+    for step in (1, 2):
+        updated = dict(
+            live,
+            w1_weight_sf=torch.full((2,), 10.0 * step),
+            w1_alpha=torch.tensor([2.0, 3.0]) * step,
+            input_global_scale=torch.full((2,), 0.25 * step),
+        )
+        b12x_refit.refit_in_place(wrapper, live, updated)
+        assert alpha._version == scale._version == step
+        assert wrapper._folded_w1_alpha_key == (alpha.data_ptr(), scale.data_ptr(), step, step)
+        expected = updated["w1_alpha"] * updated["input_global_scale"]
+        assert torch.equal(folded, expected)
+        assert torch.equal(views.w1_alpha, expected)
+        assert torch.equal(views.w1_sf, updated["w1_weight_sf"])
+        assert not cache
+        wrapper.run(live)
+        assert wrapper._folded_w1_alpha is folded and folded.data_ptr() == address
+        assert wrapper._weight_views is views
+        assert [weakref.getweakrefcount(t) for t in tracked] == hooks
+
+    wrapper._folded_w1_alpha = None
+    with pytest.raises(RuntimeError, match="expected wrapper._folded_w1_alpha"):
+        b12x_refit.refit_in_place(wrapper, live, updated)
+
+
 def _refit_b12x_leaf(leaf: FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl) -> None:
     """Run the load and post-load hooks of a refit without the CUTLASS weight steps."""
     with (
@@ -1078,23 +1343,18 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
     updated = refit.call_args.args[2]
     for name in ("w1_weight", "w2_weight"):
         assert updated[name].data_ptr() == live[name].data_ptr()
-    # All block scales are 1, so each expected value is a product of the new scales.
-    w1_scale, w2_scale = fc1_alpha * 4, fc2_alpha * 8
+    assert torch.equal(updated["w1_alpha"], fc1_alpha * 4)
     if quant_algo == QuantAlgo.W4A16_NVFP4:
-        expected = dict(w1_alpha=w1_scale, w2_alpha=w2_scale)
-        w1_scale, w2_scale = torch.ones(2), torch.ones(2)
+        assert torch.equal(updated["w2_alpha"], fc2_alpha * 8)
         assert updated["fc2_input_scale"] is None
+        assert updated["input_global_scale"] is None
     else:
-        expected = dict(
-            w1_alpha=torch.full((2,), 1 / 4),
-            w2_alpha=torch.full((2,), 1 / 8),
-            fc2_input_scale=torch.tensor(1 / 8),
-        )
-    for name, value in expected.items():
-        assert torch.equal(updated[name], value), name
-    for name, value in (("w1_weight_sf", w1_scale), ("w2_weight_sf", w2_scale)):
+        assert torch.equal(updated["w2_alpha"], fc2_alpha)
+        assert torch.equal(updated["fc2_input_scale"], torch.tensor(1 / 8))
+        assert torch.equal(updated["input_global_scale"], torch.full((2,), 1 / 4))
+    for name in ("w1_weight_sf", "w2_weight_sf"):
         block_scales = updated[name].float()
-        assert torch.equal(block_scales, value.view(2, 1, 1).expand_as(block_scales)), name
+        assert torch.equal(block_scales, torch.ones_like(block_scales)), name
     del wrapper, live, updated
     refit.reset_mock()
     assert leaf.b12x_wrapper._moe_output is buf_ref()
