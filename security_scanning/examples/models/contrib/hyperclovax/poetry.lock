@@ -1276,14 +1276,14 @@ dev = ["hypothesis (>=6.70.0)", "pytest (>=7.1.0)"]
 
 [[package]]
 name = "timm"
-version = "1.0.32"
+version = "1.1.0"
 description = "PyTorch Image Models"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "timm-1.0.32-py3-none-any.whl", hash = "sha256:62ed7f30d6826e4eef86d47e9d3f922282547343924dfd0e3d39467572a6d123"},
-    {file = "timm-1.0.32.tar.gz", hash = "sha256:f9d2e6f7132250779967ffbe79bfd9502aa45f10ea69eb1b4c73e9840cfd2041"},
+    {file = "timm-1.1.0-py3-none-any.whl", hash = "sha256:260a069290ddc9327eaaa8a41e482be0eeda208c02962b50e20d98d14b899847"},
+    {file = "timm-1.1.0.tar.gz", hash = "sha256:c48160a23a01d8c2793467f4671b276d07c9e047dc1d325f64935b4aed43cfcf"},
 ]
 
 [package.dependencies]
@@ -1445,4 +1445,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "ebaa00b959b1a702c4b08dd42e2a260de430a51301871d95606861ae9cacc7c6"
+content-hash = "be61a68d9fa9539cea642bfc87dd1dfb44d564ee3f9d45bbef8b69dd73fb40d8"
