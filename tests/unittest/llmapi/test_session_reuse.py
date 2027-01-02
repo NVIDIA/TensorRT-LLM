@@ -40,6 +40,12 @@ class _FakePool:
         self.exit_joins_released = True
 
     def shutdown_abort(self, *args, **kwargs):
+        self.aborted = True
+        self.shut = True
+
+    def abandon(self):
+        self.abandoned = True
+        self.exit_joins_released = True
         self.shut = True
 
 
@@ -313,6 +319,52 @@ def test_abort_after_release_never_kills_cached_pool(reuse_cache):
     assert not real.shut
     s2 = reuse_cache.acquire(_FakePool, 2)
     assert s2._real is real  # still reusable
+
+
+def test_shutdown_abort_retires_broken_pool_without_mpi_abort(reuse_cache, stand_in_workers):
+    from test_common._session_utils import require_pidfd_signal_support
+
+    require_pidfd_signal_support()
+    pool_cls = _stand_in_worker_pool(stand_in_workers, "joins_world")
+    s1 = reuse_cache.acquire(pool_cls, 1)
+    real = s1._real
+    (worker,) = stand_in_workers.values()
+
+    s1.shutdown_abort()
+    s1.shutdown()  # must not return the aborted pool to the cache
+
+    assert _wait(lambda: worker.poll() is not None)
+    assert _wait(lambda: real.shut and real.exit_joins_released)
+    assert not getattr(real, "aborted", False)
+    s2 = reuse_cache.acquire(pool_cls, 1)
+    assert s2._real is not real
+
+
+def test_abandon_retires_broken_pool_and_prevents_subsequent_release(reuse_cache, stand_in_workers):
+    from test_common._session_utils import require_pidfd_signal_support
+
+    require_pidfd_signal_support()
+    pool_cls = _stand_in_worker_pool(stand_in_workers, "joins_world")
+    s1 = reuse_cache.acquire(pool_cls, 1)
+    real = s1._real
+    (worker,) = stand_in_workers.values()
+
+    s1.abandon()
+    s1.shutdown()  # must not return the abandoned pool to the cache
+
+    assert _wait(lambda: worker.poll() is not None)
+    assert _wait(lambda: real.shut and real.exit_joins_released)
+    assert not getattr(real, "abandoned", False)
+    s2 = reuse_cache.acquire(pool_cls, 1)
+    assert s2._real is not real
+
+    # Late abandon after release must not kill a pool already returned to cache.
+    s2_real = s2._real
+    s2.shutdown()
+    s2.abandon()
+    assert not s2_real.shut
+    s3 = reuse_cache.acquire(pool_cls, 1)
+    assert s3._real is s2_real
 
 
 def test_disable_after_patch_bypasses_cache(reuse_cache, monkeypatch):
@@ -923,3 +975,51 @@ def test_patched_library_seam_survives_isinstance(reuse_cache):
     reuse_cache.install_pool_factory_if_loaded()
     assert isinstance(object(), proxy.MpiPoolSession) in (False, True)
     assert issubclass(type(object()), proxy.MpiPoolSession) in (False, True)
+
+
+@pytest.mark.parametrize(
+    ("method", "shutdown_blocks"),
+    [
+        ("shutdown_abort", False),
+        ("abandon", True),
+    ],
+)
+def test_shutdown_abort_and_abandon_skip_numeric_os_kill_without_pidfd(
+    reuse_cache, monkeypatch: pytest.MonkeyPatch, method: str, shutdown_blocks: bool
+):
+    """Broken-pool retirement stays pidfd-only across both returned-lingering and blocked escalation paths."""
+    unblock_shutdown = threading.Event()
+    release_calls = [0]
+
+    class _ControlledPool(_FakePool):
+        def shutdown(self) -> None:
+            if shutdown_blocks:
+                unblock_shutdown.wait(timeout=5.0)
+            super().shutdown()
+
+        def release_exit_joins(self) -> None:
+            super().release_exit_joins()
+            release_calls[0] += 1
+            if shutdown_blocks and release_calls[0] >= 2:
+                unblock_shutdown.set()
+
+    s1 = reuse_cache.acquire(_ControlledPool, 1)
+    real = s1._real
+    real._reuse_worker_pids = ((12345, b"owned"),)
+
+    kills = []
+    monkeypatch.setattr(session_reuse, "_RETIRE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(session_reuse, "_worker_start_time", lambda _pid: b"owned")
+    monkeypatch.delattr(session_reuse.os, "pidfd_open", raising=False)
+    monkeypatch.setattr(session_reuse.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+
+    try:
+        getattr(s1, method)()
+        session_reuse._reap_retires()
+        assert real.shut and real.exit_joins_released
+        if shutdown_blocks:
+            assert release_calls[0] >= 2
+        assert kills == []
+    finally:
+        unblock_shutdown.set()
+        session_reuse._reap_retires()

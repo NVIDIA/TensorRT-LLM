@@ -204,6 +204,7 @@ def _create_cuda_graph_probe_ipc_executor(
     postproc_worker_config: PostprocWorkerConfig,
     is_llm_executor: bool | None,
     use_worker: bool = False,
+    owns_mpi_session: bool | None = None,
 ) -> GenerationExecutorProxy:
     assert not use_worker, "The TP2 probe requires separate worker processes"
     return GenerationExecutorProxy(
@@ -213,6 +214,7 @@ def _create_cuda_graph_probe_ipc_executor(
         worker_cls=_CudaGraphProbeWorker,
         postproc_worker_config=postproc_worker_config,
         is_llm_executor=is_llm_executor,
+        owns_mpi_session=owns_mpi_session,
     )
 
 
