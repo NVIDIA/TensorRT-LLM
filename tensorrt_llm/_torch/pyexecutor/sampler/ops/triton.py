@@ -1622,7 +1622,7 @@ def _streaming_prompt_logprobs_kernel(
     if NORMALIZED:
         m = tl.full((), 0.0, tl.float32)
         log_sum = tl.full((), 0.0, tl.float32)
-        if HAS_TARGETS:
+        if out_target_rank_ptr is not None:
             for start in range(0, vocab_size, BLOCK):
                 cols = start + tl.arange(0, BLOCK)
                 mask = cols < vocab_size
@@ -1642,7 +1642,7 @@ def _streaming_prompt_logprobs_kernel(
             s = s * scale_old + tl.sum(tl.where(mask, tile_exp, 0.0), 0)
             m = new_m
         log_sum = tl.log(s)
-        if HAS_TARGETS:
+        if out_target_rank_ptr is not None:
             # Compare normalized FP32 logprobs using this kernel's row stats so
             # FP32 normalization ties share a rank (last bits may differ from F.log_softmax).
             target_lp = tl.where(in_vocab, (tgt_val - m) - log_sum, -float("inf"))
@@ -1658,7 +1658,8 @@ def _streaming_prompt_logprobs_kernel(
     if HAS_TARGETS:
         lp = tgt_val if NORMALIZED else (tgt_val - m) - log_sum
         tl.store(out_target_lp_ptr + row, tl.where(in_vocab, lp, -float("inf")))
-        tl.store(out_target_rank_ptr + row, gt_count + 1)
+        if out_target_rank_ptr is not None:
+            tl.store(out_target_rank_ptr + row, gt_count + 1)
 
 
 def streaming_prompt_logprobs(
@@ -1666,18 +1667,20 @@ def streaming_prompt_logprobs(
     targets: torch.Tensor | None,
     *,
     normalized: bool = False,
+    compute_rank: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Compute per-row log-softmax normalization stats, target logprob, and 1-based rank.
 
     Streams over the vocabulary without materializing a ``[rows, vocab]`` FP32
     log-softmax buffer. For raw logits with targets, pass 1 accumulates online
-    log-sum-exp stats and pass 2 counts strictly greater normalized logprobs.
+    log-sum-exp stats and an optional pass 2 counts higher logprobs.
 
     Args:
         logits: CUDA floating-point tensor of shape ``[rows, vocab]`` with unit last stride.
         targets: Optional contiguous CUDA int64/int32 tensor of shape ``[rows]`` containing
             target token IDs; out-of-vocabulary IDs report logprob ``-inf``.
         normalized: Whether ``logits`` already hold log probabilities.
+        compute_rank: Set to False to skip the rank scan and return None for ranks.
 
     Returns:
         ``(target_logprobs, target_ranks, row_max, row_log_sum)`` on ``logits.device``.
@@ -1690,7 +1693,11 @@ def streaming_prompt_logprobs(
     device = logits.device
     has_targets = targets is not None
     out_lp = torch.empty((rows,), dtype=torch.float32, device=device) if has_targets else None
-    out_rank = torch.empty((rows,), dtype=torch.int32, device=device) if has_targets else None
+    out_rank = (
+        torch.empty((rows,), dtype=torch.int32, device=device)
+        if has_targets and compute_rank
+        else None
+    )
     out_max = torch.empty((rows,), dtype=torch.float32, device=device)
     out_log_sum = torch.empty((rows,), dtype=torch.float32, device=device)
     if rows == 0 or vocab == 0:
@@ -1701,12 +1708,11 @@ def streaming_prompt_logprobs(
         assert targets.is_contiguous() and targets.numel() == rows
     targets_arg = out_max if targets is None else targets
     target_lp_arg = out_max if out_lp is None else out_lp
-    target_rank_arg = out_max if out_rank is None else out_rank
     _streaming_prompt_logprobs_kernel[(rows,)](
         logits,
         targets_arg,
         target_lp_arg,
-        target_rank_arg,
+        out_rank,
         out_max,
         out_log_sum,
         logits.stride(0),

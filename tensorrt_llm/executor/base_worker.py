@@ -2635,10 +2635,12 @@ def _compute_pytorch_prompt_logprobs(
         # matching the other rows; normalizing it again on the host would not.
         rows = torch.cat([
             rows,
-            reduce_prompt_logprobs(tail,
-                                   first_generation_token,
-                                   logprob_params.prompt_logprobs,
-                                   normalized=True)
+            reduce_prompt_logprobs(
+                tail,
+                first_generation_token,
+                logprob_params.prompt_logprobs,
+                normalized=True,
+                simple=logprob_params.prompt_logprobs_simple_format)
         ])
         logprobs_result = LogProbsResult(prompt=prompt_logprobs_from_reduced(
             rows, prompt_token_ids, logprob_params.prompt_logprobs,
