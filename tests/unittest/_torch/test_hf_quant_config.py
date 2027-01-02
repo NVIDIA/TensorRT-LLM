@@ -17,10 +17,142 @@ import json
 
 import pytest
 
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "frequency"),
+    [("glm_moe_dsa", "GlmMoeDsaForCausalLM", 4), ("deepseek_v32", "DeepseekV32ForCausalLM", 1)],
+)
+def test_w4afp8_mixed_precision_without_sidecars(tmp_path, model_type, architecture, frequency):
+    quant = {
+        "quant_method": "w4afp8",
+        "group_size": 128,
+        "modules_to_not_convert": ["lm_head", "*kv_b_proj*"],
+    }
+    config = {
+        "model_type": model_type,
+        "architectures": [architecture],
+        "quantization_config": quant,
+        "num_hidden_layers": 4,
+        "num_nextn_predict_layers": 1,
+        "first_k_dense_replace": 3,
+        "index_topk_freq": frequency,
+        "index_skip_topk_offset": 3,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    global_config, layers = ModelConfig.load_hf_quant_config(
+        quant, moe_backend="AUTO", checkpoint_dir=str(tmp_path)
+    )
+
+    assert global_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert global_config.exclude_modules == ["lm_head", "*kv_b_proj*", "*k_b_proj*", "*eh_proj"]
+    assert global_config.is_module_excluded_from_quantization("kv_b_proj")
+    assert layers is not None
+    for i in range(5):
+        prefix = f"model.layers.{i}"
+        attn = f"{prefix}.self_attn"
+        for projection in ("kv_a_proj_with_mqa", "q_b_proj", "o_proj"):
+            assert layers[f"{attn}.{projection}"].quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+        # GLM layer 3 shares an indexer. The MTP layer always owns one.
+        if frequency == 4 and i == 3:
+            assert f"{attn}.indexer.wq_b" not in layers
+        else:
+            assert layers[f"{attn}.indexer.wq_b"].quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+        mlp = f"{prefix}.mlp"
+        if i < 3:
+            assert f"{mlp}.experts" not in layers
+        else:
+            experts = layers[f"{mlp}.experts"]
+            assert (experts.quant_algo, experts.group_size) == (QuantAlgo.W4A8_AWQ, 128)
+            mlp += ".shared_experts"
+        for projection in ("gate_up_proj", "down_proj"):
+            assert layers[f"{mlp}.{projection}"].quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+
+
+def test_w4afp8_shared_mtp_layers_reuse_checkpoint_quantization(tmp_path):
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm._torch.pyexecutor.model_loader import _expand_shared_mtp_layers
+
+    quant = {"quant_method": "w4afp8", "group_size": 128}
+    config = {
+        "model_type": "deepseek_v32",
+        "architectures": ["DeepseekV32ForCausalLM"],
+        "num_hidden_layers": 4,
+        "num_nextn_predict_layers": 1,
+        "quantization_config": quant,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    global_config, layers = ModelConfig.load_hf_quant_config(quant, "AUTO", str(tmp_path))
+    assert layers is not None
+    model = ModelConfig(
+        pretrained_config=load_pretrained_config(str(tmp_path)),
+        quant_config=global_config,
+        quant_config_dict=layers,
+    )
+    _expand_shared_mtp_layers(model, max_draft_len=2)
+
+    assert model.pretrained_config.num_nextn_predict_layers == 2
+    assert model.pretrained_config._ckpt_num_nextn_predict_layers == 1
+    for module, algo in (
+        ("mlp.experts", QuantAlgo.W4A8_AWQ),
+        ("mlp.shared_experts.gate_up_proj", QuantAlgo.FP8_BLOCK_SCALES),
+        ("self_attn.indexer.wq_b", QuantAlgo.FP8_BLOCK_SCALES),
+    ):
+        original = layers[f"model.layers.4.{module}"]
+        duplicate = layers[f"model.layers.5.{module}"]
+        assert duplicate.quant_algo == original.quant_algo == algo
+        assert duplicate is not original
+
+
+def test_w4afp8_rejects_unsupported_group_size():
+    with pytest.raises(ModelLoadError, match="group_size=128"):
+        ModelConfig.load_hf_quant_config({"quant_method": "w4afp8", "group_size": 64}, "AUTO")
+
+
+def test_w4afp8_llm_loader_accepts_inline_config(tmp_path):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+    config = {
+        "model_type": "glm_moe_dsa",
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "quantization_config": {
+            "quant_method": "w4afp8",
+            "group_size": 128,
+            "modules_to_not_convert": ["lm_head"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = TorchLlmArgs(model=str(tmp_path))
+    assert ModelLoader(args)._update_from_hf_quant_config()
+    assert args.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
+    assert args.quant_config.group_size == 128
+    assert args.quant_config.exclude_modules == ["lm_head", "*kv_b_proj*", "*k_b_proj*", "*eh_proj"]
+
+
+def test_w4afp8_respects_excluded_routed_experts(tmp_path):
+    quant = {
+        "quant_method": "w4afp8",
+        "group_size": 128,
+        "modules_to_not_convert": ["model.layers.3.mlp.experts"],
+    }
+    config = {
+        "model_type": "deepseek_v32",
+        "architectures": ["DeepseekV32ForCausalLM"],
+        "num_hidden_layers": 5,
+        "num_nextn_predict_layers": 0,
+        "quantization_config": quant,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    _, layers = ModelConfig.load_hf_quant_config(quant, "AUTO", checkpoint_dir=str(tmp_path))
+    assert layers is not None
+    assert layers["model.layers.3.mlp.experts"].quant_algo is None
+    assert layers["model.layers.4.mlp.experts"].quant_algo == QuantAlgo.W4A8_AWQ
 
 
 def _compressed_tensors_nvfp4_config(**overrides):

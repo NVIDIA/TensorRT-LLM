@@ -19,8 +19,9 @@ from ..checkpoint_format import CheckpointFormat
 from ..executor.mpi_session import MpiSession
 from ..logger import logger
 from ..models.modeling_utils import QuantAlgo, QuantConfig
-from ..models.quant_config_utils import \
-    update_quant_config_from_compressed_tensors
+from ..models.quant_config_utils import (
+    update_deepseek_fp8_quant_config,
+    update_quant_config_from_compressed_tensors)
 from ..quantization.modelopt_config import (is_foreign_hf_quant_config,
                                             is_modelopt_quant_config,
                                             read_modelopt_quant_config,
@@ -380,6 +381,8 @@ class ModelLoader:
                 else:
                     # Ministral 3 static quant
                     quant_config.quant_algo = QuantAlgo.FP8
+            elif hf_quant_config.get("quant_method") == "w4afp8":
+                update_deepseek_fp8_quant_config(quant_config, hf_quant_config)
             elif hf_quant_config.get("quant_method") == "mxfp4":
                 from .._torch.model_config import ModelConfig
                 quant_config.quant_algo = ModelConfig.get_mxfp4_quant_algo(

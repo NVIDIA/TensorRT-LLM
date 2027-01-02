@@ -15,9 +15,29 @@
 
 from typing import Any, Mapping
 
-from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._errors import ConfigInputError, ModelLoadError
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+
+def update_deepseek_fp8_quant_config(
+    quant_config: QuantConfig, hf_quant_config: Mapping[str, Any]
+) -> None:
+    """Set the global configuration for block-scaled FP8 and W4AFP8 checkpoints."""
+    w4afp8 = hf_quant_config.get("quant_method") == "w4afp8"
+    if w4afp8 and hf_quant_config.get("group_size") != 128:
+        raise ModelLoadError("W4AFP8 requires group_size=128.")
+    block_size = hf_quant_config.get("weight_block_size", [128, 128])
+    assert tuple(block_size) == (128, 128), "FP8_BLOCK_SCALES only supports block_size=(128,128)"
+    quant_config.quant_algo = QuantAlgo.MIXED_PRECISION if w4afp8 else QuantAlgo.FP8_BLOCK_SCALES
+    quant_config.group_size = block_size[0]
+
+    # FP8 blocks can cross head boundaries in kv_b_proj. Use the per-head dequantization path.
+    defaults = ["*kv_b_proj*", "*k_b_proj*", "*eh_proj"]
+    excluded = hf_quant_config.get("modules_to_not_convert")
+    quant_config.exclude_modules = (
+        defaults if excluded is None else list(dict.fromkeys(excluded + defaults))
+    )
 
 
 def update_quant_config_from_compressed_tensors(

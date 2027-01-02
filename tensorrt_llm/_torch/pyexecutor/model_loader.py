@@ -115,6 +115,28 @@ def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
 
 
+def _expand_shared_mtp_layers(config: ModelConfig, max_draft_len: int) -> None:
+    """Reuse each checkpoint MTP layer's quantization with its weights."""
+    pretrained = config.pretrained_config
+    ckpt_nextn = pretrained.num_nextn_predict_layers
+    pretrained._ckpt_num_nextn_predict_layers = ckpt_nextn
+    pretrained.num_nextn_predict_layers = max_draft_len
+
+    layers = config.quant_config_dict
+    if not layers:
+        return
+    start = pretrained.num_hidden_layers
+    for offset in range(ckpt_nextn, max_draft_len):
+        source = f"model.layers.{start + offset % ckpt_nextn}."
+        target = f"model.layers.{start + offset}."
+        copies = {
+            target + name[len(source):]: copy.deepcopy(value)
+            for name, value in layers.items() if name.startswith(source)
+        }
+        for name, value in copies.items():
+            layers.setdefault(name, value)
+
+
 def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
     mm_config = getattr(config, "multimodal_config", None)
     if mm_config is None or mm_config.encoder_data_parallel_size is None:
@@ -2388,9 +2410,7 @@ class ModelLoader:
                             'num_nextn_predict_layers', None)):
             ckpt_nextn = config.pretrained_config.num_nextn_predict_layers
             if spec_config.max_draft_len > ckpt_nextn:
-                config.pretrained_config._ckpt_num_nextn_predict_layers = ckpt_nextn
-                config.pretrained_config.num_nextn_predict_layers = \
-                    spec_config.max_draft_len
+                _expand_shared_mtp_layers(config, spec_config.max_draft_len)
                 logger.warning(
                     f"MTP vanilla: expanding num_nextn_predict_layers from "
                     f"{ckpt_nextn} to {spec_config.max_draft_len} to match "
