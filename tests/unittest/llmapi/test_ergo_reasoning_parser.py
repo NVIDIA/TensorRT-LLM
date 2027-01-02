@@ -19,7 +19,12 @@ import time
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory, resolve_auto_reasoning_parser
+from tensorrt_llm.llmapi.reasoning import (
+    REASONING_PARSERS,
+    ReasoningParserFactory,
+    register_reasoning_parser,
+    resolve_auto_reasoning_parser,
+)
 from tensorrt_llm.llmapi.reasoning.ergo import ErgoReasoningParser
 from tensorrt_llm.llmapi.reasoning.registry import MODEL_TYPE_TO_REASONING_PARSER
 
@@ -39,9 +44,7 @@ THINKING_CASES = [
     (f"a{CLOSE}b{EOS}", "b", "a"),
     # A block cut off before its close stays reasoning.
     ("still thinking", "", "still thinking"),
-    # The text of a turn end is hidden, and what follows it is parsed as usual: the engine
-    # ends the turn, so text follows only under `ignore_eos` or where the model wrote the
-    # marker as ordinary text.
+    # By default, hide the turn-end marker and keep any following text.
     (f"a{CLOSE}b{END}c{CLOSE}d", "bcd", "a"),
     (f"t{CLOSE}The {EOS} token ends a text.{END}", "The  token ends a text.", "t"),
     (f"t{CLOSE}{END} closes a turn, {EOS} a text.{EOS}", " closes a turn,  a text.", "t"),
@@ -85,8 +88,8 @@ THINKING_CASES = [
 ]
 
 
-def _make_parser(chat_template_kwargs=None) -> ErgoReasoningParser:
-    return ReasoningParserFactory.create_reasoning_parser("ergo", chat_template_kwargs)
+def _make_parser(chat_template_kwargs=None, **kwargs) -> ErgoReasoningParser:
+    return ReasoningParserFactory.create_reasoning_parser("ergo", chat_template_kwargs, **kwargs)
 
 
 def _stream(parser, deltas) -> tuple[str, str]:
@@ -147,8 +150,84 @@ def test_the_thinking_key_alone_does_not_close_the_block() -> None:
     assert (result.content, result.reasoning_content) == ("answer", "thought")
 
 
+@pytest.mark.parametrize("marker", [EOS, END])
+@pytest.mark.parametrize(
+    ("before_end", "expected"),
+    [
+        ("thought", ("", "thought")),
+        (f"thought{CLOSE}answer", ("answer", "thought")),
+    ],
+)
+def test_ignore_eos_takes_only_the_first_turn(
+    marker: str, before_end: str, expected: tuple[str, str]
+) -> None:
+    text = f"{before_end}{marker}{OPEN}later thought{CLOSE}later answer"
+    parser = _make_parser(ignore_eos=True)
+    result = parser.parse(text)
+    assert (result.content, result.reasoning_content) == expected
+    # A new whole-response parse resets the end state.
+    result = parser.parse(f"next thought{CLOSE}next answer")
+    assert (result.content, result.reasoning_content) == ("next answer", "next thought")
+    for cut in range(len(text) + 1):
+        assert _stream(_make_parser(ignore_eos=True), [text[:cut], text[cut:]]) == expected
+
+
+def test_ignore_eos_keeps_marker_text_inside_a_completed_frame() -> None:
+    text = f"thought{CLOSE}{MARKED_CALL}answer{END}discarded"
+    expected = (f"{MARKED_CALL}answer", "thought")
+    result = _make_parser(ignore_eos=True).parse(text)
+    assert (result.content, result.reasoning_content) == expected
+    assert _stream(_make_parser(ignore_eos=True), list(text)) == expected
+
+
+def test_ignore_eos_does_not_change_parsers_without_opt_in() -> None:
+    text = "<think>thought</think>answer"
+    ordinary = ReasoningParserFactory.create_reasoning_parser("deepseek-r1")
+    configured = ReasoningParserFactory.create_reasoning_parser("deepseek-r1", ignore_eos=True)
+    assert configured.parse(text) == ordinary.parse(text)
+
+
+def test_ignore_eos_preserves_external_ergo_constructors() -> None:
+    with REASONING_PARSERS.isolated():
+
+        @register_reasoning_parser("strict-ergo")
+        class StrictErgo(ErgoReasoningParser):
+            def __init__(self, *, chat_template_kwargs=None):
+                super().__init__(chat_template_kwargs=chat_template_kwargs)
+
+        @register_reasoning_parser("wrapped-strict-ergo")
+        class WrappedStrictErgo(StrictErgo):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+
+        @register_reasoning_parser("inherited-ergo")
+        class InheritedErgo(ErgoReasoningParser):
+            pass
+
+        @register_reasoning_parser("wrapped-opted-in-ergo")
+        class WrappedOptedInErgo(ErgoReasoningParser):
+            accepts_ignore_eos = True
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+
+        text = f"thought{CLOSE}answer{END}more"
+        for parser_name, expected in [
+            ("strict-ergo", "answermore"),
+            ("wrapped-strict-ergo", "answermore"),
+            ("inherited-ergo", "answer"),
+            ("wrapped-opted-in-ergo", "answer"),
+        ]:
+            for value, content in [(None, "answermore"), (False, "answermore"), (True, expected)]:
+                parser = ReasoningParserFactory.create_reasoning_parser(
+                    parser_name, ignore_eos=value
+                )
+                result = parser.parse(text)
+                assert (result.content, result.reasoning_content) == (content, "thought")
+
+
 def test_parse_time_is_linear_in_the_turn_ends() -> None:
-    """A reply under `ignore_eos` can be one turn end after another."""
+    """Check repeated markers and an unfinished frame."""
     start = time.perf_counter()
     result = _make_parser().parse(f"t{CLOSE}a" + EOS * 50_000)
     assert (result.content, result.reasoning_content) == ("a", "t")
