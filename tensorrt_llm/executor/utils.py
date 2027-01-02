@@ -274,6 +274,7 @@ class ErrorResponse(NamedTuple):
     # engine error code) to the caller; GenerationResult re-raises it as is.
     error_msg: str | RequestError
     request_id: int
+    should_abort: bool = False
 
 
 class ResponseWrapper:
@@ -603,6 +604,21 @@ class SupervisedEngineConfig(SupervisedWorkerConfig):
                 rcvhwm=self.rcvhwm))
 
 
+class OffloadWorkerConfig(NamedTuple):
+    """In-memory offload settings passed from launcher proxy to MPI workers."""
+    endpoints_path: str
+    direct_ppw_endpoints_file: str
+    bind_ip: str
+    session_nonce: str
+    auth_key: bytes
+    direct_ppw_hmac: bytes
+    ppw_feedin_hmacs: tuple[bytes, ...]
+    deployment_id: Optional[str] = None
+
+    def __repr__(self) -> str:
+        return "OffloadWorkerConfig(<redacted>)"
+
+
 class WorkerCommIpcAddrs(NamedTuple):
     ''' IPC addresses (str) and HMAC keys (bytes) for communication with the worker processes. '''
     request_queue_addr: tuple[str, Optional[bytes]]
@@ -615,12 +631,18 @@ class WorkerCommIpcAddrs(NamedTuple):
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
     supervised_config: Optional[SupervisedWorkerConfig] = None
+    # Offloaded generation frontend settings (transmitted over MPI, never on disk).
+    offload_config: Optional[OffloadWorkerConfig] = None
+
     # Worker -> proxy ack channel for synchronous control requests
     # (currently: StartProfileRequest, StopProfileRequest). Lets the
     # HTTP /start_profile and /stop_profile handlers wait for the worker
     # to actually finish processing the request before returning, so the
     # documented "trace is on disk by the time /stop_profile returns
     # 200" contract holds in the IPC-proxy deployment too.
+
+    def __repr__(self) -> str:
+        return "WorkerCommIpcAddrs(<redacted>)"
 
 
 # Multi-frontend client_id namespacing: a FRONTEND_ID_BITS-wide frontend id
@@ -641,6 +663,13 @@ def get_frontend_id(client_id: Optional[int]) -> int:
     if not isinstance(client_id, int):
         return 0
     return client_id >> FRONTEND_ID_SHIFT
+
+
+def get_attach_epoch(client_id: Optional[int]) -> int:
+    """Extract the 16-bit offload attach epoch from a namespaced client id."""
+    if not isinstance(client_id, int):
+        return 0
+    return (client_id >> 41) & 0xFFFF
 
 
 def namespace_client_id(frontend_id: int, client_id: int) -> int:

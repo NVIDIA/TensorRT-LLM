@@ -87,6 +87,7 @@ class ClockSyncMetrics(TypedDict):
 
 class PerfMetrics(TypedDict):
     timing_metrics: TimingMetrics
+    local_durations_ms: NotRequired[dict[str, float]]
     input_processing_metrics: NotRequired[dict[str, float]]
     first_iter: NotRequired[int]
     last_iter: NotRequired[int]

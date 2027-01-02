@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from queue import Empty, Queue
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -951,6 +952,58 @@ def ResponsePostprocessWorker_worker_task(pull_pipe_addr, push_pipe_addr,
     worker.start()
 
 
+def test_streaming_snapshot_supports_protocol_5_formatter_output() -> None:
+    data = bytearray(b"one")
+    first = PostprocWorker.Output(7, {"buf": pickle.PickleBuffer(data)}, False)
+    snapshot = PostprocWorker._snapshot_output(first)
+    data[:] = b"two"
+    assert snapshot.res["buf"] == b"one"
+
+
+@pytest.mark.parametrize("snapshot_failure", [False, True])
+def test_postproc_worker_same_client_streaming_batch(monkeypatch,
+                                                     snapshot_failure) -> None:
+    """Serialize both steps together, as when one drain receives two frames."""
+    inputs = [
+        Input(rsp=create_rsp(1),
+              sampling_params=SamplingParams(max_tokens=2),
+              streaming=True),
+        Input(rsp=create_rsp(2, finished=True)),
+    ]
+    with patch("tensorrt_llm.llmapi.engine_client.postproc_worker.ZeroMqQueue",
+               spec=ZeroMqQueue) as pipe:
+        worker = PostprocWorker(
+            pull_pipe_addr=("ipc://unused", None),
+            push_pipe_addrs=[],
+            tokenizer_dir=None,
+            record_creator=PostprocWorker.default_record_creator)
+        if snapshot_failure:
+            monkeypatch.setattr(worker, "_snapshot_output",
+                                Mock(side_effect=TypeError))
+        pipe.return_value.get_async.return_value = inputs
+        batches = worker._mainloop()
+        with closing(asyncio.new_event_loop()) as loop:
+            try:
+                batch = loop.run_until_complete(anext(batches))
+            finally:
+                loop.run_until_complete(batches.aclose())
+
+    if snapshot_failure:
+        from tensorrt_llm.executor.utils import ErrorResponse
+        assert len(batch) == 1
+        assert isinstance(batch[0], ErrorResponse)
+        assert batch[0].client_id == 0 and batch[0].should_abort
+        assert not worker._records
+        return
+    first, last = pickle.loads(pickle.dumps(batch))
+    assert first.client_id == last.client_id == 0
+    assert not first.is_final and last.is_final
+    assert first.res.token_ids_diff == [1]
+    assert last.res.token_ids_diff == [2]
+    assert last.res.token_ids == [1, 2]
+    assert first.res.finish_reason is None and last.res.finish_reason == "stop"
+
+
 def test_ResponsePostprocessWorker():
 
     input_pipe = ZeroMqQueue(is_server=True)
@@ -1148,3 +1201,45 @@ def test_nvtx_range_debug_disabled_is_noop(monkeypatch):
     assert nvtx_range_debug("test")(func) is func
     with nvtx_range_debug("test"):
         pass
+
+
+@pytest.mark.cpu_only
+def test_tp1_offload_selects_ipc_proxy_even_with_single_process_env(
+        monkeypatch):
+    """TLLM_WORKER_USE_SINGLE_PROCESS=1 must still use IPC proxy when offload is enabled."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+    ipc_calls = []
+
+    def _fake_ipc(*args, **kwargs):
+        ipc_calls.append(kwargs)
+        return SimpleNamespace(kind="ipc", kwargs=kwargs)
+
+    monkeypatch.setattr(GenerationExecutor, "_create_ipc_executor",
+                        staticmethod(_fake_ipc))
+    llm_args = MagicMock()
+    llm_args.orchestrator_type = None
+    llm_args.parallel_config.world_size = 1
+
+    r_off: Any = GenerationExecutor.create(
+        engine_dir="",
+        llm_args=llm_args,
+        model_world_size=1,
+        offload_frontend_config=None,
+    )
+    assert r_off.kwargs.get("use_worker") is True
+    assert "offload_frontend_config" not in r_off.kwargs
+
+    sentinel_cfg = SimpleNamespace(offload_dir="/tmp/offload")
+    r_on: Any = GenerationExecutor.create(
+        engine_dir="",
+        llm_args=llm_args,
+        model_world_size=1,
+        offload_frontend_config=sentinel_cfg,
+    )
+    assert r_on.kwargs.get("use_worker") is False
+    assert r_on.kwargs.get("offload_frontend_config") is sentinel_cfg

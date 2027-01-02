@@ -6,18 +6,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from tensorrt_llm.commands import serve as serve_mod
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.llmapi.disagg_utils import (
+    DisaggServerConfig,
     RouterConfig,
     ServerRole,
     extract_disagg_cfg,
@@ -44,6 +46,135 @@ pytestmark = pytest.mark.cpu_only
 # ---------------------------------------------------------------------------
 # Remote multi-frontend detection, spawning, UDS & Prometheus isolation
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_offload_disabled_by_default_for_programmatic_config():
+    from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
+
+    config = DisaggServerConfig(server_configs=[], schedule_style="generation_first")
+    assert config.offload_generation_frontend is False
+    assert config.offload_generation_frontend_bind_interface is None
+    assert config.offload_generation_frontend_port == 18677
+
+    # An image request must reach normal routing instead of the offload-only rejection.
+    class ReachedRouter(Exception):
+        pass
+
+    service = SimpleNamespace(
+        _config=config, _check_gen_only_disagg=AsyncMock(side_effect=ReachedRouter)
+    )
+    request = SimpleNamespace(messages=[{"role": "user", "content": [{"type": "image_url"}]}])
+    with pytest.raises(ReachedRouter):
+        await OpenAIDisaggregatedService._send_disagg_request_gen_first(service, request)
+    service._check_gen_only_disagg.assert_awaited_once_with(request)
+
+
+def test_offload_launcher_rejects_inherited_frontend_role(monkeypatch):
+    monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", '{"mode":"classic"}')
+    monkeypatch.setenv("TLLM_EXECUTOR_FRONTEND_ID", "1")
+    with pytest.raises(ValueError, match="Offload launch requires a local generation engine"):
+        serve_mod.launch_server(
+            "localhost",
+            8000,
+            {"backend": "pytorch", "model": "unused", "num_serve_frontends": 2},
+            offload_frontend_dir="unused",
+        )
+
+
+def test_offload_env_overrides_protect_attachment_and_hide_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    llm = BaseLLM.__new__(BaseLLM)
+    attach = '{"mode":"classic","offnode":true,"hmac_key":"old-secret"}'
+    monkeypatch.setenv("TLLM_EXECUTOR_ATTACH_INFO", attach)
+    monkeypatch.setenv("TLLM_OFFLOAD_CLOCK_DIR", "/unused")
+    monkeypatch.setenv("TLLM_EXECUTOR_FRONTEND_ID", "1")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setenv("TEST_SETTING", "initial")
+    with patch("tensorrt_llm.llmapi.llm.logger") as log:
+        for name in ("TLLM_EXECUTOR_ATTACH_INFO", "TLLM_EXECUTOR_FRONTEND_ID", "TLLM_DISABLE_MPI"):
+            with pytest.raises(ValueError, match=name) as exc:
+                llm._process_env_overrides({"TEST_SETTING": "new-secret", name: ""})
+            assert "secret" not in str(exc.value)
+            assert os.environ["TEST_SETTING"] == "initial"
+        assert os.environ["TLLM_EXECUTOR_ATTACH_INFO"] == attach
+
+        # Outside offload, callers can still clear an inherited attachment.
+        monkeypatch.delenv("TLLM_OFFLOAD_CLOCK_DIR")
+        monkeypatch.setenv(
+            "TLLM_EXECUTOR_ATTACH_INFO", '{"mode":"classic","hmac_key":"old-secret"}'
+        )
+        llm._process_env_overrides({"TLLM_EXECUTOR_ATTACH_INFO": "", "TEST_SETTING": "new-secret"})
+        assert os.environ["TLLM_EXECUTOR_ATTACH_INFO"] == ""
+        assert os.environ["TEST_SETTING"] == "new-secret"
+
+        with pytest.raises(ValueError, match="Offload launch requires a local generation engine"):
+            BaseLLM(
+                model="unused",
+                _offload_frontend_config={"dir": "unused"},
+                env_overrides={"TLLM_EXECUTOR_ATTACH_INFO": "injected-secret"},
+            )
+        assert os.environ["TLLM_EXECUTOR_ATTACH_INFO"] == ""
+        assert "secret" not in str(log.mock_calls)
+
+
+def test_offload_frontend_ignores_engine_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.serve import _offload_frontend as frontend
+
+    overrides = {"TLLM_EXECUTOR_ATTACH_INFO": "", "CUDA_VISIBLE_DEVICES": "0"}
+    server = SimpleNamespace(
+        type="gen", other_args={"model": "unused", "env_overrides": overrides.copy()}
+    )
+    config = SimpleNamespace(
+        server_configs=[server], allow_request_chat_template=False, internal_request_auth_key=None
+    )
+    spec = dict(disagg_config_file="unused", instance_idx=0, gpus_per_node=2, host="local", port=1)
+    monkeypatch.setenv("TLLM_OFFLOAD_FE_SPEC", json.dumps(spec))
+    monkeypatch.delenv("TLLM_OFFLOAD_PARENT_PID", raising=False)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    monkeypatch.setattr(frontend, "parse_disagg_config_file", lambda path: config)
+    monkeypatch.setattr(serve_mod, "_build_llm_args_from_disagg_server_cfg", lambda args: args)
+    with patch.object(serve_mod, "launch_server") as launch:
+        frontend.run_offload_attached_frontend()
+    assert launch.call_args.kwargs["llm_args"] == {"model": "unused", "gpus_per_node": 2}
+    assert server.other_args["env_overrides"] == overrides
+
+
+def test_offload_request_queue_rejects_valid_result_heartbeat() -> None:
+    from tensorrt_llm.executor._offload_session import derive_offload_keys
+    from tensorrt_llm.executor.ipc import HmacVerificationError, ZeroMqQueue
+    from tensorrt_llm.llmapi.engine_client import proxy
+    from tensorrt_llm.llmapi.engine_client._offload_output import LauncherOutput
+
+    keys = derive_offload_keys("test-key", "session", 1)
+    launcher = Mock(
+        _num_frontends=2,
+        _offload_cfg=SimpleNamespace(bind_ip="127.0.0.1"),
+        _multi_frontend_hmac=keys.frontend,
+        _offload_request_hmac=keys.frontend_request,
+        _enable_resource_governor=False,
+    )
+    launcher._serve_engine_queue_kwargs.return_value = {}
+    with patch.object(proxy, "IpcQueue"), patch.object(proxy, "FusedIpcQueue") as result:
+        result.side_effect = lambda address, **kwargs: Mock(address=address)
+        queues = proxy.GenerationExecutorProxy._setup_queues(launcher)
+    assert queues.request_queue_addr[1] == keys.frontend_request
+    assert queues.result_queue_addr[1] == keys.frontend
+
+    # Exercise the IPC codec without opening sockets or starting any workers.
+    queue = ZeroMqQueue.__new__(ZeroMqQueue)
+    queue.use_hmac_encryption = True
+    queue.hmac_key = queues.result_queue_addr[1]
+    heartbeat = LauncherOutput(0, "instance", 0, [])
+    frame = queue._prepare_data(heartbeat)
+    assert queue._parse_data(frame) == heartbeat
+    queue.hmac_key = queues.request_queue_addr[1]
+    with pytest.raises(HmacVerificationError):
+        queue._parse_data(frame)
+    assert queue._parse_data(queue._prepare_data(None)) is None
 
 
 def test_init_multi_frontend_mode_detects_remote_attached(

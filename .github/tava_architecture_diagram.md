@@ -62,6 +62,18 @@ graph TB
         ModelRunners --> TorchModels
     end
 
+    subgraph OffloadFlow["Optional disaggregated generation frontend offload"]
+        Coordinator["Disaggregated coordinator"]
+        RemoteFrontend["Attached generation HTTP frontends"]
+        Postproc["Postprocessing workers"]
+        Coordinator --> RemoteFrontend
+        RemoteFrontend -->|register request| Postproc
+        Postproc -->|grant and results| RemoteFrontend
+        RemoteFrontend -->|submit to GEN| Orchestration
+        PyExecutor -. per-ADP responses .-> Postproc
+        Postproc -. terminal receipts .-> PyExecutor
+    end
+
     subgraph VisualGenFlow["Visual Generation Runtime"]
         DiffusionClient["DiffusionRemoteClient"]
         WorkerLaunch["Local worker processes or<br/>torchrun / srun ranks"]
@@ -130,6 +142,7 @@ graph TB
     classDef result fill:#fbb,stroke:#333,stroke-width:2px;
 
     class CLI,PythonAPI entry;
+    class Coordinator,RemoteFrontend,Postproc llm;
     class OpenAIServer,LLMAPI,VisualGenAPI api;
     class Checkpoint checkpoint;
     class GenerationExecutor,Orchestration,PyExecutor,EncoderExecutor,ModelEngine,ModelRunners llm;

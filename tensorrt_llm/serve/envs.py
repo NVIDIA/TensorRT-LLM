@@ -120,6 +120,9 @@ if TYPE_CHECKING:
     TLLM_EXECUTOR_FRONTEND_ID: int
     TLLM_FRONTEND_READY_FD: Optional[str]
     TLLM_FRONTEND_AFFINITY_FD: Optional[str]
+    TLLM_OFFLOAD_CLOCK_DIR: Optional[str]
+    TLLM_OFFLOAD_FE_SPEC: Optional[str]
+    TLLM_OFFLOAD_PARENT_PID: Optional[str]
     TLLM_SERVE_LAUNCHER_UDS: Optional[str]
     TRTLLM_DISAGG_ROLE: Optional[str]
     TRTLLM_DISAGG_DEPLOYMENT_ID: Optional[str]
@@ -849,6 +852,39 @@ _INTERNAL: tuple[EnvVar, ...] = (
         consumable=True,
     ),
     EnvVar(
+        "TLLM_OFFLOAD_CLOCK_DIR",
+        "internal",
+        _raw("TLLM_OFFLOAD_CLOCK_DIR"),
+        default="unset",
+        description=(
+            "Private IPC directory holding the shared steady-clock offset file for "
+            "coordinator-offloaded attached generation frontends."
+        ),
+    ),
+    EnvVar(
+        "TLLM_OFFLOAD_FE_SPEC",
+        "internal",
+        _raw("TLLM_OFFLOAD_FE_SPEC"),
+        default="unset",
+        description=(
+            "JSON launch specification passed by the coordinator offload manager to each "
+            "offloaded attached generation frontend; read once with consume() and removed."
+        ),
+        consumable=True,
+    ),
+    EnvVar(
+        "TLLM_OFFLOAD_PARENT_PID",
+        "internal",
+        _raw("TLLM_OFFLOAD_PARENT_PID"),
+        default="unset",
+        description=(
+            "PID of the coordinator offload manager passed to spawned offload child processes "
+            "to arm parent-death cleanup; read once with consume() and removed."
+        ),
+        also_read_by=("tensorrt_llm/llmapi/engine_client/postproc_worker.py",),
+        consumable=True,
+    ),
+    EnvVar(
         "TLLM_SERVE_LAUNCHER_UDS",
         "internal",
         _raw("TLLM_SERVE_LAUNCHER_UDS"),
@@ -885,7 +921,8 @@ _INTERNAL: tuple[EnvVar, ...] = (
         default="unset",
         description=(
             "Identifier shared by every worker of one disaggregated deployment, set by the "
-            "launcher for usage telemetry; serving code only writes it."
+            "launcher for usage telemetry and read by offloaded generation serving to namespace "
+            "shared manifests."
         ),
         also_read_by=("tensorrt_llm/usage/usage_lib.py",),
     ),

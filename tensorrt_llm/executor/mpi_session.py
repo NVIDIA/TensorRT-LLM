@@ -1894,8 +1894,10 @@ class RemoteMpiCommSessionServer():
         logger_debug(
             f"MpiCommSession rank{mpi_rank()} with world_size {mpi_world_size()}\n",
             "green")
+        # Worker arguments can contain per-session authentication keys.
+        task_name = getattr(task, "__qualname__", type(task).__name__)
         logger_debug(
-            f"MpiCommSession rank{mpi_rank()} start task [{task}] with args: {args} and kwargs: {kwargs}\n",
+            f"MpiCommSession rank{mpi_rank()} start task {task_name}\n",
             "green")
 
         try:

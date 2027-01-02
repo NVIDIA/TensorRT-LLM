@@ -21,6 +21,7 @@ import json
 import math
 import os
 import pickle  # nosec B403
+import secrets
 import shutil
 import sys
 import tempfile
@@ -48,8 +49,17 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
-from ...executor.ipc import (FusedIpcQueue, IpcQueue, RawServeEngineFrame,
-                             RequestSendCancelled)
+from ...executor._direct_codec import build_direct_reg_fp_msg
+# yapf: disable
+from ...executor._offload_session import (OFFLOAD_REMOTE_ZMQ_HWM,
+                                          assert_non_wildcard_tcp_endpoint,
+                                          derive_offload_keys,
+                                          offload_tcp_keepalive_socket_options,
+                                          poll_zmq_monitor_events,
+                                          resolve_offload_bind_ip)
+# yapf: enable
+from ...executor.ipc import (FusedIpcQueue, HmacVerificationError, IpcQueue,
+                             RawServeEngineFrame, RequestSendCancelled)
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
                                      validate_session_world_size)
@@ -60,7 +70,8 @@ from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
-from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
+from ...executor.utils import (EngineDeadError, ErrorResponse,
+                               OffloadWorkerConfig, PackedResponses,
                                PostprocWorkerConfig, RequestError,
                                WorkerCommIpcAddrs, _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -82,6 +93,8 @@ from ..thinking_budget import split_thinking_budget_processor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
+from ._direct_requests import RequestQueueFullError, _DirectMetaGrantCoordinator
+from ._offload_output import LauncherOutput, OffloadNotReadyError
 from .executor import GenerationExecutor
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
@@ -134,19 +147,36 @@ class _RequestSendTimeoutError(TimeoutError):
     """Raised when a bounded request-queue send times out under backpressure."""
 
 
-class _RequestSender:
-    """Batch a proxy's requests to the rank-0 worker on one background thread.
+class _PrebuiltOffloadFrame:
+    """Single-pickle authenticated frame for an unbatched bounded offload writer."""
 
-    Used only with ``TRTLLM_PROXY_BATCH_REQUESTS=1``. Callers pickle each
-    request themselves and ``send`` the bytes, so a request is captured as it
-    is when it is submitted, and one that cannot be pickled fails in its
-    caller. The sender thread sends every payload queued since its previous
-    send as one list in one HMAC-signed message, so a burst of requests costs
-    the rank-0 worker one receive and one HMAC check instead of one per
-    request; the worker then unpickles each payload. The thread starts on
-    the first ``send``. From then on it is the only thread that writes to the
-    request queue's socket, which is not thread-safe, and it also sends the
-    worker's shutdown sentinel.
+    __slots__ = ("data", )
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+
+def _release_unsubmitted_request_exports(request: object) -> None:
+    """Release local shared-tensor exports owned by a request rejected before send."""
+    mm = getattr(request, "multimodal_params", None)
+    dp = getattr(request, "disaggregated_params", None)
+    if mm is None and dp is None:
+        return
+    try:
+        from ..llm import _release_unsubmitted_exports
+        _release_unsubmitted_exports(mm, dp)
+    except Exception as exc:
+        logger.warning(f"Failed to release exports for rejected request: {exc}")
+
+
+class _RequestSender:
+    """Send a proxy's requests to the rank-0 worker on one background thread.
+
+    Callers serialize requests before enqueueing them. With batching enabled,
+    the sender packs queued payloads into one HMAC-signed list per batch.
+    Bounded offload also uses this writer when batching is disabled.
+    The thread starts on the first ``send``. It owns the request socket and
+    sends the worker's shutdown sentinel.
 
     With TLLM_ENGINE_PROTO_MODE=auto|strict, ``send`` also takes signed
     serve_engine.v1 frames (RawServeEngineFrame). Consecutive CLIENT_MESSAGE
@@ -161,6 +191,7 @@ class _RequestSender:
     """
 
     MAX_BATCH_SIZE = 1024
+    _OFFLOAD_SEND_TIMEOUT_MS = 10_000
 
     def __init__(self,
                  request_queue: IpcQueue,
@@ -172,25 +203,46 @@ class _RequestSender:
                  max_pending: Optional[int] = None,
                  send_timeout_ms: Optional[int] = None,
                  on_send_timeout: Optional[Callable[[BaseException],
-                                                    None]] = None):
+                                                    None]] = None,
+                 bounded_offload: bool = False,
+                 cancel_reserve: Optional[int] = None,
+                 close_timeout_s: float = 4.0,
+                 on_gen_disconnect: Optional[Callable[[], None]] = None):
+        self._batch_requests = bool(batch_requests)
         self._batch_limit = self.MAX_BATCH_SIZE if batch_requests else 1
         self._request_queue = request_queue
         self._error_queue = error_queue
         self._serve_engine_wire_mode = serve_engine_wire_mode
         self._should_stop = should_stop
+        self._bounded_offload = bool(bounded_offload)
         self._max_pending = max_pending
         # Reserve an equal band of slots above ``max_pending`` for control/cancel
         # frames while still bounding total backlog under backpressure.
         self._max_total_pending: Optional[int] = (max_pending * 2 if max_pending
                                                   is not None else None)
+        if self._bounded_offload:
+            base_cap = max_pending if max_pending is not None else OFFLOAD_REMOTE_ZMQ_HWM
+            self._cancel_reserve: Optional[int] = (
+                cancel_reserve if cancel_reserve is not None else max(
+                    base_cap * 2, OFFLOAD_REMOTE_ZMQ_HWM * 2))
+        else:
+            self._cancel_reserve = cancel_reserve
+        self._close_timeout_s = float(close_timeout_s)
+        self._drain_deadline: Optional[float] = None
+        self._on_gen_disconnect = on_gen_disconnect
+        self._gen_disconnected = False
+        if self._bounded_offload and send_timeout_ms is None:
+            send_timeout_ms = self._OFFLOAD_SEND_TIMEOUT_MS
         self._send_timeout_ms = send_timeout_ms
         self._on_send_timeout = on_send_timeout
-        self._pending: collections.deque[Tuple[Union[bytes,
-                                                     RawServeEngineFrame],
+        self._pending: collections.deque[Tuple[Union[bytes, RawServeEngineFrame,
+                                                     _PrebuiltOffloadFrame],
                                                Optional[Callable[[], None]],
                                                Optional[float],
-                                               Optional[object]]] = (
-                                                   collections.deque())
+                                               Optional[object],
+                                               bool]] = (collections.deque())
+        self._pending_submissions = 0
+        self._reserved_submissions = 0
         self._pending_keys: set[object] = set()
         self._cond = threading.Condition()
         self._closed = False
@@ -210,6 +262,29 @@ class _RequestSender:
         with self._cond:
             self._submissions_closed = True
 
+    @property
+    def gen_disconnected(self) -> bool:
+        with self._cond:
+            return self._gen_disconnected
+
+    def try_reserve_submission(self) -> bool:
+        """Atomically reserve one submission slot before admitting a request."""
+        with self._cond:
+            if (self._closed or self._submissions_closed
+                    or self._gen_disconnected):
+                return False
+            if (self._max_pending is not None
+                    and (self._pending_submissions + self._reserved_submissions)
+                    >= self._max_pending):
+                return False
+            self._reserved_submissions += 1
+            return True
+
+    def release_reservation(self) -> None:
+        """Release an unused submission slot reservation."""
+        with self._cond:
+            self._reserved_submissions = max(0, self._reserved_submissions - 1)
+
     @staticmethod
     def _invoke_on_drop(on_drop: Optional[Callable[[], None]]) -> None:
         if on_drop is None:
@@ -222,12 +297,15 @@ class _RequestSender:
 
     def send(
         self,
-        payload: Union[bytes, RawServeEngineFrame],
+        payload: Union[bytes, RawServeEngineFrame, "_PrebuiltOffloadFrame"],
         *,
         on_drop: Optional[Callable[[], None]] = None,
         deadline: Optional[float] = None,
         is_submission: bool = False,
         dedup_key: Optional[object] = None,
+        reserved_submission: bool = False,
+        on_reserve_consumed: Optional[Callable[[], None]] = None,
+        is_active: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Queue a pickled request or a serve_engine.v1 frame for the worker.
 
@@ -237,17 +315,42 @@ class _RequestSender:
         background thread.
 
         Returns:
-            True if queued for delivery, False if dropped because the sender is
-            already closed or ``deadline`` has already expired.
+            False if the sender is closed, disconnected, full, or past the deadline.
         """
         if deadline is not None and time.monotonic() >= deadline:
             self._invoke_on_drop(on_drop)
             return False
         with self._cond:
-            if (dedup_key is not None and dedup_key in self._pending_keys
-                    and not self._closed):
+            if reserved_submission:
+                self._reserved_submissions = max(0,
+                                                 self._reserved_submissions - 1)
+                if on_reserve_consumed is not None:
+                    on_reserve_consumed()
+            # The disconnect sweep removes waiters before taking this lock.
+            # A late enqueue must preserve the error already sent to its waiter.
+            if (is_active is not None
+                    and not is_active()) or (dedup_key is not None
+                                             and dedup_key in self._pending_keys
+                                             and not self._closed):
                 duplicate = True
                 dropped = False
+            elif self._bounded_offload:
+                pending_controls = len(
+                    self._pending) - self._pending_submissions
+                if (self._closed or
+                    (is_submission and
+                     (self._submissions_closed or self._gen_disconnected)) or
+                    (is_submission and not reserved_submission
+                     and self._max_pending is not None and
+                     (self._pending_submissions + self._reserved_submissions)
+                     >= self._max_pending) or
+                    (not is_submission and self._cancel_reserve is not None
+                     and pending_controls >= self._cancel_reserve)):
+                    duplicate = False
+                    dropped = True
+                else:
+                    duplicate = False
+                    dropped = False
             elif (self._closed or (is_submission and self._submissions_closed)
                   or (is_submission and self._max_pending is not None
                       and len(self._pending) >= self._max_pending)
@@ -258,12 +361,17 @@ class _RequestSender:
             else:
                 duplicate = False
                 dropped = False
+
+            if not duplicate and not dropped:
                 if self._thread is None:
                     self._thread = threading.Thread(target=self._run,
                                                     daemon=True,
                                                     name="proxy_request_sender")
                     self._thread.start()
-                self._pending.append((payload, on_drop, deadline, dedup_key))
+                self._pending.append((payload, on_drop, deadline, dedup_key,
+                                      bool(is_submission)))
+                if is_submission:
+                    self._pending_submissions += 1
                 if dedup_key is not None:
                     self._pending_keys.add(dedup_key)
                 self._cond.notify()
@@ -279,8 +387,9 @@ class _RequestSender:
               timeout: Optional[float] = None,
               *,
               send_sentinel: bool = False) -> bool:
-        """Send everything queued, then stop the sender thread.
+        """Drain queued frames, then stop the sender thread.
 
+        Bounded offload drops remaining frames at the drain deadline.
         With ``send_sentinel``, the thread also sends the worker's shutdown
         sentinel after the last payload, so the request queue keeps a single
         writer. Calls after the thread has stopped return at once. During
@@ -296,6 +405,8 @@ class _RequestSender:
         if self._is_finalizing():
             return False
         with self._cond:
+            if self._bounded_offload and not self._closed:
+                self._drain_deadline = time.monotonic() + self._close_timeout_s
             self._closed = True
             thread = self._thread
             self._send_sentinel = self._send_sentinel or send_sentinel
@@ -436,25 +547,19 @@ class _RequestSender:
             self._stopping = True
             dropped = list(self._pending)
             self._pending.clear()
+            self._pending_submissions = 0
             self._pending_keys.clear()
-        for _, on_drop, _, _ in dropped:
+        for _, on_drop, _, _, _ in dropped:
             self._invoke_on_drop(on_drop)
 
     def _abort_on_send_failure(
         self,
         exc: BaseException,
-        failed_on_drops: List[Optional[Callable[[], None]]],
+        failed_on_drops: "Iterable[Optional[Callable[[], None]]]",
     ) -> None:
         for cb in failed_on_drops:
             self._invoke_on_drop(cb)
-        with self._cond:
-            self._closed = True
-            self._stopping = True
-            leftover = list(self._pending)
-            self._pending.clear()
-            self._pending_keys.clear()
-        for _, cb, _, _ in leftover:
-            self._invoke_on_drop(cb)
+        self._abort_after_failure()
         self._error_queue.put_nowait(exc)
         if self._on_send_timeout is not None:
             try:
@@ -463,11 +568,124 @@ class _RequestSender:
                 logger.warning(
                     f"_RequestSender send-failure callback failed: {cb_exc}")
 
+    def discard_pending_submissions(self) -> list[Callable[[], None]]:
+        """Withdraw submissions under the admission lock. Keep control order."""
+        callbacks = []
+        with self._cond:
+            for _ in range(len(self._pending)):
+                item = self._pending.popleft()
+                _, on_drop, _, key, is_submission = item
+                if not is_submission:
+                    self._pending.append(item)
+                    continue
+                if key is not None:
+                    self._pending_keys.discard(key)
+                if on_drop is not None:
+                    callbacks.append(on_drop)
+            self._pending_submissions = 0
+        return callbacks
+
+    def _poll_gen_connection(self, mon: "zmq.Socket") -> bool:
+        """Return whether a disconnect invalidated the current submission."""
+        disconnected = False
+        for event, _ in poll_zmq_monitor_events(mon):
+            if event == zmq.EVENT_DISCONNECTED:
+                with self._cond:
+                    self._gen_disconnected = disconnected = True
+                # The sweep takes the admission lock before it takes _cond.
+                if self._on_gen_disconnect is not None:
+                    self._on_gen_disconnect()
+            elif event == getattr(zmq, "EVENT_HANDSHAKE_SUCCEEDED",
+                                  zmq.EVENT_CONNECTED):
+                with self._cond:
+                    self._gen_disconnected = False
+        return disconnected
+
+    def _send_bounded_offload_raw(self, data: bytes,
+                                  mon: Optional["zmq.Socket"],
+                                  is_submission: bool) -> Optional[bool]:
+        """Return None for withdrawal and False for a drain timeout."""
+        assert self._send_timeout_ms is not None
+        deadline = time.monotonic() + self._send_timeout_ms / 1000
+        while True:
+            if (mon is not None and self._poll_gen_connection(mon)
+                    and is_submission):
+                return None
+            if self._should_stop is not None and self._should_stop():
+                return False
+            now = time.monotonic()
+            with self._cond:
+                drain_deadline = self._drain_deadline
+            if drain_deadline is not None:
+                deadline = min(deadline, drain_deadline)
+            if now >= deadline:
+                if drain_deadline is not None:
+                    return False
+                raise _RequestSendTimeoutError(
+                    f"Request send timed out after {self._send_timeout_ms} ms")
+            timeout_ms = min(50, max(1, int((deadline - now) * 1000)))
+            if mon is not None and self._gen_disconnected:
+                # A PUSH can still accept a cancel on the old pipe.
+                mon.poll(timeout=timeout_ms)
+            elif self._request_queue.send_raw_noblock(data,
+                                                      timeout_ms=timeout_ms):
+                return True
+
     def _run(self) -> None:
+        mon: Optional["zmq.Socket"] = None
+        try:
+            if self._bounded_offload and self._on_gen_disconnect is not None:
+                try:
+                    events = zmq.EVENT_DISCONNECTED | getattr(
+                        zmq, "EVENT_HANDSHAKE_SUCCEEDED", zmq.EVENT_CONNECTED)
+                    get_monitor = getattr(self._request_queue,
+                                          "get_monitor_socket", None)
+                    if callable(get_monitor):
+                        mon = get_monitor(events)
+                    else:
+                        mon = self._request_queue.socket.get_monitor_socket(
+                            events)
+                    self._request_queue.setup_lazily()
+                except Exception as exc:
+                    # An unmonitored PUSH can lose requests without notice.
+                    self._abort_on_send_failure(exc, ())
+                    return
+            self._send_loop(mon)
+        finally:
+            if mon is not None:
+                try:
+                    sock = getattr(self._request_queue, "socket", None)
+                    if sock is not None:
+                        sock.disable_monitor()
+                except Exception:
+                    pass
+                try:
+                    mon.close(linger=0)
+                except Exception:
+                    pass
+
+    def _pop_pending(
+        self
+    ) -> tuple["bytes | RawServeEngineFrame | _PrebuiltOffloadFrame",
+               Optional[Callable[[], None]], Optional[float]]:
+        """Remove one item while holding the sender condition lock."""
+        payload, on_drop, deadline, key, is_submission = self._pending.popleft()
+        if is_submission:
+            self._pending_submissions -= 1
+        if key is not None:
+            self._pending_keys.discard(key)
+        return payload, on_drop, deadline
+
+    def _send_loop(self, mon: Optional["zmq.Socket"]) -> None:
         send_sentinel = False
         while True:
+            if mon is not None:
+                self._poll_gen_connection(mon)
+            prebuilt: Optional[bytes] = None
+            is_submission = False
             expired_on_drops: List[Optional[Callable[[], None]]] = []
-            deadlined_item: Optional[Tuple[Union[bytes, RawServeEngineFrame],
+            deadlined_item: Optional[Tuple[Union[bytes, RawServeEngineFrame,
+                                                 _PrebuiltOffloadFrame],
                                            Optional[Callable[[], None]],
                                            float]] = None
             raw_frames: List[RawServeEngineFrame] = []
@@ -476,13 +694,13 @@ class _RequestSender:
             batch_on_drops: List[Callable[[], None]] = []
             with self._cond:
                 while not self._pending and not self._closed:
-                    self._cond.wait()
+                    self._cond.wait(timeout=0.05 if mon is not None else None)
+                    if mon is not None and not self._pending:
+                        break
                 now = time.monotonic()
                 while (self._pending and self._pending[0][2] is not None
                        and now >= self._pending[0][2]):
-                    _, item_on_drop, _, item_key = self._pending.popleft()
-                    if item_key is not None:
-                        self._pending_keys.discard(item_key)
+                    _, item_on_drop, _ = self._pop_pending()
                     expired_on_drops.append(item_on_drop)
                 if not self._pending:
                     if not self._closed:
@@ -493,34 +711,39 @@ class _RequestSender:
                         should_break = True
                 else:
                     should_break = False
+                    head = self._pending[0][0]
+                    is_submission = self._pending[0][4]
                     if self._pending[0][2] is not None:
-                        item_payload, item_on_drop, item_deadline, item_key = (
-                            self._pending.popleft())
-                        if item_key is not None:
-                            self._pending_keys.discard(item_key)
+                        item_payload, item_on_drop, item_deadline = (
+                            self._pop_pending())
                         assert item_deadline is not None
                         deadlined_item = (item_payload, item_on_drop,
                                           item_deadline)
-                    elif isinstance(self._pending[0][0], RawServeEngineFrame):
+                    elif self._bounded_offload and not isinstance(head, bytes):
+                        _, item_on_drop, _ = self._pop_pending()
+                        prebuilt = head.data
+                        if item_on_drop is not None:
+                            batch_on_drops.append(item_on_drop)
+                    elif isinstance(head, RawServeEngineFrame):
                         while (self._pending
                                and len(raw_frames) < self._batch_limit
                                and self._pending[0][2] is None and isinstance(
                                    self._pending[0][0], RawServeEngineFrame)):
-                            item_frame, item_on_drop, _, item_key = (
-                                self._pending.popleft())
-                            if item_key is not None:
-                                self._pending_keys.discard(item_key)
+                            item_frame, item_on_drop, _ = (self._pop_pending())
+                            assert isinstance(item_frame, RawServeEngineFrame)
                             raw_frames.append(item_frame)
                             raw_on_drops.append(item_on_drop)
                     else:
                         while (self._pending and len(batch) < self._batch_limit
                                and self._pending[0][2] is None
+                               and (mon is None
+                                    or self._pending[0][4] == is_submission)
                                and not isinstance(self._pending[0][0],
-                                                  RawServeEngineFrame)):
-                            item_payload, item_on_drop, _, item_key = (
-                                self._pending.popleft())
-                            if item_key is not None:
-                                self._pending_keys.discard(item_key)
+                                                  RawServeEngineFrame)
+                               and (not self._bounded_offload
+                                    or isinstance(self._pending[0][0], bytes))):
+                            item_payload, item_on_drop, _ = (
+                                self._pop_pending())
                             batch.append(item_payload)
                             if item_on_drop is not None:
                                 batch_on_drops.append(item_on_drop)
@@ -528,7 +751,7 @@ class _RequestSender:
                 self._invoke_on_drop(cb)
             if should_break:
                 break
-            if not deadlined_item and not raw_frames and not batch:
+            if not deadlined_item and not raw_frames and not batch and prebuilt is None:
                 continue
             if deadlined_item is not None:
                 item_payload, item_on_drop, item_deadline = deadlined_item
@@ -546,7 +769,7 @@ class _RequestSender:
                     return time.monotonic() >= _item_deadline
 
                 try:
-                    if isinstance(item_payload, RawServeEngineFrame):
+                    if not isinstance(item_payload, bytes):
                         self._send_raw_bytes(item_payload.data,
                                              should_stop=_item_stop)
                     else:
@@ -627,6 +850,34 @@ class _RequestSender:
                             self._error_queue.put_nowait(e)
                             self._abort_after_failure()
                             return
+            elif self._bounded_offload:
+                try:
+                    data = (prebuilt if prebuilt is not None else
+                            self._request_queue._prepare_data(batch))
+                    sent_ok = self._send_bounded_offload_raw(
+                        data, mon, is_submission)
+                except Exception as e:
+                    self._abort_on_send_failure(e, batch_on_drops)
+                    return
+                if not sent_ok:
+                    for cb in batch_on_drops:
+                        self._invoke_on_drop(cb)
+                    if sent_ok is None:
+                        continue
+                    with self._cond:
+                        self._stopping = True
+                        send_sentinel = self._send_sentinel
+                        leftover = list(self._pending)
+                        self._pending.clear()
+                        self._pending_submissions = 0
+                        self._pending_keys.clear()
+                    for _, cb, _, _, _ in leftover:
+                        self._invoke_on_drop(cb)
+                    logger.warning(
+                        "Bounded offload request sender timed out draining "
+                        f"queued frames during shutdown "
+                        f"({len(leftover) + 1} dropped)")
+                    break
             else:
                 try:
                     self._put_batch(batch)
@@ -650,18 +901,42 @@ class _RequestSender:
             # A bare None, not a batch: the worker stops at a top-level None.
             delivered = False
             try:
-                delivered = _send_shutdown_sentinel(
-                    self._request_queue,
-                    self._serve_engine_wire_mode,
-                    should_stop=self._should_stop)
+                if self._bounded_offload:
+                    delivered = _send_offload_shutdown_sentinel(
+                        self._request_queue, self._serve_engine_wire_mode)
+                else:
+                    delivered = _send_shutdown_sentinel(
+                        self._request_queue,
+                        self._serve_engine_wire_mode,
+                        should_stop=self._should_stop)
             except Exception as e:
                 with self._cond:
                     self._sentinel_error = e
                     self._sentinel_attempted = True
-                self._error_queue.put_nowait(e)
+                if self._bounded_offload:
+                    self._abort_on_send_failure(e, ())
+                else:
+                    self._error_queue.put_nowait(e)
             if delivered:
                 with self._cond:
                     self._sentinel_attempted = True
+
+
+def _send_offload_shutdown_sentinel(request_queue: IpcQueue,
+                                    mode: str,
+                                    timeout_ms: int = 500) -> bool:
+    """Check delivery of the launcher sentinel on the bounded GEN socket."""
+    if mode == "off":
+        delivered = request_queue.send_raw_noblock(
+            request_queue._prepare_data(None), timeout_ms=timeout_ms)
+    else:
+        delivered = _send_shutdown_sentinel(request_queue,
+                                            mode,
+                                            timeout_ms=timeout_ms)
+    if not delivered:
+        raise _RequestSendTimeoutError(
+            "Failed to send offload shutdown sentinel")
+    return True
 
 
 def _send_shutdown_sentinel(
@@ -730,6 +1005,10 @@ def _send_shutdown_sentinel(
     return True
 
 
+def _proxy_batch_requests_enabled() -> bool:
+    return os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
+
+
 def _create_request_sender(
     request_queue: IpcQueue,
     error_queue: Queue,
@@ -740,11 +1019,14 @@ def _create_request_sender(
     max_pending: Optional[int] = None,
     send_timeout_ms: Optional[int] = None,
     on_send_timeout: Optional[Callable[[BaseException], None]] = None,
+    bounded_offload: bool = False,
+    cancel_reserve: Optional[int] = None,
+    on_gen_disconnect: Optional[Callable[[], None]] = None,
 ) -> Optional[_RequestSender]:
-    """Use one writer for batching, frontend postprocessing, and strict-mode continuations."""
-    batch_requests = os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
+    """Use one writer for batching, frontend postprocessing, strict-mode, and bounded offload."""
+    batch_requests = _proxy_batch_requests_enabled()
     if not (batch_requests or frontend_postproc
-            or serve_engine_wire_mode == "strict"):
+            or serve_engine_wire_mode == "strict" or bounded_offload):
         return None
     return _RequestSender(request_queue,
                           error_queue,
@@ -753,7 +1035,10 @@ def _create_request_sender(
                           should_stop=should_stop,
                           max_pending=max_pending,
                           send_timeout_ms=send_timeout_ms,
-                          on_send_timeout=on_send_timeout)
+                          on_send_timeout=on_send_timeout,
+                          bounded_offload=bounded_offload,
+                          cancel_reserve=cancel_reserve,
+                          on_gen_disconnect=on_gen_disconnect)
 
 
 def _serve_engine_postproc_config(
@@ -1028,6 +1313,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         worker_cls: type = GenerationExecutorWorker,
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
+        offload_frontend_config: Optional[dict] = None,
     ) -> None:
         # Set first: __del__ -> shutdown() reads these even if __init__ raises.
         self._init_lifecycle()
@@ -1050,6 +1336,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
         self._serve_engine_wire_mode = get_zmq_wire_mode()
+        if offload_frontend_config is not None and self._serve_engine_wire_mode != "off":
+            raise ValueError(
+                "offload_generation_frontend=True is incompatible with "
+                f"TLLM_ENGINE_PROTO_MODE={self._serve_engine_wire_mode!r}; "
+                "set TLLM_ENGINE_PROTO_MODE=off.")
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
             from .zmq_wire import reset_proxy_wire_state
@@ -1057,6 +1348,13 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config, worker_postproc_config = _serve_engine_postproc_config(
             postproc_worker_config, self._serve_engine_wire_mode)
         _llm_args = worker_kwargs.get("llm_args", None)
+        if offload_frontend_config is not None and isinstance(
+                _llm_args, TorchLlmArgs):
+            runtime = _llm_args.executor_runtime_config
+            if runtime is not None and runtime.packed_postproc:
+                raise ValueError(
+                    "packed_postproc requires local postprocessing workers "
+                    "and cannot be combined with offload_generation_frontend")
         _env_overrides = getattr(_llm_args, "env_overrides", None)
         if (os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip()
                 or (isinstance(_env_overrides, dict)
@@ -1067,6 +1365,11 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             relay_enabled = is_shm_postproc_relay_enabled(_env_overrides)
             if relay_enabled:
+                if offload_frontend_config is not None:
+                    raise ValueError(
+                        "TRTLLM_SHM_POSTPROC_RELAY requires local postprocessing "
+                        "workers and cannot be combined with offload_generation_frontend"
+                    )
                 get_shm_postproc_relay_capacity_mb(_env_overrides)
                 if (self._serve_engine_wire_mode != "off"
                         and postproc_worker_config.enabled):
@@ -1174,9 +1477,93 @@ class GenerationExecutorProxy(GenerationExecutor):
                 prefix="trtllm_frontends_")
             self._multi_frontend_hmac = os.urandom(32)
 
-        # Generate RPC address and key for stats RPC
-        self.rpc_addr = get_unique_ipc_addr()
-        self.hmac_key = os.urandom(32)
+        self._offload_cfg: Optional[OffloadWorkerConfig] = None
+        self._offload_ready_ep: Optional[dict] = None
+        self._offload_attach: Optional[dict] = None
+        self._offload_result_monitor: Optional[zmq.Socket] = None
+        self._offload_result_peer_fds: set[int] = set()
+        self._offload_result_had_peer: bool = False
+        self._offload_result_disconnect_at: Optional[float] = None
+        self._offload_ppw_catchup_deadlines: dict[int, tuple[int, int]] = {}
+        self._offload_ppw_frames = 0
+        self._offload_ppw_old_pipes = 0
+        self._offload_num_ppw: int = int(
+            worker_postproc_config.
+            num_postprocess_workers if worker_postproc_config.enabled else 0)
+        self._offload_ppw_last_seen: dict[int, float] = {}
+        self._offload_ppw_sequences: dict[int, tuple[str, int]] = {}
+        self._offload_partial_disconnect_grace_s: float = 1.5
+        self._offload_last_disc_check: float = 0.0
+        self._offload_ready_lock: threading.Lock = threading.Lock()
+        self._offload_ready_cached: bool = False
+        self._offload_ready_checked_at: float = 0.0
+        self._offload_ready_ttl_s: float = 0.25
+        self._offload_ready_stop: threading.Event = threading.Event()
+        self._offload_ready_wake: threading.Event = threading.Event()
+        self._offload_ready_thread: Optional[threading.Thread] = None
+        self._offload_session_nonce: Optional[str] = None
+        self._offload_expected_ppw: int = 0
+        self._is_remote_offload_frontend: bool = False
+        self._uses_direct_meta_coordinator: bool = False
+        self._direct_meta_coordinator: Optional[
+            _DirectMetaGrantCoordinator] = None
+        if offload_frontend_config and self._num_frontends > 1:
+            if self._serve_engine_wire_mode != "off":
+                self._cleanup_multi_frontend_ipc_dir()
+                raise ValueError(
+                    "Offloaded generation frontends are unsupported with "
+                    f"TLLM_ENGINE_PROTO_MODE={self._serve_engine_wire_mode!r}; "
+                    "set TLLM_ENGINE_PROTO_MODE=off.")
+            if (not worker_postproc_config.enabled
+                    or not offload_frontend_config.get("auth_key")):
+                self._cleanup_multi_frontend_ipc_dir()
+                raise ValueError(
+                    "Offloaded generation frontends require num_postprocess_workers > 0 "
+                    "and internal_request_auth_key.")
+            raw_auth = offload_frontend_config["auth_key"]
+            auth_b = raw_auth.encode("utf-8") if isinstance(
+                raw_auth, str) else bytes(raw_auth)
+            nonce = secrets.token_hex(16)
+            raw_bind_host = offload_frontend_config.get("bind_host")
+            bind_iface = offload_frontend_config.get("bind_interface")
+            allow_lo = bool(offload_frontend_config.get("allow_loopback", True))
+            static_gen_host = offload_frontend_config.get("static_gen_host")
+            require_local = bool(
+                offload_frontend_config.get("require_local_bind", not allow_lo))
+            eff_bind_host = raw_bind_host
+            if not allow_lo and isinstance(eff_bind_host, str):
+                h_norm = eff_bind_host.strip().lower().strip("[]").rstrip(".")
+                if h_norm in ("localhost", "::1") or h_norm.startswith("127."):
+                    eff_bind_host = None
+            ip = resolve_offload_bind_ip(
+                bind_host=eff_bind_host,
+                interface=bind_iface,
+                allow_loopback=allow_lo,
+                fallback_bind_host=static_gen_host,
+                require_local_bind=require_local,
+            )
+            keys = derive_offload_keys(
+                auth_b, nonce, worker_postproc_config.num_postprocess_workers)
+            assert self._multi_frontend_ipc_dir is not None
+            self._offload_cfg = OffloadWorkerConfig(
+                endpoints_path=os.path.join(self._multi_frontend_ipc_dir,
+                                            "offnode_endpoints.json"),
+                direct_ppw_endpoints_file=os.path.join(
+                    offload_frontend_config["dir"], ".offnode_ppw_direct.json"),
+                bind_ip=ip,
+                session_nonce=nonce,
+                auth_key=auth_b,
+                direct_ppw_hmac=keys.direct_ppw,
+                ppw_feedin_hmacs=keys.ppw_feedins,
+                deployment_id=offload_frontend_config.get("deployment_id"),
+            )
+            self._multi_frontend_hmac, self.hmac_key = keys.frontend, keys.rpc
+            self._offload_request_hmac = keys.frontend_request
+            self.rpc_addr = f"tcp://{ip}:*"
+            assert_non_wildcard_tcp_endpoint(self.rpc_addr)
+        else:
+            self.rpc_addr = get_unique_ipc_addr()
+            self.hmac_key = os.urandom(32)
 
         worker_kwargs = dict(**worker_kwargs,
                              worker_queues=self._setup_queues(),
@@ -1205,8 +1592,68 @@ class GenerationExecutorProxy(GenerationExecutor):
             f"[startup][pid={os.getpid()}] executor_proxy/workers_ready: "
             f"elapsed={time.perf_counter() - proxy_start:.3f}s")
 
+        if self._offload_cfg is not None:
+            ep: dict = {}
+            if isinstance(self._offload_ready_ep, dict):
+                ep = self._offload_ready_ep
+            else:
+                try:
+                    with open(self._offload_cfg.endpoints_path,
+                              "r",
+                              encoding="utf-8") as ep_handle:
+                        ep = json.load(ep_handle)
+                except (OSError, json.JSONDecodeError) as exc:
+                    self._fail_initialization(
+                        RuntimeError(
+                            f"Failed to read offload endpoints: {exc}"), exc)
+            missing_keys = [
+                k for k in ("request_addr", "rpc_addr", "ppw_feedin_addrs")
+                if not ep.get(k)
+            ]
+            if missing_keys:
+                self._fail_initialization(
+                    RuntimeError(
+                        f"Incomplete offload READY endpoints; missing {missing_keys}"
+                    ))
+            self.rpc_addr = ep["rpc_addr"]
+            self._offload_block_reuse = ep.get("kv_cache_enable_block_reuse")
+            self._offload_attach = {
+                "kv_cache_enable_block_reuse":
+                self._offload_block_reuse,
+                "mode":
+                "classic",
+                "offnode":
+                True,
+                "gen_ip":
+                self._offload_cfg.bind_ip,
+                "request_addr":
+                ep["request_addr"],
+                "launcher_result_addr":
+                self.result_queue.address[0],
+                "ppw_feedin_addrs":
+                list(ep["ppw_feedin_addrs"]),
+                "direct_postproc_active":
+                bool(ep.get("direct_postproc_active", False)),
+                "num_frontends":
+                self._num_frontends,
+                "model_world_size":
+                self.model_world_size,
+                "rpc_addr":
+                self.rpc_addr,
+                "prompt_tail_tokens":
+                self._prompt_tail.tail if self._prompt_tail is not None else 0,
+            }
+            self._offload_session_nonce = self._offload_cfg.session_nonce
+            self._offload_expected_ppw = len(ep["ppw_feedin_addrs"])
+            self._connect_offload_request_queue(ep["request_addr"])
+
         # Create RPC client after workers are started (worker starts RPC server)
-        self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
+        self.rpc_client = RPCClient(
+            self.rpc_addr,
+            hmac_key=self.hmac_key,
+            force_router=bool(self._offload_cfg is not None))
+        if self._offload_cfg is not None:
+            self._start_offload_readiness_monitor()
         try:
             if self._control_addr is not None:
                 self._connect_control(self._control_addr, self.hmac_key)
@@ -1879,9 +2326,74 @@ class GenerationExecutorProxy(GenerationExecutor):
             serve_engine_wire_enabled=self._serve_engine_wire_mode != "off",
             serve_engine_wire_strict=self._serve_engine_wire_mode == "strict")
 
+    def _connect_offload_request_queue(self, request_addr: str) -> None:
+        """Connect the launcher's request socket after GEN publishes its address."""
+        self.request_queue = IpcQueue(
+            (request_addr, self._offload_request_hmac),
+            is_server=False,
+            socket_type=zmq.PUSH,
+            socket_options={
+                zmq.SNDHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+                zmq.IMMEDIATE: 1,
+                **offload_tcp_keepalive_socket_options(),
+            },
+            name="proxy_request_queue",
+            **self._serve_engine_queue_kwargs())
+        proxy_ref = weakref.ref(self)
+
+        def on_gen_disconnect() -> None:
+            proxy = proxy_ref()
+            if proxy is not None:
+                proxy._handle_remote_gen_disconnect()
+
+        def on_send_timeout(exc: BaseException) -> None:
+            proxy = proxy_ref()
+            if proxy is not None:
+                proxy._handle_send_timeout(exc)
+
+        self._request_sender = _create_request_sender(
+            self.request_queue,
+            self._error_queue,
+            self._serve_engine_wire_mode,
+            should_stop=self._make_request_send_stop_callback(),
+            max_pending=OFFLOAD_REMOTE_ZMQ_HWM,
+            bounded_offload=True,
+            on_send_timeout=on_send_timeout,
+            on_gen_disconnect=on_gen_disconnect)
+
     def _setup_queues(self) -> WorkerCommIpcAddrs:
         frontend_result_addrs = None
-        if self._num_frontends > 1:
+        offload_config = self._offload_cfg
+        if self._num_frontends > 1 and offload_config is not None:
+            hmac_key = self._multi_frontend_hmac
+            bind_ep = f"tcp://{offload_config.bind_ip}:*"
+            assert_non_wildcard_tcp_endpoint(bind_ep)
+            request_addr = (bind_ep, self._offload_request_hmac)
+            self.request_queue = self._request_sender = None
+            self.result_queue = FusedIpcQueue(
+                (bind_ep, hmac_key),
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PULL,
+                recv_timeout=self._RESULT_RECV_TIMEOUT_S,
+                socket_options={
+                    zmq.RCVHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+                    **offload_tcp_keepalive_socket_options(),
+                },
+                name="proxy_result_queue",
+                **self._serve_engine_queue_kwargs())
+            try:
+                handshake_ev = getattr(zmq, "EVENT_HANDSHAKE_SUCCEEDED",
+                                       zmq.EVENT_ACCEPTED)
+                self._offload_result_monitor = (
+                    self.result_queue.queue.get_monitor_socket(
+                        handshake_ev | zmq.EVENT_ACCEPTED
+                        | zmq.EVENT_DISCONNECTED))
+            except Exception:
+                self._offload_result_monitor = None
+            frontend_result_addrs = [(self.result_queue.address[0], hmac_key)
+                                     for _ in range(self._num_frontends)]
+        elif self._num_frontends > 1:
             # The rank0 worker BINDS the request ingress (PULL) so every
             # frontend can PUSH-connect; each frontend (incl. this launcher,
             # frontend 0) binds its own result lane (PULL).
@@ -1963,6 +2475,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             resource_governor_queue_addr=self._resource_governor_queue.address
             if self._resource_governor_queue is not None else None,
             frontend_result_queue_addrs=frontend_result_addrs,
+            offload_config=offload_config,
         )
 
     def multi_frontend_attach_info(self) -> Optional[dict]:
@@ -1973,6 +2486,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         if self._num_frontends <= 1:
             return None
+        if self._offload_attach is not None:
+            # Start consuming PPW heartbeats before the manifest is published.
+            # An attached-only deployment may never submit a launcher request.
+            self._start_dispatch_threads()
+            return dict(self._offload_attach)
         ipc_dir = self._multi_frontend_ipc_dir
         hmac_key = self._multi_frontend_hmac
         attach_info = {
@@ -2391,6 +2909,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         ``add_done_callback`` until the worker finishes so interrupting the
         caller cannot drop tracking of a live profile control operation.
         """
+        if getattr(self, "_is_remote_offload_frontend", False):
+            raise RuntimeError(
+                f"{kind}_profile is unavailable on offloaded frontends. "
+                "Use the GEN launcher for profile control.")
         deadline = time.monotonic() + timeout
         with self._get_profile_control_lock():
             if self._engine_unreachable():
@@ -2751,11 +3273,357 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._set_fatal_error(err, unlink_pending_shm=leader_dead)
         return err
 
+    def _close_offload_result_monitor(self) -> None:
+        mon = getattr(self, "_offload_result_monitor", None)
+        self._offload_result_monitor = None
+        if mon is not None:
+            try:
+                rq = getattr(self, "result_queue", None)
+                inner = getattr(rq, "queue", None)
+                sock = getattr(inner, "socket", None)
+                if sock is not None:
+                    sock.disable_monitor()
+            except Exception:
+                pass
+            try:
+                mon.close(linger=0)
+            except Exception:
+                pass
+
+    def invalidate_offload_readiness_cache(self) -> None:
+        lock = getattr(self, "_offload_ready_lock", None)
+        if lock is not None:
+            with lock:
+                self._offload_ready_cached = False
+                self._offload_ready_checked_at = 0.0
+        wake = getattr(self, "_offload_ready_wake", None)
+        if wake is not None:
+            wake.set()
+
+    def _probe_offload_readiness_once(self) -> bool:
+        required, session_nonce = _offload_readiness_required(self)
+        if not required:
+            return True
+        rpc = getattr(self, "rpc_client", None)
+        if rpc is None:
+            self.invalidate_offload_readiness_cache()
+            return False
+        is_remote_fe = bool(getattr(self, "_is_remote_offload_frontend", False))
+        ok = False
+        try:
+            if session_nonce is not None:
+                status = rpc.get_offload_feedin_status(session_nonce).remote(
+                    timeout=0.5)
+            else:
+                status = rpc.get_offload_feedin_status().remote(timeout=0.5)
+            if isinstance(status, dict) and bool(status.get("ready")):
+                attach_epoch = int(getattr(self, "_attach_epoch", 0) or 0)
+                if is_remote_fe and attach_epoch > 0:
+                    ok = status.get("epoch") == attach_epoch
+                else:
+                    ok = True
+        except Exception as exc:
+            logger.debug(
+                f"Offload feed-in readiness check failed (treating not ready): {exc}"
+            )
+            ok = False
+
+        lock = getattr(self, "_offload_ready_lock", None)
+        if lock is not None:
+            with lock:
+                self._offload_ready_cached = ok
+                self._offload_ready_checked_at = time.monotonic() if ok else 0.0
+        return ok
+
+    def _start_offload_readiness_monitor(self) -> None:
+        required, _ = _offload_readiness_required(self)
+        if not required:
+            return
+        thr = getattr(self, "_offload_ready_thread", None)
+        if thr is not None and thr.is_alive():
+            return
+        stop_evt = getattr(self, "_offload_ready_stop", None)
+        wake_evt = getattr(self, "_offload_ready_wake", None)
+        if stop_evt is None:
+            stop_evt = threading.Event()
+            self._offload_ready_stop = stop_evt
+        if wake_evt is None:
+            wake_evt = threading.Event()
+            self._offload_ready_wake = wake_evt
+        stop_evt.clear()
+        wake_evt.clear()
+
+        def _loop() -> None:
+            while not stop_evt.is_set():
+                self._probe_offload_readiness_once()
+                ttl_s = max(0.05,
+                            float(getattr(self, "_offload_ready_ttl_s", 0.25)))
+                wake_evt.wait(timeout=ttl_s)
+                wake_evt.clear()
+
+        thread = threading.Thread(
+            target=_loop,
+            daemon=True,
+            name=f"offload_ready_mon_{getattr(self, '_frontend_id', 0)}",
+        )
+        self._offload_ready_thread = thread
+        thread.start()
+
+    def _stop_offload_readiness_monitor(self) -> None:
+        stop_evt = getattr(self, "_offload_ready_stop", None)
+        wake_evt = getattr(self, "_offload_ready_wake", None)
+        if stop_evt is not None:
+            stop_evt.set()
+        if wake_evt is not None:
+            wake_evt.set()
+        thr = getattr(self, "_offload_ready_thread", None)
+        self._offload_ready_thread = None
+        if thr is not None and thr.is_alive() and threading.current_thread(
+        ) is not thr:
+            thr.join(timeout=1.0)
+
+    def check_offload_generation_ready(self,
+                                       *,
+                                       force_refresh: bool = False) -> bool:
+        """Require both the GEN request connection and PPW readiness."""
+        sender = getattr(self, "_request_sender", None)
+        if sender is not None and sender.gen_disconnected:
+            return False
+        if not self._check_offload_feedin_ready(force_refresh):
+            return False
+        # Direct ingress can disconnect while the feed-in RPC is in flight.
+        if getattr(self, "_uses_direct_meta_coordinator", False):
+            coord = self._direct_meta_coordinator
+            return coord is not None and coord.gen_ready
+        return True
+
+    def _check_offload_feedin_ready(self, force_refresh: bool) -> bool:
+        required, _ = _offload_readiness_required(self)
+        if not required:
+            return True
+
+        if force_refresh:
+            return self._probe_offload_readiness_once()
+
+        lock = getattr(self, "_offload_ready_lock", None)
+        ttl_s = max(0.01, float(getattr(self, "_offload_ready_ttl_s", 0.25)))
+        thr = getattr(self, "_offload_ready_thread", None)
+        if thr is not None and thr.is_alive():
+            # Never perform a blocking RPC on the caller/event-loop thread when
+            # the background readiness monitor is active.
+            now = time.monotonic()
+            max_stale_s = max(ttl_s * 4.0, 1.5)
+            cached = False
+            age = max_stale_s
+            if lock is not None:
+                with lock:
+                    cached = bool(self._offload_ready_cached)
+                    checked_at = float(self._offload_ready_checked_at)
+                    age = (now -
+                           checked_at) if checked_at > 0.0 else max_stale_s
+            if age >= ttl_s:
+                wake = getattr(self, "_offload_ready_wake", None)
+                if wake is not None:
+                    wake.set()
+            return bool(cached and age < max_stale_s)
+
+        now = time.monotonic()
+        if lock is not None:
+            with lock:
+                if (self._offload_ready_cached
+                        and (now - self._offload_ready_checked_at) < ttl_s):
+                    return True
+        return self._probe_offload_readiness_once()
+
+    def _handle_remote_gen_disconnect(self) -> None:
+        """Fail outstanding waiters if the remote GEN request socket drops."""
+        self.invalidate_offload_readiness_cache()
+        sender = getattr(self, "_request_sender", None)
+        with self._get_admission_lock():
+            pending = list(self._results.items())
+            self._results.clear()
+            callbacks = (sender.discard_pending_submissions()
+                         if sender is not None else [])
+        for callback in callbacks:
+            _RequestSender._invoke_on_drop(callback)
+        # A local PUSH does not confirm receipt. Cancel possible GEN work
+        # and reclaim direct PPW grants before the caller consumes the error.
+        coord = getattr(self, "_direct_meta_coordinator", None)
+        for cid, res in pending:
+            should_abort = True
+            if coord is not None:
+                coord.cancel_request(cid, withdraw_grant=True)
+            elif sender is not None:
+                try:
+                    should_abort = not self._send_request(
+                        CancellingRequest(cid))
+                except Exception as exc:  # noqa: BLE001 - notify all waiters
+                    logger.warning(f"Failed to queue GEN cancel {cid}: {exc}")
+            err = ErrorResponse(
+                cid,
+                OffloadNotReadyError(
+                    "Remote GEN ingress disconnected before final response"),
+                getattr(res, "request_id", cid),
+                should_abort=should_abort,
+            )
+            self._fail_results_once([res], err, use_postproc_pool=False)
+
+    def _fail_offload_launcher_waiters(self, cids: list[int],
+                                       reason: str) -> None:
+        if not cids:
+            return
+        to_fail: list[tuple[int, GenerationResult]] = []
+        with self._get_admission_lock():
+            for cid in cids:
+                res_obj = self._results.pop(cid, None)
+                if res_obj is not None:
+                    to_fail.append((cid, res_obj))
+        for cid, gen_result in to_fail:
+            try:
+                cancelled = self._send_request(CancellingRequest(cid))
+            except Exception as exc:
+                logger.warning(f"Failed to queue GEN cancel {cid}: {exc}")
+                cancelled = False
+            self._fail_results_once(
+                [gen_result],
+                ErrorResponse(
+                    cid,
+                    OffloadNotReadyError(reason),
+                    gen_result.request_id,
+                    should_abort=not cancelled,
+                ),
+                use_postproc_pool=False,
+            )
+
+    def _record_offload_ppw_output(self, message: LauncherOutput) -> None:
+        """Check continuity before dispatch can publish any part of this batch."""
+        lane = message.ppw_index
+        self._offload_ppw_frames += 1
+        self._offload_ppw_last_seen[lane] = time.monotonic()
+        self._offload_ppw_catchup_deadlines.pop(lane, None)
+        instance, expected = self._offload_ppw_sequences.get(
+            lane, (message.instance_id, 0))
+        self._offload_ppw_sequences[lane] = (message.instance_id,
+                                             message.sequence + 1)
+        if instance != message.instance_id:
+            reason = "Offloaded PostprocWorker restarted before delivering final response"
+        elif expected != message.sequence:
+            reason = (f"Offloaded PostprocWorker {lane} result sequence gap "
+                      f"(expected {expected}, received {message.sequence})")
+        else:
+            return
+
+        # The missing batch can contain any active request on this lane.
+        self.invalidate_offload_readiness_cache()
+        self._fail_offload_launcher_waiters([
+            cid for cid in list(self._results)
+            if cid % self._offload_num_ppw == lane
+        ], reason)
+
+    def _check_offload_launcher_disconnects(self) -> None:
+        """Fail outstanding launcher requests on full or partial PPW disconnects."""
+        mon = getattr(self, "_offload_result_monitor", None)
+        if mon is None:
+            return
+        now = time.monotonic()
+        self._offload_last_disc_check = now
+        handshake_ev = getattr(zmq, "EVENT_HANDSHAKE_SUCCEEDED",
+                               zmq.EVENT_ACCEPTED)
+        saw_disconnect = False
+        for ev, val in poll_zmq_monitor_events(mon):
+            if ev == zmq.EVENT_ACCEPTED:
+                self._offload_result_peer_fds.add(val)
+                if handshake_ev == zmq.EVENT_ACCEPTED:
+                    self._offload_result_had_peer = True
+            elif ev == handshake_ev:
+                # EVENT_HANDSHAKE_SUCCEEDED carries status 0, not an FD.
+                self._offload_result_had_peer = True
+            elif ev == zmq.EVENT_DISCONNECTED:
+                self._offload_result_peer_fds.discard(val)
+                self._offload_ppw_old_pipes += 1
+                saw_disconnect = True
+
+        if saw_disconnect:
+            self.invalidate_offload_readiness_cache()
+            # Monitor events identify a socket, not its lane. Keep checking
+            # all lanes even when no requests were active at disconnect.
+            if self._offload_result_disconnect_at is None:
+                self._offload_result_disconnect_at = now
+
+        # A reconnected PPW can have two pipes in the fair queue until
+        # its disconnected pipe drains. An empty queue retires all old pipes.
+        since = self._offload_result_disconnect_at
+        if since is None:
+            return
+        result_queue = getattr(self, "result_queue", None)
+        pipe = getattr(result_queue, "queue", result_queue)
+        queued = pipe is not None and pipe.socket.poll(0, zmq.POLLIN)
+        if not queued:
+            self._offload_ppw_old_pipes = 0
+
+        if not self._results:
+            return
+
+        if self._offload_result_had_peer and not self._offload_result_peer_fds:
+            self.invalidate_offload_readiness_cache()
+            self._fail_offload_launcher_waiters(
+                list(self._results),
+                "Offloaded PostprocWorker disconnected before delivering final response",
+            )
+            return
+
+        grace = self._offload_partial_disconnect_grace_s
+        cutoff = now - grace
+        if since > cutoff:
+            return
+        silent = {
+            lane
+            for lane in range(self._offload_num_ppw)
+            if self._offload_ppw_last_seen.get(lane, since) <= cutoff
+        }
+        if not silent:
+            return
+
+        # A stalled dispatcher may have a heartbeat queued behind another
+        # lane's frame. Give the fair-queued PULL socket one round to drain.
+        # Count actual reads so a second scheduling pause cannot spend this
+        # allowance. Only a frame from the silent lane can reset its limit.
+        deadlines = self._offload_ppw_catchup_deadlines
+        frames = self._offload_ppw_frames
+        pipes = max(self._offload_num_ppw, len(self._offload_result_peer_fds))
+        old = self._offload_ppw_old_pipes
+        expired = set()
+        for lane in silent:
+            if not queued:
+                # No buffered output can explain this silence. Keep the lane
+                # expired until it produces another authenticated frame.
+                deadlines[lane] = (0, 0)
+                expired.add(lane)
+                continue
+            limit, previous = deadlines.setdefault(lane,
+                                                   (frames + pipes + old, old))
+            # Other PPWs may reconnect during the drain itself. Allow one
+            # more pipe per other PPW, never an unbounded extension on churn.
+            extra = min(max(0, old - previous), self._offload_num_ppw - 1)
+            if not limit or frames >= limit + extra:
+                expired.add(lane)
+        if not expired:
+            return
+        self._fail_offload_launcher_waiters(
+            [
+                cid for cid in list(self._results)
+                if cid % self._offload_num_ppw in expired
+            ],
+            "Offloaded PostprocWorker result channel disconnected before delivering final response",
+        )
+
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
         try:
-            if getattr(self, "_is_supervised", False):
+            if (getattr(self, "_is_supervised", False)
+                    or getattr(self, "_is_remote_offload_frontend", False)
+                    or getattr(self, "_offload_cfg", None) is not None):
                 res = self.result_queue.get(timeout=0.1)
             else:
                 res = self.result_queue.get()
@@ -2765,7 +3633,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if (getattr(self, "_worker_confirmed_dead", False)
                         or getattr(self, "_ipc_dir_removed", False)):
                     return False
+            if getattr(self, "_offload_cfg", None) is not None:
+                self._check_offload_launcher_disconnects()
             return True
+        except Exception as exc:
+            if getattr(self, "_offload_cfg", None) is not None:
+                from ...executor.zmq_wire import transport as _wt
+                if isinstance(exc, (HmacVerificationError, _wt.FrameAuthError,
+                                    _wt.FrameFormatError)):
+                    logger.warning(
+                        f"Launcher dropped unauthenticated result frame: {exc}")
+                    return True
+            raise
         if res is None:
             self._result_stream_eof = True
             return False  # shutdown the thread
@@ -2839,6 +3718,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         async_queues = []
         event_loop = None
+
+        if (getattr(self, "_offload_cfg", None) is not None
+                and isinstance(res, LauncherOutput)):
+            self._record_offload_ppw_output(res)
+            res = res.batch
 
         def process_res(res):
             client_id = res.client_id
@@ -3094,6 +3978,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                                          self._retire_postprocessed_result)
                 return
             if is_terminal:
+                if (isinstance(res, (ErrorResponse, PostprocWorker.Output))
+                        and getattr(res, "should_abort", False)
+                        and not getattr(result, "_aborted", False) and
+                    (self._request_sender is not None or getattr(
+                        self, "_direct_meta_coordinator", None) is not None)):
+                    try:
+                        self.abort_request(client_id)
+                    except Exception as abort_exc:
+                        local_cancel_failed = True
+                        logger.debug(
+                            f"Failed to abort request {client_id} after error "
+                            f"response (ignored): {abort_exc}")
                 deferred_lock = self.__dict__.setdefault(
                     "_deferred_abort_lock", threading.RLock())
                 with deferred_lock:
@@ -3174,6 +4070,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                     logger.warning(
                         "proxy.py: EventLoopShutdownError because event loop is not running"
                     )
+            if (getattr(self, "_offload_cfg", None) is not None and getattr(
+                    self, "_offload_result_monitor", None) is not None):
+                now_disc = time.monotonic()
+                if (now_disc - getattr(self, "_offload_last_disc_check", 0.0)
+                        >= 0.05):
+                    self._check_offload_launcher_disconnects()
 
         return keep_running
 
@@ -3224,6 +4126,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         if close_now:
             closed_ok = False
             try:
+                if getattr(self, "_offload_result_monitor", None) is not None:
+                    self._close_offload_result_monitor()
                 self._finish_pending_requests()
                 if getattr(self, "result_queue", None) is not None:
                     self.result_queue.close()
@@ -3371,6 +4275,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.error(f"Session abort failed during initialization "
                          f"teardown (continuing): {abort_error!r}")
         finally:
+            self._close_offload_result_monitor()
             self._set_fatal_error(root_cause)
             if not self.doing_shutdown:
                 self.pre_shutdown()
@@ -3475,6 +4380,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                               info), ready_signal)
             if len(status) >= 4 and isinstance(status[3], str) and status[3]:
                 self._worker_response_shm_token = status[3]
+            if len(status) >= 5 and isinstance(status[4], dict):
+                self._offload_ready_ep = status[4]
 
         # Register the fast-death callback only after the world reported
         # ready: on an already-completed future, add_done_callback() runs the
@@ -3743,6 +4650,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         *,
         should_stop: Optional[Callable[[], bool]] = None,
         deadline: Optional[float] = None,
+        reserved_submission: bool = False,
+        pre_signed_reg: Optional[bytes] = None,
+        pre_built_frame: Optional[bytes] = None,
+        pre_built_sender_payload: Optional[
+            "bytes | _PrebuiltOffloadFrame"] = None,
+        on_reserve_consumed: Optional[Callable[[], None]] = None,
     ) -> bool:
         """Send a request to the rank-0 worker.
 
@@ -3763,6 +4676,12 @@ class GenerationExecutorProxy(GenerationExecutor):
             dropped because the request transport or ``_request_sender`` is
             already closed or ``deadline`` expired.
         """
+        if (getattr(self, "_is_remote_offload_frontend", False)
+                and isinstance(request, GenerationRequest)
+                and _request_has_local_multimodal_handles(request)):
+            raise ValueError(
+                "Cross-node offloaded GEN frontend cannot transmit node-local "
+                "multimodal tensor handles to remote GEN")
         if should_stop is not None:
             stop = should_stop
         elif self._request_sender is not None:
@@ -3780,14 +4699,28 @@ class GenerationExecutorProxy(GenerationExecutor):
             if stop():
                 raise RequestSendCancelled(
                     "Proxy request send interrupted before queueing.")
+            remote_submission_attempted = False
             sender_for_wire: object = self._request_sender
             if ((is_submission or dedup_key is not None)
                     and hasattr(self._request_sender, "close_submissions")):
                 parent_sender = self._request_sender
+                bounded = getattr(parent_sender, "_bounded_offload", False)
+                results = self._results if bounded and is_submission else None
 
                 class _SenderPolicyView:
 
                     def send(self, payload, *, on_drop=None, deadline=None):
+                        nonlocal remote_submission_attempted
+                        if results is not None:
+                            remote_submission_attempted = True
+                            return parent_sender.send(
+                                payload,
+                                on_drop=on_drop,
+                                deadline=deadline,
+                                is_submission=True,
+                                reserved_submission=reserved_submission,
+                                on_reserve_consumed=on_reserve_consumed,
+                                is_active=lambda: request.id in results)
                         return parent_sender.send(payload,
                                                   on_drop=on_drop,
                                                   deadline=deadline,
@@ -3816,10 +4749,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                         pre_send_check=pre_send_check,
                         deadline=deadline):
                     return True
-                # In strict mode a False return only occurs when a closed
-                # _RequestSender dropped the frame during shutdown; never fall back
-                # to pickle.
-                if wire_mode == "strict":
+                # A rejected remote frame already consumed its reservation.
+                if wire_mode == "strict" or remote_submission_attempted:
                     return False
                 if (getattr(self._request_sender, "_closed", False) or
                     (is_submission and getattr(self._request_sender,
@@ -3827,6 +4758,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                     return False
                 if deadline is not None and time.monotonic() >= deadline:
                     return False
+            if getattr(self._request_sender, "_bounded_offload", False):
+                if pre_built_sender_payload is None:
+                    request = self._adapt_legacy_whisper_request(request)
+                    if self._request_sender._batch_requests:
+                        pre_built_sender_payload = pickle.dumps(
+                            request, pickle.HIGHEST_PROTOCOL)
+                    else:
+                        pre_built_sender_payload = _PrebuiltOffloadFrame(
+                            self.request_queue._prepare_data(request))
+                return sender_for_wire.send(pre_built_sender_payload,
+                                            deadline=deadline) is not False
             request = self._adapt_legacy_whisper_request(request)
             payload = pickle.dumps(request, pickle.HIGHEST_PROTOCOL)
             send_kwargs: dict[str, object] = {}
@@ -3846,6 +4788,34 @@ class GenerationExecutorProxy(GenerationExecutor):
                 accepted = self._request_sender.send(payload, **send_kwargs)
             return accepted is not False
 
+        coord = getattr(self, "_direct_meta_coordinator", None)
+        if getattr(self, "_uses_direct_meta_coordinator", False):
+            if coord is None:
+                return False
+        if coord is not None:
+            request = self._adapt_legacy_whisper_request(request)
+            if isinstance(request, GenerationRequest):
+                if pre_signed_reg is not None and pre_built_frame is not None:
+                    return coord.submit_prepared_request(
+                        request.id,
+                        pre_signed_reg,
+                        pre_built_frame,
+                        self._results.get(request.id),
+                        reserved_slot=reserved_submission,
+                        on_reserve_consumed=on_reserve_consumed,
+                    )
+                reg_msg = build_direct_reg_fp_msg(request)
+                req_to_send = request
+                if request.postproc_params is not None:
+                    req_to_send = copy(request)
+                    req_to_send.postproc_params = None
+                raw_frame = self.request_queue._prepare_data(req_to_send)
+                return coord.submit_request(request.id, reg_msg, raw_frame,
+                                            self._results.get(request.id))
+            if isinstance(request, CancellingRequest):
+                return coord.cancel_request(request.id)
+            raw_ctrl = self.request_queue._prepare_data(request)
+            return coord.send_control_frame(raw_ctrl)
         self._acquire_request_send_lock(stop, deadline=deadline)
         lock = self._get_request_send_lock()
         try:
@@ -4059,7 +5029,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if callable(transfer):
                     transfer()
                 try:
-                    if eff_timeout_ms is not None:
+                    if getattr(sender, "_bounded_offload", False) is True:
+                        delivered = _send_offload_shutdown_sentinel(
+                            self.request_queue, self._serve_engine_wire_mode,
+                            eff_timeout_ms or 500)
+                    elif eff_timeout_ms is not None:
                         try:
                             delivered = _send_shutdown_sentinel(
                                 self.request_queue,
@@ -4089,6 +5063,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                         self._shutdown_sentinel_dispatched = True
                         self._shutdown_sentinel_pending = False
                     direct_sentinel_err = exc
+                    if isinstance(exc, _RequestSendTimeoutError):
+                        self._handle_send_timeout(exc)
                     raise
                 if delivered:
                     self._mark_shutdown_sentinel_dispatched()
@@ -4518,6 +5494,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         closed_ok = False
         try:
+            if getattr(self, "_offload_result_monitor", None) is not None:
+                self._close_offload_result_monitor()
             if finish_pending:
                 self._finish_pending_requests()
             if result_q is not None:
@@ -5043,6 +6021,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         frontend_closed = False
         try:
             self._close_frontend_services()
+            if getattr(self, "_offload_cfg", None) is not None:
+                self._stop_offload_readiness_monitor()
             frontend_closed = True
         except Exception as exc:
             if cleanup_err is None:
@@ -5194,9 +6174,25 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
 
         if self._engine_dead or self._fatal_error is not None:
+            _release_unsubmitted_request_exports(request)
             raise EngineDeadError(self._fatal_error)
         if getattr(self, "doing_shutdown", False):
+            _release_unsubmitted_request_exports(request)
             raise EngineDeadError(RuntimeError("Executor is shutting down"))
+        if (getattr(self, "_offload_cfg", None) is not None
+                or getattr(self, "_is_remote_offload_frontend", False)):
+            check_ready = getattr(self, "check_offload_generation_ready", None)
+            if callable(check_ready) and not check_ready():
+                _release_unsubmitted_request_exports(request)
+                raise OffloadNotReadyError(
+                    "Offloaded generation requires a ready GEN request channel "
+                    "and connected PostprocWorkers")
+        if (getattr(self, "_is_remote_offload_frontend", False)
+                and _request_has_local_multimodal_handles(request)):
+            _release_unsubmitted_request_exports(request)
+            raise ValueError(
+                "Offloaded generation frontend cannot forward node-local "
+                "multimodal shared-memory/IPC tensor handles to remote GEN")
 
         self._start_dispatch_threads()
 
@@ -5266,6 +6262,29 @@ class GenerationExecutorProxy(GenerationExecutor):
         if wire_requests[0] is not request:
             request._wire_generated_only = True
 
+        # Requests that read their full prompt keep it (see prompt_tail.py).
+        prompt_tail = getattr(self, "_prompt_tail", None)
+        if prompt_tail is not None and (tail := prompt_tail(request)):
+            for candidate in wire_requests:
+                candidate._prompt_tail_tokens = tail
+
+        # Pre-sign direct metadata and reserve bounded writer slots BEFORE
+        # admitting the request into self._results.
+        coord = getattr(self, "_direct_meta_coordinator", None)
+        uses_coord = bool(getattr(self, "_uses_direct_meta_coordinator", False))
+        sender = getattr(self, "_request_sender", None)
+        pre_signed_reg: Optional[bytes] = None
+        pre_built_frame: Optional[bytes] = None
+        pre_built_sender_payload: Optional[Union[bytes,
+                                                 _PrebuiltOffloadFrame]] = None
+        coord_reserved = False
+        sender_reserved = False
+        reserved_consumed = False
+
+        def _mark_reserved_consumed() -> None:
+            nonlocal reserved_consumed
+            reserved_consumed = True
+
         result = None
         submitted = False
         admitted = False
@@ -5273,6 +6292,55 @@ class GenerationExecutorProxy(GenerationExecutor):
         shutdown_rejected = False
         frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         try:
+            if uses_coord:
+                if coord is None:
+                    raise EngineDeadError(
+                        RuntimeError("Direct postproc coordinator is closed"))
+                wire_req = wire_requests[0]
+                reg_msg = build_direct_reg_fp_msg(wire_req)
+                req_to_send = self._adapt_legacy_whisper_request(wire_req)
+                if req_to_send.postproc_params is not None:
+                    req_to_send = copy(req_to_send)
+                    req_to_send.postproc_params = None
+                pre_signed_reg = coord.sign_registration(reg_msg)
+                pre_built_frame = self.request_queue._prepare_data(req_to_send)
+                if not coord.try_reserve_slot(request.id):
+                    if coord.is_closing_or_failed:
+                        raise EngineDeadError(coord.fatal_error or RuntimeError(
+                            "Direct postproc coordinator is shutting down"))
+                    if coord.is_lane_degraded(request.id):
+                        raise OffloadNotReadyError(
+                            "Direct postproc registration lane is degraded")
+                    raise RequestQueueFullError(
+                        "Direct postproc registration grant lane is saturated")
+                coord_reserved = True
+            elif (sender is not None
+                  and getattr(sender, "_bounded_offload", False)):
+                if (thinking is None and len(wire_requests) == 1
+                        and self._serve_engine_wire_mode == "off"):
+                    req_to_send = self._adapt_legacy_whisper_request(
+                        wire_requests[0])
+                    if not getattr(sender, "_batch_requests", True):
+                        pre_built_sender_payload = _PrebuiltOffloadFrame(
+                            self.request_queue._prepare_data(req_to_send))
+                    else:
+                        pre_built_sender_payload = pickle.dumps(
+                            req_to_send, protocol=pickle.HIGHEST_PROTOCOL)
+                if not sender.try_reserve_submission():
+                    if (getattr(sender, "_closed", False)
+                            or getattr(sender, "_submissions_closed", False)
+                            or self._engine_dead
+                            or self._fatal_error is not None
+                            or getattr(self, "doing_shutdown", False)):
+                        raise EngineDeadError(self._fatal_error or RuntimeError(
+                            "Proxy request sender is shutting down"))
+                    if sender.gen_disconnected:
+                        raise OffloadNotReadyError(
+                            "Remote GEN request channel disconnected")
+                    raise RequestQueueFullError(
+                        "Offloaded generation request queue is saturated")
+                sender_reserved = True
+
             result = GenerationResult(
                 request,
                 background_error_handler=self._handle_background_error,
@@ -5285,6 +6353,10 @@ class GenerationExecutorProxy(GenerationExecutor):
             with self._get_admission_lock():
                 if self._engine_dead or self._fatal_error is not None:
                     raise EngineDeadError(self._fatal_error)
+                if (sender_reserved and sender is not None
+                        and sender.gen_disconnected):
+                    raise OffloadNotReadyError(
+                        "Remote GEN request channel disconnected")
                 if lock is not None:
                     with lock:
                         if getattr(self, "doing_shutdown", False):
@@ -5312,12 +6384,6 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._engine_dead or self._fatal_error is not None:
                 raise EngineDeadError(self._fatal_error)
 
-            # Requests that read their full prompt keep it (see prompt_tail.py).
-            prompt_tail = getattr(self, "_prompt_tail", None)
-            if prompt_tail is not None and (tail := prompt_tail(request)):
-                for candidate in wire_requests:
-                    candidate._prompt_tail_tokens = tail
-
             finalize_unavailable = None
             with self._get_admission_lock():
                 if getattr(self, "_shutdown_aborts_started", False):
@@ -5326,7 +6392,19 @@ class GenerationExecutorProxy(GenerationExecutor):
             with nvtx_range_debug("request_queue.put"):
                 for candidate in wire_requests:
                     if thinking is None:
-                        if self._send_request(candidate) is False:
+                        if coord_reserved or sender_reserved:
+                            send_ok = self._send_request(
+                                candidate,
+                                reserved_submission=True,
+                                pre_signed_reg=pre_signed_reg,
+                                pre_built_frame=pre_built_frame,
+                                pre_built_sender_payload=
+                                pre_built_sender_payload,
+                                on_reserve_consumed=_mark_reserved_consumed,
+                            ) is not False
+                        else:
+                            send_ok = self._send_request(candidate) is not False
+                        if not send_ok:
                             send_rejected = True
                             break
                     else:
@@ -5397,6 +6475,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         except RequestSendCancelled:
             send_rejected = True
         finally:
+            if not reserved_consumed:
+                if coord_reserved and coord is not None:
+                    coord.release_slot(request.id)
+                if sender_reserved and sender is not None:
+                    sender.release_reservation()
             already_finished = False
             try:
                 # A failed send can leave an earlier candidate or continuation active.
@@ -5418,8 +6501,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                         # this send failed or shutdown started; preserve it instead
                         # of raising.
                         submitted = True
-                    elif hasattr(request, "_wire_generated_only"):
-                        request._wire_generated_only = prev_wire_generated_only
+                    else:
+                        if hasattr(request, "_wire_generated_only"):
+                            request._wire_generated_only = (
+                                prev_wire_generated_only)
+                        _release_unsubmitted_request_exports(request)
             finally:
                 if admitted:
                     late_abort = False
@@ -5462,10 +6548,22 @@ class GenerationExecutorProxy(GenerationExecutor):
                 raise EngineDeadError(
                     self._fatal_error or
                     "Proxy request sender rejected submission during shutdown")
+            if uses_coord:
+                if (self.doing_shutdown or coord is None
+                        or coord.is_closing_or_failed):
+                    raise EngineDeadError(
+                        RuntimeError("Direct postproc coordinator is closing"))
+                # The ingress can reset after reservation, even if the lane
+                # has reconnected by the time this submission is rejected.
+                raise OffloadNotReadyError(
+                    "Direct postproc reservation is no longer valid")
             sender = getattr(self, "_request_sender", None)
             if (sender is not None and not getattr(sender, "_closed", False)
                     and not getattr(sender, "_submissions_closed", False)
                     and not getattr(self, "doing_shutdown", False)):
+                if getattr(sender, "_bounded_offload", False):
+                    raise RequestQueueFullError(
+                        "Offloaded generation request queue is saturated")
                 raise RuntimeError(
                     "Proxy request sender rejected submission: request queue is full"
                 )
@@ -5986,6 +7084,58 @@ class GenerationExecutorProxy(GenerationExecutor):
         return False  # propagate the exception
 
 
+def _contains_shared_tensor_handle(
+    obj: object,
+    is_shared_fn: Optional[Callable[[object], bool]] = None,
+) -> bool:
+    """Return True if ``obj`` contains any node-local shared-tensor handle dict."""
+    if obj is None:
+        return False
+    if isinstance(obj, dict):
+        if is_shared_fn is not None and is_shared_fn(obj):
+            return True
+        if is_shared_fn is None and "method_key" in obj and "storage_handle" in obj:
+            return True
+        return any(
+            _contains_shared_tensor_handle(v, is_shared_fn)
+            for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_shared_tensor_handle(v, is_shared_fn) for v in obj)
+    return False
+
+
+def _offload_readiness_required(proxy: object) -> tuple[bool, Optional[str]]:
+    """Return ``(required, session_nonce)`` for offload feed-in readiness."""
+    offload_cfg = getattr(proxy, "_offload_cfg", None)
+    is_remote_fe = bool(getattr(proxy, "_is_remote_offload_frontend", False))
+    if offload_cfg is None and not is_remote_fe:
+        return False, None
+    if offload_cfg is not None:
+        att = getattr(proxy, "_offload_attach", None) or {}
+        if not att.get("ppw_feedin_addrs"):
+            return False, None
+        return True, offload_cfg.session_nonce
+    if getattr(proxy, "_offload_expected_ppw", 1) == 0:
+        return False, None
+    return True, getattr(proxy, "_offload_session_nonce", None)
+
+
+def _request_has_local_multimodal_handles(request: GenerationRequest) -> bool:
+    """Return True if ``request`` carries node-local shared-memory/CUDA handles."""
+    mm = getattr(request, "multimodal_params", None)
+    if mm is not None and _contains_shared_tensor_handle(
+            getattr(mm, "multimodal_data", None),
+            getattr(mm, "_is_shared_tensor_dict", None)):
+        return True
+    dp = getattr(request, "disaggregated_params", None)
+    if dp is not None:
+        if (getattr(dp, "multimodal_embedding_handles", None)
+                or getattr(dp, "mrope_position_ids_handle", None) is not None or
+                getattr(dp, "mrope_position_deltas_handle", None) is not None):
+            return True
+    return False
+
+
 class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
     """Connect a frontend to an engine through fixed PUSH and PULL lanes.
 
@@ -6128,21 +7278,80 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._resource_governor_queue = None
 
         hmac_key = bytes.fromhex(attach_info["hmac_key"])
+        # A supervised or classic attachment can also use a TCP endpoint.
+        self._is_remote_offload_frontend = (not supervised and
+                                            attach_info.get("offnode") is True)
+        if self._is_remote_offload_frontend:
+            self._offload_block_reuse = attach_info.get(
+                "kv_cache_enable_block_reuse")
+        self._offload_ready_lock = threading.Lock()
+        self._offload_ready_cached = False
+        self._offload_ready_checked_at = 0.0
+        self._offload_ready_ttl_s = 0.25
+        self._offload_ready_stop = threading.Event()
+        self._offload_ready_wake = threading.Event()
+        self._offload_ready_thread = None
+        self._offload_session_nonce: Optional[str] = attach_info.get(
+            "session_nonce")
+        raw_expected_ppw = attach_info.get("expected_ppw")
+        if raw_expected_ppw is not None:
+            self._offload_expected_ppw = int(raw_expected_ppw)
+        elif attach_info.get("ppw_meta_addrs"):
+            self._offload_expected_ppw = len(attach_info["ppw_meta_addrs"])
+        else:
+            self._offload_expected_ppw = (1 if self._is_remote_offload_frontend
+                                          else 0)
+        self._uses_direct_meta_coordinator = False
+        raw_epoch = attach_info.get("attach_epoch", 0)
+        if (isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int)
+                or not (0 <= raw_epoch < (1 << 16))):
+            raise ValueError(f"Invalid offload attach_epoch: {raw_epoch!r}")
+        self._attach_epoch: int = raw_epoch
         self.request_queue = None
         self._request_sender = None
         self.result_queue = None
         self.rpc_client = None
+        self._direct_meta_coordinator: Optional[
+            _DirectMetaGrantCoordinator] = None
+        has_direct_meta = bool(attach_info.get("ppw_meta_addrs"))
+        if has_direct_meta and self._serve_engine_wire_mode != "off":
+            raise ValueError("Offloaded direct postproc metadata lanes require "
+                             "TLLM_ENGINE_PROTO_MODE=off")
+        if has_direct_meta and _proxy_batch_requests_enabled():
+            raise ValueError(
+                "Offloaded direct postproc metadata lanes are incompatible "
+                "with TRTLLM_PROXY_BATCH_REQUESTS=1; unset "
+                "TRTLLM_PROXY_BATCH_REQUESTS or set it to 0.")
         try:
+            req_opts: Optional[dict[int, int]] = None
+            request_hmac = hmac_key
+            if self._is_remote_offload_frontend:
+                request_hmac = bytes.fromhex(
+                    attach_info.get("request_hmac_key", ""))
+                if not request_hmac or request_hmac == hmac_key:
+                    raise ValueError(
+                        "Offload requires a separate request_hmac_key")
+                req_opts = {
+                    zmq.SNDHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+                    **offload_tcp_keepalive_socket_options(),
+                }
+            if has_direct_meta or (self._is_remote_offload_frontend
+                                   and not supervised):
+                req_opts = {**(req_opts or {}), zmq.IMMEDIATE: 1}
+            if sndhwm is not None:
+                req_opts = {**(req_opts or {}), zmq.SNDHWM: sndhwm}
             self.request_queue = IpcQueue(
-                (attach_info["request_addr"], hmac_key),
+                (attach_info["request_addr"], request_hmac),
                 is_server=False,
                 socket_type=zmq.PUSH,
+                socket_options=req_opts,
                 name=f"frontend_{frontend_id}_request_queue",
-                socket_options={zmq.SNDHWM: sndhwm}
-                if sndhwm is not None else None,
                 **self._serve_engine_queue_kwargs())
+            use_bounded_offload_sender = (self._is_remote_offload_frontend
+                                          and not has_direct_meta
+                                          and not supervised)
             send_timeout_cb: Optional[Callable[[BaseException], None]] = None
-            if supervised:
+            if supervised or use_bounded_offload_sender:
                 proxy_ref = weakref.ref(self)
 
                 def _on_send_timeout(exc: BaseException, ref=proxy_ref) -> None:
@@ -6151,15 +7360,28 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                         proxy._handle_send_timeout(exc)
 
                 send_timeout_cb = _on_send_timeout
+            gen_disconnect_cb: Optional[Callable[[], None]] = None
+            if use_bounded_offload_sender:
+                proxy_ref_disc = weakref.ref(self)
+
+                def _on_gen_disconnect(ref=proxy_ref_disc) -> None:
+                    proxy = ref()
+                    if proxy is not None:
+                        proxy._handle_remote_gen_disconnect()
+
+                gen_disconnect_cb = _on_gen_disconnect
             self._request_sender = _create_request_sender(
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
                 frontend_postproc=self._frontend_postproc_pool is not None,
                 should_stop=self._make_request_send_stop_callback(),
-                max_pending=sndhwm,
+                max_pending=(OFFLOAD_REMOTE_ZMQ_HWM
+                             if use_bounded_offload_sender else sndhwm),
                 send_timeout_ms=bounded_send_timeout_ms,
-                on_send_timeout=send_timeout_cb)
+                on_send_timeout=send_timeout_cb,
+                bounded_offload=use_bounded_offload_sender,
+                on_gen_disconnect=gen_disconnect_cb)
             self.result_queue = FusedIpcQueue(
                 (attach_info["result_addrs"][frontend_id], hmac_key),
                 is_server=True,
@@ -6169,6 +7391,32 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 socket_options={zmq.RCVHWM: rcvhwm}
                 if rcvhwm is not None else None,
                 **self._serve_engine_queue_kwargs())
+
+            if has_direct_meta:
+                if self._serve_engine_wire_mode != "off":
+                    raise ValueError(
+                        "Offloaded direct postproc metadata lanes require "
+                        "TLLM_ENGINE_PROTO_MODE=off")
+                if self._request_sender is not None:
+                    raise ValueError(
+                        "Offloaded direct postproc metadata lanes cannot be "
+                        "used with a background request writer "
+                        "(e.g. TRTLLM_PROXY_BATCH_REQUESTS=1)")
+                meta_hmac_hex = attach_info.get("ppw_meta_hmac_key")
+                meta_hmac = (bytes.fromhex(meta_hmac_hex)
+                             if meta_hmac_hex else hmac_key)
+                self._uses_direct_meta_coordinator = True
+                self._direct_meta_coordinator = _DirectMetaGrantCoordinator(
+                    self,
+                    list(attach_info["ppw_meta_addrs"]),
+                    meta_hmac,
+                    self.request_queue,
+                    frontend_id=frontend_id,
+                )
+                logger.info(
+                    f"Frontend {frontend_id} connected to "
+                    f"{len(attach_info['ppw_meta_addrs'])} local PPW meta "
+                    "grant lanes")
 
             # Stats / KV events / disagg params share the rank0 worker's stats
             # RPC server with the launcher (ROUTER socket, multi-client).
@@ -6184,9 +7432,12 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 raise StrictProtoWireError(
                     "Supervised control handshake failed")
             if not supervised and attach_info.get("rpc_addr"):
-                self.rpc_client = RPCClient(attach_info["rpc_addr"],
-                                            hmac_key=bytes.fromhex(
-                                                attach_info["rpc_hmac_key"]))
+                self.rpc_client = RPCClient(
+                    attach_info["rpc_addr"],
+                    hmac_key=bytes.fromhex(attach_info["rpc_hmac_key"]),
+                    force_router=self._is_remote_offload_frontend)
+                if self._is_remote_offload_frontend:
+                    self._start_offload_readiness_monitor()
         except Exception:
             try:
                 self.shutdown()
@@ -6204,9 +7455,17 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
 
     def _get_next_client_id(self) -> int:
         # Embed the frontend id in the top bits so the worker routes the
-        # responses back to this frontend's result lane.
-        return namespace_client_id(self._frontend_id,
-                                   super()._get_next_client_id())
+        # responses back to this frontend's result lane. Offloaded frontends
+        # also embed the GEN-minted attach_epoch in bits [56:41] so client IDs
+        # stay disjoint across coordinator restarts for the GEN session lifetime.
+        local_id = super()._get_next_client_id()
+        if self._attach_epoch > 0:
+            if local_id >= (1 << 41):
+                raise RuntimeError(
+                    "Offloaded frontend request counter exhausted for attach epoch"
+                )
+            local_id = (self._attach_epoch << 41) | local_id
+        return namespace_client_id(self._frontend_id, local_id)
 
     def get_openengine_discovery(self) -> dict:
         if getattr(self, "_is_supervised", False):
@@ -6299,6 +7558,18 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                       and not getattr(result, "_engine_request_done", False)):
                     deferred.add(key)
 
+    def _fail_direct_request(self, cid: int, result: Optional[GenerationResult],
+                             reason: str) -> None:
+        with self._get_admission_lock():
+            if result is None or self._results.get(cid) is not result:
+                return
+            self._results.pop(cid)
+        err = ErrorResponse(cid,
+                            OffloadNotReadyError(reason),
+                            getattr(result, "request_id", cid),
+                            should_abort=False)
+        self._fail_results_once([result], err, use_postproc_pool=False)
+
     def pre_shutdown(self):
         if not self.doing_shutdown:
             self._arm_request_shutdown_deadline()
@@ -6320,6 +7591,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         sender = getattr(self, "_request_sender", None)
         if sender is not None and hasattr(sender, "close_submissions"):
             sender.close_submissions()
+        coord = getattr(self, "_direct_meta_coordinator", None)
+        if coord is not None and hasattr(coord, "close_submissions"):
+            coord.close_submissions()
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).
@@ -6436,7 +7710,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             return
         close_err: Optional[BaseException] = None
         is_supervised = getattr(self, "_is_supervised", False)
-        result_closed = not is_supervised
+        stop_dispatcher = is_supervised or getattr(
+            self, "_is_remote_offload_frontend", False)
+        result_closed = not stop_dispatcher
         try:
             try:
                 self.pre_shutdown()
@@ -6445,7 +7721,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 logger.error(
                     f"Failed during attached frontend pre_shutdown: {exc}")
         finally:
-            if is_supervised:
+            if stop_dispatcher:
                 try:
                     stopped = self._stop_dispatch_thread(drain=False)
                     result_closed = self._close_result_queue_if_ready(
@@ -6482,7 +7758,15 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # Flush any cancels queued by pre_shutdown and close the request lane.
         request_closed = False
         try:
-            request_closed = self._close_request_lane()
+            if getattr(self, "_uses_direct_meta_coordinator", False):
+                # The direct writer owns and closes its GEN request socket.
+                if self._direct_meta_coordinator is not None:
+                    self._direct_meta_coordinator.close()
+                    self._direct_meta_coordinator = None
+                self._request_transport_closed = self._request_queue_closed = True
+                request_closed = True
+            else:
+                request_closed = self._close_request_lane()
         except Exception as exc:
             if close_err is None:
                 close_err = exc
@@ -6497,6 +7781,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             except Exception as exc:
                 if close_err is None:
                     close_err = exc
+        if getattr(self, "_is_remote_offload_frontend", False):
+            self._stop_offload_readiness_monitor()
         rpc_closed = False
         try:
             rpc_closed = self._close_rpc_client()
