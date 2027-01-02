@@ -152,6 +152,7 @@ class FakeLlmArgs:
     sleep_config: Any = None
     memory_monitor_config: Any = None  # the /memory_report route reads it
     num_serve_frontends: int = 1
+    serve_frontend_affinity_port_stride: Optional[int] = None
     env_overrides: dict[str, str] | None = None
     max_beam_width: int = 1
     reasoning_parser: Optional[str] = None  # chat, completions, Responses
