@@ -26,7 +26,7 @@ from .phased import FmhaParams
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 
 
 @fmha_lib("flash_mla")
@@ -36,7 +36,7 @@ class FlashMlaFmha(NativeFmha):
     op_is_supported = staticmethod(thop.flash_mla_is_supported)
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return get_sm_version() == 90 and attn.head_dim == 576 and super()._is_available(attn)
 
     @torch.compiler.disable

@@ -80,7 +80,7 @@ class Dep4ctxMsaSparseAttention(MiniMaxM31MsaSparseAttention):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.indexer = Dep4ctxMsaIndexer(self.m3_config)
+        self.indexer = Dep4ctxMsaIndexer(self.attn_layer_config.m3_config)
 
 
 class Dep4ctxKVCacheManagerV2(MiniMaxM31KVCacheManagerV2):

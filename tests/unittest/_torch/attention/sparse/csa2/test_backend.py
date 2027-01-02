@@ -433,7 +433,7 @@ def _helper_forward(
             "flash_mla": CSA2FlashMLA,
             "flashinfer": CSA2FlashInfer,
             "prims_ts": CSA2PrimsTS,
-        }[attn.compute_backend]
+        }[attn.attn_layer_config.compute_backend]
         attn._test_compute_helper = helper(attn)
     compute = (
         attn._test_compute_helper.forward_context
@@ -556,8 +556,8 @@ def test_prims_ts_independent_generation_and_output(
     attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype=kv_dtype, q_scaling=q_scaling)
     # Generation tiles stay packed; only context tiles with a shared bank of the fp8 KV cache
     # take the fused kernel.
-    assert attn.staging_dtype == torch.bfloat16 and attn.kv_input_mode == "packed"
-    assert attn.fused_context == (
+    assert attn.attn_layer_config.staging_dtype == torch.bfloat16 and attn.kv_input_mode == "packed"
+    assert attn.attn_layer_config.fused_context == (
         kv_dtype == "fp8" and _fused_context_supported(torch.cuda.current_device())
     )
     q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16)
@@ -570,7 +570,13 @@ def test_prims_ts_independent_generation_and_output(
     swa_valid[count // 2] = main_valid[count // 2] = False
     sink = torch.linspace(-1.75, 2.25, heads, device="cuda")
     args = _inputs(
-        q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        q,
+        swa,
+        main,
+        swa_valid,
+        main_valid,
+        sink,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     guarded = torch.full((count + 2, heads * 512), 23, device=q.device, dtype=q.dtype)
     args.output = guarded[1:-1]
@@ -631,7 +637,13 @@ def test_prims_ts_early_selection_matches_serial(
         main_valid[:, 2::13] = False
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     args = _inputs(
-        q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        q,
+        swa,
+        main,
+        swa_valid,
+        main_valid,
+        sink,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     metadata = CSA2TrtllmMetadata.for_query_tile(q, 512 if has_main else 0, kv_input_mode="packed")
     serial = _helper_forward(attn, q.flatten(1), metadata, args).clone()
@@ -697,7 +709,13 @@ def test_prims_ts_selection_bank_claims_in_compaction(
     main_valid[:, 2::13] = False
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     args = _inputs(
-        q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        q,
+        swa,
+        main,
+        swa_valid,
+        main_valid,
+        sink,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     if early:
         ready = torch.cuda.Event()
@@ -745,7 +763,7 @@ def test_prims_ts_selection_bank_fits_its_reservation(monkeypatch: pytest.Monkey
         torch.ones(count, 128, device="cuda", dtype=torch.bool),
         torch.ones(count, 512, device="cuda", dtype=torch.bool),
         torch.zeros(heads, device="cuda"),
-        swa_cache_format=attn.swa_cache_format,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
 
     def tile(rows: int) -> CSA2TrtllmMetadata:
@@ -837,7 +855,13 @@ def test_prims_ts_generation_decodes_nvfp4_main_in_kernel(
     main_valid[:, 2::13] = False
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     args = _inputs(
-        q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        q,
+        swa,
+        main,
+        swa_valid,
+        main_valid,
+        sink,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     if early:
         ready = torch.cuda.Event()
@@ -904,7 +928,13 @@ def test_prims_ts_generation_main_values_independent_of_tile_rows(
     def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
         q, swa, main, swa_valid, main_valid = inputs
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         args = replace(
             args, sparse_backend_args=replace(args.sparse_backend_args, selection_ready=ready)
@@ -954,7 +984,7 @@ def test_prims_ts_generation_keys_agree_across_direct_decode_rows(
     swa_fp8_storage_exponent(exponent)
     rows = direct_decode.MAX_ROWS
     attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype=kv_cache_dtype)
-    limit = 448.0 * 2.0 ** (exponent if attn.swa_cache_format == "swa_fp8" else 0)
+    limit = 448.0 * 2.0 ** (exponent if attn.attn_layer_config.swa_cache_format == "swa_fp8" else 0)
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     direct = []
     forward_direct = CSA2TrtllmAttention._forward_direct
@@ -987,7 +1017,13 @@ def test_prims_ts_generation_keys_agree_across_direct_decode_rows(
     def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
         q, swa, main, swa_valid, main_valid = inputs
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
         # The backend's one decision point, which asks direct_decode_serves as the module does.
@@ -1064,7 +1100,13 @@ def test_prims_ts_generation_query_range_agrees_across_direct_decode_rows(
     def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
         q, swa, main, swa_valid, main_valid = inputs
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
         if attn.direct_decode_applies(q.flatten(1), metadata, args):
@@ -1141,7 +1183,13 @@ def test_prims_ts_generation_query_underflow_agrees_across_direct_decode_rows(
     def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
         q, swa, main, swa_valid, main_valid = inputs
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
         if attn.direct_decode_applies(q.flatten(1), metadata, args):
@@ -1220,7 +1268,13 @@ def test_prims_ts_generation_main_underflow_agrees_across_direct_decode_rows(
     def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
         q, swa, main, swa_valid, main_valid = inputs
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
         if attn.direct_decode_applies(q.flatten(1), metadata, args):
@@ -1264,7 +1318,7 @@ def test_prims_ts_large_plan_query_counts_once_in_workspace(
         torch.ones(count, 128, device="cuda", dtype=torch.bool),
         None,
         torch.zeros(heads, device="cuda"),
-        swa_cache_format=attn.swa_cache_format,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     metadata = CSA2TrtllmMetadata.for_query_tile(q, 0, kv_input_mode="packed")
     first = _helper_forward(attn, q.flatten(1), metadata, args).clone()
@@ -1341,7 +1395,7 @@ def test_prims_ts_group_layers_share_main_compaction(
     torch.manual_seed(521)
     count, heads, layers = 192, 64, 3
     attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
-    swa_format = attn.swa_cache_format
+    swa_format = attn.attn_layer_config.swa_cache_format
     sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
     main_ids = torch.arange(count * 512, device="cuda").view(count, 512)
 
@@ -1520,7 +1574,8 @@ def test_prims_ts_raw_selections_match_compacted(
     q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16, generator=g)
     swa_rows = 3 * count + 160
     swa_pool = pack_rows(
-        torch.randn(swa_rows, 512, device="cuda", generator=g).bfloat16(), attn.swa_cache_format
+        torch.randn(swa_rows, 512, device="cuda", generator=g).bfloat16(),
+        attn.attn_layer_config.swa_cache_format,
     )
     swa = torch.stack(
         [torch.randperm(swa_rows, device="cuda", generator=g)[:128] for _ in range(count)]
@@ -1565,7 +1620,7 @@ def test_prims_ts_raw_selections_match_compacted(
             attention_sinks=sink,
             output=torch.full_like(q, torch.nan).flatten(1),
             sparse_backend_args=CSA2BackendForwardArgs(
-                swa_cache_format=attn.swa_cache_format,
+                swa_cache_format=attn.attn_layer_config.swa_cache_format,
                 swa_pool=swa_pool,
                 swa_indices=swa.contiguous(),
                 main_pool=main_pool,
@@ -1580,7 +1635,12 @@ def test_prims_ts_raw_selections_match_compacted(
     assert compactions == [True] and mappings == [None]
     raw = forward(True)
     if not _reads_raw_selections(
-        q.device, count, heads, metadata.num_sparse_topk, attn.swa_cache_format, "main"
+        q.device,
+        count,
+        heads,
+        metadata.num_sparse_topk,
+        attn.attn_layer_config.swa_cache_format,
+        "main",
     ):
         assert compactions == [True, True] and mappings == [None, None]
         torch.testing.assert_close(raw, compacted, atol=0, rtol=0)
@@ -1595,7 +1655,9 @@ def test_prims_ts_raw_selections_match_compacted(
     # A row without a valid key attends only the sink.
     torch.testing.assert_close(raw[count // 2], torch.zeros_like(q[0]), atol=0, rtol=0)
     swa_valid = (swa >= 0) & (swa < swa_rows)
-    keys = unpack_rows(swa_pool, 512, attn.swa_cache_format)[swa.clamp(0, swa_rows - 1)]
+    keys = unpack_rows(swa_pool, 512, attn.attn_layer_config.swa_cache_format)[
+        swa.clamp(0, swa_rows - 1)
+    ]
     main_keys = main_valid = None
     if has_main:
         table, page, limit, requests, visible = mapping
@@ -3229,7 +3291,7 @@ def test_native_fp8_quantized_attention(
     torch.manual_seed(482)
     count = 5
     attn = _backend(heads, kv_cache_dtype=kv_dtype)
-    assert attn.native_fp8 and attn.staging_dtype == torch.float8_e4m3fn
+    assert attn.native_fp8 and attn.attn_layer_config.staging_dtype == torch.float8_e4m3fn
     assert attn.has_fp8_kv_cache
     q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16)
     q[:, 0, :8] = torch.tensor(
@@ -3251,13 +3313,15 @@ def test_native_fp8_quantized_attention(
         ev[1, ::3] = False
         ev[2] = False
     sink = torch.randn(heads, device="cuda")
-    args = _inputs(q, swa, extra, sv, ev, sink, swa_cache_format=attn.swa_cache_format)
+    args = _inputs(
+        q, swa, extra, sv, ev, sink, swa_cache_format=attn.attn_layer_config.swa_cache_format
+    )
     # Staging derives both scales from the packed pools; the oracle below reads
     # them back off the metadata and the forward args.
     source = CSA2TrtllmMetadata(max_num_requests=2, max_num_tokens=count)
     if phase in ("generation", "captured_generation"):
         metadata = CSA2TrtllmMetadata.for_query_tile(
-            q, extra_width, staging_dtype=attn.staging_dtype
+            q, extra_width, staging_dtype=attn.attn_layer_config.staging_dtype
         )
     else:
         source._num_contexts = 2
@@ -3268,7 +3332,7 @@ def test_native_fp8_quantized_attention(
         source.csa2_request_lengths = (3, 2)
         source.is_cuda_graph = phase == "captured_context"
         metadata = source.get_query_tile_metadata(
-            q, extra_width, query_start=0, staging_dtype=attn.staging_dtype
+            q, extra_width, query_start=0, staging_dtype=attn.attn_layer_config.staging_dtype
         )
     input_type = (
         AttentionInputType.context_only
@@ -3301,7 +3365,7 @@ def test_native_fp8_quantized_attention(
         nonlocal args
         if phase == "captured_context":
             captured = source.get_query_tile_metadata(
-                q, extra_width, query_start=0, staging_dtype=attn.staging_dtype
+                q, extra_width, query_start=0, staging_dtype=attn.attn_layer_config.staging_dtype
             )
             assert captured is metadata
         args = AttentionForwardArgs(
@@ -3372,7 +3436,9 @@ def test_native_fp8_quantized_attention(
             )
             torch.testing.assert_close(metadata.mla_bmm2_scale, kv_dq, atol=0, rtol=0)
         inp = args.sparse_backend_args
-        decoded_swa = unpack_rows(inp.swa_pool, 512, attn.swa_cache_format).reshape(count, 128, 512)
+        decoded_swa = unpack_rows(
+            inp.swa_pool, 512, attn.attn_layer_config.swa_cache_format
+        ).reshape(count, 128, 512)
         qswa, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(decoded_swa, kv_dq)
         qextra = None
         if extra_width:
@@ -3448,10 +3514,12 @@ def test_native_fp8_staging_keeps_rows_beyond_the_e4m3_range(
     ev = torch.ones(count, extra_width, device="cuda", dtype=torch.bool)
     ev[1, ::3] = False
     sink = torch.randn(heads, device="cuda")
-    args = _inputs(q, swa, extra, sv, ev, sink, swa_cache_format=attn.swa_cache_format)
+    args = _inputs(
+        q, swa, extra, sv, ev, sink, swa_cache_format=attn.attn_layer_config.swa_cache_format
+    )
     if phase == "generation":
         metadata = CSA2TrtllmMetadata.for_query_tile(
-            q, extra_width, staging_dtype=attn.staging_dtype
+            q, extra_width, staging_dtype=attn.attn_layer_config.staging_dtype
         )
     else:
         source = CSA2TrtllmMetadata(max_num_requests=2, max_num_tokens=count)
@@ -3462,7 +3530,7 @@ def test_native_fp8_staging_keeps_rows_beyond_the_e4m3_range(
         source.csa2_request_start_positions = (1024, 2048)
         source.csa2_request_lengths = (3, 2)
         metadata = source.get_query_tile_metadata(
-            q, extra_width, query_start=0, staging_dtype=attn.staging_dtype
+            q, extra_width, query_start=0, staging_dtype=attn.attn_layer_config.staging_dtype
         )
     args.attention_input_type = (
         AttentionInputType.context_only
@@ -3474,7 +3542,9 @@ def test_native_fp8_staging_keeps_rows_beyond_the_e4m3_range(
     scale_kv = kv_dq.item()
     inp = args.sparse_backend_args
     decoded_swa = (
-        unpack_rows(inp.swa_pool, 512, attn.swa_cache_format).reshape(count, 128, 512).float()
+        unpack_rows(inp.swa_pool, 512, attn.attn_layer_config.swa_cache_format)
+        .reshape(count, 128, 512)
+        .float()
     )
     decoded_extra = unpack_rows(inp.main_pool, 512, "main").reshape(count, extra_width, 512).float()
     decoded_max = max(decoded_swa.abs().amax().item(), decoded_extra.abs().amax().item())
@@ -3577,9 +3647,15 @@ def test_prims_ts_scales_keep_image_token_magnitudes(
         attn = _backend(
             heads, compute_backend="prims_ts", kv_cache_dtype="fp8", q_scaling=q_scaling
         )
-        assert attn.swa_cache_format == "swa_fp8"
+        assert attn.attn_layer_config.swa_cache_format == "swa_fp8"
         args = _inputs(
-            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+            q,
+            swa,
+            main,
+            swa_valid,
+            main_valid,
+            sink,
+            swa_cache_format=attn.attn_layer_config.swa_cache_format,
         )
         metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
         actual = _helper_forward(attn, q.flatten(1), metadata, args).view_as(q).float()
@@ -3743,9 +3819,11 @@ def test_direct_decode_admission_by_swa_format_and_provider(
 
     monkeypatch.setattr(direct_decode, "direct_decode_device_supported", lambda device: True)
     attn = SimpleNamespace(
-        compute_backend=compute_backend,
+        attn_layer_config=SimpleNamespace(
+            compute_backend=compute_backend,
+            swa_cache_format=resolve_swa_cache_format(kv_dtype),
+        ),
         native_fp8=native_fp8,
-        swa_cache_format=resolve_swa_cache_format(kv_dtype),
         sparse_params=CSA2Params(use_packed_sparse_attention=packed),
         num_heads=16,
     )
@@ -3788,9 +3866,11 @@ def test_prims_ts_direct_decode_serves_every_layer_mode(
         compress_ratios=(0, 4), layer=lambda idx: SimpleNamespace(mode=getattr(CSA2Mode, mode))
     )
     attn = SimpleNamespace(
-        compute_backend="prims_ts",
+        attn_layer_config=SimpleNamespace(
+            compute_backend="prims_ts",
+            swa_cache_format="swa_fp8",
+        ),
         native_fp8=False,
-        swa_cache_format="swa_fp8",
         sparse_params=SimpleNamespace(layout=layout, use_packed_sparse_attention=False),
         num_heads=heads,
         layer_idx=1,
@@ -3818,9 +3898,11 @@ def test_prims_ts_direct_decode_serves_every_swa_storage_scale(
 
     def serves(compute_backend: str, native_fp8: bool, swa_cache_format: str) -> bool:
         attn = SimpleNamespace(
-            compute_backend=compute_backend,
+            attn_layer_config=SimpleNamespace(
+                compute_backend=compute_backend,
+                swa_cache_format=swa_cache_format,
+            ),
             native_fp8=native_fp8,
-            swa_cache_format=swa_cache_format,
             sparse_params=CSA2Params(use_packed_sparse_attention=False),
             num_heads=16,
         )
@@ -3850,11 +3932,13 @@ def test_kv_cache_dtype_selects_persistent_format_independently_of_staging():
             attn = _backend(
                 64, kv_cache_dtype=kv_dtype, quant_config=quant_config, fp8_staging=staging
             )
-            assert attn.swa_cache_format == persistent
+            assert attn.attn_layer_config.swa_cache_format == persistent
             assert attn.native_fp8 is staging
-            assert attn.staging_dtype == (torch.float8_e4m3fn if staging else torch.bfloat16)
+            assert attn.attn_layer_config.staging_dtype == (
+                torch.float8_e4m3fn if staging else torch.bfloat16
+            )
             assert attn.has_fp8_kv_cache is staging
-            assert attn.kv_cache_dtype == ("fp8" if staging else "auto")
+            assert attn.attn_layer_config.kv_cache_dtype == ("fp8" if staging else "auto")
     # Weight quantization in the same config is preserved for the parent.
     attn = _backend(
         64,
@@ -3863,14 +3947,14 @@ def test_kv_cache_dtype_selects_persistent_format_independently_of_staging():
         fp8_staging=True,
     )
     assert attn.native_fp8 and attn.quant_config.quant_algo == QuantAlgo.MXFP8
-    assert attn.swa_cache_format == "swa"
+    assert attn.attn_layer_config.swa_cache_format == "swa"
     # BF16 staging keeps the inherited state free of an FP8 KV cache, and an
     # explicit bfloat16 request wins over a checkpoint FP8 KV algo.
     for kv_dtype, quant_config in (("auto", None), ("bfloat16", fp8_kv)):
         attn = _backend(64, kv_cache_dtype=kv_dtype, quant_config=quant_config, fp8_staging=True)
-        assert not attn.native_fp8 and attn.staging_dtype == torch.bfloat16
+        assert not attn.native_fp8 and attn.attn_layer_config.staging_dtype == torch.bfloat16
         assert not attn.has_fp8_kv_cache
-        assert attn.swa_cache_format == "swa"
+        assert attn.attn_layer_config.swa_cache_format == "swa"
     # A later quantization config cannot change the staging chosen at
     # construction; FP8 KV is normalized, anything else is rejected.
     attn.update_quant_config(fp8_kv)
@@ -3914,7 +3998,7 @@ def test_swa_format_mismatch_rejects_before_cache_publication(
     attn = _backend(
         64, compute_backend=implementation, kv_cache_dtype=kv_dtype, fp8_staging=staging
     )
-    expected = attn.swa_cache_format
+    expected = attn.attn_layer_config.swa_cache_format
     other = "swa" if expected == "swa_fp8" else "swa_fp8"
 
     def unexpected_publication(*args, **kwargs) -> None:
@@ -3955,10 +4039,10 @@ def test_library_backends_keep_bf16_queries_for_fp8_requests(
     from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
     attn = _backend(64, compute_backend=implementation, kv_cache_dtype="fp8", fp8_staging=staging)
-    assert not attn.native_fp8 and attn.staging_dtype == torch.bfloat16
+    assert not attn.native_fp8 and attn.attn_layer_config.staging_dtype == torch.bfloat16
     assert attn.kv_input_mode == ("packed" if implementation == "prims_ts" else "staged")
-    assert not attn.has_fp8_kv_cache and attn.kv_cache_dtype == "auto"
-    assert attn.swa_cache_format == "swa_fp8"
+    assert not attn.has_fp8_kv_cache and attn.attn_layer_config.kv_cache_dtype == "auto"
+    assert attn.attn_layer_config.swa_cache_format == "swa_fp8"
     with pytest.raises(ValueError, match="FP8 staging requires"):
         _backend(64, compute_backend=implementation, kv_cache_dtype="fp8", fp8_staging=True)
     attn.update_quant_config(QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
@@ -3974,8 +4058,8 @@ def test_default_staging_follows_the_backend_that_can_serve_it(kv_dtype):
     # every configuration that cannot consume it keeps BF16 instead of failing.
     attn = _backend(64, kv_cache_dtype=kv_dtype)
     persistent = "swa_fp8" if kv_dtype == "fp8" else "swa"
-    assert attn.native_fp8 and attn.staging_dtype == torch.float8_e4m3fn
-    assert attn.swa_cache_format == persistent
+    assert attn.native_fp8 and attn.attn_layer_config.staging_dtype == torch.float8_e4m3fn
+    assert attn.attn_layer_config.swa_cache_format == persistent
     for kwargs in (
         {"use_packed": True},
         {"compute_backend": "flash_mla"},
@@ -3984,9 +4068,9 @@ def test_default_staging_follows_the_backend_that_can_serve_it(kv_dtype):
         if kwargs.get("compute_backend") == "flashinfer":
             pytest.importorskip("flashinfer")
         attn = _backend(64, kv_cache_dtype=kv_dtype, **kwargs)
-        assert not attn.native_fp8 and attn.staging_dtype == torch.bfloat16
-        assert not attn.has_fp8_kv_cache and attn.kv_cache_dtype == "auto"
-        assert attn.swa_cache_format == persistent
+        assert not attn.native_fp8 and attn.attn_layer_config.staging_dtype == torch.bfloat16
+        assert not attn.has_fp8_kv_cache and attn.attn_layer_config.kv_cache_dtype == "auto"
+        assert attn.attn_layer_config.swa_cache_format == persistent
 
 
 @skip_pre_blackwell
@@ -4009,7 +4093,7 @@ def test_native_fp8_rejects_incompatible_options():
         valid,
         None,
         torch.zeros(64, device="cuda"),
-        swa_cache_format=attn.swa_cache_format,
+        swa_cache_format=attn.attn_layer_config.swa_cache_format,
     )
     with pytest.raises(ValueError):
         attn.forward(
@@ -4055,7 +4139,7 @@ def test_shared_native_context_matches_selected_rows(
     attn = _backend(heads, kv_cache_dtype=kv_dtype, compute_backend=implementation)
     # Shared and selected staging must feed trtllm-gen identical operands; the fused FP8
     # context kernel serves shared tiles by default (test_fused_context_matches_trtllm_gen).
-    attn.fused_context = False
+    attn.attn_layer_config.fused_context = False
     q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16)
     positions = torch.tensor([0, 1, 2, 1024, 1025], device="cuda", dtype=torch.int64)
     requests = torch.tensor([0, 0, 0, 1, 1], device="cuda", dtype=torch.int64)
@@ -4066,7 +4150,8 @@ def test_shared_native_context_matches_selected_rows(
     main_pages[0, 0] = 9
     main_pages[1] = torch.arange(9, device="cuda", dtype=torch.int32)
     swa = pack_rows(
-        torch.randn(384, 512, device="cuda", dtype=torch.bfloat16), attn.swa_cache_format
+        torch.randn(384, 512, device="cuda", dtype=torch.bfloat16),
+        attn.attn_layer_config.swa_cache_format,
     )
     main_storage = torch.empty(1280, 360, device="cuda", dtype=torch.uint8)
     main = main_storage[:, :288]
@@ -4121,7 +4206,7 @@ def test_shared_native_context_matches_selected_rows(
         metadata = CSA2TrtllmMetadata.for_query_tile(
             q,
             width,
-            staging_dtype=attn.staging_dtype,
+            staging_dtype=attn.attn_layer_config.staging_dtype,
             context_lengths=[3, 2],
             shared_rows=1289 if shared else None,
         )
@@ -4134,7 +4219,7 @@ def test_shared_native_context_matches_selected_rows(
             attention_input_type=AttentionInputType.context_only,
             attention_sinks=sink,
             sparse_backend_args=CSA2BackendForwardArgs(
-                swa_cache_format=attn.swa_cache_format,
+                swa_cache_format=attn.attn_layer_config.swa_cache_format,
                 swa_pool=swa,
                 swa_indices=swa_slots,
                 main_pool=main,
@@ -4155,7 +4240,7 @@ def test_shared_native_context_matches_selected_rows(
     else:
         # FlashInfer ragged and paged launches can use different reduction orders.
         torch.testing.assert_close(outputs[1], outputs[0], atol=0.03, rtol=0.03)
-    decoded_swa = gather_rows(swa, swa_slots, 512, attn.swa_cache_format)
+    decoded_swa = gather_rows(swa, swa_slots, 512, attn.attn_layer_config.swa_cache_format)
     decoded_main = gather_rows(main, main_slots, 512, "main")
     ref_q = q
     if attn.native_fp8:
@@ -4498,7 +4583,9 @@ def test_native_fp8_staging_groups_scan_main_scales_once(monkeypatch, kv_dtype):
                     for start in range(0, count, 16):
                         tile = q[start : start + 16]
                         frame = runtime.get_query_tile_metadata(
-                            tile, layout.index_topk, staging_dtype=backend.staging_dtype
+                            tile,
+                            layout.index_topk,
+                            staging_dtype=backend.attn_layer_config.staging_dtype,
                         )
                         args = AttentionForwardArgs(
                             attention_input_type=AttentionInputType.generation_only,
@@ -4672,9 +4759,9 @@ def _fused_context_call(lengths, full, seed):
 def test_fused_context_matches_trtllm_gen(monkeypatch, lengths, full):
     """Shared-bank FP8 context tiles run the fused kernel on exactly the staged operands."""
     reference_attn = _backend(64, kv_cache_dtype="fp8_ds_mla")
-    reference_attn.fused_context = False
+    reference_attn.attn_layer_config.fused_context = False
     fused_attn = _backend(64, kv_cache_dtype="fp8_ds_mla")
-    assert fused_attn.fused_context
+    assert fused_attn.attn_layer_config.fused_context
     call, metadata, q, sink = _fused_context_call(lengths, full, seed=sum(lengths))
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []

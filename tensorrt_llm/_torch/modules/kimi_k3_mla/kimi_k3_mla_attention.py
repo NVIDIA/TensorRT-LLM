@@ -93,10 +93,10 @@ def _install_identity_rope_table(backend: TrtllmAttention) -> None:
     sequences) but its values are always rewritten to identity right
     after a regeneration, so the real sinusoids never leak in.
     """
-    cos_sin = backend.rotary_cos_sin
+    cos_sin = backend.attn_layer_config.rotary_cos_sin
     if cos_sin is None:
         raise RuntimeError(
-            "backend.rotary_cos_sin is None after construction; check "
+            "backend.attn_layer_config.rotary_cos_sin is None after construction; check "
             "pos_embd_params has a valid RopeParams with dim > 0."
         )
     _write_identity_rope_values(cos_sin)
@@ -104,10 +104,10 @@ def _install_identity_rope_table(backend: TrtllmAttention) -> None:
     orig_resize = backend._ensure_rope_table_size  # bound method
 
     def _identity_preserving_resize(required_max_positions: int) -> None:
-        if required_max_positions <= backend.rope_params.max_positions:
+        if required_max_positions <= backend.attn_layer_config.rope_params.max_positions:
             return
         orig_resize(required_max_positions)
-        _write_identity_rope_values(backend.rotary_cos_sin)
+        _write_identity_rope_values(backend.attn_layer_config.rotary_cos_sin)
 
     backend._ensure_rope_table_size = _identity_preserving_resize
 

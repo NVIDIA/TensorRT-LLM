@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
@@ -29,6 +30,7 @@ from .config import require_fp4_mla_fp8_context_support as require_fp4_mla_fp8_c
 from .fp4_mla_kernels import _fp8_mla_context_block_table_kernel
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
     from tensorrt_llm._torch.attention.backends.trtllm import (
         TrtllmAttention,
         TrtllmAttentionMetadata,
@@ -295,16 +297,44 @@ class _Fp8MlaContextScratch:
         self.mapping_signature = context_lengths
 
 
+Fp8MlaContextForward = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, "TrtllmAttentionMetadata", "AttentionForwardArgs"],
+    tuple[torch.Tensor, Optional[torch.Tensor]],
+]
+
+
+def make_fp8_mla_context_forward(attn: "TrtllmAttention") -> Fp8MlaContextForward:
+    """Create the FP8 attention view only when this layer first runs prefill."""
+    owner = weakref.ref(attn)
+    fp8_attn = None
+
+    def forward(q, k, v, metadata, forward_args):
+        nonlocal fp8_attn
+        layer = owner()
+        if layer is None:
+            raise RuntimeError("The FP4 MLA layer has been garbage collected.")
+        if fp8_attn is None:
+            fp8_attn = _build_fp8_mla_context_attn(layer)
+        # The layer can replace its RoPE tables when the sequence length grows.
+        fp8_attn.attn_layer_config.rotary_inv_freq = layer.attn_layer_config.rotary_inv_freq
+        fp8_attn.attn_layer_config.rotary_cos_sin = layer.attn_layer_config.rotary_cos_sin
+        return fp8_attn.forward(q, k, v, metadata, forward_args)
+
+    return forward
+
+
 def _build_fp8_mla_context_attn(attn: "TrtllmAttention") -> "TrtllmAttention":
     """Build a direct-attribute FP8 view without per-access Python forwarding."""
     fp8_attn = copy.copy(attn)
-    fp8_attn.quant_mode = int(QuantMode(0).set_fp8_kv_cache())
-    fp8_attn.has_fp4_kv_cache = False
-    fp8_attn.has_fp8_kv_cache = True
-    fp8_attn.local_layer_idx = 0
+    fp8_attn.attn_layer_config = copy.copy(attn.attn_layer_config)
+    # The FP8 mode describes the scratch KV cache. Keep the source layer's output quantization flags.
+    fp8_attn.attn_layer_config.quant_mode = int(QuantMode(0).set_fp8_kv_cache())
+    fp8_attn.attn_layer_config.has_fp4_kv_cache = False
+    fp8_attn.attn_layer_config.has_fp8_kv_cache = True
     # This branch resolves local cache layers through layer_idx. The
     # disposable cache has exactly one layer, so bind the copied view to it.
     fp8_attn.layer_idx = 0
+    fp8_attn.attn_layer_config.local_layer_idx = 0
     # Finalize the view before capability selection. FMHA instances must hold
     # weak references to this FP8 view, not to the original FP4 attention.
     fp8_attn._rebuild_fmha_manager()

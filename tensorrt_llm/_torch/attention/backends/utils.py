@@ -32,6 +32,7 @@ from .vanilla import VanillaAttention
 if TYPE_CHECKING:
     from .fmha.gqa_decode import GqaDecodeSetup
     from .fmha.interface import Fmha
+    from .layer_config import AttentionLayerConfigExtension
 
 
 def get_attention_backend(
@@ -91,6 +92,7 @@ def create_attention(
     context_last_rows_only: bool = False,
     fmha_libs: list[str | type["Fmha"]] | None = None,
     use_fmha_libs_env: bool = True,
+    extensions: tuple["AttentionLayerConfigExtension", ...] = (),
 ) -> AttentionBackend:
     if attention_chunk_size is not None and backend_name.upper() != "TRTLLM":
         raise ValueError(
@@ -140,6 +142,15 @@ def create_attention(
                 f"Requested backend {backend_name!r} resolved to {attn_cls.__name__}."
             )
         kwargs.update(fmha_libs=fmha_libs, use_fmha_libs_env=use_fmha_libs_env)
+
+    if extensions:
+        from .trtllm import TrtllmAttention
+
+        if not issubclass(attn_cls, TrtllmAttention):
+            raise ValueError(
+                f"{attn_cls.__name__} does not support attention layer extensions."
+            )
+        kwargs["extensions"] = extensions
 
     return attn_cls(
         layer_idx,

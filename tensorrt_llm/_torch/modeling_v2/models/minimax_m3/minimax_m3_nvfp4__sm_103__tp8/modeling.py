@@ -1527,7 +1527,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 
@@ -1819,8 +1819,13 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
+            attn_layer_config = backend.attn_layer_config
+            config = attn_layer_config.m3_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
             for qlen in sorted(set(query_lens)):
                 if not runner.is_supported(
                     q_dtype=dtype,
@@ -2731,7 +2736,7 @@ class DecodeTarget:
         """
         core = self.core
         backend = core.attn[i]
-        config = backend.m3_config
+        config = backend.attn_layer_config.m3_config
         num_tokens = int(q.shape[0])
         rows = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)
@@ -2850,7 +2855,7 @@ class DecodeTarget:
                 path, f"more than {FUSED_SCORE_SELECT_MAX_REQUESTS} requests: scorer + selector"
             )
             return None
-        config = core.attn[i].m3_config
+        config = core.attn[i].attn_layer_config.m3_config
         idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
         idx_k_pages = step["msa_idx_k_cache"](i).squeeze(1)
         max_tiles = int(step["msa_worst_case_max_k_tiles"])

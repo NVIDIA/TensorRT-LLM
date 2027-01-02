@@ -1715,7 +1715,7 @@ class _FakeAttention(nn.Module):
     def __init__(self, has_fp8_kv_cache: bool):
         super().__init__()
         self.has_fp8_kv_cache = has_fp8_kv_cache
-        self.rotary_cos_sin = torch.zeros(8, dtype=torch.float32)
+        self.attn_layer_config = SimpleNamespace(rotary_cos_sin=torch.zeros(8, dtype=torch.float32))
 
     def support_fused_rope(self) -> bool:
         return True

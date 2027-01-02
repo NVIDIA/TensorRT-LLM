@@ -26,7 +26,7 @@ from .phased import FmhaParams
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 
 
 @fmha_lib("trtllm_gen")
@@ -37,7 +37,7 @@ class TrtllmGenFmha(NativeFmha):
     op_is_supported = staticmethod(thop.trtllm_gen_is_supported)
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return is_sm_100f() and super()._is_available(attn)
 
     @torch.compiler.disable

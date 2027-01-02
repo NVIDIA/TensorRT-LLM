@@ -91,17 +91,18 @@ def run_flashinfer_sparse_mla(
     if swa_indices is None:
         raise RuntimeError("FlashInfer DSv4 FMHA requires sparse attention indices.")
 
+    compress_ratio = attn.compress_ratio
     window = attn.sparse_attention_config.window_size
     swa_lens = (positions + 1).clamp(max=window).to(torch.int32)
 
-    if attn.compress_ratio > 1:
+    if compress_ratio > 1:
         if extra_indices is None:
             raise RuntimeError("Compressed DeepSeek-V4 layers require extra sparse indices.")
         extra_lens = (
-            metadata.sparse_mla_topk_lens[attn.compress_ratio][start_idx:end_idx] - window
+            metadata.sparse_mla_topk_lens[compress_ratio][start_idx:end_idx] - window
         ).clamp(min=0)
         extra_pool = footer_scale_kv.get_pool_2d(
-            metadata, DeepseekV4AttentionType.COMPRESS, attn.compress_ratio
+            metadata, DeepseekV4AttentionType.COMPRESS, compress_ratio
         )
         num_splits = (window + SPARSE_MLA_SPLIT_KV_TILE - 1) // SPARSE_MLA_SPLIT_KV_TILE + (
             extra_indices.shape[1] + SPARSE_MLA_SPLIT_KV_TILE - 1

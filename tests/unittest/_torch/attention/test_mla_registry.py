@@ -239,7 +239,7 @@ def _make_dsv4_epilogue_layer() -> SimpleNamespace:
         num_heads=128,
         num_heads_tp=128,
         mqa=SimpleNamespace(
-            sparse_params=object(),
+            attn_layer_config=SimpleNamespace(sparse_params=object()),
             has_fp8_kv_cache=True,
         ),
         o_a_proj=SimpleNamespace(dtype=torch.float8_e4m3fn),

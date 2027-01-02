@@ -59,6 +59,7 @@ from ...interface import AttentionBackend, AttentionTensorLayout
 from ...trtllm import TrtllmAttention
 from ...vanilla import VanillaAttention
 from . import predictor as sol_predictor
+from .layer_config import SOLLayerConfig
 from .params import SolParams
 from .predictor import BLOCK_SIZE
 
@@ -333,18 +334,21 @@ class SOLTrtllmAttention(TrtllmAttention):
     def __init__(self, *, sparse_params: SolParams | None = None, **kwargs) -> None:
         if not isinstance(sparse_params, SolParams):
             raise TypeError("SOLTrtllmAttention requires SolParams")
-        self.sol_params = sparse_params
-        super().__init__(sparse_params=None, **kwargs)
+        super().__init__(
+            sparse_params=None,
+            extensions=(SOLLayerConfig(sol_params=sparse_params), *kwargs.pop("extensions", ())),
+            **kwargs,
+        )
 
     @property
     def timestep_cutoff(self) -> Optional[float]:
         """SOL keeps its parameters outside the core ``sparse_params`` slot."""
 
-        return self.sol_params.disabled_until_timestep
+        return self.attn_layer_config.sol_params.disabled_until_timestep
 
     @property
     def dense_layers(self) -> frozenset[int]:
-        return self.sol_params.dense_layers
+        return self.attn_layer_config.sol_params.dense_layers
 
     def block_sparse_attn_predict(
         self,
@@ -396,9 +400,9 @@ class SOLTrtllmAttention(TrtllmAttention):
             q,
             k,
             v,
-            tau=self.sol_params.tau,
-            sm_scale=get_bmm1_scale(self),
-            thresh_type=self.sol_params.thresh_type,
+            tau=self.attn_layer_config.sol_params.tau,
+            sm_scale=get_bmm1_scale(self.attn_layer_config),
+            thresh_type=self.attn_layer_config.sol_params.thresh_type,
         )
         return BlockSparseForwardInputs(
             q_block_size=BLOCK_SIZE,

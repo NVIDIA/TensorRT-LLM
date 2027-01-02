@@ -74,7 +74,7 @@ def fwd_has_no_mrope(fwd) -> bool:
 
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 
 
 class M3DrafterFullCtxFmha(DrafterFullCtxBase):
@@ -88,7 +88,7 @@ class M3DrafterFullCtxFmha(DrafterFullCtxBase):
 
     def __init__(
         self,
-        attn: "TrtllmAttention",
+        attn: "AttentionLayerConfig",
         recipes: Mapping[Tuple[int, int], Mapping],
         max_kv_len: int,
         own_reducer: bool,

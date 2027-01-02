@@ -118,7 +118,7 @@ class M3MsaAttention(OpWrapper):
         heads, dim = backend.num_heads, backend.head_dim
         assert backend.num_kv_heads == 1, "mirrors the one-KV-head-per-rank layout only"
         page = int(manager.tokens_per_block)
-        sm_scale = dim**-0.5 / float(backend.q_scaling)
+        sm_scale = dim**-0.5 / float(backend.attn_layer_config.q_scaling)
         num_seqs = int(metadata.num_seqs)
         qlens = [int(n) for n in metadata.seq_lens[:num_seqs].tolist()]
         cached = [int(c) for c in metadata.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]]
@@ -137,7 +137,7 @@ class M3MsaAttention(OpWrapper):
             q_rows = q_rows.to(torch.float8_e4m3fn)
         q64 = q_rows.to(torch.float64)
         if sparse:
-            config = backend.m3_config
+            config = backend.attn_layer_config.m3_config
             idx_cache = metadata.msa_idx_k_cache(layer)
             idx64 = idx_q.reshape(total, config.num_index_heads, config.sparse_index_dim).to(
                 torch.float64

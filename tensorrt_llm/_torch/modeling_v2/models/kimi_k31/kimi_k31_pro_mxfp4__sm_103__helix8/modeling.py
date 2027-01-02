@@ -1710,6 +1710,9 @@ class K31MLA(nn.Module):
         assert metadata.kv_cache_manager is not None
         # The kernel reads the RoPE cos/sin table up to the longest sequence.
         mqa.ensure_rope_table_size(metadata.max_seq_len)
+        attn_layer_config = (
+            mqa.attn_layer_config if getattr(mqa, "attn_layer_config", None) is not None else mqa
+        )
         helix_tensor_params = [metadata.helix_position_offsets, metadata.helix_is_inactive_rank]
         if metadata._helix_spec_tokens_valid:
             helix_tensor_params.append(metadata.helix_local_slots)
@@ -1726,7 +1729,7 @@ class K31MLA(nn.Module):
                 fused_q,
                 q_pe,
                 latent_cache,
-                mqa.rotary_cos_sin,
+                attn_layer_config.rotary_cos_sin,
                 cu_q_seqlens,
                 cu_kv_seqlens,
                 fmha_scheduler_counter,
@@ -1743,11 +1746,11 @@ class K31MLA(nn.Module):
                 None,
                 None,
                 # The engine backend's KV-cache scale (Helix); the family attention has none.
-                getattr(mqa, "_nvfp4_mla_kv_scale_orig_quant", None),
+                getattr(attn_layer_config, "_nvfp4_mla_kv_scale_orig_quant", None),
                 None,
                 metadata.block_ids_per_seq,
                 helix_tensor_params,
-                mqa.predicted_tokens_per_seq,
+                attn_layer_config.predicted_tokens_per_seq,
                 mqa.get_local_layer_idx(metadata),
                 mqa.num_heads,
                 mqa.num_kv_heads,
@@ -1756,14 +1759,14 @@ class K31MLA(nn.Module):
                 kv_cache_manager.tokens_per_block,
                 metadata.max_seq_len,
                 metadata.beam_width,
-                mqa.quant_mode,
-                mqa.q_scaling,
-                mqa.q_lora_rank,
-                mqa.kv_lora_rank,
-                mqa.qk_nope_head_dim,
-                mqa.qk_rope_head_dim,
-                mqa.v_head_dim,
-                mqa.rope_append,
+                attn_layer_config.quant_mode,
+                attn_layer_config.q_scaling,
+                attn_layer_config.q_lora_rank,
+                attn_layer_config.kv_lora_rank,
+                attn_layer_config.qk_nope_head_dim,
+                attn_layer_config.qk_rope_head_dim,
+                attn_layer_config.v_head_dim,
+                attn_layer_config.rope_append,
             )
 
     def _attn_forward_gen(

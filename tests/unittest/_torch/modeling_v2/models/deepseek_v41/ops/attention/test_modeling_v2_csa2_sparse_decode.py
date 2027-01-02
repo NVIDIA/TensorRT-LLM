@@ -604,7 +604,7 @@ def test_staged_context_keeps_the_native_backend_under_a_provider_override(monke
     _, args = _staged_case(csa2_staged_context.CELLS[0].spec)
     assert _rel(csa2_staged_context(*args), csa2_staged_context.reference(*args)) < 6e-2
     (attn,) = staged._BACKENDS.values()
-    assert attn.compute_backend == "trtllm" and attn.native_fp8
+    assert attn.attn_layer_config.compute_backend == "trtllm" and attn.native_fp8
 
 
 @STAGED

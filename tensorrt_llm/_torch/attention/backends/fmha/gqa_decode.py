@@ -73,10 +73,8 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 # Segments of a segmented call.
 _SEGMENTS = 16
@@ -194,7 +192,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
     # Largest decode batch that takes the minimum (the largest CUDA-graph decode batch).
     _min_kv_split_batch: int = 0
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         # Read once so the hot path is not sensitive to later environment changes.
         self._enable_pdl = get_env_enable_pdl()
@@ -222,7 +220,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
         return splits if splits * num_kv_heads <= num_heads and rows <= _MAX_GEN_TILE_ROWS else 0
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return (
             attn.gqa_decode is not None
             and not attn.is_mla_enable
@@ -234,7 +232,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
         )
 
     @staticmethod
-    def _has_fp8_kv_cache(attn: "TrtllmAttention") -> bool:
+    def _has_fp8_kv_cache(attn: "AttentionLayerConfig") -> bool:
         quant_mode = QuantMode(attn.quant_mode)
         return quant_mode.has_fp8_kv_cache() and not quant_mode.has_fp4_kv_cache()
 
@@ -369,7 +367,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
                 attn.rotary_inv_freq,  # rotary_inv_freq
                 attn.rotary_cos_sin,  # rotary_cos_sin
                 fwd.mrope_position_deltas,  # mrope_position_deltas
-                attn.local_layer_idx,  # layer_idx
+                params.local_layer_idx,  # layer_idx
                 params.seq_offset,  # seq_offset
                 attn.num_heads,  # num_heads
                 attn.num_kv_heads,  # num_kv_heads
@@ -472,7 +470,7 @@ class GqaDecodeFmha(TrtllmGenFmha):
         fwd = params.fwd
         cyclic_window = params.cyclic_attention_window_size
         return (
-            plan.layer_idx == params.attn.local_layer_idx
+            plan.layer_idx == params.local_layer_idx
             and plan.num_tokens == params.num_tokens
             and plan.num_requests == params.batch_size
             and plan.q_len == params.input_seq_length
@@ -723,7 +721,7 @@ class _GqaKvReplicaFmha(GqaDecodeFmha):
     HAS_DEDICATED_KERNEL = True
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return (
             super()._is_available(attn)
             and attn.gqa_decode.kv_replicas > 1
@@ -731,7 +729,7 @@ class _GqaKvReplicaFmha(GqaDecodeFmha):
             and cls._has_fp8_kv_cache(attn)
         )
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         setup = attn.gqa_decode
         self._kv_replicas = setup.kv_replicas
@@ -847,12 +845,12 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
     # Per (token count, q_len): whether the RoPE kernel's q all-gather grid stays resident (decided once per shape).
     _rope_gather_resident: Optional[Dict[Tuple[int, int], bool]] = None
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         self._rope_gather_resident = {}
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return (
             IS_CUTLASS_DSL_AVAILABLE
             and attn.head_dim == gqa_kv_replica_fused.HEAD_DIM
@@ -902,7 +900,7 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
                 plan.rope_gather = self._rope_gather(self.attn, num_tokens)
         return plan
 
-    def _rope_gather(self, attn: "TrtllmAttention", num_tokens: int) -> Optional[tuple]:
+    def _rope_gather(self, attn: "AttentionLayerConfig", num_tokens: int) -> Optional[tuple]:
         """Arguments of a q all-gather inside the prologue's RoPE kernel, or None.
 
         Every member decides from the same shapes, so the members' exchange calls stay identical. The conditions
@@ -1102,7 +1100,7 @@ class GqaSplitKvFmha(GqaDecodeFmha):
     HAS_DEDICATED_KERNEL = True
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return (
             IS_CUTLASS_DSL_AVAILABLE
             and attn.num_kv_heads == 1
@@ -1223,7 +1221,7 @@ class GqaSplitKvFmha(GqaDecodeFmha):
             and not params.is_cross
             and params.seq_offset == 0
             and params.spec_decoding_generation_lengths is None
-            and plan.layer_idx == attn.local_layer_idx
+            and plan.layer_idx == params.local_layer_idx
             and plan.num_tokens == params.num_tokens
             and plan.num_requests == params.num_requests
             and plan.q_len == params.input_seq_length
@@ -1292,7 +1290,7 @@ class GqaSegmentedFmha(GqaDecodeFmha):
     USES_SEGMENT_ATTENTION = True
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         return cls._has_fp8_kv_cache(attn) and super()._is_available(attn)
 
     def _is_supported(

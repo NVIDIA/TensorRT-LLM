@@ -76,11 +76,9 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
     from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
         BatchSparseMLADecodePagedTSWrapper,
-    )
-    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.backend import (
-        DeepseekV4TrtllmAttention,
     )
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.cache_manager import (
         DeepseekV4CacheManager,
@@ -88,10 +86,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.metadata import (
         DeepseekV4TrtllmAttentionMetadata,
     )
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.attention.mla import MLA
 
 
@@ -199,11 +194,6 @@ class _SparsePlan:
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
 
-    if TYPE_CHECKING:
-
-        @property
-        def attn(self) -> DeepseekV4TrtllmAttention: ...
-
     # The native kernel reads one KV head of 512 channels per selected token.
     MAX_HEADS = 128
     # Plans live in ``TrtllmAttentionMetadata.fmha_plan_caches`` under this key,
@@ -217,7 +207,7 @@ class PrimsTSSparseMlaFmha(Fmha):
     PLAN_CACHE_KEY = "prims_ts_sparse_mla"
     WORKSPACE_CACHE_KEY = "prims_ts_sparse_mla.workspace"
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         # FP8 dequantization scales are fixed per layer; the wrapper takes host
         # scalars, so read them once during eager warmup, never under capture.
@@ -234,7 +224,7 @@ class PrimsTSSparseMlaFmha(Fmha):
 
     # ------------------------------------------------------------------ availability
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if not attn.is_mla_enable:
             return False
         if getattr(getattr(attn, "sparse_params", None), "algorithm", None) != "deepseek_v4":
@@ -252,7 +242,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         return True
 
     @classmethod
-    def _unavailable_reason(cls, attn: "TrtllmAttention") -> Optional[str]:
+    def _unavailable_reason(cls, attn: "AttentionLayerConfig") -> Optional[str]:
         sm = get_sm_version()
         if sm == 103:
             # The kernels' architecture guard admits SM103, but they are only
@@ -446,7 +436,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         )
 
     def warmup_profile(
-        self, layer: "MLA", metadata: "DeepseekV4TrtllmAttentionMetadata"
+        self, layer: "MLA", metadata: "DeepseekV4TrtllmAttentionMetadata", *, has_sinks: bool
     ) -> Optional[_PlanProfile]:
         """Return the generation profile for a local MLA layer eligible for PrimTS."""
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.module import (
@@ -465,7 +455,7 @@ class PrimsTSSparseMlaFmha(Fmha):
             metadata,
             metadata.token_positions_cuda.device,
             is_fp8,
-            getattr(self.attn, "attn_sink", None) is not None,
+            has_sinks,
             layer.n_local_groups if fused else None,
         )
 
@@ -566,7 +556,7 @@ class PrimsTSSparseMlaFmha(Fmha):
         return prepared
 
     @staticmethod
-    def _softmax_scale(attn: "TrtllmAttention") -> float:
+    def _softmax_scale(attn: "AttentionLayerConfig") -> float:
         """TRT-LLM's MLA softmax scale, ``1 / (q_scaling * sqrt(qk_nope + qk_rope))``.
 
         The scale follows the un-absorbed QK head width (attentionOp.cpp and the
@@ -583,6 +573,7 @@ class PrimsTSSparseMlaFmha(Fmha):
                 raise RuntimeError(
                     "PrimTS sparse MLA FP8 scales must be cached before CUDA graph capture."
                 )
+            assert self.attn.kv_scale_quant_orig is not None
             scale = float(self.attn.kv_scale_quant_orig.view(-1)[0].item())
             if not (math.isfinite(scale) and scale > 0):
                 raise RuntimeError("PrimTS sparse MLA FP8 scales must be finite and positive.")
@@ -974,7 +965,9 @@ def warmup_prims_ts_sparse_mla(
             continue
         for library in manager.fmha_libs:
             if isinstance(library, PrimsTSSparseMlaFmha):
-                profile = library.warmup_profile(layer, metadata)
+                profile = library.warmup_profile(
+                    layer, metadata, has_sinks=getattr(layer.mqa, "attn_sink", None) is not None
+                )
                 if profile is not None:
                     profiles.append(profile)
     _warmup_profiles(profiles, metadata)

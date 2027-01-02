@@ -22,10 +22,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArg
 from .phased import FmhaParams, PhasedFmha
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 def generation_rows_uniform(
@@ -64,7 +62,7 @@ def generation_rows_uniform(
 class CombinedFmha(PhasedFmha):
     """Combine context and generation implementations for mixed batches."""
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         self._context_impl: Optional[PhasedFmha] = None
         self._generation_impl: Optional[PhasedFmha] = None

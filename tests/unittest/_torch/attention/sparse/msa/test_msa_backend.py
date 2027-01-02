@@ -18,10 +18,12 @@ from unittest.mock import Mock, create_autospec, patch
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3KVCacheManagerV2,
     MiniMaxM3MsaSparseAttention,
 )
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.common import MiniMaxM3SparseParams
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_scatter import (
     fused_write_layer_caches,
     fused_write_layer_caches_nvfp4,
@@ -35,6 +37,9 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cach
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.triton_sparse_decode import (
     minimax_m3_sparse_attn_decode,
+)
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.layer_config import (
+    MiniMaxM3MsaLayerConfig,
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
     MiniMaxM3MsaSparseAttentionMetadata,
@@ -969,9 +974,14 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
         topk=16,
     )
     attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.m3_config = config
-    attention.layer_idx = 3
-    attention.indexer_kv_dtype = "fp8"
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=3,
+        num_heads=config.num_q_heads,
+        num_kv_heads=config.num_kv_heads,
+        head_dim=config.head_dim,
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="fp8"),
+        extensions=(MiniMaxM3MsaLayerConfig(m3_config=config),),
+    )
     captured = {}
 
     class FakeIndexer:
@@ -1040,7 +1050,7 @@ def test_msa_indexer_enforces_real_fp8_and_bf16_handoff_states() -> None:
     assert "write" not in captured
 
     # The default BF16 path keeps both live tensors and populates its cache.
-    attention.indexer_kv_dtype = "bf16"
+    attention.attn_layer_config.sparse_params = MiniMaxM3SparseParams(indexer_kv_dtype="bf16")
     bf16_metadata = FakeMetadata(torch.bfloat16)
     with pytest.raises(ValueError, match=r"does not match indexer_kv_dtype"):
         attention.run_indexer(idx_q, idx_k, fp8_metadata)
@@ -1153,13 +1163,15 @@ def test_run_indexer_hands_the_indexer_this_steps_generation_span(
 
     attention = SimpleNamespace(
         layer_idx=0,
-        m3_config=SimpleNamespace(
-            sparse_index_dim=sparse_index_dim,
-            num_index_heads=num_index_heads,
-            num_kv_heads=1,
+        attn_layer_config=SimpleNamespace(
+            m3_config=SimpleNamespace(
+                sparse_index_dim=sparse_index_dim,
+                num_index_heads=num_index_heads,
+                num_kv_heads=1,
+            ),
         ),
         indexer=FakeIndexer(),
-        indexer_kv_dtype="bf16",
+        sparse_params=MiniMaxM3SparseParams(indexer_kv_dtype="bf16"),
     )
     metadata = FakeMetadata()
 
@@ -1648,8 +1660,7 @@ def _phase_libraries():
     from tensorrt_llm._torch.attention.backends.fmha.msa_decode import MsaDecodeFmha
     from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import MsaPrefillFmha
 
-    attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.layer_idx = 3
+    attention = AttentionLayerConfig(layer_idx=3, num_heads=1, num_kv_heads=1, head_dim=128)
     attn_ref = weakref.ref(attention)
     libraries = []
     for cls in (MsaDecodeFmha, MsaPrefillFmha):
@@ -1772,11 +1783,6 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     )
 
     attention, libraries = _phase_libraries()
-    # CombinedFmha's PhasedFmha.__init__ reads the layer's head geometry.
-    attention.is_mla_enable = False
-    attention.kv_lora_rank = None
-    attention.v_head_dim = None
-    attention.head_dim = 128
     with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=[]):
         manager = FmhaManager(attention)
     manager.fmha_libs = libraries
@@ -1864,10 +1870,9 @@ def _mixed_batch_sparse_gqa_case(*, page_size, head_dim, num_kv_heads, group, to
     head_major = table.permute(1, 0, 2).contiguous().cuda()
 
     attention = MiniMaxM3MsaSparseAttention.__new__(MiniMaxM3MsaSparseAttention)
-    attention.layer_idx = 0
-    attention.head_dim = head_dim
-    attention.num_heads = num_heads
-    attention.q_scaling = 1.0
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim
+    )
 
     fields = dict(
         kv_cache_manager=SimpleNamespace(
@@ -1926,7 +1931,7 @@ def test_mixed_batch_generation_span_matches_the_whole_batch_msa_path():
     def run_gqa(output, *, token_first, token_last, row_first, num_rows):
         """One fmha_sm100 call, as MsaPrefillFmha.run_context makes it."""
         run_msa_prefill_gqa(
-            attention,
+            attention.attn_layer_config,
             q[token_first:token_last],
             metadata,
             output[token_first:token_last],
@@ -2394,7 +2399,7 @@ def test_msa_attention_core_owns_the_cache_write(
 
     class FakeBackend:
         layer_idx = 7
-        indexer_kv_dtype = indexer_dtype
+        sparse_params = MiniMaxM3SparseParams(indexer_kv_dtype=indexer_dtype)
 
         def write_layer_caches(self, k, v, idx_k, metadata, *, kv_scale_orig_quant=None):
             events.append(("write", k, v, idx_k, metadata, kv_scale_orig_quant))

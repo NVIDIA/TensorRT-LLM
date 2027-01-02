@@ -23,6 +23,7 @@ from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     kv_regime_variant,
     packed_split_variant,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, Buffers, get_memory_buffers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner,
@@ -775,9 +776,9 @@ def test_encoder_graph_zero_fill_attention_output(
     assert graph_metadata.zero_fill_attention_output is expect_zero_fill
 
     attn = TrtllmAttention.__new__(TrtllmAttention)
-    attn.is_mla_enable = False
-    attn.num_heads = 2
-    attn.head_dim = 4
+    attn.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=2, num_kv_heads=2, head_dim=4
+    )
     q = torch.ones((4, 8), dtype=torch.float32)
 
     with (

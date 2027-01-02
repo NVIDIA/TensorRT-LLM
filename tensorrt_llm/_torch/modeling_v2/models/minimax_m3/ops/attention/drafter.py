@@ -341,7 +341,7 @@ def install(
             libs.insert(
                 0,
                 fmha_class(
-                    backend,
+                    backend.attn_layer_config,
                     recipes,
                     max_kv_len,
                     own_reducer,

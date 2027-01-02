@@ -37,10 +37,8 @@ from .msa_utils import check_decode_span_shape
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 # The pool mapping of the one-pool view below: local layer 0 is layer 0 of pool 0.
 _POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
@@ -106,32 +104,22 @@ def _dense_attention(
     head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", "TrtllmGenFmha"]:
-    """The native attention layer of a dense decode call's geometry, and its trtllm-gen library.
-
-    It describes the call alone rather than reusing the M3 layer's own
-    attention, whose sparse configuration and KV quantization are those of the
-    model's sparse layers, not of this layer's pool. Built once per geometry: a
-    layer allocates its constant buffers on construction.
-    """
-    # Function-local: the attention backends reach this package through the
-    # minimax_m3 package init, which a module-scope import here would cycle with.
+) -> Tuple["AttentionLayerConfig", "TrtllmGenFmha"]:
+    """Cache the dense pool configuration and its library for each device and geometry."""
     from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-    from tensorrt_llm.models.modeling_utils import QuantConfig
-    from tensorrt_llm.quantization.mode import QuantAlgo
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm.quantization.mode import QuantMode
 
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8.value) if fp8_kv else None
-    with torch.cuda.device(device_index):
-        attn = TrtllmAttention(
-            layer_idx=0,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            num_kv_heads=num_kv_heads,
-            quant_config=quant_config,
-            q_scaling=q_scaling,
-        )
-    attn.local_layer_idx = 0
+    del device_index
+    attn = AttentionLayerConfig(
+        layer_idx=0,
+        local_layer_idx=0,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        num_kv_heads=num_kv_heads,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
+        q_scaling=q_scaling,
+    )
     return attn, TrtllmGenFmha(attn)
 
 

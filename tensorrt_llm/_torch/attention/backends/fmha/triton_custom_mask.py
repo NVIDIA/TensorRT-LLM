@@ -40,10 +40,8 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 @fmha_lib("triton_custom_mask")
@@ -52,12 +50,12 @@ class TritonCustomMaskFmha(PhasedFmha):
 
     SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         self._multi_processor_count: Optional[int] = None
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         required_ops = (
             "get_trtllm_gen_context_workspace_layout",
             "trtllm_gen_context_preprocess",
@@ -228,7 +226,7 @@ class TritonCustomMaskFmha(PhasedFmha):
             attn.rotary_inv_freq,
             attn.rotary_cos_sin,
             fwd.mrope_rotary_cos_sin,
-            attn.local_layer_idx,
+            params.local_layer_idx,
             attn.num_heads,
             attn.num_kv_heads,
             attn.head_dim,

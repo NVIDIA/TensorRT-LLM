@@ -26,7 +26,7 @@ from .phased import FmhaParams
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 
 
 @fmha_lib("xqa")
@@ -36,7 +36,7 @@ class XqaFmha(NativeFmha):
     op_is_supported = staticmethod(thop.xqa_is_supported)
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if is_sm_100f():
             return False
         return super()._is_available(attn)

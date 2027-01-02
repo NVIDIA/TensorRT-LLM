@@ -78,7 +78,7 @@ def test_h3_sage_key_smoothing():
     expected = reference.forward(q, k, v, **inputs)
     actual = candidate.forward(q, k, v, **inputs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    reference.quant_attention_config = cfg.model_copy(update={"smooth_k": False})
+    reference.attn_layer_config.quant_attention_config = cfg.model_copy(update={"smooth_k": False})
     assert not torch.equal(expected, reference.forward(q, k, v, **inputs))
 
 

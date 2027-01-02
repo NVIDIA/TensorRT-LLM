@@ -2683,7 +2683,9 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
                 )
             if i not in self.sparse_layers:
                 # The KV split trtllm-gen dense decode runs at, per request count.
-                backend.dense_decode_max_seq_len_by_batch = DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                backend.attn_layer_config.dense_decode_max_seq_len_by_batch = (
+                    DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                )
             self.attn.append(backend)
 
         # Built once the weights are real (``post_load_weights``): the KV (Q, K, V) scales, the MoE scalars, the
@@ -2715,7 +2717,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 
@@ -3144,8 +3146,13 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         geoms = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
+            attn_layer_config = backend.attn_layer_config
+            config = attn_layer_config.m3_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
             geom = (dtype, int(config.num_index_heads), int(config.sparse_index_dim))
             if geom not in geoms:
                 geoms.append(geom)
@@ -3213,8 +3220,13 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         names = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
-            heads = int(backend.m3_config.num_index_heads)
+            attn_layer_config = backend.attn_layer_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
+            heads = int(attn_layer_config.m3_config.num_index_heads)
             for qlen in range(1, 130):
                 pack = fmha_api._compute_pack_factor(qlen, heads, 1)
                 packed = qlen * pack
@@ -4404,7 +4416,7 @@ class DecodeTarget:
         """The per-index-head block maxima of a non-identity decode step: this target's CuTe DSL scorer at the request
         counts ``INDEX_SCORE`` covers (each count's CTAs per request and early issue, ``index_score_schedule``), the
         in-tree CuTe DSL scorer beyond them."""
-        config = self.core.attn[i].m3_config
+        config = self.core.attn[i].attn_layer_config.m3_config
         rows = int(step["num_seqs"])
         block_table = step["msa_block_table"][:rows]
         seq_lens = step["msa_seq_lens_cuda"][:rows]
@@ -4461,7 +4473,7 @@ class DecodeTarget:
         """The top-16 table of a non-identity decode step from the block maxima reduced to the KV head: the long-row
         select (the 384-thread kernel, ``SELECT_LONG_DSL``, when compiled) on rows of ``LONG_SELECT_MIN_BLOCKS..
         LONG_SELECT_MAX_BLOCKS`` blocks, else the built-in selector (``m3_select_blocks``)."""
-        config = self.core.attn[i].m3_config
+        config = self.core.attn[i].attn_layer_config.m3_config
         n_valid_blocks = step["msa_n_valid_blocks"][:num_tokens]
         group = config.num_index_heads // config.num_kv_heads
         max_score_kv = (

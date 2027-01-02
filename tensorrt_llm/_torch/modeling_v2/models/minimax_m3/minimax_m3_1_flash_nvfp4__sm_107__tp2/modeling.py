@@ -192,6 +192,7 @@ from ..m31_engine_features import (
     arm_at_load,
 )
 from ..msa import engine as _msa_engine
+from ..msa.msa_backend import MiniMaxM31MsaSparseAttention
 from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import gumbel_draft as _gumbel
@@ -465,15 +466,16 @@ TP2WIDE_COMBINE_MXFP8 = not m31_disabled("TP2WIDE_COMBINE_MXFP8")
 
 
 def _prefill_attention_opt_ins(backends) -> None:
-    """Set the MSA prefill opt-ins (TP2WIDE_SPARSE_OUT, TP2WIDE_SCHED_LPT, TP2WIDE_COMBINE_MXFP8) on every layer's
-    attention backend."""
+    """Set prefill output and scheduling options only for the M3.1 family MSA backend."""
     for backend in backends:
+        if not isinstance(backend, MiniMaxM31MsaSparseAttention):
+            continue
         if TP2WIDE_SPARSE_OUT:
-            backend.msa_sparse_out_in_place = True
+            backend.attn_layer_config.msa_sparse_out_in_place = True
             if TP2WIDE_COMBINE_MXFP8 and CTXNORMQ:
-                backend.msa_sparse_out_mxfp8_sink = _combine_mxfp8_sink
+                backend.attn_layer_config.msa_sparse_out_mxfp8_sink = _combine_mxfp8_sink
         if TP2WIDE_SCHED_LPT:
-            backend.msa_k2q_schedule_order = "lpt"
+            backend.attn_layer_config.msa_k2q_schedule_order = "lpt"
 
 
 # DSFOLD: under the standalone DSpark worker, the engine's previous-batch input gathers (input ids, draft tokens,
@@ -4485,7 +4487,9 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
                 )
             if i not in self.sparse_layers:
                 # The KV split trtllm-gen dense decode runs at, per request count.
-                backend.dense_decode_max_seq_len_by_batch = DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                backend.attn_layer_config.dense_decode_max_seq_len_by_batch = (
+                    DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                )
             self.attn.append(backend)
         _prefill_attention_opt_ins(self.attn)
 
@@ -4524,7 +4528,7 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 
@@ -4866,7 +4870,10 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         times["scorer_intree_keys"] = self._prebuild_index_scorer_intree(
             self.decode_query_lens(), self.w["embed"].device
         )
-        if self.sparse_layers and self.attn[min(self.sparse_layers)].indexer_kv_dtype == "nvfp4":
+        if (
+            self.sparse_layers
+            and self.attn[min(self.sparse_layers)].sparse_params.indexer_kv_dtype == "nvfp4"
+        ):
             # NVFP4 index-K: the Q8KV4 decode reader at every decode query length (DecodeTarget scores through it).
             reader = Nvfp4IndexDecodeScorer(self.index_heads)
             if not reader.available():
@@ -5211,10 +5218,10 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
+            config = backend.attn_layer_config.m3_config
             dtype = (
                 torch.float8_e4m3fn
-                if backend.indexer_kv_dtype in ("fp8", "nvfp4")
+                if backend.sparse_params.indexer_kv_dtype in ("fp8", "nvfp4")
                 else torch.bfloat16
             )
             for qlen in sorted(set(query_lens)):
@@ -5258,10 +5265,10 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
             backend = self.attn[i]
             dtype = (
                 torch.float8_e4m3fn
-                if backend.indexer_kv_dtype in ("fp8", "nvfp4")
+                if backend.sparse_params.indexer_kv_dtype in ("fp8", "nvfp4")
                 else torch.bfloat16
             )
-            heads = int(backend.m3_config.num_index_heads)
+            heads = int(backend.attn_layer_config.m3_config.num_index_heads)
             for qlen in range(1, 130):
                 pack = fmha_api._compute_pack_factor(qlen, heads, 1)
                 packed = qlen * pack
@@ -5315,10 +5322,10 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
+            config = backend.attn_layer_config.m3_config
             dtype = (
                 torch.float8_e4m3fn
-                if backend.indexer_kv_dtype in ("fp8", "nvfp4")
+                if backend.sparse_params.indexer_kv_dtype in ("fp8", "nvfp4")
                 else torch.bfloat16
             )
             for qlen in sorted(set(query_lens)):
@@ -5372,10 +5379,10 @@ class MiniMaxM3Tp2ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
+            config = backend.attn_layer_config.m3_config
             dtype = (
                 torch.float8_e4m3fn
-                if backend.indexer_kv_dtype in ("fp8", "nvfp4")
+                if backend.sparse_params.indexer_kv_dtype in ("fp8", "nvfp4")
                 else torch.bfloat16
             )
             for qlen in sorted(set(query_lens)):
@@ -7201,7 +7208,7 @@ class DecodeTarget:
         """
         core = self.core
         backend = core.attn[i]
-        config = backend.m3_config
+        config = backend.attn_layer_config.m3_config
         num_tokens = int(q.shape[0])
         rows = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)

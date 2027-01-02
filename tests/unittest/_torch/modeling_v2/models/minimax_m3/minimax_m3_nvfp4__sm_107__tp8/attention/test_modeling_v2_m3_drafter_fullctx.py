@@ -217,15 +217,13 @@ def test_the_drafter_pass_at_tile_edges(qlen, nreq) -> None:
 
 def _drafter_model(scale: float):
     """A drafter whose one attention module holds a TrtllmAttention backend as ``attn`` (the backend is no module)."""
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
     backend = TrtllmAttention.__new__(TrtllmAttention)
     backend.kv_cache_scaling_factor = torch.full((1,), scale, device="cuda")
-    backend.is_mla_enable, backend.kv_lora_rank, backend.v_head_dim, backend.head_dim = (
-        False,
-        None,
-        None,
-        D,
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=H, num_kv_heads=KVH, head_dim=D
     )
     backend._fmha_manager = SimpleNamespace(fmha_libs=[])
     model = torch.nn.Module()

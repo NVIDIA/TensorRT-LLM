@@ -947,7 +947,7 @@ class MLA(nn.Module):
                     "fp8_ds_mla cache packing."
                 )
             mqa: TrtllmAttention = self.mqa
-            if not mqa.rope_params.duplicate_data:
+            if not mqa.attn_layer_config.rope_params.duplicate_data:
                 raise ValueError("FP4 MLA requires RopeParams.duplicate_data=True.")
         self.k_b_proj_trans = nn.Parameter(
             torch.empty(
@@ -2193,7 +2193,8 @@ class MLA(nn.Module):
             # The CuTe epilogue applies no scale, so both writers of the FP8 Q
             # buffer must agree on unit scale (the PyTorch backend never sets
             # another value; checked once here, at construction time).
-            scale = getattr(self.mqa, "kv_scale_orig_quant", None)
+            attn_layer_config = getattr(self.mqa, "attn_layer_config", None)
+            scale = getattr(attn_layer_config, "kv_scale_orig_quant", None)
             ok = isinstance(scale, torch.Tensor) and bool(torch.all(scale == 1.0).item())
         if ok:
             # The attention op takes Q only for num_tokens / dtype on the fused
@@ -2257,7 +2258,7 @@ class MLA(nn.Module):
         quant_scale_qkv = None
         if self._use_fused_q_fp8_context(attn_metadata, rope_applied_in_python):
             mqa: TrtllmAttention = self.mqa
-            quant_scale_qkv = mqa.kv_scale_orig_quant
+            quant_scale_qkv = mqa.attn_layer_config.kv_scale_orig_quant
             # FP8 Q written once: nope columns by the bmm epilogue, rope columns
             # by the RoPE kernel (kOutputFp8Q). The attention op still takes a
             # bf16 Q for num_tokens / dtype; nothing reads it, so pass a view.

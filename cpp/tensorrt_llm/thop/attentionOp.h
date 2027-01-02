@@ -74,8 +74,7 @@ struct AttentionRopeParams
 #include "tensorrt_llm/thop/attention_rope_params_fields.inc"
 };
 
-/// Layer state read from the Python TrtllmAttention. Members are the ones this file
-/// reads as `attn.<name>`; the generator emits exactly that set.
+/// The generator selects fields from the Python AttentionLayerConfig that C++ reads through `attn`.
 struct AttentionLayerParams
 {
 #include "tensorrt_llm/thop/attention_layer_params_fields.inc"

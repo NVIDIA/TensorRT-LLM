@@ -49,6 +49,7 @@ from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
     from tensorrt_llm._torch.attention.backends.prims_ts.variants.context import (
         BatchPrefillPagedTSWrapper,
         BatchPrefillTSWrapper,
@@ -59,10 +60,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
     )
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
@@ -249,7 +247,7 @@ def _mla_context_capacities(
 
 
 def get_paged_kv_storage_unsupported_reason(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     metadata: "TrtllmAttentionMetadata",
 ) -> Optional[str]:
     """Return why the TRT-LLM paged KV storage cannot feed a fixed page-table kernel."""
@@ -289,7 +287,7 @@ def get_paged_kv_storage_unsupported_reason(
 
 
 def get_paged_kv_policy_unsupported_reason(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     metadata: "TrtllmAttentionMetadata",
     *,
     allow_fp8_kv_cache: bool = False,
@@ -363,7 +361,7 @@ class PrimsTSFmha(PhasedFmha):
     SUPPORTED_DTYPES = {torch.float16, torch.bfloat16}
     MAX_DECODE_GQA_RATIO = 32
 
-    def __init__(self, attn: "TrtllmAttention") -> None:
+    def __init__(self, attn: "AttentionLayerConfig") -> None:
         super().__init__(attn)
         # Library selection is fixed when the attention instance is created.
         self._explicitly_enabled = any(
@@ -409,7 +407,7 @@ class PrimsTSFmha(PhasedFmha):
         self._decode_workspace_required_bytes = 0
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         sm = get_sm_version()
         if sm not in cls.SUPPORTED_SMS:
             logger.debug(
@@ -510,7 +508,7 @@ class PrimsTSFmha(PhasedFmha):
         q: torch.Tensor,
         k: Optional[torch.Tensor],
         v: Optional[torch.Tensor],
-        attn: "TrtllmAttention",
+        attn: "AttentionLayerConfig",
         meta: "TrtllmAttentionMetadata",
         fwd: AttentionForwardArgs,
         *,
@@ -839,7 +837,7 @@ class PrimsTSFmha(PhasedFmha):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        attn: "TrtllmAttention",
+        attn: "AttentionLayerConfig",
         meta: "TrtllmAttentionMetadata",
         fwd: AttentionForwardArgs,
     ) -> tuple[bool, str]:
@@ -1537,7 +1535,7 @@ class PrimsTSFmha(PhasedFmha):
         return "causal" if mask_type == AttentionMaskType.causal else "dense"
 
     @staticmethod
-    def _get_bmm1_scale(attn: "TrtllmAttention") -> float:
+    def _get_bmm1_scale(attn: "AttentionLayerConfig") -> float:
         return 1.0 / (math.sqrt(attn.head_dim) * attn.q_scaling)
 
     @staticmethod
@@ -1649,7 +1647,7 @@ class PrimsTSFmha(PhasedFmha):
                 dtype=torch.int32,
                 out=kv_indptr[1:],
             )
-        attn._ensure_rope_table_size(meta.max_seq_len)
+        # TrtllmAttention.forward sizes the RoPE table before FMHA dispatch.
         # The scratch layout holds FP8 Q/K/V exactly when the KV cache is FP8.
         fp8 = "q" in buffers
         q_processed, k_processed = (buffers["q"], buffers["k"]) if fp8 else (q, k)
@@ -1806,7 +1804,7 @@ class PrimsTSFmha(PhasedFmha):
             attn.rotary_inv_freq,
             attn.rotary_cos_sin,
             fwd.mrope_rotary_cos_sin,
-            attn.local_layer_idx,
+            params.local_layer_idx,
             attn.num_heads,
             attn.num_kv_heads,
             attn.head_dim,
@@ -1906,7 +1904,7 @@ class PrimsTSFmha(PhasedFmha):
             fwd.out_scale,
             attn.rotary_cos_sin,
             fwd.mrope_rotary_cos_sin,
-            attn.local_layer_idx,
+            params.local_layer_idx,
             attn.num_heads,
             attn.num_kv_heads,
             attn.head_dim,
@@ -1959,7 +1957,7 @@ class PrimsTSFmha(PhasedFmha):
             attn.rotary_inv_freq,
             attn.rotary_cos_sin,
             fwd.mrope_position_deltas,
-            attn.local_layer_idx,
+            params.local_layer_idx,
             params.seq_offset,
             attn.num_heads,
             attn.num_kv_heads,
@@ -2135,7 +2133,7 @@ class PrimsTSFmha(PhasedFmha):
             meta.host_kv_cache_pool_pointers,
             meta.host_kv_cache_pool_mapping,
             meta.kv_cache_block_offsets,
-            attn.local_layer_idx,
+            params.local_layer_idx,
             attn.num_kv_heads,
             params.tokens_per_block,
             attn.head_dim,

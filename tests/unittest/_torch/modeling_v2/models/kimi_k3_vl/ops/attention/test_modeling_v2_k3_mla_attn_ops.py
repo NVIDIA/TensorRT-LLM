@@ -69,19 +69,20 @@ def _quant_config(kind: str):
 
 
 def _install_identity_rope(backend) -> None:
+    attn_layer_config = backend.attn_layer_config
     identity_rope_table = _ops().state.identity_rope_table
-    backend.rotary_cos_sin = identity_rope_table(
-        backend.rotary_cos_sin.numel(), backend.rotary_cos_sin.device
+    attn_layer_config.rotary_cos_sin = identity_rope_table(
+        attn_layer_config.rotary_cos_sin.numel(), attn_layer_config.rotary_cos_sin.device
     )
-    rope = backend.rope_params
+    rope = attn_layer_config.rope_params
     floats_per_position = rope.dim * (2 if rope.duplicate_data else 1)
 
     def ensure_table_size(required_max_positions: int) -> None:
-        table_positions = backend.rotary_cos_sin.numel() // floats_per_position
+        table_positions = attn_layer_config.rotary_cos_sin.numel() // floats_per_position
         rope.max_positions = max(rope.max_positions, table_positions, required_max_positions)
         if required_max_positions > table_positions:
-            backend.rotary_cos_sin = identity_rope_table(
-                rope.max_positions * floats_per_position, backend.rotary_cos_sin.device
+            attn_layer_config.rotary_cos_sin = identity_rope_table(
+                rope.max_positions * floats_per_position, attn_layer_config.rotary_cos_sin.device
             )
 
     backend._ensure_rope_table_size = ensure_table_size
@@ -338,14 +339,14 @@ def test_state_matches_backend_roles(kind):
     mha, mqa = _backend_roles(kind)
     ctx, gen = _family_roles(kind)
     for name, backend, state in (("context", mha, ctx), ("generation", mqa, gen)):
+        attn_layer_config = backend.attn_layer_config
         for attr in (
             "rotary_inv_freq",
             "rotary_cos_sin",
-            "kv_cache_scaling_factor",
             "kv_scale_quant_orig",
             "kv_scale_orig_quant",
         ):
-            _assert_same(f"{name}.{attr}", getattr(backend, attr), getattr(state, attr))
+            _assert_same(f"{name}.{attr}", getattr(attn_layer_config, attr), getattr(state, attr))
         for attr in (
             "num_heads",
             "head_dim",
@@ -356,14 +357,21 @@ def test_state_matches_backend_roles(kind):
             "has_fp8_kv_cache",
             "has_fp4_kv_cache",
             "uses_fp4_mla_attention",
-            "has_fp8_context_mla",
             "skip_correction_threshold",
             "is_mla_enable",
         ):
-            assert getattr(backend, attr) == getattr(state, attr), (name, attr)
-        assert int(backend.quant_mode) == int(state.quant_mode), name
-        assert int(backend.position_embedding_type) == int(state.position_embedding_type), name
-        rope = backend.rope_params
+            assert getattr(attn_layer_config, attr) == getattr(state, attr), (name, attr)
+        _assert_same(
+            f"{name}.kv_cache_scaling_factor",
+            backend.kv_cache_scaling_factor,
+            state.kv_cache_scaling_factor,
+        )
+        assert backend.has_fp8_context_mla == state.has_fp8_context_mla, name
+        assert int(attn_layer_config.quant_mode) == int(state.quant_mode), name
+        assert int(attn_layer_config.position_embedding_type) == int(
+            state.position_embedding_type
+        ), name
+        rope = attn_layer_config.rope_params
         assert (
             rope.dim,
             rope.theta,
@@ -382,10 +390,13 @@ def test_state_matches_backend_roles(kind):
     # roles from one RopeParams, so the context role's growth raises the generation role's position
     # count as well; each family state keeps its own (the op reads positions below either count).
     for name, backend, state in (("context", mha, ctx), ("generation", mqa, gen)):
-        rope = backend.rope_params
+        attn_layer_config = backend.attn_layer_config
+        rope = attn_layer_config.rope_params
         backend._ensure_rope_table_size(3 * MAX_POS)
         state._ensure_rope_table_size(3 * MAX_POS)
-        _assert_same(f"{name}.grown rotary_cos_sin", backend.rotary_cos_sin, state.rotary_cos_sin)
+        _assert_same(
+            f"{name}.grown rotary_cos_sin", attn_layer_config.rotary_cos_sin, state.rotary_cos_sin
+        )
         assert rope.max_positions == state.rope_max_positions
 
 
@@ -568,7 +579,7 @@ class _BackendCalls:
 
     def __init__(self, mha):
         self.mha = mha
-        self.kv_scale = mha.kv_scale_orig_quant
+        self.kv_scale = mha.attn_layer_config.kv_scale_orig_quant
 
     def rope_append(self, q, latent, md):
         self.mha.mla_rope_append_paged_kv_assign_q(q, latent, md)

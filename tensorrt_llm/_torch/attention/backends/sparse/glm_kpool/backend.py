@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 
@@ -52,6 +53,7 @@ from ..flashinfer_utils import (
     allocate_sparse_mla_split_workspace,
     get_sparse_mla_op,
 )
+from ..layer_config import SparseLayerConfig
 from .kernels import (
     append_paged_state_rows,
     gather_fp8_kv_rows,
@@ -62,6 +64,7 @@ from .kernels import (
     merge_split_attention,
     pack_glm53_kv_rows,
 )
+from .layer_config import GlmKpoolLayerConfig
 from .metadata import Glm5NextMamba2Metadata
 from .native_decode import GlmKpoolNativeDecode
 from .params import INDEX_SENTINEL, GlmKpoolBackendForwardArgs, GlmKpoolSparseParams
@@ -145,6 +148,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
     #: walks two blocks per step and requires a multiple of 128.
     _KERNEL_TOPK_ALIGN = 64
     _SM90_KERNEL_TOPK_ALIGN = 128
+
     #: Calls with at most this many query tokens split the top-k axis on SM90.
     _SM90_SPLIT_TOPK_MAX_TOKENS = 16
 
@@ -164,6 +168,10 @@ class GlmKpoolSparseAttention(TrtllmAttention):
     # profiling forward does not reach. plan_context_scores tiles calls to this
     # bound and runtime_workspace_fixed_bytes reserves it in KV-cache sizing.
     _CONTEXT_SCORE_ELEMENTS = 1 << 26
+
+    @property
+    def sparse_params(self) -> GlmKpoolSparseParams:
+        return cast(GlmKpoolSparseParams, self.attn_layer_config.sparse_params)
 
     @staticmethod
     def _context_score_cost(
@@ -237,9 +245,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         # dtype/aux_stream arrive from the standard create_attention kwargs;
         # this branch has no dtype-dependent weights and no side stream.
         del dtype, aux_stream
-        # The engine-level construction path passes the llmapi config object;
-        # keep it (as DSA does) without forwarding it into the base class.
-        self.sparse_attention_config = kwargs.pop("sparse_attention_config", None)
+        sparse_attention_config = kwargs.pop("sparse_attention_config", None)
         if sparse_params is None:
             raise ValueError("sparse_params is required for GlmKpoolSparseAttention")
         if not isinstance(sparse_params, GlmKpoolSparseParams):
@@ -262,6 +268,8 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             raise ValueError(
                 f"glm_kpool is fully NoPE; got qk_rope_head_dim={mla_params.qk_rope_head_dim}"
             )
+        sm90 = get_sm_version() == 90
+        align = self._SM90_KERNEL_TOPK_ALIGN if sm90 else self._KERNEL_TOPK_ALIGN
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -275,34 +283,28 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             skip_create_weights_in_init=skip_create_weights_in_init,
             attention_chunk_size=attention_chunk_size,
             sparse_params=sparse_params,
+            extensions=(
+                SparseLayerConfig(sparse_attention_config=sparse_attention_config),
+                GlmKpoolLayerConfig(
+                    # Absorbing the projections preserves the original query-key scale.
+                    softmax_scale=float(mla_params.qk_nope_head_dim) ** -0.5,
+                    _kernel_topk_align=align,
+                    _kernel_output_width=sparse_params.kernel_output_width(align),
+                    _split_topk=sm90,
+                    _indexer_fp8=(sm90 or is_sm_100f())
+                    and os.environ.get("TRTLLM_GLM_INDEXER_BF16", "0") != "1",
+                ),
+                *kwargs.pop("extensions", ()),
+            ),
             **kwargs,
         )
         if self.num_kv_heads != 1:
             raise ValueError(
                 f"glm_kpool latent cache is MQA-style (one KV head), got {self.num_kv_heads}"
             )
-        #: Softmax scale of the *unabsorbed* q . k product over
-        #: ``qk_nope_head_dim``; absorption reassociates the matmuls but the
-        #: score scale is unchanged.
-        self.softmax_scale = float(self.qk_nope_head_dim) ** -0.5
         self._native_decode = GlmKpoolNativeDecode()
-        self._kernel_topk_align = (
-            self._SM90_KERNEL_TOPK_ALIGN if get_sm_version() == 90 else self._KERNEL_TOPK_ALIGN
-        )
-        self._kernel_output_width = sparse_params.kernel_output_width(self._kernel_topk_align)
-        #: The SM90 sparse kernel runs one CTA per query token, so a decode-sized
-        #: call occupies a handful of SMs; split its top-k axis across CTAs.
-        self._split_topk = get_sm_version() == 90
-        #: ``softmax_scale * kv_scale_quant_orig`` for the native FP8 kernel, read to
-        #: the host once outside CUDA graph capture (the KV scale is fixed after
-        #: construction). A float lets the kernel take it as an argument, without a
-        #: per-call device multiply.
+        # Cache the native FP8 kernel scale on the host before CUDA graph capture.
         self._native_bmm1_scale: float | None = None
-        #: Packed context rows score pools in FP8 with DeepGEMM MQA logits on SM90 and
-        #: SM100-family GPUs; TRTLLM_GLM_INDEXER_BF16=1 keeps the BF16 Triton scorer for them.
-        self._indexer_fp8 = (get_sm_version() == 90 or is_sm_100f()) and os.environ.get(
-            "TRTLLM_GLM_INDEXER_BF16", "0"
-        ) != "1"
 
     @classmethod
     def support_fused_rope(cls) -> bool:
@@ -397,7 +399,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 state.latent_pool,
                 state.index_pool,
                 state.tokens_per_block,
-                self.kv_scale_orig_quant,
+                self.attn_layer_config.kv_scale_orig_quant,
             )
             return
         # Packed context rows of several requests: row i's page comes from
@@ -406,7 +408,9 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         offset = positions - page_idx * state.tokens_per_block
         page = state.block_tables[request_ids.long(), page_idx]
         if state.latent_pool.dtype == torch.float8_e4m3fn:
-            quantized = (latent.float() * self.kv_scale_orig_quant).clamp(-448, 448)
+            quantized = (latent.float() * self.attn_layer_config.kv_scale_orig_quant).clamp(
+                -448, 448
+            )
             # PyTorch advanced indexing does not implement FP8 payloads. Index
             # their byte views, preserving the manager's coalesced page strides.
             state.latent_pool.view(torch.uint8)[page, offset] = quantized.to(
@@ -486,7 +490,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 rows,
                 tables,
                 pools,
-                fp8=self._indexer_fp8,
+                fp8=self.attn_layer_config._indexer_fp8,
                 head_dim=self.sparse_params.index_head_dim,
                 capacity_pools=capacity_pools,
             )
@@ -554,7 +558,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         capacity = state.block_tables.shape[1] * state.tokens_per_block
         kpool = self.sparse_params.index_kpool
         packed_context = request_ids is not None and rows_per_request == 1
-        if self._indexer_fp8 and packed_context and max_kv_len is not None:
+        if self.attn_layer_config._indexer_fp8 and packed_context and max_kv_len is not None:
             # Packed context rows only reference the context requests' tables.
             first, last = (0, state.num_contexts) if table_range is None else table_range
             scores = kpool_score_fp8(
@@ -623,7 +627,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             base_row=base_row,
             rows_per_slot=rows_per_slot,
             kpool=self.sparse_params.index_kpool,
-            out_width=self._kernel_output_width,
+            out_width=self.attn_layer_config._kernel_output_width,
             request_ids=request_ids,
         )
 
@@ -650,7 +654,11 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 "glm_kpool produces a bf16 latent-space output; quantized "
                 "attention output (out_scale/output_sf) is not supported"
             )
-        return [q.new_empty((q.shape[0], self.num_heads * self.kv_lora_rank), dtype=q.dtype)]
+        return [
+            q.new_empty(
+                (q.shape[0], self.num_heads * self.attn_layer_config.kv_lora_rank), dtype=q.dtype
+            )
+        ]
 
     def _dispatch_sparse_core(
         self,
@@ -677,13 +685,13 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 stop = min(start + self._FP8_QUERY_CHUNK_SIZE, q_latent.shape[0])
                 indices = topk_rows[start:stop]
                 selected, local_indices = gather_fp8_kv_rows(
-                    kv_rows, indices, self.kv_scale_quant_orig
+                    kv_rows, indices, self.attn_layer_config.kv_scale_quant_orig
                 )
                 output[start:stop] = self._dispatch_sparse_core(
                     q_latent[start:stop], selected, local_indices
                 )
             return output
-        pad = (-topk_rows.shape[-1]) % self._kernel_topk_align
+        pad = (-topk_rows.shape[-1]) % self.attn_layer_config._kernel_topk_align
         if pad:
             topk_rows = torch.nn.functional.pad(topk_rows, (0, pad), value=INDEX_SENTINEL)
         local_heads = q_latent.shape[1]
@@ -703,19 +711,23 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             raise RuntimeError("glm_kpool sparse attention requires FlashMLA in this build")
         num_tokens, width = q_latent.shape[0], topk_rows.shape[-1]
         if (
-            self._split_topk
+            self.attn_layer_config._split_topk
             and num_tokens <= self._SM90_SPLIT_TOPK_MAX_TOKENS
-            and width > self._kernel_topk_align
+            and width > self.attn_layer_config._kernel_topk_align
         ):
             return self._split_topk_sparse(
-                q_latent, kv_rows, topk_rows, width // self._kernel_topk_align, local_heads
+                q_latent,
+                kv_rows,
+                topk_rows,
+                width // self.attn_layer_config._kernel_topk_align,
+                local_heads,
             )
         out, _, _ = flash_mla_sparse_fwd(
             q_latent,
             kv_rows,
             topk_rows.unsqueeze(1),
-            self.softmax_scale,
-            self.kv_lora_rank,
+            self.attn_layer_config.softmax_scale,
+            self.attn_layer_config.kv_lora_rank,
         )
         if kernel_heads != local_heads:
             # Strided view over the real heads; the model's absorbed V bmm
@@ -756,12 +768,12 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             q_latent = q_padded
         else:
             q_latent = q_latent.contiguous()
-        output = q_latent.new_empty((num_tokens, kernel_heads, self.kv_lora_rank))
+        output = q_latent.new_empty((num_tokens, kernel_heads, self.attn_layer_config.kv_lora_rank))
         num_splits = ceil_div(topk_rows.shape[-1], SPARSE_MLA_SPLIT_KV_TILE)
         for start in range(0, num_tokens, self._FP8_QUERY_CHUNK_SIZE):
             stop = min(start + self._FP8_QUERY_CHUNK_SIZE, num_tokens)
             pages, local_indices = pack_glm53_kv_rows(
-                kv_rows, topk_rows[start:stop], self.kv_scale_quant_orig
+                kv_rows, topk_rows[start:stop], self.attn_layer_config.kv_scale_quant_orig
             )
             out_lse = torch.empty(
                 (stop - start, kernel_heads), dtype=torch.float32, device=q_latent.device
@@ -770,7 +782,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 num_tokens=stop - start,
                 num_heads=kernel_heads,
                 num_splits=num_splits,
-                value_dim=self.kv_lora_rank,
+                value_dim=self.attn_layer_config.kv_lora_rank,
                 device=q_latent.device,
             )
             get_sparse_mla_op()(
@@ -779,8 +791,8 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 local_indices,
                 output[start:stop],
                 out_lse,
-                self.softmax_scale,
-                d_v=self.kv_lora_rank,
+                self.attn_layer_config.softmax_scale,
+                d_v=self.attn_layer_config.kv_lora_rank,
                 kv_scale_format="arbitrary_fp32",
                 mid_out=mid_out,
                 mid_lse=mid_lse,
@@ -809,8 +821,8 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             q_rep.reshape(num_tokens * splits, heads, dim),
             kv_rows,
             topk_rows.view(num_tokens * splits, 1, chunk),
-            self.softmax_scale,
-            self.kv_lora_rank,
+            self.attn_layer_config.softmax_scale,
+            self.attn_layer_config.kv_lora_rank,
         )
         return merge_split_attention(out, lse, num_tokens, splits, local_heads)
 
@@ -886,7 +898,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
             )
         output = forward_args.output
         if output is not None:
-            expected_shape = (q.shape[0], self.num_heads * self.kv_lora_rank)
+            expected_shape = (q.shape[0], self.num_heads * self.attn_layer_config.kv_lora_rank)
             if (
                 tuple(output.shape) != expected_shape
                 or output.dtype != q.dtype
@@ -940,14 +952,17 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 and self._native_bmm1_scale is None
                 and not torch.cuda.is_current_stream_capturing()
             ):
-                self._native_bmm1_scale = float(self.kv_scale_quant_orig) * self.softmax_scale
+                self._native_bmm1_scale = (
+                    float(self.attn_layer_config.kv_scale_quant_orig)
+                    * self.attn_layer_config.softmax_scale
+                )
             out = self._native_decode(
                 q,
                 kv_rows,
                 topk_rows,
-                self.softmax_scale,
+                self.attn_layer_config.softmax_scale,
                 metadata,
-                kv_scale=self.kv_scale_quant_orig if native_fp8 else 1.0,
+                kv_scale=self.attn_layer_config.kv_scale_quant_orig if native_fp8 else 1.0,
                 bmm1_scale=self._native_bmm1_scale if native_fp8 else None,
             )
         else:

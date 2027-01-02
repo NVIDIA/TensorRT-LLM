@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Tuple, cast
 
 import torch
 
@@ -24,6 +24,7 @@ from tensorrt_llm._torch.modules.top_k import TopKImplementation
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
+from ..layer_config import SparseLayerConfig
 from ..mixed_precision_high_rows import (
     mixed_precision_high_row_indices,
     overlay_mixed_precision_high_rows,
@@ -34,6 +35,7 @@ from .indexer import (
     transform_local_topk_and_prepare_pool_view,
     transform_local_topk_and_prepare_pool_view_grouped,
 )
+from .layer_config import DSALayerConfig
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs, DSAParams
 
@@ -99,6 +101,10 @@ class DSATrtllmAttention(TrtllmAttention):
 
     Metadata = DSAtrtllmAttentionMetadata
 
+    @property
+    def sparse_params(self) -> DSAParams:
+        return cast(DSAParams, self.attn_layer_config.sparse_params)
+
     def __init__(
         self,
         layer_idx: int,
@@ -118,7 +124,6 @@ class DSATrtllmAttention(TrtllmAttention):
     ):
         """Initialize DSA attention with an Indexer sub-module for sparse TopK selection."""
         sparse_attention_config = kwargs.pop("sparse_attention_config", None)
-        self.sparse_attention_config = sparse_attention_config
         if (
             sparse_params is None
             and sparse_attention_config is not None
@@ -127,8 +132,7 @@ class DSATrtllmAttention(TrtllmAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSATrtllmAttention and cannot be None")
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
+        dsa_config = DSALayerConfig()
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -142,6 +146,11 @@ class DSATrtllmAttention(TrtllmAttention):
             mla_params=mla_params,
             skip_create_weights_in_init=skip_create_weights_in_init,
             attention_chunk_size=attention_chunk_size,
+            extensions=(
+                SparseLayerConfig(sparse_attention_config=sparse_attention_config),
+                dsa_config,
+                *kwargs.pop("extensions", ()),
+            ),
             **kwargs,
         )
 
@@ -151,25 +160,25 @@ class DSATrtllmAttention(TrtllmAttention):
         # scale contains an extra factor of six that would otherwise saturate Q.
         # The cache ops apply it to the residual layout only: the records of the
         # fp8rope layout keep real-valued block scales and E4M3 RoPE.
-        self._nvfp4_mla_kv_scale_quant_orig = self.kv_scale_quant_orig
-        self._nvfp4_mla_kv_scale_orig_quant = self.kv_scale_orig_quant
         if quant_config is not None and quant_config.layer_quant_mode.has_fp4_kv_cache():
             kv_cache_amax = _get_nvfp4_mla_kv_cache_amax()
             dequant_scale = kv_cache_amax / (_NVFP4_MAX_BLOCK_SCALE * _NVFP4_MAX_VALUE)
-            self._nvfp4_mla_kv_scale_quant_orig = torch.full_like(
+            dsa_config._nvfp4_mla_kv_scale_quant_orig = torch.full_like(
                 self.kv_cache_scaling_factor, dequant_scale
             )
-            self._nvfp4_mla_kv_scale_orig_quant = torch.full_like(
+            dsa_config._nvfp4_mla_kv_scale_orig_quant = torch.full_like(
                 self.kv_cache_scaling_factor, 1.0 / dequant_scale
             )
+        else:
+            dsa_config._nvfp4_mla_kv_scale_quant_orig = self.attn_layer_config.kv_scale_quant_orig
+            dsa_config._nvfp4_mla_kv_scale_orig_quant = self.attn_layer_config.kv_scale_orig_quant
 
         # Cross-layer indexer sharing: only "full" layers own an indexer;
         # "shared" layers reuse the previous full layer's top-k (see
         # MLA.forward_dsa_*). Resolved per-layer in to_sparse_params; defaults to
         # full (dense per-layer indexer). indexer=None also makes the weight
         # loader skip the (absent) shared-layer indexer weights.
-        self.is_full_indexer_layer = getattr(sparse_params, "is_full_indexer_layer", True)
-        if self.is_full_indexer_layer:
+        if getattr(sparse_params, "is_full_indexer_layer", True):
             self.indexer = Indexer(
                 quant_config,
                 pos_embd_params,
@@ -340,7 +349,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 metadata.ctx_kv_indptr[: metadata.num_contexts + 1],
                 scratch,
                 compact_indices,
-                self._nvfp4_mla_kv_scale_quant_orig,
+                self.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
                 local_layer_idx,
                 total_kv_tokens,
                 metadata._cached_tokens_per_block,
@@ -392,7 +401,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 )
 
         if is_nvfp4_layer:
-            if prims_ts_reads_nvfp4_mla_records(metadata, self):
+            if prims_ts_reads_nvfp4_mla_records(metadata, self.attn_layer_config):
                 # PrimTS dequantizes the selected records itself; it takes the global rows.
                 return topk_indices_global, None
             # Metadata leaves these rows out when it expects PrimTS to read the records.
@@ -415,7 +424,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 topk_indices_global,
                 scratch,
                 compact_indices,
-                self._nvfp4_mla_kv_scale_quant_orig,
+                self.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
                 local_layer_idx,
                 metadata.kv_cache_manager.mla_kv_cache_residual_dim,
                 metadata._cached_num_pool_tokens,
@@ -509,7 +518,7 @@ class DSATrtllmAttention(TrtllmAttention):
             scale_rows,
             indices,
             scratch,
-            self._nvfp4_mla_kv_scale_quant_orig,
+            self.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,
             data_rows.shape[0],
         )
@@ -769,7 +778,9 @@ class DSATrtllmAttention(TrtllmAttention):
             num_seqs = metadata.num_contexts
             max_seq_len = metadata.max_ctx_seq_len
             block_offsets = metadata.kv_cache_block_offsets
-        assert self.is_mla_enable and self.mla_params is not None
+        attn_layer_config = self.attn_layer_config
+        mla_params = attn_layer_config.mla_params
+        assert mla_params is not None
         assert metadata.kv_cache_manager is not None
 
         beam_width = 1
@@ -781,15 +792,15 @@ class DSATrtllmAttention(TrtllmAttention):
             cached_token_indptr,
             kv_indptr,
             max_seq_len,
-            self.rotary_cos_sin,
+            attn_layer_config.rotary_cos_sin,
             self.num_heads,
-            self.mla_params.qk_nope_head_dim,
-            self.mla_params.qk_rope_head_dim,
-            self.mla_params.kv_lora_rank,
+            mla_params.qk_nope_head_dim,
+            mla_params.qk_rope_head_dim,
+            mla_params.kv_lora_rank,
             block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
-            self._nvfp4_mla_kv_scale_orig_quant
+            self.attn_layer_config._nvfp4_mla_kv_scale_orig_quant
             if _layer_uses_nvfp4_kv_cache(metadata.kv_cache_manager, local_layer_idx)
             else None,
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,
@@ -797,5 +808,5 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )

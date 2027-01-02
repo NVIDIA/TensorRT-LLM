@@ -31,6 +31,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.hooks import (
     AttentionSparseHooks,
     MLASparseHooks,
@@ -63,6 +64,12 @@ class _StubSparseParams(SparseParams):
         return 1
 
 
+def _layer_config(sparse_params: SparseParams | None) -> AttentionLayerConfig:
+    return AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=4, sparse_params=sparse_params
+    )
+
+
 class _StaticPredictionAttention(TrtllmAttention):
     """Backend stub that returns predetermined sparse predictions."""
 
@@ -80,7 +87,7 @@ class _StaticPredictionAttention(TrtllmAttention):
 
 def test_prepare_sparse_runtime_params_from_predictions() -> None:
     attention = _StaticPredictionAttention.__new__(_StaticPredictionAttention)
-    attention.sparse_params = _StubSparseParams()
+    attention.attn_layer_config = _layer_config(_StubSparseParams())
     attention._sparse_kv_indices = torch.tensor([1], dtype=torch.int32)
     attention._sparse_kv_offsets = torch.tensor([0, 1], dtype=torch.int32)
     attention._sparse_attn_indices = torch.tensor([2], dtype=torch.int32)
@@ -199,7 +206,7 @@ def test_mla_backend_only_forward_uses_default_path() -> None:
 )
 def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> None:
     attention = TrtllmAttention.__new__(TrtllmAttention)
-    attention.sparse_params = sparse_params
+    attention.attn_layer_config = _layer_config(sparse_params)
 
     forward_args = AttentionForwardArgs()
     runtime_params = prepare_sparse_runtime_params(
@@ -231,7 +238,7 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
 
 def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:
     attention = _StaticPredictionAttention.__new__(_StaticPredictionAttention)
-    attention.sparse_params = _StubSparseParams()
+    attention.attn_layer_config = _layer_config(_StubSparseParams())
     sparse_kv_indices = torch.tensor([1], dtype=torch.int32)
     sparse_kv_offsets = torch.tensor([0, 1], dtype=torch.int32)
     sparse_attn_indices = torch.tensor([2], dtype=torch.int32)
@@ -273,7 +280,7 @@ def test_prepare_sparse_runtime_params_schedules_skip_softmax_thresholds() -> No
         threshold_scale_factor_decode=0.5,
         disabled_until_timestep=0.6,
     )
-    attention.sparse_params = SkipSoftmaxParams(scheduler=scheduler)
+    attention.attn_layer_config = _layer_config(SkipSoftmaxParams(scheduler=scheduler))
     # A resolved phase must bypass the timestep read. A meta tensor fails on .item().
     for timestep, phase, expected in (
         (torch.tensor(0.75), None, (0.0, 0.0)),
@@ -308,7 +315,7 @@ def _make_block_sparse_inputs() -> BlockSparseForwardInputs:
 
 def test_block_sparse_attn_predict_hands_through_backend_args() -> None:
     attention = TrtllmAttention.__new__(TrtllmAttention)
-    attention.sparse_params = None
+    attention.attn_layer_config = _layer_config(None)
     block_sparse_inputs = _make_block_sparse_inputs()
     forward_args = AttentionForwardArgs(
         sparse_backend_args=SparseBackendForwardArgs(block_sparse_inputs=block_sparse_inputs)
@@ -324,7 +331,7 @@ def test_block_sparse_attn_predict_hands_through_backend_args() -> None:
 
 def test_block_sparse_attn_predict_override_composes_with_index_predictors() -> None:
     attention = _StaticPredictionAttention.__new__(_StaticPredictionAttention)
-    attention.sparse_params = _StubSparseParams()
+    attention.attn_layer_config = _layer_config(_StubSparseParams())
     sparse_attn_indices = torch.tensor([2], dtype=torch.int32)
     sparse_attn_offsets = torch.tensor([0, 1], dtype=torch.int32)
     attention.sparse_kv_predict = Mock(return_value=(None, None))
@@ -355,12 +362,8 @@ class _StopAfterShapeValidation(Exception):
 
 def _make_sparse_prediction_forward_backend() -> TrtllmAttention:
     attention = TrtllmAttention.__new__(TrtllmAttention)
-    attention.sparse_params = None
-    attention.is_mla_enable = False
-    attention.num_heads = 1
-    attention.num_kv_heads = 1
-    attention.head_dim = 4
-    attention.get_local_layer_idx = Mock(return_value=1)
+    attention.attn_layer_config = _layer_config(None)
+    attention.attn_layer_config.local_layer_idx = 1
     attention._ensure_rope_table_size = Mock(side_effect=_StopAfterShapeValidation)
     return attention
 
@@ -820,7 +823,7 @@ class _ConfiguredSparseBackend(AttentionBackend):
         block_sparse_inputs: BlockSparseForwardInputs | None = None,
     ) -> None:
         super().__init__(layer_idx=0, num_heads=1, head_dim=64)
-        self.sparse_params = sparse_params
+        self.attn_layer_config = _layer_config(sparse_params)
         self.kv_prediction = kv_prediction
         self.attn_prediction = attn_prediction
         self.block_sparse_inputs = block_sparse_inputs

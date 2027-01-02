@@ -32,7 +32,7 @@ load this module, so trtllm's import chain does not come back here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, cast
 
 import numpy as np
 import torch
@@ -47,6 +47,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ...fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from ..offload import (
     SparseOffloadCacheMixin,
     SparseOffloadState,
@@ -57,6 +58,7 @@ from ..offload_kernels import build_sparse_block_table, merge_head_selections
 from .common import (
     MiniMaxM3SparseConfig,
     MiniMaxM3SparseMetadataParams,
+    MiniMaxM3SparseParams,
     build_paged_kv_slot_mapping,
     write_kv_slots,
 )
@@ -73,6 +75,7 @@ from .kernels.trtllm_gen_dense_decode import (
     uniform_subpages_per_slot,
     write_subpage_block_table,
 )
+from .layer_config import MiniMaxM3MsaLayerConfig
 from .msa_indexer import MsaIndexer, cutedsl_score_runner, segmented_proxy_plan
 
 if TYPE_CHECKING:
@@ -1594,6 +1597,26 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
     _msa_nvfp4_dequant_scales: torch.Tensor
     _msa_nvfp4_dequant_scale_source_ptr: int
 
+    @property
+    def sparse_params(self) -> MiniMaxM3SparseParams:
+        return cast(MiniMaxM3SparseParams, self.attn_layer_config.sparse_params)
+
+    @staticmethod
+    def _make_msa_layer_config(
+        sparse_params: MiniMaxM3SparseParams,
+        num_heads: int,
+        num_kv_heads: int | None,
+        head_dim: int,
+    ) -> MiniMaxM3MsaLayerConfig:
+        return MiniMaxM3MsaLayerConfig(
+            m3_config=MiniMaxM3SparseConfig.from_sparse_params(
+                sparse_params,
+                num_q_heads=num_heads,
+                num_kv_heads=num_kv_heads or num_heads,
+                head_dim=head_dim,
+            )
+        )
+
     def __init__(
         self,
         layer_idx: int,
@@ -1613,22 +1636,18 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
             num_kv_heads=num_kv_heads,
             quant_config=quant_config,
             sparse_params=sparse_params,
+            extensions=(
+                self._make_msa_layer_config(sparse_params, num_heads, num_kv_heads, head_dim),
+                *kwargs.pop("extensions", ()),
+            ),
             **kwargs,
         )
-        self.m3_config = MiniMaxM3SparseConfig.from_sparse_params(
-            sparse_params,
-            num_q_heads=num_heads,
-            num_kv_heads=num_kv_heads or num_heads,
-            head_dim=head_dim,
-        )
-        self.disable_index_value = bool(sparse_params.disable_index_value)
-        self.indexer_kv_dtype = str(sparse_params.indexer_kv_dtype)
         self._validate_msa_preconditions()
-        self.indexer = MsaIndexer(self.m3_config)
+        self.indexer = MsaIndexer(self.attn_layer_config.m3_config)
 
     def _validate_msa_preconditions(self) -> None:
-        config = self.m3_config
-        if not self.disable_index_value:
+        config = self.attn_layer_config.m3_config
+        if not self.sparse_params.disable_index_value:
             raise NotImplementedError(
                 "MSA backend requires disable_index_value=True; the proxy pass "
                 "consumes only the max score and has no index-V path."
@@ -1798,7 +1817,7 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         `idx_k_prewritten` marks that the fused per-layer cache write
         (write_layer_caches) already stored this layer's index-K.
         """
-        config = self.m3_config
+        config = self.attn_layer_config.m3_config
         idx_sm_scale = idx_sm_scale if idx_sm_scale is not None else config.sparse_index_dim**-0.5
         num_tokens = int(idx_q.shape[0])
         # The span says how the scoring is split between the CuTe DSL kernel
@@ -1808,12 +1827,13 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         # scorer and cache writer below both honor their source strides.
         idx_q_view = idx_q.view(num_tokens, config.num_index_heads, config.sparse_index_dim)
         idx_k_cache = metadata.msa_idx_k_cache(self.layer_idx)
-        configured_for_fp8 = self.indexer_kv_dtype == "fp8"
+        indexer_kv_dtype = self.sparse_params.indexer_kv_dtype
+        configured_for_fp8 = indexer_kv_dtype == "fp8"
         expected_cache_dtype = torch.float8_e4m3fn if configured_for_fp8 else torch.bfloat16
         if idx_k_cache.dtype != expected_cache_dtype:
             raise ValueError(
                 "MiniMax-M3 index-K cache dtype does not match indexer_kv_dtype="
-                f"{self.indexer_kv_dtype!r}: expected {expected_cache_dtype}, "
+                f"{indexer_kv_dtype!r}: expected {expected_cache_dtype}, "
                 f"got {idx_k_cache.dtype}."
             )
         if configured_for_fp8:
@@ -1930,6 +1950,19 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         # through the sparse backend payload.
         sparse_backend_args = forward_args.sparse_backend_args
         topk_indices = sparse_backend_args.topk_indices if sparse_backend_args is not None else None
+        # For sparse NVFP4, the MiniMax model must pass FP32 [Q, K, V] scales in forward_args.
+        scales = forward_args.kv_scale_quant_orig
+        forward_args.sparse_runtime_params.nvfp4_kv_dequant_scales = None
+        if (
+            topk_indices is not None
+            and scales is not None
+            and getattr(metadata.kv_cache_manager, "is_nvfp4_layer", lambda _: False)(
+                self.layer_idx
+            )
+        ):
+            forward_args.sparse_runtime_params.nvfp4_kv_dequant_scales = (
+                _aligned_nvfp4_dequant_scales(self, scales)
+            )
         return topk_indices, None
 
     def sparse_kv_predict(

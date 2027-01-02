@@ -51,13 +51,10 @@ requires_blackwell = pytest.mark.skipif(
 
 
 class _Layer:
-    """Stand-in for a TrtllmAttention layer (the libraries hold their layer weakly)."""
+    """Layer config for the PrimTS DSA library."""
 
     def __init__(self, lists_library: bool = True, num_heads: int = 64):
-        library = (
-            PrimsTSDsaSparseMlaFmha.__new__(PrimsTSDsaSparseMlaFmha) if lists_library else None
-        )
-        self._fmha_manager = SimpleNamespace(fmha_libs=[library] if lists_library else [object()])
+        self._legacy_fmha_lib_classes = (PrimsTSDsaSparseMlaFmha,) if lists_library else ()
         self.num_heads = num_heads
         self.qk_nope_head_dim = _NOPE_HEAD_DIM
         self.qk_rope_head_dim = _ROPE_DIM
@@ -146,11 +143,10 @@ def test_layer_skips_the_gather_only_when_the_library_serves():
 
     layer = _Layer()
     library = PrimsTSDsaSparseMlaFmha(layer)
-    trtllm_gen = TrtllmGenFmha.__new__(TrtllmGenFmha)
     # +trtllm_gen prioritizes native MLA while keeping PrimTS in the candidate list.
-    layer._fmha_manager = SimpleNamespace(fmha_libs=[trtllm_gen, library])
+    layer._legacy_fmha_lib_classes = (TrtllmGenFmha, PrimsTSDsaSparseMlaFmha)
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
-    layer._fmha_manager = SimpleNamespace(fmha_libs=[object(), library, trtllm_gen])
+    layer._legacy_fmha_lib_classes = (object, PrimsTSDsaSparseMlaFmha, TrtllmGenFmha)
     assert prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
 
     # The library's request check and the gather skip share the metadata conditions.
@@ -429,8 +425,7 @@ def test_prims_ts_matches_the_gather(written_records, monkeypatch):
     )
     fused_q = torch.empty(num_rows, heads * _QK_DIM, dtype=torch.bfloat16, device="cuda")
     assert prims_ts_reads_nvfp4_mla_records(metadata, layer)
-    library = layer._fmha_manager.fmha_libs[0]
-    library.__init__(layer)
+    library = PrimsTSDsaSparseMlaFmha(layer)
     assert library._is_supported(fused_q, None, None, metadata, forward_args)
     library.forward(fused_q, None, None, metadata, forward_args)
     # A failed optional scan must still allow this row count to execute.

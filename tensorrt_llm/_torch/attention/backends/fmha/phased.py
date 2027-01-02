@@ -41,10 +41,8 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 @dataclass(slots=True)
@@ -58,7 +56,7 @@ class FmhaParams:
     whole-batch and native accessors apply ``seq_offset`` / ``token_offset``.
     """
 
-    attn: "TrtllmAttention"
+    attn: "AttentionLayerConfig"
     meta: "TrtllmAttentionMetadata"
     fwd: AttentionForwardArgs
     workspace: torch.Tensor
@@ -261,7 +259,7 @@ class PhasedFmha(Fmha):
         on it; host-side only, called on every layer of a mixed step."""
         return True
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         self.kv_factor = 1 if attn.is_mla_enable else 2
         self.generation_out_head_size = attn.out_head_size(is_gen_only=True)

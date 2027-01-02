@@ -104,7 +104,7 @@ def test_mla_cached_kv_context_fp8_inputs_match_bf16_inputs(cached, new) -> None
     layer = _make_layer()
     if not layer.has_fp8_context_mla:
         pytest.skip("this SM has no FP8 context MLA FMHA")
-    scale = layer.kv_scale_orig_quant
+    scale = layer.attn_layer_config.kv_scale_orig_quant
     assert isinstance(scale, torch.Tensor) and bool(torch.all(scale == 1.0))
 
     torch.manual_seed(7)
@@ -243,13 +243,14 @@ def test_mla_cached_kv_context_fp8_inputs_non_unit_kv_scale(cached, new) -> None
         pytest.skip("this SM has no FP8 context MLA FMHA")
     # A non-unit layer scale: kv_scale_quant_orig = 2.0, kv_scale_orig_quant = 0.5.
     layer.kv_cache_scaling_factor = torch.full((1,), 2.0, device="cuda")
-    layer.kv_scale_quant_orig = layer.kv_cache_scaling_factor
-    layer.kv_scale_orig_quant = 1.0 / layer.kv_cache_scaling_factor
-    scale = layer.kv_scale_orig_quant
+    attn_layer_config = layer.attn_layer_config
+    attn_layer_config.kv_scale_quant_orig = layer.kv_cache_scaling_factor
+    attn_layer_config.kv_scale_orig_quant = 1.0 / layer.kv_cache_scaling_factor
+    scale = attn_layer_config.kv_scale_orig_quant
     assert isinstance(scale, torch.Tensor) and bool(torch.all(scale != 1.0))
     # static_quantize_e4m3_per_tensor divides by its scale, so producing the
     # contracted data (x * kv_scale_orig_quant) takes the reciprocal scale.
-    fp8_quantize_scale = layer.kv_scale_quant_orig
+    fp8_quantize_scale = attn_layer_config.kv_scale_quant_orig
 
     def quantize(x: torch.Tensor) -> torch.Tensor:
         return torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, fp8_quantize_scale)[0]
@@ -389,13 +390,14 @@ def test_mla_cached_kv_context_fp8_inputs_track_the_unquantized_reference(cached
     bf16_layer = _make_layer(kv_cache_quant_algo=None)
     # A non-unit layer scale: kv_scale_quant_orig = 2.0, kv_scale_orig_quant = 0.5.
     fp8_layer.kv_cache_scaling_factor = torch.full((1,), 2.0, device="cuda")
-    fp8_layer.kv_scale_quant_orig = fp8_layer.kv_cache_scaling_factor
-    fp8_layer.kv_scale_orig_quant = 1.0 / fp8_layer.kv_cache_scaling_factor
-    scale = fp8_layer.kv_scale_orig_quant
+    attn_layer_config = fp8_layer.attn_layer_config
+    attn_layer_config.kv_scale_quant_orig = fp8_layer.kv_cache_scaling_factor
+    attn_layer_config.kv_scale_orig_quant = 1.0 / fp8_layer.kv_cache_scaling_factor
+    scale = attn_layer_config.kv_scale_orig_quant
     assert isinstance(scale, torch.Tensor) and bool(torch.all(scale != 1.0))
     # static_quantize_e4m3_per_tensor divides by its scale, so producing the
     # contracted data (x * kv_scale_orig_quant) takes the reciprocal scale.
-    fp8_quantize_scale = fp8_layer.kv_scale_quant_orig
+    fp8_quantize_scale = attn_layer_config.kv_scale_quant_orig
 
     def quantize(x: torch.Tensor) -> torch.Tensor:
         return torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, fp8_quantize_scale)[0]

@@ -21,13 +21,12 @@ exist yet. Two kinds of source feed the schema:
 * Schema dataclasses (``FmhaParams``, ``AttentionForwardArgs``, the sparse
   structs): every annotated field of a supported type crosses, ``cpp_metadata``
   renames, skips, or attaches a tensor dtype for a generated accessor.
-* Mirrored runtime classes (``TrtllmAttention``, ``TrtllmAttentionMetadata``,
-  ``RopeParams``): every typed member is collected from class-body annotations,
-  ``self.x: T`` assignments in any method, ``self.x = param`` in ``__init__`` with
-  an annotated parameter, and ``@property`` return annotations, walking base
-  classes. Only members the C++
-  consumer references (``attn.x`` / ``meta.x`` in the sources passed with
-  ``--usage-source``) are emitted, so the C++ code is the declaration of need.
+* Mirrored classes include ``AttentionLayerConfig``, ``TrtllmAttentionMetadata``,
+  and ``RopeParams``. The generator reads class annotations, ``self.x: T``
+  assignments, and ``@property`` return types, including those on base classes.
+  It also infers types from ``self.x = param`` in ``__init__`` for typed parameters.
+  By default, it emits only members that C++ reads through ``attn`` or ``meta``
+  in the ``--usage-source`` files.
 
 Per struct the generator writes ``<struct>_fields.inc`` and, for schema
 dataclasses, ``<struct>_accessors.inc``. For the whole schema it writes
@@ -60,7 +59,7 @@ NATIVE_STRUCT_NAMES = (
 
 # Runtime classes mirrored into native structs: Python class -> C++ struct.
 MIRRORED_CLASSES = {
-    "TrtllmAttention": "AttentionLayerParams",
+    "AttentionLayerConfig": "AttentionLayerParams",
     "TrtllmAttentionMetadata": "AttentionMetadataParams",
     "RopeParams": "AttentionRopeParams",
 }
@@ -71,6 +70,7 @@ USAGE_PREFIXES = ("attn", "meta")
 DEFAULT_MODULE_PATHS = (
     REPO_ROOT / "tensorrt_llm" / "_torch" / "attention" / "backends" / "fmha" / "phased.py",
     REPO_ROOT / "tensorrt_llm" / "_torch" / "attention" / "backends" / "interface.py",
+    REPO_ROOT / "tensorrt_llm" / "_torch" / "attention" / "backends" / "layer_config.py",
     REPO_ROOT / "tensorrt_llm" / "_torch" / "attention" / "backends" / "trtllm.py",
     REPO_ROOT / "tensorrt_llm" / "_torch" / "attention" / "backends" / "sparse" / "params.py",
 )

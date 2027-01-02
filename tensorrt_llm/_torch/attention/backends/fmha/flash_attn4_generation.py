@@ -77,10 +77,8 @@ from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "flash_attn4_generation"
@@ -219,7 +217,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
     pairs_with_whole_batch_context = True
     requires_uniform_generation_rows = True
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         # A malformed setting fails when the model is built rather than inside a forward.
         for name in (SPLITS_ENV, MIXED_MIN_KV_ENV):
@@ -232,7 +230,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
         self._logged = False
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         if not fa4_arch_supported() or fa4_forward() is None:
             return False
         if (

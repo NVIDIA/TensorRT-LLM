@@ -82,7 +82,7 @@ def resolve(attn) -> None:
     problems = []
     if not attn.enable_fused_qkv_index_projection:
         problems.append("no fused QKV + index projection")
-    if not attn.main_kv_is_nvfp4 or getattr(attn.attn, "indexer_kv_dtype", None) != "nvfp4":
+    if not attn.main_kv_is_nvfp4 or attn.attn.sparse_params.indexer_kv_dtype != "nvfp4":
         problems.append("not an NVFP4 KV cache with an NVFP4 index-K cache")
     if (
         attn.head_dim != _HEAD_DIM

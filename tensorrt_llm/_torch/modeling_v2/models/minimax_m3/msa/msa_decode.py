@@ -33,10 +33,8 @@ from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 def dense_decode_max_seq_len(attn, max_seq_len: int, num_requests: int) -> int:
@@ -62,7 +60,7 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
     the base class, which refuses it.
     """
 
-    def __init__(self, attn: "TrtllmAttention"):
+    def __init__(self, attn: "AttentionLayerConfig"):
         super().__init__(attn)
         # An optional stand-in for minimax_m3_sparse_attn_decode on a sparse
         # layer, set by a model that carries its own build of that kernel. It
@@ -71,7 +69,7 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
         self.sparse_decode_hook: Optional[Callable[..., None]] = None
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         from .kernels.msa_utils import is_msa_layer
 
         return is_msa_layer(attn)
@@ -151,11 +149,10 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
         nvfp4_args = {}
         manager = params.meta.kv_cache_manager
         if getattr(manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
-            from .msa_prefill import _aligned_nvfp4_dequant_scales
-
-            if params.fwd.kv_scale_quant_orig is None:
+            dequant_scales = params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales
+            if dequant_scales is None:
                 raise RuntimeError("NVFP4 sparse decode requires dequantization scales")
-            k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, params.fwd.kv_scale_quant_orig)
+            k_scale, v_scale = dequant_scales
             scales = manager.get_block_scale_buffers(attn.layer_idx, "HND")
             nvfp4_args = dict(
                 k_block_scale=scales[:, 0],

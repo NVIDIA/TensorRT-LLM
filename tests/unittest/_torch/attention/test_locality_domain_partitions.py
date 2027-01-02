@@ -27,6 +27,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
@@ -271,24 +272,12 @@ def test_forward_closes_locality_partition_generator_before_except_handler():
     metadata._max_seq_len_storage = 16
 
     attn = trtllm_backend.TrtllmAttention.__new__(trtllm_backend.TrtllmAttention)
-    attn.layer_idx = 0
-    attn.local_layer_idx = 0
-    attn.num_heads = 2
-    attn.num_kv_heads = 1
-    attn.head_dim = 2
-    attn.v_head_dim = 2
+    attn.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, local_layer_idx=0, num_heads=2, num_kv_heads=1, head_dim=2
+    )
     attn.pos_embd_params = None
     attn.sinks = None
-    attn.predicted_tokens_per_seq = 1
-    attn.is_mla_enable = False
-    attn.sparse_params = None
-    attn.has_fp8_kv_cache = False
-    attn.has_fp4_kv_cache = False
-    attn.has_fp8_qdq = False
     attn.has_nvfp4 = False
-    attn.q_scaling = 1.0
-    attn.kv_scale_orig_quant = None
-    attn.kv_scale_quant_orig = None
     attn.print_skip_softmax_stat = False
     attn._quantize_sage_inputs = lambda *a, **k: None
     attn._ensure_rope_table_size = lambda *a, **k: None

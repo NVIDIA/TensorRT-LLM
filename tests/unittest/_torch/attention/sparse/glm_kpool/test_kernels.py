@@ -17,6 +17,9 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.interface import MLAParams
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import GlmKpoolSparseParams
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.kernels import (
     append_paged_state_rows,
     compact_sparse_rows,
@@ -581,12 +584,17 @@ def test_fp8_sparse_core_matches_dequantized_cache_and_replays_graph(heads):
         latent_pool_rows,
     )
 
-    backend = object.__new__(GlmKpoolSparseAttention)
-    backend.kv_lora_rank = 512
-    backend.softmax_scale = 256**-0.5
-    backend._kernel_topk_align = 128 if get_sm_version() == 90 else 64
-    backend._split_topk = False
-    backend.kv_scale_quant_orig = torch.tensor([0.5], device="cuda")
+    backend = GlmKpoolSparseAttention(
+        layer_idx=0,
+        num_heads=heads,
+        num_kv_heads=1,
+        head_dim=512,
+        mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+        sparse_params=GlmKpoolSparseParams(),
+        skip_create_weights_in_init=True,
+    )
+    backend.attn_layer_config._split_topk = False
+    backend.attn_layer_config.kv_scale_quant_orig = torch.tensor([0.5], device="cuda")
     backend._FP8_QUERY_CHUNK_SIZE = 2  # Exercise multiple chunks and a short final chunk.
     generator = torch.Generator(device="cuda").manual_seed(71)
     storage = torch.randn(12, 4, 512, device="cuda", generator=generator).to(torch.float8_e4m3fn)
@@ -599,7 +607,7 @@ def test_fp8_sparse_core_matches_dequantized_cache_and_replays_graph(heads):
     indices[:, -1] = rows.shape[0]  # Preserve FlashMLA's out-of-range sentinel semantics.
 
     def reference():
-        decoded = (rows.float() * backend.kv_scale_quant_orig).to(q.dtype)
+        decoded = (rows.float() * backend.attn_layer_config.kv_scale_quant_orig).to(q.dtype)
         return backend._dispatch_sparse_core(q, decoded, indices)
 
     expected = reference()
@@ -679,12 +687,18 @@ def test_fp8_sparse_core_sm120_matches_dequantized_cache_and_replays_graph(heads
         latent_pool_rows,
     )
 
-    backend = object.__new__(GlmKpoolSparseAttention)
-    backend.kv_lora_rank = 512
-    backend.softmax_scale = 256**-0.5
+    backend = GlmKpoolSparseAttention(
+        layer_idx=0,
+        num_heads=heads,
+        num_kv_heads=1,
+        head_dim=512,
+        mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+        sparse_params=GlmKpoolSparseParams(),
+        skip_create_weights_in_init=True,
+    )
     # Scores with a standard deviation near 0.4. FlashInfer's MXFP8 MMAs round
     # queries and probabilities to FP8, so sharper softmaxes need wider bounds.
-    backend.kv_scale_quant_orig = torch.tensor([0.0375 / 8], device="cuda")
+    backend.attn_layer_config.kv_scale_quant_orig = torch.tensor([0.0375 / 8], device="cuda")
     backend._FP8_QUERY_CHUNK_SIZE = 2  # Exercise multiple chunks and a short final chunk.
     generator = torch.Generator(device="cuda").manual_seed(71)
     storage = (
@@ -699,8 +713,8 @@ def test_fp8_sparse_core_sm120_matches_dequantized_cache_and_replays_graph(heads
     indices[:, -1] = rows.shape[0]  # Out-of-range rows are masked like -1.
 
     def reference():
-        decoded = (rows.float() * backend.kv_scale_quant_orig).to(torch.bfloat16)
-        return _reference_sparse_mla(q, decoded, indices, backend.softmax_scale)
+        decoded = (rows.float() * backend.attn_layer_config.kv_scale_quant_orig).to(torch.bfloat16)
+        return _reference_sparse_mla(q, decoded, indices, backend.attn_layer_config.softmax_scale)
 
     actual = backend._dispatch_sparse_core(q, rows, indices)
     assert actual.shape == (5, heads, 512)
@@ -729,11 +743,16 @@ def test_split_topk_sparse_core_matches_single_call(num_tokens):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention
 
     def make_backend(split: bool) -> GlmKpoolSparseAttention:
-        backend = object.__new__(GlmKpoolSparseAttention)
-        backend.kv_lora_rank = 512
-        backend.softmax_scale = 256**-0.5
-        backend._kernel_topk_align = 128 if get_sm_version() == 90 else 64
-        backend._split_topk = split
+        backend = GlmKpoolSparseAttention(
+            layer_idx=0,
+            num_heads=16,
+            num_kv_heads=1,
+            head_dim=512,
+            mla_params=MLAParams(kv_lora_rank=512, qk_nope_head_dim=256),
+            sparse_params=GlmKpoolSparseParams(),
+            skip_create_weights_in_init=True,
+        )
+        backend.attn_layer_config._split_topk = split
         return backend
 
     generator = torch.Generator(device="cuda").manual_seed(5)
@@ -790,9 +809,15 @@ def test_fp8_cache_storage_helpers_preserve_coalesced_pages(context):
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import GlmKpoolSparseAttention
 
     backend = object.__new__(GlmKpoolSparseAttention)
-    backend.kv_scale_orig_quant = torch.tensor([2.0], device="cuda")
-    backend.kv_scale_quant_orig = torch.tensor([0.5], device="cuda")
-    backend.sparse_params = SimpleNamespace(packed_state_dim=4)
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0,
+        num_heads=1,
+        num_kv_heads=1,
+        head_dim=8,
+        kv_scale_orig_quant=torch.tensor([2.0], device="cuda"),
+        kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
+        sparse_params=GlmKpoolSparseParams(index_head_dim=2),
+    )
     storage = torch.zeros(9, 4, 8, device="cuda", dtype=torch.float8_e4m3fn)
     latent_pool = storage[1::3]
     index_pool = torch.zeros(9, 4, 6, device="cuda", dtype=torch.bfloat16)[2::3]
@@ -814,7 +839,7 @@ def test_fp8_cache_storage_helpers_preserve_coalesced_pages(context):
         object(),
         request_ids=torch.zeros(1, dtype=torch.int32, device="cuda") if context else None,
     )
-    decoded = latent_pool[2, 0].float() * backend.kv_scale_quant_orig
+    decoded = latent_pool[2, 0].float() * backend.attn_layer_config.kv_scale_quant_orig
     actual_packed = index_pool[2, 0, :4]
     expected = (latent * 2).clamp(-448, 448).to(torch.float8_e4m3fn).float() * 0.5
     torch.testing.assert_close(decoded.unsqueeze(0), expected)
@@ -1108,7 +1133,9 @@ def test_generation_append_uses_generation_tables_in_mixed_batch():
 
     got_latent, got_index = pools()
     backend = object.__new__(GlmKpoolSparseAttention)
-    backend.kv_scale_orig_quant = scale
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=512, kv_scale_orig_quant=scale
+    )
     backend._cache_state = Mock(
         return_value=SimpleNamespace(
             latent_pool=got_latent,

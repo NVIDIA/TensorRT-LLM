@@ -2731,7 +2731,9 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                 )
             if i not in self.sparse_layers:
                 # The KV split trtllm-gen dense decode runs at, per request count.
-                backend.dense_decode_max_seq_len_by_batch = DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                backend.attn_layer_config.dense_decode_max_seq_len_by_batch = (
+                    DENSE_DECODE_MAX_SEQ_LEN_BY_BATCH
+                )
             self.attn.append(backend)
 
         # Built once the weights are real (``post_load_weights``): the KV (Q, K, V) scales, the MoE scalars, the
@@ -2771,7 +2773,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 
@@ -3342,8 +3344,13 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
+            attn_layer_config = backend.attn_layer_config
+            config = attn_layer_config.m3_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
             for qlen in sorted(set(query_lens)):
                 if not runner.is_supported(
                     q_dtype=dtype,
@@ -3383,8 +3390,13 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         names = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
-            heads = int(backend.m3_config.num_index_heads)
+            attn_layer_config = backend.attn_layer_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
+            heads = int(attn_layer_config.m3_config.num_index_heads)
             for qlen in range(1, 130):
                 pack = fmha_api._compute_pack_factor(qlen, heads, 1)
                 packed = qlen * pack
@@ -3438,8 +3450,13 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         keys = []
         for i in sorted(self.sparse_layers):
             backend = self.attn[i]
-            config = backend.m3_config
-            dtype = torch.float8_e4m3fn if backend.indexer_kv_dtype == "fp8" else torch.bfloat16
+            attn_layer_config = backend.attn_layer_config
+            config = attn_layer_config.m3_config
+            dtype = (
+                torch.float8_e4m3fn
+                if backend.sparse_params.indexer_kv_dtype == "fp8"
+                else torch.bfloat16
+            )
             for qlen in sorted(set(query_lens)):
                 if not runner.is_supported(
                     q_dtype=dtype,
@@ -4971,7 +4988,7 @@ class DecodeTarget:
         """
         core = self.core
         backend = core.attn[i]
-        config = backend.m3_config
+        config = backend.attn_layer_config.m3_config
         num_tokens = int(q.shape[0])
         rows = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)

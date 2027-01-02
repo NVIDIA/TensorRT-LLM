@@ -831,7 +831,9 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
         indexer=None,
         sparse_params=SimpleNamespace(enable_kv_cache_offload=False),
         get_local_layer_idx=Mock(return_value=3),
-        _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
+        attn_layer_config=SimpleNamespace(
+            _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
+        ),
     )
     backend._remap_topk_to_global = MethodType(DSATrtllmAttention._remap_topk_to_global, backend)
     backend._grouped_remap_topk_to_global = Mock(return_value=None)
@@ -2192,7 +2194,8 @@ def test_group_remap_dispatch_and_fallback(monkeypatch, rubin):
     md.num_tokens, md.num_ctx_tokens = num_tokens, 0
     md.sparse_metadata_params = SimpleNamespace(enable_kv_cache_offload=False)
     md.has_mixed_precision_high_rows = False
-    leader.sparse_params = follower.sparse_params = md.sparse_metadata_params
+    for backend in (leader, follower):
+        backend.attn_layer_config = SimpleNamespace(sparse_params=md.sparse_metadata_params)
     leader.indexer = SimpleNamespace(forward_from_projected=Mock(return_value=topk))
     args = AttentionForwardArgs(
         attention_input_type=AttentionInputType.generation_only,

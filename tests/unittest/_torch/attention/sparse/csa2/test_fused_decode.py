@@ -543,7 +543,7 @@ def test_module_dspark_generation_with_reindex(monkeypatch, dspark_cache):
         CSA2Mode.REINDEX,
         CSA2Mode.REUSE,
     ]
-    assert all(model.backend.fused_decode for model in layers)
+    assert all(model.backend.attn_layer_config.fused_decode for model in layers)
     cached = _dspark_prefill(layers, manager, requests)
     generation_rows = DSPARK_ROWS * len(cached)
     # Pure verification, then a mixed iteration in which a fresh prompt prefills first.
@@ -559,10 +559,10 @@ def test_module_dspark_generation_with_reindex(monkeypatch, dspark_cache):
         # The staged baseline runs the same step on its own metadata.
         staged_metadata, _ = _dspark_step(manager, requests, cached, mixed)
         for model in layers:
-            model.backend.fused_decode = False
+            model.backend.attn_layer_config.fused_decode = False
         staged = _forward(layers, staged_metadata, step)
         for model in layers:
-            model.backend.fused_decode = True
+            model.backend.attn_layer_config.fused_decode = True
         assert any(not key[4] for key in staged_metadata._csa2_query_tiles)
         for layer_idx, (new, old, call) in enumerate(zip(fused, staged, calls)):
             rows = slice(new.shape[0] - generation_rows, new.shape[0])
@@ -629,7 +629,7 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
             layer_idx=layer_idx,
             max_positions=DSPARK_MAX_SEQ,
         )
-        assert model.backend.fused_decode and model._o_a_mxfp8_scale is not None
+        assert model.backend.attn_layer_config.fused_decode and model._o_a_mxfp8_scale is not None
         model._fp8_q_min_tokens = 1
         for linear in (model.wq_a, model.wq_b, model.wkv):
             linear.quant_method.tune_mxfp8_backends = True
@@ -758,7 +758,7 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
     manager, requests = large_decode_cache
     layers = _attention_layers(manager.layout)
-    assert [model.backend.gen_fmha_layer for model in layers] == GEN_FMHA_LAYERS
+    assert [model.backend.attn_layer_config.gen_fmha_layer for model in layers] == GEN_FMHA_LAYERS
     cached = [request.prompt_len - DSPARK_ROWS for request in requests]
     start = 0
     while start < len(requests):
@@ -793,7 +793,7 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     with monkeypatch.context() as patch:
         patch.setattr(csa2_backend, "_GEN_FMHA_MIN_ROWS", 1 << 30)
         for model in layers:
-            patch.setattr(model.backend, "fused_decode", False)
+            patch.setattr(model.backend.attn_layer_config, "fused_decode", False)
         cubin = _forward(layers, _large_decode_step(manager, requests, cached), hidden)
     monkeypatch.setattr(gen_fmha, "gen_sparse_attention", record_core)
     with monkeypatch.context() as patch:

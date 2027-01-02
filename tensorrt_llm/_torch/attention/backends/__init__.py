@@ -14,6 +14,7 @@
 # limitations under the License.
 from ...flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from .interface import AttentionBackend, AttentionForwardArgs, AttentionMetadata
+from .layer_config import AttentionLayerConfig, AttentionLayerConfigExtension
 from .sparse import (get_sparse_attn_kv_cache_manager,
                      resolve_sparse_attn_kv_cache_manager)
 from .trtllm import AttentionInputType, TrtllmAttention, TrtllmAttentionMetadata
@@ -24,6 +25,8 @@ __all__ = [
     "AttentionBackend",
     "AttentionForwardArgs",
     "AttentionInputType",
+    "AttentionLayerConfig",
+    "AttentionLayerConfigExtension",
     "TrtllmAttention",
     "TrtllmAttentionMetadata",
     "VanillaAttention",

@@ -31,6 +31,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.utils import log_attention_failure_context
 
 pytestmark = pytest.mark.cpu_only
@@ -216,15 +217,13 @@ def test_trtllm_forward_logs_and_reraises_kernel_failure(monkeypatch) -> None:
             raise original
 
     backend = TrtllmAttention.__new__(TrtllmAttention)
-    backend.sparse_params = None
-    backend.is_mla_enable = False
-    backend.num_heads = num_heads
-    backend.num_kv_heads = num_kv_heads
-    backend.head_dim = head_dim
-    backend.layer_idx = 5
-    backend.local_layer_idx = 0
-    backend.kv_scale_orig_quant = None
-    backend.kv_scale_quant_orig = None
+    backend.attn_layer_config = AttentionLayerConfig(
+        layer_idx=5,
+        local_layer_idx=0,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+    )
     backend.print_skip_softmax_stat = False
     backend._fmha_manager = SimpleNamespace(select=lambda *a, **k: _ThrowingFmha())
     # Skip rope-table growth; it dereferences rope_params we do not construct.

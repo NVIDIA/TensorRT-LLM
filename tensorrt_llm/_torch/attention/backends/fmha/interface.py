@@ -24,10 +24,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArg
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 class FmhaPhase(str, Enum):
@@ -56,19 +54,19 @@ class Fmha(ABC):
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
 
-    def __init__(self, attn: "TrtllmAttention"):
-        self._attn_ref: weakref.ReferenceType["TrtllmAttention"] = weakref.ref(attn)
+    def __init__(self, attn: "AttentionLayerConfig"):
+        self._attn_ref: weakref.ReferenceType["AttentionLayerConfig"] = weakref.ref(attn)
 
     @property
-    def attn(self) -> "TrtllmAttention":
+    def attn(self) -> "AttentionLayerConfig":
         attn = self._attn_ref()
         if attn is None:
-            raise RuntimeError("The owning TrtllmAttention instance has been garbage collected.")
+            raise RuntimeError("The AttentionLayerConfig has been garbage collected.")
         return attn
 
     @classmethod
     @final
-    def is_available(cls, attn: "TrtllmAttention") -> bool:
+    def is_available(cls, attn: "AttentionLayerConfig") -> bool:
         """Return whether this library can serve the given attention layer.
 
         Check shared capabilities before the implementation's
@@ -148,7 +146,7 @@ class Fmha(ABC):
         """Zero ``step_stats`` of ``kv_cache_manager`` (the executor calls it after warm-up)."""
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         """Check implementation-specific static restrictions after capability checks.
 
         Delegate to ``super()._is_available(attn)`` to reuse a parent hook;

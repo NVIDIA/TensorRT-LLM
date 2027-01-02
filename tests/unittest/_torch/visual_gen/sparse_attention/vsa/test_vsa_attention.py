@@ -27,11 +27,13 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import BlockSparseForwardInputs
 from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import CuTeDSLAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends.layer_config import VisualGenLayerConfig
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import backend as vsa_backend
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import kernels as vsa_kernels
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa import predictor as vsa_predictor
@@ -259,7 +261,9 @@ def _make_dense_fallback_vsa_attention() -> VSATrtllmAttention:
     attention = object.__new__(VSATrtllmAttention)
     attention.predictor = VSAPredictor(num_heads=1)
     attention._fmha_manager = SimpleNamespace(fmha_libs=[])
-    attention.quant_attention_config = None
+    attention.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=8, extensions=(VisualGenLayerConfig(),)
+    )
     return attention
 
 

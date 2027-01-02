@@ -39,8 +39,6 @@ class FakeAttention:
     quant_mode: int
     sparse_params: SparseParams | None
     position_embedding_type: int
-    # Tests attach the legacy prepend hook only when needed.
-    prepended_fmha_lib_classes: tuple[type[Fmha], ...]
 
     def __init__(self, local_layer_idx: int = 0) -> None:
         self.is_mla_enable = False
@@ -252,7 +250,7 @@ def native_forward_args(
 ) -> AttentionForwardArgs:
     """Forward arguments of a fused-QKV self-attention call writing a fresh output, as
     ``TrtllmAttention.forward`` prepares them."""
-    attn.local_layer_idx = attn.get_local_layer_idx(metadata)
+    attn.attn_layer_config.local_layer_idx = attn.attn_layer_config.get_local_layer_idx(metadata)
     values = {
         "attention_window_size": metadata.max_seq_len,
         "output": torch.empty(

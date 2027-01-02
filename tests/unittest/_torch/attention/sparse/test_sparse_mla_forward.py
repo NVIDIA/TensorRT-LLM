@@ -2446,7 +2446,8 @@ def test_forward_sparse_mla_unified_fused_q_fp8(monkeypatch, batch_name,
             if q_rope_applied:
                 position_ids = kwargs["position_ids"].reshape(-1).long()
                 rope_dim = head_dim - nope_dim
-                cache = self.mqa.rotary_cos_sin.view(-1, rope_dim, 2)
+                cache = self.mqa.attn_layer_config.rotary_cos_sin.view(
+                    -1, rope_dim, 2)
                 coefficient = cache[position_ids, :rope_dim // 2].unsqueeze(1)
                 q_pe = q_view[:, :, nope_dim:].float()
                 q0, q1 = q_pe[..., 0::2], q_pe[..., 1::2]

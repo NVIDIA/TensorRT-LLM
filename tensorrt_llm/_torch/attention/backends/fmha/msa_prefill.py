@@ -33,10 +33,8 @@ from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
     from ..sparse.minimax_m3.cache_manager import MiniMaxM3KVCacheManagerV2
     from ..sparse.minimax_m3.msa_backend import MiniMaxM3MsaSparseAttention
@@ -304,7 +302,7 @@ def run_msa_nvfp4_sparse_gqa(
 
 
 def run_msa_prefill_gqa(
-    attn: "TrtllmAttention",
+    attn: "AttentionLayerConfig",
     q: torch.Tensor,
     metadata: "TrtllmAttentionMetadata",
     output: torch.Tensor,
@@ -313,7 +311,7 @@ def run_msa_prefill_gqa(
     plan: Optional[tuple],
     row_first: int,
     num_rows: int,
-    kv_scale_quant_orig: Optional[torch.Tensor] = None,
+    nvfp4_kv_dequant_scales: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> None:
     """Run paged GQA over one row range into output in place.
 
@@ -339,13 +337,13 @@ def run_msa_prefill_gqa(
     sm_scale = (head_dim**-0.5) / float(attn.q_scaling)
 
     if getattr(manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
-        if kv_block_indexes is None or kv_scale_quant_orig is None:
+        if kv_block_indexes is None or nvfp4_kv_dequant_scales is None:
             raise RuntimeError(
                 "NVFP4 sparse prefill requires selected blocks and dequantization scales"
             )
         if row_first != 0:
             raise ValueError("NVFP4 sparse prefill must cover the context prefix")
-        k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, kv_scale_quant_orig)
+        k_scale, v_scale = nvfp4_kv_dequant_scales
         run_msa_nvfp4_sparse_gqa(
             q_view,
             k_paged,
@@ -411,7 +409,7 @@ class MsaPrefillFmha(PhasedFmha):
     """
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         from ..sparse.minimax_m3.kernels.msa_utils import is_msa_layer
 
         return is_msa_layer(attn)
@@ -467,7 +465,7 @@ class MsaPrefillFmha(PhasedFmha):
             ),
             row_first=params.seq_offset,
             num_rows=metadata.num_contexts,
-            kv_scale_quant_orig=params.fwd.kv_scale_quant_orig,
+            nvfp4_kv_dequant_scales=params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales,
         )
 
 

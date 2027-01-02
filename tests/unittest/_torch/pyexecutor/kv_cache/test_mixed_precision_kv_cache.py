@@ -1379,7 +1379,9 @@ def test_deepseek_v4_cold_page_window_redirects_rows_into_the_high_layer():
             pool_rows = torch.full_like(positions, -7)
             rows = mixed_precision_high_row_indices(
                 metadata,
-                SimpleNamespace(layer_idx=layer_idx, compress_ratio=ratio),
+                SimpleNamespace(
+                    layer_idx=layer_idx, attn_layer_config=SimpleNamespace(compress_ratio=ratio)
+                ),
                 positions[None],
                 pool_rows[None],
                 torch.ones(1, dtype=torch.int32, device="cuda"),

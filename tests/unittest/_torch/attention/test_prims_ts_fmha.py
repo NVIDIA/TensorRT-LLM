@@ -41,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
     DSACacheManager,
     DSACacheManagerV2,
@@ -94,9 +95,8 @@ class _TensorSpec:
 
 
 class _Attention:
-    _ensure_rope_table_size: Mock
     get_local_layer_idx: Callable[[AttentionMetadata], int]
-    out_head_size = TrtllmAttention.out_head_size
+    out_head_size = AttentionLayerConfig.out_head_size
 
     def __init__(
         self,
@@ -123,7 +123,7 @@ class _Attention:
         self.q_scaling = 1.0
         self.attention_chunk_size = 0
         self.rope_dim = head_dim
-        self.local_layer_idx = 0
+        self.local_layer_idx: int | None = 0
         self.rope_params = SimpleNamespace(
             dim=head_dim,
             theta=10000.0,
@@ -1471,7 +1471,6 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     attn.qk_nope_head_dim = head_dim - 64
     attn.v_head_dim = v_head_dim
     attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
-    attn._ensure_rope_table_size = Mock()
     attn.get_local_layer_idx = lambda _meta: 0
     attn.rotary_cos_sin = torch.empty(1)
     fmha = PrimsTSFmha(attn)
@@ -1662,7 +1661,6 @@ def test_mla_context_single_request_kv_indptr_and_workspace_replacement(
     attn.qk_nope_head_dim = head_dim - 64
     attn.v_head_dim = v_head_dim
     attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
-    attn._ensure_rope_table_size = Mock()
     attn.get_local_layer_idx = lambda _meta: 0
     attn.rotary_cos_sin = torch.empty(1)
     fmha = PrimsTSFmha(attn)
@@ -1866,6 +1864,8 @@ def test_context_wrapper_plans_once_and_reads_live_fixed_metadata(
         batch_size=2,
     )
 
+    attn.local_layer_idx = None
+    attn.get_local_layer_idx = lambda _meta: 0
     fmha.run_context(params)
 
     wrapper_factory.assert_called_once_with(kv_layout="HND")
@@ -1897,7 +1897,9 @@ def test_context_wrapper_plans_once_and_reads_live_fixed_metadata(
     run_kwargs = wrapper.run.call_args.kwargs
     assert run_args[0].data_ptr() == q_processed.data_ptr()
     assert run_args[0].dtype == kernel_dtype
+    assert context_preprocess.call_args.args[13] == params.local_layer_idx
     assert context_preprocess.call_args.args[35] is fp8
+    assert context_postprocess.call_args.args[12] == params.local_layer_idx
     assert context_postprocess.call_args.args[32] is fp8
     if fp8:
         assert run_kwargs["softmax_scale"].data_ptr() == bmm1.data_ptr()
@@ -2088,6 +2090,8 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
         num_requests=2,
     )
 
+    attn.local_layer_idx = None
+    attn.get_local_layer_idx = lambda _meta: 0
     fmha.run_generation(params)
 
     wrapper_factory.assert_called_once_with(kv_layout="HND")
@@ -2156,6 +2160,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
     torch.testing.assert_close(params.workspace[:32], torch.full((32,), 7, dtype=torch.uint8))
     torch.testing.assert_close(params.workspace[40:], torch.full((24,), 7, dtype=torch.uint8))
     preprocess_args = generation_preprocess.call_args.args
+    assert preprocess_args[14] == params.local_layer_idx
     assert preprocess_args[15] == params.seq_offset
     assert preprocess_args[39] == total_num_blocks
     assert generation_preprocess.call_args.kwargs["skip_fmha_workspace"] is True

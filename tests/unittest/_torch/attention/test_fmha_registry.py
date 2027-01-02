@@ -23,6 +23,7 @@ from fmha_test_utils import FakeFmha, native_batch
 from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.unfused import UnfusedFmha
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -328,7 +329,7 @@ def test_prepare_refreshes_the_plan_for_an_explicit_fmha_class(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class _AnonymousPlanner(FakeFmha):
-        def __init__(self, attn: TrtllmAttention) -> None:
+        def __init__(self, attn: AttentionLayerConfig) -> None:
             super().__init__(attn, "anonymous", [])
 
         @classmethod
@@ -365,7 +366,7 @@ def test_create_attention_keeps_explicit_fmha_configuration(
     monkeypatch: pytest.MonkeyPatch, deferred_init: bool
 ) -> None:
     class _AnonymousFmha(FakeFmha):
-        def __init__(self, attn: TrtllmAttention) -> None:
+        def __init__(self, attn: AttentionLayerConfig) -> None:
             super().__init__(attn, "anonymous", [])
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts")
@@ -396,5 +397,5 @@ def test_create_attention_keeps_explicit_fmha_configuration(
     assert rebuilt_manager is not first_manager
     assert [type(lib) for lib in rebuilt_manager.fmha_libs] == [_AnonymousFmha, UnfusedFmha]
     anonymous = rebuilt_manager.fmha_libs[0]
-    assert anonymous.attn is attn
+    assert anonymous.attn is attn.attn_layer_config
     assert anonymous is not first_anonymous

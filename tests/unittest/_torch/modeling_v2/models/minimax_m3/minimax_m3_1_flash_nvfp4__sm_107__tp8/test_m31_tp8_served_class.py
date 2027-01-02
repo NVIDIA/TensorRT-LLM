@@ -46,7 +46,9 @@ def _selector(served, monkeypatch):
     config = SimpleNamespace(**model._fsel._M3)
     config.num_index_heads = config.num_kv_heads
     monkeypatch.setattr(model, "step_contract_enabled", lambda: False)
-    return model.DecodeTarget(SimpleNamespace(attn=[SimpleNamespace(m3_config=config)])), config
+    return model.DecodeTarget(
+        SimpleNamespace(attn=[SimpleNamespace(attn_layer_config=SimpleNamespace(m3_config=config))])
+    ), config
 
 
 @pytest.mark.cpu_only

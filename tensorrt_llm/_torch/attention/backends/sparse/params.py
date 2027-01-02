@@ -194,6 +194,8 @@ class SparseRuntimeParams:
     # SkipSoftmax decode threshold; diffusion models leave it at zero.
     threshold_scale_factor_decode: float = 0.0
     block_sparse_inputs: Optional[BlockSparseForwardInputs] = None
+    # The MSA kernels require separate 16-byte-aligned K and V scale pointers.
+    nvfp4_kv_dequant_scales: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
 
 __all__ = [

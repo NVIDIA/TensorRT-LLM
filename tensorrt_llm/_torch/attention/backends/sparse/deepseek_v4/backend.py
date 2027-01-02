@@ -15,7 +15,7 @@
 
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 
@@ -32,6 +32,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantMode
 
 from ..dsa.backend import _get_nvfp4_mla_kv_cache_amax
+from ..layer_config import SparseLayerConfig
 from ..mixed_precision_high_rows import (
     mixed_precision_high_row_indices,
     overlay_mixed_precision_high_rows,
@@ -41,11 +42,14 @@ from .cache_manager import get_token_bytes
 from .compressor import Compressor
 from .indexer import DeepseekV4Indexer
 from .kernels import deepseek_v4_local_to_global_indices
+from .layer_config import DeepSeekV4LayerConfig
 from .metadata import DeepseekV4TrtllmAttentionMetadata
 from .params import DeepseekV4AttentionType, DeepSeekV4Params
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig
+
+    from .cache_manager import DeepseekV4CacheManager
 
 
 def _alloc_nvfp4_compress_fp8_scratch(
@@ -77,28 +81,29 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         return False
 
     def _configure_compress_quant_mode(self) -> None:
+        attn_layer_config = self.attn_layer_config
         source_quant_mode = (
             self.quant_config.layer_quant_mode if self.quant_config is not None else QuantMode(0)
         )
-        self._uses_nvfp4_compress = source_quant_mode.has_fp4_kv_cache()
-        if self._uses_nvfp4_compress:
-            self.quant_mode = int(
+        attn_layer_config._uses_nvfp4_compress = source_quant_mode.has_fp4_kv_cache()
+        if attn_layer_config._uses_nvfp4_compress:
+            attn_layer_config.set_quant_mode(
                 (source_quant_mode & ~QuantMode.NVFP4_KV_CACHE) | QuantMode.FP8_KV_CACHE
             )
-            self.has_fp4_kv_cache = False
-            self.has_fp8_kv_cache = True
-            self._nvfp4_global_scale = 448.0 * 6.0 / _get_nvfp4_mla_kv_cache_amax()
-            self._nvfp4_compress_scale_quant_orig = torch.full_like(
-                self.kv_cache_scaling_factor, 1.0 / self._nvfp4_global_scale
+            attn_layer_config._nvfp4_global_scale = 448.0 * 6.0 / _get_nvfp4_mla_kv_cache_amax()
+            attn_layer_config._nvfp4_compress_scale_quant_orig = torch.full_like(
+                self.kv_cache_scaling_factor, 1.0 / attn_layer_config._nvfp4_global_scale
             )
         else:
-            self._nvfp4_global_scale = 1.0
-            self._nvfp4_compress_scale_quant_orig = self.kv_scale_quant_orig
+            attn_layer_config._nvfp4_global_scale = 1.0
+            attn_layer_config._nvfp4_compress_scale_quant_orig = (
+                attn_layer_config.kv_scale_quant_orig
+            )
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         super().update_quant_config(new_quant_config)
         self._configure_compress_quant_mode()
-        if self._uses_nvfp4_compress:
+        if self.attn_layer_config._uses_nvfp4_compress:
             # The base update builds FMHA libraries before the effective cache
             # mode is converted from NVFP4 storage to FP8 execution.
             self._rebuild_fmha_manager()
@@ -131,8 +136,6 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         assert sparse_params is not None, (
             "sparse_params is required for DeepseekV4TrtllmAttention and cannot be None"
         )
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
         assert mla_params is not None, "DeepSeek-V4 attention requires MLA parameters"
         mla_params = replace(
             mla_params,
@@ -152,15 +155,21 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             mla_params=mla_params,
             skip_create_weights_in_init=skip_create_weights_in_init,
             attention_chunk_size=attention_chunk_size,
+            extensions=(
+                SparseLayerConfig(sparse_attention_config=sparse_attention_config),
+                DeepSeekV4LayerConfig(
+                    compress_ratio=sparse_attention_config.compress_ratios[layer_idx]
+                ),
+                *kwargs.pop("extensions", ()),
+            ),
             **kwargs,
         )
 
         self._configure_compress_quant_mode()
 
-        self.sparse_attention_config = sparse_attention_config
-        self.compress_ratio = sparse_attention_config.compress_ratios[layer_idx]
-
-        if self.compress_ratio == 4:
+        attn_layer_config = self.attn_layer_config
+        compress_ratio = attn_layer_config.compress_ratio
+        if compress_ratio == 4:
             self.indexer = DeepseekV4Indexer(
                 quant_config,
                 pos_embd_params,
@@ -168,19 +177,19 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 skip_create_weights_in_init,
                 sparse_params,
                 dtype,
-                self.compress_ratio,
+                compress_ratio,
                 layer_idx,
                 aux_stream,
             )
 
-        if self.compress_ratio > 1:
+        if compress_ratio > 1:
             rms_norm_eps = 1e-6
             has_fp8_kv_cache = False
             if quant_config is not None:
                 has_fp8_kv_cache = quant_config.layer_quant_mode.has_fp8_kv_cache()
             kv_cache_dtype = (
                 "nvfp4"
-                if self._uses_nvfp4_compress
+                if attn_layer_config._uses_nvfp4_compress
                 else "fp8_pertensor"
                 if has_fp8_kv_cache
                 else "default"
@@ -188,16 +197,16 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             self.compressor = Compressor(
                 mla_params,
                 layer_idx,
-                self.compress_ratio,
+                compress_ratio,
                 rms_norm_eps,
                 skip_create_weights_in_init,
                 pos_embd_params,
                 kv_cache_dtype=kv_cache_dtype,
                 dtype=dtype,
                 rotate_activation=False,
-                nvfp4_global_scale=self._nvfp4_global_scale,
+                nvfp4_global_scale=attn_layer_config._nvfp4_global_scale,
             )
-            if self.use_fp8_ds_mla:
+            if attn_layer_config.use_fp8_ds_mla:
                 self.compressor.enable_footer_scale_cache()
 
     def _prepare_sparse_forward_args(
@@ -216,23 +225,24 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             start_idx = 0
             end_idx = metadata.num_tokens
 
+        compress_ratio = self.attn_layer_config.compress_ratio
         sparse_args = forward_args.sparse_runtime_params
-        sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][
+        sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[compress_ratio][
             start_idx:end_idx
         ]
-        if self.compress_ratio == 4 and metadata.sparse_offload_state is not None:
+        if compress_ratio == 4 and metadata.sparse_offload_state is not None:
             descriptor = metadata.sparse_offload_state.layers[self.layer_idx]
             sparse_args.aux_kv_cache_pool_ptr = descriptor.arena_base_addresses[
                 descriptor.data_buffer_index
             ]
-        elif self.compress_ratio > 1:
-            sparse_args.aux_kv_cache_pool_ptr = metadata.sparse_mla_base_ptrs[self.compress_ratio]
+        elif compress_ratio > 1:
+            sparse_args.aux_kv_cache_pool_ptr = metadata.sparse_mla_base_ptrs[compress_ratio]
         else:
             sparse_args.aux_kv_cache_pool_ptr = None
 
         metadata.num_sparse_topk = (
-            self.sparse_attention_config.window_size
-            + metadata.max_compressed_indices[self.compress_ratio]
+            self.attn_layer_config.sparse_attention_config.window_size
+            + metadata.max_compressed_indices[compress_ratio]
         )
         return forward_args
 
@@ -270,7 +280,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Convert local indices (SWA + compressed) to global pool indices."""
         layer_idx = self.layer_idx
-        kv_cache_manager = metadata.kv_cache_manager
+        kv_cache_manager = cast("DeepseekV4CacheManager", metadata.kv_cache_manager)
         attention_input_type = forward_args.attention_input_type
 
         swa_pool_base_ptr = metadata.sparse_mla_base_ptrs[1]
@@ -279,15 +289,17 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         swa_buffer_ptr = metadata.swa_buffer_ptrs[layer_idx]
 
         # Token stride
-        index_head_dim = self.sparse_attention_config.index_head_dim
+        attn_layer_config = self.attn_layer_config
+        compress_ratio = attn_layer_config.compress_ratio
+        index_head_dim = attn_layer_config.sparse_attention_config.index_head_dim
         has_fp8_kv_cache = kv_cache_manager.dtype == DataType.FP8
         token_stride = get_token_bytes(
             self.head_dim,
             index_head_dim,
-            self.compress_ratio,
+            compress_ratio,
             DeepseekV4AttentionType.SWA,
             has_fp8_kv_cache,
-            use_fp8_ds_mla=self.use_fp8_ds_mla,
+            use_fp8_ds_mla=attn_layer_config.use_fp8_ds_mla,
         )
 
         # Select token range based on phase
@@ -311,11 +323,11 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
 
         sparse_state = None
         sparse_index_kwargs = {}
-        if self.compress_ratio > 1:
+        if compress_ratio > 1:
             compressed_buffer_ptr = metadata.compressed_buffer_ptrs[layer_idx]
-            compress_pool_base_ptr = metadata.sparse_mla_base_ptrs[self.compress_ratio]
-            block_table_compressed = metadata.compress_block_tables[self.compress_ratio]
-            if self.compress_ratio == 4:
+            compress_pool_base_ptr = metadata.sparse_mla_base_ptrs[compress_ratio]
+            block_table_compressed = metadata.compress_block_tables[compress_ratio]
+            if compress_ratio == 4:
                 sparse_backend_args = forward_args.sparse_backend_args
                 assert sparse_backend_args is not None, (
                     "sparse_backend_args is required when compress_ratio=4"
@@ -323,7 +335,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 topk_indices = sparse_backend_args.topk_indices
                 assert topk_indices is not None, "topk_indices is required when compress_ratio=4"
                 compressed_local_indices = topk_indices
-                if self.sparse_attention_config.enable_kv_cache_offload:
+                if attn_layer_config.sparse_attention_config.enable_kv_cache_offload:
                     sparse_state = metadata.sparse_offload_state
                     if (
                         sparse_state is None
@@ -337,7 +349,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                         raise RuntimeError(
                             "Prepare this layer's compressor writes before sparse attention"
                         )
-                    compressed_lengths = metadata.compressed_kv_lens_cuda[self.compress_ratio][
+                    compressed_lengths = metadata.compressed_kv_lens_cuda[compress_ratio][
                         : metadata.num_seqs
                     ]
                     fetched = kv_cache_manager.fetch_sparse_indices(
@@ -398,13 +410,18 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 quant_scale_o=(
                     forward_args.out_scale
                     if forward_args.out_scale is not None
-                    else self._unit_scale(self.kv_scale_quant_orig)
+                    else self._unit_scale(attn_layer_config.kv_scale_quant_orig)
                 ),
-                dequant_scale_q=self.kv_scale_quant_orig,
-                dequant_scale_kv=self.kv_scale_quant_orig,
+                dequant_scale_q=attn_layer_config.kv_scale_quant_orig,
+                dequant_scale_kv=attn_layer_config.kv_scale_quant_orig,
                 host_bmm1_scale=1.0
                 / (
-                    self.q_scaling * math.sqrt(float(self.qk_nope_head_dim + self.qk_rope_head_dim))
+                    attn_layer_config.q_scaling
+                    * math.sqrt(
+                        float(
+                            attn_layer_config.qk_nope_head_dim + attn_layer_config.qk_rope_head_dim
+                        )
+                    )
                 ),
             )
 
@@ -418,33 +435,33 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             token_stride=token_stride,
             compressed_token_stride=(
                 (self.head_dim + kv_cache_manager.nvfp4_residual_dim) // 2
-                if self._uses_nvfp4_compress
+                if attn_layer_config._uses_nvfp4_compress
                 else token_stride
             ),
             block_table_compressed=block_table_compressed,
             compressed_local_indices=compressed_local_indices,
             compress_pool_base_ptr=compress_pool_base_ptr,
             compressed_buffer_ptr=compressed_buffer_ptr,
-            compress_ratio=self.compress_ratio,
-            num_compressed_indices=metadata.max_compressed_indices[self.compress_ratio],
+            compress_ratio=compress_ratio,
+            num_compressed_indices=metadata.max_compressed_indices[compress_ratio],
             **sched_kwargs,
-            split_extra=self.use_fp8_ds_mla,
+            split_extra=attn_layer_config.use_fp8_ds_mla,
             mask_invalid_pages=sparse_state is not None,
             **sparse_index_kwargs,
         )
 
-        if self.use_fp8_ds_mla:
+        if attn_layer_config.use_fp8_ds_mla:
             return result
         global_indices: torch.Tensor = result
 
         if (
-            self.compress_ratio > 1
+            compress_ratio > 1
             and metadata.has_mixed_precision_high_rows
             and kv_cache_manager.mixed_precision_low_dtype
             == kv_cache_manager.mixed_precision_high_dtype
         ):
             # Cold-page window: a selected compressed row the high layer holds is read from its row.
-            num_compressed_indices = metadata.max_compressed_indices[self.compress_ratio]
+            num_compressed_indices = metadata.max_compressed_indices[compress_ratio]
             mixed_precision_high_row_indices(
                 metadata,
                 self,
@@ -454,8 +471,8 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             )
             return global_indices, None
 
-        if self._uses_nvfp4_compress and self.compress_ratio > 1:
-            num_compressed_indices = metadata.max_compressed_indices[self.compress_ratio]
+        if attn_layer_config._uses_nvfp4_compress and compress_ratio > 1:
+            num_compressed_indices = metadata.max_compressed_indices[compress_ratio]
             compressed_indices = global_indices[:, -num_compressed_indices:].contiguous()
             if sparse_state is not None:
                 descriptor = sparse_state.layers[layer_idx]
@@ -472,14 +489,12 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                     scale_pool,
                     compressed_indices,
                     scratch,
-                    self._nvfp4_compress_scale_quant_orig,
+                    attn_layer_config._nvfp4_compress_scale_quant_orig,
                     kv_cache_manager.nvfp4_residual_dim,
                     data_pool.shape[0],
                 )
             else:
-                data_pool, scale_pool = kv_cache_manager.get_compress_pool_buffers(
-                    self.compress_ratio
-                )
+                data_pool, scale_pool = kv_cache_manager.get_compress_pool_buffers(compress_ratio)
                 num_pool_tokens = data_pool.numel() // (
                     (self.head_dim + kv_cache_manager.nvfp4_residual_dim) // 2
                 )
@@ -497,7 +512,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                         scale_pool,
                         compressed_indices,
                         scratch[:num_scratch_rows].view(*compressed_indices.shape, self.head_dim),
-                        self._nvfp4_compress_scale_quant_orig,
+                        attn_layer_config._nvfp4_compress_scale_quant_orig,
                         kv_cache_manager.nvfp4_residual_dim,
                         num_pool_tokens,
                     )
@@ -507,7 +522,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                         if attention_input_type == AttentionInputType.context_only
                         else metadata.num_seqs
                     )
-                    compressed_kv_lengths = metadata.compressed_kv_lens_cuda[self.compress_ratio][
+                    compressed_kv_lengths = metadata.compressed_kv_lens_cuda[compress_ratio][
                         :request_count
                     ].contiguous()
                     total_raw_kv_tokens = int(metadata.host_total_kv_lens[0].item())
@@ -516,7 +531,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                     # Sum(floor(kv_len / ratio)) <= floor(sum(kv_len) / ratio).
                     # The latter is a host-known upper bound for the logical-token
                     # compaction workspace and avoids a device synchronization.
-                    max_compressed_kv_tokens = total_raw_kv_tokens // self.compress_ratio
+                    max_compressed_kv_tokens = total_raw_kv_tokens // compress_ratio
                     # Dynamic sparse FMHA may prefetch a full fixed-width Top-K
                     # tile even when only a short prefix is valid. Match the DSA
                     # context gather contract by keeping at least one index row's
@@ -537,7 +552,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                             compressed_kv_lengths,
                             compressed_indices,
                             scratch[:scratch_capacity].unsqueeze(1),
-                            self._nvfp4_compress_scale_quant_orig,
+                            attn_layer_config._nvfp4_compress_scale_quant_orig,
                             kv_cache_manager.nvfp4_residual_dim,
                             max_compressed_kv_tokens,
                             num_pool_tokens,

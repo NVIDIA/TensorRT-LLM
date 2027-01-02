@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+from ._dsa_layer_config import Glm52DSALayerConfig
 from ._indexer import (
     Glm52Indexer,
     transform_local_topk_and_prepare_pool_view,
@@ -53,7 +54,6 @@ class Glm52DSAAttention(TrtllmAttention):
     ):
         """Initialize DSA attention with an Indexer sub-module for sparse TopK selection."""
         sparse_attention_config = kwargs.pop("sparse_attention_config", None)
-        self.sparse_attention_config = sparse_attention_config
         if (
             sparse_params is None
             and sparse_attention_config is not None
@@ -62,8 +62,7 @@ class Glm52DSAAttention(TrtllmAttention):
             sparse_params = sparse_attention_config.to_sparse_params(layer_idx=layer_idx)
         if sparse_params is None:
             raise ValueError("sparse_params is required for DSATrtllmAttention and cannot be None")
-        kv_cache_dtype = kwargs.get("kv_cache_dtype", "auto")
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
+        dsa_config = Glm52DSALayerConfig(sparse_attention_config=sparse_attention_config)
         TrtllmAttention.__init__(
             self,
             layer_idx,
@@ -77,6 +76,7 @@ class Glm52DSAAttention(TrtllmAttention):
             mla_params=mla_params,
             skip_create_weights_in_init=skip_create_weights_in_init,
             attention_chunk_size=attention_chunk_size,
+            extensions=(dsa_config, *kwargs.pop("extensions", ())),
             **kwargs,
         )
 
@@ -85,8 +85,7 @@ class Glm52DSAAttention(TrtllmAttention):
         # MLA.forward_dsa_*). Resolved per-layer in to_sparse_params; defaults to
         # full (dense per-layer indexer). indexer=None also makes the weight
         # loader skip the (absent) shared-layer indexer weights.
-        self.is_full_indexer_layer = getattr(sparse_params, "is_full_indexer_layer", True)
-        if self.is_full_indexer_layer:
+        if getattr(sparse_params, "is_full_indexer_layer", True):
             self.indexer = Glm52Indexer(
                 quant_config,
                 pos_embd_params,
@@ -249,7 +248,9 @@ class Glm52DSAAttention(TrtllmAttention):
             num_seqs = metadata.num_contexts
             max_seq_len = metadata.max_ctx_seq_len
             block_offsets = metadata.kv_cache_block_offsets
-        assert self.is_mla_enable and self.mla_params is not None
+        attn_layer_config = self.attn_layer_config
+        mla_params = attn_layer_config.mla_params
+        assert mla_params is not None
         assert metadata.kv_cache_manager is not None
 
         beam_width = 1
@@ -261,11 +262,11 @@ class Glm52DSAAttention(TrtllmAttention):
             cached_token_indptr,
             kv_indptr,
             max_seq_len,
-            self.rotary_cos_sin,
+            attn_layer_config.rotary_cos_sin,
             self.num_heads,
-            self.mla_params.qk_nope_head_dim,
-            self.mla_params.qk_rope_head_dim,
-            self.mla_params.kv_lora_rank,
+            mla_params.qk_nope_head_dim,
+            mla_params.qk_rope_head_dim,
+            mla_params.kv_lora_rank,
             block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
@@ -275,5 +276,5 @@ class Glm52DSAAttention(TrtllmAttention):
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )

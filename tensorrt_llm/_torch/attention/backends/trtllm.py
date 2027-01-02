@@ -48,7 +48,6 @@ from tensorrt_llm.functional import (AttentionMaskType, PositionEmbeddingType,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantMode
 
 from ...distributed import cp_allgather
 from ...kimi_k3_cache_policy import get_kimi_k3_fp8_kv_layer_ids, is_kimi_k3
@@ -70,9 +69,10 @@ from .fmha.phased import _host_max
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
-from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
-                      has_fp4_mla_cache_layout, load_fp4_mla_chunked_kv_cache,
+from .fp4_mla import (can_fuse_fp4_mla_q_quant, has_fp4_mla_cache_layout,
+                      load_fp4_mla_chunked_kv_cache,
                       populate_helix_spec_buffers, scatter_fp4_mla_kv_cache)
+from .fp4_mla.fp4_mla_context import make_fp8_mla_context_forward
 from .fp4_mla.state import Fp4MlaState
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMask, AttentionMetadata,
@@ -80,6 +80,7 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         MLAParams, PositionalEmbeddingParams,
                         PredefinedAttentionMask, RopeParams,
                         merge_attention_forward_args)
+from .layer_config import AttentionLayerConfig, AttentionLayerConfigExtension
 from .mixed_precision_rows import store_mixed_precision_low_rows
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
 from .sparse.params import BlockSparseForwardInputs, SparseParams
@@ -4070,34 +4071,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     Metadata = TrtllmAttentionMetadata
     # FMHA library classes this instance tries before the registry's libraries.
     prepended_fmha_lib_classes: tuple = ()
-    # Head dimension per K/V stage of the trtllm-gen kernel for the layer's FP8 paged causal context
-    # attention with a BF16 output, taken when that kernel is precompiled; 0 keeps the kernel's own staging.
-    context_fmha_head_dim_per_stage_kv: int = 0
-    # In a context-only step with paged context FMHA, attention computes only each request's last output row
-    # (the others are zero); every row's K / V is still written.
-    context_last_rows_only: bool = False
-
-    # Layer state the native attention op reads through FmhaParams.attn. The
-    # generator (scripts/generate_fmha_params.py) collects these annotations;
-    # attributes assigned from an annotated __init__ parameter need none.
-    num_kv_heads: int
-    is_mla_enable: bool
-    v_head_dim: int
-    rope_params: RopeParams
-    q_scaling: float
-    predicted_tokens_per_seq: int
-    skip_correction_threshold: float
-    uses_spcompress: bool
-    q_lora_rank: Optional[int]
-    kv_lora_rank: Optional[int]
-    qk_nope_head_dim: Optional[int]
-    qk_rope_head_dim: Optional[int]
-    rope_append: Optional[bool]
-    rotary_inv_freq: Optional[torch.Tensor]
-    rotary_cos_sin: Optional[torch.Tensor]
-    position_embedding_type: PositionEmbeddingType
-    skip_softmax_stat: torch.Tensor
-    quant_mode: QuantMode
 
     @staticmethod
     def is_sm_version_trtllm_gen_kernel(sm):
@@ -4123,6 +4096,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context_last_rows_only: bool = False,
         fmha_libs: list[str | type["Fmha"]] | None = None,
         use_fmha_libs_env: bool = True,
+        extensions: tuple[AttentionLayerConfigExtension, ...] = (),
         **kwargs,
     ) -> None:
         """
@@ -4149,63 +4123,23 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 skip-correction.
             gqa_decode (GqaDecodeSetup): Enables the GQA decode FMHA library
                 (fmha/gqa_decode.py) for this layer.
-            context_fmha_head_dim_per_stage_kv (int): See the class attribute.
-            context_last_rows_only (bool): See the class attribute.
+            context_fmha_head_dim_per_stage_kv: Head width per FP8 context KV stage. Zero selects the default.
+            context_last_rows_only: Compute only the last output row of each context request.
             fmha_libs: Ordered FMHA names or classes for this layer. None
                 uses the default candidates.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
+            extensions: Per-layer settings to register before FMHA library selection.
         """
-        super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
-                         quant_config, **kwargs)
-        self.sparse_params = sparse_params
-        self.kv_cache_dtype = kv_cache_dtype
-        self.use_fp8_ds_mla: bool = kv_cache_dtype == "fp8_ds_mla"
-        self.is_mla_enable = mla_params is not None
-        sparse_algorithm = getattr(self.sparse_params, "algorithm", None)
-        if (self.is_mla_enable and sparse_algorithm in ("deepseek_v4", "dsa")
-                and is_sm_120f() and self.kv_cache_dtype != "fp8_ds_mla"):
+        is_mla = mla_params is not None
+        sparse_algorithm = getattr(sparse_params, "algorithm", None)
+        if (is_mla and sparse_algorithm in ("deepseek_v4", "dsa")
+                and is_sm_120f() and kv_cache_dtype != "fp8_ds_mla"):
             raise ValueError(
                 "DeepSeek-V4/DSA sparse MLA on SM120/SM121 requires "
                 "kv_cache_config.dtype='fp8_ds_mla'.")
-        self.mla_params = mla_params or MLAParams()
-        self.v_head_dim = self.mla_params.v_head_dim if self.is_mla_enable else head_dim
-
-        rope_params = None
-        if pos_embd_params is not None:
-            rope_params = pos_embd_params.rope
-        self.rope_params = rope_params or RopeParams()
-
-        self.q_scaling = q_scaling or 1.0
-        self.predicted_tokens_per_seq = self.mla_params.predicted_tokens_per_seq
-        self.attention_chunk_size = attention_chunk_size
-        self.skip_correction_threshold = _resolve_skip_correction_threshold(
-            skip_correction_threshold,
-            get_sm_version(),
-            is_mla=self.is_mla_enable)
-        self.uses_spcompress = _resolve_uses_spcompress(sparse_params,
-                                                        get_sm_version())
-
-        if self.is_mla_enable:
-            self.q_lora_rank = self.mla_params.q_lora_rank
-            self.kv_lora_rank = self.mla_params.kv_lora_rank
-            self.qk_nope_head_dim = self.mla_params.qk_nope_head_dim
-            self.qk_rope_head_dim = self.mla_params.qk_rope_head_dim
-            self.rope_append = self.mla_params.rope_append
-        else:
-            self.q_lora_rank = None
-            self.kv_lora_rank = None
-            self.qk_nope_head_dim = None
-            self.qk_rope_head_dim = None
-            self.rope_append = None
-
-        self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params(
-        )
-        self.position_embedding_type = (pos_embd_params.type
-                                        if pos_embd_params is not None else
-                                        PositionEmbeddingType.learned_absolute)
-        self.skip_softmax_stat = torch.zeros(2,
-                                             dtype=torch.uint32,
-                                             device='cuda')
+        rope = (pos_embd_params.rope
+                if pos_embd_params is not None else None) or RopeParams()
+        rotary_inv_freq, rotary_cos_sin = rope.create_rope_const_params()
         self.print_skip_softmax_stat = os.environ.get(
             "TRTLLM_PRINT_SKIP_SOFTMAX_STAT", "0") == "1"
 
@@ -4221,77 +4155,114 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self.kv_cache_scaling_factor = torch.ones(1,
                                                   dtype=torch.float32,
                                                   device='cuda')
-        self.kv_scale_quant_orig = self.kv_cache_scaling_factor
-        self.kv_scale_orig_quant = 1.0 / self.kv_cache_scaling_factor
-
-        self.local_layer_idx: Optional[int] = None
+        self.attn_layer_config = AttentionLayerConfig(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads or num_heads,
+            head_dim=head_dim,
+            mla_params=mla_params,
+            extensions=extensions,
+            q_scaling=q_scaling or 1.0,
+            attention_chunk_size=attention_chunk_size,
+            skip_correction_threshold=_resolve_skip_correction_threshold(
+                skip_correction_threshold, get_sm_version(), is_mla=is_mla),
+            uses_spcompress=_resolve_uses_spcompress(sparse_params,
+                                                     get_sm_version()),
+            sparse_params=sparse_params,
+            kv_cache_dtype=kv_cache_dtype,
+            kv_scale_quant_orig=self.kv_cache_scaling_factor,
+            kv_scale_orig_quant=1.0 / self.kv_cache_scaling_factor,
+            rope_params=rope,
+            rotary_inv_freq=rotary_inv_freq,
+            rotary_cos_sin=rotary_cos_sin,
+            position_embedding_type=(pos_embd_params.type
+                                     if pos_embd_params is not None else
+                                     PositionEmbeddingType.learned_absolute),
+            skip_softmax_stat=torch.zeros(2, dtype=torch.uint32, device="cuda"),
+            gqa_decode=gqa_decode,
+            context_fmha_head_dim_per_stage_kv=
+            context_fmha_head_dim_per_stage_kv,
+            context_last_rows_only=context_last_rows_only,
+        )
         self._fmha_libs = None if fmha_libs is None else tuple(fmha_libs)
         self._use_fmha_libs_env = use_fmha_libs_env
         self._fmha_manager: Optional[FmhaManager] = None
-        self.gqa_decode = gqa_decode
-        if context_fmha_head_dim_per_stage_kv < 0 or (
-                context_fmha_head_dim_per_stage_kv > 0
-                and head_dim % context_fmha_head_dim_per_stage_kv != 0):
-            raise ValueError(
-                f"context_fmha_head_dim_per_stage_kv="
-                f"{context_fmha_head_dim_per_stage_kv} must be 0 or divide "
-                f"head_dim={head_dim}.")
-        self.context_fmha_head_dim_per_stage_kv = context_fmha_head_dim_per_stage_kv
-        self.context_last_rows_only = context_last_rows_only
         # A GQA decode library of this layer, which plans the module's KV append and deferred prologue (set with
         # the FMHA manager).
         self.gqa_decode_fmha: Optional["GqaDecodeFmha"] = None
-        self._set_layer_quant_config(self.quant_config)
-        if not skip_create_weights_in_init:
-            self.update_quant_config(self.quant_config)
+        if skip_create_weights_in_init:
+            self._set_layer_quant_config(quant_config)
+        else:
+            self.update_quant_config(quant_config)
+
+    @property
+    def layer_idx(self) -> int:
+        return self.attn_layer_config.layer_idx
+
+    @layer_idx.setter
+    def layer_idx(self, value: int) -> None:
+        self.attn_layer_config.layer_idx = value
+        self.attn_layer_config.local_layer_idx = None
+
+    @property
+    def num_heads(self) -> int:
+        return self.attn_layer_config.num_heads
+
+    @property
+    def num_kv_heads(self) -> int:
+        return self.attn_layer_config.num_kv_heads
+
+    @property
+    def head_dim(self) -> int:
+        return self.attn_layer_config.head_dim
 
     @property
     def uses_dsa_sparse_mla(self) -> bool:
-        return getattr(self.sparse_params, "algorithm",
-                       None) in ("deepseek_v4", "dsa")
+        return self.attn_layer_config.uses_dsa_sparse_mla
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
         """Whether this layer executes dense FP4 MLA, not sparse NVFP4 storage."""
-        return (self.is_mla_enable and self.has_fp4_kv_cache
-                and self.sparse_params is None)
+        return self.attn_layer_config.uses_fp4_mla_attention
+
+    @property
+    def has_fp8_kv_cache(self) -> bool:
+        return self.attn_layer_config.has_fp8_kv_cache
+
+    @property
+    def has_fp4_kv_cache(self) -> bool:
+        return self.attn_layer_config.has_fp4_kv_cache
 
     @property
     def has_fp8_context_mla(self) -> bool:
         """Whether MLA context attention with an FP8 KV cache runs the op's FP8
         context MLA FMHA, which reads FP8 Q, K and V."""
-        return (self.is_mla_enable and self.has_fp8_kv_cache
+        return (self.attn_layer_config.is_mla_enable
+                and self.attn_layer_config.has_fp8_kv_cache
                 and _has_fp8_context_mla_fmha(get_sm_version()))
 
     def _set_layer_quant_config(self,
                                 quant_config: Optional[QuantConfig]) -> None:
         self.quant_config = quant_config or QuantConfig()
-        self.quant_mode = self.quant_config.layer_quant_mode
-        self.has_fp8_qdq = self.has_fp8_kv_cache = self.has_nvfp4 = False
-        if self.quant_config is not None:
-            self.has_fp8_kv_cache = self.quant_config.layer_quant_mode.has_fp8_kv_cache(
-            )
-            self.has_fp4_kv_cache = self.quant_config.layer_quant_mode.has_fp4_kv_cache(
-            )
-
-            self.has_fp8_qdq = self.quant_config.layer_quant_mode.has_fp8_qdq()
-            self.has_fp8_block_wise = self.quant_config.layer_quant_mode.has_fp8_block_scales(
-            )
-            self.has_fp8_rowwise = self.quant_config.layer_quant_mode.has_fp8_rowwise(
-            )
-            self.has_nvfp4 = self.quant_config.layer_quant_mode.has_nvfp4()
-            self.has_w4a8_nvfp4_fp8 = self.quant_config.layer_quant_mode.has_w4a8_nvfp4_fp8(
-            )
+        attn_layer_config = self.attn_layer_config
+        attn_layer_config.set_quant_mode(self.quant_config.layer_quant_mode)
+        self.has_nvfp4 = attn_layer_config.has_nvfp4
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         self._set_layer_quant_config(new_quant_config)
         self._rebuild_fmha_manager()
 
     def _rebuild_fmha_manager(self) -> None:
-        manager = FmhaManager(self,
-                              fmha_libs=self._fmha_libs,
-                              use_fmha_libs_env=self._use_fmha_libs_env)
+        manager = FmhaManager(
+            self.attn_layer_config,
+            fmha_libs=self._fmha_libs,
+            use_fmha_libs_env=self._use_fmha_libs_env,
+            prepended_fmha_lib_classes=self.prepended_fmha_lib_classes,
+        )
         self._fmha_manager = manager
+        for fmha in manager.fmha_libs:
+            if isinstance(fmha, Fp4MlaFmha):
+                fmha.fp8_context_forward = make_fp8_mla_context_forward(self)
         from .fmha.gqa_decode import GqaDecodeFmha
         self.gqa_decode_fmha = next(
             (fmha
@@ -4491,26 +4462,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     and get_sm_version() >= 100)
 
     def get_local_layer_idx(self, metadata: TrtllmAttentionMetadata) -> int:
-        if self.local_layer_idx is not None:
-            return self.local_layer_idx
-        if metadata.kv_cache_manager is None:
-            # Uncached: recomputed each call until a cache manager appears.
-            return self.layer_idx
-        self.local_layer_idx = metadata.kv_cache_manager.layer_offsets[
-            self.layer_idx]
-        return self.local_layer_idx
+        return self.attn_layer_config.get_local_layer_idx(metadata)
 
     def get_fp4_mla_local_layer_idx(self,
                                     metadata: TrtllmAttentionMetadata) -> int:
-        """Return the compact index used by FP4 MLA-only side pools."""
-        local_layer_idx = self.get_local_layer_idx(metadata)
-        if metadata.kv_cache_manager is None:
-            return local_layer_idx
-        layout = fp4_mla_cache_layout(metadata.kv_cache_manager)
-        if layout is None:
-            raise RuntimeError(
-                "FP4 MLA requires a cache manager with compact layer mapping.")
-        return layout._fp4_mla_compact_layer_idx(local_layer_idx)
+        return self.attn_layer_config.get_fp4_mla_local_layer_idx(metadata)
 
     def use_nvfp4_output(
         self,
@@ -4537,20 +4493,13 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             tokens_per_block=metadata.tokens_per_block,
             attention_mask=attention_mask,
             use_paged_context_fmha=use_paged_context_fmha,
-            is_mla_enable=self.is_mla_enable,
+            is_mla_enable=self.attn_layer_config.is_mla_enable,
         )
 
     def get_quantize_output_dtype(
             self, use_nvfp4_output: bool) -> Optional[torch.dtype]:
-        if use_nvfp4_output:
-            # Use UINT8 as the container dtype for NVFP4.
-            return torch.uint8
-        elif (self.has_fp8_qdq or self.has_nvfp4 or self.has_fp8_block_wise
-              or self.has_fp8_rowwise
-              or self.has_w4a8_nvfp4_fp8) and (self.has_fp8_kv_cache
-                                               or self.has_fp4_kv_cache):
-            return torch.float8_e4m3fn
-        return None
+        return self.attn_layer_config.get_quantize_output_dtype(
+            use_nvfp4_output)
 
     def _compute_flash_mla_metadata(self,
                                     metadata: TrtllmAttentionMetadata) -> None:
@@ -4572,9 +4521,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             generation_num_splits,
             num_generations,
             s_q,
-            self.num_heads,
+            self.attn_layer_config.num_heads,
             1,
-            self.kv_lora_rank,
+            self.attn_layer_config.kv_lora_rank,
         )
 
     def _quantize_sage_inputs(
@@ -4593,6 +4542,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         cache. Each FMHA library decides whether it takes the quantized inputs;
         the attention op ignores them.
         """
+        attn_layer_config = self.attn_layer_config
         qk_quant_dtype = forward_args.sage_attn_qk_dtype
         if (qk_quant_dtype is None or k is None or v is None
                 or metadata.kv_cache_manager is not None):
@@ -4611,9 +4561,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         cu_seqlens_kv[1:] = metadata.seq_lens_kv_cuda[:num_seqs].cumsum(
             0, dtype=torch.int32)
         quantized = sage_quantize(
-            q.view(-1, self.num_heads, self.head_dim),
-            k.view(-1, self.num_kv_heads, self.head_dim),
-            v.view(-1, self.num_kv_heads, self.head_dim),
+            q.view(-1, attn_layer_config.num_heads, attn_layer_config.head_dim),
+            k.view(-1, attn_layer_config.num_kv_heads,
+                   attn_layer_config.head_dim),
+            v.view(-1, attn_layer_config.num_kv_heads,
+                   attn_layer_config.head_dim),
             cu_seqlens_q,
             cu_seqlens_kv,
             q_block_size=forward_args.sage_attn_num_elts_per_blk_q,
@@ -4646,17 +4598,18 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             k_summary_scale=summary.k_scale)
 
     def _ensure_rope_table_size(self, required_max_positions: int) -> None:
-        floats_per_position = self.rope_params.dim * (
-            2 if self.rope_params.duplicate_data else 1)
-        table_max_positions = (self.rotary_cos_sin.numel() //
+        attn_layer_config = self.attn_layer_config
+        rope = attn_layer_config.rope_params
+        floats_per_position = rope.dim * (2 if rope.duplicate_data else 1)
+        table_max_positions = (attn_layer_config.rotary_cos_sin.numel() //
                                floats_per_position
-                               if self.rotary_cos_sin is not None else 0)
-        self.rope_params.max_positions = max(self.rope_params.max_positions,
-                                             table_max_positions,
-                                             required_max_positions)
+                               if attn_layer_config.rotary_cos_sin is not None
+                               else 0)
+        rope.max_positions = max(rope.max_positions, table_max_positions,
+                                 required_max_positions)
         if required_max_positions > table_max_positions:
-            self.rotary_inv_freq, self.rotary_cos_sin = (
-                self.rope_params.create_rope_const_params())
+            attn_layer_config.rotary_inv_freq, attn_layer_config.rotary_cos_sin = rope.create_rope_const_params(
+            )
 
     def _has_fmha_lib(self, fmha_cls: type) -> bool:
         """Whether this layer enables ``fmha_cls``, alone or in the native fallback group."""
@@ -4675,6 +4628,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         use_paged_context_fmha: bool = False,
         is_mla_enable: bool = False,
     ) -> bool:
+        attn_layer_config = self.attn_layer_config
         if attention_mask == PredefinedAttentionMask.CAUSAL:
             mask_type = AttentionMaskType.causal
         elif attention_mask == PredefinedAttentionMask.FULL:
@@ -4683,12 +4637,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise ValueError("Unexpected attention mask type")
 
         return torch.ops.trtllm.attention_supports_nvfp4_output(
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
+            attn_layer_config.num_heads,
+            attn_layer_config.num_kv_heads,
+            attn_layer_config.head_dim,
             tokens_per_block,
             int(mask_type),
-            self.quant_mode,
+            attn_layer_config.quant_mode,
             use_paged_context_fmha,
             is_mla_enable,
             self._has_fmha_lib(TrtllmGenFmha),
@@ -4697,19 +4651,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         )
 
     def out_head_size(self, is_gen_only: bool) -> int:
-        """Per-head width of the attention output for this phase.
-
-        Single source of truth for the output buffer `create_output` allocates and
-        the view a phased FMHA library takes over it; the two must not drift. MLA
-        generation writes the latent (plus the rope part when it is not appended in
-        place), while MLA context writes the already-projected V head.
-        """
-        if not self.is_mla_enable:
-            return self.head_dim
-        if not is_gen_only:
-            return self.v_head_dim
-        return (self.kv_lora_rank if self.rope_append else self.kv_lora_rank +
-                self.qk_rope_head_dim)
+        return self.attn_layer_config.out_head_size(is_gen_only)
 
     def _is_variable_window_kernel_available(
         self,
@@ -4718,18 +4660,19 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         output_dtype: torch.dtype,
         metadata: TrtllmAttentionMetadata,
     ) -> bool:
+        attn_layer_config = self.attn_layer_config
         return torch.ops.trtllm.attention_supports_variable_window(
             dtype,
             output_dtype,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
+            attn_layer_config.num_heads,
+            attn_layer_config.num_kv_heads,
+            attn_layer_config.head_dim,
             metadata.tokens_per_block,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
             metadata.max_num_requests,
             metadata.max_context_length,
             metadata.max_seq_len,
-            self.attention_chunk_size,
+            attn_layer_config.attention_chunk_size,
             metadata.kv_cache_manager is not None,
             metadata.use_paged_context_fmha,
             self._has_fmha_lib(TrtllmGenFmha),
@@ -4740,16 +4683,18 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                       metadata: TrtllmAttentionMetadata,
                       attention_mask: AttentionMask, is_gen_only: bool,
                       **kwargs) -> List[torch.Tensor]:
+        attn_layer_config = self.attn_layer_config
         use_nvfp4_output = False
         out_dtype = None
         if is_quantize_output:
             use_nvfp4_output = self.use_nvfp4_output(metadata, attention_mask)
-            out_dtype = self.get_quantize_output_dtype(use_nvfp4_output)
+            out_dtype = attn_layer_config.get_quantize_output_dtype(
+                use_nvfp4_output)
 
         num_tokens = q.size(0)
         if out_dtype is None:
             out_dtype = q.dtype
-        v_head_size = self.out_head_size(is_gen_only)
+        v_head_size = attn_layer_config.out_head_size(is_gen_only)
         # Padded token-mode encoder graph replays leave rows no sequence covers
         # (past the last sequence or between fixed slots); they must stay finite
         # for the masked K/V loads of the next layer.
@@ -4758,7 +4703,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if use_nvfp4_output:
             num_nvfp4_elements_per_container = 2
             scaling_vector_size = 16
-            size_per_token = self.num_heads * v_head_size
+            size_per_token = attn_layer_config.num_heads * v_head_size
             output = new_output(
                 (num_tokens,
                  size_per_token // num_nvfp4_elements_per_container),
@@ -4768,41 +4713,41 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             output_sf = new_output(padded_row * padded_col, dtype=torch.uint8)
             return [output, output_sf]
         return [
-            new_output((num_tokens, self.num_heads * v_head_size),
+            new_output((num_tokens, attn_layer_config.num_heads * v_head_size),
                        dtype=out_dtype)
         ]
 
     @property
     def rope_dim(self) -> int:
-        return self.rope_params.dim
+        return self.attn_layer_config.rope_dim
 
     @property
     def rope_base(self) -> float:
-        return self.rope_params.theta
+        return self.attn_layer_config.rope_params.theta
 
     @property
     def rope_scale_type(self) -> RotaryScalingType:
-        return self.rope_params.scale_type
+        return self.attn_layer_config.rope_params.scale_type
 
     @property
     def rope_scale(self) -> float:
-        return self.rope_params.scale
+        return self.attn_layer_config.rope_params.scale
 
     @property
     def rope_short_m_scale(self) -> float:
-        return self.rope_params.short_m_scale
+        return self.attn_layer_config.rope_params.short_m_scale
 
     @property
     def rope_long_m_scale(self) -> float:
-        return self.rope_params.long_m_scale
+        return self.attn_layer_config.rope_params.long_m_scale
 
     @property
     def rope_max_positions(self) -> int:
-        return self.rope_params.max_positions
+        return self.attn_layer_config.rope_params.max_positions
 
     @property
     def rope_original_max_positions(self) -> int:
-        return self.rope_params.original_max_positions
+        return self.attn_layer_config.rope_params.original_max_positions
 
     def forward(
         self,
@@ -4814,6 +4759,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Execute the TRTLLM attention backend."""
+        attn_layer_config = self.attn_layer_config
         forward_args = merge_attention_forward_args(forward_args, kwargs)
         forward_args.softmax_stats_is_lse = False
         has_variable_window_starts = (forward_args.variable_window_token_starts
@@ -4842,11 +4788,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
 
         # Sparse mqa/gqa attention uses generation kernel which reads Q from qPtr (separate buffer).
         # Force paged context FMHA so QKV preprocessing writes Q to q_buf_2_.
-        if (self.sparse_params is not None and getattr(
-                self.sparse_params, 'algorithm', None) == 'mqa_gqa'):
+        if getattr(attn_layer_config.sparse_params, 'algorithm',
+                   None) == 'mqa_gqa':
             metadata.use_paged_context_fmha = True
 
-        if self.is_mla_enable:
+        if attn_layer_config.is_mla_enable:
             # Context MLA uses separate qkv instead of paged_context_fmha
             metadata.use_paged_context_fmha = False
 
@@ -4865,20 +4811,20 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 metadata=metadata,
                 attention_mask=forward_args.attention_mask,
                 use_paged_context_fmha=metadata.use_paged_context_fmha,
-                is_mla_enable=self.is_mla_enable,
+                is_mla_enable=attn_layer_config.is_mla_enable,
                 is_gen_only=is_gen_only,
             )
             forward_args.output = outputs[0]
             forward_args.output_sf = outputs[1] if len(outputs) == 2 else None
 
         has_q_only = False
-        if self.is_mla_enable:
+        if attn_layer_config.is_mla_enable:
             forward_args.is_fused_qkv = False
             forward_args.update_kv_cache = True
             has_q_only = k is None and v is None
         elif not metadata.is_cross and k is None and v is None:
-            q_hidden_size = self.num_heads * self.head_dim
-            qkv_hidden_size = q_hidden_size + 2 * self.num_kv_heads * self.head_dim
+            q_hidden_size = attn_layer_config.num_heads * attn_layer_config.head_dim
+            qkv_hidden_size = q_hidden_size + 2 * attn_layer_config.num_kv_heads * attn_layer_config.head_dim
             has_q_only = q.size(-1) == q_hidden_size
             forward_args.is_fused_qkv = q.size(-1) == qkv_hidden_size
             forward_args.update_kv_cache = not has_q_only
@@ -4912,8 +4858,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # so we skip only the RoPE and do the append + scheduler init here: the
         # generation FMHA only reads the cache, and the native generation path
         # needs the scheduler buffers.
-        if (self.is_mla_enable and forward_args.skip_mla_rope_generation
-                and not getattr(self, "use_fp8_ds_mla", False)
+        if (attn_layer_config.is_mla_enable
+                and forward_args.skip_mla_rope_generation
+                and not attn_layer_config.use_fp8_ds_mla
                 and forward_args.attention_input_type
                 == AttentionInputType.generation_only):
             num_ctx = metadata.num_contexts
@@ -4927,7 +4874,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             cu_q = torch.zeros(n_gen + 1, dtype=torch.int32, device=q.device)
             cu_kv = torch.zeros(n_gen + 1, dtype=torch.int32, device=q.device)
             cu_q[1:] = torch.cumsum(gen_q_lens, dim=0).to(
-                torch.int32) * self.num_heads
+                torch.int32) * attn_layer_config.num_heads
             cu_kv[1:] = torch.cumsum(gen_kv_lens, dim=0).to(torch.int32)
             forward_args.cu_q_seqlens = cu_q
             forward_args.cu_kv_seqlens = cu_kv
@@ -4960,7 +4907,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     # Passing the local offset double-maps and breaks hybrid
                     # models whose KV manager covers a masked layer subset
                     # (e.g. Kimi K3).
-                    self.layer_idx,
+                    attn_layer_config.layer_idx,
                     forward_args.latent_cache,
                 )
             else:
@@ -4973,7 +4920,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 from .utils import append_mla_latent_cache
                 append_mla_latent_cache(
                     metadata.kv_cache_manager,
-                    self.get_local_layer_idx(metadata),
+                    attn_layer_config.get_local_layer_idx(metadata),
                     metadata.request_ids,
                     metadata.seq_lens.tolist(),
                     metadata.kv_cache_params.num_cached_tokens_per_seq,
@@ -4996,8 +4943,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self._compute_flash_mla_metadata(metadata)
             metadata._flash_mla_metadata_valid = True
 
+        local_layer_idx = attn_layer_config.get_local_layer_idx(metadata)
+        if metadata.kv_cache_manager is not None:
+            attn_layer_config.local_layer_idx = local_layer_idx
+
         # Blackwell first_sparse: refresh at layer 0 before kernel launch.
-        if self.get_local_layer_idx(metadata) == 0 and (
+        if local_layer_idx == 0 and (
                 metadata.spec_bl_tree_first_sparse_mask_offset_kv is not None
                 and metadata._seq_lens_cuda is not None):
             metadata.update_blackwell_first_sparse_mask_offset()
@@ -5009,8 +4960,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 forward_args.cross_kv = torch.cat([k_flat, v_flat],
                                                   dim=1).contiguous()
 
-            q_hidden_size = self.num_heads * self.head_dim
-            kv_hidden_size = self.num_kv_heads * self.head_dim
+            q_hidden_size = attn_layer_config.num_heads * attn_layer_config.head_dim
+            kv_hidden_size = attn_layer_config.num_kv_heads * attn_layer_config.head_dim
             qkv_hidden_size = q_hidden_size + 2 * kv_hidden_size
             if q.shape[1] == q_hidden_size:
                 fused_q = q.new_zeros((q.shape[0], qkv_hidden_size))
@@ -5023,16 +4974,17 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             forward_args.is_fused_qkv = True
 
         attention_input_type = forward_args.attention_input_type
-        if not self.is_mla_enable:
+        if not attn_layer_config.is_mla_enable:
             if forward_args.is_fused_qkv:
-                qkv_hidden_size = (self.num_heads +
-                                   2 * self.num_kv_heads) * self.head_dim
+                qkv_hidden_size = (attn_layer_config.num_heads +
+                                   2 * attn_layer_config.num_kv_heads
+                                   ) * attn_layer_config.head_dim
                 assert q.shape[1] == qkv_hidden_size
             else:
-                q_hidden_size = self.num_heads * self.head_dim
+                q_hidden_size = attn_layer_config.num_heads * attn_layer_config.head_dim
                 assert q.shape[1] == q_hidden_size
                 if forward_args.update_kv_cache:
-                    kv_hidden_size = self.num_kv_heads * self.head_dim
+                    kv_hidden_size = attn_layer_config.num_kv_heads * attn_layer_config.head_dim
                     assert k.shape[1] == kv_hidden_size
                     assert v.shape[1] == kv_hidden_size
             num_tokens = q.shape[0]
@@ -5046,20 +4998,21 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             ) > 0
             if attention_input_type == AttentionInputType.context_only and is_sparse_attn:
                 assert k is None and v is None
-                qkv_hidden_size = self.num_heads * (self.kv_lora_rank +
-                                                    self.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.kv_lora_rank
             elif attention_input_type == AttentionInputType.context_only:
                 assert k is not None and v is not None
-                qkv_hidden_size = self.num_heads * (self.qk_nope_head_dim +
-                                                    self.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.qk_nope_head_dim
             elif attention_input_type == AttentionInputType.generation_only:
                 assert k is None and v is None
-                qkv_hidden_size = self.num_heads * (self.kv_lora_rank +
-                                                    self.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.kv_lora_rank
             else:
                 raise ValueError(
                     "In MLA, TrtllmAttention can only support context_only or generation_only, not mixed."
                 )
+            assert q_nope_dim is not None
+            assert attn_layer_config.qk_rope_head_dim is not None
+            qkv_hidden_size = attn_layer_config.num_heads * (
+                q_nope_dim + attn_layer_config.qk_rope_head_dim)
             assert q.shape[
                 1] == qkv_hidden_size, f"q.shape[1] must be equal to qkv_hidden_size, got {q.shape[1]=}, {qkv_hidden_size=}"
 
@@ -5071,11 +5024,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
 
         self._ensure_rope_table_size(metadata.max_seq_len)
 
-        # Prime `self.local_layer_idx` so FMHA implementations read a
-        # populated int rather than the `None` placeholder.
-        # The call is a fast cache hit after the first forward.
-        self.local_layer_idx = self.get_local_layer_idx(metadata)
-        if metadata.spec_decoding_bl_tree_mask is not None and self.local_layer_idx == 0:
+        if metadata.spec_decoding_bl_tree_mask is not None and local_layer_idx == 0:
             metadata.spec_decoding_bl_tree_mask.zero_()
             # prepareCustomMask ORs into whichever mask a domain is handed.
             domain_masks = metadata.locality_domain_spec_decoding_bl_tree_masks
@@ -5084,14 +5033,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     mask.zero_()
 
         if self.print_skip_softmax_stat:
-            self.skip_softmax_stat.zero_()
+            attn_layer_config.skip_softmax_stat.zero_()
 
         # Propagate the KV cache manager's SWA window to the FMHA kernel when
         # the model does not specify one, so paged-context attention does not
         # read stale page-table entries (BAD_PAGE_INDEX).
         if forward_args.attention_window_size is None and metadata.kv_cache_manager is not None:
             window = metadata.kv_cache_manager.max_attention_window_vec[
-                self.local_layer_idx]
+                local_layer_idx]
             if window is not None:
                 forward_args.attention_window_size = window
         if forward_args.attention_window_size is None:
@@ -5115,9 +5064,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # `isKVCacheQuantized` is true and don't check for nullptr, so
         # passing `None` crashes with illegal memory access.
         if forward_args.kv_scale_orig_quant is None:
-            forward_args.kv_scale_orig_quant = self.kv_scale_orig_quant
+            forward_args.kv_scale_orig_quant = attn_layer_config.kv_scale_orig_quant
         if forward_args.kv_scale_quant_orig is None:
-            forward_args.kv_scale_quant_orig = self.kv_scale_quant_orig
+            forward_args.kv_scale_quant_orig = attn_layer_config.kv_scale_quant_orig
 
         # max_context_q_len_override is only set when encoder CUDA graphs are enabled.
         if metadata.max_context_q_len_override is not None:
@@ -5147,8 +5096,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 partitions = ((q, k, v, forward_args), )
             try:
                 for q_part, k_part, v_part, part_args in partitions:
-                    fmha = self._fmha_manager.select(self, q_part, k_part,
-                                                     v_part, metadata,
+                    fmha = self._fmha_manager.select(attn_layer_config, q_part,
+                                                     k_part, v_part, metadata,
                                                      part_args)
 
                     if fmha is None:
@@ -5183,7 +5132,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             raise RuntimeError(
                                 f"{feature_desc} requires a fused paged-context FMHA "
                                 f"kernel, but no enabled library serves head_dim="
-                                f"{self.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
+                                f"{attn_layer_config.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
                                 f"{getattr(metadata.kv_cache_manager, 'dtype', 'unknown')}, "
                                 f"tokens_per_block={metadata.tokens_per_block}). The "
                                 "unfused path cannot attend to cached KV without "
@@ -5203,18 +5152,18 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                      part_args)
                     except RuntimeError as exc:
                         log_attention_failure_context(
-                            type(self).__name__, self.layer_idx, metadata,
-                            part_args.attention_window_size, exc)
+                            type(self).__name__, attn_layer_config.layer_idx,
+                            metadata, part_args.attention_window_size, exc)
                         raise
             finally:
                 if partition_gen is not None:
                     partition_gen.close()
 
         if self.print_skip_softmax_stat:
-            total_blocks, skipped_blocks = self.skip_softmax_stat
+            total_blocks, skipped_blocks = attn_layer_config.skip_softmax_stat
             if total_blocks != 0:
                 print(
-                    f"SKIP_SOFTMAX_STAT: layer{self.layer_idx}: {skipped_blocks} / {total_blocks}"
+                    f"SKIP_SOFTMAX_STAT: layer{attn_layer_config.layer_idx}: {skipped_blocks} / {total_blocks}"
                     f" = {skipped_blocks / total_blocks * 100: .2f}%")
 
         if forward_args.output_sf is None:
@@ -5235,7 +5184,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         the other domain's stream; the result is still correct. Context rows
         follow their owning domain when the runner could sort them.
         """
-        if not _locality_domain_attention_enabled(self, metadata, forward_args):
+        attn_layer_config = self.attn_layer_config
+        if not _locality_domain_attention_enabled(attn_layer_config, metadata,
+                                                  forward_args):
             yield q, k, v, forward_args
             return
 
@@ -5248,7 +5199,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # KV length, not by Q length, so the k/v slice differs from q's.
         is_gen_only = (forward_args.attention_input_type ==
                        AttentionInputType.generation_only)
-        dense_ctx_kv = (self.is_mla_enable and forward_args.attention_input_type
+        dense_ctx_kv = (attn_layer_config.is_mla_enable
+                        and forward_args.attention_input_type
                         == AttentionInputType.context_only
                         and forward_args.latent_cache is None)
         if metadata.locality_domain_runtime is None:
@@ -5419,9 +5371,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
 
     def supports_mla_rope_mixing(self) -> bool:
         # The MLA RoPE kernels mix the RoPE part of a 512 + 64 latent whose RoPE they append.
-        return bool(self.is_mla_enable and self.rope_append
-                    and self.kv_lora_rank == 512
-                    and self.qk_rope_head_dim == 64)
+        attn_layer_config = self.attn_layer_config
+        return bool(attn_layer_config.is_mla_enable
+                    and attn_layer_config.rope_append
+                    and attn_layer_config.kv_lora_rank == 512
+                    and attn_layer_config.qk_rope_head_dim == 64)
 
     @classmethod
     def support_fused_qkv(cls) -> bool:
@@ -5454,7 +5408,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self,
         metadata: TrtllmAttentionMetadata,
     ) -> bool:
-        return (self.is_mla_enable and metadata.kv_cache_manager is not None
+        return (self.attn_layer_config.is_mla_enable
+                and metadata.kv_cache_manager is not None
                 and metadata.enable_context_mla_with_cached_kv
                 and metadata.num_ctx_cached_tokens > 0)
 
@@ -5462,7 +5417,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self,
         metadata: TrtllmAttentionMetadata,
     ) -> bool:
-        return (self.is_mla_enable and metadata.kv_cache_manager is not None
+        return (self.attn_layer_config.is_mla_enable
+                and metadata.kv_cache_manager is not None
                 and metadata.enable_context_mla_with_cached_kv
                 and metadata.num_ctx_cached_tokens > 0
                 and metadata.runtime_features.chunked_prefill)
@@ -5472,7 +5428,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         metadata: TrtllmAttentionMetadata,
     ) -> bool:
         """KV cache reuse / chunked prefill MLA context check for warmup, do not check num_ctx_cached_tokens."""
-        return (self.is_mla_enable and metadata.kv_cache_manager is not None
+        return (self.attn_layer_config.is_mla_enable
+                and metadata.kv_cache_manager is not None
                 and metadata.enable_context_mla_with_cached_kv)
 
     def load_paged_kv_cache_for_mla(
@@ -5481,8 +5438,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         out_dtype: torch.dtype,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        attn_layer_config = self.attn_layer_config
+        mla = attn_layer_config.mla_params
         assert out_dtype in [torch.float16, torch.bfloat16, torch.float32]
-        assert self.is_mla_enable and self.mla_params is not None
+        assert mla is not None
         assert metadata.kv_cache_manager is not None
         assert metadata.max_ctx_kv_len > 0
         assert metadata.num_ctx_cached_tokens + metadata.num_ctx_tokens == metadata.host_ctx_kv_indptr[
@@ -5500,13 +5459,13 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
             None,  # kv_scale_quant_orig
-            self.get_local_layer_idx(metadata),
-            self.mla_params.kv_lora_rank,
-            self.mla_params.qk_rope_head_dim,
+            attn_layer_config.get_local_layer_idx(metadata),
+            mla.kv_lora_rank,
+            mla.qk_rope_head_dim,
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )
 
         return compressed_kv, k_pe
@@ -5521,21 +5480,23 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         out_dtype: torch.dtype,
         helix_plan: HelixMlaChunkPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        attn_layer_config = self.attn_layer_config
+        mla = attn_layer_config.mla_params
         assert out_dtype in [torch.float16, torch.bfloat16, torch.float32]
-        assert self.is_mla_enable and self.mla_params is not None
+        assert mla is not None
         assert metadata.kv_cache_manager is not None
 
         if self.uses_fp4_mla_attention:
             return load_fp4_mla_chunked_kv_cache(
                 metadata,
-                self.layer_idx,
+                attn_layer_config.layer_idx,
                 num_ctx_cached_tokens=num_ctx_cached_tokens,
                 cu_chunked_seq_len=cu_chunked_seq_len,
                 chunked_global_offset=chunked_global_offset,
                 chunked_max_seq_len=chunked_max_seq_len,
                 out_dtype=out_dtype,
-                kv_lora_rank=self.mla_params.kv_lora_rank,
-                qk_rope_head_dim=self.mla_params.qk_rope_head_dim,
+                kv_lora_rank=mla.kv_lora_rank,
+                qk_rope_head_dim=mla.qk_rope_head_dim,
             )
         if helix_plan is not None:
             mapping = metadata.kv_cache_manager.mapping
@@ -5548,10 +5509,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     helix_plan.max_local_seq_len, out_dtype)
                 local = torch.cat((local_kv, local_pe), dim=-1)
             else:
-                local = torch.empty((0, self.mla_params.kv_lora_rank +
-                                     self.mla_params.qk_rope_head_dim),
-                                    dtype=out_dtype,
-                                    device=cu_chunked_seq_len.device)
+                local = torch.empty(
+                    (0, mla.kv_lora_rank + mla.qk_rope_head_dim),
+                    dtype=out_dtype,
+                    device=cu_chunked_seq_len.device)
             # Every rank enters the collective using the same global plan,
             # including ranks with no tokens in this history iteration.
             gathered = cp_allgather(local,
@@ -5563,14 +5524,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 gathered, cu_chunked_seq_len, chunked_global_offset,
                 helix_plan.cu_seq_lens, helix_plan.local_offsets,
                 helix_plan.rank_offsets,
-                metadata.kv_cache_manager.tokens_per_block,
-                self.mla_params.kv_lora_rank, self.mla_params.qk_rope_head_dim)
+                metadata.kv_cache_manager.tokens_per_block, mla.kv_lora_rank,
+                mla.qk_rope_head_dim)
 
         if metadata.max_ctx_cached_token_len == 0:
-            empty_kv = torch.empty((0, self.mla_params.kv_lora_rank),
+            empty_kv = torch.empty((0, mla.kv_lora_rank),
                                    dtype=out_dtype,
                                    device=cu_chunked_seq_len.device)
-            empty_k_pe = torch.empty((0, self.mla_params.qk_rope_head_dim),
+            empty_k_pe = torch.empty((0, mla.qk_rope_head_dim),
                                      dtype=out_dtype,
                                      device=cu_chunked_seq_len.device)
             return empty_kv, empty_k_pe
@@ -5587,14 +5548,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
             None,  # kv_scale_quant_orig
-            self.get_local_layer_idx(metadata),
-            self.mla_params.kv_lora_rank,
-            self.mla_params.qk_rope_head_dim,
+            attn_layer_config.get_local_layer_idx(metadata),
+            mla.kv_lora_rank,
+            mla.qk_rope_head_dim,
             metadata.kv_cache_manager.tokens_per_block,
             chunked_max_seq_len,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
         )
         return output_kv, output_k_pe
 
@@ -5605,7 +5566,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         metadata: TrtllmAttentionMetadata,
     ) -> None:
         """Apply Q/K RoPE and append one context chunk to FP4 MLA V2 storage."""
-        if not self.uses_fp4_mla_attention or self.mla_params is None:
+        attn_layer_config = self.attn_layer_config
+        mla = attn_layer_config.mla_params
+        if not self.uses_fp4_mla_attention or mla is None:
             raise RuntimeError(
                 "FP4 MLA context append requires dense FP4 MLA attention.")
         if (metadata.fp4_mla_state is None
@@ -5616,14 +5579,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         hp_pool_updated = scatter_fp4_mla_kv_cache(
             metadata,
             latent_cache[:metadata.num_ctx_tokens],
-            self.layer_idx,
+            attn_layer_config.layer_idx,
             token_offset=0,
             phase="context",
-            local_layer=self.get_fp4_mla_local_layer_idx(metadata),
-            v_head_dim=self.mla_params.kv_lora_rank,
-            rotary_cos_sin=self.rotary_cos_sin,
+            local_layer=attn_layer_config.get_fp4_mla_local_layer_idx(metadata),
+            v_head_dim=mla.kv_lora_rank,
+            rotary_cos_sin=attn_layer_config.rotary_cos_sin,
             q_context=q,
-            q_nope_head_dim=self.mla_params.qk_nope_head_dim,
+            q_nope_head_dim=mla.qk_nope_head_dim,
         )
         if not hp_pool_updated:
             raise RuntimeError(
@@ -5669,7 +5632,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         metadata: TrtllmAttentionMetadata,
         **kwargs,
     ) -> None:
-        assert self.is_mla_enable and self.mla_params is not None
+        attn_layer_config = self.attn_layer_config
+        mla = attn_layer_config.mla_params
+        assert mla is not None
         assert metadata.kv_cache_manager is not None
 
         # Ensure RoPE cos/sin table covers the sequence length before the
@@ -5685,22 +5650,23 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             metadata.ctx_cached_token_indptr,
             metadata.ctx_kv_indptr,
             metadata.max_ctx_seq_len,
-            self.rotary_cos_sin,
-            self.num_heads,
-            self.mla_params.qk_nope_head_dim,
-            self.mla_params.qk_rope_head_dim,
-            self.mla_params.kv_lora_rank,
+            attn_layer_config.rotary_cos_sin,
+            attn_layer_config.num_heads,
+            mla.qk_nope_head_dim,
+            mla.qk_rope_head_dim,
+            mla.kv_lora_rank,
             metadata.kv_cache_block_offsets,
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
             # An FP8 pool quantizes with the per-tensor scale; NVFP4 uses its block scales.
-            self.kv_scale_orig_quant if self.has_fp8_kv_cache else None,
+            attn_layer_config.kv_scale_orig_quant
+            if attn_layer_config.has_fp8_kv_cache else None,
             0,  # residual_dim
-            self.get_local_layer_idx(metadata),
+            attn_layer_config.get_local_layer_idx(metadata),
             metadata.kv_cache_manager.tokens_per_block,
             metadata.kv_cache_manager.max_seq_len,
             beam_width,
-            self.quant_mode,
+            attn_layer_config.quant_mode,
             metadata.helix_context_local_slots,
         )
 
@@ -5715,7 +5681,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         is_lse: bool = False,
     ) -> None:
         """Merge a partition using one fixed normalizer format for both inputs."""
-        assert self.is_mla_enable and self.mla_params is not None
+        mla = self.attn_layer_config.mla_params
+        assert mla is not None
         assert metadata.kv_cache_manager is not None
         torch.ops.trtllm.merge_chunked_attention_for_mla(
             merged_attn,
@@ -5726,8 +5693,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             metadata.ctx_uncached_token_indptr,  # cu_q_seq_len
             metadata.max_ctx_seq_len,  # max_q_seq_len
             merge_op,
-            self.num_heads,
-            self.mla_params.v_head_dim,
+            self.attn_layer_config.num_heads,
+            mla.v_head_dim,
             is_lse=is_lse,
         )
 
@@ -5819,7 +5786,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             latent_write_target (MlaLatentWriteTarget): Store the new latent rows there instead of in the paged cache.
         """
 
-        assert self.is_mla_enable and self.mla_params is not None
+        assert self.attn_layer_config.mla_params is not None
         assert metadata.kv_cache_manager is not None
 
         # Ensure RoPE cos/sin table covers the sequence length before the
@@ -5919,13 +5886,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         q_rope_applied: bool,
         latent_write_target: Optional[MlaLatentWriteTarget] = None,
     ) -> None:
+        attn_layer_config = self.attn_layer_config
         if latent_write_target is None:
             # Read under the caller's presentation: a ragged verify batch
             # presents a token-major block table, one row per token.
             block_offsets = metadata.kv_cache_block_offsets
             pool_pointers = metadata.kv_cache_manager.kv_cache_pool_pointers
             pool_mapping = metadata.kv_cache_manager.kv_cache_pool_mapping
-            layer_idx = self.get_local_layer_idx(metadata)
+            layer_idx = attn_layer_config.get_local_layer_idx(metadata)
             tokens_per_block = metadata.kv_cache_manager.tokens_per_block
         else:
             block_offsets = latent_write_target.block_offsets
@@ -5937,7 +5905,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             fused_q,
             q_pe,
             latent_cache,
-            self.rotary_cos_sin,
+            attn_layer_config.rotary_cos_sin,
             cu_q_seqlens,
             cu_kv_seqlens,
             fmha_scheduler_counter,
@@ -5953,27 +5921,27 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             pool_mapping,
             None,  # kv_scale_orig_quant
             None,  # kv_scale_quant_orig
-            getattr(self, "_nvfp4_mla_kv_scale_orig_quant", None),
+            getattr(attn_layer_config, "_nvfp4_mla_kv_scale_orig_quant", None),
             out_scale,
             metadata.block_ids_per_seq,
             helix_tensor_params,
-            self.predicted_tokens_per_seq,
+            attn_layer_config.predicted_tokens_per_seq,
             layer_idx,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
+            attn_layer_config.num_heads,
+            attn_layer_config.num_kv_heads,
+            attn_layer_config.head_dim,
             getattr(metadata.kv_cache_manager, "mla_kv_cache_residual_dim", 0),
             tokens_per_block,
             metadata.max_seq_len,  # attention_window_size
             metadata.beam_width,
-            self.quant_mode,
-            self.q_scaling,
-            self.q_lora_rank,
-            self.kv_lora_rank,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-            self.rope_append,
+            attn_layer_config.quant_mode,
+            attn_layer_config.q_scaling,
+            attn_layer_config.q_lora_rank,
+            attn_layer_config.kv_lora_rank,
+            attn_layer_config.qk_nope_head_dim,
+            attn_layer_config.qk_rope_head_dim,
+            attn_layer_config.v_head_dim,
+            attn_layer_config.rope_append,
             kv_norm_weight,
             kv_norm_eps,
             precomputed_cu_seqlens,
@@ -6016,22 +5984,24 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         fuse_q_quant: bool = False,
     ) -> None:
         """Apply fused generation RoPE, Q quantization, and cache update."""
-        assert self.kv_lora_rank is not None
-        assert self.qk_rope_head_dim is not None
+        attn_layer_config = self.attn_layer_config
+        assert attn_layer_config.kv_lora_rank is not None
+        assert attn_layer_config.qk_rope_head_dim is not None
 
-        if q_pe.shape[-1] != self.qk_rope_head_dim:
+        if q_pe.shape[-1] != attn_layer_config.qk_rope_head_dim:
             raise RuntimeError(
-                f"FP4 MLA q_pe last dimension must be {self.qk_rope_head_dim}, "
+                f"FP4 MLA q_pe last dimension must be {attn_layer_config.qk_rope_head_dim}, "
                 f"got {q_pe.shape[-1]}.")
-        if latent_cache.shape[-1] != self.kv_lora_rank + self.qk_rope_head_dim:
+        if latent_cache.shape[
+                -1] != attn_layer_config.kv_lora_rank + attn_layer_config.qk_rope_head_dim:
             raise RuntimeError(
                 "FP4 MLA latent_cache last dimension must be "
-                f"{self.kv_lora_rank + self.qk_rope_head_dim}, got "
+                f"{attn_layer_config.kv_lora_rank + attn_layer_config.qk_rope_head_dim}, got "
                 f"{latent_cache.shape[-1]}.")
         if not fuse_q_quant:
             raise RuntimeError(
                 "FP4 MLA generation requires fused Q quantization.")
-        if not self.rope_params.duplicate_data:
+        if not attn_layer_config.rope_params.duplicate_data:
             raise RuntimeError(
                 "FP4 MLA requires RopeParams.duplicate_data=True.")
         if not self.can_fuse_fp4_mla_q_quant(fused_q, q_pe, latent_cache,
@@ -6039,10 +6009,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise RuntimeError(
                 "FP4 MLA fused Q quantization eligibility changed before "
                 "launch.")
-        if (self.rotary_cos_sin is None or q_pe.dtype != torch.bfloat16
+        if (attn_layer_config.rotary_cos_sin is None
+                or q_pe.dtype != torch.bfloat16
                 or fused_q.dtype != torch.bfloat16
                 or latent_cache.dtype != torch.bfloat16
-                or self.rotary_cos_sin.dtype != torch.float32):
+                or attn_layer_config.rotary_cos_sin.dtype != torch.float32):
             raise RuntimeError(
                 "FP4 MLA generation requires fused BF16 RoPE/cache update "
                 "with an FP32 rotary table.")
@@ -6050,14 +6021,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         hp_pool_updated = scatter_fp4_mla_kv_cache(
             metadata,
             latent_cache,
-            self.layer_idx,
+            attn_layer_config.layer_idx,
             token_offset=getattr(metadata, "num_ctx_tokens", 0),
             phase="generation",
-            local_layer=self.get_fp4_mla_local_layer_idx(metadata),
-            v_head_dim=self.kv_lora_rank,
-            rotary_cos_sin=self.rotary_cos_sin,
+            local_layer=attn_layer_config.get_fp4_mla_local_layer_idx(metadata),
+            v_head_dim=attn_layer_config.kv_lora_rank,
+            rotary_cos_sin=attn_layer_config.rotary_cos_sin,
             q_pe=q_pe,
-            q_rope_out=fused_q[..., self.kv_lora_rank:],
+            q_rope_out=fused_q[..., attn_layer_config.kv_lora_rank:],
             q_quant_input=fused_q,
             helix_position_offsets=metadata.helix_position_offsets,
             helix_is_inactive_rank=metadata.helix_is_inactive_rank,

@@ -1059,7 +1059,7 @@ def run_one_trtllm_rubin(
         )
         # Force the THOP adapter. Its SM107 AttentionOp selects the native
         # TRTLLM-gen runner; other adapters may route back through FlashInfer.
-        attention._fmha_manager.fmha_libs = [FallbackFmha(attention)]
+        attention._fmha_manager.fmha_libs = [FallbackFmha(attention.attn_layer_config)]
 
         torch.manual_seed(8)
         num_tokens = batch * q_len

@@ -30,10 +30,8 @@ from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha, _context_max_lens
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
 
 class NativeFmha(PhasedFmha):
@@ -53,7 +51,7 @@ class NativeFmha(PhasedFmha):
     op_is_supported: ClassVar[Callable[[FmhaParams, bool], bool]]
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         is_mla = attn.is_mla_enable
         if not (cls.serves(is_mla, is_gen=False) or cls.serves(is_mla, is_gen=True)):
             return False

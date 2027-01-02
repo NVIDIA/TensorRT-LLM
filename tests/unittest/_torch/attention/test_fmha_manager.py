@@ -37,6 +37,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
@@ -1531,19 +1532,20 @@ def test_update_quant_config_replaces_manager_with_fresh_cache(
     quant_states_during_construction: list[bool] = []
 
     class _OldFmha(FakeFmha):
-        def __init__(self, attn: TrtllmAttention) -> None:
+        def __init__(self, attn: AttentionLayerConfig) -> None:
             super().__init__(attn, "old", events)
 
     class _NewFmha(FakeFmha):
-        def __init__(self, attn: TrtllmAttention) -> None:
+        def __init__(self, attn: AttentionLayerConfig) -> None:
             quant_states_during_construction.append(attn.has_fp8_kv_cache)
             super().__init__(attn, "new", events)
 
     attn = TrtllmAttention.__new__(TrtllmAttention)
     attn._fmha_libs = None
     attn._use_fmha_libs_env = False
-    attn.is_mla_enable = False
-    attn.skip_correction_threshold = 0.0
+    attn.attn_layer_config = AttentionLayerConfig(
+        layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=4
+    )
     metadata = _make_metadata(num_contexts=0, num_generations=1)
     forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
     q = torch.empty((1, 4))
@@ -1554,9 +1556,10 @@ def test_update_quant_config_replaces_manager_with_fresh_cache(
     ):
         attn.update_quant_config(None)
         old_manager = attn._fmha_manager
-        old = old_manager.select(attn, q, None, None, metadata, forward_args)
+        old = old_manager.select(attn.attn_layer_config, q, None, None, metadata, forward_args)
 
     assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha}
+    assert attn.attn_layer_config._legacy_fmha_lib_classes == (_OldFmha,)
     with patch.object(
         fmha_manager,
         "get_enabled_fmha_lib_classes",
@@ -1570,6 +1573,7 @@ def test_update_quant_config_replaces_manager_with_fresh_cache(
     assert attn._fmha_manager._cache == {}
     assert isinstance(attn._fmha_manager.fmha_libs[0], _NewFmha)
     assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha, _NewFmha}
+    assert attn.attn_layer_config._legacy_fmha_lib_classes == (_NewFmha,)
     assert quant_states_during_construction == [True]
     assert events == [("support", "old", None)]
 
@@ -1593,11 +1597,10 @@ def test_manager_without_prepended_libraries_builds_the_registry_list(declared: 
     checked: list = []
     registry = [_listed_fmha("First", True, checked), _listed_fmha("Second", True, checked)]
     attn = FakeAttention()
-    if declared:
-        attn.prepended_fmha_lib_classes = ()
-
     with patch.object(fmha_manager, "get_enabled_fmha_lib_classes", return_value=registry):
-        manager = FmhaManager(attn)
+        manager = (
+            FmhaManager(attn, prepended_fmha_lib_classes=()) if declared else FmhaManager(attn)
+        )
 
     assert [type(lib) for lib in manager.fmha_libs] == registry
     assert TrtllmAttention.prepended_fmha_lib_classes == ()
@@ -1633,9 +1636,13 @@ def test_manager_resolves_prepended_library_priority(
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     monkeypatch.setenv("TLLM_FMHA_LIBS", env)
     attn = FakeAttention()
-    attn.prepended_fmha_lib_classes = (libraries["model"],)
 
-    manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
+    manager = FmhaManager(
+        attn,
+        fmha_libs=fmha_libs,
+        use_fmha_libs_env=use_env,
+        prepended_fmha_lib_classes=(libraries["model"],),
+    )
 
     assert [type(lib) for lib in manager.fmha_libs] == [libraries[name] for name in expected]
     assert checked == [(name, attn) for name in expected]
@@ -1660,9 +1667,8 @@ def test_manager_env_override_with_anonymous_prepend(
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     monkeypatch.setenv("TLLM_FMHA_LIBS", env)
     attn = FakeAttention()
-    attn.prepended_fmha_lib_classes = (anonymous,)
 
-    manager = FmhaManager(attn)
+    manager = FmhaManager(attn, prepended_fmha_lib_classes=(anonymous,))
 
     assert [type(lib).__name__ for lib in manager.fmha_libs] == expected
     assert checked == [(name, attn) for name in expected]
@@ -1674,12 +1680,17 @@ def test_manager_skips_an_unavailable_prepended_library(
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     checked: list = []
     first = _listed_fmha("First", True, checked)
-    attn = FakeAttention()
-    attn.prepended_fmha_lib_classes = (_listed_fmha("Prepended", False, checked),)
+    attn = AttentionLayerConfig(layer_idx=0, num_heads=1, num_kv_heads=1, head_dim=4)
 
-    manager = FmhaManager(attn, fmha_libs=[first], use_fmha_libs_env=False)
+    manager = FmhaManager(
+        attn,
+        fmha_libs=[first],
+        use_fmha_libs_env=False,
+        prepended_fmha_lib_classes=(_listed_fmha("Prepended", False, checked),),
+    )
 
     assert [type(lib) for lib in manager.fmha_libs] == [first]
+    assert attn._legacy_fmha_lib_classes == (first,)
     assert [name for name, _ in checked] == ["Prepended", "First"]
     assert fmha_registry.INITIALIZED_FMHA_LIBS == {first}
 

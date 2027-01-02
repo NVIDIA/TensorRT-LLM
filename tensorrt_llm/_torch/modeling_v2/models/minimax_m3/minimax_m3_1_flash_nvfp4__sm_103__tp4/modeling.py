@@ -1474,7 +1474,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return (self.head_dim**-0.5) / float(self.attn[i].q_scaling)
+        return (self.head_dim**-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     # ---------------------------------------------------------------------------------------------- after the load
 
@@ -1785,7 +1785,7 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         only_score, page = 2, 128
         names = []
         for i in sorted(self.sparse_layers):
-            heads = int(self.attn[i].m3_config.num_index_heads)
+            heads = int(self.attn[i].attn_layer_config.m3_config.num_index_heads)
             for qlen in range(1, 130):
                 pack = fmha_api._compute_pack_factor(qlen, heads, 1)
                 packed = qlen * pack
@@ -2530,7 +2530,7 @@ class DecodeTarget:
         """
         core = self.core
         backend = core.attn[i]
-        config = backend.m3_config
+        config = backend.attn_layer_config.m3_config
         num_tokens = int(q.shape[0])
         rows = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)

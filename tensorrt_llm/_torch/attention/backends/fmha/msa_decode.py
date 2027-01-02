@@ -31,10 +31,8 @@ from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-    from tensorrt_llm._torch.attention.backends.trtllm import (
-        TrtllmAttention,
-        TrtllmAttentionMetadata,
-    )
+    from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
     from ..sparse.minimax_m3.cache_manager import MiniMaxM3KVCacheManagerV2
 
@@ -49,7 +47,7 @@ class MsaDecodeFmha(PhasedFmha):
     """
 
     @classmethod
-    def _is_available(cls, attn: "TrtllmAttention") -> bool:
+    def _is_available(cls, attn: "AttentionLayerConfig") -> bool:
         from ..sparse.minimax_m3.kernels.msa_utils import is_msa_layer
 
         return is_msa_layer(attn)
@@ -134,11 +132,10 @@ class MsaDecodeFmha(PhasedFmha):
             k_paged, v_paged = msa_paged_kv(manager, attn.layer_idx)
         nvfp4_args = {}
         if getattr(manager, "is_nvfp4_layer", lambda _: False)(attn.layer_idx):
-            from .msa_prefill import _aligned_nvfp4_dequant_scales
-
-            if params.fwd.kv_scale_quant_orig is None:
+            dequant_scales = params.fwd.sparse_runtime_params.nvfp4_kv_dequant_scales
+            if dequant_scales is None:
                 raise RuntimeError("NVFP4 sparse decode requires dequantization scales")
-            k_scale, v_scale = _aligned_nvfp4_dequant_scales(attn, params.fwd.kv_scale_quant_orig)
+            k_scale, v_scale = dequant_scales
             if offloaded:
                 scales = manager.get_sparse_arena_buffers(attn.layer_idx, "HND", scales=True)
             else:

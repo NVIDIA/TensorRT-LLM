@@ -182,7 +182,7 @@ def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
         DeepseekV4AttentionType,
     )
 
-    class _Owner:  # weak-referenceable stand-in for TrtllmAttention
+    class _Owner:  # weak-referenceable stand-in for AttentionLayerConfig
         pass
 
     class _Manager:
@@ -268,7 +268,7 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     monkeypatch.setattr(mla_decode, "BatchSparseMLADecodePagedTSWrapper", _FakeWrapper)
     monkeypatch.setattr(mla_decode, "get_prims_ts_sparse_mla_decode_workspace_size", fake_resolve)
 
-    class _Attn:  # weak-referenceable stand-in for TrtllmAttention
+    class _Attn:  # weak-referenceable stand-in for AttentionLayerConfig
         num_heads = 16
         sparse_attention_config = SimpleNamespace(
             window_size=128, enable_kv_cache_offload=False, enable_heuristic_topk=False
@@ -415,7 +415,9 @@ def test_plan_keeps_the_hole_checking_path(monkeypatch, offload, heuristic_topk)
     class _Attn:
         num_heads = 16
         sparse_attention_config = SimpleNamespace(
-            window_size=128, enable_kv_cache_offload=offload, enable_heuristic_topk=heuristic_topk
+            window_size=128,
+            enable_kv_cache_offload=offload,
+            enable_heuristic_topk=heuristic_topk,
         )
 
     attn = _Attn()  # the library only holds a weak reference to its attention module
@@ -468,13 +470,13 @@ class _OffloadAttn:
     """A ratio-4 BF16 DeepSeek-V4 layer, as much of it as the adapter's forward reads."""
 
     num_heads = 16
-    compress_ratio = 4
     layer_idx = 0
     qk_nope_head_dim = 448
     qk_rope_head_dim = ROPE
     q_scaling = 1.0
 
     def __init__(self, offload: bool):
+        self.compress_ratio = 4
         self.sparse_attention_config = SimpleNamespace(
             window_size=BLOCK, enable_kv_cache_offload=offload, enable_heuristic_topk=False
         )
@@ -1226,12 +1228,12 @@ def test_warmup_collects_only_enabled_layer_profiles(monkeypatch) -> None:
         ("fallback_first", False, True, torch.bfloat16),
     ):
         attn = Mock(spec=DeepseekV4TrtllmAttention)
-        attn.compress_ratio = 4
+        config = Mock(compress_ratio=4, is_mla_enable=True, attn_sink=None)
+        attn.attn_layer_config = config
         attn.attn_sink = object() if sinks else None
-        attn.is_mla_enable = True
-        libraries = [FallbackFmha(attn)] if enabled == "fallback_first" else []
+        libraries = [FallbackFmha(config)] if enabled == "fallback_first" else []
         if enabled != "disabled":
-            libraries.append(PrimsTSSparseMlaFmha(attn))
+            libraries.append(PrimsTSSparseMlaFmha(config))
         attn._fmha_manager = SimpleNamespace(fmha_libs=libraries)
         layer = MLA.__new__(MLA)
         torch.nn.Module.__init__(layer)

@@ -794,18 +794,18 @@ def create_helix_attention(
 
 def _install_identity_rope_table(backend) -> None:
     """Identity values (cos 1, sin 0) in ``backend``'s RoPE table, its shape kept, and kept through every resize."""
-    if backend.rotary_cos_sin is None:
+    if backend.attn_layer_config.rotary_cos_sin is None:
         raise RuntimeError(
             "the Helix MLA backend has no RoPE table; check pos_embd_params has a rope dim > 0"
         )
-    _write_identity_rope_values(backend.rotary_cos_sin)
+    _write_identity_rope_values(backend.attn_layer_config.rotary_cos_sin)
     resize = backend._ensure_rope_table_size
 
     def identity_preserving_resize(required_max_positions: int) -> None:
-        if required_max_positions <= backend.rope_params.max_positions:
+        if required_max_positions <= backend.attn_layer_config.rope_params.max_positions:
             return
         resize(required_max_positions)
-        _write_identity_rope_values(backend.rotary_cos_sin)
+        _write_identity_rope_values(backend.attn_layer_config.rotary_cos_sin)
 
     backend._ensure_rope_table_size = identity_preserving_resize
     # The targets' MLA generation RoPE calls ``mqa.ensure_rope_table_size`` (the family DSA backend's name).

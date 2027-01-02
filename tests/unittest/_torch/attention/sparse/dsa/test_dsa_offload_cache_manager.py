@@ -7,11 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.layer_config import (
+    AttentionLayerConfig as BackendLayerConfig,
+)
 from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManagerV2
 from tensorrt_llm._torch.attention.backends.sparse.dsa import custom_ops as dsa_custom_ops
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_sparse_attn_custom_op
+from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
     SparseOffloadState,
     allocate_sparse_offload_state,
@@ -841,7 +845,9 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
         )
         backend = SimpleNamespace(
             layer_idx=layer,
-            _nvfp4_mla_kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
+            attn_layer_config=SimpleNamespace(
+                _nvfp4_mla_kv_scale_quant_orig=torch.tensor([0.5], device="cuda"),
+            ),
         )
         args = SimpleNamespace(sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=0))
         indices = DSATrtllmAttention._sparse_offload_arena_indices(backend, topk, metadata, args)
@@ -872,7 +878,7 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             scale_rows.view(torch.uint8)[flat].contiguous().view(torch.float8_e4m3fn),
             compact,
             reference,
-            backend._nvfp4_mla_kv_scale_quant_orig,
+            backend.attn_layer_config._nvfp4_mla_kv_scale_quant_orig,
             NVFP4_RESIDUAL_DIM,
             TOPK,
         )
@@ -935,8 +941,13 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
     backends = []
     for layer in range(2):
         backend = object.__new__(DSATrtllmAttention)
-        backend.layer_idx = layer
-        backend.sparse_params = SimpleNamespace(enable_kv_cache_offload=True)
+        backend.attn_layer_config = BackendLayerConfig(
+            layer_idx=layer,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            sparse_params=DSAParams(enable_kv_cache_offload=True),
+        )
         backends.append(backend)
 
     def consume_write_mapping(self, fused_q, q_pe, latent_cache, metadata, **kwargs):
@@ -1074,8 +1085,13 @@ def test_shared_layer_prefetch_preserves_history(monkeypatch, dtype, capture, ex
         else:
             arenas[layer] = [_arena_rows(descriptor, descriptor.data_buffer_index, HEAD_DIM)]
         backend = object.__new__(DSATrtllmAttention)
-        backend.layer_idx = layer
-        backend.sparse_params = SimpleNamespace(enable_kv_cache_offload=True)
+        backend.attn_layer_config = BackendLayerConfig(
+            layer_idx=layer,
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            sparse_params=DSAParams(enable_kv_cache_offload=True),
+        )
         backends.append(backend)
     observed = torch.empty(
         (NUM_LAYERS, len(arenas[0]), num_requests, TOPK, 3), dtype=torch.int32, device="cuda"

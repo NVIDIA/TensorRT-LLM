@@ -1627,7 +1627,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
         self._decode: Optional[DecodeTarget] = None
 
     def sm_scale(self, i: int) -> float:
-        return self.head_dim ** (-0.5) / float(self.attn[i].q_scaling)
+        return self.head_dim ** (-0.5) / float(self.attn[i].attn_layer_config.q_scaling)
 
     def post_load_weights(self) -> None:
         """Derive the kernels' state from the loaded weights, then build both targets and every decode kernel.
@@ -1984,7 +1984,7 @@ class MiniMaxM3Tp8ModelingV2(DecoderModel):
             backend = self.attn[i]
             # NVFP4 index-K: the proxy reads an E4M3 copy of its pages.
             dtype = torch.float8_e4m3fn
-            heads = int(backend.m3_config.num_index_heads)
+            heads = int(backend.attn_layer_config.m3_config.num_index_heads)
             for qlen in range(1, 130):
                 pack = fmha_api._compute_pack_factor(qlen, heads, 1)
                 packed = qlen * pack
@@ -3070,7 +3070,7 @@ class DecodeTarget:
         table) right after its own grid-dependency wait, and the score releases the select once its page loads are
         issued, up to `SELECT_EARLY_MAX_ROWS` rows; wider steps keep the completion trigger.
         """
-        config = self.core.attn[i].m3_config
+        config = self.core.attn[i].attn_layer_config.m3_config
         heads = int(config.num_index_heads)
         num_tokens = int(idx_q.shape[0])
         num_seqs = int(step["num_seqs"])
