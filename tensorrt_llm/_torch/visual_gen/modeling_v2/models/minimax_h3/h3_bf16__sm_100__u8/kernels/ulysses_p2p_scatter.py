@@ -346,6 +346,8 @@ class _UlyssesP2PWorkspace:
             rows_t = torch.tensor(shard_rows, dtype=torch.int32, device=self.device)
             offs_t = torch.tensor(offsets, dtype=torch.int32, device=self.device)
         entry = (rows_t, offs_t, max_rows)
+        if len(self._peer_shard_cache) >= 256:
+            self._peer_shard_cache.clear()
         self._peer_shard_cache[shard_rows] = entry
         return entry
 
@@ -357,6 +359,8 @@ class _UlyssesP2PWorkspace:
         tiles = [(int(r) + 127) // 128 for r in shard_rows]
         with torch.inference_mode(False):
             t = torch.tensor(tiles, dtype=torch.int32, device=self.device)
+        if len(self._rank_m_tiles_cache) >= 256:
+            self._rank_m_tiles_cache.clear()
         self._rank_m_tiles_cache[shard_rows] = t
         return t
 

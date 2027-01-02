@@ -834,6 +834,15 @@ def compute_optimal_cta_allocation(
     return result
 
 
+_MAX_FMHA_PLAN_CACHE_ENTRIES = 256
+
+
+def _store_fmha_plan(cache: dict[Any, Any], key: Any, plan: Any) -> None:
+    if key not in cache and len(cache) >= _MAX_FMHA_PLAN_CACHE_ENTRIES:
+        cache.clear()
+    cache[key] = plan
+
+
 @dataclass(frozen=True)
 class FmhaDelegationSegment:
     """One contiguous Q-row range of a global head executed on ``exec_rank``."""
@@ -2668,7 +2677,7 @@ def resolve_fmha_delegation_plan(
             # Uniform CTAs with packed-head (k, 7-k) Copy-Engine overlap (zero extra HBM copies).
             cta_alloc = (c_base,) * world_size
         else:
-            ensure_u8_runtime_state().fmha_plan_cache[cache_key] = None
+            _store_fmha_plan(ensure_u8_runtime_state().fmha_plan_cache, cache_key, None)
             record_fmha_execution(
                 group_name=key_name,
                 world_size=world_size,
@@ -2706,7 +2715,7 @@ def resolve_fmha_delegation_plan(
         ce_min_heads=ce_min_heads,
         enforce_wave_cap=wave_cap,
     )
-    ensure_u8_runtime_state().fmha_plan_cache[cache_key] = plan
+    _store_fmha_plan(ensure_u8_runtime_state().fmha_plan_cache, cache_key, plan)
     record_fmha_execution(
         group_name=key_name,
         world_size=world_size,
@@ -3109,7 +3118,7 @@ def resolve_dit_attn_2cta_delegation_plan(
         cluster_alloc = None
 
     if cluster_alloc is None:
-        ensure_u8_runtime_state().fmha_plan_cache[cache_key] = None
+        _store_fmha_plan(ensure_u8_runtime_state().fmha_plan_cache, cache_key, None)
         return None
 
     plan = build_fmha_delegation_plan(
@@ -3132,7 +3141,7 @@ def resolve_dit_attn_2cta_delegation_plan(
         build_2cta_tables=True,
         s_main=eff_s_main,
     )
-    ensure_u8_runtime_state().fmha_plan_cache[cache_key] = plan
+    _store_fmha_plan(ensure_u8_runtime_state().fmha_plan_cache, cache_key, plan)
     if rank == 0:
         deltas = tuple(c - c_base for c in cluster_alloc)
         bypass_blocks: list[int] = []

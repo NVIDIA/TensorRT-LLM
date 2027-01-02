@@ -908,6 +908,7 @@ class CachedPlan:
         "fallback_reason",
         "pad_to_m",
         "_x_pad_buf",
+        "_owner_state",
     )
 
     def __init__(
@@ -933,6 +934,7 @@ class CachedPlan:
         beta_val: float = 0.0,
         pad_to_m: int | None = None,
         x_pad_buf: torch.Tensor | None = None,
+        owner_state: U8RuntimeState | None = None,
     ) -> None:
         self.lib = lib
         self.device_index = int(device_index)
@@ -959,6 +961,7 @@ class CachedPlan:
         self.fallback_to_stock = bool(fallback_to_stock)
         self.fallback_reason = fallback_reason
         self._x_pad_buf = x_pad_buf
+        self._owner_state = owner_state
 
     def _prepare_input(self, x2d: torch.Tensor) -> torch.Tensor:
         if self.pad_to_m is None:
@@ -1061,6 +1064,7 @@ class CachedPlan:
             self.a_desc = None
             self.b_desc = None
             self.c_desc = None
+        self._owner_state = None
 
 
 def build_plan_for_spec_with_reason(
@@ -1089,7 +1093,16 @@ def build_plan_for_spec_with_reason(
     eff_pad = int(pad_to_m) if (pad_to_m is not None and int(pad_to_m) > int(m)) else None
     exec_m = eff_pad if eff_pad is not None else int(m)
     ws_limit = _get_workspace_bytes() if max_workspace_bytes is None else int(max_workspace_bytes)
-    owner_state = ensure_u8_runtime_state() if state is None else state
+    ephemeral_owner: U8RuntimeState | None = None
+    if state is not None:
+        owner_state = state
+    else:
+        active_state = get_u8_runtime_state()
+        if active_state is not None:
+            owner_state = active_state
+        else:
+            owner_state = ensure_u8_runtime_state()
+            ephemeral_owner = owner_state
     handle = _get_device_handle(dev_idx, state=owner_state)
     matmul_desc, a_desc, b_desc, c_desc = _create_tn_bf16_descriptors(lib, exec_m, n, k)
 
@@ -1150,6 +1163,7 @@ def build_plan_for_spec_with_reason(
         beta_val=beta_val,
         pad_to_m=eff_pad,
         x_pad_buf=x_pad_buf,
+        owner_state=ephemeral_owner,
     ), None
 
 

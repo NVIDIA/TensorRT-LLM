@@ -468,7 +468,114 @@ def test_u8_fmha_delegation_auto_calibrates_and_arms() -> None:
     assert len(cal_calls) == 1
     assert plan1 is not None and plan1 is plan2
     assert plan1.cta_allocation[7] < plan1.cta_allocation[3]
+
+    build_calls: list[int] = []
+
+    def _counting_build_plan(**kw):
+        build_calls.append(int(kw["valid_seq_len"]))
+        return _fake_build_plan(**kw)
+
+    st.fmha_plan_cache.clear()
+    with (
+        target_policy_context(TARGET_POLICY),
+        u8_runtime_state_context(st),
+        patch.object(deleg_mod, "_MAX_FMHA_PLAN_CACHE_ENTRIES", 2),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(deleg_mod.dist, "get_world_size", return_value=8),
+        patch.object(deleg_mod.dist, "get_rank", return_value=0),
+        patch.object(deleg_mod, "_get_agreed_group_sm_count", return_value=152),
+        patch.object(deleg_mod, "build_fmha_delegation_plan", side_effect=_counting_build_plan),
+    ):
+        plans = []
+        for seq_len in (37912, 38000, 38100):
+            with deleg_mod.fmha_delegation_request_scope():
+                p = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
+                    fake_group,
+                    fake_dev,  # type: ignore[arg-type]
+                    valid_seq_len=seq_len,
+                    num_heads=56,
+                    head_dim=128,
+                    group_name="g0",
+                    ce_tail_heads=2,
+                )
+                assert p is not None
+                assert len(st.fmha_plan_cache) <= 2
+                plans.append(p)
+        with deleg_mod.fmha_delegation_request_scope():
+            p_hit = deleg_mod.resolve_dit_attn_2cta_delegation_plan(
+                fake_group,
+                fake_dev,  # type: ignore[arg-type]
+                valid_seq_len=38100,
+                num_heads=56,
+                head_dim=128,
+                group_name="g0",
+                ce_tail_heads=2,
+            )
+            assert p_hit is plans[-1]
+    assert build_calls == [37912, 38000, 38100]
     st.cleanup()
+
+
+def test_u8_standalone_cublaslt_plan_keeps_ephemeral_owner_alive() -> None:
+    import ctypes
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
+        cublaslt_pinned_bf16 as pinned_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.runtime_state import (
+        get_u8_runtime_state,
+    )
+
+    assert get_u8_runtime_state() is None
+    spec = pinned_mod.AlgoSpec(algo_id=66, tile_id=232, stages_id=20, splitk_num=1)
+
+    def _fake_algo_check(_h, _md, _ad, _bd, _cd1, _cd2, _algo_p, res_p):
+        res_p._obj.state = pinned_mod.CUBLAS_STATUS_SUCCESS
+        res_p._obj.workspaceSize = 0
+        res_p._obj.wavesCount = 1.0
+        return pinned_mod.CUBLAS_STATUS_SUCCESS
+
+    fake_cdll = SimpleNamespace(cublasLtMatmulAlgoCheck=_fake_algo_check)
+    fake_lib = SimpleNamespace(
+        version=131000,
+        cdll=fake_cdll,
+        init_algo_from_spec=lambda _h, _s: pinned_mod.CublasLtMatmulAlgo(),
+        read_algo_spec=lambda _a: spec,
+    )
+    fake_descs = (
+        ctypes.c_void_p(11),
+        ctypes.c_void_p(12),
+        ctypes.c_void_p(13),
+        ctypes.c_void_p(14),
+    )
+    with (
+        patch.object(pinned_mod, "get_cublaslt_lib", new=lambda: fake_lib),
+        patch.object(pinned_mod, "_get_device_handle", new=lambda *_a, **_kw: ctypes.c_void_p(1)),
+        patch.object(pinned_mod, "_create_tn_bf16_descriptors", new=lambda *_a, **_kw: fake_descs),
+        patch.object(pinned_mod, "_destroy_descriptors", new=lambda *_a, **_kw: None),
+        patch.object(pinned_mod, "_get_device_workspace", new=lambda *_a, **_kw: (0, 0)),
+    ):
+        plan, reason = pinned_mod.build_plan_for_spec_with_reason(
+            m=4480, n=3584, k=3584, spec=spec, device=0
+        )
+        assert plan is not None and reason is None
+        owner_ref = weakref.ref(plan._owner_state)
+        gc.collect()
+        assert owner_ref() is not None
+        plan.destroy()
+        gc.collect()
+        assert owner_ref() is None
+
+        explicit = U8RuntimeState()
+        plan_explicit, reason_explicit = pinned_mod.build_plan_for_spec_with_reason(
+            m=4480, n=3584, k=3584, spec=spec, device=0, state=explicit
+        )
+        assert plan_explicit is not None and reason_explicit is None
+        assert plan_explicit._owner_state is None
+        plan_explicit.destroy()
+        explicit.cleanup()
 
 
 def test_u8_distributed_vae_multiwave_memory_estimator() -> None:
