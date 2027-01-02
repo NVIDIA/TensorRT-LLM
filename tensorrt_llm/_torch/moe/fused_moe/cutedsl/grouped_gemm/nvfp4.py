@@ -27,6 +27,7 @@ from .....locality_domain_utils import _copy_to_new_cuda_allocation
 from .....utils import ActivationType, AuxStreamType, EventType, Fp4QuantizedTensor
 from ....core.cutedsl.autotune.runners.nvfp4 import CuteDslFusedMoENvfp4Runner
 from ....core.cutedsl.experts.grouped_gemm.nvfp4 import grouped_gemm_nvfp4_experts
+from ....core.cutedsl.output import ASYNC_OUTPUT_MEMSET_MAX_TOKENS
 from ....core.cutedsl.routing import MoeSortOutputs, moe_sort
 from ...activation import ActivationParamShape, MoEActivationSupport
 from ...cutlass.eligibility import SmSupport
@@ -642,7 +643,11 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         # Inner FC tactics are prepared before outer CUDA-graph profiling. Keep
         # that first-use tuning on the main stream; normal execution still
         # overlaps this memset with the already-prepared FC1 composite op.
-        memset_overlapped = overlap_moe_output_memset and self._has_moe_output_memset_aux_stream()
+        memset_overlapped = (
+            overlap_moe_output_memset
+            and moe_output.shape[0] <= ASYNC_OUTPUT_MEMSET_MAX_TOKENS
+            and self._has_moe_output_memset_aux_stream()
+        )
         if memset_overlapped:
             memset_stream = self._moe_output_memset_run_stream()
             self.event_dict[EventType.Main].record()
