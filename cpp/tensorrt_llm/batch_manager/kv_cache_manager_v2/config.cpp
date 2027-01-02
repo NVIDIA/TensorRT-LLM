@@ -183,6 +183,23 @@ void DiskCacheTierConfig::validate() const
     {
         throw std::invalid_argument("DiskCacheTierConfig: protectedCopyFraction must be between 0 and 1");
     }
+    if (!(hostReserveFraction >= 0.0F && hostReserveFraction < 1.0F)) // also rejects NaN
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction must be in [0, 1)");
+    }
+    if (hostReserveFraction > 0.0F && numIoThreads == 0)
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction > 0 requires numIoThreads > 0");
+    }
+    if (hostReserveFraction > 0.0F && !unfencedDiskIo)
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction > 0 requires unfencedDiskIo");
+    }
+    if (hostReserveFraction > 0.0F && maxPendingWriteBytes == 0)
+    {
+        throw std::invalid_argument(
+            "DiskCacheTierConfig: maxPendingWriteBytes must be > 0 when hostReserveFraction > 0");
+    }
 }
 
 void RemoteCacheTierConfig::validate() const
@@ -381,12 +398,18 @@ void KVCacheManagerConfig::validate() const
     // so their copies use the same completion protocol.
     std::optional<RemoteTransport> remoteTransport;
     std::optional<int> remoteIoThreads;
+    std::optional<bool> diskUnfencedIo;
     bool hasFileDisk = false;
     for (auto const& tier : cacheTiers)
     {
-        if (std::holds_alternative<DiskCacheTierConfig>(tier))
+        if (auto const* disk = std::get_if<DiskCacheTierConfig>(&tier))
         {
             hasFileDisk = true;
+            if (diskUnfencedIo.value_or(disk->unfencedDiskIo) != disk->unfencedDiskIo)
+            {
+                throw AssertionError("KVCacheManagerConfig: disk cache levels must agree on unfenced_disk_io");
+            }
+            diskUnfencedIo = disk->unfencedDiskIo;
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&tier))
         {

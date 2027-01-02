@@ -64,9 +64,10 @@ them before changing `batch.*`, `sparseCache.*` or the index conversion.
   -- act on which class they caught; throw those directly:
   `OutOfMemoryError` and its `Host`/`Disk`/`Cu` forms, `LogicError`,
   `AssertionError`, `CuError`, `CorruptedError`, `ResourceBusyError`,
-  `OutOfPagesError`, and `RemoteMemError` (a failed remote cache level: the
-  V2 scheduler and the prefetch path catch it by class to re-match, recompute
-  or fail only the affected requests).
+  `OutOfPagesError`, `DiskIoError` (a failed disk transfer on a held or
+  restored page when `unfencedDiskIo` is enabled), and `RemoteMemError` (a
+  failed remote cache level: the V2 scheduler and the prefetch path catch it by
+  class to re-match, recompute or fail only the affected requests).
   Validation at the binding boundary that throws `std::invalid_argument` or
   `std::out_of_range` is legacy and should migrate to `TLLM_CHECK*` as it is
   touched, so that KVCM2 ends up on the same footing as the rest of the repo.
@@ -511,17 +512,36 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   statistics report copies as `retainedCopies`, not as `evictable`.
   `disk_copy_counters` keeps `retained == created - reused - reclaimed - dropped`
   with one disk tier; tests assert it.
-- A write-through copy reads the host page while its write is in flight, and its
-  completion event lives only on the retained disk slot. Anything that releases
-  that host slot must merge `pendingDiskWrite()` into the slot's ready event.
-  Write-through takes free disk slots only, never evicts or reclaims, and a
-  failure skips the copy instead of failing the eviction that triggered it.
-- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
-  pool that starts at the first nonzero value and lives for the process. A
-  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
-  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
-  when that is unavailable or fails. Pieces are served reads first, then
-  required writes, then background writes, with aging so no queue starves.
+- A write-through copy reads the host page while its write runs. With
+  `unfencedDiskIo` disabled (default), transfers stay fenced and merge into the
+  host slot's `readyEvent`. With `unfencedDiskIo` enabled, its completion
+  ticket lives on `RetainedCopy::ioTicket` and `Page::pendingWriteOutTicket`;
+  callers that release that host slot pass the ticket to
+  `releaseSlot(..., ticket)`, which defers slot return in `mDeferredReleases`
+  until `reapDiskIo()` sees completion. Write-through uses free disk slots
+  only, never evicts or reclaims, and skips failed copies instead of failing
+  eviction.
+- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) runs in a
+  process-wide pool that starts on the first nonzero count and lives for the
+  process. It splits host-to-disk, disk-to-host, and disk-to-disk transfers
+  into 4 MiB pieces and serves reads, required writes, and background writes
+  with aging. Fenced transfers activate via `cuStreamAddCallback` and
+  synchronize the stream with `cuStreamWaitValue64` or a fallback stream
+  callback. Unfenced transfers (host prefetch reads, write-through writes, and
+  `maintainHostReserve()` writes when `unfencedDiskIo` is enabled) report
+  completion through a `DiskIoTicket` without blocking the CUDA stream.
+  Migration streams must run outside CUDA graph capture. `cuStreamAddCallback`
+  delivers the stream status even after a device error.
+  `setMaxBackgroundDiskWriteBytes()` configures the background write budget
+  (default 1 GiB). `DiskSlotPool` probes opt-in `O_DIRECT` for 4 KiB-aligned
+  slots and falls back to buffered I/O when unsupported; callers align staging
+  buffers with `directIoStagingAlignment()`. Call `flushDiskIo()` before
+  shrink, `releaseMemory()`, `adjustCacheLevel()`, and `destroy()`. With
+  `unfencedDiskIo` enabled, failed disk tickets increment `diskFailureCount()`,
+  set `Page::ioFailed`, and unlink committed pages from the radix tree; locking
+  or resuming an affected page throws `DiskIoError`, and
+  `KvCacheManager::adjust()` flushes disk I/O, throws `DiskIoError` if any held
+  page carries `ioFailed`, and stamps `mLastAdjustmentTime` for backoff.
 
 ### Remote cache levels
 
@@ -573,7 +593,8 @@ cd cpp/build
 for t in kvCacheManagerV2ConfigTest kvCacheManagerV2ColdPageTest \
          kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2TypedIndexTest \
          kvCacheManagerV2HostMemTest kvCacheManagerV2StatsTest \
-         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest; do
+         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest \
+         kvCacheManagerV2DiskIoPoolTest; do
   cmake --build . --target "$t" -j"$(nproc)" || echo "$t: BUILD FAIL"
 done
 ```
@@ -854,8 +875,9 @@ Use extra review and tests for changes involving:
 
 - Focused C++ unit tests are in `cpp/tests/unit_tests/batch_manager/`, notably
   `radixBlockTreeTest.cpp`, `kvCacheManagerTest.cpp`,
-  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2HostMemTest.cpp`,
-  `kvCacheManagerV2StatsTest.cpp`, and `kvCacheManagerV2TypedIndexTest.cpp`.
+  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2DiskIoPoolTest.cpp`,
+  `kvCacheManagerV2HostMemTest.cpp`, `kvCacheManagerV2StatsTest.cpp`, and
+  `kvCacheManagerV2TypedIndexTest.cpp`.
 - Python behavior tests are in `tests/unittest/kv_cache_manager_v2_tests/`, and
   drive this C++ implementation through the nanobind bindings. During
   development, prefer the fast path below: set `PYTHONPATH` to

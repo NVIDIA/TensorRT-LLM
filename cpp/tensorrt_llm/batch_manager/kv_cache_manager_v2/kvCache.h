@@ -32,6 +32,7 @@
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/executor/executor.h"
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -334,8 +335,14 @@ public:
     //! before an asynchronous transfer completes.
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
-    // Best-effort prefetch active pages to the target cache level.
-    bool prefetch(CacheLevel target);
+    // Best-effort prefetch active pages to the target cache level. Disk reads into host memory run asynchronously
+    // without fencing a GPU stream when unfencedDiskIo is enabled. When blocksMigrated is non-null, writes the
+    // migrated disk block count.
+    bool prefetch(CacheLevel target, int64_t* blocksMigrated = nullptr);
+
+    // Status of pending disk reads for pages held by this cache. Returns kFailed immediately on any failed page or on
+    // a closed cache even when wait is true, kPending while reads run, or kOk when all reads finish.
+    [[nodiscard]] DiskIoStatus pollDiskReads(bool wait = false) const;
 
     // ---- Capacity / history ------------------------------------------------
 
@@ -991,6 +998,17 @@ private:
     // allowed.
     std::optional<SharedPageLock> mPendingSsmSnapshot;
     bool mNeverResumed = true;
+    // Set when resize() fails to relock rolled-back blocks. Only close() remains valid on this cache; other entry
+    // points rethrow the captured failure.
+    std::exception_ptr mRollbackError;
+
+    void _throwIfRollbackFailed() const
+    {
+        if (mRollbackError)
+        {
+            std::rethrow_exception(mRollbackError);
+        }
+    }
 
     PendingStats mPendingStats;
 

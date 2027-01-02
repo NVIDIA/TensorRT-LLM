@@ -74,7 +74,35 @@ Page::~Page()
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
                 resetSlot();
-                manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
+                if (!manager->unfencedDiskIo())
+                {
+                    diskIoTicket.reset();
+                    diskBackgroundWrite.reset();
+                    pendingWriteOutTicket.reset();
+                    manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
+                }
+                else
+                {
+                    auto holdTicket = std::move(diskIoTicket);
+                    auto bgWrite = diskBackgroundWrite.lock();
+                    diskBackgroundWrite.reset();
+                    if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskIoStatus::kPending)
+                    {
+                        if (holdTicket && holdTicket->query() == DiskIoStatus::kPending
+                            && holdTicket != pendingWriteOutTicket)
+                        {
+                            if (bgWrite)
+                            {
+                                promoteBackgroundDiskWrites(*bgWrite);
+                            }
+                            static_cast<void>(holdTicket->wait());
+                        }
+                        holdTicket = std::move(pendingWriteOutTicket);
+                        bgWrite.reset();
+                    }
+                    manager->releaseSlot(
+                        lifeCycle, cacheLevel, std::move(s), std::move(holdTicket), std::move(bgWrite));
+                }
             }
         });
 }
@@ -273,9 +301,19 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     {
         committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
-    // Move slot id to the committed page; invalidate our slot.
+    // Move slot id, ready event, and disk I/O tracking to the committed page; invalidate our slot.
     committed->setSlotId(slotId()); // asserts valid
     committed->readyEvent = std::move(readyEvent);
+    committed->ioFailed = ioFailed;
+    bool const hadDiskTickets = diskIoTicket != nullptr || pendingWriteOutTicket != nullptr;
+    committed->diskIoTicket = std::move(diskIoTicket);
+    committed->diskBackgroundWrite = std::move(diskBackgroundWrite);
+    committed->pendingWriteOutTicket = std::move(pendingWriteOutTicket);
+    diskBackgroundWrite.reset();
+    if (hadDiskTickets)
+    {
+        manager->rebindPageInDiskBatches(this, committed);
+    }
     resetSlot();
     readyEvent = CachedCudaEvent::makeNull();
 
@@ -724,6 +762,18 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     { kvCache._recordDroppedPages(pages, cacheLevel); };
     if (!pages.empty())
     {
+        auto const throwIfAnyDiskPageFailed = [](std::vector<SharedPtr<Page>> const& candidatePages)
+        {
+            size_t const numFailed = static_cast<size_t>(std::count_if(candidatePages.begin(), candidatePages.end(),
+                [](SharedPtr<Page> const& page) { return page->ioFailed; }));
+            if (numFailed > 0)
+            {
+                throw DiskIoError("Disk transfer failed for " + std::to_string(numFailed)
+                    + " KV cache page(s); refusing to resume with corrupted KV data");
+            }
+        };
+        storeMgr->waitForPageIo(pages);
+        throwIfAnyDiskPageFailed(pages);
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
@@ -735,6 +785,13 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         storeMgr->prepareFreeSlots(
             kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
         storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
+        if (storeMgr->hasDiskLevel()
+            && std::any_of(
+                pages.begin(), pages.end(), [](SharedPtr<Page> const& p) { return p->diskIoTicket != nullptr; }))
+        {
+            storeMgr->waitForPageIo(pages);
+            throwIfAnyDiskPageFailed(pages);
+        }
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).

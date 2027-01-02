@@ -229,6 +229,12 @@ public:
     //! selection queries device attributes and will not create one.
     [[nodiscard]] static std::optional<HostMemPlacement> probeHostMemPlacement(
         size_t size, bool allowRemoteNumaFallback);
+
+    //! Test-only process-wide hook that forces the next readFailures disk reads and writeFailures disk writes in
+    //! DiskIoPool to fail with EIO. Reset to (0, 0) after the test.
+    static void injectDiskIoFaultsForTesting(uint64_t readFailures, uint64_t writeFailures) noexcept;
+    //! Test-only process-wide hook that pauses or resumes DiskIoPool worker dispatch. Reset to false after the test.
+    static void setDiskIoPausedForTesting(bool paused) noexcept;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
