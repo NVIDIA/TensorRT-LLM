@@ -893,3 +893,53 @@ def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch)
         torch.testing.assert_close(got_route[1], want_weights.bfloat16(), rtol=1e-2, atol=2e-2)
     finally:
         rq._compile.cache_clear()
+
+
+@torch.inference_mode()
+def test_mxfp8_routed_floor_bytes() -> None:
+    """Both halves of each group must use the standalone writer's exact exponent."""
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import mxfp8_quantize_megamoe
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_fused_router_quant import (
+        fused_router_gemm_quant_route,
+    )
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+
+    m = 128  # one complete scale atom, with no padding bytes
+    logits, bias, x, scale = _inputs(m)
+    peaks = torch.tensor([0, 256, 446, 448, 450], dtype=torch.float32, device=x.device)
+    x.zero_()
+    x.view(m, -1, 32)[:, :, 31] = (peaks * 2.0**-127).repeat(HIDDEN // 160)
+    ref = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    codes = torch.empty(x.numel() // 32, dtype=torch.uint8, device=x.device)
+    mxfp8_quantize_megamoe(x, ref, codes)
+    assert codes.sum().item() == codes.numel() // 5
+    assert ref.view(torch.uint8)[0, 31:160:32].tolist() == [0, 0x78, 0x7E, 0x7E, 0x76]
+
+    payload = torch.empty_like(ref)
+    scales = torch.empty_like(codes)
+    ids, weights, fp4, sf, _ = dsv4_route_nvfp4_quant(
+        logits, bias, x, scale, TOP_K, SCALING, torch.float32, mxfp8=(payload, scales)
+    )
+    assert torch.equal(scales, codes)
+    assert torch.equal(payload.view(torch.uint8), ref.view(torch.uint8))
+    if torch.cuda.get_device_capability() == (10, 3):
+        scales.fill_(255)
+        payload.view(torch.uint8).fill_(255)
+        router = torch.zeros((NUM_EXPERTS, HIDDEN), dtype=x.dtype, device=x.device)
+        assert fused_router_gemm_quant_route(
+            x,
+            router,
+            bias,
+            scale,
+            TOP_K,
+            SCALING,
+            ids,
+            weights,
+            fp4.view(torch.uint8),
+            sf,
+            payload.view(torch.uint8),
+            scales,
+            min_rows=m,
+        )
+        assert torch.equal(scales, codes)
+        assert torch.equal(payload.view(torch.uint8), ref.view(torch.uint8))

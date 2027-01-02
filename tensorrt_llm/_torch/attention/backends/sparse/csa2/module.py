@@ -639,7 +639,8 @@ class DeepseekV41Attention(nn.Module):
             and existing_o_a_mxfp8.dtype == new_o_a_mxfp8.dtype
             and existing_o_a_mxfp8.device == new_o_a_mxfp8.device
         ):
-            existing_o_a_mxfp8.copy_(new_o_a_mxfp8)
+            with torch.inference_mode():
+                existing_o_a_mxfp8.copy_(new_o_a_mxfp8)
         else:
             self._o_a_mxfp8_scale = new_o_a_mxfp8
 

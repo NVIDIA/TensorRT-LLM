@@ -52,6 +52,33 @@ def _tm(m: int) -> int:
 
 
 @triton.jit
+def _accumulate(acc, dot, sw, sx):
+    """Accumulate a K128 E4M3 dot product with independent powers of two."""
+    # The FP32 exponent field also encodes the UE8M0 floor as zero.
+    # The two biases cancel when we split the sum between two normal factors.
+    ew = sw.to(tl.int32, bitcast=True) >> 23
+    ex = sx.to(tl.int32, bitcast=True) >> 23
+    # The smallest nonzero E4M3 product is 2**-18. Any exponent above 147 already overflows it.
+    biased = tl.minimum(ew[:, None] + ex[None, :], 254 + 147)
+    half = biased >> 1
+    a = (half << 23).to(tl.float32, bitcast=True)
+    b = ((biased - half) << 23).to(tl.float32, bitcast=True)
+    return _scaled_fma(dot * a, b, acc)
+
+
+@triton.jit
+def _scaled_fma(partial, scale, acc):
+    return tl.inline_asm_elementwise(
+        "fma.rn.f32 $0, $1, $2, $3;",
+        constraints="=f,f,f,f",
+        args=[partial, scale, acc],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
 def _quant_rows_128(v, fp8_max, fp8_min):
     """v: [R, 128] fp32. Returns the e4m3 values and the UE8M0 scale per row, as
     _per_token_quant_and_transform_kernel computes them."""
@@ -132,7 +159,7 @@ def _gate_up_kernel(
             xs = tl.load(xs_ptr + offs_m * (K // 128) + kb)
             sw = tl.load(ws_ptr + offs_n * stride_wsn + kb)
             p = tl.dot(w, q)
-            acc += p * (sw[:, None] * xs[None, :])
+            acc = _accumulate(acc, p, sw, xs)
     g_ptrs = g_ptr + offs_m[None, :] * stride_gm + offs_n[:, None]
     gmask = offs_m[None, :] < M
     if SPLIT == 1:
@@ -146,7 +173,15 @@ def _gate_up_kernel(
         if old == SPLIT - 1:
             tot = tl.load(pp, mask=gmask, other=0.0, cache_modifier=".cg")
             for i in tl.static_range(1, SPLIT):
-                tot += tl.load(pp + i * TM * N2, mask=gmask, other=0.0, cache_modifier=".cg")
+                partial = tl.load(pp + i * TM * N2, mask=gmask, other=0.0, cache_modifier=".cg")
+                tot = tl.inline_asm_elementwise(
+                    "add.rn.f32 $0, $1, $2;",
+                    constraints="=f,f,f",
+                    args=[tot, partial],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
             tl.store(g_ptrs, tot.to(tl.bfloat16), mask=gmask)
             tl.store(c_ptr + pid, 0)
 
@@ -194,7 +229,13 @@ def _down_kernel(
         q, s = _quant_rows_128(hv, fp8_max, fp8_min)
         sw = tl.load(ws_ptr + offs_n * stride_wsn + kb)
         p = tl.dot(w, tl.trans(q))
-        acc += p * (sw[:, None] * s[None, :])
+        # A bounded SwiGLU gives a scale <= 2**100. The K128 dot is below
+        # 2**25 and the activation quantizer floors its peak at 1e-10, so
+        # scaling the dot first cannot overflow or flush a nonzero partial.
+        if HAS_LIMIT and 0.0 < LIMIT and LIMIT <= 18014398509481984.0:
+            acc = _scaled_fma(p * s[None, :], sw[:, None], acc)
+        else:
+            acc = _accumulate(acc, p, sw, s)
     tl.store(
         out_ptr + offs_m[None, :] * stride_om + offs_n[:, None],
         acc.to(tl.bfloat16),

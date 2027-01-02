@@ -17,11 +17,13 @@
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modules.shared_expert_scales import (
+    dequant_shared_block32,
+    requantize_shared_rows128,
+)
 
-from ..loaders import dequant_block32, pad_cols, pad_rows, swizzle
-from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK
+from ..loaders import pad_cols, pad_rows, swizzle
 
-_E4M3_MAX = 448.0
 _MX = 32  # MXFP4: one UE8M0 scale per 32 elements
 
 
@@ -69,23 +71,21 @@ def load_routed_experts(moe, weights: dict, prefix: str, device) -> None:
 def requantize_rows_128(w: torch.Tensor):
     """A dense `[R, C]` weight (`C % 128 == 0`) -> `(E4M3 [R, C], fp32 [R, C/128])` with `w ~= q * s`, `s` the
     smallest power of two at or above each row block's `amax / 448` (1 for an all-zero block). A setup helper."""
-    r, c = w.shape
-    blocks = w.float().view(r, c // K_BLOCK, K_BLOCK)
-    ratio = blocks.abs().amax(dim=-1) / _E4M3_MAX
-    scale = torch.where(
-        ratio > 0, torch.exp2(torch.ceil(torch.log2(ratio))), torch.ones_like(ratio)
-    )
-    q = (blocks / scale.unsqueeze(-1)).view(r, c).to(torch.float8_e4m3fn)
-    return q.contiguous(), scale.contiguous()
+    return requantize_shared_rows128(w)
 
 
 def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: int) -> None:
-    """Fill `se.w13` / `se.w13_s` (this rank's w1 rows then its w3 rows, each half zero-padded to `se.part_p`) and
-    `se.w2` / `se.w2_s` (the same piece of w2 as columns, zero-padded to `se.part_p`) from
-    `<prefix>{w1,w2,w3}.{weight,scale}`. The piece is rows `[rank * part, (rank + 1) * part)` of the intermediate
-    width, `part = inter / tp`; the four pieces sum to the whole shared expert under the layer's all-reduce."""
+    """Quantize the complete K128 blocks that intersect this rank's intermediate columns.
+
+    Adjacent ranks share gate/up rows to produce identical activation scales.
+    Only the rank that owns a column keeps its down weights.
+    """
     part, pp = se.part, se.part_p
     lo, hi = rank * part, (rank + 1) * part
+    start = lo // 128 * 128
+    end = -(-hi // 128) * 128
+    if not 0 <= rank < tp or end - start > pp:
+        raise ValueError("Shared expert buffer cannot hold the rank's K128 blocks")
     piece = {}
     for w in ("w1", "w3", "w2"):
         t = weights[prefix + f"{w}.weight"].to(device)
@@ -96,14 +96,19 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
                 f"the deepseek_v41 sm120 target does not implement: {prefix}{w}.weight in {t.dtype} (the shared "
                 "expert is E4M3 in the checkpoint)"
             )
-        dense = dequant_block32(
+        expected = (se.w2.shape[0], part * tp) if w == "w2" else (part * tp, se.w13.shape[1])
+        if t.shape != expected:
+            raise ValueError(f"Expected {prefix}{w}.weight shape {expected}")
+        dense = dequant_shared_block32(
             t, weights[prefix + f"{w}.scale"].to(device)
         )  # exact: E4M3 times a power of two
-        piece[w] = dense[:, lo:hi] if w == "w2" else dense[lo:hi]
+        piece[w] = dense[:, start:end] if w == "w2" else dense[start:end]
     q13, s13 = requantize_rows_128(
         torch.cat([pad_rows(piece["w1"], pp), pad_rows(piece["w3"], pp)])
     )
     q2, s2 = requantize_rows_128(pad_cols(piece["w2"], pp))
+    q2.view(torch.uint8)[:, : lo - start].zero_()
+    q2.view(torch.uint8)[:, hi - start :].zero_()
     se.w13.data.copy_(q13)
     se.w13_s.data.copy_(s13)
     se.w2.data.copy_(q2)

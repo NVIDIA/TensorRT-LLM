@@ -148,7 +148,13 @@ def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
     tl.store(y_ptr + offs, y, mask=mask)
 
 
-def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+def weight_dequant(
+    x: torch.Tensor,
+    s: torch.Tensor,
+    block_size: int = 128,
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
     """
     Dequantizes the given weight tensor using the provided scale tensor.
 
@@ -156,6 +162,7 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
         x (torch.Tensor): The quantized weight tensor of shape (M, N).
         s (torch.Tensor): The scale tensor of shape (M, N).
         block_size (int, optional): The block size to use for dequantization. Defaults to 128.
+        output_dtype: Output precision. Defaults to the current PyTorch dtype.
 
     Returns:
         torch.Tensor: The dequantized weight tensor of the same shape as `x`.
@@ -168,7 +175,7 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
     if s.dtype != torch.float32:
         s = s.float()
     M, N = x.size()
-    y = torch.empty_like(x, dtype=torch.get_default_dtype())
+    y = torch.empty_like(x, dtype=output_dtype or torch.get_default_dtype())
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_SIZE"]), triton.cdiv(N, meta["BLOCK_SIZE"]))  # noqa: E731
     weight_dequant_kernel[grid](x, s, y, M, N, BLOCK_SIZE=block_size)
     return y
@@ -2181,10 +2188,16 @@ def fuse_megamoe_shared_experts(
     """Decide shared-expert fusion per combine format before the Linear transforms.
 
     Layers sharing a launch bucket's workspace must use the same kernel throughout a CUDA graph.
-    Different combine formats have separate workspaces. Pass the DSpark draft's earlier decisions
-    as ``required`` to constrain only the corresponding formats. Return a mapping from each requested
-    combine format to whether all its layers fused. Omit formats with no requests.
+    Different combine formats have separate workspaces. A draft can rule out a format before
+    its weights are transformed. Only take over an MLP after checking the entire group.
     """
+    return {
+        fmt: _fuse_megamoe_shared_expert_group(fmt, mlps, required.get(fmt) if required else None)
+        for fmt, mlps in _megamoe_shared_groups(layers).items()
+    }
+
+
+def _megamoe_shared_groups(layers) -> dict[str, list]:
     groups: dict[str, list] = {}
     for layer in layers:
         # Other backends' fused shared experts need routing this model does not do.
@@ -2195,9 +2208,15 @@ def fuse_megamoe_shared_experts(
             and mlp.experts.num_fused_shared_expert > 0
         ):
             groups.setdefault(mlp.experts.backend.combine_format, []).append(mlp)
+    return groups
+
+
+def draft_shared_expert_constraints(layers) -> dict[str, bool]:
+    """Keep raw-scale ineligibility across the draft's earlier Linear transforms."""
     return {
-        fmt: _fuse_megamoe_shared_expert_group(fmt, mlps, required.get(fmt) if required else None)
-        for fmt, mlps in groups.items()
+        fmt: False
+        for fmt, mlps in _megamoe_shared_groups(layers).items()
+        if any(not mlp.experts.backend.can_fuse_shared_expert(mlp.shared_experts) for mlp in mlps)
     }
 
 
@@ -2220,6 +2239,11 @@ def _fuse_megamoe_shared_expert_group(fmt: str, mlps, required: Optional[bool]) 
                 "Fusion requires a supported FP8 block-scale MLP. "
                 f"All layers with {fmt} combine keep their shared experts separate."
             )
+        else:
+            logger.warning(
+                f"All layers with {fmt} combine keep their shared experts separate. "
+                "A draft layer did not support fusion before the weight transforms."
+            )
         for mlp in mlps:
             mlp.experts.backend.decline_shared_expert()
         return False
@@ -2227,6 +2251,25 @@ def _fuse_megamoe_shared_expert_group(fmt: str, mlps, required: Optional[bool]) 
         mlp.experts.fuse_shared_expert(mlp.shared_experts)
         mlp.shared_experts = None
     return True
+
+
+def _make_shared_expert_mlp(cls, config, gate_up_config, down_config, **kwargs) -> GatedMLP:
+    """Apply the resolved projection policies before either Linear allocates weights."""
+    shared_config = config
+    mixed = gate_up_config != down_config
+    if mixed or gate_up_config is not config.quant_config:
+        shared_config = config.copy_with(
+            quant_config=gate_up_config,
+            skip_create_weights_in_init=mixed or config.skip_create_weights_in_init,
+        )
+    shared = cls(config=shared_config, **kwargs)
+    if mixed:
+        shared.down_proj.quant_config = down_config
+        if not config.skip_create_weights_in_init:
+            for projection in shared.children():
+                if isinstance(projection, Linear):
+                    projection.create_weights()
+    return shared
 
 
 class DeepseekV4MoE(nn.Module):
@@ -2313,14 +2356,6 @@ class DeepseekV4MoE(nn.Module):
         gate_up_quant_config, down_quant_config = self._get_shared_expert_projection_quant_configs(
             model_config, layer_idx
         )
-        shared_model_config = model_config
-        if (
-            gate_up_quant_config == down_quant_config
-            and gate_up_quant_config is not model_config.quant_config
-        ):
-            shared_model_config = copy.copy(model_config)
-            shared_model_config.quant_config = gate_up_quant_config
-
         quantized_block_sizes = [
             quant_config.group_size
             for quant_config in (gate_up_quant_config, down_quant_config)
@@ -2389,12 +2424,15 @@ class DeepseekV4MoE(nn.Module):
         )
         shared_mlp_kwargs = {"fc12_reserved_sms": shared_reserved_sms} if use_fused_fc12 else {}
 
-        self.shared_experts = shared_mlp_cls(
+        self.shared_experts = _make_shared_expert_mlp(
+            shared_mlp_cls,
+            model_config,
+            gate_up_quant_config,
+            down_quant_config,
             hidden_size=hidden_size,
             intermediate_size=shared_expert_intermediate_size,
             bias=False,
             dtype=dtype,
-            config=shared_model_config,
             overridden_tp_size=shared_tp_size,
             reduce_output=False,
             use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,
@@ -2554,6 +2592,18 @@ class DeepseekV4MoE(nn.Module):
             and gate_up_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             and gate_up_quant_config.group_size == 128
         )
+
+    @torch.no_grad()
+    def initialize_dummy_state(self, *, low: float, high: float, seed: int) -> None:
+        """Random signed multipliers are invalid for the packed shared projections."""
+        if self.shared_experts is None:
+            return
+        for projection in self.shared_experts.children():
+            if getattr(projection, "shared_expert_refit", None) is not None:
+                projection.shared_expert_refit.loaded = False
+                scale = getattr(projection, "weight_scale", None)
+                if scale is not None and scale.dtype == torch.float32 and not scale.is_meta:
+                    scale.fill_(1.0)
 
     def _full_tp_shared(self, hidden_states: torch.Tensor):
         """This rank's shared-expert piece for a decode-sized BF16 input (``full_tp_shared_expert_
@@ -4526,11 +4576,11 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # DSpark loads first. Reuse its decisions for matching MegaMoE combine formats.
+        # DSpark loads first. All layers sharing a workspace decide together here.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []
         dspark = getattr(draft, "dspark_model", None)
         fuse_megamoe_shared_experts(
-            [*layers, *draft_layers],
-            required=getattr(dspark, "megamoe_shared_expert_fusion", None),
+            [*layers, *draft_layers, *getattr(dspark, "mtp_layers", ())],
+            required=getattr(dspark, "shared_expert_constraints", None),
         )

@@ -166,8 +166,8 @@ class _MegaMoESharedScaleEncode:
             if x.shape != shape:
                 raise ValueError(f"Packed MegaMoE shared expert scale shape must be {shape}")
             exponents = wt.DtypeView(_U8).apply(x)[:, :blocks]
-            if not x.is_meta and bool(((exponents == 0) | (exponents == 255)).any()):
-                raise ValueError("MegaMoE shared expert requires positive normal UE8M0 scales")
+            if not x.is_meta and bool((exponents == 255).any()):
+                raise ValueError("MegaMoE shared expert requires finite UE8M0 scales")
             return exponents
         grid = (self.rows // 128, self.cols // 128)
         if x.shape != grid:
@@ -176,14 +176,12 @@ class _MegaMoESharedScaleEncode:
             )
         if x.is_meta:
             return torch.empty(grid, dtype=_U8, device="meta")
-        bits = x.contiguous().view(_I32)
-        exponent = (bits >> 23) & 0xFF
-        is_power_of_two = (bits >= 0) & ((bits & 0x7FFFFF) == 0) & (exponent > 0) & (exponent < 255)
-        if not bool(is_power_of_two.all()):
-            raise ValueError(
-                "MegaMoE shared expert scales must be positive normal FP32 powers of two"
-            )
-        return exponent.to(_U8)
+        from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes
+
+        codes, exact = ue8m0_codes(x)
+        if not bool(exact.all()):
+            raise ValueError("MegaMoE shared expert scales must be exact UE8M0 powers of two")
+        return codes
 
     def to_dict(self) -> dict[str, object]:
         return {"op": "MegaMoESharedScaleEncode", "rows": self.rows, "cols": self.cols}

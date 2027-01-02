@@ -449,8 +449,8 @@ class _SharedExpert(nn.Module):
         )
 
     def post_load(self) -> None:
-        self.g13_sf = deep_gemm_weight_scale(self.g13_s, *self.g13.shape)
-        self.g2_sf = deep_gemm_weight_scale(self.g2_s, *self.g2.shape)
+        self.g13_sf = deep_gemm_weight_scale(self.g13_s, *self.g13.shape, out=self.g13_sf)
+        self.g2_sf = deep_gemm_weight_scale(self.g2_s, *self.g2.shape, out=self.g2_sf)
 
     def forward(self, x: torch.Tensor, fp8_1x128=None) -> torch.Tensor:
         """`fp8_1x128`: `x` as stock's FFN boundary quantized it for the shared expert from `FP8_1X128_MIN_ROWS` rows

@@ -94,10 +94,21 @@ __device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_
         : "r"(x), "r"(s2));
 }
 
+// Cancellation between warp totals can produce a subnormal intermediate.
+// Keep it until the BF16 cast even when compiling with --use_fast_math.
+__device__ __forceinline__ float addRn(float x, float y)
+{
+    float result;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(y));
+    return result;
+}
+
 __device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
 {
-    uint32_t const s = (b & 0xFFU) << 23;
-    return s | (s >> 16);
+    b &= 0xffU;
+    // UE8M0 includes 2^-127 and a NaN code. Duplicate the selected byte only.
+    uint32_t const lane = b == 0 ? 0x0040U : (b == 255 ? 0x7fc0U : b << 7);
+    return lane | (lane << 16);
 }
 
 __device__ __forceinline__ bool electOne()

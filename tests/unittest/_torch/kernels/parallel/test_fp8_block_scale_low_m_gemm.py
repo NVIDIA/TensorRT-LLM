@@ -1535,3 +1535,28 @@ def test_sm100_nvfp4_out_not_selected():
     for n, k in K3_SHAPES:
         assert mod.nvfp4_out_max_m_for(n, k) == 0
         assert mod.nvfp4_out_tactic(8, n, k) is None
+
+
+@pytest.mark.parametrize("stages", [4, 8])
+@pytest.mark.parametrize("split_k", [1, 2])
+def test_independent_ue8m0_scales(stages, split_k) -> None:
+    """K128 products smaller than the minimum UE8M0 must not saturate to the same scale."""
+    mod = _kernel_module()
+    # Each CTA processes eight K tiles. Four groups own either one or two slots each.
+    m, n, k = 2, 256, 1024 * split_k
+    x = torch.ones((m, k), dtype=torch.bfloat16, device="cuda")
+    xq, xs = _mxfp8_operand(x)
+    assert xs[0].item() == 119
+    w = torch.ones((n, k), device="cuda").to(torch.float8_e4m3fn)
+    exponents = torch.arange(k // 128, device="cuda", dtype=torch.float32) % 5
+    scale = torch.exp2(torch.stack((exponents - 127, exponents - 126)))
+    packed = _pack(scale, n, k)
+    expected = (scale.double().sum(1) * 128).repeat_interleave(128).expand(m, n).bfloat16()
+    out = torch.empty_like(expected, memory_format=torch.contiguous_format)
+    tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, b_stages=stages)
+    mod.run_low_m_gemm(x, w, packed, out, tactic=tactic)
+    assert torch.equal(out, expected)
+    pq = mod.MidMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, b_stages=stages)
+    out.fill_(float("nan"))
+    mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out, tactic=pq)
+    assert torch.equal(out, expected)

@@ -104,6 +104,7 @@ from .deepseekv41_decoder_graph import (
     PassRows,
 )
 from .modeling_deepseekv4 import (
+    _SHARED_EXPERT_RENAME,
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
@@ -1295,6 +1296,34 @@ class DeepseekV41Engram(Engram):
 # ---------------------------------------------------------------------------
 
 
+def _configure_shared_expert_scales(mlp: nn.Module) -> None:
+    """Apply V4.1 scale normalization to each block-scaled FP8 projection independently."""
+    from ..modules.linear import FP8BlockScalesLinearMethod
+    from ..modules.shared_expert_scales import SharedExpertRefit
+
+    shared = getattr(mlp, "shared_experts", None)
+    if shared is None:
+        return
+    for name, projection in shared.named_children():
+        if name not in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+            continue
+        method = getattr(projection, "quant_method", None)
+        config = getattr(projection, "quant_config", None)
+        if isinstance(method, FP8BlockScalesLinearMethod) or (
+            method is None and config is not None and config.layer_quant_mode.has_fp8_block_scales()
+        ):
+            shape = None
+            if hasattr(shared, "intermediate_size"):
+                shape = (shared.intermediate_size, shared.hidden_size)
+                if name == "down_proj":
+                    shape = (shared.hidden_size, shared.intermediate_size)
+            projection.shared_expert_refit = SharedExpertRefit(
+                fused=name == "gate_up_proj", shape=shape
+            )
+        elif hasattr(projection, "quant_config"):
+            projection.v41_shared_unquantized = config is None or config.quant_algo is None
+
+
 def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     """Whether the shared expert's first projection quantizes its BF16 input with
     ``fp8_quantize_1x128_packed_ue8m0`` for DeepGEMM, so it can take those bytes prequantized."""
@@ -1372,6 +1401,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        _configure_shared_expert_scales(self.mlp)
         # Attention completes TP reduction before mHC; do not reduce the FFN input again.
         self.fusion_config.PRE_MOE_FUSION = False
         self.disable_attn_allreduce = not self.self_attn.reduce_output
@@ -4064,7 +4094,11 @@ def _remap_deepseek_v41_checkpoint_keys(
     def _requant_half(stem: str, want_scale: bool) -> torch.Tensor:
         pair = requant_pairs.pop(stem, None)
         if pair is None:
-            pair = _requantize_dense_stem(weights[f"{stem}.weight"], weights[f"{stem}.scale"])
+            pair = _requantize_dense_stem(
+                weights[f"{stem}.weight"],
+                weights[f"{stem}.scale"],
+                shared_expert=".shared_experts." in stem,
+            )
             requant_pairs[stem] = pair
             census.requantized += 1
         return pair[1] if want_scale else pair[0]
@@ -4163,6 +4197,7 @@ def _dequantize_block32(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tens
         x.contiguous().cuda(),
         s.float().contiguous().cuda(),
         block_size=_V41_FP8_BLOCK_SIZE,
+        output_dtype=torch.float32,
     )
     return y.to(torch.bfloat16).cpu()
 
@@ -4189,7 +4224,9 @@ def _pow2_tile_scale(amax: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _requantize_block128(
+    weight: torch.Tensor, *, shared_expert: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """A bf16 dense weight -> ``(fp8_e4m3, fp32 128x128 block scales)``.
 
     Paired with ``_dequantize_block32``: that reads V4.1's on-disk 32x32 ue8m0
@@ -4204,6 +4241,10 @@ def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
     if weight.ndim != 2:
         raise ValueError(f"expected a 2-D weight, got shape {tuple(weight.shape)}")
     block = _V41_REQUANT_BLOCK
+    if shared_expert:
+        from ..modules.shared_expert_scales import requantize_shared_block128
+
+        return requantize_shared_block128(weight)
     m, n = weight.shape
     tiles_m = (m + block - 1) // block
     tiles_n = (n + block - 1) // block
@@ -4221,7 +4262,7 @@ def _requantize_block128(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tens
 
 
 def _requantize_dense_stem(
-    weight: torch.Tensor, scale: torch.Tensor
+    weight: torch.Tensor, scale: torch.Tensor, *, shared_expert: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """V4.1's on-disk 32x32 fp8 pair -> the 128x128 fp8 pair ``Linear`` expects.
 
@@ -4231,7 +4272,11 @@ def _requantize_dense_stem(
     kernel in the middle. ``_dequantize_block32`` already runs on the GPU and returns
     to the host; the requantization runs on whatever device it is handed.
     """
-    return _requantize_block128(_dequantize_block32(weight, scale))
+    if shared_expert:
+        from ..modules.shared_expert_scales import decode_scales
+
+        scale = decode_scales(scale[:] if not isinstance(scale, torch.Tensor) else scale)
+    return _requantize_block128(_dequantize_block32(weight, scale), shared_expert=shared_expert)
 
 
 class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
@@ -4301,6 +4346,22 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         self._forwarded = forwarded
         return forwarded
 
+    def _unquantized_shared_stem(self, stem: str) -> bool:
+        """A native BF16 projection does not have a weight/scale partner."""
+        prefix, _, leaf = stem.rpartition(".ffn.shared_experts.")
+        index = prefix.rpartition(".")[2]
+        if not index.isdecimal() or leaf not in _SHARED_EXPERT_RENAME:
+            return False
+        idx = int(index) + (int(self.config.num_hidden_layers) if prefix.startswith("mtp.") else 0)
+        layers = getattr(getattr(self.model, "model", None), "layers", ())
+        if idx >= len(layers):
+            return False
+        shared = getattr(getattr(layers[idx], "mlp", None), "shared_experts", None)
+        name = _SHARED_EXPERT_RENAME[leaf]
+        if name != "down_proj" and hasattr(shared, "gate_up_proj"):
+            name = "gate_up_proj"
+        return getattr(getattr(shared, name, None), "v41_shared_unquantized", False)
+
     def _stage_partial_raw_pairs(self, weights: Dict) -> Dict:
         """Stage lone halves of V4.1 requant / Engram stems across partial buckets."""
         pretrained = self.model_config.pretrained_config
@@ -4342,6 +4403,11 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 continue
             stem = key[: -len(suffix)]
             if not stem.endswith(paired_tails):
+                merged[key] = value
+                continue
+            if self._unquantized_shared_stem(stem):
+                if suffix == ".scale":
+                    raise ValueError(f"Unexpected scale for BF16 shared expert projection {stem}")
                 merged[key] = value
                 continue
             partner_key = f"{stem}{'.scale' if suffix == '.weight' else '.weight'}"
@@ -4463,6 +4529,9 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
             allow_partial_loading: Allow incremental refit buckets; split requant pairs
                 and split CSA2 attention subtrees are staged across buckets until complete.
         """
+        if allow_partial_loading and not self.is_draft_model and weights:
+            # A bucket can contain only norms. It still starts a real target update.
+            self.model.__dict__["_v41_target_update"] = True
         if not allow_partial_loading:
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Engram):
@@ -4742,7 +4811,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         return self.model.layers[:end]
 
     def _clear_partial_staging(self) -> None:
+        from ..modules.shared_expert_scales import finish_shared_refit
+
         super()._clear_partial_staging()
+        self.__dict__.pop("_v41_target_update", None)
+        finish_shared_refit(self.model, abort=True)
         for attr in ("_v41_partial_raw_staging", "_v41_partial_attn_staging"):
             staged = self.__dict__.get(attr)
             if staged:
@@ -4765,6 +4838,11 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 "DeepSeek-V4.1 partial weight update finished with incomplete staged "
                 f"weights: {leftover[:8]}"
             )
+        from ..modules.shared_expert_scales import finish_shared_refit
+
+        finish_shared_refit(
+            self.model, require_loaded=self.__dict__.pop("_v41_target_update", False)
+        )
         super().post_load_weights()
         # Cross-layer deferral of hc_ffn.post_mapping into the next layer's fused lagged
         # entry (mHC.fused_hc_lagged): one fewer kernel per layer at decode. An engram entry and

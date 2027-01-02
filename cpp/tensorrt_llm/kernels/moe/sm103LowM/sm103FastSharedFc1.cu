@@ -197,8 +197,8 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
 #pragma unroll
         for (int w = 0; w < 8; ++w)
         {
-            g += sRed[w * 128 + row * 16 + col];
-            u += sRed[w * 128 + row * 16 + col + 8];
+            g = detail::addRn(g, sRed[w * 128 + row * 16 + col]);
+            u = detail::addRn(u, sRed[w * 128 + row * 16 + col + 8]);
         }
         uint32_t const sw = swigluBf16x2Limit(toBf16Rn(g), toBf16Rn(u), swigluLimit);
         reinterpret_cast<uint16_t*>(out)[static_cast<int64_t>(row) * halfN + cid * 8 + col]

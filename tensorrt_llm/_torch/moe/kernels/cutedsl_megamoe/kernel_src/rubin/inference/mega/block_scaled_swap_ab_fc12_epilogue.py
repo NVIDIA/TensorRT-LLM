@@ -499,10 +499,16 @@ class QuantImpl:
 
     @cute.jit
     def _enc_mxfp8(self, scale_f32: cutlass.Float32) -> cutlass.Float32:
-        # Skip nan
-        enc = cute.arch.fmin(cute.arch.rcp_approx(scale_f32), Fp32Max)
-        mask = cute.arch.fmin(scale_f32 * cutlass.Float32(1e30), cutlass.Float32(1.0))
-        return enc * mask
+        # The reciprocal reverses the UE8M0 exponent. Avoid FTZ for the two endpoints.
+        bits = cutlass.Int32(llvm.bitcast(T.i32(), scale_f32.ir_value()))
+        reciprocal = cutlass.Int32(0x7F000000) - bits
+        if bits == cutlass.Int32(0x00400000):
+            reciprocal = cutlass.Int32(0x7F000000)
+        if bits == cutlass.Int32(0x7F000000):
+            reciprocal = cutlass.Int32(0x00400000)
+        if bits == cutlass.Int32(0):
+            reciprocal = cutlass.Int32(0)
+        return cutlass.Float32(llvm.bitcast(T.f32(), reciprocal.ir_value()))
 
 
 # =============================================================================

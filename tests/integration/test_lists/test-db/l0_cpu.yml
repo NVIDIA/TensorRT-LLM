@@ -427,6 +427,22 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_cp_plan.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_round_trip_and_rejection
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_split_hf_buckets
+  - unittest/_torch/modules/test_low_m_gemm.py::test_mxfp8_refit_preserves_captured_scales
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_scale_boundaries
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_inference_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_packed_full_reload
+  - unittest/_torch/modules/test_low_m_gemm.py -k "shared_projection_mixed_load or shared_projection_scalar_and_first_update or shared_projection_global_grid or shared_projection_global_peak or shared_projection_draft_fusion"
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_layout_validation
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_megamoe_floor
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tp_invalid_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_sm120_row_scales
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_shared_scale.py::test_loaded_pieces_decode_to_the_checkpoint_slices
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_dummy_scale_initialization
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_v2_checkpoint_scales
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py::test_ue8m0_reserved_scale
   - unittest/_torch/modeling_v2/models/deepseek_v41/vision/test_modeling_v2_image_model.py
   # Kimi K3.1 family: pytest_ignore_collect keeps only the files marked cpu_only (routing, config, the DFlash
   # context budget, the DSA metadata and the general target's multimodal and MLP construction tests).

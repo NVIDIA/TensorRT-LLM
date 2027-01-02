@@ -110,6 +110,16 @@ l0_gb300:
   # Qwen3.5 decode kernels: low-M warp-MMA GEMM, TRTLLM-gen NVFP4 MoE decode / route fronts, draft experts,
   # GDN fused target verify.
   - unittest/_torch/modules/test_low_m_mma_gemm.py
+  - unittest/_torch/modules/test_low_m_gemm.py::test_sm103_gate_up_exact
+  - unittest/_torch/modules/test_low_m_gemm.py::test_sm103_fc2_scale_floor
+  - unittest/_torch/modules/test_low_m_gemm.py::test_megamoe_shared_fc12_ue8m0_floor
+  - unittest/_torch/moe/kernels/serial/test_megamoe_combine_quant.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_shared_scale.py::test_shared_decode_extreme_product
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_r128c4_split_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_r128c4_full_reload
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_fp16_default_dequant
+  - unittest/_torch/kernels/parallel/test_fp8_block_scale_low_m_gemm.py::test_independent_ue8m0_scales
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_shared_expert.py::test_byte_floor_before_split
   - unittest/_torch/modules/mamba/test_gdn_kernel_optimizations.py
   - unittest/_torch/moe/kernels/serial/decode/test_moe_decode_front.py
   - unittest/_torch/moe/features/test_draft_experts_nvfp4.py

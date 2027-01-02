@@ -514,6 +514,11 @@ class LowMFp8MmaGemmKernel:
                     # UE8M0 -> the bit pattern of 2^(s - 127).
                     s_bits[slot] = gS[b_row, k0 // GROUP].to(Int32) << 23
 
+                if const_expr(not self.bf16_weights and not self.scale_block128):
+                    # UE8M0 endpoints are a subnormal power of two and NaN.
+                    bits = s_bits[slot]
+                    s_bits[slot] = bits | (Int32((bits == 0) | (bits == 0x7F800000)) << 22)
+
         # BF16 scale pairs: a UE8M0 scale's FP32 bits shifted by 16 are its BF16 bits; FP32 scales
         # round to BF16, and the warp keeps the BF16 conversion only if all of them are exact.
         s2 = cute.make_rmem_tensor(cute.make_layout((n_tiles * chunks,)), Uint32)
@@ -967,3 +972,8 @@ class LowMFp8MmaGemmKernel:
                 gC[row, n] = value.to(gC.element_type)
             else:
                 gC2[row, n - self.split_n] = value.to(gC2.element_type)
+
+
+LowMFp8MmaGemmKernel.kernel.set_name_prefix(
+    LowMFp8MmaGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

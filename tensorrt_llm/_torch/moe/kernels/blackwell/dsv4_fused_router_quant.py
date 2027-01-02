@@ -496,7 +496,9 @@ def _mxfp8_half16_sm103(
         ".reg .pred p_nz, p_gt;",
         "mul.rn.f32 bits, $13, 0f3B124925;  shr.u32 ex, bits, 23;  and.b32 c, bits, 8388607;",
         "setp.ne.u32 p_nz, c, 0;  selp.u32 c, 1, 0, p_nz;  add.u32 ex, ex, c;",
-        "setp.gt.u32 p_gt, ex, 254;  selp.u32 ex, 254, ex, p_gt;",
+        # Match the standalone and routed writers at the UE8M0 floor (448 * 2**-127).
+        "min.u32 ex, ex, 254;  max.u32 ex, ex, 1;",
+        "setp.gt.u32 p_gt, $13, 0x04600000;  selp.u32 ex, ex, 0, p_gt;",
         "sub.u32 enc, 254, ex;  shl.b32 enc, enc, 23;  mov.b64 ep, {enc, enc};",
     ]
     for g in range(4):

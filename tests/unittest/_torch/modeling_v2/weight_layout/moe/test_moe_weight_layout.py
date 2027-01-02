@@ -1129,14 +1129,17 @@ def test_megamoe_shared_expert_layout_validates_cluster_alignment() -> None:
     assert transposed_fc2.stride() == (1, 512)
     assert packed_fc2.stride() == (256, 1)
 
+    floor = layout.fc2_scale.apply(torch.full((4, 2), 2.0**-127, dtype=_F32))
+    assert floor.shape == (4096,) and not floor.any()
     min_normal = layout.fc2_scale.apply(torch.full((4, 2), 2.0**-126, dtype=_F32))
     max_normal = layout.fc2_scale.apply(torch.full((4, 2), 2.0**127, dtype=_F32))
     assert min_normal.shape == (4096,) and min_normal.unique().tolist() == [1]
     assert max_normal.shape == (4096,) and max_normal.unique().tolist() == [254]
 
     for bad_scale, error in (
-        (torch.full((4, 2), 1.5, dtype=_F32), "positive normal FP32 powers of two"),
-        (torch.full((4, 2), 2.0**-127, dtype=_F32), "positive normal FP32 powers of two"),
+        (torch.full((4, 2), 1.5, dtype=_F32), "exact UE8M0 powers of two"),
+        (torch.full((4, 2), 2.0**-128, dtype=_F32), "exact UE8M0 powers of two"),
+        (torch.zeros((4, 2), dtype=_F32), "exact UE8M0 powers of two"),
         (torch.ones((4, 1), dtype=_F32), "scale grid"),
         (torch.ones((4, 3), dtype=_F32), "scale grid"),
     ):

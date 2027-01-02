@@ -135,6 +135,7 @@ from .modeling_deepseekv4 import (
     _normalize_deepseek_v4_nvfp4_mixed_precision_config,
     _rename_deepseek_v4_attn_subkey,
     _rename_deepseek_v4_ffn_subkey,
+    draft_shared_expert_constraints,
     fuse_megamoe_shared_experts,
 )
 from .modeling_dflash import TRTLLM_GEN_LSE_LN2, DFlashForCausalLM, resolve_dspark_head_config
@@ -2624,8 +2625,15 @@ class DSv4DSparkDraftModel(nn.Module):
         # checkpoint before the generic zero-argument post-load walk. Only that
         # explicit draft load owns these derived projections; a target-model
         # reload does not reload the separate draft model.
-        # The target honors this decision for matching MegaMoE layouts and combine formats.
-        self.megamoe_shared_expert_fusion = fuse_megamoe_shared_experts(self.mtp_layers)
+        if weights is not None:
+            # Record raw scale constraints before the Linear transforms can round them.
+            self.shared_expert_constraints = draft_shared_expert_constraints(self.mtp_layers)
+        else:
+            # The full post-load walk visits the host first. The built-in host has
+            # already decided for shared workspaces. V2 leaves the draft its own groups.
+            fuse_megamoe_shared_experts(
+                self.mtp_layers, required=getattr(self, "shared_expert_constraints", None)
+            )
         attn_linear_ids = set()
         if weights is None or self._use_bf16_linear:
             for stage in self.mtp_layers:

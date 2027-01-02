@@ -1203,6 +1203,37 @@ def test_megamoe_cutedsl_empty_eplb_slot_scales_match_legacy() -> None:
 
 
 @pytest.mark.cpu_only
+def test_megamoe_shared_expert_single_word_deepgemm_scales() -> None:
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
+    from tensorrt_llm.quantization.utils.fp8_utils import transform_sf_into_required_layout
+
+    hidden, inter = 512, 256
+    layout = build_megamoe_shared_expert_weight_layout(hidden, inter, scale_dtype=torch.int32)
+
+    def projection(rows: int, cols: int):
+        grid = torch.ones(rows // 128, cols // 128)
+        grid[-1, 0] = 2.0**-127
+        grid[0, -1] = 4.0
+        packed = transform_sf_into_required_layout(grid, rows, cols, (1, 128, 128))
+        assert packed.shape == (rows, 1) and packed.stride() == (1, rows)
+        return SimpleNamespace(weight=torch.zeros(rows, cols, dtype=_FP8), weight_scale=packed)
+
+    shared = SimpleNamespace(
+        gate_up_proj=projection(2 * inter, hidden),
+        down_proj=projection(hidden, inter),
+        activation=torch.nn.functional.silu,
+    )
+    result = build_shared_expert_weights(shared, hidden)
+    assert result is not None and layout.fc1_scale is not None and layout.fc2_scale is not None
+    _assert_bit_equal(
+        layout.fc1_scale.apply(shared.gate_up_proj.weight_scale), result["fc1_weight_sf"]
+    )
+    _assert_bit_equal(
+        layout.fc2_scale.apply(shared.down_proj.weight_scale), result["fc2_weight_sf"]
+    )
+
+
+@pytest.mark.cpu_only
 def test_megamoe_shared_expert_accepts_per_row_packed_deepgemm_scales() -> None:
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
 
@@ -1215,6 +1246,8 @@ def test_megamoe_shared_expert_accepts_per_row_packed_deepgemm_scales() -> None:
     fc2_codes = torch.zeros((hidden, 4), dtype=torch.uint8)
     fc2_codes[:, 0] = 127
     fc2_codes[:, 1] = 128
+    fc2_codes[0, 0] = 0
+    fc2_codes[:, 2:] = 255  # Unused bytes have no scale semantics.
     fc2_codes[33, 1] = 146
     fc2 = fc2_codes.view(torch.int32)
     shared = SimpleNamespace(
@@ -1248,7 +1281,7 @@ def test_megamoe_shared_expert_accepts_per_row_packed_deepgemm_scales() -> None:
 
     fc2_codes[33, 1] = 255
     assert build_shared_expert_weights(shared, hidden) is None
-    with pytest.raises(ValueError, match="positive normal"):
+    with pytest.raises(ValueError, match="finite UE8M0"):
         layout.fc2_scale.apply(fc2)
 
 
@@ -1270,7 +1303,7 @@ def test_megamoe_shared_expert_matches_k128_to_mxfp8_scale_expansion() -> None:
     down_scale = torch.exp2(
         ((torch.arange((hidden // 128) * (inter // 128)) % 11) - 4).float()
     ).reshape(hidden // 128, inter // 128)
-    down_scale[0, 0] = 2.0**-126
+    down_scale[0, 0] = 2.0**-127
     down_scale[-1, -1] = 2.0**127
 
     logical_fc1_w = prepare_logical_fc1(up, gate, half_order=layout.fc1_half_order)
@@ -1302,7 +1335,7 @@ def test_megamoe_shared_expert_matches_k128_to_mxfp8_scale_expansion() -> None:
 
     for bad_scale in (
         torch.full((hidden // 128, inter // 128), 1.5),
-        torch.full((hidden // 128, inter // 128), 2.0**-127),
+        torch.full((hidden // 128, inter // 128), 2.0**-128),
         torch.ones((hidden // 128, 1)),
         torch.ones((hidden // 128, 3)),
     ):
