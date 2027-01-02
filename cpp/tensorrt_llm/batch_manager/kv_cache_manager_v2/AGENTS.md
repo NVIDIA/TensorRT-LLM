@@ -522,6 +522,11 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   device-mapped host memory with `cuStreamWaitValue64`, or in a host function
   when that is unavailable or fails. Pieces are served reads first, then
   required writes, then background writes, with aging so no queue starves.
+  The pool reads `TLLM_KV_DISK_IO_MAX_WRITE_THREADS` at startup (0 means no
+  limit). Required, promoted and background pieces share the same writer
+  limit. Reserve and release writer slots under the pool mutex. At capacity,
+  workers can still serve reads. They wait for a notification if no reads are
+  queued, even when the background delay has expired.
 
 ### Remote cache levels
 

@@ -199,6 +199,17 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2DiskIoSchedulerTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2DiskIoSchedulerTest.cpp
+  LINK_LIBRARIES
+  tllm::common_headers
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
   kvCacheManagerV2RemoteIoPoolTest
   OWNER
   batch-manager
