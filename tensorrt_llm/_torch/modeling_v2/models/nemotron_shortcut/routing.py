@@ -695,14 +695,24 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 plan_weights(model_config)
             except ValueError as error:
                 raise NoTarget(str(error)) from error
+            from .nvfp4__sm_90__default.modeling import (
+                ShortcutNvfp4Sm90ForCausalLM,
+                ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
+            )
+
+            # The ModelCore declares the deployments of its chunked prefill recurrence.
+            chunked_prefill = ShortcutNvfp4Sm90Tp4Adp4ForCausalLM.serves(model_config, llm_args)
             if media:
                 from .nvfp4__sm_90__default.multimodal import (
                     ShortcutNvfp4Sm90ForConditionalGenerationV2,
+                    ShortcutNvfp4Sm90Tp4Adp4ForConditionalGenerationV2,
                 )
 
+                if chunked_prefill:
+                    return ShortcutNvfp4Sm90Tp4Adp4ForConditionalGenerationV2
                 return ShortcutNvfp4Sm90ForConditionalGenerationV2
-            from .nvfp4__sm_90__default.modeling import ShortcutNvfp4Sm90ForCausalLM
-
+            if chunked_prefill:
+                return ShortcutNvfp4Sm90Tp4Adp4ForCausalLM
             return ShortcutNvfp4Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")

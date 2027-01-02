@@ -19,6 +19,11 @@ from .ops.activation.clamped_relu2_fp8 import clamped_relu2_fp8 as _clamped_relu
 from .ops.activation.clamped_relu2_nvfp4 import clamped_relu2_nvfp4 as _clamped_relu2_nvfp4_op
 from .ops.moe.routing_tail import routing_tail
 
+# Expert rows (tokens x slots + 1) whose activation a bounded call computes at once. A call with at
+# most this many rows computes it in one expression, as an unbounded call does. A decode CUDA graph
+# of at most this many rows therefore captures the same kernels.
+_ACT_ROWS = 16384
+
 
 def routing_weights(
     logits: torch.Tensor, bias: torch.Tensor, topk: int, scale: float
@@ -63,6 +68,44 @@ def clamped_relu2_q(
             y, q_data, q_sf = _clamped_relu2_nvfp4_op(x, clamp, plan.scale)
             return y, (q_data, q_sf)
     return clamped_relu2(x, clamp), None
+
+
+def _check_act_rows(act_rows: int | None) -> None:
+    """Raise unless ``act_rows`` is None or a positive number of rows."""
+    if act_rows is not None and act_rows <= 0:
+        # A negative block size would skip the activation of every row.
+        raise ValueError(f"act_rows must be None or a positive number of rows, got {act_rows}.")
+
+
+def _weighted_clamped_relu2_(
+    hidden: torch.Tensor, scale: torch.Tensor, clamp: float, rows: int, *, fused_scale: bool
+) -> torch.Tensor:
+    """Weight the clamped activation of ``hidden`` in place, ``rows`` rows at a time.
+
+    Each block holds the expression of the unbounded call for its rows:
+    ``clamped_relu2(h, clamp, scale)`` with ``fused_scale``, else
+    ``(clamped_relu2(h, clamp).float() * scale[:, None]).to(h.dtype)``. Both compute each row
+    from that row and its weight alone, so the result is bitwise the same. The loop count depends
+    only on the shape: the loop has no host synchronization, and a CUDA graph can capture it.
+
+    Args:
+        hidden: [R, I] expert activations; overwritten with the result.
+        scale: [R] FP32 routing weight of each row.
+        clamp: Activation clamp value.
+        rows: Rows per block.
+        fused_scale: Whether the unbounded call passes ``scale`` to ``clamped_relu2``.
+
+    Returns:
+        ``hidden``.
+    """
+    for start in range(0, hidden.shape[0], rows):
+        h = hidden[start : start + rows]
+        block_scale = scale[start : start + rows]
+        if fused_scale:
+            h.copy_(clamped_relu2(h, clamp, block_scale))
+        else:
+            h.copy_((clamped_relu2(h, clamp).float() * block_scale[:, None]).to(h.dtype))
+    return hidden
 
 
 def grouped_experts_reference(
@@ -110,17 +153,23 @@ def grouped_experts(
     clamp: float,
     *,
     mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+    act_rows: int | None = None,
 ) -> torch.Tensor:
     """Apply the routing weight before the down projection and sum slots in FP32.
 
     Calls of more than ``_MAX_BF16_SLOTS`` routed slots run in token chunks; every token's
-    result comes from its own slots alone.
+    result comes from its own slots alone. With ``act_rows``, a chunk with more expert rows
+    computes their activation in place, in blocks of ``act_rows`` rows, and the result is bitwise
+    the same. None computes it in one expression.
     """
+    _check_act_rows(act_rows)
     if x.shape[0] == 0:
         return x.float()
     chunk = max(1, _MAX_BF16_SLOTS // expert_ids.shape[1])
     if x.shape[0] <= chunk:
-        return _grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp, mm_fn=mm_fn)
+        return _grouped_experts(
+            x, expert_ids, scores, up, down, ep_rank, clamp, mm_fn=mm_fn, act_rows=act_rows
+        )
     return torch.cat(
         [
             _grouped_experts(
@@ -132,6 +181,7 @@ def grouped_experts(
                 ep_rank,
                 clamp,
                 mm_fn=mm_fn,
+                act_rows=act_rows,
             )
             for i in range(0, x.shape[0], chunk)
         ]
@@ -148,6 +198,7 @@ def _grouped_experts(
     clamp: float,
     *,
     mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+    act_rows: int | None = None,
 ) -> torch.Tensor:
     num_local = up.shape[0]
     local = expert_ids.flatten() - ep_rank * num_local
@@ -161,9 +212,14 @@ def _grouped_experts(
     # grouped_mm permits an unused suffix. Retain one spare row even on EP1.
     rows = F.pad(x[tokens], (0, 0, 0, 1))
     hidden = mm_fn(rows, up.transpose(1, 2), offs=ends)
+    del rows
     scale = F.pad(scores.flatten()[perm], (0, 1))
-    hidden = clamped_relu2(hidden, clamp, scale)
+    if act_rows is not None and hidden.shape[0] > act_rows:
+        _weighted_clamped_relu2_(hidden, scale, clamp, act_rows, fused_scale=True)
+    else:
+        hidden = clamped_relu2(hidden, clamp, scale)
     result = mm_fn(hidden, down.transpose(1, 2), offs=ends)[:-1]
+    del hidden
     result = torch.where((ordered < num_local)[:, None], result, 0)
     slots = torch.empty_like(result).index_copy_(0, perm, result)
     return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
@@ -181,8 +237,14 @@ def grouped_chunked_experts(
     chunk_size: int = 64,
     *,
     mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+    act_rows: int | None = _ACT_ROWS,
 ) -> torch.Tensor:
-    """Dequantize only active local experts in bounded chunks and run ungated grouped_mm."""
+    """Dequantize only active local experts in bounded chunks and run ungated grouped_mm.
+
+    ``act_rows`` bounds the activation of each chunk as in ``grouped_experts``; None computes it in
+    one expression.
+    """
+    _check_act_rows(act_rows)
     if x.shape[0] == 0:
         return x.float()
     local = expert_ids - ep_rank * num_local
@@ -207,15 +269,20 @@ def grouped_chunked_experts(
         chunk_active = active_mask[start:end]
         up_bf16 = dequant_up(start, end, chunk_active)
         hidden = mm_fn(rows, up_bf16.transpose(1, 2), offs=ends)
-        del up_bf16
+        del up_bf16, rows
         scale = F.pad(scores_flat[perm], (0, 1))
-        hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+        if act_rows is not None and hidden.shape[0] > act_rows:
+            _weighted_clamped_relu2_(hidden, scale, clamp, act_rows, fused_scale=False)
+        else:
+            hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
         down_bf16 = dequant_down(start, end, chunk_active)
         result = mm_fn(hidden, down_bf16.transpose(1, 2), offs=ends)[:-1]
-        del down_bf16
+        del down_bf16, hidden
         result = torch.where((ordered < chunk)[:, None], result, 0)
         chunk_slots = torch.empty_like(result).index_copy_(0, perm, result)
         slots = chunk_slots if slots is None else slots.add_(chunk_slots)
+        # On the first chunk, slots is chunk_slots: del drops only the names.
+        del result, chunk_slots
     assert slots is not None
     return slots.view(x.shape[0], topk, x.shape[1]).float().sum(1)
 

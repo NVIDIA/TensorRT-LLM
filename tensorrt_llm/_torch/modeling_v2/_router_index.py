@@ -28,11 +28,12 @@ Two levels, on purpose:
   lands.
 
 Sizing and batching knobs -- ``max_batch_size``, ``max_num_tokens``, and decode
-CUDA graph sizing (``cuda_graph_config``) -- are deliberately not routing inputs:
-they do not change which code runs, so a target claims a configuration
-regardless of them (``require`` promises that the target ran, not that a
-particular knob setting was measured). Engine features that change what the
-engine computes or whether a step target runs properly (such as
+CUDA graph sizing (``cuda_graph_config``) -- do not choose a target by
+themselves: a target claims a configuration regardless of them (``require``
+promises that the target ran, not that a particular knob setting was measured),
+except that a target's ``serves()`` may bound them to the contract of an op it
+binds, such as the rows or sequences one step may hold. Engine features that
+change what the engine computes or whether a step target runs properly (such as
 ``PrefillCudaGraph``, ``MoeLoadBalancer``, and ``KvCacheBlockReuse``) are
 declared on each step target via ``_features`` decorators and ``step_targets``,
 and checked by ``modeling_v2_resolve`` once ``route`` returns.
