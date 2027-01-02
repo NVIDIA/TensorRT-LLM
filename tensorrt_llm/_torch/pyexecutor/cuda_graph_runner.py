@@ -23,7 +23,7 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.backends.fmha.phased import bound_capture_by_max_seq_len
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
-from ..attention.metadata.core import TrtllmCoreMetadata
+from ..attention.metadata.core import GQA_KV_SPLITS_VARIANT, TrtllmCoreMetadata
 from ..distributed import Distributed
 from ..host_completion import host_completion_event
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
@@ -198,11 +198,14 @@ def _decoder_graph_workflow_metadata(
     key = KeyType(*key)
     kv_regime = None
     packed_split = None
+    gqa_kv_splits = None
     for variant, value in zip(runner.graph_variants, key.variants):
         if variant.name == "kv_regime":
             kv_regime = value
         elif variant.name == "packed_split":
             packed_split = bool(value)
+        elif variant.name == GQA_KV_SPLITS_VARIANT:
+            gqa_kv_splits = value
     fields: dict[str, MetadataValue] = {
         "workflow.graph.kind":
         "decoder",
@@ -247,6 +250,8 @@ def _decoder_graph_workflow_metadata(
         kv_regime,
         "workflow.graph.key.packed_split":
         packed_split,
+        "workflow.graph.key.gqa_kv_splits":
+        gqa_kv_splits,
     }
     for name, field_name in (("input_ids", "input_token_rows"),
                              ("encoder_hidden_states",

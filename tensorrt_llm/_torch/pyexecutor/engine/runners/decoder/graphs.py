@@ -1353,8 +1353,8 @@ class DecoderCudaGraphs:
         else:
             max_seq_len_list = [effective_max_seq_len]
 
-        # Without variants (every decode but some FP4 MLA ones) the capture
-        # leaves the graph runner's variant state alone.
+        # Without variants (most decodes) the capture leaves the graph runner's
+        # variant state alone.
         graph_variants = tuple(self._decode_graph_variants(resource_manager))
         if graph_variants:
             self.cuda_graph_runner.set_graph_variants(graph_variants)

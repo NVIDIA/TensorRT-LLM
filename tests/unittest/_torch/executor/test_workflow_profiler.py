@@ -632,13 +632,15 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
     inputs = {"input_ids": torch.arange(4)}
     regime = SimpleNamespace(name="kv_regime")
     split = SimpleNamespace(name="packed_split")
+    gqa_splits = SimpleNamespace(name="gqa_kv_splits")
     cases = [
-        ((), (), None, None),
-        ((regime,), (1024,), 1024, None),
-        ((regime,), (2048,), 2048, None),
-        ((split,), (0,), None, False),
-        ((split,), (1,), None, True),
-        ((split, regime), (0, 2048), 2048, False),
+        ((), (), None, None, None),
+        ((regime,), (1024,), 1024, None, None),
+        ((regime,), (2048,), 2048, None, None),
+        ((split,), (0,), None, False, None),
+        ((split,), (1,), None, True, None),
+        ((split, regime), (0, 2048), 2048, False, None),
+        ((gqa_splits,), (4,), None, None, 4),
     ]
     factory = getattr(cuda_graph_runner, f"_decoder_{operation}_workflow_metadata")
     path = tmp_path / "graph-families.json"
@@ -648,7 +650,7 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
             activities=[torch.profiler.ProfilerActivity.CPU], execution_trace_observer=observer
         ),
     ):
-        for variants, values, _, _ in cases:
+        for variants, values, *_ in cases:
             owner.graph_variants = variants
             key = cuda_graph_runner.KeyType(4, 0, variants=values)
             args = (
@@ -665,9 +667,10 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
         for node in profiler_nodes(path)
         if node["name"] == "decoder::family"
     ]
-    for item, (_, _, kv_regime, packed_split) in zip(fields, cases, strict=True):
+    for item, (_, _, kv_regime, packed_split, gqa_kv_splits) in zip(fields, cases, strict=True):
         assert item["workflow.graph.key.kv_regime"] == kv_regime
         assert item["workflow.graph.key.packed_split"] is packed_split
+        assert item["workflow.graph.key.gqa_kv_splits"] == gqa_kv_splits
 
 
 @pytest.mark.parametrize("kind", ["decoder", "encoder"])

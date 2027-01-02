@@ -33,6 +33,36 @@ The TRT-LLM backend, `TrtllmAttention`, serves as the default backend and suppor
 
 1. **Fused QKV Input**: It can accept a single QKV tensor as input, which is more efficient compared to using separate Q, K, and V tensors.
 2. **FP8 Output**: It supports outputting the attention result in FP8 format, fusing quantization into the attention computation process.
+3. **KV Splits by Length**: It can divide the KV cache of each request into more parts when the requests of a batch have different lengths. See [KV Splits by Length](#kv-splits-by-length).
+
+### KV Splits by Length
+
+On B200, GB200, B300 and GB300 GPUs, the decode kernel divides the KV cache of each request into equal parts, the KV splits.
+The GPU processes these parts in parallel.
+By default, the TRT-LLM backend does not use the KV lengths when it selects the number of KV splits.
+This is a good choice when all requests have nearly equal KV lengths.
+When one request is much longer than the others, its parts still run after all others are done, and most of the GPU is idle.
+Agentic and long-context workloads often have such batches.
+
+Set `TRTLLM_GQA_KV_SPLITS_BY_LENGTH=1` before you start `trtllm-serve` or create the `LLM`:
+
+```bash
+TRTLLM_GQA_KV_SPLITS_BY_LENGTH=1 trtllm-serve <hf_model> --config config.yaml
+```
+
+The backend then examines the KV lengths of each decode step.
+It uses more KV splits when they make the step faster.
+Batches with nearly equal lengths keep the default number.
+
+- The setting applies to layers with MHA, MQA or GQA and a BF16 or FP8 KV cache. It has no effect on other GPUs than B200, GB200, B300 and GB300.
+- These cases keep the default number of KV splits: MLA, sparse attention, cross attention, sliding windows, beam search, Helix parallelism, and speculative decoding with a dynamic tree.
+- Models that call decode kernels of their own also keep the default number. Examples are the models that use Modeling V2, such as GPT-OSS 120B, and Qwen3-Next with attention data parallelism.
+- If the setting has no effect on the decode CUDA graphs of a model, the server logs a warning.
+- `FORCE_DETERMINISTIC=1` and `FORCE_ATTENTION_KERNEL_DETERMINISTIC=1` turn the setting off.
+- With CUDA graphs, the warmup captures a second graph for each batch size that can use more KV splits. This increases the startup time. A small `max_seq_len` prevents these graphs, because the KV lengths cannot differ enough.
+- The KV cache becomes slightly smaller, because the setting reserves memory for the partial results of the added parts. For a head size of 128, a B300 GPU reserves about 140 MB.
+- The setting changes the order of floating-point additions. Thus, the generated text can differ from the text without the setting.
+- The setting is off by default.
 
 ### BF16 FlashAttention-4 for vision context
 

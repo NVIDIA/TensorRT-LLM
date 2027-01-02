@@ -18,6 +18,7 @@ import torch
 from _torch.pyexecutor.engine_test_utils import _make_request_stub
 
 import tensorrt_llm._torch.pyexecutor.cuda_graph_runner as cuda_graph_runner_module
+from tensorrt_llm._torch.attention.backends.fmha.kv_splits import KvSplitRule, kv_splits_variant
 from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     PackedSplitDecisions,
     kv_regime_variant,
@@ -2418,6 +2419,27 @@ class KvRegimeGraphKeyTestCase(unittest.TestCase):
         self.assertEqual(runner.get_graph_key(batch, forced_variants=(None,)).variants, (8192,))
         runner.set_graph_variants(())
         self.assertEqual(runner.get_graph_key(batch).variants, ())
+
+    def test_mixed_kv_lengths_take_the_graph_with_more_kv_splits(self) -> None:
+        """GQA decode graphs are keyed by the KV splits of the step's lengths (fmha/kv_splits.py)."""
+        rule = KvSplitRule(num_heads=32, num_kv_heads=8, kv_bytes_per_token=256, sm_count=148)
+        runner = self._runner()
+        runner.set_graph_variants((kv_splits_variant(rule, max_seq_len=131072),))
+        for draft_len in (0, 3):
+
+            def key_of(*kv_lens: int, **agreed: tuple[int, ...]) -> KeyType:
+                requests = [_make_request_stub(i, prompt_len=n) for i, n in enumerate(kv_lens)]
+                for request in requests:
+                    request.py_draft_tokens = [0] * draft_len
+                return runner.get_graph_key(self._batch(*requests), **agreed)
+
+            splits = rule.split_budget(32, 1 + draft_len)
+            mixed = key_of(131072, *[4096] * 31)
+            self.assertEqual(mixed, KeyType(batch_size=32, draft_len=draft_len, variants=(splits,)))
+            self.assertEqual(key_of(*[4096] * 32).variants, (0,))
+            # An attention-DP rank with equal lengths follows the rank with mixed ones.
+            agreed = runner._largest_variants([(0,), mixed.variants])
+            self.assertEqual(key_of(*[4096] * 32, forced_variants=agreed).variants, (splits,))
 
     def test_regimes_are_resolved_per_graph_shape(self) -> None:
         runner = self._runner()
