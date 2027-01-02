@@ -1,9 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """KDA prefill short convolution: the causal width-4 conv + SiLU of the packed ``[q | k | v]`` projection,
-each sequence's conv history read from and written back to its slot of the live conv pool."""
+each sequence's conv history read from and written back to its slot of the live conv pool.
+
+``KdaPrefillConvPlanned`` launches the same kernel with the same arguments for the layers of one step:
+``plan_kda_prefill_conv`` derives the step's launch (grid, stream) once, and each layer's call passes its
+operands and their outputs.
+"""
 
 from __future__ import annotations
+
+from typing import Callable
 
 import torch
 
@@ -182,3 +189,223 @@ class KdaPrefillConv(OpWrapper):
 
 
 kda_prefill_conv = KdaPrefillConv()
+
+
+class KdaPrefillConvPlan:
+    """One step's ``kda_prefill_conv`` launch, for every KDA layer of the step (``plan_kda_prefill_conv``): the
+    sequences' offsets, slots and flags, the grid ``trtllm::kda_prefill_conv`` sizes from the step's longest
+    sequence, and the compiled kernel of each operand layout the step's layers present."""
+
+    def __init__(
+        self,
+        tokens: int,
+        heads: int,
+        starts: torch.Tensor,
+        slots: torch.Tensor,
+        has_init: torch.Tensor,
+        grid_y: int,
+        tokens_per_warp: int,
+    ) -> None:
+        import cuda.bindings.driver as cuda
+
+        self.tokens = tokens
+        self.heads = heads
+        self.starts = starts
+        self.slots = slots
+        self.has_init = has_init
+        self.grid_y = grid_y
+        self.tokens_per_warp = tokens_per_warp
+        self.device = starts.device
+        self.stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
+        self._kernels: dict[tuple, Callable[..., None]] = {}
+
+    def kernel(
+        self,
+        src: torch.Tensor,
+        weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> Callable[..., None]:
+        """The compiled kernel ``trtllm::kda_prefill_conv`` launches for these operands' layout."""
+        from tensorrt_llm._torch.attention.kernels.blackwell.kimi_k3_kda import (
+            fused_prefill_conv as conv,
+        )
+
+        align = conv._align
+        key = (
+            src.stride(0),
+            conv_state.stride(),
+            align(src),
+            align(weight),
+            align(conv_state),
+            align(q),
+            align(k),
+            align(v),
+        )
+        fn = self._kernels.get(key)
+        if fn is not None:
+            return fn
+        tensors = (src, weight, conv_state, self.starts, self.slots, self.has_init, q, k, v)
+        assert all(
+            sum((n - 1) * stride for n, stride in zip(t.shape, t.stride())) < 2**31 for t in tensors
+        ), "KDA convolution tensor offsets must fit int32"
+        sr = src.stride(0)
+        ss = conv_state.stride()
+        layouts = (
+            conv._layout_key(src, dynamic_dim=0),
+            conv._layout_key(weight),
+            conv._layout_key(conv_state, dynamic_dim=0),
+            conv._layout_key(self.starts, dynamic_dim=0),
+            conv._layout_key(self.slots, dynamic_dim=0),
+            conv._layout_key(self.has_init, dynamic_dim=0),
+            *(conv._layout_key(t, dynamic_dim=1, dynamic_stride=0) for t in (q, k, v)),
+        )
+        fn = conv.compile_prefill_conv(
+            src.device,
+            layouts,
+            self.tokens_per_warp,
+            min(8, self.tokens_per_warp),
+            conv.FORCE_D,
+            conv.FORCE_W or 4,
+            conv.FORCE_MB,
+            src.stride(1) == 1 and sr % 8 == 0 and align(src) == 0,
+            align(weight) == 0 and weight.is_contiguous(),
+            all(align(t) == 0 and t.is_contiguous() for t in (q, k, v)),
+            ss[1] == 3 and ss[2] == 1 and ss[0] % 8 == 0 and align(conv_state) == 0,
+            self.slots.shape[0] > conv.MAX_GRID_YZ,
+        )
+        self._kernels[key] = fn
+        return fn
+
+
+def plan_kda_prefill_conv(
+    *,
+    tokens: int,
+    heads: int,
+    starts: torch.Tensor,
+    slots: torch.Tensor,
+    has_init: torch.Tensor,
+    max_seqlen: int,
+) -> KdaPrefillConvPlan:
+    """The launch ``kda_prefill_conv(src, ..., max_seqlen)`` makes for ``tokens`` packed rows of
+    ``slots.numel()`` sequences of ``heads`` heads: the tokens per warp and the grid it sizes from
+    ``max_seqlen``. Host values only."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.kimi_k3_kda import (
+        fused_prefill_conv as conv,
+    )
+
+    max_seqlen = int(max_seqlen)
+    tokens_per_warp = conv.FORCE_L or conv._pick_tokens(heads, max(max_seqlen, 1), slots.shape[0])
+    run_tokens = tokens_per_warp * (conv.FORCE_W or 4)
+    seqlen_bound = max(1, min(max_seqlen, tokens))
+    grid_y = min((seqlen_bound + run_tokens - 1) // run_tokens, conv.MAX_GRID_YZ)
+    return KdaPrefillConvPlan(tokens, heads, starts, slots, has_init, grid_y, tokens_per_warp)
+
+
+class KdaPrefillConvPlanned(OpWrapper):
+    """``kda_prefill_conv`` of one KDA layer's context rows on the step's plan, into the given outputs: the same
+    kernel, launch and arguments as ``trtllm::kda_prefill_conv``.
+
+    Args:
+        plan: the step's ``plan_kda_prefill_conv``.
+        src: bf16 ``[T, >= 3D]`` projection rows (``T = plan.tokens``), as ``kda_prefill_conv``'s.
+        weight: bf16 ``[3D, 4]`` taps; conv_state: the layer's bf16 ``[slots, 3D, 3]`` pool, updated in place.
+        q, k, v: contiguous bf16 ``[1, T, H, 128]``, written.
+    """
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="three sequences of 1, 40 and 700 tokens, one fresh: the step's grid from the longest",
+            spec=dict(
+                heads=16,
+                seq_lens=(1, 40, 700),
+                slots=(3, 0, 5),
+                has_init=(True, False, True),
+                pool=6,
+            ),
+        ),
+        Cell(
+            why="a [q | k | v | g] source row wider than the conv channels",
+            spec=dict(
+                heads=16,
+                seq_lens=(64, 17),
+                slots=(1, 0),
+                has_init=(True, False),
+                pool=4,
+                src_width=4 * 16 * _HEAD_DIM,
+            ),
+        ),
+    )
+    note = """
+    Bit for bit kda_prefill_conv's outputs and history write-back for the same
+    operands: the kernel, its grid and its arguments are the ones that op picks.
+    The plan holds the step's offsets, slots and flags; every call's src, q, k
+    and v must have the plan's row count. The op checks nothing.
+    """
+
+    def __call__(
+        self,
+        plan: KdaPrefillConvPlan,
+        src: torch.Tensor,
+        weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        plan.kernel(src, weight, conv_state, q, k, v)(
+            src,
+            weight,
+            conv_state,
+            plan.starts,
+            plan.slots,
+            plan.has_init,
+            q,
+            k,
+            v,
+            plan.grid_y,
+            plan.stream,
+        )
+
+    def reference(
+        self,
+        plan: KdaPrefillConvPlan,
+        src: torch.Tensor,
+        weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(q, k, v, conv_state as the call leaves it)``; mutates nothing. ``KdaPrefillConv.reference`` on the
+        plan's offsets, slots and flags (the given outputs are ignored)."""
+        return kda_prefill_conv.reference(
+            src, weight, conv_state, plan.starts, plan.slots, plan.has_init, plan.tokens
+        )
+
+    def is_valid(
+        self,
+        plan: KdaPrefillConvPlan,
+        src: torch.Tensor,
+        weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> None:
+        # The kernel reads the plan's offsets against these operands: outputs of another row count are written
+        # out of bounds or left partly unwritten.
+        shape = (1, plan.tokens, plan.heads, _HEAD_DIM)
+        assert src.shape[0] == plan.tokens, f"src has {src.shape[0]} rows, the plan {plan.tokens}"
+        assert all(t.shape == shape and t.is_contiguous() for t in (q, k, v)), (
+            f"q, k and v must be contiguous {shape}"
+        )
+        kda_prefill_conv.is_valid(
+            src, weight, conv_state, plan.starts, plan.slots, plan.has_init, plan.tokens
+        )
+
+
+kda_prefill_conv_planned = KdaPrefillConvPlanned()

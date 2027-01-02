@@ -273,7 +273,7 @@ def test_flash_on_sm103_does_not_match(monkeypatch):
 
 
 # The block-FP8 target: the FP8_BLOCK_SCALES checkpoint on sm_100, tp4, FP8 KV cache, text only,
-# with no speculation or one-model MTP-Eagle at three linear drafts.
+# with no speculation or one-model MTP-Eagle at three or four linear drafts.
 
 _FP8 = "models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling.ModelingV2Glm53FlashFp8Sm10xTp4"
 _TP4 = dict(world_size=4, tp_size=4, moe_tp_size=4, moe_ep_size=1, gpus_per_node=8)
@@ -324,11 +324,72 @@ def test_fp8_tp4_routes_to_the_fp8_target(allreduce_strategy, moe_backend, spec_
     assert _qualified(modeling_v2_resolve(_fp8_config(spec_config), llm_args)) == _FP8
 
 
-def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target():
-    """Deployments ask for the FP8 latent cache with kv_cache_config.dtype; the checkpoint declares none."""
-    llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": "fp8"})
+@pytest.mark.parametrize("draft_len", [3, 4])
+def test_fp8_rejection_sampling_routes_to_the_fp8_target(draft_len: int) -> None:
+    spec = MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=True)
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), _fp8_llm_args("require"))) == _FP8
+
+
+def test_fp8_ep4_routes_with_rejection_sampling() -> None:
+    spec = MTPDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    config = _fp8_config(spec, **_TEP4)
+    assert _qualified(modeling_v2_resolve(config, _fp8_llm_args("require"))) == _FP8
+
+
+def test_fp8_draft_projection_uses_its_local_half_and_preserves_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4 import (
+        modeling,
+    )
+
+    ids = torch.tensor([1, -1, 2, -1])
+    hidden = torch.arange(32).view(4, 8).float()
+    embed = hidden + 32
+    norms = SimpleNamespace(enorm=torch.arange(1, 9), hnorm=torch.arange(9, 17))
+    core = SimpleNamespace(
+        w=SimpleNamespace(embed=embed),
+        mtp=SimpleNamespace(w=norms),
+        dims=SimpleNamespace(rms_eps=1e-6),
+        comm=SimpleNamespace(tp_size=4),
+        use_rejection_sampling=True,
+    )
+
+    def norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        return torch.nn.functional.rms_norm(x, (8,), weight.float(), eps)
+
+    monkeypatch.setattr(modeling, "flashinfer_rmsnorm", norm)
+    expected = torch.cat(
+        [norm(embed[ids.clamp_min(0)], norms.enorm, 1e-6), norm(hidden, norms.hnorm, 1e-6)], dim=-1
+    )
+    for rank, ref in enumerate(expected.chunk(4, -1)):
+        core.comm.tp_rank = rank
+        shard = modeling._mtp_own_columns(core, ids, hidden)
+        assert shard.is_contiguous()
+        torch.testing.assert_close(shard, ref, rtol=0, atol=0)
+    assert ids.tolist() == [1, -1, 2, -1]
+
+
+def test_fp8_breakable_prefill_with_rejection_sampling():
+    spec = MTPDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    args = _fp8_llm_args("require", prefill_cuda_graph_backend="breakable")
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), args)) == _FP8
+
+
+@pytest.mark.parametrize("dtype", ["fp8", "auto"])
+def test_fp8_kv_cache_dtype_override_routes_to_the_fp8_target(dtype: str) -> None:
+    """With no checkpoint KV quantization, auto uses BF16 and fp8 requests E4M3."""
+    llm_args = _fp8_llm_args("require", kv_cache_config={"dtype": dtype})
     config = _fp8_config(kv_cache_quant_algo=None)
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _FP8
+
+
+def test_fp8_auto_cache_declines_an_unquantized_half_precision_pool() -> None:
+    config = _fp8_config(kv_cache_quant_algo=None)
+    config.pretrained_config.torch_dtype = torch.float16
+    _fp8_declined(config, _fp8_llm_args, r"KV cache float16 \(only BF16 or FP8\)")
 
 
 def test_fp8_target_is_built_only_when_modeling_v2_is_set():
@@ -350,7 +411,6 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
         (_mtp3(use_dynamic_tree=True), "a dynamic draft tree"),
         (_mtp3(max_total_draft_tokens=6), "draft trees"),
         (_mtp3(speculative_model="/draft"), "a separate speculative checkpoint"),
-        (_mtp3(draft_lm_head_dtype="mxfp8"), r"draft_lm_head_dtype=mxfp8 \(only auto\)"),
         (_mtp3(moe_backend="CUTLASS"), "draft MoE backend CUTLASS"),
         (_mtp3(draft_len_schedule={8: 3, 32: 2}), "a draft-length schedule"),
         (MTPDecodingConfig(max_draft_len=3, max_concurrency=16), "a draft-length schedule"),
@@ -358,7 +418,7 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
             _mtp3(acceptance_rate_window_size=8, acceptance_rate_threshold=0.3),
             "the acceptance-rate gate",
         ),
-        (_mtp3(use_rejection_sampling=True), "rejection sampling"),
+        (_mtp3(draft_moe_dtype="nvfp4"), "draft_moe_dtype=nvfp4"),
         (_mtp3(use_relaxed_acceptance_for_thinking=True), "relaxed acceptance"),
         (
             Eagle3DecodingConfig(max_draft_len=3, speculative_model="unused"),
@@ -373,12 +433,11 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
         "dynamic-tree",
         "static-tree",
         "draft-checkpoint",
-        "mxfp8-draft-head",
         "draft-moe-backend",
         "draft-length-schedule",
         "max-concurrency",
         "acceptance-rate-gate",
-        "rejection-sampling",
+        "draft-moe-dtype",
         "relaxed-acceptance",
         "eagle3",
         "ngram",
@@ -386,6 +445,14 @@ def test_fp8_target_is_built_only_when_modeling_v2_is_set():
 )
 def test_fp8_drafter_options_it_does_not_build_are_declined(spec_config, missed):
     _fp8_declined(_fp8_config(spec_config), _fp8_llm_args, missed)
+
+
+@pytest.mark.parametrize("rejection", [False, True], ids=["strict", "rejection-sampling"])
+def test_fp8_mxfp8_draft_head_routes_to_the_fp8_target(rejection: bool) -> None:
+    """The draft passes project with the target's FP8 copy of its LM head."""
+    spec = _mtp3(draft_lm_head_dtype="mxfp8", use_rejection_sampling=rejection)
+    llm_args = _fp8_llm_args("require")
+    assert _qualified(modeling_v2_resolve(_fp8_config(spec), llm_args)) == _FP8
 
 
 @pytest.mark.parametrize(
@@ -428,11 +495,9 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
 @pytest.mark.parametrize(
     "llm_kwargs, missed",
     [
-        (dict(prefill_cuda_graph_backend="breakable"), r"prefill CUDA graphs \(breakable\)"),
         (dict(prefill_cuda_graph_backend="piecewise"), r"prefill CUDA graphs \(piecewise\)"),
         (dict(torch_compile_config={}), "torch.compile"),
         (dict(load_format="dummy"), r"load_format DUMMY \(only AUTO\)"),
-        (dict(lm_head_output_dtype="float32"), r"lm_head_output_dtype=float32 \(only auto\)"),
         (dict(allreduce_strategy="NCCL"), r"allreduce_strategy=NCCL \(only AUTO or ONESHOT\)"),
         (dict(kv_cache_config={"dtype": "fp8_ds_mla"}), r"KV cache fp8_ds_mla \(only FP8\)"),
         (
@@ -446,11 +511,9 @@ def test_fp8_target_ignores_the_built_in_shared_expert_fusion_flag(monkeypatch):
         ),
     ],
     ids=[
-        "breakable-prefill-graphs",
         "piecewise-prefill-graphs",
         "torch-compile",
         "dummy-weights",
-        "fp32-logits",
         "nccl-allreduce",
         "fp8-ds-mla-cache",
         "kda-2fp4",
@@ -463,6 +526,12 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
     _fp8_declined(_fp8_config(), llm_args_of, missed)
 
 
+def test_fp8_target_runs_fp32_logits():
+    """The vocabulary-parallel head stores the FP32 accumulator ``lm_head_output_dtype`` asks for."""
+    llm_args = _fp8_llm_args("require", lm_head_output_dtype="float32")
+    assert _qualified(modeling_v2_resolve(_fp8_config(), llm_args)) == _FP8
+
+
 @pytest.mark.parametrize(
     "config_kwargs, llm_kwargs, missed",
     [
@@ -471,9 +540,8 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
             {},
             r"text_config shape \(78, 4096, 288, 1536, 64\) \(only",
         ),
-        (dict(kv_cache_quant_algo=None), {}, r"KV cache bf16 \(only FP8\)"),
-        (dict(kv_cache_quant_algo=QuantAlgo.NVFP4), {}, r"KV cache NVFP4 \(only FP8\)"),
-        (dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1), {}, "moe_tp=1 moe_ep=4"),
+        (dict(kv_cache_quant_algo=QuantAlgo.NVFP4), {}, r"KV cache NVFP4 \(only BF16 or FP8\)"),
+        (dict(world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2), {}, "moe_tp=2 moe_ep=2"),
         (
             dict(world_size=4, tp_size=4, moe_tp_size=4, enable_attention_dp=True),
             {},
@@ -543,7 +611,11 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
             {},
             "an LM head tied to the embedding",
         ),
-        (dict(spec_config=MTPDecodingConfig(max_draft_len=2)), {}, r"max_draft_len=2 \(only 3\)"),
+        (
+            dict(spec_config=MTPDecodingConfig(max_draft_len=2)),
+            {},
+            r"max_draft_len=2 \(only 3 or 4\)",
+        ),
         (
             dict(spec_config=MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True)),
             {},
@@ -553,9 +625,8 @@ def test_fp8_engine_settings_it_does_not_run_are_declined(llm_kwargs, missed):
     ],
     ids=[
         "other-shape",
-        "bf16-kv",
         "nvfp4-kv",
-        "expert-parallel",
+        "hybrid-expert-parallel",
         "attention-dp",
         "tp8",
         "two-gpus-per-node",
@@ -582,7 +653,9 @@ def test_fp8_near_misses_do_not_match(config_kwargs, llm_kwargs, missed):
 def test_fp8_refusal_names_only_what_failed():
     """A deployment that misses one requirement is told that one, not every fact it has."""
     reason = _fp8_declined(
-        _fp8_config(kv_cache_quant_algo=None), _fp8_llm_args, r"KV cache bf16 \(only FP8\)"
+        _fp8_config(kv_cache_quant_algo=QuantAlgo.NVFP4),
+        _fp8_llm_args,
+        r"KV cache NVFP4 \(only BF16 or FP8\)",
     )
     for admitted in ("world_size", "moe_tp", "attention DP", "MoE backend", "vision", "draft"):
         assert admitted not in reason, f"{admitted!r} is admitted but reported: {reason}"
@@ -628,8 +701,8 @@ def test_fp8_constructor_refuses_what_route_declines():
     config.disable_mm_encoder = True
     with pytest.raises(ValueError, match="world_size=8 tp=8"):
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
-    config = _fp8_config(_mtp3(use_rejection_sampling=True))
-    with pytest.raises(ValueError, match="rejection sampling; the vision encoder"):
+    config = _fp8_config(_mtp3(use_relaxed_acceptance_for_thinking=True))
+    with pytest.raises(ValueError, match="relaxed acceptance; the vision encoder"):
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
 
 

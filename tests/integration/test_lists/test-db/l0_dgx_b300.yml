@@ -142,8 +142,10 @@ l0_dgx_b300:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py::test_peer_write_matches_the_all_to_all_exchange[4gpu]
   # modeling_v2 GLM-5.2-NVFP4 sm_103 tep4 target: its all-reduce entries, one 4-rank matrix.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/comm
-  # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary, one 4-rank matrix.
+  # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary and the sequence-parallel
+  # prefill collectives, one 4-rank matrix each.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_glm53_fp8_sp_collectives.py
   # ------------- MoE: multi-GPU module tests ---------------
   # The SM103-specific kernels of the pre-merge subset (_MULTI_GPU_PREMERGE_CASES in
   # test_moe_module.py): CuteDSL NVFP4, TRTLLM W4A8_NVFP4_FP8 and MegaMoE CuteDSL. The other

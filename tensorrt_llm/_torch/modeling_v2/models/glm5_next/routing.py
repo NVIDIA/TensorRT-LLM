@@ -438,11 +438,10 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
     """The speculative features the block-FP8 target does not run; empty when it runs this config.
 
     It drafts with the checkpoint's own MTP layer, driven by the engine's one-model MTP-Eagle
-    worker at three linear drafts with strict acceptance. Its KDA layers verify exactly 1 + 3
-    tokens per request, so a draft length that changes between steps is declined, and its
-    draft embedding reads token ids only, never the -1 padding rejection sampling leaves in
-    the accepted tokens. A separate draft checkpoint, a draft tree, an MXFP8 draft head and a
-    draft MoE backend, none of which it builds, are declined rather than ignored.
+    worker with a fixed linear chain of three or four drafts. Both strict acceptance and
+    rejection sampling score the emitted tokens from the target distribution. Its draft passes
+    project with the target's LM head or, with ``draft_lm_head_dtype: mxfp8``, with an FP8 copy
+    of it. A separate checkpoint, a draft tree and an NVFP4 draft MoE require different operands.
     """
     if spec_config is None:
         return []
@@ -452,7 +451,8 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
         f"{spec_config.spec_dec_mode.name} (only one-model MTP-Eagle)": (
             not spec_config.spec_dec_mode.is_mtp_eagle_one_model()
         ),
-        f"max_draft_len={spec_config.max_draft_len} (only 3)": spec_config.max_draft_len != 3,
+        f"max_draft_len={spec_config.max_draft_len} (only 3 or 4)": spec_config.max_draft_len
+        not in (3, 4),
         "draft trees": spec_config.max_total_draft_tokens != spec_config.max_draft_len,
         "a dynamic draft tree": spec_config.use_dynamic_tree,
         # max_concurrency is translated into a draft-length schedule.
@@ -461,12 +461,10 @@ def _fp8_speculation_refused(spec_config: Optional[DecodingBaseConfig]) -> list[
         # step runs with no drafts.
         "the acceptance-rate gate": bool(spec_config.acceptance_rate_window_size)
         and spec_config.acceptance_rate_threshold is not None,
-        "rejection sampling": spec_config.use_rejection_sampling,
         "relaxed acceptance": spec_config.use_relaxed_acceptance_for_thinking,
         "a separate speculative checkpoint": spec_config.speculative_model is not None,
-        f"draft_lm_head_dtype={spec_config.draft_lm_head_dtype} (only auto)": (
-            spec_config.draft_lm_head_dtype != "auto"
-        ),
+        f"draft_moe_dtype={spec_config.draft_moe_dtype} (only auto)": spec_config.draft_moe_dtype
+        != "auto",
         f"draft MoE backend {spec_config.moe_backend}": spec_config.moe_backend is not None,
     }
     return [name for name, present in refused.items() if present]
@@ -516,10 +514,9 @@ def fp8_model_refused(
         f"world_size={mapping.world_size} tp={mapping.tp_size} (only tp4 over 4 ranks)": not (
             mapping.world_size == 4 and mapping.tp_size == 4
         ),
-        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} (only the experts split by "
-        "intermediate, moe_tp=4 moe_ep=1)": not (
-            mapping.moe_tp_size == 4 and mapping.moe_ep_size == 1
-        ),
+        f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size} "
+        "(only moe_tp=4 moe_ep=1 or moe_tp=1 moe_ep=4)": (mapping.moe_tp_size, mapping.moe_ep_size)
+        not in ((4, 1), (1, 4)),
         "attention DP": mapping.enable_attention_dp,
         f"pp={mapping.pp_size} cp={mapping.cp_size} (only one stage)": (
             mapping.pp_size != 1 or mapping.cp_size != 1
@@ -542,25 +539,29 @@ def _fp8_refused(
 
     The target serves GLM-5.3-Flash's block-FP8 release, text only, on sm_100 or sm_103 with tp4:
     tensor-parallel attention over the 4 ranks of one node and the routed experts split by
-    intermediate, a weight layout, which is why it selects a target rather than a runtime branch
-    (:func:`fp8_model_refused`). Its sparse attention reads an FP8 latent cache. Its MoE kernels
+    intermediate or by expert ID (:func:`fp8_model_refused`). Its sparse attention reads a BF16 or FP8
+    latent cache. Its MoE kernels
     read the routed experts in the checkpoint's layout, which only the TRTLLM backend keeps (AUTO
     resolves to it here), run every row of a step in one call, and do no load balancing or DWDP.
-    Its forward builds the step's schedule on the host, so it runs no prefill CUDA graphs and is
-    not compiled. It loads the checkpoint's weights, computes the logits in BF16 and runs its
-    collectives on the one-shot all-reduce (NCCL above the one-shot row limit). Each of these is
-    declined rather than ignored.
+    The host schedules the live rows outside the breakable prefill graph. The decoder body
+    is not torch.compile compatible. It loads the checkpoint's weights, computes the logits in
+    BF16 or, with ``lm_head_output_dtype: float32``, FP32, and runs its collectives on the
+    one-shot all-reduce (NCCL above the one-shot row limit). Each of these is declined rather
+    than ignored.
     """
     moe = llm_args.moe_config
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     kv_cache = (
-        "bf16"
+        str(model_config.torch_dtype).removeprefix("torch.")
         if kv_cache_quant_algo is None
         else getattr(kv_cache_quant_algo, "name", kv_cache_quant_algo)
     )
     load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
     refused = {
-        f"KV cache {kv_cache} (only FP8)": kv_cache_quant_algo != QuantAlgo.FP8,
+        f"KV cache {kv_cache} (only BF16 or FP8)": not (
+            kv_cache_quant_algo == QuantAlgo.FP8
+            or (kv_cache_quant_algo is None and kv_cache == "bfloat16")
+        ),
         "the vision encoder (only disable_mm_encoder)": not llm_args.disable_mm_encoder,
         f"MoE backend {moe.backend} (only AUTO or TRTLLM)": moe.backend not in ("AUTO", "TRTLLM"),
         f"a MoE load balancer ({moe.load_balancer})": moe.load_balancer is not None,
@@ -569,13 +570,11 @@ def _fp8_refused(
         ),
         f"DWDP ({llm_args.dwdp_config})": llm_args.dwdp_config is not None,
         f"prefill CUDA graphs ({llm_args.prefill_cuda_graph_backend})": (
-            llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
+            llm_args.prefill_cuda_graph_backend
+            not in (PrefillCudaGraphBackend.DISABLED, PrefillCudaGraphBackend.BREAKABLE)
         ),
         "torch.compile": llm_args.torch_compile_config is not None,
         f"load_format {load_format} (only AUTO)": llm_args.load_format != LoadFormat.AUTO,
-        f"lm_head_output_dtype={llm_args.lm_head_output_dtype} (only auto)": (
-            llm_args.lm_head_output_dtype != "auto"
-        ),
         f"allreduce_strategy={llm_args.allreduce_strategy} (only AUTO or ONESHOT)": (
             llm_args.allreduce_strategy not in _FP8_ALLREDUCE
         ),

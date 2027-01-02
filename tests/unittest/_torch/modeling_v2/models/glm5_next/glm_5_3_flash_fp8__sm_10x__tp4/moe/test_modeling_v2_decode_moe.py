@@ -129,7 +129,8 @@ def test_rejects_operands_the_kernel_cannot_read() -> None:
 
 
 def test_cuda_graph_capture_and_replay() -> None:
-    spec = op.CELLS[1].spec
+    """Replay all three groups with new activations and router logits."""
+    spec = dict(op.CELLS[1].spec, m=12)
     args = _build(spec, seed=31)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())

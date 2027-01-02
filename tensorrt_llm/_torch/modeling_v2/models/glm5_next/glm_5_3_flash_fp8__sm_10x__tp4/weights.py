@@ -14,8 +14,8 @@ parallelism 4:
   projections, the norms and the whole indexer are replicated, as are the latent and
   indexer cache rows they write. Sequence-parallel prefill attends a quarter of the rows
   with all 64 heads, so the layer also keeps full-head copies (``layers/mla.py``).
-* **FFN**: the dense MLPs' and the experts' intermediate is split (the routed experts by
-  moe_tp 4, all 288 on every rank); router and bias are replicated (``layers/ffn.py``).
+* **FFN**: dense and shared MLPs split their intermediate. Routed experts are split by
+  intermediate (TP4) or by ID (EP4). The router and bias are replicated (``layers/ffn.py``).
 * Everything here is replicated: the embedding, every norm, the mHC mixers, and the MTP
   layer's ``enorm`` / ``hnorm`` / ``shared_head.norm``. ``eh_proj`` is row-parallel (this
   rank's 2048 of its 8192 input columns). ``lm_head`` is the shell's vocabulary-parallel
@@ -27,8 +27,8 @@ layer too; the KDA layers, ``kv_b_proj``, the indexer, the router, the norms, ``
 and the mHC mixers are BF16 or FP32. ``activation_scheme`` is dynamic: there are no input
 scales.
 
-Loading contract: every checkpoint key is read exactly once, except the vision tower's,
-and the MTP layer's when no speculative decoding builds it.
+Each rank reads every local key once, excluding the vision tower, other ranks' experts,
+and the MTP layer when speculative decoding is off.
 """
 
 from __future__ import annotations
@@ -161,6 +161,8 @@ def load_model_weights(
         lm_head_weight[: end - start].copy_(head)
         lm_head_weight[end - start :].zero_()
     skipped = {k for k in weights.keys() if k.startswith(VISION_PREFIX)}
+    if dims.moe_ep_size > 1:
+        skipped.update(k for k in weights if k not in ck.read_keys and dims.is_remote_expert(k))
     if not dims.mtp:
         mtp_prefix = dims.layer_prefix(dims.mtp_layer)
         skipped |= {k for k in weights.keys() if k.startswith(mtp_prefix)}

@@ -13,6 +13,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.norm.rms_norm_gated_token_major import (  # noqa: E501
+    _rms_norm_gated_fwd_multirow_kernel,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.norm.rms_norm_gated_token_major import (  # noqa: E501
     rms_norm_gated_token_major as op,
 )
 from tensorrt_llm._utils import get_sm_version
@@ -100,6 +103,33 @@ def test_cuda_graph_replay() -> None:
         z.copy_(torch.randn_like(z))
         graph.replay()
         assert torch.equal(out, op(x, z, weight, eps, None, gate))
+
+
+def test_a_first_launch_compiles_both_pdl_variants() -> None:
+    """The grid size picks the PDL variant (fewer programs than SMs launch with PDL). The first launch of a
+    configuration compiles the other variant too, so a later launch on the other side of the SM count compiles
+    nothing while the engine serves; row counts are not specialized either. 12 heads: a configuration no other
+    test in this module launches."""
+    jit = _rms_norm_gated_fwd_multirow_kernel
+    while not hasattr(jit, "device_caches"):
+        jit = jit.fn
+    compiled = jit.device_caches[torch.cuda.current_device()][0]
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    spec = dict(heads=12, width=128, eps=1e-5, gate_activation="sigmoid")
+    few = _build(dict(spec, tokens=8), seed=8)  # 24 programs: the PDL launch where PDL is allowed
+    many = _build(dict(spec, tokens=sms), seed=9)  # 3 * sms programs: never PDL
+    op(*few)
+    count = len(compiled)
+    for args in (
+        many,
+        _build(dict(spec, tokens=7), seed=10),
+        _build(dict(spec, tokens=sms + 5), seed=11),
+    ):
+        out = op(*args)
+        assert len(compiled) == count, (
+            "a launch on the other side of the SM count compiled a variant"
+        )
+        _assert_matches(out, op.reference(*args), fp8=False)
 
 
 def test_guard_refuses_a_head_strided_gate() -> None:

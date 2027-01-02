@@ -1666,7 +1666,13 @@ class TorchDist(Distributed):
 
     def _cuda_obj_stream_ctx(self):
         if self._cuda_obj_stream is None:
-            self._cuda_obj_stream = torch.cuda.Stream()
+            # The highest stream priority: these collectives are small, and
+            # the executor waits on them every iteration (the request
+            # broadcast, the object all-gathers). At the compute stream's
+            # priority their NCCL kernels queue behind the step in flight,
+            # and the ranks still waiting hold up every rank's next step.
+            self._cuda_obj_stream = torch.cuda.Stream(
+                priority=torch.cuda.Stream.priority_range()[1])
         return torch.cuda.stream(self._cuda_obj_stream)
 
     def _cuda_obj_guard(self):

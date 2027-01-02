@@ -81,6 +81,10 @@ constexpr int kMinFc1OnlyCtas = 4; // the fewest CTAs without FC2 rows the tail 
 // early stages need it to stay small: they are the CTA's tiles c + s G, s < kEarly, issued once row 0's first
 // kEarlyPicks picks are known, so those tiles must lie in expert slots <= kEarlyPicks.
 constexpr int kMaxCtas = 148;
+// SMs the grid leaves free: the NCCL kernels of the executor's CUDA object collectives (at most four CTAs on a side
+// stream) can hold that many while they wait for another rank, and a CTA of this grid left waiting for an SM would
+// hang the launch.
+constexpr int kReservedSms = 4;
 constexpr int kTailMargin = 10;               // FC1 tiles kept off the FC1-only CTAs' tail
 constexpr int kSlotW = 32768;                 // weight bytes per slot
 constexpr int kSlotBytes = kSlotW + 256;      // + scales
@@ -1030,14 +1034,16 @@ cudaError_t decodeMoe(DecodeMoeArgs const& args, cudaStream_t stream)
         }
         // Precondition: every CTA of the grid is resident at once. FC2 CTAs spin on counters that the FC1 epilogues
         // of other CTAs fill, so a CTA left waiting for an SM would hang the launch rather than fail it. The grid is
-        // kFc2Ctas CTAs with FC2 rows plus at least kMinFc1OnlyCtas without, one per SM, at most kMaxCtas; the
-        // occupancy query times the SM count the runtime reports must hold it. SMs that other kernels occupy at
-        // launch time are not visible here: the caller must not run work that waits on this launch concurrently.
-        if (numSms < kFc2Ctas + kMinFc1OnlyCtas)
+        // kFc2Ctas CTAs with FC2 rows plus at least kMinFc1OnlyCtas without, one per SM but kReservedSms, at most
+        // kMaxCtas; the occupancy query times the SM count the runtime reports must hold it. SMs that other kernels
+        // occupy at launch time are not visible here: beyond the kReservedSms SMs, the caller must not run work that
+        // waits on this launch concurrently.
+        int const usableSms = numSms - kReservedSms;
+        if (usableSms < kFc2Ctas + kMinFc1OnlyCtas)
         {
             return cudaErrorNotSupported;
         }
-        int const grid = numSms < kMaxCtas ? numSms : kMaxCtas;
+        int const grid = usableSms < kMaxCtas ? usableSms : kMaxCtas;
         if (ctasPerSm * numSms < grid)
         {
             return cudaErrorCooperativeLaunchTooLarge;

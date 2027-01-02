@@ -142,3 +142,29 @@ def test_guard_refuses_a_position_written_twice():
             mla_context_prologue(
                 *args, *_pools(latent_storage, index_storage), tokens_per_block=TPB, scale=scale
             )
+
+
+def test_mla_padding_preserves_entire_cache():
+    """Every slot, including the last token of block zero, must survive padding."""
+    args, latent, index, scale = _args(dict(context=((0, 2),), pages=2), seed=13)
+    before = _bytes(latent).clone(), index.clone()
+    args[8].fill_(-1)
+    with validating(mla_context_prologue):
+        q = mla_context_prologue(*args, *_pools(latent, index), tokens_per_block=TPB, scale=scale)
+    assert torch.isfinite(q).all()
+    assert torch.equal(before[0], _bytes(latent))
+    assert torch.equal(before[1], index)
+
+
+def test_bf16_context_keeps_outliers_and_skips_padding() -> None:
+    args, latent, index, scale = _args(dict(context=((31, 3),), pages=2), seed=17)
+    latent = latent.to(torch.bfloat16)
+    args[3].fill_(1024)
+    args[8][-1] = -1
+    ref = latent.clone()
+    kwargs = dict(tokens_per_block=TPB, scale=scale)
+    mla_context_prologue.reference(*args, *_pools(ref, index.clone()), **kwargs)
+    with validating(mla_context_prologue):
+        mla_context_prologue(*args, *_pools(latent, index), **kwargs)
+    assert latent.abs().max() > 448
+    torch.testing.assert_close(latent, ref, rtol=2**-7, atol=0)

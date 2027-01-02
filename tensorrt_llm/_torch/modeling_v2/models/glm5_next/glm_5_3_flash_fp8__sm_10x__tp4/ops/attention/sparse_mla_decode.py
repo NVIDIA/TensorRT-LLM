@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse MLA over the FP8 latent cache with the native TRTLLM-Gen NoPE MLA decode kernel.
+"""Sparse MLA over the BF16 or FP8 latent cache with the native TRTLLM-Gen NoPE MLA decode kernel.
 
 Every query row ``r`` (a decode, verify or context row alike) is its own sequence of one token:
 it attends, with all its heads, to the latent rows ``packed[r, :lengths[r]]`` of the cache,
@@ -50,7 +50,7 @@ def counter_bytes(rows: int, num_heads: int, sm_count: int) -> int:
 
 
 class SparseMlaDecode(OpWrapper):
-    """``query`` E4M3 ``[R, H, 512]`` over ``kv_rows`` E4M3 ``[N, 1, 512]`` -> BF16 ``[R, H, 512]``.
+    """``query`` [R, H, 512] and ``kv_rows`` [N, 1, 512] share a BF16 or E4M3 dtype. Output is BF16 [R, H, 512].
 
     ``packed`` int32 ``[R, W]`` holds row ``r``'s latent row ids (rows of ``kv_rows``) in its
     first ``lengths[r]`` columns and ``-1`` after them (``compact_sparse_rows``); ``lengths``
@@ -98,11 +98,11 @@ class SparseMlaDecode(OpWrapper):
     )
 
     note = """
-    The kernel rounds the softmax probabilities to E4M3 for the value product (the queries
+    For an E4M3 cache the kernel rounds the softmax probabilities to E4M3 for the value product (the queries
     and the cache are E4M3 already), so an output moves by a few percent of its own scale
     against FP32 attention; the entry's test derives its band from that rounding.
 
-    The query is E4M3: the target converts the absorbed BF16 query with `saturate_fp8`
+    With an FP8 cache the target converts the absorbed BF16 query with `saturate_fp8`
     (`clamp(+-448)`, then E4M3). `kv_rows` is the uniformly strided row view of the latent pool
     (row id = base_row + slot * rows_per_slot + offset); the kernel reads it as 32-row pages,
     so its row count is a multiple of 32.
@@ -155,7 +155,7 @@ class SparseMlaDecode(OpWrapper):
         bmm1_scale: float | torch.Tensor,
         bmm2_scale: float | torch.Tensor,
     ) -> torch.Tensor:
-        """FP32 attention of the dequantized (exact) E4M3 operands over each row's selected
+        """FP32 attention of the BF16 or E4M3 operands over each row's selected
         latent rows, one BF16 rounding. ``workspace`` and ``counter`` are not read."""
         rows, heads, dim = query.shape
         # Gathered as bytes: advanced indexing does not take every FP8 dtype.
@@ -188,9 +188,10 @@ class SparseMlaDecode(OpWrapper):
         bmm1_scale: float | torch.Tensor,
         bmm2_scale: float | torch.Tensor,
     ) -> None:
-        assert query.dtype == kv_rows.dtype == torch.float8_e4m3fn, (
-            f"the kernel is the E4M3 x E4M3 one; got query {query.dtype}, cache {kv_rows.dtype}"
-        )
+        assert query.dtype == kv_rows.dtype and query.dtype in (
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+        ), f"expected matching BF16 or E4M3 query and cache, got {query.dtype}, {kv_rows.dtype}"
         assert query.dim() == 3 and query.shape[2] == KV_LORA_RANK and query.is_contiguous()
         rows, heads, _ = query.shape
         assert heads in (16, 32, 64), f"{heads} heads; the kernel is run at 16, 32 or 64"
