@@ -752,7 +752,11 @@ def test_fat_sqsh_builder_reads_the_package_through_fetch_helper() -> None:
     l0_text = "\n".join(l0_lines)
     for flow in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
         assert _groovy_function_body(l0_lines, flow).count("computeFatSqshPath(") == 1
-    assert l0_text.count("fatSqshPath: fatSqshPath,") == 4
+    # Both builders and prepare steps plus the sbatch launch helper use the same path.
+    assert l0_text.count("fatSqshPath: fatSqshPath,") == 5
+    assert "def fatSqshPath = launchArgs.fatSqshPath" in _groovy_function_body(
+        l0_lines, "writeSlurmTestLaunch"
+    )
     assert (
         'def name = "fat-commit-${commitTag}-image-${imageTag}-${packageTag}-script-${scriptHash}"'
         in compute
@@ -826,6 +830,10 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     # The job script exports what the helper and slurm_install.sh read, with no condition.
     # llmTarfile is the worker URL that --dispatcher resolved, for the older slurm_install.sh
     # inside a package built before the helper existed.
+    assert "writeSlurmTestLaunch(" in body
+    launch = _groovy_function_body(lines, "writeSlurmTestLaunch")
+    body += "\n" + launch
+    body_lines = body.splitlines()
     exports = [line.strip() for line in body_lines if re.search(r"\bexport \w+=", line)]
     for name, value in (
         ("llmTarArtifactPath", "$llmTarArtifactPath"),

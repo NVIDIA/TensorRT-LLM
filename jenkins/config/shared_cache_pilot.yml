@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Declarative registry for cross-job shared CI caches on Enroot Slurm clusters.
+# Read and validated by jenkins/scripts/shared_cache_registry.py.
+# Optional stages filters apply to apps and sub-caches. Resource defaults to all.
+# Include/exclude globs match the entire stage name. Exclusions win and children only narrow scope.
+# Test mounts are always read-only. Only the post-merge writer can publish.
+apps:
+  - name: kernel_cache
+    owner: "@chenfeiz0326"
+    version: pilot-24303-v1
+    enabled_clusters: [nsc-svg, oci-ord]
+    stages:
+      resource: gpu
+      include: [DGX_B200-PyTorch-1, DGX_B200-PyTorch-2, DGX_A100-PyTorch-1, DGX_A100-PyTorch-2]
+    quota_gb: 30
+    max_files: 300000
+    idle_ttl_days: 10
+    max_ttl_days: 30
+    sub_caches:
+      - name: triton
+        enabled: true
+      - name: inductor
+        enabled: false
+      - name: flashinfer
+        enabled: false
+      - name: trtllm_cute_dsl
+        enabled: false
+      - name: cuda
+        enabled: false
+      - name: trtllm_gen
+        enabled: false
+      - name: deep_gemm
+        enabled: false
