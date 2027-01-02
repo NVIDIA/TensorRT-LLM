@@ -324,6 +324,114 @@ python cosmos3.py --model nvidia/Cosmos3-Nano \
     --action_output_path inverse_action.json
 ```
 
+## Interactive action loop
+
+Use the prototype `ActionLoop` when the next action depends on the video you just received.
+The pipeline must support lockstep sessions with an initial frame, a queued `actions` tensor, and a single `video` stream.
+Check session support in your build before you run this example. Offline generation alone does not provide these hooks.
+
+Ask your controller for one tensor of action rows. Return `None` from `policy` to stop.
+
+```python
+from tensorrt_llm.visual_gen.action_loop import ActionLoop, Actions
+
+with engine.open_session(prompt, params) as session:
+    loop = ActionLoop(session)
+    observation = loop.initial_observation()
+    while observation is not None:
+        rows = policy(observation.video)
+        if rows is None:
+            break
+        observation = loop.advance(Actions(rows))
+```
+
+Leaving the session context closes the rollout.
+A normal terminal result returns `None` once. A terminal error raises `SessionError`.
+The adapter copies each video chunk into an `Observation`. You can keep it across advances and after the session closes.
+
+### Replay recorded actions
+
+For a session-capable Sim Bimanual build, run this example from the Cosmos3 example directory.
+Use a first frame and a matching trajectory for one embodiment. Store normalized rows under `action` in `actions.json`.
+This example replays complete chunks and skips any remaining rows.
+The initial observation contains one frame. Each call to `advance` returns the next chunk of frames.
+The video has shape `[1, frames, height, width, 3]` and dtype `uint8`.
+
+```python
+import json
+from pathlib import Path
+
+import torch
+
+from tensorrt_llm.visual_gen import (
+    MediaRef,
+    StreamingVisualGen,
+    StreamingVisualGenArgs,
+    VisualGenParams,
+)
+from tensorrt_llm.visual_gen.action_loop import ActionLoop, Actions
+
+if __name__ == "__main__":
+    prompt = "A bimanual robot manipulates an object on a table."
+    args = StreamingVisualGenArgs.from_yaml("../../configs/cosmos3-nano-sim-1gpu.yaml")
+    params = VisualGenParams(
+        image_reference=MediaRef(format="path", content="first_frame_832x480.png"),
+        frame_rate=30.0,
+        seed=42,
+        extra_params={"domain_name": "agibotworld"},
+    )
+    trajectory = json.loads(Path("actions.json").read_text())
+    rows = torch.tensor(trajectory["action"], dtype=torch.float32)
+    with StreamingVisualGen(model="nvidia/Cosmos3-Nano-Sim-Bimanual", args=args) as engine:
+        with engine.open_session(prompt, params) as session:
+            loop = ActionLoop(session)
+            observation = loop.initial_observation()
+            if observation is not None:
+                print("Initial frame", observation.video.shape)
+            chunk_size = session.capabilities.input("actions").shape[0]
+            for chunk in rows.split(chunk_size):
+                if observation is None or len(chunk) < chunk_size:
+                    break
+                observation = loop.advance(Actions(chunk))
+                if observation is not None:
+                    print(observation.advance_index, observation.video.shape)
+```
+
+Send exactly one chunk of CPU `float32` rows per advance.
+Use `Actions(chunk, domain_name="agibotworld")` to change the live embodiment with the rows.
+For a change within a chunk, pass a list with one name per row. Each embodiment must use the same row width.
+The session keeps the last value when you omit `domain_name`, including a list.
+Send a single name to switch back to one embodiment for all rows.
+
+### Equivalent session inputs
+
+The adapter uses the same `open_session` and `advance` calls as the lower-level API.
+The following code reads the first frame and submits one chunk with an explicit live update.
+Run this block inside the engine context with a fresh session.
+
+```python
+from tensorrt_llm.visual_gen import SessionError, SessionInput
+
+with engine.open_session(prompt, params) as session:
+    with session.results() as results:
+        initial = next(results).copy()
+    if initial.error is not None:
+        raise SessionError(initial.error)
+    if not initial.done:
+        caps = session.capabilities
+        chunk = rows[:caps.input("actions").shape[0]]
+        result = session.advance(
+            SessionInput(caps.input("actions"), chunk),
+            SessionInput(caps.input("domain_name"), ["agibotworld"]),
+        )
+        if result.error is not None:
+            raise SessionError(result.error)
+        video = None if result.done else result.copy().video
+```
+
+Use `SessionInput` directly for other input or output layouts, or to work with borrowed results.
+This adapter generates video from actions. A model that consumes camera observations and predicts actions needs a different adapter.
+
 ## Sampling schedule
 
 Without a selection, each mode samples its own grid. On Nano and Super, T2V, I2V
