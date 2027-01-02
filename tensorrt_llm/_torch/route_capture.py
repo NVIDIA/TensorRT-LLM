@@ -376,6 +376,11 @@ class RouteCapture:
         routes = self.assemble(rid)
         if routes is None:
             return  # incomplete store: keep it and retry on a later call
+        # The overlap scheduler can run one more step after the token that stops the request.
+        # The last token has no route, so drop the row of that step.
+        num_tokens = getattr(request, "max_beam_num_tokens", None)
+        if num_tokens is not None:
+            routes = routes[: num_tokens - 1]
         if pyr._additional_generation_outputs is None:
             pyr._additional_generation_outputs = {}
         pyr._additional_generation_outputs.setdefault("routed_experts", [])
