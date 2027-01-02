@@ -23,6 +23,7 @@ from collections import Counter
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import copy as _copy
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from operator import itemgetter
@@ -81,6 +82,11 @@ _PromptMasks = tuple[torch.Tensor, torch.Tensor, torch.Tensor,
 # Serializes the first-time hashing probes, which run on preprocessing thread
 # pools and share an input processor's multimodal_hashing_supported latch.
 _HASHING_PROBE_LOCK = threading.Lock()
+
+_TOKENIZER_STATE_OPTIONS = {
+    "truncation", "max_length", "stride", "padding", "padding_side",
+    "pad_to_multiple_of", "split_special_tokens", "text_kwargs", "common_kwargs"
+}
 
 # Sampled Qwen2.5-VL and Qwen3-VL projector outputs, including deepstack,
 # peaked at 38. This allows over 26x that value while leaving headroom for
@@ -362,6 +368,7 @@ class BaseMultimodalInputProcessor(ABC):
     _prefix_token_cache: Optional[PrefixTokenCache] = None
     _prefix_token_cache_tokenizer: Optional[PreTrainedTokenizerBase] = None
     _processor_fingerprint: bytes | None = None
+    _processor: object
     _use_fast: bool = True
     _multimodal_hashing_supported: Optional[bool] = None
 
@@ -1121,18 +1128,59 @@ class BaseMultimodalInputProcessor(ABC):
         - Else (text prompt with/without MM data, or tokenize-only requests):
           delegate to `call_with_text_prompt`.
         """
-        inputs = self.decode_videos(inputs)
+        options = inputs.get("mm_processor_kwargs")
+        local = self
+        if options and not _TOKENIZER_STATE_OPTIONS.isdisjoint(options):
+            local = self._with_private_tokenizer(inputs)
+        inputs = local.decode_videos(inputs)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("multi_modal_data") is not None
                 and inputs.get("prompt") is None):
-            if self.supports_token_id_mm_expansion:
-                result = self.call_with_token_ids(inputs, sampling_params)
+            if local.supports_token_id_mm_expansion:
+                result = local.call_with_token_ids(inputs, sampling_params)
                 return self._capture_prepared_decode(result)
             # Fast path not supported by this VLM — detokenize and fall through
             # to the text-prompt path.
-            inputs = self._detokenize_to_text_prompt(inputs, sampling_params)
+            inputs = local._detokenize_to_text_prompt(inputs, sampling_params)
         return self._capture_prepared_decode(
-            self.call_with_text_prompt(inputs, sampling_params))
+            local.call_with_text_prompt(inputs, sampling_params))
+
+    def _with_private_tokenizer(
+            self, inputs: TextPrompt) -> "BaseMultimodalInputProcessor":
+        from tokenizers import Tokenizer
+        from transformers import PreTrainedTokenizerFast
+
+        # Only processors with a separate tokenizer attribute need a copy.
+        # Do not load a lazy media processor for a text-only request.
+        if not hasattr(self, "_processor"):
+            return self
+        processor = self._processor
+        if processor is None and inputs.get("multi_modal_data"):
+            processor = getattr(self, "processor", None)
+        tokenizer = getattr(processor, "__dict__", {}).get("tokenizer")
+        if isinstance(tokenizer, MediaTokenizer):
+            tokenizer = tokenizer._tokenizer
+        if not isinstance(tokenizer, PreTrainedTokenizerFast):
+            return self
+
+        # Share the vocabulary and pipeline. Each call sets truncation and
+        # padding on its own backend. Restore added tokens in ID order.
+        source = tokenizer.backend_tokenizer
+        backend = Tokenizer(source.model)
+        for name in ("normalizer", "pre_tokenizer", "post_processor",
+                     "decoder"):
+            component = getattr(source, name)
+            if component is not None:
+                setattr(backend, name, component)
+        added = source.get_added_tokens_decoder()
+        backend.add_tokens([added[i] for i in sorted(added)])
+        private = _copy(tokenizer)
+        private._tokenizer = backend
+        processor = _copy(processor)
+        setattr(processor, "tokenizer", private)
+        local = _copy(self)
+        local._processor = processor
+        return local
 
     def _capture_prepared_decode(
         self, result: Tuple[List[int], Optional[ExtraProcessedInputs]]

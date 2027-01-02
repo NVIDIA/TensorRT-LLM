@@ -3,10 +3,17 @@
 
 """Unit tests for the multimodal processor and profiler contracts."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
+from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
 
 from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 from tensorrt_llm.inputs.registry import (
@@ -15,6 +22,123 @@ from tensorrt_llm.inputs.registry import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+class _TextProcessor(ProcessorMixin):
+    tokenizer: PreTrainedTokenizerFast
+
+
+class _TokenizerProcessor(BaseMultimodalInputProcessor):
+    config = tokenizer = dtype = None
+
+    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+        super().__init__(None, None, None)
+        self._processor = _TextProcessor()
+        self._processor.tokenizer = tokenizer
+
+    @property
+    def processor(self) -> _TextProcessor:
+        return self._processor
+
+    def call_with_text_prompt(self, inputs, sampling_params) -> tuple[list[int], None]:
+        options = inputs.get("mm_processor_kwargs", {})
+        merged = self.processor._merge_kwargs(ProcessingKwargs, **options)
+        return self.processor.tokenizer(inputs["prompt"], **merged["text_kwargs"]).input_ids, None
+
+
+_LIMIT = {"truncation": True, "max_length": 2}
+
+
+@pytest.mark.parametrize(
+    ("paused", "other", "expected_paused", "expected_other"),
+    [
+        pytest.param(_LIMIT, {"truncation": True, "max_length": 3}, [0] * 2, [0] * 3, id="limits"),
+        pytest.param(_LIMIT, {}, [0] * 2, [0] * 4, id="limit-first"),
+        pytest.param({}, _LIMIT, [0] * 4, [0] * 2, id="plain-first"),
+        pytest.param({"text_kwargs": _LIMIT}, {}, [0] * 2, [0] * 4, id="text_kwargs"),
+        pytest.param({"common_kwargs": _LIMIT}, {}, [0] * 2, [0] * 4, id="common_kwargs"),
+        pytest.param({"padding": "max_length"}, {}, [0] * 4 + [1, 1], [0] * 4, id="padding"),
+    ],
+)
+def test_concurrent_processor_options(
+    paused: dict, other: dict, expected_paused: list[int], expected_other: list[int]
+) -> None:
+    """Pause the first encode after setup. The other request must still finish."""
+    configured, resume = Event(), Event()
+
+    class PausingTokenizer(PreTrainedTokenizerFast):
+        def set_truncation_and_padding(self, **kwargs) -> None:
+            super().set_truncation_and_padding(**kwargs)
+            if not configured.is_set():
+                configured.set()
+                assert resume.wait(10)
+
+    backend = Tokenizer(WordLevel({"a": 0, "[PAD]": 1}, unk_token="a"))
+    backend.pre_tokenizer = Whitespace()
+    processor = _TokenizerProcessor(
+        PausingTokenizer(tokenizer_object=backend, pad_token="[PAD]", model_max_length=6)
+    )
+
+    def run(options: dict) -> list[int]:
+        inputs = {"prompt": "a a a a"}
+        if options:
+            inputs["mm_processor_kwargs"] = options
+        return processor(inputs, None)[0]
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(run, paused)
+        try:
+            assert configured.wait(10)
+            assert pool.submit(run, other).result(timeout=5) == expected_other
+        finally:
+            resume.set()
+        assert first.result(timeout=5) == expected_paused
+
+
+def test_private_tokenizer() -> None:
+    from tokenizers.decoders import Fuse
+    from tokenizers.normalizers import Lowercase
+    from tokenizers.processors import TemplateProcessing
+
+    backend = Tokenizer(WordLevel({"a": 0, "[UNK]": 1}, unk_token="[UNK]"))
+    backend.normalizer = Lowercase()
+    backend.decoder = Fuse()
+    backend.pre_tokenizer = Whitespace()
+    backend.add_tokens(["extra"])
+    backend.add_special_tokens(["[CLS]"])
+    backend.post_processor = TemplateProcessing(single="[CLS] $A", special_tokens=[("[CLS]", 3)])
+    original = PreTrainedTokenizerFast(tokenizer_object=backend, cls_token="[CLS]")
+    processor = _TokenizerProcessor(original)
+    local = processor._with_private_tokenizer({"prompt": "A EXTRA"})
+    assert isinstance(local, _TokenizerProcessor)
+    private = local.processor.tokenizer
+    assert private.backend_tokenizer is not original.backend_tokenizer
+
+    for tokenizer in (original, private):
+        encoded = tokenizer("A EXTRA", return_special_tokens_mask=True)
+        assert encoded.input_ids == [3, 0, 2]
+        assert encoded.special_tokens_mask == [1, 0, 0]
+        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=False) == "[CLS]aextra"
+        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=True) == "aextra"
+
+
+def test_processor_options_without_hf_processor() -> None:
+    class Processor(BaseMultimodalInputProcessor):
+        config = tokenizer = dtype = None
+
+        @property
+        def processor(self) -> None:
+            raise AttributeError("No Hugging Face processor")
+
+        def call_with_text_prompt(self, inputs, sampling_params) -> tuple[list[int], None]:
+            return [1], None
+
+    inputs = {
+        "prompt": "a",
+        "multi_modal_data": {"image": [object()]},
+        "mm_processor_kwargs": {"max_length": 1},
+    }
+    assert Processor(None, None, None)(inputs, None) == ([1], None)
 
 
 def test_token_ids_expand_from_processed_video_grid():
