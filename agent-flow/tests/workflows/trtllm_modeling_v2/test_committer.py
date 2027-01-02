@@ -80,6 +80,16 @@ def test_audit_commits_finds_every_kind_of_violation(repo):
     assert {f.sha for f in scoped} == {placeholder}
 
 
+def test_commit_paths_match_whole_names_and_directory_boundaries():
+    policy = CommitPolicy.from_task(
+        {"commit_policy": {"allowed_paths": ["Makefile", "a.py", "models", "tests/"]}}
+    )
+    for path in ("Makefile", "a.py", "models/a.py", "tests/test_a.py"):
+        assert not policy.path_problem(path)
+    for path in ("Makefile.old", "a.py.bak", "models2/a.py", "tests2/test_a.py", "tests"):
+        assert policy.path_problem(path)
+
+
 def _set_first_entry_owner(repo, uid):
     """Record another owner for the index's first entry, as a container's uid mapping shows it."""
     index = repo / ".git" / "index"

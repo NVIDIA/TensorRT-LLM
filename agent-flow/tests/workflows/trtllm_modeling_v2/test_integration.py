@@ -203,6 +203,23 @@ def _integration_sparse_repo(tmp_path: Path) -> Path:
     return repo
 
 
+def test_a_task_can_commit_an_explicitly_allowed_codeowners_file(tmp_path):
+    repo = _integration_sparse_repo(tmp_path)
+    path = ".github/CODEOWNERS"
+    (repo / ".github").mkdir()
+    (repo / path).write_text("# owners\n")
+    _integration_git(repo, "add", path)
+    _integration_git(repo, "commit", "-qm", "owners")
+    policy = CommitPolicy.from_task({"commit_policy": {"allowed_paths": [path]}})
+    assert g.inside(path, policy.allowed_paths)
+    integration = Integration(repo, tmp_path / "ws", "mv2/run", _integration_ENV, policy=policy)
+    tree = integration.open("owners", touches=[path])
+    assert (tree / path).is_file()
+    _integration_commit(tree, path, "# new owners\n", "update owners")
+    assert integration.integrate("owners").merged
+    assert (repo / path).read_text() == "# new owners\n"
+
+
 def test_a_commit_from_a_sparse_worktree_leaves_every_file_outside_the_cone_intact(tmp_path):
     repo = _integration_sparse_repo(tmp_path)
     integration = Integration(repo, tmp_path / "ws", "mv2/run", _integration_ENV)

@@ -339,6 +339,7 @@ accuracy:
 # What a task's commits may touch, audited before each integration and over the branch at delivery.
 # Every commit is authored and signed off as the repository's user (or MV2FLOW_GIT_NAME /
 # MV2FLOW_GIT_EMAIL); an added symlink, a sandbox placeholder and the workspace are always refused.
+# An allowed path matches that name or its descendants. A trailing slash selects descendants only.
 # commit_policy:
 #   allowed_paths: [tensorrt_llm/, tests/, cpp/, examples/]   # the default
 #   allow_co_authors: false    # the default

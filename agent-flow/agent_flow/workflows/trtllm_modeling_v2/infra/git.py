@@ -184,9 +184,7 @@ class CommitPolicy:
         return cls(
             identity=identity,
             allowed_paths=(
-                DEFAULT_ALLOWED_PATHS
-                if allowed is None
-                else tuple(_as_prefix(str(p)) for p in allowed)
+                DEFAULT_ALLOWED_PATHS if allowed is None else tuple(str(p).strip() for p in allowed)
             ),
             denied_paths=tuple(denied),
             allow_co_authors=bool(block.get("allow_co_authors", False)),
@@ -203,7 +201,9 @@ class CommitPolicy:
         for prefix in self.denied_paths:
             if path.startswith(prefix):
                 return f"{path} is under {prefix}, which this run never commits (its own workspace)"
-        if self.allowed_paths and not any(path.startswith(p) for p in self.allowed_paths):
+        if self.allowed_paths and not any(
+            path == p or path.startswith(p.rstrip("/") + "/") for p in self.allowed_paths
+        ):
             return (
                 f"{path} is outside the paths this run may commit: {', '.join(self.allowed_paths)}"
             )
@@ -248,12 +248,6 @@ def _path_problem(entry: str) -> str:
     if any(part in ("..", ".") for part in entry.strip("/").split("/")):
         return "must not contain '.' or '..' components"
     return ""
-
-
-def _as_prefix(entry: str) -> str:
-    """A repo-relative prefix: a bare file name stays one; a directory gets its slash."""
-    entry = entry.strip()
-    return entry if entry.endswith("/") or "." in entry.rsplit("/", 1)[-1] else entry + "/"
 
 
 def _relative_inside(path: Path, root: Path) -> str:
