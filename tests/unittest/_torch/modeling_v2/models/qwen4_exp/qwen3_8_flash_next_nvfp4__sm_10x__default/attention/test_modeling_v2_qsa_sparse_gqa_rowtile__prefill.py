@@ -18,6 +18,7 @@ import math
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.ops.attention import (  # noqa: E501
     qsa_sparse_gqa_rowtile__prefill as _module,
 )
@@ -31,7 +32,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-assert torch.cuda.is_available(), "qsa_sparse_gqa_rowtile requires a CUDA device"
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"the sparse attention kernels run on {archs.served_names()}",
+)
 
 DEV = "cuda"
 
