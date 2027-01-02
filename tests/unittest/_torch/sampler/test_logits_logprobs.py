@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import os
 from itertools import product
+from types import SimpleNamespace
 from typing import Any, Final, Generator, cast
 
 import numpy as np
@@ -17,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
     get_draft_token_length,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.logprobs import get_logprobs_from_request
 from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import fused_compute_probs_from_logits
 from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import (
     selected_processed_logprobs,
@@ -506,6 +508,31 @@ def test_logprobs_simple_format(simple_llm: LLM):
             atol=1e-4,
             rtol=0,
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prompt", [[], [11, 12, 13]])
+def test_simple_logprobs_use_generated_token_ids(prompt: list[int]) -> None:
+    generated = [41, 42]
+    tokens = prompt + generated
+    request = cast(
+        LlmRequest,
+        SimpleNamespace(
+            max_beam_num_tokens=len(tokens),
+            py_prompt_len=len(prompt),
+            py_num_logprobs=0,
+            py_beam_width=1,
+            py_logprobs_simple_format=True,
+            get_tokens=lambda: [tokens],
+            py_result=SimpleNamespace(log_probs=[[-0.25, -0.5]]),
+        ),
+    )
+
+    values, ids = get_logprobs_from_request(request, pin_memory=False, preallocate_extra_steps=1)
+
+    assert values.shape == ids.shape == (1, 3, 1)
+    assert ids[0, :2, 0].tolist() == generated
+    assert values[0, :2, 0].tolist() == [-0.25, -0.5]
 
 
 @pytest.mark.cpu_only
