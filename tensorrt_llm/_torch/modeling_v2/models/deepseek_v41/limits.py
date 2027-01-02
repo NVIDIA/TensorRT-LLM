@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """What each deepseek_v41 target does not implement: one function per target that returns the reasons a deployment is
 refused, empty when the target runs it as the built-in model would.
@@ -142,20 +142,16 @@ def _low_precision_moe_combine(model_config: ModelConfig, llm_args: Optional[Tor
     )
 
 
-def _disable_finalize_fusion(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
-    moe_config = _moe_config(llm_args)
-    return bool(
-        getattr(moe_config, "disable_finalize_fusion", False)
-        or getattr(model_config, "moe_disable_finalize_fusion", False)
-    )
-
-
-def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+def _resolved_backend(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> str:
     backend = _backend(model_config, llm_args)
     resolved = (
         backend if backend not in (None, "AUTO") else getattr(model_config, "moe_backend", None)
     )
-    return str(resolved or "").upper() == _MEGAMOE_BACKEND
+    return str(resolved or "").upper()
+
+
+def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+    return _resolved_backend(model_config, llm_args) == _MEGAMOE_BACKEND
 
 
 def require_peer_memory(model_config: ModelConfig) -> None:
@@ -298,8 +294,15 @@ def _common_refused(
             refused.append(
                 f"{name}=1 (the targets' Hyper-Connection and MoE kernels pin no deterministic tactics)"
             )
-    if _disable_finalize_fusion(model_config, llm_args):
-        refused.append("moe_config.disable_finalize_fusion (the targets require fused MoE finalize)")
+    if _resolved_backend(model_config, llm_args) in ("CUTLASS", "CUTEDSL"):
+        if getattr(_moe_config(llm_args), "disable_finalize_fusion", False):
+            refused.append(
+                "moe_config.disable_finalize_fusion (the targets require fused MoE finalize)"
+            )
+        elif model_config.moe_disable_finalize_fusion:
+            refused.append(
+                "ModelConfig.moe_disable_finalize_fusion (the targets require fused MoE finalize)"
+            )
     # Engram's tokenizer and the node-shared table key come from the checkpoint directory the config was loaded from
     # (`ModelConfig.from_pretrained` fills `_name_or_path`; the composite's travels on the text config).
     if not os.path.isdir(checkpoint_dir(model_config) or ""):

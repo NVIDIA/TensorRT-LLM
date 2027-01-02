@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1-Flash target routing, driven by synthetic configs on CPU, as one table of cases.
 
@@ -451,13 +451,16 @@ CASES = [
           env={"FORCE_MOE_KERNEL_DETERMINISTIC": "1"}),
     _case("dep2-disable-finalize-fusion-args", "dep2", "moe_config.disable_finalize_fusion",
           args=dict(moe_config={"disable_finalize_fusion": True})),
-    _case("dep2-disable-finalize-fusion-model-config", "dep2", "moe_config.disable_finalize_fusion",
+    _case("tep8-trtllm-disable-finalize", "tep8",
+          args=dict(moe_config={"backend": "TRTLLM", "disable_finalize_fusion": True})),
+    _case("dep8-megamoe-disable-finalize", "dep8", args=_megamoe(disable_finalize_fusion=True)),
+    _case("dep2-disable-finalize-fusion-model-config", "dep2", "ModelConfig.moe_disable_finalize_fusion",
           model=dict(moe_disable_finalize_fusion=True)),
-    _case("cep2-disable-finalize-fusion", "cep2", "moe_config.disable_finalize_fusion",
+    _case("cep2-disable-finalize-fusion", "cep2", "ModelConfig.moe_disable_finalize_fusion",
           model=dict(moe_disable_finalize_fusion=True)),
-    _case("dep8-disable-finalize-fusion", "dep8", "moe_config.disable_finalize_fusion",
+    _case("dep8-disable-finalize-fusion", "dep8", "ModelConfig.moe_disable_finalize_fusion",
           model=dict(moe_disable_finalize_fusion=True)),
-    _case("tep8-disable-finalize-fusion", "tep8", "moe_config.disable_finalize_fusion",
+    _case("tep8-disable-finalize-fusion", "tep8", "ModelConfig.moe_disable_finalize_fusion",
           model=dict(moe_disable_finalize_fusion=True)),
     _sm120("sm120-disable-finalize-fusion", "moe_config.disable_finalize_fusion",
            args=dict(moe_config={"disable_finalize_fusion": True})),
@@ -687,7 +690,7 @@ def test_direct_constructor_limits_fallbacks(monkeypatch):
         ),
     ):
         assert any(
-            "moe_config.disable_finalize_fusion" in r
+            "ModelConfig.moe_disable_finalize_fusion" in r
             for r in fn(_dep_cfg(moe_disable_finalize_fusion=True, **overrides))
         ), fn.__name__
 
