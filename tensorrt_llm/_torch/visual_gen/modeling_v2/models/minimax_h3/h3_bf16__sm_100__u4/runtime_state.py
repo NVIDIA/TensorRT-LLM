@@ -1,0 +1,219 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pipeline-owned runtime state for the SM100 BF16 4-GPU (u4) MiniMax-H3 target."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator
+
+import torch
+import torch.distributed as dist
+
+from ..kernels.sdpa_flashinfer_cute import FlashInferCuteState
+from ..ops.linear_tactics import TunableSnapshot, restore_tunable_state
+
+
+class U4RuntimeState:
+    """Mutable GPU pools, workspaces, calibration state, and caches owned by one u4 pipeline."""
+
+    def __init__(self) -> None:
+        self.flashinfer_state = FlashInferCuteState()
+
+        # Ulysses P2P scatter & overlap runtime state
+        self.groups: dict[str, dist.ProcessGroup] = {}
+        self.workspaces: dict[str, Any] = {}
+        self.runtime_token_shards: dict[str, Any] = {}
+        self.runtime_valid_seq_len: dict[str, int] = {}
+        self.pending_split_qkv_slots: dict[str, Any] = {}
+        self.runtime_fmha_plans: dict[str, dict[int, Any]] = {}
+        self.timing_active: bool = False
+        self.timing_recorders: dict[str, Any] = {}
+        self.window_timing_recorders: dict[str, Any] = {}
+        self.pending_overlap: dict[str, tuple[Any, ...]] = {}
+        self.ce_scatter_cache: dict[tuple[int, int, int], Any] = {}
+        self.splitkv_scratch_cache: dict[
+            int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self.qkv_p2p_verified_compile_keys: set[tuple[str, tuple[Any, ...]]] = set()
+
+        # Ulysses QKV token shard registry
+        self.active_token_shards: dict[str, Any] = {}
+        self.token_shard_cache: dict[tuple[Any, ...], Any] = {}
+        self.ineligible_token_balance_groups: dict[str, str] = {}
+
+        # Sequence sharder calibration & closed-loop state
+        self.calibrated_phase_a_ms_cache: dict[Any, Any] = {}
+        self.planned_token_rows_cache: dict[Any, Any] = {}
+        self.closed_loop_phase_a_ms: dict[str, Any] = {}
+        self.closed_loop_phase_a_safe_mode: dict[str, bool] = {}
+        self.last_resolved_token_rows: dict[str, tuple[int, ...]] = {}
+        self.enabled_hetero_token_groups: set[str] = set()
+
+        # Linear & VAE cuBLASLt handles, workspaces, pinned modules, and caches
+        self.registered_to_out_rows: set[int] = set()
+        self.registered_gemm_shapes: dict[tuple[int, int, int], str] = {}
+        self.prev_tunable_state: TunableSnapshot | None = None
+        self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
+        self.cublaslt_workspaces: dict[int, torch.Tensor] = {}
+        self.heuristic_tactic_cache: dict[Any, Any] = {}
+        self.pinned_modules: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self.tracked_pinned_linears: weakref.WeakSet[Any] = weakref.WeakSet()
+        self.next_pinned_module_id: int = 1
+        self.dummy_bias_by_dev: dict[int, torch.Tensor] = {}
+        self.latents_norm_cache: dict[
+            int, dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]]
+        ] = {}
+        self.audio_compiled_vaes: set[int] = set()
+
+    def cleanup(self, *, preserve_topology: bool = False) -> None:
+        """Synchronize streams, barrier SymmMem groups, destroy cuBLASLt handles, and free GPU state."""
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            dev_indices: set[int] = set(self.cublaslt_handles.keys()) | set(
+                self.cublaslt_workspaces.keys()
+            )
+            for ws in list(self.workspaces.values()):
+                dev = getattr(ws, "device", None)
+                if dev is not None and getattr(dev, "type", None) == "cuda":
+                    dev_indices.add(
+                        dev.index if dev.index is not None else torch.cuda.current_device()
+                    )
+                ce_stream = getattr(ws, "ce_stream", None)
+                if ce_stream is not None:
+                    ce_stream.synchronize()
+            for ce in list(self.ce_scatter_cache.values()):
+                if hasattr(ce, "synchronize"):
+                    ce.synchronize()
+            for dev_idx in dev_indices:
+                torch.cuda.current_stream(dev_idx).synchronize()
+
+        if dist.is_available() and dist.is_initialized():
+            seen_groups: set[int] = set()
+            for grp_name, ws in list(self.workspaces.items()):
+                grp = self.groups.get(grp_name)
+                if grp is not None and id(grp) not in seen_groups:
+                    seen_groups.add(id(grp))
+                    with contextlib.suppress(RuntimeError, ValueError):
+                        dist.barrier(group=grp)
+
+        for mod in list(self.tracked_pinned_linears):
+            with contextlib.suppress(RuntimeError, OSError, AttributeError):
+                mod.clear_plans()
+
+        if self.cublaslt_handles:
+            from .ops.vae_linear import _load_cublaslt
+
+            lib = _load_cublaslt()
+            if lib is not None and hasattr(lib, "cublasLtDestroy"):
+                for hdl in list(self.cublaslt_handles.values()):
+                    if hdl and getattr(hdl, "value", None):
+                        with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
+                            lib.cublasLtDestroy(hdl)
+
+        if self.prev_tunable_state is not None:
+            restore_tunable_state(self.prev_tunable_state)
+            self.prev_tunable_state = None
+        self.flashinfer_state.cleanup()
+        if not preserve_topology:
+            self.groups.clear()
+        self.workspaces.clear()
+        self.runtime_token_shards.clear()
+        self.runtime_valid_seq_len.clear()
+        self.pending_split_qkv_slots.clear()
+        if not preserve_topology:
+            self.runtime_fmha_plans.clear()
+        self.timing_active = False
+        self.timing_recorders.clear()
+        self.window_timing_recorders.clear()
+        self.pending_overlap.clear()
+        self.ce_scatter_cache.clear()
+        self.splitkv_scratch_cache.clear()
+        self.qkv_p2p_verified_compile_keys.clear()
+        self.active_token_shards.clear()
+        self.token_shard_cache.clear()
+        self.ineligible_token_balance_groups.clear()
+        self.calibrated_phase_a_ms_cache.clear()
+        self.planned_token_rows_cache.clear()
+        self.closed_loop_phase_a_ms.clear()
+        self.closed_loop_phase_a_safe_mode.clear()
+        self.last_resolved_token_rows.clear()
+        if not preserve_topology:
+            self.enabled_hetero_token_groups.clear()
+        self.registered_to_out_rows.clear()
+        self.registered_gemm_shapes.clear()
+        self.cublaslt_handles.clear()
+        self.cublaslt_workspaces.clear()
+        self.heuristic_tactic_cache.clear()
+        if not preserve_topology:
+            self.pinned_modules.clear()
+            self.tracked_pinned_linears.clear()
+        self.dummy_bias_by_dev.clear()
+        self.latents_norm_cache.clear()
+        self.audio_compiled_vaes.clear()
+
+
+_ACTIVE_U4_STATE: ContextVar[U4RuntimeState | None] = ContextVar(
+    "_h3_active_u4_runtime_state", default=None
+)
+
+
+def get_u4_runtime_state() -> U4RuntimeState | None:
+    """Return the active ``U4RuntimeState`` for the current execution context, or None."""
+    return _ACTIVE_U4_STATE.get()
+
+
+def _finalize_u4_resources(
+    flashinfer_state: FlashInferCuteState,
+    cublaslt_handles: dict[int, ctypes.c_void_p],
+    workspaces: dict[str, Any],
+    splitkv_scratch_cache: dict[int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]],
+    cublaslt_workspaces: dict[int, torch.Tensor],
+) -> None:
+    if cublaslt_handles:
+        from .ops.vae_linear import _load_cublaslt
+
+        lib = _load_cublaslt()
+        if lib is not None and hasattr(lib, "cublasLtDestroy"):
+            for hdl in list(cublaslt_handles.values()):
+                if hdl and getattr(hdl, "value", None):
+                    with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
+                        lib.cublasLtDestroy(hdl)
+        cublaslt_handles.clear()
+    flashinfer_state.cleanup()
+    workspaces.clear()
+    splitkv_scratch_cache.clear()
+    cublaslt_workspaces.clear()
+
+
+def ensure_u4_runtime_state() -> U4RuntimeState:
+    """Return the active ``U4RuntimeState``, or an ephemeral GC-cleaned instance when outside a pipeline context."""
+    state = _ACTIVE_U4_STATE.get()
+    if state is None:
+        state = U4RuntimeState()
+        weakref.finalize(
+            state,
+            _finalize_u4_resources,
+            state.flashinfer_state,
+            state.cublaslt_handles,
+            state.workspaces,
+            state.splitkv_scratch_cache,
+            state.cublaslt_workspaces,
+        )
+    return state
+
+
+@contextmanager
+def u4_runtime_state_context(state: U4RuntimeState) -> Iterator[U4RuntimeState]:
+    """Scope ``state`` and its ``FlashInferCuteState`` to the current execution context."""
+    from ..kernels.sdpa_flashinfer_cute import flashinfer_cute_state_context
+
+    token = _ACTIVE_U4_STATE.set(state)
+    try:
+        with flashinfer_cute_state_context(state.flashinfer_state):
+            yield state
+    finally:
+        _ACTIVE_U4_STATE.reset(token)

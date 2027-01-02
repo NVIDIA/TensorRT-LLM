@@ -35,6 +35,54 @@ def available_device_bytes(device: torch.device) -> int:
     return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
+def estimate_distributed_vae_wave_peak_bytes(
+    *,
+    max_wave_tiles: int,
+    per_tile_peak_bytes: float,
+    batch: int,
+    out_channels: int,
+    kept_frames: int,
+    tile_out_h: int,
+    tile_out_w: int,
+    out_frames: int,
+    out_h: int,
+    out_w: int,
+    dtype_bytes: int,
+    gather_tiles: int,
+    send_tiles: int,
+    last_wave_kept_tiles: int = 0,
+    allocates_output: bool = True,
+    output_dtype_bytes: int | None = None,
+) -> int:
+    """Estimate peak GPU bytes across retained gather/send buffers, decoder waves, and stitched output."""
+    tile_act_bytes = int(max(0, max_wave_tiles) * max(0.0, float(per_tile_peak_bytes)))
+    tile_out_bytes = (
+        int(batch)
+        * int(out_channels)
+        * int(kept_frames)
+        * int(tile_out_h)
+        * int(tile_out_w)
+        * int(dtype_bytes)
+    )
+    gather_bytes = max(0, int(gather_tiles)) * tile_out_bytes
+    send_bytes = max(0, int(send_tiles)) * tile_out_bytes
+    last_wave_kept_bytes = max(0, int(last_wave_kept_tiles)) * tile_out_bytes
+    eff_out_dtype_bytes = (
+        int(dtype_bytes) if output_dtype_bytes is None else int(output_dtype_bytes)
+    )
+    output_bytes = (
+        int(batch)
+        * int(out_channels)
+        * int(out_frames)
+        * int(out_h)
+        * int(out_w)
+        * eff_out_dtype_bytes
+        if allocates_output
+        else 0
+    )
+    return gather_bytes + send_bytes + max(tile_act_bytes, output_bytes + last_wave_kept_bytes)
+
+
 class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
     """Decode spatial tiles in batches on one rank, or distributed over a process group.
 
