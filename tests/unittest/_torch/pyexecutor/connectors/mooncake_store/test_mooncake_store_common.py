@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -464,6 +464,17 @@ def test_key_namespace_separates_every_dimension():
         ("bytes_per_page", 2048),
     ]:
         assert KeyNamespace(**{**base, field: value}).key(block_hash) != reference
+
+    # Moving the separator between the two names must change both store identities.
+    for namespace, model_key, prefix in [
+        ("prod/team", "m", "prod%2Fteam/m/k2-escaped"),
+        ("prod", "team/m", "prod/team%2Fm/k2-escaped"),
+        ("prod%2Fteam", "m", "prod%2Fteam/m/k2"),
+        ("prod%2Fteam", "a/m", "prod%252Fteam/a%2Fm/k2-escaped"),
+    ]:
+        keys = KeyNamespace(**{**base, "namespace": namespace, "model_key": model_key})
+        assert keys.key(block_hash) == f"{prefix}/w2r0/lg0/t32b1024/{block_hash.hex()}"
+        assert keys.group(block_hash) == f"{prefix}/w2/{block_hash.hex()}"
 
 
 def test_key_namespace_group_ignores_rank_and_layer_group():
