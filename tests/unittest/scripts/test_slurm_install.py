@@ -825,8 +825,11 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
 
     # The job script exports what the helper and slurm_install.sh read, with no condition.
     # llmTarfile is the worker URL that --dispatcher resolved, for the older slurm_install.sh
-    # inside a package built before the helper existed.
-    exports = [line.strip() for line in body_lines if re.search(r"\bexport \w+=", line)]
+    # inside a package built before the helper existed. renderSlurmLaunchPrefix renders the start
+    # of the job script.
+    assert "def scriptLaunchPrefix = renderSlurmLaunchPrefix(" in body
+    prefix = _groovy_function_body(lines, "renderSlurmLaunchPrefix")
+    exports = [line.strip() for line in prefix.splitlines() if re.search(r"\bexport \w+=", line)]
     for name, value in (
         ("llmTarArtifactPath", "$llmTarArtifactPath"),
         ("ARTIFACTORY_NETRC", "$artifactoryNetrcPathNode"),
@@ -1873,6 +1876,10 @@ def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> Non
     (real_src / "jenkins" / "scripts" / "slurm_env_setup.sh").write_text(
         "slurm_setup_runtime_env() { export LD_LIBRARY_PATH=/tmp/lib; }\n"
     )
+    shutil.copy(
+        REPO_ROOT / "jenkins" / "scripts" / "slurm_kernel_cache.sh",
+        real_src / "jenkins" / "scripts" / "slurm_kernel_cache.sh",
+    )
     (real_src / "jenkins" / "scripts" / "run_tests.py").write_text("import sys; sys.exit(0)\n")
     (real_src / "tests" / "test_common").mkdir(parents=True)
     (real_src / "tests" / "test_common" / "s3_output.py").write_text("import sys; sys.exit(0)\n")
@@ -1905,7 +1912,11 @@ def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> Non
     )
 
     symlink_src = str(resource_dir / "TensorRT-LLM" / "src")
-    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "BASH_ENV" and not k.startswith(("SLURM_", "TRTLLM_CI_KERNEL_CACHE_"))
+    }
     env.update(
         {
             "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),

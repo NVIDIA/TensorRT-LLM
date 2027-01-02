@@ -82,20 +82,53 @@ _UNIFIED_CACHE_ENV_VARS = (
 
 
 def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
-    """Return cache environment defaults rooted at ``cache_root``."""
-    cache_root = os.path.expanduser(cache_root)
-    return {
-        "TLLM_AUTOTUNER_CACHE_PATH": os.path.join(cache_root, "autotuner", "cache.json"),
-        "TORCHINDUCTOR_CACHE_DIR": os.path.join(cache_root, "inductor"),
-        "TRITON_CACHE_DIR": os.path.join(cache_root, "triton"),
-        "TORCH_EXTENSIONS_DIR": os.path.join(cache_root, "torch_extensions"),
-        "FLASHINFER_WORKSPACE_BASE": os.path.join(cache_root, "flashinfer"),
-        "CUTE_DSL_CACHE_DIR": os.path.join(cache_root, "cute_dsl"),
-        "DG_JIT_CACHE_DIR": os.path.join(cache_root, "deep_gemm"),
-        _TRTLLM_DG_CACHE_ENV: os.path.join(cache_root, "trtllm_deep_gemm"),
-        "TRTLLM_GEN_JIT_CACHE_DIR": os.path.join(cache_root, "trtllm_gen"),
-        "CUDA_CACHE_PATH": os.path.join(cache_root, "cuda"),
-    }
+    """Return cache environment defaults rooted at ``cache_root``.
+
+    See :data:`tensorrt_llm.kernel_cache.UNIFIED_PATHS`.
+    """
+    from . import kernel_cache
+
+    return kernel_cache.unified_paths(cache_root)
+
+
+def _setup_kernel_cache() -> None:
+    """Point the JIT kernel caches into ``TRTLLM_KERNEL_CACHE_DIR`` when it is set.
+
+    :class:`tensorrt_llm.kernel_cache.CacheLayout` gives the directory of each cache. This runs
+    before :func:`_setup_jit_share` and :func:`_setup_unified_cache`, so that its directories take
+    precedence over theirs. This includes the per-worker Triton and Inductor directories of
+    ``TRTLLM_LOCAL_CACHE_DIR`` (:mod:`tensorrt_llm._local_cache`), which then keeps no directory.
+    A cache variable that TensorRT-LLM set in a parent process follows the directory of this
+    process.
+    """
+    if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
+        from . import kernel_cache
+
+        kernel_cache.configure(os.environ, Path(__file__).resolve().parent)
+
+
+def _expire_old_flashinfer_builds() -> None:
+    """Let ninja rebuild the FlashInfer builds of this process that are older than the install.
+
+    This applies only after a load of the kernel cache settled the installed FlashInfer files, also
+    without ``TRTLLM_KERNEL_CACHE_DIR``. Runs after the cache setups, which can set the workspace.
+    See :func:`tensorrt_llm.kernel_cache.expire_old_builds`.
+    """
+    from . import kernel_cache
+
+    kernel_cache.expire_old_builds(os.environ)
+
+
+def _mark_flashinfer_inputs() -> None:
+    """Let ninja rebuild a FlashInfer build of the kernel cache that other inputs made.
+
+    The inputs are the installed files and the NVCC variables, which the compile commands of
+    FlashInfer then name. Runs after the cache setups. See
+    :func:`tensorrt_llm.kernel_cache.mark_flashinfer_inputs`.
+    """
+    from . import kernel_cache
+
+    kernel_cache.mark_flashinfer_inputs(os.environ)
 
 
 def _setup_unified_cache() -> None:
@@ -387,8 +420,11 @@ def _prepare_environment() -> None:
     os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()
+    _setup_kernel_cache()
     _setup_jit_share()
     _setup_unified_cache()
+    _expire_old_flashinfer_builds()
+    _mark_flashinfer_inputs()
     _setup_flashinfer_ccache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()

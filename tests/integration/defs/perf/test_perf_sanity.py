@@ -1737,13 +1737,15 @@ def record_warmup_time(
 
 
 def warmup_time_fields(
-    test_output_dir: str, server_idx: int, server_names: List[str]
+    test_output_dir: str, server_idx: int, server_names: List[str], cold_start: bool = False
 ) -> Dict[str, float]:
     """Return the OpenSearch fields of the warmup times these servers saved.
 
     The aggregated server's field is d_warmup_time, and a disagg worker's field
     carries the worker's name, e.g. d_gen_0_warmup_time. A server that saved no
-    warmup time gets no field.
+    warmup time gets no field. When one did, the fields of kernel_cache_fields
+    come with it. Set cold_start when the servers started with empty caches
+    (cold_start_env).
     """
     fields = {}
     for server_name in server_names:
@@ -1758,7 +1760,52 @@ def warmup_time_fields(
             continue
         prefix = "" if server_name == AGGREGATE_SERVER_NAME else f"{server_name.lower()}_"
         fields[f"d_{prefix}warmup_time"] = warmup_time
+    if fields:
+        fields.update(kernel_cache_fields(cold_start))
     return fields
+
+
+#: Directory where each node of a CI job records whether it loaded JIT kernels
+#: from the store (jenkins/scripts/slurm_kernel_cache.sh), and the job's number
+#: of nodes. Unset when the stage shares no kernels.
+KERNEL_CACHE_STATE_DIR_ENV = "TRTLLM_CI_KERNEL_CACHE_STATE_DIR"
+KERNEL_CACHE_NODES_ENV = "TRTLLM_CI_KERNEL_CACHE_NODES"
+
+
+def kernel_cache_fields(cold_start: bool = False) -> Dict[str, object]:
+    """Return the OpenSearch fields that tell which kernel caches the job started with.
+
+    s_kernel_cache is cold when no node loaded kernels from the store, warm when
+    every node did and mixed otherwise. l_kernel_cache_build is the post-merge
+    build of the newest run that had added kernels to the store when the first
+    node that loaded some did, or -1 when that run was not a post-merge build or
+    no node loaded any. A job whose stage shares no kernels gets no fields.
+    With cold_start, the fields are those of a cold job: the server started with
+    empty caches (cold_start_env), whatever the nodes loaded.
+    """
+    state_dir = os.environ.get(KERNEL_CACHE_STATE_DIR_ENV)
+    if not state_dir:
+        return {}
+    if cold_start:
+        return {"s_kernel_cache": "cold", "l_kernel_cache_build": -1}
+    try:
+        nodes = max(1, int(os.environ.get(KERNEL_CACHE_NODES_ENV, "1")))
+    except ValueError:
+        nodes = 1
+    loaded = []
+    for node in range(nodes):
+        path = os.path.join(state_dir, f"load_node{node}")
+        try:
+            with open(path, "r", encoding="utf-8") as input_file:
+                state = input_file.read().strip()
+        except OSError as error:
+            print_warning(f"Failed to read the kernel cache state from {path}: {error}")
+            continue
+        if state.startswith("warm:"):
+            loaded.append(state[len("warm:") :])
+    kind = "cold" if not loaded else "warm" if len(loaded) == nodes else "mixed"
+    match = re.match(r"(\d+)-", loaded[0]) if loaded else None
+    return {"s_kernel_cache": kind, "l_kernel_cache_build": int(match.group(1)) if match else -1}
 
 
 def spans_nodes(server_config: "ServerConfig") -> bool:
@@ -1851,13 +1898,19 @@ COLD_START_CACHE_ENV = (
     "FLASHINFER_WORKSPACE_BASE",
     "CUDA_CACHE_PATH",
     "TRTLLM_CACHE_DIR",
+    "TRTLLM_KERNEL_CACHE_DIR",
+    "TRTLLM_LOCAL_CACHE_DIR",
     "TRTLLM_DG_CACHE_DIR",
     "TRTLLM_GEN_JIT_CACHE_DIR",
     "TRTLLM_CUTE_DSL_CACHE_DIR",
     "CUTE_DSL_CACHE_DIR",
     "MINFER_FMHA_CACHE_DIR",
     "MM_SPARSE_ATTN_AOT_CACHE",
+    "PYTORCH_KERNEL_CACHE_PATH",
 )
+#: The roots under which TensorRT-LLM sets the paths of caches. A cold start
+#: always moves each one that is set.
+COLD_START_ROOT_ENV = ("TRTLLM_CACHE_DIR", "TRTLLM_KERNEL_CACHE_DIR", "TRTLLM_LOCAL_CACHE_DIR")
 #: Lets a server reuse the JIT builds of other processes.
 COLD_START_UNSET_ENV = ("TLLM_JIT_SHARE_DIR",)
 #: Default homes of those caches under HOME. One that grows during a cold start
@@ -1874,16 +1927,38 @@ COLD_START_WATCHED_HOME_PATHS = (
 )
 
 
+def _is_in_dir(path: str, directory: str) -> bool:
+    """Return whether path is directory or a path in it."""
+    path, directory = (os.path.abspath(os.path.expanduser(p)) for p in (path, directory))
+    return os.path.commonpath([path, directory]) == directory
+
+
 def cold_start_env(env: Dict[str, str], cold_dir: str) -> Dict[str, str]:
-    """Return env with every compile and tuning cache moved under the empty cold_dir."""
+    """Return env with every compile and tuning cache moved under the empty cold_dir.
+
+    A cache variable other than a root (COLD_START_ROOT_ENV) with a path in
+    TRTLLM_KERNEL_CACHE_DIR, as tensorrt_llm.kernel_cache.configure() sets it,
+    is removed. The server then sets it again in the moved directory, where
+    TensorRT-LLM manages it as it does in the job: for instance, each rank
+    locks a FlashInfer workspace of its own.
+    """
     env = dict(env)
     # One-letter names: MPI and ZeroMQ create Unix sockets under TMPDIR, and a
     # socket path may not exceed 107 bytes.
     for name, subdir in (("HOME", "h"), ("XDG_CACHE_HOME", "x"), ("TMPDIR", "t")):
         env[name] = os.path.join(cold_dir, subdir)
         os.makedirs(env[name])
+    kernel_cache_dir = env.get("TRTLLM_KERNEL_CACHE_DIR")
     for name in COLD_START_CACHE_ENV:
-        if name in env:
+        if name not in env:
+            continue
+        if (
+            kernel_cache_dir
+            and name not in COLD_START_ROOT_ENV
+            and _is_in_dir(env[name], kernel_cache_dir)
+        ):
+            del env[name]
+        else:
             env[name] = os.path.join(cold_dir, name.lower())
     for name in COLD_START_UNSET_ENV:
         env.pop(name, None)
@@ -6137,7 +6212,9 @@ class PerfSanityTestConfig:
         for server_idx, server_config in enumerate(self.server_configs):
             if self.runtime == GEN_ONLY_NO_CONTEXT_RUNTIME:
                 _, gen_config, disagg_config = server_config
-                warmup_times = warmup_time_fields(self.test_output_dir, server_idx, ["GEN_0"])
+                warmup_times = warmup_time_fields(
+                    self.test_output_dir, server_idx, ["GEN_0"], cold_start=True
+                )
                 new_data = {
                     "s_gpu_type": self.gpu_type,
                     "s_runtime": self.runtime,
@@ -6153,7 +6230,7 @@ class PerfSanityTestConfig:
                 }
             else:
                 warmup_times = warmup_time_fields(
-                    self.test_output_dir, server_idx, [AGGREGATE_SERVER_NAME]
+                    self.test_output_dir, server_idx, [AGGREGATE_SERVER_NAME], cold_start=True
                 )
                 new_data = {
                     "s_gpu_type": self.gpu_type,

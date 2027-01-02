@@ -26,7 +26,7 @@ from tensorrt_llm._bootstrap import (_UNIFIED_CACHE_ENV_VARS,
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.logger import logger
 
-from .. import _utils
+from .. import _utils, kernel_cache
 from .._utils import global_mpi_rank, mpi_rank
 from ..llmapi.utils import logger_debug, print_colored
 
@@ -218,7 +218,6 @@ def _mpi_pool_worker_options(
     # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
     from tensorrt_llm._local_cache import strip_managed_env
     strip_managed_env(env)
-    workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
     # Apply explicit worker overrides after removing the parent's generated settings.
     _clear_inherited_flashinfer_ccache(env)
     # Worker bootstrap clears these variables even when Open MPI supplied
@@ -231,23 +230,22 @@ def _mpi_pool_worker_options(
                             or name in _NVCC_ENV_NAMES):
                     env[name] = value
     env.update(overrides)
-    explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV in overrides)
-    workspace_root = _FLASHINFER_WORKSPACE_ROOT
-    if cache_root := env.get("TRTLLM_CACHE_DIR"):
-        workspace_root = os.path.join(os.path.expanduser(cache_root),
-                                      "flashinfer")
-        workspace_managed |= env.get(
-            _FLASHINFER_WORKSPACE_ENV) == workspace_root
+    # An override is the caller's own value, also when it is equal to a value
+    # that TensorRT-LLM gives: the workers and their child processes keep it.
+    kernel_cache.disown(env, overrides)
+    # An empty override counts as unset: the workers then get workspaces as
+    # they do without a workspace.
+    explicit_workspace_override = bool(overrides.get(_FLASHINFER_WORKSPACE_ENV))
     # Every pool is isolated, a single-worker one included, so concurrent
-    # instances on one node never share a FlashInfer workspace.
-    isolate_workspace = (
-        env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-        and (_FLASHINFER_WORKSPACE_ENV not in env or
-             (workspace_managed and not explicit_workspace_override)))
+    # instances on one node never share a FlashInfer workspace. The kernel
+    # cache decides as it does for trtllm-llmapi-launch.
+    action, workspace = kernel_cache.CacheLayout(env).flashinfer_workspaces(
+        explicit_workspace_override, _FLASHINFER_WORKSPACE_ROOT)
     python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
-    if isolate_workspace:
+    if action == "slots":
         env.pop(_FLASHINFER_WORKSPACE_ENV, None)
-        if cache_root:
+        if env.get("TRTLLM_CACHE_DIR") and not env.get(
+                kernel_cache.KERNEL_CACHE_DIR_ENV):
             logger.warning_once(
                 "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
                 "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
@@ -255,8 +253,15 @@ def _mpi_pool_worker_options(
                 key="flashinfer_unified_cache_isolation")
         python_args = [
             "-c", _WORKER_ENV_BOOTSTRAP + _FLASHINFER_WORKER_BOOTSTRAP,
-            workspace_root
+            workspace
         ]
+    elif action in ("unset", "share"):
+        # With "unset", the kernel cache of each worker sets the workspace, so
+        # that it is not explicit in a nested pool.
+        env.pop(_FLASHINFER_WORKSPACE_ENV, None)
+        env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
+        if action == "share":
+            env[_FLASHINFER_WORKSPACE_ENV] = workspace
     elif explicit_workspace_override:
         # The override is user-owned, including in any further nested pool.
         env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
