@@ -2070,6 +2070,165 @@ def test_the_capability_declarations_match_the_kernels():
     assert not DeepEPLowLatency.__new__(DeepEPLowLatency).supports_finalize_before_combine()
 
 
+@pytest.mark.cpu_only
+def test_configurable_moe_delegates_supports_unfinalized_output():
+    """ConfigurableMoE advertises unfinalized output only when it returns raw rows."""
+    from tensorrt_llm._torch.utils import torch_compiling
+
+    def _make_wrapper(
+        backend, *, combine_fn=None, comm=None, reduce_results=False, max_num_tokens=32
+    ):
+        layer = ConfigurableMoE.__new__(ConfigurableMoE)
+        torch.nn.Module.__init__(layer)
+        layer.backend = backend
+        layer.unfinalized_combine_fn = combine_fn
+        layer.comm = comm
+        layer.reduce_results = reduce_results
+        layer.moe_max_num_tokens = max_num_tokens
+        return layer
+
+    nvfp4_backend = TrtllmTrtllmGenNvfp4Impl.__new__(TrtllmTrtllmGenNvfp4Impl)
+    torch.nn.Module.__init__(nvfp4_backend)
+    cutlass_backend = CUTLASS_LEAVES[0].__new__(CUTLASS_LEAVES[0])
+    torch.nn.Module.__init__(cutlass_backend)
+
+    nvfp4_layer = _make_wrapper(nvfp4_backend, max_num_tokens=32)
+    cutlass_layer = _make_wrapper(cutlass_backend)
+    hooked_layer = _make_wrapper(nvfp4_backend, combine_fn=lambda **kw: None)
+    comm_layer = _make_wrapper(nvfp4_backend, comm=object())
+    reduced_layer = _make_wrapper(nvfp4_backend, reduce_results=True)
+
+    with torch_compiling(False):
+        assert nvfp4_layer.supports_unfinalized_output()
+        assert nvfp4_layer.can_return_unfinalized_output(32)
+        assert not nvfp4_layer.can_return_unfinalized_output(33)
+        assert not nvfp4_layer.can_return_unfinalized_output(64)
+        assert not cutlass_layer.supports_unfinalized_output()
+        assert not cutlass_layer.can_return_unfinalized_output(32)
+        assert not hooked_layer.supports_unfinalized_output()
+        assert not comm_layer.supports_unfinalized_output()
+        assert not reduced_layer.supports_unfinalized_output()
+    with torch_compiling(True):
+        assert not nvfp4_layer.supports_unfinalized_output()
+        assert not nvfp4_layer.can_return_unfinalized_output(32)
+        assert not cutlass_layer.supports_unfinalized_output()
+        assert not hooked_layer.supports_unfinalized_output()
+        assert not comm_layer.supports_unfinalized_output()
+        assert not reduced_layer.supports_unfinalized_output()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "model_kind",
+    ["deepseek_v3", "exaone_moe", "glm4", "qwen3_moe"],
+)
+def test_post_moe_fusion_finalizes_nvfp4_when_compiling(model_kind: str):
+    """POST_MOE_FUSION models finalize NVFP4 when compiling or chunking, keeping eager single-chunk raw."""
+    from tensorrt_llm._torch.distributed import MoEAllReduceParams
+    from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3DecoderLayer
+    from tensorrt_llm._torch.models.modeling_exaone_moe import ExaoneMoeDecoderLayer
+    from tensorrt_llm._torch.models.modeling_glm import Glm4DecoderLayer
+    from tensorrt_llm._torch.models.modeling_qwen3_moe import Qwen3MoEDecoderLayer
+    from tensorrt_llm._torch.utils import torch_compiling
+
+    hidden, chunk_limit = 4, 4
+
+    backend = TrtllmTrtllmGenNvfp4Impl.__new__(TrtllmTrtllmGenNvfp4Impl)
+    torch.nn.Module.__init__(backend)
+    backend.quant_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    backend._weights_created = True
+    experts = ConfigurableMoE.__new__(ConfigurableMoE)
+    torch.nn.Module.__init__(experts)
+    experts.backend = backend
+    experts.unfinalized_combine_fn = None
+    experts.comm = None
+    experts.reduce_results = False
+    experts.moe_max_num_tokens = chunk_limit
+
+    norm_w = torch.ones(hidden, dtype=torch.bfloat16)
+    post_attn_norm = SimpleNamespace(weight=norm_w, variance_epsilon=1e-6)
+    next_norm_stub = SimpleNamespace(weight=norm_w.clone(), variance_epsilon=1e-6)
+    mapping = SimpleNamespace(tp_size=2, is_multi_node=lambda: False)
+    model_config = SimpleNamespace(moe_backend="TRTLLM")
+    attn_metadata = SimpleNamespace(all_rank_num_tokens=None)
+
+    for compiling, rows, expect_do_finalize in [
+        (False, 2, False),
+        (True, 2, True),
+        (False, 6, True),
+    ]:
+        hidden_states = torch.randn(rows, hidden, dtype=torch.bfloat16)
+        residual = torch.randn_like(hidden_states)
+        shared = torch.randn_like(hidden_states)
+        routed = torch.randn_like(hidden_states)
+        fc2 = torch.randn(rows * 2, hidden, dtype=torch.bfloat16)
+        scales = torch.rand(rows, 2, dtype=torch.bfloat16)
+        perm = torch.zeros(rows, 2, dtype=torch.int32)
+        seen_do_finalize: list[bool] = []
+
+        def mlp_fn(*args, do_finalize, **kwargs):
+            seen_do_finalize.append(do_finalize)
+            if do_finalize:
+                return routed
+            if model_kind == "qwen3_moe":
+                return [fc2, scales, perm]
+            return [shared, fc2, scales, perm]
+
+        mlp = MagicMock(side_effect=mlp_fn)
+        mlp.experts = experts
+        allreduce = MagicMock(
+            side_effect=lambda x, *, all_reduce_params: (x, all_reduce_params.residual)
+        )
+        moe_allreduce = MagicMock(
+            side_effect=lambda x, *, all_reduce_params: (x, all_reduce_params.residual)
+        )
+        moe_allreduce.max_token = 64
+
+        layer = SimpleNamespace(
+            layer_idx=0,
+            mapping=mapping,
+            model_config=model_config,
+            fusion_config=SimpleNamespace(PRE_MOE_FUSION=True, POST_MOE_FUSION=True),
+            is_p2p_supported=True,
+            post_attention_layernorm=post_attn_norm,
+            next_layer_layernorm=next_norm_stub,
+            allreduce=allreduce,
+            moe_allreduce=moe_allreduce,
+            mlp=mlp,
+            self_attn=MagicMock(side_effect=lambda **kw: kw["hidden_states"]),
+            disable_attn_allreduce=True,
+        )
+        with torch_compiling(compiling):
+            if model_kind == "deepseek_v3":
+                DeepseekV3DecoderLayer.forward_MoE(layer, hidden_states, attn_metadata, residual)
+            elif model_kind == "exaone_moe":
+                ExaoneMoeDecoderLayer.forward_moe(layer, hidden_states, attn_metadata, residual)
+            elif model_kind == "glm4":
+                Glm4DecoderLayer.forward_MoE(layer, hidden_states, attn_metadata, residual)
+            elif model_kind == "qwen3_moe":
+                Qwen3MoEDecoderLayer.forward(
+                    layer,
+                    position_ids=torch.arange(rows),
+                    hidden_states=hidden_states,
+                    attn_metadata=attn_metadata,
+                    residual=residual,
+                )
+
+        assert seen_do_finalize == [expect_do_finalize]
+        if expect_do_finalize:
+            assert not moe_allreduce.called
+            assert allreduce.call_args.args[0] is routed
+            assert (
+                allreduce.call_args.kwargs["all_reduce_params"].norm_weight is next_norm_stub.weight
+            )
+        else:
+            assert moe_allreduce.called
+            assert moe_allreduce.call_args.args[0] is fc2
+            params = moe_allreduce.call_args.kwargs["all_reduce_params"]
+            assert isinstance(params, MoEAllReduceParams)
+            assert params.expanded_idx_to_permuted_idx is perm
+
+
 def _hook_scheduler(*, finalize_fn, comm=True) -> ExternalCommMoEScheduler:
     moe = SimpleNamespace(
         backend=_HookBackend(),

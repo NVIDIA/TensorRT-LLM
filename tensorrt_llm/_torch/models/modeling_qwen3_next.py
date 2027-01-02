@@ -1550,7 +1550,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                               and self.allreduce.supports_moe_fold(
                                   hidden_states.shape[0], self.hidden_size))
         do_finalize = not (fold_shared_expert and lora_params is None
-                           and self.mlp.can_defer_finalize)
+                           and self.mlp.can_defer_finalize
+                           and self.mlp.experts.can_return_unfinalized_output(
+                               hidden_states.shape[0]))
         # do_finalize=False only on the fold path: _post_moe_allreduce below
         # consumes the un-finalized rows (and resets a Lamport FC2 buffer).
         # The MoE block defers its shared-expert finalize to
