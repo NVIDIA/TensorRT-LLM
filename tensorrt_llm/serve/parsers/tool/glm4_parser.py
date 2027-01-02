@@ -28,7 +28,7 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
 )
 
 from .registry import register_tool_parser
-from .utils import infer_type_from_json_schema
+from .utils import _tools_schema_key, infer_type_from_json_schema
 
 _ARG_KEY = "<arg_key>"
 _ARG_KEY_END = "</arg_key>"
@@ -73,7 +73,12 @@ def parse_argument_text(text: str) -> Optional[List[Tuple[str, str]]]:
     return pairs
 
 
-def get_argument_type(func_name: str, arg_key: str, defined_tools: List[Tool]) -> Optional[str]:
+def get_argument_type(
+    func_name: str,
+    arg_key: str,
+    defined_tools: List[Tool],
+    schema_cache: Optional[Dict[Tuple[int, int], Optional[str]]] = None,
+) -> Optional[str]:
     """Get the expected type of a function argument from tool definitions.
 
     A property declared through a local ``$ref`` takes the type of the
@@ -88,7 +93,9 @@ def get_argument_type(func_name: str, arg_key: str, defined_tools: List[Tool]) -
         properties = {}
     if arg_key not in properties:
         return None
-    return infer_type_from_json_schema(properties[arg_key], tool.function.parameters)
+    return infer_type_from_json_schema(
+        properties[arg_key], tool.function.parameters, cache=schema_cache
+    )
 
 
 def _convert_to_number(value: str) -> Any:
@@ -105,7 +112,7 @@ def _convert_to_number(value: str) -> Any:
 def _is_strict_json(value: Any) -> bool:
     """Whether ``json.dumps`` spells `value` as strict JSON (no NaN, Infinity, sets...)."""
     try:
-        json.dumps(value, allow_nan=False)
+        json.dumps({"": value}, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return False
     return True
@@ -141,19 +148,25 @@ def parse_arguments(value: str, arg_type: Optional[str] = None) -> Any:
 
 
 def parse_argument_pairs(
-    pairs: List[Tuple[str, str]], func_name: str, tools: List[Tool]
+    pairs: List[Tuple[str, str]],
+    func_name: str,
+    tools: List[Tool],
+    schema_cache: Optional[Dict[Tuple[int, int], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Type each raw value by the declared schema; a repeated key keeps its first value.
 
     ``parse_arguments`` decides, from the type ``get_argument_type`` finds for
     the key, whether a value is decoded or delivered as written.
     """
+    cache = schema_cache if schema_cache is not None else {}
     arguments = {}
     for key, value in pairs:
         if key in arguments:
             logger.debug(f"Tool argument {key!r} repeats; keeping its first value")
             continue
-        arguments[key] = parse_arguments(value, get_argument_type(func_name, key, tools))
+        arguments[key] = parse_arguments(
+            value, get_argument_type(func_name, key, tools, schema_cache=cache)
+        )
     return arguments
 
 
@@ -185,6 +198,9 @@ class Glm4ToolParser(BaseToolParser):
         self.func_call_regex = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
         # Where the `</tool_call>` of the call open at the buffer start may begin.
         self._close_search_from = 0
+        self._schema_type_cache: Dict[Tuple[int, int], Optional[str]] = {}
+        self._schema_tools_key: Optional[Tuple[Any, ...]] = None
+        self._schema_canonical_tools: Optional[List[Tool]] = None
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a GLM-4 format tool call."""
@@ -241,7 +257,10 @@ class Glm4ToolParser(BaseToolParser):
         return start
 
     def _parse_call_segment(
-        self, segment: str, tools: List[Tool]
+        self,
+        segment: str,
+        tools: List[Tool],
+        schema_cache: Optional[Dict[Tuple[int, int], Optional[str]]] = None,
     ) -> Tuple[List[ToolCallItem], str]:
         """Parse one ``<tool_call>...</tool_call>`` into (calls, text to release).
 
@@ -263,7 +282,9 @@ class Glm4ToolParser(BaseToolParser):
                 args_start = len(segment) - len(self.eot_token) - len(parts[2])
                 cut = self._fresh_call_start(segment, args_start, tools)
         if cut != -1:
-            calls, released = self._parse_call_segment(segment[cut:], tools)
+            calls, released = self._parse_call_segment(
+                segment[cut:], tools, schema_cache=schema_cache
+            )
             return calls, segment[:cut] + released
         name = parts and self._call_name(parts[0], parts[1], tools)
         pairs = parse_argument_text(parts[2]) if name else None
@@ -275,7 +296,7 @@ class Glm4ToolParser(BaseToolParser):
                 key=f"{parser_name}.unparsable_call",
             )
             return [], segment
-        arguments = parse_argument_pairs(pairs, name, tools)
+        arguments = parse_argument_pairs(pairs, name, tools, schema_cache=schema_cache)
         return self.parse_base_json({"name": name, "parameters": arguments}, tools), ""
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
@@ -283,8 +304,11 @@ class Glm4ToolParser(BaseToolParser):
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
         normal_parts, calls, last_end = [], [], 0
+        schema_cache: Dict[Tuple[int, int], Optional[str]] = {}
         for match in self.func_call_regex.finditer(text):
-            segment_calls, released = self._parse_call_segment(match.group(0), tools)
+            segment_calls, released = self._parse_call_segment(
+                match.group(0), tools, schema_cache=schema_cache
+            )
             normal_parts += [text[last_end : match.start()], released]
             calls += segment_calls
             last_end = match.end()
@@ -316,6 +340,14 @@ class Glm4ToolParser(BaseToolParser):
         Mid-stream this stops after the first call and keeps a call still open;
         at the end of the stream it takes everything, an unterminated call as text.
         """
+        tools_key = _tools_schema_key(tools)
+        if self._schema_tools_key != tools_key:
+            self._schema_type_cache.clear()
+            self._schema_tools_key = tools_key
+            self._schema_canonical_tools = list(tools)
+        canonical_tools = (
+            self._schema_canonical_tools if self._schema_canonical_tools is not None else tools
+        )
         normal_parts, calls = [], []
         while self._buffer and (at_end or not calls):
             start = self._buffer.find(self.bot_token)
@@ -335,13 +367,19 @@ class Glm4ToolParser(BaseToolParser):
                     self._close_search_from = len(self._buffer) - len(self.eot_token) + 1
                 break
             segment_calls, released = self._parse_call_segment(
-                self._release(end + len(self.eot_token)), tools
+                self._release(end + len(self.eot_token)),
+                canonical_tools,
+                schema_cache=self._schema_type_cache,
             )
             normal_parts.append(released)
             for call in segment_calls:
                 self.current_tool_id += 1
                 call.tool_index = self.current_tool_id
             calls += segment_calls
+        if at_end:
+            self._schema_type_cache.clear()
+            self._schema_tools_key = None
+            self._schema_canonical_tools = None
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
     def supports_structural_tag(self) -> bool:

@@ -4,7 +4,7 @@
 import json
 import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -14,12 +14,17 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.parsers.tool.utils import _tools_schema_key, infer_type_from_json_schema
 
 from .registry import register_tool_parser
 
 
-def _get_param_types(param_name: str, func_name: str, tools: List[Tool]) -> Optional[str]:
+def _get_param_types(
+    param_name: str,
+    func_name: str,
+    tools: List[Tool],
+    schema_cache: Optional[Dict[Tuple[int, int], Optional[str]]] = None,
+) -> Optional[str]:
     """Get the expected type of a parameter from tool definitions."""
     for tool in tools:
         if tool.function.name != func_name:
@@ -32,17 +37,25 @@ def _get_param_types(param_name: str, func_name: str, tools: List[Tool]) -> Opti
             continue
         if param_name not in properties:
             continue
-        return infer_type_from_json_schema(properties[param_name], root=parameters)
+        return infer_type_from_json_schema(
+            properties[param_name], root=parameters, cache=schema_cache
+        )
     return None
 
 
 def _is_json_finite(value: Any) -> bool:
-    """Whether ``value`` serializes to strict JSON without NaN/Infinity."""
-    try:
-        json.dumps(value, allow_nan=False)
-        return True
-    except (ValueError, TypeError):
-        return False
+    """Whether ``value`` contains only finite JSON numbers (no NaN/Infinity)."""
+    stack: List[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                return False
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+    return True
 
 
 def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
@@ -58,8 +71,9 @@ def _parse_param_value(value_str: str, param_type: Optional[str]) -> Any:
     try:
         parsed = json.loads(value_str)
         if _is_json_finite(parsed):
+            json.dumps({"": parsed}, allow_nan=False)
             return parsed
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         pass
 
     # For numeric types, try numeric conversion
@@ -121,6 +135,9 @@ class MiniMaxM2ToolParser(BaseToolParser):
         self._streamed_raw_length = 0
         self._current_invoke_count = 0
         self._json_buffers: Dict[int, str] = {}
+        self._schema_type_cache: Dict[Tuple[int, int], Optional[str]] = {}
+        self._schema_tools_key: Optional[Tuple[Any, ...]] = None
+        self._schema_canonical_tools: Optional[List[Tool]] = None
 
     def has_tool_call(self, text: str) -> bool:
         """Check whether the text contains a MiniMax-M2 tool call tag."""
@@ -146,6 +163,7 @@ class MiniMaxM2ToolParser(BaseToolParser):
         calls: List[ToolCallItem] = []
         tool_call_blocks = self.tool_call_block_regex.findall(text)
         tool_index = 0
+        schema_cache: Dict[Tuple[int, int], Optional[str]] = {}
 
         for block in tool_call_blocks:
             invocations = self.invoke_regex.findall(block)
@@ -158,7 +176,9 @@ class MiniMaxM2ToolParser(BaseToolParser):
                     param_name = param_name.strip()
                     if param_name in arguments:
                         continue
-                    param_type = _get_param_types(param_name, func_name, tools)
+                    param_type = _get_param_types(
+                        param_name, func_name, tools, schema_cache=schema_cache
+                    )
                     arguments[param_name] = _parse_param_value(param_value, param_type)
 
                 calls.append(
@@ -197,6 +217,15 @@ class MiniMaxM2ToolParser(BaseToolParser):
 
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
+
+        tools_key = _tools_schema_key(tools)
+        if self._schema_tools_key != tools_key:
+            self._schema_type_cache.clear()
+            self._schema_tools_key = tools_key
+            self._schema_canonical_tools = list(tools)
+        canonical_tools = (
+            self._schema_canonical_tools if self._schema_canonical_tools is not None else tools
+        )
 
         calls: List[ToolCallItem] = []
 
@@ -241,7 +270,12 @@ class MiniMaxM2ToolParser(BaseToolParser):
                     param_name = param_name.strip()
                     if param_name in arguments:
                         continue
-                    param_type = _get_param_types(param_name, func_name, tools)
+                    param_type = _get_param_types(
+                        param_name,
+                        func_name,
+                        canonical_tools,
+                        schema_cache=self._schema_type_cache,
+                    )
                     arguments[param_name] = _parse_param_value(param_value, param_type)
 
                 args_json = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
@@ -297,7 +331,12 @@ class MiniMaxM2ToolParser(BaseToolParser):
                             param_name = param_name.strip()
                             if param_name in arguments:
                                 continue
-                            param_type = _get_param_types(param_name, func_name, tools)
+                            param_type = _get_param_types(
+                                param_name,
+                                func_name,
+                                canonical_tools,
+                                schema_cache=self._schema_type_cache,
+                            )
                             arguments[param_name] = _parse_param_value(param_value, param_type)
                         # Leave the object open so that later parameters
                         # extend the already-streamed prefix.
