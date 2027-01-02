@@ -1269,7 +1269,7 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
         input_scale, weight_scale = self.load_weight_scales(weights)
         if input_scale:
             copy_weight(module.input_scale, input_scale[None])
-            module.inv_input_scale.data = 1.0 / module.input_scale
+            copy_weight(module.inv_input_scale, 1.0 / module.input_scale)
             setattr(module, "has_static_input_scale", True)
         if weight_scale:
             copy_weight(module.weight_scale, weight_scale[None])
@@ -1642,7 +1642,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
             copy_weight(module.weight_scale, weight_scale.reshape(-1))
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
-            module.inv_input_scale.data = 1.0 / module.input_scale
+            copy_weight(module.inv_input_scale, 1.0 / module.input_scale)
 
     def load_weights_fused_qkv_linear(self,
                                       module: Linear,
@@ -1948,7 +1948,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             copy_weight(module.weight_scale, weight_scale)
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
-            module.inv_input_scale.data = 1.0 / module.input_scale
+            copy_weight(module.inv_input_scale, 1.0 / module.input_scale)
 
     def remap_fused_shard_indices_by_divisible_factor(self, mapping: Dict,
                                                       divisible_factor: int):
