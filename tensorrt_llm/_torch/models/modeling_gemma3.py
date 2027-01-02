@@ -66,13 +66,13 @@ def _write_mask(
     valid = col < key_length
     offsets = row.to(tl.int64) * key_length + col
     allowed = col <= prefix_length + row
-    if WINDOW is not None:
-        allowed &= col > prefix_length + row - WINDOW
     query_blob = tl.load(blob_ids + row)
     key_blob = tl.load(blob_ids + col - prefix_length,
                        valid & (col >= prefix_length),
                        other=0)
     allowed |= (query_blob != 0) & (query_blob == key_blob)
+    if WINDOW is not None:
+        allowed &= col > prefix_length + row - WINDOW
     tl.store(output + offsets, allowed, valid)
 
 
@@ -100,9 +100,10 @@ def build_gemma_attention_mask(
         sliding_window: Exclusive lower attention-window bound, or None.
 
     Returns:
-        Contiguous mask with sum(q * (p + q)) elements. Prefix columns apply
-        causal/window rules; vision blobs override those rules only among
-        new tokens. Intermediate storage is linear in the context length.
+        Contiguous mask with sum(q * (p + q)) elements. Vision blobs override
+        the causal rule among new tokens. The sliding window applies to all
+        columns, including those inside a blob. Intermediate storage
+        is linear in the context length.
     """
     mask_sizes = [
         q * (p + q)
@@ -138,12 +139,20 @@ def build_gemma_attention_mask(
 _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS = 8192
 
 
-def _use_compact_image_mask_for_lengths(context_lengths: list[int]) -> bool:
-    """Select compact masks using sum(length squared) / sum(length)."""
+def use_compact_image_mask(context_lengths: list[int],
+                           cached_lengths: list[int] | None = None) -> bool:
+    """Select compact masks using dense mask elements per context token.
+
+    A context with q new and p cached tokens has q * (p + q) mask elements.
+    """
+    if cached_lengths is None:
+        cached_lengths = [0] * len(context_lengths)
     total_tokens = sum(context_lengths)
-    return total_tokens > 0 and sum(
-        length * length for length in context_lengths
-    ) >= _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS * total_tokens
+    mask_elements = sum(
+        q * (p + q)
+        for q, p in zip(context_lengths, cached_lengths, strict=True))
+    return (total_tokens > 0 and mask_elements
+            >= _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS * total_tokens)
 
 
 def build_gemma_context_variable_window(
@@ -164,7 +173,8 @@ def build_gemma_context_variable_window(
 
     Returns:
         Two contiguous int32 vectors of inclusive start and end positions,
-        one entry per new token.
+        one entry per new token. A vision blob extends the end position only.
+        The sliding window sets the start position for all tokens.
     """
     extend_len = mm_token_type_ids.numel()
     positions = torch.arange(
@@ -180,26 +190,19 @@ def build_gemma_context_variable_window(
     ends = positions.clone()
 
     is_vision = (mm_token_type_ids == 1) | (mm_token_type_ids == 2)
-    previous_types = torch.cat((mm_token_type_ids.new_full(
-        (1, ), -1), mm_token_type_ids[:-1]))
     next_types = torch.cat(
         (mm_token_type_ids[1:], mm_token_type_ids.new_full((1, ), -1)))
-    blob_starts = is_vision & (mm_token_type_ids != previous_types)
     blob_ends = is_vision & (mm_token_type_ids != next_types)
 
     local_positions = torch.arange(extend_len,
                                    device=mm_token_type_ids.device,
                                    dtype=torch.int32)
-    start_candidates = torch.where(blob_starts, local_positions, -1)
-    vision_starts = torch.cummax(start_candidates, dim=0).values + prefix_len
     end_candidates = torch.where(blob_ends, local_positions, extend_len)
     vision_ends = (torch.flip(
         torch.cummin(torch.flip(end_candidates, dims=(0, )), dim=0).values,
         dims=(0, ),
     ) + prefix_len)
 
-    starts = torch.where(is_vision, torch.minimum(starts, vision_starts),
-                         starts)
     ends = torch.where(is_vision, torch.maximum(ends, vision_ends), ends)
     return starts.contiguous(), ends.contiguous()
 
@@ -591,7 +594,7 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
             context_lens = self._get_image_context_lengths(attn_metadata)
             # Both global and sliding layers consume bounds; each backend must
             # support them under its current per-layer quantization settings.
-            if (_use_compact_image_mask_for_lengths(context_lens) and all(
+            if (use_compact_image_mask(context_lens) and all(
                     layer.self_attn.attn.supports_variable_window(attn_metadata)
                     for layer in self.model.layers)):
                 local_starts, ends = [], []

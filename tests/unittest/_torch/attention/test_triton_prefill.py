@@ -1030,6 +1030,94 @@ def test_paged_cache_tile_cast(
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("extend_len, prefix_len", [(46342, 0), (46341, 1)])
+def test_dense_mask_row_offsets_exceed_int32(extend_len: int, prefix_len: int) -> None:
+    """The kernel must read the correct mask rows when row offsets exceed int32."""
+    if not torch.cuda.is_available():
+        pytest.skip("This test requires CUDA")
+    device = torch.device("cuda")
+    total_len = prefix_len + extend_len
+    assert (extend_len - 1) * total_len > torch.iinfo(torch.int32).max
+    if torch.cuda.mem_get_info()[0] < 2 * extend_len * total_len:
+        pytest.skip("This test requires about 4.3 GB of free GPU memory")
+
+    generator = torch.Generator(device=device).manual_seed(0)
+    head_dim, page_size, tail = 64, 16, 64
+    shape = (total_len, 1, head_dim)
+    keys = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
+    values = torch.randn(shape, dtype=torch.bfloat16, device=device, generator=generator)
+    q = torch.randn(
+        (extend_len, 1, head_dim), dtype=torch.bfloat16, device=device, generator=generator
+    )
+    kv_cache = torch.zeros(1, 2, 1, page_size, head_dim, dtype=torch.bfloat16, device=device)
+    kv_cache[0, 0, 0, :prefix_len] = keys[:prefix_len, 0]
+    kv_cache[0, 1, 0, :prefix_len] = values[:prefix_len, 0]
+
+    # Only the last rows have offsets above int32. They use a random sparse mask.
+    # Every other row sees one key.
+    mask = torch.zeros(extend_len, total_len, dtype=torch.bool, device=device)
+    mask[:, prefix_len] = True
+    tail_mask = torch.rand(tail, total_len, device=device, generator=generator) < 1e-3
+    tail_mask[::2, :prefix_len] = True
+    tail_mask[1::2, :prefix_len] = False
+    tail_mask[:, -1] = True
+    mask[-tail:] = tail_mask
+
+    output = torch.zeros_like(q)
+    triton_prefill_with_custom_mask(
+        q=q,
+        k=keys[prefix_len:],
+        v=values[prefix_len:],
+        output=output,
+        qo_indptr=torch.tensor([0, extend_len], dtype=torch.int32, device=device),
+        kv_cache=kv_cache,
+        prefix_lens=torch.tensor([prefix_len], dtype=torch.int32, device=device),
+        page_table_indptr=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        page_table_indices=torch.zeros(1, dtype=torch.int32, device=device),
+        page_size=page_size,
+        custom_mask=mask.view(-1),
+        sm_scale=1.0 / math.sqrt(head_dim),
+    )
+    torch.cuda.synchronize()  # Report a kernel memory fault here.
+
+    scores = q[-tail:, 0].float() @ keys[:, 0].float().T / math.sqrt(head_dim)
+    weights = scores.masked_fill(~tail_mask, float("-inf")).softmax(dim=-1)
+    expected = (weights @ values[:, 0].float()).to(q.dtype)
+    torch.testing.assert_close(output[-tail:, 0], expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "extend_lens, expected_indptr",
+    [
+        ([46340, 1], [0, 46340 * 46340, 46340 * 46340 + 1]),
+        ([46341, 1], [0, 2147488281, 2147488282]),
+    ],
+)
+def test_mask_indptr_is_int64(extend_lens, expected_indptr) -> None:
+    """Mask offsets must not wrap when the dense mask exceeds int32."""
+    qo_indptr = torch.tensor([0, extend_lens[0], sum(extend_lens)], dtype=torch.int32)
+    num_contexts = len(extend_lens)
+    with mock.patch.object(triton_prefill, "_extend_attention_fwd") as launch:
+        triton_prefill_with_custom_mask(
+            q=torch.zeros(1, 1, 8),
+            k=torch.zeros(1, 1, 8),
+            v=torch.zeros(1, 1, 8),
+            output=torch.zeros(1, 1, 8),
+            qo_indptr=qo_indptr,
+            kv_cache=None,
+            prefix_lens=torch.zeros(num_contexts, dtype=torch.int32),
+            page_table_indptr=torch.zeros(num_contexts + 1, dtype=torch.int32),
+            page_table_indices=torch.empty(0, dtype=torch.int32),
+            page_size=16,
+            custom_mask=torch.ones(1, dtype=torch.bool),  # The launch is mocked.
+            sm_scale=0.125,
+        )
+    mask_indptr = launch.call_args.kwargs["mask_indptr"]
+    assert mask_indptr.dtype == torch.int64
+    assert mask_indptr.tolist() == expected_indptr
+
+
 def test_fp8_output_saturates() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8 output requires SM89 or newer")

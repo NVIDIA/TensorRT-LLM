@@ -258,7 +258,7 @@ def _fwd_kernel(
             custom_mask = tl.load(
                 mask_ptr
                 + cur_seq_mask_start
-                + (cur_block_m * BLOCK_M + offs_m[:, None]) * cur_seq_len
+                + (cur_block_m * BLOCK_M + offs_m[:, None]).to(tl.int64) * cur_seq_len
                 + start_n
                 + offs_n[None, :],
                 mask=mask_m[:, None] & mask_n[None, :],
@@ -364,7 +364,7 @@ def _fwd_kernel(
             custom_mask = tl.load(
                 mask_ptr
                 + cur_seq_mask_start
-                + (cur_block_m * BLOCK_M + offs_m[:, None]) * cur_seq_len
+                + (cur_block_m * BLOCK_M + offs_m[:, None]).to(tl.int64) * cur_seq_len
                 + cur_seq_len_prefix
                 + start_n
                 + offs_n[None, :],
@@ -687,8 +687,11 @@ def triton_prefill_with_custom_mask(
     # Compute mask_indptr: each seq's mask is [extend_len, prefix_len + extend_len]
     mask_indptr = None
     if custom_mask is not None:
-        mask_sizes = extend_lens * total_kv_lens
-        mask_indptr = torch.zeros(num_contexts + 1, dtype=torch.int32, device=device)
+        # Mask sizes grow quadratically with the sequence length and exceed the
+        # int32 range for single sequences of about 46k tokens. Widen the lengths
+        # before the multiplication.
+        mask_sizes = extend_lens.to(torch.int64) * total_kv_lens.to(torch.int64)
+        mask_indptr = torch.zeros(num_contexts + 1, dtype=torch.int64, device=device)
         mask_indptr[1:] = torch.cumsum(mask_sizes, dim=0)
     # Compute prefix_indptr: cumulative prefix token counts
     prefix_indptr = torch.zeros(num_contexts + 1, dtype=torch.int32, device=device)

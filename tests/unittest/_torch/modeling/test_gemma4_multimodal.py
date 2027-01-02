@@ -34,6 +34,7 @@ left unchanged — audio tower refactor (Conformer migration) is a follow-up.
 
 from __future__ import annotations
 
+import itertools
 import os
 import unittest
 import weakref
@@ -3339,6 +3340,154 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
             pooler(lg_hidden, lg_pos, lg_pad, output_length=lg_len)
         assert lg_tracker.max_numel <= lg_hidden.numel()
         assert lg_tracker.max_numel < 2 * lg_n * lg_len
+
+
+def _reference_gemma_mask(types: list[int], prefix_len: int, window: int | None) -> torch.Tensor:
+    """AND(sliding window, OR(causal, same image)) for each new token."""
+    blobs = [0] * prefix_len + list(
+        itertools.accumulate(int(t != prev) for prev, t in zip([-1, *types[:-1]], types))
+    )
+    total_len = prefix_len + len(types)
+    mask = torch.zeros(len(types), total_len, dtype=torch.bool)
+    for row, token_type in enumerate(types):
+        query = prefix_len + row
+        for key in range(total_len):
+            same_image = token_type in (1, 2) and blobs[key] == blobs[query]
+            in_window = window is None or key > query - window
+            mask[row, key] = in_window and (key <= query or same_image)
+    return mask
+
+
+@pytest.mark.parametrize("prefix_len", [0, 3])
+@pytest.mark.parametrize("window", [None, 4])
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_only),
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+        ),
+    ],
+)
+def test_gemma_sliding_window_limits_long_images(device, window, prefix_len) -> None:
+    """The window applies inside images that are longer than the window."""
+    from tensorrt_llm._torch.models.modeling_gemma3 import (
+        build_gemma_attention_mask,
+        build_gemma_context_variable_window,
+    )
+
+    types = [0, 0] + [1] * 9 + [0] * 3 + [1] * 6 + [2] * 5 + [0]
+    token_types = torch.tensor(types, device=device)
+    expected = _reference_gemma_mask(types, prefix_len, window)
+
+    starts, ends = build_gemma_context_variable_window(token_types, window, prefix_len)
+    keys = torch.arange(prefix_len + len(types), device=device)
+    bounds_mask = (keys >= starts[:, None]) & (keys <= ends[:, None])
+    assert torch.equal(bounds_mask.cpu(), expected)
+
+    if device == "cuda":  # The dense mask builder is a Triton kernel.
+        mask = build_gemma_attention_mask(token_types, [len(types)], [prefix_len], window)
+        assert torch.equal(mask.view(expected.shape).cpu(), expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "context_lens, cached_lens, supported, expected",
+    [
+        ([2048], None, True, False),  # Short context: the dense mask is cheap.
+        ([16384], None, True, True),  # Long context: use per-query bounds.
+        ([46341], None, True, True),  # The dense mask would overflow int32.
+        ([46341], None, False, False),  # Unsupported layer: keep the dense mask.
+        ([2048], [6143], True, False),  # One token below the cutoff.
+        ([2048], [6144], True, True),  # Cached tokens also enlarge the dense mask.
+        # The rule weights each context by its new tokens.
+        ([2048, 6144], [12287, 0], True, False),
+        ([2048, 6144], [12288, 0], True, True),
+    ],
+)
+@pytest.mark.parametrize("kv_shared", [False, True])
+def test_gemma4_flashinfer_variable_window_selection(
+    context_lens, cached_lens, supported, expected, kv_shared
+) -> None:
+    from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    def make_layer(is_kv_shared_layer):
+        attn = SimpleNamespace(supports_variable_window=lambda _: supported)
+        return SimpleNamespace(
+            is_sliding=True,
+            is_kv_shared_layer=is_kv_shared_layer,
+            self_attn=SimpleNamespace(attn=attn),
+        )
+
+    # A KV-shared sliding layer cannot use bounds, so the batch keeps the dense mask.
+    layers = [make_layer(False), make_layer(kv_shared)]
+    expected = expected and not kv_shared
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    metadata = mock.Mock(spec=FlashInferAttentionMetadata)
+    metadata.is_cuda_graph = False
+    metadata.num_contexts = len(context_lens)
+    metadata.context_lens = torch.tensor(context_lens, dtype=torch.int32)
+    metadata.kv_cache_params = (
+        None if cached_lens is None else SimpleNamespace(num_cached_tokens_per_seq=cached_lens)
+    )
+    with mock.patch.object(modeling_gemma4, "is_torch_compiling", return_value=False):
+        assert Gemma4ForCausalLM._use_variable_window_attention(model, metadata) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "backend, sm100f, head_dim, warns",
+    [
+        ("TRTLLM", False, 512, True),
+        ("TRTLLM", False, 256, False),
+        ("TRTLLM", True, 512, False),
+        ("FLASHINFER", False, 512, False),
+    ],
+)
+def test_gemma4_trtllm_backend_warning(backend, sm100f, head_dim, warns) -> None:
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    model_config = SimpleNamespace(
+        attn_backend=backend,
+        pretrained_config=SimpleNamespace(
+            head_dim=head_dim,
+            global_head_dim=head_dim,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+        ),
+    )
+    with (
+        mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=sm100f),
+        mock.patch.object(modeling_gemma4.logger, "warning") as warning,
+    ):
+        Gemma4ForCausalLM._check_attn_backend(model_config)
+    assert warning.called is warns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("head_dims, warns", [((256, 512), True), ((256, 256), False)])
+def test_gemma4_trtllm_backend_warning_reads_per_layer_head_dim(head_dims, warns) -> None:
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    class PerLayerConfig:
+        num_hidden_layers = len(head_dims)
+        per_layer_config = [SimpleNamespace(head_dim=head_dim) for head_dim in head_dims]
+
+        @property
+        def head_dim(self):
+            raise RuntimeError("head_dim is ambiguous on the global config")
+
+    model_config = SimpleNamespace(attn_backend="TRTLLM", pretrained_config=PerLayerConfig())
+    with (
+        mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=False),
+        mock.patch.object(modeling_gemma4.logger, "warning") as warning,
+    ):
+        Gemma4ForCausalLM._check_attn_backend(model_config)
+    assert warning.called is warns
 
 
 if __name__ == "__main__":
