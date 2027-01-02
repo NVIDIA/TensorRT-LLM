@@ -89,9 +89,19 @@ def engine_refusal(llm_args: Optional[Any], spec_config: Optional[Any] = None) -
         reasons.append("beam search is not supported; max_beam_width must be 1")
     if getattr(llm_args, "attn_backend", "TRTLLM") != "TRTLLM":
         reasons.append("attn_backend must be TRTLLM")
-    for field in ("lora_config", "kv_connector_config", "cache_transceiver_config"):
+    for field in ("lora_config", "kv_connector_config"):
         if getattr(llm_args, field, None) is not None:
             reasons.append(f"{field} is not supported by this Beam target")
+    transceiver = getattr(llm_args, "cache_transceiver_config", None)
+    if transceiver is not None and transceiver.backend is not None:
+        backend, _ = transceiver._resolve_default_backend()
+        if backend != "NIXL" or transceiver.transceiver_runtime not in ("PYTHON", "auto"):
+            reasons.append(
+                "Beam requires KV cache manager V2 for disaggregated serving. "
+                "Set cache_transceiver_config.backend to NIXL and transceiver_runtime to PYTHON"
+            )
+        if transceiver.kv_transfer_timeout_ms is None:
+            reasons.append("the Python transceiver requires a finite kv_transfer_timeout_ms")
     if getattr(llm_args, "enable_return_routed_experts", False):
         reasons.append("returning routed experts is not supported")
     cache = getattr(llm_args, "kv_cache_config", None)

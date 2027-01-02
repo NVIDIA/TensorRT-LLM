@@ -591,6 +591,7 @@
   }
 
   function formatCommand(entry) {
+    if (entry.recipe_url) return "";
     const model = entry._hfModel || entry.model || "";
     const configPath = entry.config_path || "";
     if (!model || !configPath) return entry.command || "";
@@ -662,7 +663,7 @@
     const header = el("div", { class: "trtllm-config-selector__header" }, [
       el("div", {
         class: "trtllm-config-selector__subtitle",
-        text: "Select a model + deployment shape to generate a trtllm-serve command.",
+        text: "Select a model to find a setup guide or generate a trtllm-serve command.",
       }),
     ]);
 
@@ -1107,6 +1108,10 @@
       const hasCurated = modelCurated.length > 0;
       const curatedSelected = state.curatedIndex != null && state.curatedIndex < modelCurated.length;
 
+      const guideOnly = hasCurated && !dbModelValues.has(view.state.model) &&
+        modelCurated.every((entry) => entry.recipe_url);
+      curatedHint.hidden = guideOnly;
+      selTopo.wrap.hidden = selSeq.wrap.hidden = selConc.wrap.hidden = guideOnly;
       curatedPanel.hidden = !hasCurated;
       if (hasCurated) {
         renderCuratedCards(modelCurated, curatedSelected ? state.curatedIndex : null);
@@ -1128,6 +1133,8 @@
       setSelectOptions(selProfile.select, view.groups.profile, "profile", "profile");
 
       const code = cmdPre.querySelector("code");
+      cmdPre.hidden = curatedSelected && Boolean(modelCurated[state.curatedIndex].recipe_url);
+      output.hidden = guideOnly && !curatedSelected;
       if (curatedSelected) {
         const ce = modelCurated[state.curatedIndex];
         const cmdText = formatCommand(ce);
@@ -1135,6 +1142,15 @@
         code.dataset.raw = cmdText;
         cmdCopyBtn.disabled = !cmdText;
         meta.textContent = "";
+        if (ce.recipe_url) {
+          const root = document.documentElement.dataset.content_root;
+          meta.appendChild(el("a", {
+            class: "trtllm-config-selector__configLink",
+            href: root + ce.recipe_url,
+            text: "Open the deployment guide for required setup and launch instructions",
+          }));
+          meta.appendChild(el("br"));
+        }
         const ceGpu = (ce.gpu_compatibility && ce.gpu_compatibility !== "Any") ? ce.gpu_compatibility : "";
         const metaPrefix = ceGpu
           ? `Scenario: ${ce.scenario || "N/A"} \u00b7 GPU: ${ceGpu} \u00b7 Config: `
@@ -1207,12 +1223,13 @@
         errorBox.hidden = !view.message;
       } else {
         code.textContent = "";
+        code.dataset.raw = "";
         cmdCopyBtn.disabled = true;
         meta.textContent = "";
         currentEntry = null;
         resetYamlPanel();
-        errorBox.textContent = view.message;
-        errorBox.hidden = !view.message;
+        errorBox.textContent = guideOnly ? "Select a recommended config to see setup instructions." : view.message;
+        errorBox.hidden = !errorBox.textContent;
       }
 
       restoreFocusDescriptor(focusDescriptor);

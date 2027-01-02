@@ -331,6 +331,16 @@ test("selecting curated entry produces command with correct config_path", () => 
   }
 });
 
+test("Beam cards link to setup without synthesizing a serve command", () => {
+  const selector = loadSelectorExports();
+  const cards = selector.curatedEntriesForModel(loadCuratedEntries(), "reflection/Beam-1.0-501B-A23B-NVFP4");
+  assert.equal(cards.length, 3);
+  for (const card of cards) {
+    assert.equal(card.recipe_url, "deployment-guide/deployment-guide-for-beam-on-trtllm.html");
+    assert.equal(selector.formatCuratedCommand(card), "");
+  }
+});
+
 test("curated entries have scenario and gpu_compatibility fields", () => {
   const curated = loadCuratedEntries();
   assert.ok(curated.length > 0, "curated_entries should not be empty");
