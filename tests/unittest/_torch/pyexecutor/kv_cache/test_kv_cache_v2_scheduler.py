@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1447,8 +1447,9 @@ class TestInflightPrefixWait:
     def test_active_prefix_wait_reservation(
         self, options: dict[str, bool], expected: dict[int, int]
     ) -> None:
+        mgr = self.make_manager()
         sched = make_scheduler(
-            self.make_manager(),
+            mgr,
             max_batch_size=2,
             max_num_tokens=1024,
             ctx_chunk_config=(None, 64),
@@ -1465,8 +1466,10 @@ class TestInflightPrefixWait:
 
         # Both requests now exceed the wait limit. By default, both keep their reservations.
         other = self.make_request(2, shared=False)
+        mgr.count_prefix_waits.reset_mock()
         out = sched.schedule_request([owner, waiter, other], set())
         assert {r.py_request_id: r.context_chunk_size for r in out.context_requests} == expected
+        mgr.count_prefix_waits.assert_called_once_with(1)
 
     def test_request_waits_for_a_new_request_admitted_ahead_of_it(self):
         mgr = self.make_manager()
@@ -1474,6 +1477,7 @@ class TestInflightPrefixWait:
         reqs = [self.make_request(i) for i in range(3)]
         out = sched.schedule_request(reqs, set())
         assert ids(out.context_requests) == [0]
+        mgr.count_prefix_waits.assert_called_once_with(2)
 
     def test_request_does_not_wait_for_a_new_request_left_queued(self):
         # Request 0 does not get its pages, so it prefills nothing this pass.
@@ -1482,6 +1486,16 @@ class TestInflightPrefixWait:
         reqs = [self.make_request(i) for i in range(2)]
         out = sched.schedule_request(reqs, set())
         assert ids(out.context_requests) == [1]
+        mgr.count_prefix_waits.assert_not_called()
+
+    def test_prefix_wait_count_excludes_requests_after_the_batch_fills(self):
+        mgr = self.make_manager()
+        sched = make_scheduler(mgr, max_batch_size=2, max_num_tokens=100000)
+        reqs = [self.make_request(i, shared=i != 2) for i in range(4)]
+        # Request 1 waits for 0. Request 2 fills the batch before the scheduler reaches 3.
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.context_requests) == [0, 2]
+        mgr.count_prefix_waits.assert_called_once_with(1)
 
     def _owner_in_flight(self, sched):
         """An owner admitted earlier whose next chunk is in flight (pipeline parallel)."""
@@ -1489,6 +1503,22 @@ class TestInflightPrefixWait:
         assert ids(sched.schedule_request([owner], set()).context_requests) == [0]
         self.run_chunk(owner)
         return owner
+
+    def test_remote_tail_retry_counts_only_final_prefix_waits(self):
+        mgr = self.make_manager(resize_context_fn=lambda req, n: req.py_request_id != 3)
+        sched = make_scheduler(mgr, max_batch_size=1, max_num_tokens=100000)
+        owner = self._owner_in_flight(sched)
+        source = self.make_request(3, shared=False)
+        source.py_csa2_remote_tail_mode = "source"
+        other = self.make_request(4, shared=False)
+        reqs = [owner, source, self.make_request(1), other, self.make_request(2)]
+
+        # The source cannot get pages. On retry, 1 waits for the owner and
+        # 4 fills the only slot before the scheduler reaches waiter 2.
+        mgr.count_prefix_waits.reset_mock()
+        out = sched.schedule_request(reqs, {owner.request_id})
+        assert ids(out.context_requests) == [4]
+        mgr.count_prefix_waits.assert_called_once_with(1)
 
     @pytest.mark.parametrize("tail", [-1, PROMPT_LEN - TOKENS_PER_BLOCK])
     def test_request_does_not_wait_for_a_prefix_its_recompute_tail_cannot_claim(self, tail):
