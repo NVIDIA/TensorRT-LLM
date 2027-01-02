@@ -345,12 +345,14 @@ class _ContextCancellation:
         self,
         response: AsyncGenerator[str | bytes, None],
         responses_api: bool,
+        on_termination: Optional[Callable[[str, str], None]] = None,
     ) -> AsyncGenerator[str | bytes | None, None]:
         """Own CTX cancellation until a returned stream completes or closes.
 
         Args:
             response: Existing GEN stream, which may not yet have sent its POST.
             responses_api: Whether to preserve Responses terminal-error framing.
+            on_termination: Optional callback notified before Responses error framing.
 
         Yields:
             An initial private sentinel, then unchanged response frames.
@@ -362,7 +364,11 @@ class _ContextCancellation:
                 # Prime cleanup before returning even when GEN has not sent its POST.
                 yield None
                 guarded = (
-                    guard_responses_stream(response, stream_error_event)
+                    guard_responses_stream(
+                        response,
+                        stream_error_event,
+                        on_termination=on_termination,
+                    )
                     if responses_api
                     else response
                 )
@@ -549,7 +555,12 @@ class OpenAIDisaggregatedService(OpenAIService):
         try:
             response = await self._send_disagg_request_ctx_first_impl(request, hooks, cancellation)
             if cancellation is not None and request.stream:
-                response = cancellation.stream(response, isinstance(request, ResponsesRequest))
+                trace_facts = getattr(hooks, "trace_facts", None)
+                response = cancellation.stream(
+                    response,
+                    isinstance(request, ResponsesRequest),
+                    on_termination=(None if trace_facts is None else trace_facts.note_termination),
+                )
                 await response.__anext__()
             success = True
             return response
