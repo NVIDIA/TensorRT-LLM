@@ -145,8 +145,24 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     # (l0_gb300_multi_nodes_node4_gpu16.yml) targets GB300 only; B300 coverage
     # is controlled by QA platform selection.
     @pytest.mark.skip_less_device_memory(200000)
-    @pytest.mark.parametrize("mode", ["baseline", "reuse", "sa", "dspark"])
-    def test_w4a16_mxfp4(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        "mode,attn_metadata",
+        [
+            pytest.param("baseline", None, id="baseline"),
+            pytest.param("reuse", None, id="reuse"),
+            pytest.param("sa", None, id="sa"),
+            pytest.param("dspark", None, id="dspark"),
+            pytest.param(
+                "baseline",
+                ("v2", 16),
+                id="baseline-metadata_v2",
+                marks=pytest.mark.private_mpi_session,
+            ),
+        ],
+    )
+    def test_w4a16_mxfp4(
+        self, mode: str, metadata_config: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Verify Kimi K3 accuracy and its key model-feature matrix entries.
 
         The three modes retain the existing full-GSM8K coverage. The baseline
@@ -231,6 +247,7 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
         with LLM(
             self.MODEL_PATH,
             kv_cache_config=KvCacheConfig(**kv_cache_kwargs),
+            **metadata_config,
             **llm_kwargs,
         ) as llm:
             self._assert_resolved_args(llm, mode)
