@@ -19,7 +19,7 @@ import pickle
 from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any, Optional
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -29,6 +29,7 @@ from transformers import LlamaConfig
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
@@ -883,6 +884,46 @@ def test_generate_preserves_engine_state_errors_before_guided_admission(
         with pytest.raises(RuntimeError, match=message):
             llm.generate(prompts, sampling_params=sampling_params, use_tqdm=False)
         assert llm._stub_executor.submitted_sampling_params == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused", [True, False], ids=["paused", "resumed"])
+async def test_generate_preserves_async_pause_before_guided_admission(
+    paused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class StubAsyncLLM(ExecutorStubLLM, AsyncLLM):
+        pass
+
+    processor = RecordingInputProcessor()
+    llm = StubAsyncLLM(guided_decoding_backend=None, input_processor=processor)
+    try:
+        monkeypatch.setattr(llm._stub_executor, "abort_all_requests", Mock(), raising=False)
+        for method, result in (
+            ("init_workers_async", None),
+            ("setup_engine_remote_async", None),
+            ("collective_rpc_async", []),
+        ):
+            monkeypatch.setattr(
+                llm._stub_executor, method, AsyncMock(return_value=result), raising=False
+            )
+        await llm.setup_async()
+        await llm.pause_generation()
+        if not paused:
+            await llm.resume_generation()
+
+        guided = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+        sampling: SamplingParams | list[SamplingParams] = (
+            guided if paused else [SamplingParams(end_id=2), guided]
+        )
+        with pytest.raises(
+            RuntimeError if paused else ValueError,
+            match="paused" if paused else "guided_decoding_backend",
+        ):
+            llm.generate(["first", "second"], sampling_params=sampling, use_tqdm=False)
+        assert llm._stub_executor.submitted_sampling_params == []
+        assert processor.calls == []
+    finally:
+        llm.shutdown()
 
 
 @pytest.mark.parametrize(

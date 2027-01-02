@@ -1057,6 +1057,7 @@ class BaseLLM:
 
         if (isinstance(sampling_params,
                        (SamplingParams, list)) and len(request_inputs_list) > 1
+                and not getattr(self, "_paused", False)
                 and not self._encode_only and self._executor is not None
                 and not self._executor.is_shutdown()):
             if isinstance(sampling_params, SamplingParams):
