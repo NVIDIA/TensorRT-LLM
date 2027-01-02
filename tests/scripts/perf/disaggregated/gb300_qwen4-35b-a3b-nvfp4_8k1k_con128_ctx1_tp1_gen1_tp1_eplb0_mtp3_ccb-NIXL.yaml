@@ -1,7 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Experimental fixed synthetic large-batch (b=128) 8k/1k config for Qwen4-35B-A3B NVFP4 on one 4-GPU GB300 node.
+# Experimental fixed synthetic large-batch (b=128) 8k/1k config for Qwen4-35B-A3B NVFP4 on one GB300 node with two GPUs.
 # This config extends gb300_qwen4-35b-a3b-nvfp4_8k1k_con16_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL.yaml for throughput coverage.
 # Changed parameters: concurrency_list 128, gen max_batch_size 128, gen max_num_tokens 8192, and CUDA graph batch sizes up to 128.
 # GPU validation is pending.
@@ -23,7 +23,7 @@ benchmark:
   output_length: 1024
   dataset_file: <dataset_file>
 hardware:
-  gpus_per_node: 4
+  gpus_per_node: 2
   single_node: true
   num_ctx_servers: 1
   num_gen_servers: 1

@@ -1,7 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Experimental fixed synthetic small-batch (b=16) 8k/1k config for Qwen4-35B-A3B NVFP4 on one 4-GPU GB300 node.
+# Experimental fixed synthetic small-batch (b=16) 8k/1k config for Qwen4-35B-A3B NVFP4 on one GB300 node with two GPUs.
 # This config adapts the AgentX TP1/TP1 NIXL MTP3 worker recipe to fixed 8k/1k synthetic e2e benchmarking.
 # Changed parameters: single_node true, concurrency_list 16, max_seq_len 16384, gen max_batch_size 16, gen max_num_tokens 4096, and block reuse off.
 # GPU validation is pending.
@@ -23,7 +23,7 @@ benchmark:
   output_length: 1024
   dataset_file: <dataset_file>
 hardware:
-  gpus_per_node: 4
+  gpus_per_node: 2
   single_node: true
   num_ctx_servers: 1
   num_gen_servers: 1
