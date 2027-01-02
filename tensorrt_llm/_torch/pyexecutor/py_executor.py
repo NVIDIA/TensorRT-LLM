@@ -11067,6 +11067,15 @@ class PyExecutor:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
             if self._is_control_loop_stopped():
+                if control_id is not None:
+                    self._record_sleep_wakeup_abort(
+                        control_id,
+                        "Executor event loop stopped.",
+                        release_active=True)
+                if owner:
+                    self.executor_request_queue.fail_checkpoint()
+                else:
+                    self.executor_request_queue.fail_sleep_wakeup_transition()
                 stop_err = self._control_loop_stopped_error()
                 cause = getattr(self, "execution_error", None)
                 if cause is not None:

@@ -231,9 +231,15 @@ class TestControlActionShutdownDeadlock:
     """control_action() and _sleep_wakeup_listener_loop() wake promptly on loop crash or shutdown."""
 
     @staticmethod
-    def _make_stub(*, rank: int = 0) -> PyExecutor:
+    def _make_stub(*, rank: int = 0, wait_entered: threading.Event | None = None) -> PyExecutor:
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
         from tensorrt_llm._torch.pyexecutor.py_executor import _ControlBarrierEvent
+
+        class _SignalingCondition(threading.Condition):
+            def wait(self, timeout=None):
+                if wait_entered is not None:
+                    wait_entered.set()
+                return super().wait(timeout=timeout)
 
         dist = SimpleNamespace(rank=rank, tp_size=1, pp_size=1, cp_size=1, world_size=1)
         queue = ExecutorRequestQueue(
@@ -246,7 +252,7 @@ class TestControlActionShutdownDeadlock:
         ex.dist = dist
         ex.executor_request_queue = queue
         ex._control_action_lock = threading.Lock()
-        ex._control_barrier_cond = threading.Condition()
+        ex._control_barrier_cond = _SignalingCondition()
         ex.control_request_barrier = _ControlBarrierEvent(ex._control_barrier_cond)
         ex.control_action_done = threading.Event()
         ex.shutdown_event = threading.Event()
@@ -266,16 +272,9 @@ class TestControlActionShutdownDeadlock:
     def test_control_action_unblocks_when_event_loop_crashes_mid_drain(self):
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
 
-        ex = self._make_stub()
-        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
         entered_wait = threading.Event()
-        orig_wait = ex._wait_for_control_barrier
-
-        def _signaling_wait(timeout=None):
-            entered_wait.set()
-            return orig_wait(timeout=timeout)
-
-        ex._wait_for_control_barrier = _signaling_wait
+        ex = self._make_stub(wait_entered=entered_wait)
+        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
         outcome: list[BaseException | str] = []
 
         def caller() -> None:
@@ -302,7 +301,10 @@ class TestControlActionShutdownDeadlock:
         assert ex.executor_request_queue.get_admission_state() is RequestAdmissionState.FAILED
 
     def test_control_action_rejects_after_shutdown(self):
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
+
         ex = self._make_stub()
+        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
         ex.executor_request_queue.enqueue_shutdown_request()
         ex._executor_loop_cleanup()
 
@@ -310,6 +312,20 @@ class TestControlActionShutdownDeadlock:
             with ex.control_action(drain=True):
                 pass
         assert not ex._control_action_lock.locked()
+        assert ex.executor_request_queue.get_admission_state() is RequestAdmissionState.FAILED
+
+        # Checkpoint owner also fails its checkpoint transition on stopped loop.
+        ex_ckpt = self._make_stub()
+        failed_ckpt: list[bool] = []
+        ex_ckpt.executor_request_queue.fail_checkpoint = lambda: failed_ckpt.append(True)
+        ex_ckpt.executor_request_queue.enqueue_shutdown_request()
+        ex_ckpt._executor_loop_cleanup()
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            with ex_ckpt.control_action(drain=True, checkpoint_owner=ex_ckpt.checkpoint):
+                pass
+        assert failed_ckpt == [True]
+        assert not ex_ckpt._control_action_lock.locked()
 
     def test_control_action_fails_transition_when_enqueue_rejects_inactive_queue(self):
         from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
@@ -340,16 +356,9 @@ class TestControlActionShutdownDeadlock:
     def test_sleep_wakeup_listener_unblocks_when_event_loop_crashes(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import _SleepWakeupAction
 
-        ex = self._make_stub(rank=1)
-        acks: list[dict] = []
         entered_wait = threading.Event()
-        orig_wait = ex._wait_for_control_barrier
-
-        def _signaling_wait(timeout=None):
-            entered_wait.set()
-            return orig_wait(timeout=timeout)
-
-        ex._wait_for_control_barrier = _signaling_wait
+        ex = self._make_stub(rank=1, wait_entered=entered_wait)
+        acks: list[dict] = []
         messages = iter(
             [
                 {"action": _SleepWakeupAction.SLEEP, "tags": ("kv_cache",), "op_id": "op-1"},
