@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import sys
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
@@ -17,7 +18,18 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.modules.linear import (
+    FP8QDQLinearMethod,
+    LinearMethodBase,
+    NVFP4LinearMethod,
+    W4A8MXFP4FP8LinearMethod,
+    W4A8MXFP4MXFP8LinearMethod,
+    W4A8NVFP4FP8LinearMethod,
+    W8A16FP8LinearMethod,
+)
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import EncoderCUDAGraphRunner
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.engine.runners import encoder as encoder_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import (
     EncoderConfig,
@@ -48,12 +60,18 @@ def _encoder_config(
     graph_config: EncodeCudaGraphConfig | None,
     *,
     declares_feature_spec: bool,
+    model: torch.nn.Module | None = None,
     tp_size: int = 1,
     encoder_decoder: bool = False,
+    attention_backend: type[AttentionBackend] = TrtllmAttention,
+    max_batch_size: int = 8,
+    max_num_tokens: int = 8 * 1_500,
+    max_seq_len: int = 1_500,
 ) -> tuple[EncoderConfig, tuple[tuple[int, ...], torch.dtype, int]]:
     feature_spec = ((480_000,), torch.float32, 1_500)
 
     class _Model:
+        supports_multi_item_padding = True
         model_config = SimpleNamespace(
             pretrained_config=SimpleNamespace(),
         )
@@ -64,15 +82,15 @@ def _encoder_config(
                 return feature_spec
 
     kwargs = dict(
-        model=_Model(),
-        mapping=SimpleNamespace(tp_size=tp_size),
+        model=_Model() if model is None else model,
+        mapping=SimpleNamespace(tp_size=tp_size, world_size=tp_size),
         graph_config=graph_config,
-        max_batch_size=8,
-        max_num_tokens=8 * 1_500,
-        max_seq_len=1_500,
+        max_batch_size=max_batch_size,
+        max_num_tokens=max_num_tokens,
+        max_seq_len=max_seq_len,
         max_beam_width=1,
         without_logits=False,
-        attention_backend=TrtllmAttention,
+        attention_backend=attention_backend,
         enable_autotuner=False,
         is_encoder_decoder=encoder_decoder,
     )
@@ -180,17 +198,22 @@ def test_encoder_config_resolves_model_graph_contract(
         assert config.cuda_graph_enabled == (expected == "token")
 
 
-def test_encoder_decoder_token_graph_config_requires_token_and_sequence_buckets() -> None:
+@pytest.mark.parametrize("layouts", [None, [[4]]])
+def test_encoder_decoder_token_graph_config_requires_token_and_sequence_buckets(
+    layouts: list[list[int]] | None,
+) -> None:
     with pytest.raises(ValueError, match="num_tokens/max_num_token and seq_lens/max_seq_len"):
         _encoder_config(
-            EncodeCudaGraphConfig(batch_sizes=[1, 2]),
+            EncodeCudaGraphConfig(batch_sizes=[1, 2], multi_item_seq_lens=layouts),
             declares_feature_spec=False,
             encoder_decoder=True,
         )
 
     with pytest.raises(ValueError, match="seq_lens/max_seq_len unset"):
         _encoder_config(
-            EncodeCudaGraphConfig(batch_sizes=[1, 2], num_tokens=[1_500]),
+            EncodeCudaGraphConfig(
+                batch_sizes=[1, 2], num_tokens=[1_500], multi_item_seq_lens=layouts
+            ),
             declares_feature_spec=False,
             encoder_decoder=True,
         )
@@ -209,7 +232,57 @@ def test_encoder_only_incomplete_graph_config_warns_and_stays_eager() -> None:
     assert "stays eager" in warning.call_args.args[0]
 
 
+def test_multi_item_graph_config_without_flashinfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.attention.backends.flashinfer", None)
+    config, _ = _encoder_config(
+        EncodeCudaGraphConfig(multi_item_seq_lens=[[19, 20]]),
+        declares_feature_spec=False,
+    )
+
+    assert not config.cuda_graph_enabled
+    assert config.multi_item_seq_lens == ()
+
+
+def test_eager_multi_item_backend_keeps_ordinary_token_graphs() -> None:
+    with patch.object(TrtllmAttention, "support_multi_item_scoring", return_value=True):
+        config, _ = _encoder_config(
+            EncodeCudaGraphConfig(
+                batch_sizes=[1], num_tokens=[4], seq_lens=[4], multi_item_seq_lens=[[4]]
+            ),
+            declares_feature_spec=False,
+        )
+
+    assert config.multi_item_seq_lens == ()
+    assert config.cuda_graph_enabled
+    assert config.cuda_graph_num_tokens == [4]
+    assert config.cuda_graph_seq_lens == [4]
+
+
+@pytest.mark.parametrize(
+    ("layout", "valid"), [([4, 4, 4], False), ([21], False), ([20, 20], False), ([19, 20], True)]
+)
+def test_multi_item_graph_layout_limits(layout: list[int], valid: bool) -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
+
+    with nullcontext() if valid else pytest.raises(ValueError, match="multi_item_seq_lens exceed"):
+        config, _ = _encoder_config(
+            EncodeCudaGraphConfig(multi_item_seq_lens=[layout]),
+            declares_feature_spec=False,
+            attention_backend=FlashInferAttention,
+            max_batch_size=2,
+            max_seq_len=20,
+            max_num_tokens=39,
+        )
+        assert config.cuda_graph_enabled
+        assert config.multi_item_seq_lens == (tuple(layout),)
+
+
 def test_encoder_only_attention_metadata_uses_runner_cache_indirection() -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import (
+        FlashInferAttention,
+        FlashInferAttentionMetadata,
+    )
+
     cache_indirection = object()
     metadata = SimpleNamespace(
         block_ids_per_seq=object(),
@@ -218,26 +291,35 @@ def test_encoder_only_attention_metadata_uses_runner_cache_indirection() -> None
     runner = object.__new__(EncoderRunner)
     runner._model = SimpleNamespace(model_config=object())
     runner._config = SimpleNamespace(
-        max_batch_size=4,
-        max_num_tokens=16,
-        max_beam_width=2,
-        attention_backend=TrtllmAttention,
+        max_batch_size=128,
+        max_num_tokens=131_072,
+        max_seq_len=4096,
+        max_beam_width=1,
+        attention_backend=FlashInferAttention,
     )
     runner._attention_runtime_features = AttentionRuntimeFeatures()
     runner._mapping = object()
     runner._buffers = SimpleNamespace(cache_indirection=cache_indirection)
     runner._attn_metadata = None
     runner._encoder_config = SimpleNamespace(is_encoder_decoder=False)
+    runner._encoder_cuda_graph_runner = Mock(
+        enabled=True, config=SimpleNamespace(multi_item_seq_lens=((19, 20),))
+    )
+    runner._stage_encoder_tokens = Mock(return_value={})
 
     with patch.object(
         encoder_module,
         "build_attention_metadata",
-        return_value=metadata,
+        side_effect=[metadata, Mock(spec=FlashInferAttentionMetadata, workspace_buffer=None)],
     ) as build_metadata:
         actual = runner._setup_attention_metadata()
+        runner._capture_multi_item_cuda_graphs()
 
+    eager, graph = build_metadata.call_args_list
     assert actual is metadata
-    assert build_metadata.call_args.kwargs["cache_indirection"] is cache_indirection
+    assert eager.kwargs["cache_indirection"] is cache_indirection
+    assert (eager.kwargs["max_batch_size"], eager.kwargs["max_num_tokens"]) == (128, 131_072)
+    assert (graph.kwargs["max_batch_size"], graph.kwargs["max_num_tokens"]) == (2, 39)
     assert metadata.block_ids_per_seq is None
     assert metadata.kv_block_ids_per_seq is None
 
@@ -269,7 +351,7 @@ def test_encoder_decoder_attention_metadata_omits_decoder_cache_indirection() ->
     assert build_metadata.call_args.kwargs["cache_indirection"] is None
 
 
-def test_multi_item_batch_stays_eager_even_when_a_graph_is_available() -> None:
+def test_multi_item_batch_bypasses_regular_encoder_graph() -> None:
     """`maybe_get_cuda_graph` hands back a captured graph before it rejects multi-item
     scoring, and its rejection sits behind `_capture_allowed`, so the runner must refuse
     the batch itself or the replay would silently drop `multi_item_part_lens`."""
@@ -282,13 +364,13 @@ def test_multi_item_batch_stays_eager_even_when_a_graph_is_available() -> None:
     graph_runner = SimpleNamespace(
         pad_batch=pad_batch,
         # A captured hit: what a runtime batch matching a warmed key would get.
-        maybe_get_cuda_graph=Mock(return_value=(object(), (1, 2, 2))),
+        maybe_get_cuda_graph=Mock(return_value=(object(), (1, 4, 4))),
         is_encoder_decoder=False,
     )
     runner._encoder_cuda_graph_runner = graph_runner
     inputs = {
-        "input_ids": [11, 12],
-        "seq_lens": [2],
+        "input_ids": [11, 12, 13, 14],
+        "seq_lens": [4],
         "multi_item_part_lens": [[1, 1]],
     }
 
@@ -304,8 +386,10 @@ def test_multi_item_batch_stays_eager_even_when_a_graph_is_available() -> None:
         ([1, 2], [1, 1], [[1]], "provided for all requests or for none"),
         # A negative length passes the sum check and would reach attention metadata.
         ([1, 2], [3, -1], None, "must not be negative"),
-        # An empty entry passes the cardinality check and would IndexError later.
-        ([1, 2], [1, 1], [[1], []], "entries must not be empty"),
+        ([1, 2], [2], [[]], "at least two elements"),
+        ([1, 2], [2], [[1]], "at least two elements"),
+        ([1, 2, 3, 4], [4], [[1, -1, 1]], "lengths must not be negative"),
+        ([1, 2, 3, 4], [4], [[1, 0]], "inconsistent with prompt length"),
     ],
 )
 def test_packed_inputs_reject_inconsistent_request_boundaries(
@@ -338,6 +422,30 @@ def test_encoder_runner_rejects_model_inputs_owned_by_the_runner(reserved_name: 
         runner._prepare_inputs(PackedInputs([11, 12], [2], model_inputs={reserved_name: object()}))
 
 
+def test_forward_packed_uses_encoder_device_until_execution_finishes() -> None:
+    runner = _graph_enabled_runner()
+    runner._model.extra_attrs = {}
+    device = torch.device("cuda:0")
+    runner._buffers = SimpleNamespace(input_ids_cuda=SimpleNamespace(device=device))
+    steps = []
+
+    @contextmanager
+    def guard(selected: torch.device) -> Iterator[None]:
+        assert selected == device
+        steps.append("enter")
+        yield
+        steps.append("exit")
+
+    runner._prepare_inputs = Mock(side_effect=lambda batch: steps.append("prepare"))
+    staged = Mock()
+    staged.record.side_effect = lambda: steps.append("record")
+    runner._execute_prepared = Mock(side_effect=lambda *args, **kwargs: steps.append("execute"))
+    with patch("torch.cuda.device", guard):
+        runner.forward_packed(PackedInputs([11], [1]), inputs_staged=staged)
+
+    assert steps == ["enter", "prepare", "record", "execute", "exit"]
+
+
 def test_encoder_runner_forwards_model_inputs_to_eager_preparation() -> None:
     expected = EncoderPreparedInputs({}, sequence_lengths=[2])
     runner = object.__new__(EncoderRunner)
@@ -359,13 +467,52 @@ def test_encoder_runner_forwards_model_inputs_to_eager_preparation() -> None:
     )
 
 
+def test_encoder_stages_tokens_before_host_or_device_positions() -> None:
+    class DevicePositions(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    runner = object.__new__(EncoderRunner)
+    runner._buffers = SimpleNamespace(
+        input_ids_cuda=torch.empty(3, dtype=torch.int),
+        position_ids_cuda=torch.empty(3, dtype=torch.int),
+    )
+    copier = Mock(wraps=device_copy.DeviceCopier(device_copy.CopyPlan(), torch.device("cpu")))
+    with (
+        device_copy.active(copier),
+        patch.object(encoder_module, "prefer_pinned", return_value=False),
+    ):
+        first = runner._stage_encoder_tokens([11, 12], [2], None, position_ids=[0, 1])
+        assert first["input_ids"].tolist() == [11, 12]
+        assert first["position_ids"].tolist() == [[0, 1]]
+        positions = torch.tensor([2, 3]).as_subclass(DevicePositions)
+        second = runner._stage_encoder_tokens([13, 14], [2], None, position_ids=positions)
+        assert second["input_ids"].tolist() == [13, 14]
+        assert second["position_ids"].tolist() == [[2, 3]]
+
+    assert [call.args[0] for call in copier.copy.call_args_list] == [
+        CopySite.ENCODER_INPUT_IDS,
+        CopySite.ENCODER_POSITION_IDS,
+        CopySite.ENCODER_INPUT_IDS,
+        CopySite.ENCODER_POSITION_IDS_D2D,
+    ]
+
+
+class _PaddingSafeScorer(torch.nn.Module):
+    supports_multi_item_padding = True
+    model_config = SimpleNamespace(pretrained_config=SimpleNamespace())
+
+
 def _graph_enabled_runner(
     *, attention_backend: type[AttentionBackend] = TrtllmAttention
 ) -> EncoderRunner:
     """An EncoderRunner whose graph runner is enabled but has no declared extra inputs."""
     runner = object.__new__(EncoderRunner)
+    runner._model = _PaddingSafeScorer()
     runner._encoder_cuda_graph_runner = SimpleNamespace(
         enabled=True,
+        config=SimpleNamespace(multi_item_seq_lens=((4,),)),
         extra_input_specs=[],
         supports_metadata_type=EncoderCUDAGraphRunner.supports_metadata_type,
     )
@@ -385,15 +532,271 @@ def test_encoder_runner_rejects_undeclared_tensor_input_when_graph_is_usable() -
         )
 
 
-def test_multi_item_batch_skips_extra_input_validation() -> None:
-    """A multi-item batch always runs eagerly, so undeclared tensor inputs pass through."""
+@pytest.mark.parametrize(("parts", "padding"), [([2, 3], [3, 3, 3, 0]), ([3, 3], [3, 3, 3])])
+def test_multi_item_graph_pads_whole_items(parts: list[int], padding: list[int]) -> None:
     runner = _graph_enabled_runner()
-    token_type_ids = torch.tensor([0, 1])
+    metadata = Mock()
+    key = encoder_module.MultiItemEncoderKey((20,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    length = sum(parts) + len(parts)
+    tokens = list(range(length))
 
-    runner._prepare_inputs(
-        PackedInputs([11, 12], [2], [[1, 1]], model_inputs={"token_type_ids": token_type_ids})
+    runner._prepare_inputs(PackedInputs(tokens, [length], [parts], gather_context_logits=True))
+
+    metadata.update_multi_item_cuda_graph.assert_called_once_with([[*parts, *padding]])
+    (padded,) = metadata.update_multi_item_cuda_graph.call_args.args[0]
+    assert sum(padded) + len(padded) == 20
+    assert max(padded[1:]) == 3
+    runner._stage_encoder_tokens.assert_called_once_with(
+        tokens + [0] * (20 - length), (20,), [padded]
     )
 
+
+@pytest.mark.parametrize(
+    ("method", "has_scale", "force_dynamic", "width", "expect_eager"),
+    [
+        (FP8QDQLinearMethod(), True, True, 8, True),
+        (FP8QDQLinearMethod(), False, False, 8, True),
+        (FP8QDQLinearMethod(), True, False, 8, False),
+        (FP8QDQLinearMethod(), True, True, 4, False),
+        (W8A16FP8LinearMethod(), False, False, 8, False),
+        (NVFP4LinearMethod(), True, True, 8, True),
+        (NVFP4LinearMethod(), True, False, 8, False),
+        (W4A8NVFP4FP8LinearMethod(), False, False, 8, True),
+        (W4A8MXFP4FP8LinearMethod(), True, False, 8, True),
+        (W4A8MXFP4MXFP8LinearMethod(), False, False, 8, False),
+    ],
+)
+def test_multi_item_graph_padding_with_activation_scales(
+    method: LinearMethodBase, has_scale: bool, force_dynamic: bool, width: int, expect_eager: bool
+) -> None:
+    runner = _graph_enabled_runner()
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    layer.input_scale = torch.ones(1) if has_scale else None
+    layer.force_dynamic_quantization = force_dynamic
+    runner._model.add_module("proj", layer)
+    metadata = Mock()
+    key = encoder_module.MultiItemEncoderKey((width,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    tokens = [11, 12, 13, 14]
+
+    prepared = runner._prepare_inputs(
+        PackedInputs(tokens, [4], [[1, 1]], gather_context_logits=True)
+    )
+
+    if expect_eager:
+        metadata.update_multi_item_cuda_graph.assert_not_called()
+        runner._stage_encoder_tokens.assert_not_called()
+        runner._prepare_encoder_batch.assert_called_once_with(
+            tokens, [4], multi_item_part_lens=[[1, 1]], model_inputs={}, allow_cuda_graph=False
+        )
+    else:
+        assert prepared.multi_item_graph_key == key
+        runner._prepare_encoder_batch.assert_not_called()
+
+
+def test_compiled_multi_item_scorer_keeps_its_padding_opt_in() -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
+
+    runner = _graph_enabled_runner(attention_backend=FlashInferAttention)
+    runner._model = torch.compile(_PaddingSafeScorer(), backend="eager")
+    config, _ = _encoder_config(
+        EncodeCudaGraphConfig(multi_item_seq_lens=[[8]], enable_padding=True),
+        declares_feature_spec=False,
+        model=runner._model,
+        attention_backend=FlashInferAttention,
+    )
+    assert config.cuda_graph_enabled and config.multi_item_seq_lens == ((8,),)
+    key = encoder_module.MultiItemEncoderKey(config.multi_item_seq_lens[0])
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(Mock(), key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+
+    prepared = runner._prepare_inputs(
+        PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=True)
+    )
+
+    assert prepared.multi_item_graph_key == key
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_multi_item_capture_requires_the_concrete_scorer_to_opt_in(wrapped: bool) -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
+
+    class CustomScorer(_PaddingSafeScorer):
+        pass
+
+    if wrapped:
+        model = torch.nn.Module()
+        model._orig_mod = _PaddingSafeScorer()
+        model.model_config = _PaddingSafeScorer.model_config
+    else:
+        model = CustomScorer()
+
+    with patch.object(encoder_module.logger, "warning") as warning:
+        config, _ = _encoder_config(
+            EncodeCudaGraphConfig(multi_item_seq_lens=[[8]]),
+            declares_feature_spec=False,
+            model=model,
+            attention_backend=FlashInferAttention,
+        )
+    assert not config.cuda_graph_enabled
+    assert config.multi_item_seq_lens == ()
+    warning.assert_called_once()
+    assert "supports_multi_item_padding" in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("gather_context_logits", [False, True])
+def test_multi_item_graph_validates_declared_inputs_before_eager_fallback(
+    gather_context_logits: bool,
+) -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="score_bias", shape=("batch_size",), dtype="float32")
+    ]
+    graph.multi_item_graph_metadata = Mock(return_value=(None, None))
+    batch = PackedInputs(
+        list(range(39)), [19, 20], [[3, 5, 8], [6, 12]], gather_context_logits=gather_context_logits
+    )
+
+    with pytest.raises(ValueError, match="missing model_kwargs.*score_bias"):
+        runner._prepare_inputs(batch)
+    batch.model_inputs.update(some_flag=True, score_bias=torch.ones(2, dtype=torch.int32))
+    with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
+        runner._prepare_inputs(batch)
+    graph.multi_item_graph_metadata.assert_not_called()
+    batch.model_inputs["score_bias"] = torch.ones(2)
+    runner._prepare_inputs(batch)
+    assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"] is batch.model_inputs
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+
+
+@pytest.mark.parametrize("parts", [None, [[1, 1]]])
+def test_encoder_graph_declines_sparse_inputs_after_validating_all_fields(
+    parts: list[list[int]] | None,
+) -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name=name, shape=("num_tokens",), dtype="float32")
+        for name in ("bias", "scale")
+    ]
+    key = encoder_module.MultiItemEncoderKey((4,))
+    graph.multi_item_graph_metadata = Mock(return_value=(Mock(), key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    inputs = {"bias": torch.ones(4).to_sparse(), "scale": torch.ones(3)}
+    batch = PackedInputs(
+        [11, 12, 13, 14], [4], parts, model_inputs=inputs, gather_context_logits=True
+    )
+
+    with pytest.raises(ValueError, match="scale.*length"):
+        runner._prepare_inputs(batch)
+    inputs["scale"] = torch.ones(4)
+    runner._prepare_inputs(batch)
+    runner._prepare_encoder_batch.assert_called_once()
+    assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"]["bias"] is inputs["bias"]
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+    graph.multi_item_graph_metadata.assert_not_called()
+
+    inputs["bias"] = torch.arange(8, dtype=torch.float32)[::2]
+    prepared = runner._prepare_inputs(batch)
+    if parts is None:
+        assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is True
+    else:
+        assert prepared.multi_item_graph_key == key
+
+
+@pytest.mark.parametrize("gather_context_logits", [False, True])
+def test_nested_multi_item_inputs_validate_rows_and_remaining_fields_before_eager(
+    gather_context_logits: bool,
+) -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="bias", shape=("batch_size", 2), dtype="float32"),
+        EncodeExtraInputSpec(name="scale", shape=("batch_size",), dtype="float32"),
+    ]
+    graph.multi_item_graph_metadata = Mock()
+    inputs = {"bias": torch.nested.nested_tensor([torch.ones(2)]), "scale": torch.ones(2)}
+    batch = PackedInputs(
+        [11, 12, 13, 14],
+        [4],
+        [[1, 1]],
+        model_inputs=inputs,
+        gather_context_logits=gather_context_logits,
+    )
+    with pytest.raises(ValueError, match="scale.*length"):
+        runner._prepare_inputs(batch)
+
+    inputs["scale"] = torch.ones(1)
+    with patch.object(runner, "_prepare_encoder_batch") as prepare:
+        runner._prepare_inputs(batch)
+    graph.multi_item_graph_metadata.assert_not_called()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["model_inputs"]["bias"] is inputs["bias"]
+    assert prepare.call_args.kwargs["allow_cuda_graph"] is False
+
+    inputs["bias"] = torch.nested.nested_tensor([torch.ones(3)])
+    with pytest.raises(ValueError, match="bias.*shape mismatch"):
+        runner._prepare_inputs(batch)
+
+
+def test_disabled_multi_item_graph_skips_declared_inputs() -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.enabled = False
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="score_bias", shape=("batch_size",), dtype="float32")
+    ]
+    graph.multi_item_graph_metadata = Mock()
+    batch = PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=True)
+
+    with patch.object(runner, "_prepare_encoder_batch") as prepare:
+        runner._prepare_inputs(batch)
+
+    graph.multi_item_graph_metadata.assert_not_called()
+    prepare.assert_called_once_with(
+        batch.input_ids, [4], multi_item_part_lens=[[1, 1]], model_inputs={}, allow_cuda_graph=False
+    )
+
+
+def test_multi_item_batch_runs_eagerly_without_context_logits() -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.multi_item_graph_metadata = Mock(
+        return_value=(Mock(), encoder_module.MultiItemEncoderKey((4,)))
+    )
+    runner._stage_encoder_tokens = Mock(return_value={})
+    batch = PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=False)
+
+    runner._prepare_inputs(batch)
+
+    graph.multi_item_graph_metadata.assert_not_called()
+    runner._prepare_encoder_batch.assert_called_once()
+    assert runner._prepare_encoder_batch.call_args.kwargs["multi_item_part_lens"] == [[1, 1]]
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+
+
+@pytest.mark.parametrize("key", [None, encoder_module.MultiItemEncoderKey((4,))])
+def test_multi_item_batch_runs_eagerly_with_undeclared_tensor(
+    key: encoder_module.MultiItemEncoderKey | None,
+) -> None:
+    runner = _graph_enabled_runner()
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(
+        return_value=(Mock() if key is not None else None, key)
+    )
+    model_inputs = {"token_type_ids": torch.tensor([0, 1, 0, 1])}
+
+    runner._prepare_inputs(
+        PackedInputs(
+            [11, 12, 13, 14], [4], [[1, 1]], model_inputs=model_inputs, gather_context_logits=True
+        )
+    )
+
+    assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"] is model_inputs
     assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
 
 
@@ -520,6 +923,8 @@ def _warmup_runner(*, world_size: int) -> EncoderRunner:
     runner._buffers = SimpleNamespace(input_ids_cuda=torch.empty(0, dtype=torch.int32))
     runner._encoder_cuda_graph_runner = SimpleNamespace(
         enabled=True,
+        config=SimpleNamespace(multi_item_seq_lens=()),
+        release_unused_extra_inputs=Mock(),
         build_capture_sequence_lengths=Mock(return_value=[1]),
         extra_input_specs=[],
     )
@@ -574,6 +979,9 @@ def test_encoder_warmup_runs_nested_output_models_eagerly(nested: bool) -> None:
         runner.warmup()
 
     assert runner._encoder_cuda_graph_runner.enabled is not nested
+    release = runner._encoder_cuda_graph_runner.release_unused_extra_inputs
+    assert isinstance(release, Mock)
+    release.assert_called_once_with()
     assert warning.called is nested
 
 
@@ -701,6 +1109,23 @@ def test_scheduled_requests_reject_multimodal_inputs() -> None:
         object.__new__(EncoderRunner)._pack_scheduled(_scheduled_inputs([request]))
 
 
+def test_multi_item_replay_trims_each_slot_including_the_last() -> None:
+    runner = object.__new__(EncoderRunner)
+    runner._encoder_cuda_graph_runner = SimpleNamespace(get_graph_pool=Mock(return_value=None))
+    logits = torch.arange(13).view(-1, 1)
+    runner._execute_encoder_cuda_graph = Mock(return_value={"logits": logits})
+    prepared = EncoderPreparedInputs(
+        {},
+        sequence_lengths=[4, 5],
+        multi_item_graph_key=encoder_module.MultiItemEncoderKey((6, 7)),
+    )
+
+    output = runner._execute_prepared(prepared, gather_context_logits=True)
+
+    logits.fill_(-1)
+    assert output["logits"].flatten().tolist() == [0, 1, 2, 3, 6, 7, 8, 9, 10]
+
+
 def test_encoder_graph_rejects_nested_outputs() -> None:
     runner = object.__new__(EncoderRunner)
     runner._encoder_cuda_graph_runner = SimpleNamespace(get_graph_pool=Mock(return_value=None))
@@ -726,6 +1151,14 @@ def test_scheduled_encoder_args_reject_extra_model_inputs() -> None:
     )
 
     with pytest.raises(ValueError, match="can only be supplied through LLM.encode"):
+        resolve_scheduled_encoder_args(llm_args)
+
+
+def test_scheduled_encoder_args_reject_multi_item_graphs() -> None:
+    llm_args = TorchLlmArgs(
+        model="dummy", cuda_graph_config=EncodeCudaGraphConfig(multi_item_seq_lens=[[4]])
+    )
+    with pytest.raises(ValueError, match=r"Multi-item encoder CUDA graphs require LLM\.encode\(\)"):
         resolve_scheduled_encoder_args(llm_args)
 
 

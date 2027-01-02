@@ -286,8 +286,17 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
-def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+def _encoder_graph_options() -> dict:
+    """With encode_only, even a null layout selects the encoder graph validator."""
+    graph = {
+        "if": {"type": "object", "required": ["multi_item_seq_lens"]},
+        "then": {"$ref": "#/$defs/EncodeCudaGraphConfig"},
+    }
+    return {"properties": {"cuda_graph_config": graph}}
+
+
+def _launch_rules(*, encoder_options: dict | None = None) -> list[dict]:
+    """Top-level rules for DWDP, encoder parallelism, graph mode and deferred release.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
@@ -374,6 +383,10 @@ def _launch_rules() -> list[dict]:
             },
         },
         {
+            "if": _is_set_to("encode_only", {"const": True}),
+            "then": encoder_options or _encoder_graph_options(),
+        },
+        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {
@@ -397,6 +410,11 @@ def _cross_field_rules(definitions: dict) -> None:
 
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
+
+    # An inferred decoder ignores null layouts. Explicit decode mode stays strict.
+    decoder = definitions["DecodeCudaGraphConfig"]
+    decoder["properties"]["multi_item_seq_lens"] = {"type": "null"}
+    decoder["not"] = {"required": ["mode", "multi_item_seq_lens"]}
 
     # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
@@ -1080,12 +1098,17 @@ def generate_disagg_schema() -> dict:
         _schema_for(RouterConfig, schema)["properties"]["type"]
     )
     worker["additionalProperties"] = False
-    worker["allOf"] = [*_launch_rules(), {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"}]
+    encoder_options = {"$ref": "#/$defs/DisaggEncoderOptions"}
+    worker["allOf"] = [
+        *_launch_rules(encoder_options=encoder_options),
+        {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"},
+    ]
     schema["$defs"]["DisaggServerBlock"] = worker
 
     orchestrator = _schema_for(extract_disagg_cfg, schema)["properties"]
     # Update these refinements when extract_disagg_cfg() changes its untyped mapping inputs.
-    for name in ("context_servers", "generation_servers"):
+    roles = ("context_servers", "generation_servers")
+    for name in roles:
         orchestrator[name] = _nullable({"$ref": "#/$defs/DisaggServerBlock"})
     # PooledLoadBalancingRouter refuses the context role.
     orchestrator["context_servers"]["anyOf"][0] = {
@@ -1111,6 +1134,31 @@ def generate_disagg_schema() -> dict:
         "maximum": (1 << DISAGG_NODE_ID_BITS) - 1,
     }
     properties.update(orchestrator)
+    # extract_disagg_cfg checks duplicate flags before extract_ctx_gen_cfgs omits disabled roles.
+    # Only a role that creates workers can select the graph mode. The default is one instance.
+    active_instances = {"not": {"const": 0}}
+    schema["$defs"]["DisaggEncoderOptions"] = {
+        "properties": {"encode_only": {"const": True}},
+        "if": {"properties": {"num_instances": active_instances}},
+        "then": _encoder_graph_options(),
+    }
+    for flag in (True, False):
+        options = encoder_options if flag else {"properties": {"encode_only": {"const": False}}}
+        schema["allOf"].append(
+            {
+                "if": _is_set_to("encode_only", {"const": flag}),
+                "then": {"properties": {role: options for role in roles}},
+            }
+        )
+    # A role can also inherit the graph. Its flag must not affect its sibling's local graph.
+    role_encoder = _required_property("encode_only", {"const": True})
+    role_encoder["properties"]["num_instances"] = active_instances
+    schema["allOf"].append(
+        {
+            "if": {"anyOf": [_is_set_to(role, role_encoder) for role in roles]},
+            "then": _encoder_graph_options(),
+        }
+    )
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
     schema.setdefault("allOf", []).append(
         {

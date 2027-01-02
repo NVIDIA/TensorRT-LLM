@@ -286,6 +286,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}, True),
         (
             generator.SERVE_SCHEMA,
+            {"cuda_graph_config": {"mode": "encode", "multi_item_seq_lens": [[]]}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {
                 "kv_cache_config": {
                     "dtype": "mixed_nvfp4_fp8",
@@ -3048,8 +3053,188 @@ def test_input_schemas_come_from_runtime_validators(schemas: dict[str, dict]) ->
         "OTHER": "True",
     }
     assert isinstance(TorchLlmArgs.init_multimodal_config(None), MultimodalConfig)
-    assert TorchLlmArgs.infer_cuda_graph_config_mode({}) == {"mode": "decode"}
-    assert TorchLlmArgs.infer_cuda_graph_config_mode({"num_tokens": [8]})["mode"] == "encode"
+
+
+@pytest.mark.parametrize(
+    ("graph", "mode"),
+    [
+        ({}, "decode"),
+        ({"num_tokens": [8]}, "encode"),
+        ({"batch_sizes": [1, 2]}, "decode"),
+        ({"batch_sizes": [1, 2], "multi_item_seq_lens": None}, "decode"),
+        ({"sampling_variants": ["greedy"], "multi_item_seq_lens": None}, "decode"),
+        ({"mode": "encode", "multi_item_seq_lens": None}, "encode"),
+        (
+            {
+                "extra_model_inputs": [
+                    {"name": "bias", "shape": ["batch_size"], "dtype": "float32"}
+                ],
+                "multi_item_seq_lens": None,
+            },
+            "encode",
+        ),
+    ],
+)
+def test_inferred_cuda_graph_mode(
+    schemas: dict[str, dict], tmp_path: Path, graph: dict, mode: str
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import DecodeCudaGraphConfig, TorchLlmArgs
+
+    values = {"cuda_graph_config": copy.deepcopy(graph)}
+    if "sampling_variants" in graph:
+        values["speculative_config"] = {"decoding_type": "AUTO", "max_draft_len": 3}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        Draft202012Validator(schemas[filename]).validate(values)
+    config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values).cuda_graph_config
+    assert config is not None
+    assert config.mode == mode
+    assert values["cuda_graph_config"] == graph
+    if "batch_sizes" in graph:
+        assert config.batch_sizes == graph["batch_sizes"]
+    if "sampling_variants" in graph:
+        assert isinstance(config, DecodeCudaGraphConfig)
+        assert config.sampling_variants == graph["sampling_variants"]
+
+
+@pytest.mark.parametrize(
+    ("encode_only", "graph"),
+    [
+        (False, {"mode": "decode", "multi_item_seq_lens": None}),
+        (True, {"sampling_variants": None, "multi_item_seq_lens": None}),
+    ],
+)
+def test_null_layouts_preserve_strict_graph_modes(
+    schemas: dict[str, dict], tmp_path: Path, encode_only: bool, graph: dict
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    values = {"encode_only": encode_only, "cuda_graph_config": graph}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        assert not Draft202012Validator(schemas[filename]).is_valid(values), filename
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values)
+
+
+@pytest.mark.parametrize(
+    ("section", "role"), [("context_servers", "ctx"), ("generation_servers", "gen")]
+)
+@pytest.mark.parametrize("encode_only", [True, False])
+@pytest.mark.parametrize("graph_at_root", [True, False])
+def test_disagg_inherited_graph_mode(
+    schemas: dict[str, dict],
+    tmp_path: Path,
+    section: str,
+    role: str,
+    encode_only: bool,
+    graph_at_root: bool,
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    graph = {"multi_item_seq_lens": None, "sampling_variants": None}
+    if graph_at_root:
+        values = {"cuda_graph_config": graph, section: {"encode_only": encode_only}}
+    else:
+        values = {"encode_only": encode_only, section: {"cuda_graph_config": graph}}
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert validator.is_valid(values) is not encode_only
+
+    workers = extract_disagg_cfg(**copy.deepcopy(values)).server_configs
+    args = next(worker.other_args for worker in workers if worker.type == role)
+    if encode_only:
+        with pytest.raises(ValidationError, match="sampling_variants"):
+            TorchLlmArgs(model=tmp_path, gpus_per_node=1, **args)
+    else:
+        config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **args).cuda_graph_config
+        assert config is not None and config.mode == "decode"
+
+
+@pytest.mark.parametrize(
+    ("section", "remaining"), [("context_servers", "gen"), ("generation_servers", "ctx")]
+)
+def test_disagg_disabled_encoder_role(
+    schemas: dict[str, dict], tmp_path: Path, section: str, remaining: str
+) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    graph = {"multi_item_seq_lens": None, "sampling_variants": None}
+    values = {"cuda_graph_config": graph, section: {"num_instances": 0, "encode_only": True}}
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    validator.validate(values)
+    (worker,) = extract_disagg_cfg(**copy.deepcopy(values)).server_configs
+    assert worker.type == remaining
+    args = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **worker.other_args)
+    assert args.cuda_graph_config is not None and args.cuda_graph_config.mode == "decode"
+    assert not validator.is_valid({**values, section: {"num_instances": 1, "encode_only": True}})
+
+
+@pytest.mark.parametrize("root", [True, False])
+@pytest.mark.parametrize("instances", [0, 1])
+def test_disagg_conflicting_encode_only(
+    schemas: dict[str, dict], root: bool, instances: int
+) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    values = {
+        "encode_only": root,
+        "context_servers": {"num_instances": instances, "encode_only": not root},
+    }
+    assert not Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(values)
+    with pytest.raises(ValueError, match="Parameter encode_only"):
+        extract_disagg_cfg(**values)
+
+
+def test_disagg_encoder_graph_scope(schemas: dict[str, dict]) -> None:
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    graph = {"multi_item_seq_lens": None, "sampling_variants": None}
+    validator.validate({"cuda_graph_config": graph, "context_servers": None})
+    disabled = {"num_instances": 0, "cuda_graph_config": graph}
+    validator.validate({"encode_only": True, "context_servers": disabled})
+    validator.validate({"context_servers": {**disabled, "encode_only": True}})
+    validator.validate(
+        {
+            "context_servers": {"encode_only": True},
+            "generation_servers": {"cuda_graph_config": graph},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("layouts", "valid"),
+    [
+        ([[65535, 4]], True),
+        (None, True),
+        ([], False),
+        ([[]], False),
+        ([[3]], False),
+        ([[65536]], False),
+    ],
+)
+def test_multi_item_cuda_graph_schema_matches_runtime(
+    schemas: dict[str, dict], tmp_path: Path, layouts: list[list[int]] | None, valid: bool
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EncodeCudaGraphConfig, TorchLlmArgs
+
+    values = {
+        "encode_only": True,
+        "cuda_graph_config": {"multi_item_seq_lens": copy.deepcopy(layouts)},
+    }
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        assert Draft202012Validator(schemas[filename]).is_valid(values) == valid, filename
+    if not valid:
+        with pytest.raises(ValidationError, match="multi_item_seq_lens"):
+            TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values)
+        return
+    config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values).cuda_graph_config
+    assert isinstance(config, EncodeCudaGraphConfig)
+    assert config.multi_item_seq_lens == layouts
 
 
 def test_yaml_aliases_are_shared(monkeypatch: pytest.MonkeyPatch) -> None:

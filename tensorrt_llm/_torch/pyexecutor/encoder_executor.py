@@ -110,7 +110,11 @@ class EncoderExecutor:
             )
 
     def batch_forward(
-        self, inputs: dict[str, Any], *, gather_context_logits: bool = False
+        self,
+        inputs: dict[str, Any],
+        *,
+        gather_context_logits: bool = False,
+        prefer_host_logits: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Execute a pre-formed batch in one forward pass.
 
@@ -120,6 +124,8 @@ class EncoderExecutor:
                 (token_type_ids, inputs_embeds, etc.) are passed through.
             gather_context_logits: Return the logits of every token instead
                 of one row per sequence.
+            prefer_host_logits: Let an exact multi-item replay copy logits
+                directly to the host. Other paths keep their usual output device.
 
         Returns:
             Dict with 'logits' tensor and any other model outputs.
@@ -134,6 +140,9 @@ class EncoderExecutor:
             multi_item_part_lens=model_inputs.pop("multi_item_part_lens", None),
             model_inputs=model_inputs,
             gather_context_logits=gather_context_logits,
+            host_logits_inference_mode=(
+                torch.is_inference_mode_enabled() if prefer_host_logits else None
+            ),
         )
         return self._runner.forward_packed(packed_inputs)
 
