@@ -912,6 +912,16 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_device_memory(60000)
     @pytest.mark.prefetch_model_dir(FP8_MODEL_PATH)
     def test_fp8_block_scales_agg_helix_tp2cp2(self) -> None:
+        self._run_helix_tp2cp2(GSM8K.NUM_SAMPLES)
+
+    @skip_pre_blackwell
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(60000)
+    @pytest.mark.prefetch_model_dir(FP8_MODEL_PATH)
+    def test_fp8_block_scales_agg_helix_tp2cp2_smoke(self) -> None:
+        self._run_helix_tp2cp2(num_samples=128)
+
+    def _run_helix_tp2cp2(self, num_samples: int) -> None:
         """GSM8K on aggregated Helix (TP2 x CP2) with FP8 KV and chunked prefill.
 
         Aggregated because no cache transceiver is configured: one executor
@@ -947,7 +957,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs={"num_samples": num_samples})
 
     @pytest.mark.skip_less_device(4)
     @skip_pre_hopper
