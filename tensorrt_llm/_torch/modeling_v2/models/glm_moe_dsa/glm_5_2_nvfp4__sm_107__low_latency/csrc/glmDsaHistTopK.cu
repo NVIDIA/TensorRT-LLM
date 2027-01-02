@@ -325,15 +325,16 @@ __device__ __forceinline__ void barArriveExpect(uint32_t bar, uint32_t bytes)
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
 }
 
-// Spins on the phase with test_wait (try_wait may suspend the thread for longer than the phase takes to complete).
+// Spins on the phase with relaxed cluster-scope test_wait, then acquires peer shared::cluster writes once.
 __device__ __forceinline__ void barWait(uint32_t bar, uint32_t parity)
 {
     asm volatile(
         "{\n"
         ".reg .pred done;\n"
         "BAR_WAIT:\n"
-        "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+        "mbarrier.test_wait.parity.relaxed.cluster.shared::cta.b64 done, [%0], %1;\n"
         "@!done bra BAR_WAIT;\n"
+        "fence.acquire.sync_restrict::shared::cluster.cluster;\n"
         "}\n" ::"r"(bar),
         "r"(parity)
         : "memory");
