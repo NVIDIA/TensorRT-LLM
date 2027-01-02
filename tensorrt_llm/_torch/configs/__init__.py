@@ -28,6 +28,7 @@ from tensorrt_llm._torch.configs.deepseek_v41 import (
     DeepseekV41VisionConfig,
 )
 from tensorrt_llm._torch.configs.deepseekv4 import DeepseekV4Config
+from tensorrt_llm._torch.configs.eka_v1 import EkaV1Config
 from tensorrt_llm._torch.configs.ergo import ErgoConfig
 from tensorrt_llm._torch.configs.gemma4 import (
     Gemma4AssistantConfig,
@@ -101,6 +102,7 @@ def _register_custom_configs_with_transformers() -> None:
         "deepseek_v32": DeepseekV3Config,
         "kimi_k2": DeepseekV3Config,
         "deepseek_v4": DeepseekV4Config,
+        EkaV1Config.model_type: EkaV1Config,
         # DeepSeek-V4.1 composite multimodal config ("deepseek_v41") plus its two
         # sub-configs. V4.1 is NOT config-compatible with V4 (the compress_ratios
         # encoding changed kind, the FP8 block moved to 32x32, the router grew a
@@ -193,6 +195,7 @@ __all__ = [
     "DeepseekV41TextConfig",
     "DeepseekV41VisionConfig",
     "DeepseekV4Config",
+    "EkaV1Config",
     "ErgoConfig",
     "Glm5NextConfig",
     "Glm5NextTextConfig",

@@ -119,6 +119,7 @@ l0_cpu:
   - unittest/_torch/peft
   - unittest/_torch/memory
   - unittest/_torch/modeling
+  - unittest/_torch/modeling_v2/models/eka_v1
   - unittest/_torch/modeling_v2/test_modeling_v2_native_loader.py
   - unittest/_torch/modeling_v2/test_modeling_v2_package_location.py
   - unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py

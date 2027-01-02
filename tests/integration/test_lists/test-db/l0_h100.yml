@@ -265,6 +265,10 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[False]
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[True]
   # ------------- PyTorch tests ---------------
+  - accuracy/modeling_v2/eka_v1/bf16__sm_90__tp1/test_accuracy.py::test_prefill_and_cached_logits TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/eka_v1/bf16__sm_90__tp1/test_mamba.py::test_bf16_decode_prompt_layout
+  - unittest/_torch/modeling_v2/models/eka_v1/bf16__sm_90__tp1/test_mla.py::test_bf16_expanded_attention
+  - unittest/_torch/modeling_v2/models/eka_v1/bf16__sm_90__tp1/test_mla.py::test_bf16_yarn_ramp
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py::test_triton_mxfp4_matches_kernel_layouts[hopper-w8-cuda]
   # Qwen3.5-35B-A3B MoE watermarking (68 GB checkpoint); the 4B dense variant runs pre-merge.
   - unittest/_torch/sampler/test_watermark_qwen35.py::test_qwen35_watermark_detected_and_not_degraded[moe]
