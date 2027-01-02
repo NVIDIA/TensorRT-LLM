@@ -134,6 +134,7 @@ UV_HTTP_RETRIES=10 UV_HTTP_TIMEOUT="${PIP_DEFAULT_TIMEOUT:-100}" \
     uv pip install "${uv_dep_args[@]}" \
     -r TensorRT-LLM/src/requirements-dev.txt \
     -r TensorRT-LLM/src/requirements-grpc-smg.txt \
+    -r TensorRT-LLM/src/jenkins/requirements-index.txt \
     opencv-python-headless \
     "ray[default]==2.55.1"
 echo "[fat_build] Installing trtllm wheel..."
