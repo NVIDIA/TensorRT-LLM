@@ -892,6 +892,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "kv_cache_config.enable_async_prefix_onboarding"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "kv_cache_config.enable_block_reuse"
     },
     {
