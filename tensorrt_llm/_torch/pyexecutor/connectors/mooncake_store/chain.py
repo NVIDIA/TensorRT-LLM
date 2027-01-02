@@ -32,7 +32,9 @@ Only prompt blocks are mapped, since the manager commits no decode page to the
 host tier, and multimodal requests are not mapped.
 
 Exclusive pool (`mooncake_store.exclusive_pool`): a block lives in one tier. A pool
-hit that landed in GPU pages has its pool copy removed after a delay, every
+hit that a synchronous load landed in GPU pages has its pool copy removed after a
+delay (an asynchronous load keeps it, since its request commits only after its
+forward pass), every
 host-tier eviction is put without an existence check, and queueing a put
 cancels the key's pending removal. A removal is also skipped once the manager
 has counted, since the load, a host-tier drop that left no record (a full ring
@@ -57,6 +59,7 @@ from tensorrt_llm.logger import logger
 
 from ..kv_cache_connector import KvCacheConnectorShutdownIncomplete
 from ..kv_cache_layout import KvCacheLayout
+from .config import DEFAULT_EXCLUSIVE_DELETE_DELAY_S
 
 __all__ = ["HostChain"]
 
@@ -72,7 +75,8 @@ def _cold_segments(
     The default cold-page codec lays every pool of the group's hot pool group
     back to back at the offset of the pools before it. A region of the layout
     is a byte range of one of those pools' slots, so it lands at that pool's
-    offset plus its own offset within the slot.
+    offset plus its own offset within the slot. Ranges that touch are joined;
+    see `_coalesce_ranges`.
     """
     pools_by_group: Dict[int, List[Tuple[int, int]]] = {}
     for pool_group in manager.impl.pool_group_descs:
@@ -112,8 +116,23 @@ def _cold_segments(
                 f"chain: layer group {group.layer_group_id} maps "
                 f"{sum(size for _, size in ranges)} B of a {group.bytes_per_page} B page"
             )
-        segments[group.layer_group_id] = (ranges, cold)
+        segments[group.layer_group_id] = (_coalesce_ranges(ranges), cold)
     return segments
+
+
+def _coalesce_ranges(ranges: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """`ranges` with each range that starts where the one before it ends joined to that one.
+
+    A put stores its ranges back to back as one object, so joining them stores the same bytes from fewer
+    buffers. Only neighbours in order are joined, which keeps the bytes in the order a load reads them back.
+    """
+    merged: List[Tuple[int, int]] = []
+    for offset, size in ranges:
+        if merged and merged[-1][0] + merged[-1][1] == offset:
+            merged[-1] = (merged[-1][0], merged[-1][1] + size)
+        else:
+            merged.append((offset, size))
+    return merged
 
 
 class HostChain:
@@ -129,9 +148,7 @@ class HostChain:
     _MAX_KEYS = 4_000_000
     #: Seconds between counter logs.
     _STATS_INTERVAL_S = 60.0
-    #: Exclusive pool: a loaded block's pool copy is removed this long after the load, past the master's default
-    #: 10 s read lease, which refuses an earlier removal, and a failed removal is retried.
-    _DELETE_DELAY_S = 12.0
+    #: Exclusive pool: a removal the master refused, as it refuses one inside its read lease, is retried.
     _DELETE_RETRY_S = 1.5
     _DELETE_TRIES = 4
     #: Mooncake's code for a removal refused because a read lease still covers the key.
@@ -144,6 +161,8 @@ class HostChain:
         layout: KvCacheLayout,
         *,
         exclusive: bool = False,
+        delete_delay_s: float = DEFAULT_EXCLUSIVE_DELETE_DELAY_S,
+        put_config: Any = None,
     ) -> None:
         """Set up and register the ring, and start the poll and put threads.
 
@@ -152,6 +171,10 @@ class HostChain:
             manager: The KV cache manager whose host tier the chain puts behind.
             layout: The KV cache layout the worker registered.
             exclusive: Remove a loaded block's pool copy; see the module docstring.
+            delete_delay_s: Seconds from a load to the first try at removing its pool copy
+                (`mooncake_store.exclusive_delete_delay_s`).
+            put_config: The `mooncake.store.ReplicateConfig` every put passes, the one the
+                worker's own puts share (`soft_pin_ttl_ms`), or None for the store's defaults.
         """
         self._worker = worker
         self._manager = manager
@@ -164,6 +187,7 @@ class HostChain:
         self._stop_sent = False
         self._ring = None
         self._batch_size = int(worker._config.transfer_batch_size)
+        self._put_options = () if put_config is None else (put_config,)
 
         # Radix key -> connector block hash, oldest first; owned by the executor thread.
         self._keys: "OrderedDict[bytes, bytes]" = OrderedDict()
@@ -194,7 +218,10 @@ class HostChain:
         self._threads: List[threading.Thread] = []
         self._poller: Optional[threading.Thread] = None
         self._exclusive = exclusive
-        self._delete_delay_s = self._DELETE_DELAY_S
+        #: The rank's CUDA device, which the put threads select: a new thread
+        #: starts on device 0, where an NVLink copy would otherwise run.
+        self._device_index = getattr(worker, "_device_index", None)
+        self._delete_delay_s = delete_delay_s
         self._delete_retry_s = self._DELETE_RETRY_S
         self._delete_max_tries = self._DELETE_TRIES
         # Heap of (due, loaded_at, key, tries), earliest due first.
@@ -478,6 +505,10 @@ class HostChain:
                 items.append(item)
             deferred: List[tuple] = []
             try:
+                if self._device_index is not None:
+                    import torch
+
+                    torch.cuda.set_device(self._device_index)
                 if self._exclusive:
                     # Every eviction is put; a key still present comes back as an error code and costs no space.
                     present = [0] * len(items)
@@ -504,6 +535,7 @@ class HostChain:
                             [items[i][0] for i in pending],
                             [items[i][1] for i in pending],
                             [items[i][2] for i in pending],
+                            *self._put_options,
                         )
                     )
                     bad = [r for r in results if not isinstance(r, int) or r < 0]

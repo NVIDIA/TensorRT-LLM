@@ -24,7 +24,7 @@ official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
 from collections.abc import Collection, Sequence
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import numpy as np
 import torch
@@ -33,19 +33,23 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._utils import current_cuda_stream
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
 from ...distributed.communicator import Distributed
-from ...memory_buffer_utils import Buffers, get_memory_buffers
 from ...model_config import _get_kv_cache_layer_specs
 from ...modules.top_k import TopK, TopKImplementation
 from ...pyexecutor.config_utils import get_layer_attention_window
 from ...speculative.interface import SpeculativeDecodingMode
-from ..buffers import use_buffers
+from ..buffers import KVCCBuffers, use_buffers
 from ..token_eviction.compaction import DenseKVCompaction, KVLayout, build_dense_kv_layout
 from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
-from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
+from .triattention_cute_score_fused import (
+    PADDED_HEAD_COLUMNS,
+    build_score_pipeline,
+    reserve_score_buffers,
+)
 from .triattention_kernels import (
     compute_mean_phase,
     fold_union_ranks,
@@ -71,6 +75,9 @@ _REQUIRED_CALIBRATION_KEYS = frozenset({"E_q", "E_q_norm", "omega", "freq_scale_
 
 # Physical TopK rows follow the 256-token reduce/tie kernel tiles.
 _SELECTION_WIDTH_ALIGNMENT = 256
+
+# Bound FP32 score storage independently of the executor batch size. One request must fit.
+_SCORE_WORKSPACE_TARGET_BYTES = 64 * 1024 * 1024
 
 # Match the first score exchange: count, request ID, prompt, source and compressed lengths.
 _EMPTY_TP_PLAN = (0, 0, 0, 0, 0)
@@ -125,8 +132,6 @@ def _resolve_attention_windows(model, text_config, specs) -> dict[int, int | Non
 
 class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
-
-    _failed_reclaim_batch_size = 0
 
     capabilities = EvictionCapabilities(
         kv_layouts=("dense_kv",),
@@ -242,7 +247,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         draft_kv_cache_manager: Optional[KVCacheManagerV2] = None,
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
-        self.unbind_kv_cache_managers()
         # Only the owning PP rank can see a local override. Report it during coordinated binding.
         if self._vanilla_layer is not None:
             raise ValueError(
@@ -263,13 +267,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         ):
             raise ValueError("Dense draft compaction requires full-attention layers")
-        max_draft_tokens = int(kv_cache_manager.max_total_draft_tokens)
-        # Cover acceptance at the threshold and one resumed step.
-        width = self.budget + self.beta + 2 * max_draft_tokens + 1
-        alignment = _SELECTION_WIDTH_ALIGNMENT
-        self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
-        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
-        self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
         windows = self._attention_windows.copy()
         for layer in draft_layers:
             windows.setdefault(layer, None)
@@ -287,10 +284,17 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             if draft_kv_cache_manager is not None
             else None
         )
+        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
+        self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-        self._request_capacity = kv_cache_manager.max_batch_size
         try:
-            self._initialize_dense_kv(layout, draft_layout)
+            # Cover acceptance at the threshold and one resumed step.
+            width = self.budget + self.beta + 2 * int(kv_cache_manager.max_total_draft_tokens) + 1
+            alignment = _SELECTION_WIDTH_ALIGNMENT
+            self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
+            self._initialize_dense_kv(
+                layout, draft_layout, score_token_capacity=self._selection_width_capacity + 128
+            )
         except BaseException:
             self.unbind_kv_cache_managers()
             raise
@@ -457,16 +461,15 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 raise RuntimeError("TP ranks did not prepare the same eviction")
             return
         count = len(candidates)
-        scores = self._batch_score_buffer(count)
         compaction = self.compaction
         consumer = self.kv_cache_manager._stream
-        serial = count > 1 and scores is None
-        batches = ([item] for item in candidates) if serial else (candidates,)
+        capacity = compaction.max_requests_per_round
 
-        # Keep ownership across serial rounds on the same stream. A different consumer
+        # Keep ownership across rounds on the same stream. A different consumer
         # must see each move before resize can release that request's pages.
         with use_buffers(compaction.last_use, consumer=consumer) as stream:
-            for batch in batches:
+            for start in range(0, count, capacity):
+                batch = candidates if count <= capacity else candidates[start : start + capacity]
                 destinations = [
                     range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
                     for item in batch
@@ -474,7 +477,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 gathered = None
                 if group is None:
                     compaction.prepare_inputs(batch, stream, destinations)
-                    self._score_requests(len(batch), scores)
+                    self._score_requests(len(batch))
                 else:
                     gathered = self._gather_tp_scores(group, batch, stream, destinations, count)
                 last = batch[-1] is candidates[-1]
@@ -527,40 +530,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             raise RuntimeError("TP ranks did not prepare the same eviction")
         return allgather(self._selection_scores_rows[:1], self.kv_cache_manager.mapping, dim=0)
 
-    def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
-        """TP union uses the resident row so peers issue the same sequence of collectives."""
-        if count == 1 or "scoring" in self.cross_rank_stages:
-            return None
-        if count > self._request_capacity:
-            raise ValueError("TriAttention request count exceeds batch capacity")
-        scores = self._score_scratch
-        # Always try the raw allocation. Avoid evicting unrelated buffers on consecutive
-        # failures of the same size.
-        skip_reclaim = self._failed_reclaim_batch_size == count
-        self._failed_reclaim_batch_size = 0
-        with torch.cuda.device_of(scores):
-            for attempt in range(2):
-                try:
-                    buffer, _ = Buffers._allocate_raw(scores.nbytes * count)
-                    return buffer.view(scores.dtype)
-                except torch.OutOfMemoryError:
-                    if attempt:
-                        self._failed_reclaim_batch_size = count
-                        break
-                    if skip_reclaim or torch.cuda.is_current_stream_capturing():
-                        break
-                    if not get_memory_buffers()._evict_unreserved(device_index=scores.get_device()):
-                        break
-        logger.warning_once(
-            f"Use serial eviction for {count} requests after allocation failure "
-            f"(required bytes: {scores.nbytes * count})",
-            key="triattention_batch_scores_oom",
-        )
-        return None
-
-    def _score_requests(
-        self, request_count: int, score_buffer: Optional[torch.Tensor] = None
-    ) -> None:
+    def _score_requests(self, request_count: int) -> None:
         """Write local selection scores into resident outputs on the current stream."""
         # In-place refresh: the compiled score launches captured these pointers.
         compute_mean_phase(
@@ -573,11 +543,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self._decode_lengths_device,
             request_count=request_count,
         )
-        scores = self._score_scratch if score_buffer is None else score_buffer
-        self._launch_score(request_count, score_buffer)
+        self._launch_score(request_count)
         if self.eviction_mode != "union":
             reduce_per_head_scores(
-                scores,
+                self._score_scratch,
                 self._decode_lengths_device,
                 self.compaction.prefix_lengths,
                 self._row_mean,
@@ -630,7 +599,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _initialize_dense_kv(self, layout: KVLayout, draft_layout: KVLayout | None = None) -> None:
+    def _initialize_dense_kv(
+        self,
+        layout: KVLayout,
+        draft_layout: KVLayout | None = None,
+        *,
+        score_token_capacity: int,
+    ) -> None:
         """Compile scoring against the same views that will be used for movement."""
         draft_layers = self.kv_cache_manager.draft_layer_ids
         # Only full-attention target layers need calibration. The mover keeps the full layout.
@@ -656,45 +631,72 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention calibration has {self._calibration_q_real.shape[0]} layers, "
                 f"but this PP rank references global layer {max(global_layers)}"
             )
-        layer_ids = torch.as_tensor(global_layers, device=self._calibration_q_real.device)
         mapping = self.kv_cache_manager.mapping
         tp_size = int(mapping.tp_size) if mapping.tp_group_shares_requests else 1
         _, heads, num_freqs = self._calibration_q_real.shape
+        # The phase kernel writes one value per omega. Scoring reads one per query frequency.
+        num_omega, num_scales = self._omega.numel(), self._freq_scale_sq.numel()
+        if num_omega != num_freqs or num_scales < num_freqs:
+            raise ValueError(
+                f"TriAttention calibration requires {num_freqs} omega values and at least "
+                f"{num_freqs} freq_scale_sq values, got {num_omega} and {num_scales}"
+            )
         if heads % tp_size:
             raise ValueError("TriAttention calibration heads must divide evenly across TP ranks")
+        layer_ids = torch.as_tensor(global_layers, device=self._calibration_q_real.device)
         num_q_heads = heads // tp_size
         start = mapping.tp_rank * num_q_heads if tp_size > 1 else 0
-        # A calibration row is indexed by global layer and global query head.
-        self._score_q_real, self._score_q_imag, self._score_mlr_coef = (
-            tensor.index_select(0, layer_ids)[:, start : start + num_q_heads]
-            .to(device=device, dtype=torch.float32)
-            .contiguous()
-            for tensor in (
-                self._calibration_q_real,
-                self._calibration_q_imag,
-                self._calibration_mlr_coef,
-            )
-        )
-        self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
         self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        self._mean_cos = torch.empty(
-            self._request_capacity, num_freqs, dtype=torch.float32, device=device
+        buffers = cast(KVCCBuffers, self.kvcc_buffers)
+        # TP union agrees on one request before each collective.
+        score_configs = reserve_score_buffers(
+            buffers,
+            score_layout,
+            1 if "scoring" in self.cross_rank_stages else self.kv_cache_manager.max_batch_size,
+            num_q_heads,
+            num_freqs,
+            score_token_capacity,
+            self.eviction_mode == "union",
+            score_workspace_target_bytes=_SCORE_WORKSPACE_TARGET_BYTES,
         )
-        self._mean_sin = torch.empty_like(self._mean_cos)
-        self._allocate_selection_buffers(device, tp_size=tp_size)
-        round_size = 1 if "scoring" in self.cross_rank_stages else self._request_capacity
-        self.compaction = DenseKVCompaction(
-            self.kv_cache_manager,
-            self.draft_kv_cache_manager,
-            layout,
-            kept_positions=self._kept_ordinal_rows,
-            draft_layout=draft_layout,
-            max_requests_per_round=round_size,
+        request_capacity = len(score_configs)
+        self._reserve_selection(buffers, tp_size, request_capacity)
+        caches = [(self.kv_cache_manager, layout)]
+        if draft_layout is not None:
+            caches.append((self.draft_kv_cache_manager, draft_layout))
+        DenseKVCompaction.reserve(
+            buffers, caches, self.budget, self._selection_rows_per_request, request_capacity
         )
+        for name, source in (
+            ("q_real", self._calibration_q_real),
+            ("q_imag", self._calibration_q_imag),
+            ("mlr_coef", self._calibration_mlr_coef),
+        ):
+            buffers.constant(
+                name,
+                source.index_select(0, layer_ids)[:, start : start + num_q_heads],
+                alignment=16,
+            )
+        buffers.constant("omega", self._omega, torch.float32)
+        buffers.constant("freq_scale_sq", self._freq_scale_sq, alignment=16)
+        buffers.reserve("mean_cos", (request_capacity, num_freqs), torch.float32, alignment=16)
+        buffers.reserve("mean_sin", (request_capacity, num_freqs), torch.float32, alignment=16)
+
+        buffers.allocate(device)
+        self._score_q_real, self._score_q_imag = buffers["q_real"], buffers["q_imag"]
+        self._score_mlr_coef = buffers["mlr_coef"]
+        self._phase_omega = buffers["omega"].view(-1)
+        self._score_freq_scale_sq = buffers["freq_scale_sq"].view(-1)
+        self._mean_cos, self._mean_sin = buffers["mean_cos"], buffers["mean_sin"]
+        self._bind_selection(buffers)
+        self.compaction = DenseKVCompaction(buffers, caches, self._kept_ordinal_rows)
         self._build_score_runtime(
-            score_token_capacity=self._selection_width_capacity + 128, score_layout=score_layout
+            score_token_capacity=score_token_capacity,
+            score_layout=score_layout,
+            score_configs=score_configs,
+            buffers=buffers,
         )
         self._warmup_eviction()
 
@@ -705,7 +707,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
 
     def _warmup_eviction(self) -> None:
-        """Launch the TP-local fallback before profiling, without reading or moving KV.
+        """Warm up local eviction before profiling, without reading or moving KV.
 
         Zero source lengths skip score page loads, and zero move offsets make
         target/draft compaction a no-op. Selection uses synthetic full-length
@@ -719,15 +721,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self._select_kept_ordinals(1)
             self.compaction.compact(1)
         finally:
-            torch.cuda.current_stream(self._score_scratch.device).synchronize()
+            current_cuda_stream(self._score_scratch.device.index).synchronize()
 
-    def _allocate_selection_buffers(self, device: torch.device, *, tp_size: int) -> None:
-        """Allocate fixed manager-lifetime TopK inputs and outputs."""
+    def _reserve_selection(self, buffers: KVCCBuffers, tp_size: int, request_capacity: int) -> None:
+        """Size the TopK inputs and outputs for the selected reduction."""
         self._selection_top_k = TopK(
             self.budget,
             decode_implementation=TopKImplementation.CUTE_DSL_RADIX,
         )
-        request_capacity = self._request_capacity
         selection_width = self._selection_width_capacity
         union = self.eviction_mode == "union"
         self._selection_rows_per_request = (
@@ -737,62 +738,49 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             * (self._num_layers if self.eviction_mode == "per_layer_perhead" else 1)
         )
         selection_rows = request_capacity * self._selection_rows_per_request
-        selection_rect = selection_rows * selection_width
-        if union:
-            selection_rect = max(
-                selection_rect,
-                tp_size * request_capacity * selection_width,
-            )
+        selection_rect = selection_rows * selection_width * (tp_size if union else 1)
         if selection_rect >= 2**31:
             raise ValueError(f"selection rectangle overflows 32-bit indexing: {selection_rect}")
 
-        self._decode_lengths_device = torch.full(
-            (request_capacity,), selection_width, dtype=torch.int32, device=device
+        buffers.reserve("decode_lengths", (request_capacity,))
+        # CuTe TopK compiles its score input with assumed_align=32.
+        buffers.reserve(
+            "selection_scores", (selection_rows, selection_width), torch.float32, alignment=32
         )
-        if union:
-            self._selection_scores_rows = torch.empty(
-                (request_capacity, selection_width),
-                dtype=torch.float32,
-                device=device,
-            )
-            self._selection_row_lengths = self._decode_lengths_device
-        else:
-            score_shape = (
-                request_capacity,
-                self._num_layers,
-                self._num_q_heads,
-                1,
-            )
-            self._row_mean = torch.empty(score_shape, dtype=torch.float32, device=device)
-            self._row_inv_std = torch.empty_like(self._row_mean)
-            self._selection_scores_rows = torch.empty(
-                (selection_rows, selection_width),
-                dtype=torch.float32,
-                device=device,
-            )
-            self._selection_row_lengths = torch.full(
-                (selection_rows,),
-                selection_width,
-                dtype=torch.int32,
-                device=device,
-            )
+        buffers.reserve("provisional", (selection_rows, self.budget))
+        buffers.reserve("kept_ordinals", (selection_rows, self.budget))
+        if not union:
+            stats = (request_capacity, self._num_layers, self._num_q_heads, 1)
+            buffers.reserve("selection_lengths", (selection_rows,))
+            buffers.reserve("row_mean", stats, torch.float32)
+            buffers.reserve("row_inv_std", stats, torch.float32)
 
-        self._provisional_rows = torch.zeros(
-            (selection_rows, self.budget), dtype=torch.int32, device=device
+    def _bind_selection(self, buffers: KVCCBuffers) -> None:
+        self._selection_scores_rows = buffers["selection_scores"]
+        self._kept_ordinal_rows = buffers["kept_ordinals"]
+        self._provisional_rows = buffers["provisional"].zero_()
+        self._decode_lengths_device = buffers["decode_lengths"].fill_(
+            self._selection_width_capacity
         )
-        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
+        self._selection_row_lengths = self._decode_lengths_device
+        if self.eviction_mode != "union":
+            self._selection_row_lengths = buffers["selection_lengths"].fill_(
+                self._selection_width_capacity
+            )
+            self._row_mean, self._row_inv_std = buffers["row_mean"], buffers["row_inv_std"]
 
     def _build_score_runtime(
         self,
         *,
         score_token_capacity: int,
         score_layout: KVLayout,
-        resident_requests: int = 1,
+        score_configs: dict[int, tuple[int, ...]],
+        buffers: KVCCBuffers,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
-        self._score_freq_scale_sq = self._freq_scale_sq.to(self._mean_cos.device).contiguous()
         score_scratch, launch_score = build_score_pipeline(
             score_layout,
+            score_configs=score_configs,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
             prompt_lengths=self.compaction.prefix_lengths,
@@ -805,7 +793,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             score_token_capacity=score_token_capacity,
             union_scores=(self._selection_scores_rows if self.eviction_mode == "union" else None),
             compact_scores=True,
-            resident_requests=resident_requests,
+            buffers=buffers,
         )
 
         self._score_scratch = score_scratch
@@ -813,8 +801,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._launch_score = launch_score
 
     def unbind_kv_cache_managers(self) -> None:
-        if self.kv_cache_manager is None:
-            return
         if getattr(self, "compaction", None) is not None:
             self.compaction.last_use.synchronize()
         # Drop per-binding views and compiled kernels. Keep the calibration for rebinding.

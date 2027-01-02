@@ -9,7 +9,10 @@ replay start and its rows below the replay's Global end are historical. The core
 publish no GLOBAL / INDEX rows (stock compresses each owner from `hist_end - hist_end % ratio` on,
 `CSA2TrtllmMetadata._prepare_owner_tables`); and `on_step` seeds a new request's Engram look-back before the replay
 start. Before this the targets planned only the Decoder pass: historical rows rewrote the reused GLOBAL rows, the
-Encoder read below its floor, and the unconsumed plan failed the next chunk's `prepare_context_replay` check."""
+Encoder read below its floor, and the unconsumed plan failed the next chunk's `prepare_context_replay` check.
+
+The owners compress only each request's live suffix, so the historical rows also write no compressor state: their
+pages can be retired."""
 
 import importlib
 from types import SimpleNamespace as NS
@@ -109,7 +112,7 @@ def test_the_context_step_reads_from_the_recovery_floor_and_knows_the_global_end
             _run_layers=lambda step, ctx, md, ids, **kw: seen.append(ctx),
         )  # fmt: skip
         mod.PrefillTarget().forward(core, step, NS(), None)
-        assert seen[0].floor.tolist() == [8, 8, 8, 0, 0] and seen[0].hist_end.tolist() == [10, 0]
+        assert seen[0].floor.tolist() == [8, 8, 8, 0, 0] and seen[0].hist_end == [10, 0]
         core._recovery = None
         mod.PrefillTarget().forward(core, step, NS(), None)
         assert seen[1].floor is None and seen[1].hist_end is None
@@ -122,10 +125,7 @@ def test_the_context_step_reads_from_the_recovery_floor_and_knows_the_global_end
         kv_cache_manager=None, kv_cache_block_offsets=torch.zeros(2, 2, 2, 4, dtype=torch.int32)
     )
     ctx = mod.ModelingV2Core._step_ctx(core, step, md, segs=[], paged=False)
-    assert ctx.floor.tolist() == [8, 0] and ctx.hist_end.tolist() == [
-        10,
-        0,
-    ]  # per request, as the replay's floors
+    assert ctx.floor.tolist() == [8, 0] and ctx.hist_end == [10, 0]  # per request, on the host
     assert ctx.floor.dtype == torch.int64
     paged = mod.ModelingV2Core._step_ctx(core, step, md, segs=[], paged=True)
     assert paged.floor is None and paged.hist_end is None  # generation steps carry no recovery
@@ -154,68 +154,47 @@ def _engine_slots(starts, lengths, ratio, pages, page_size):
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("hist_end", [(40, 0, 77), (41, 3, 64)])
-def test_historical_groups_publish_nothing_as_in_stock(target, ratio, hist_end):
-    """The slots the step writes are stock's: an Encoder replay's owner compresses from `prefix - prefix % ratio` on,
-    so the groups wholly before the Global end write no GLOBAL row; every other group keeps its slot."""
+def test_replay_owner_plan_is_stocks(
+    target: str, ratio: int, hist_end: tuple[int, int, int]
+) -> None:
+    """An Encoder replay's owner compresses from `prefix - prefix % ratio` on, as stock's owner tables do.
+
+    The narrowed plan then has stock's GLOBAL slots, first positions and compression batch.
+    """
     _, att = _modules(target)
     page_size = 128 // ratio
-    starts = torch.tensor(
-        [8, 0, 60], dtype=torch.int32, device=DEV
-    )  # each chunk starts at its replay start
-    lengths = torch.tensor([45, 12, 41], dtype=torch.int32, device=DEV)
+    starts = [8, 0, 60]  # each chunk starts at its replay start
+    lengths = [45, 12, 41]
+    ends = [s + k for s, k in zip(starts, lengths)]
     pages = torch.arange(3 * 8, dtype=torch.int32, device=DEV).view(3, 8).flip(1).contiguous()
-    slots, first, cu = _engine_slots(starts, lengths, ratio, pages, page_size)
-    ends = (starts + lengths).tolist()
-    h = torch.tensor(hist_end, dtype=torch.int32, device=DEV)
-    got = att._unpublished_history(slots, first, cu, h, ratio)
+    segs, t0 = [], 0
+    for r, (k, e) in enumerate(zip(lengths, ends)):
+        segs.append((t0, t0 + k, r, e))
+        t0 += k
+    ctx = NS(
+        pos=torch.zeros(t0, dtype=torch.int32, device=DEV),
+        segs=segs,
+        nreq=3,
+        cache={("t", 3, att.GLOBAL): pages},
+    )
+    slices = att._replay_sources(segs, list(hist_end), ratio)
+    plan = att._context_owner_plan(ctx, [3], {3: ratio}, slices)
     # stock's encoder-replay owner geometry: source starts at max(start, prefix - prefix % ratio)
-    owner_starts = torch.tensor(
-        [s if p == 0 else min(e, max(s, p - p % ratio)) for s, e, p in zip(starts.tolist(), ends, hist_end)],
-        dtype=torch.int32, device=DEV)  # fmt: skip
-    stock, _, _ = _engine_slots(
-        owner_starts,
-        torch.tensor(ends, dtype=torch.int32, device=DEV) - owner_starts,
-        ratio,
-        pages,
-        page_size,
-    )
-    assert sorted(v for v in got.tolist() if v >= 0) == sorted(v for v in stock.tolist() if v >= 0)
-    # nothing at or past a group of the historical range survives
-    n_out = int(cu[-1])
-    req = torch.searchsorted(cu[1:].long(), torch.arange(n_out, device=DEV), right=True)
-    hist = first[:n_out].long() + ratio <= h.long()[req]
-    assert (got[:n_out][hist] == -1).all() and torch.equal(got[:n_out][~hist], slots[:n_out][~hist])
-
-
-@pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("ratio", [1, 2])
-def test_compress_masks_the_owner_slots_of_a_replay(monkeypatch, target, ratio):
-    """`_compress` (the owner layers' and the bounded-replay boundary's publish) hands the stores the masked slots."""
-    _, att = _modules(target)
-    slots = torch.arange(6, dtype=torch.int64, device=DEV) + 100
-    first = torch.tensor([0, 2, 4, 6, 0, 2], dtype=torch.int32, device=DEV)
-    cu = torch.tensor([0, 4, 6], dtype=torch.int32, device=DEV)
-    plan = dict(
-        owners={3: (None, slots, first, None, None, None, None, cu)},
-        cu_seq=cu,
-        ends=None,
-        max_outputs=3,
-    )
-    monkeypatch.setattr(att, "_owner_plan", lambda ctx, sources, ratios: plan)
-    monkeypatch.setattr(att, "_pool", lambda ctx, layer, role: None)
-    monkeypatch.setattr(att, "_table", lambda ctx, layer, role: None)
-    monkeypatch.setattr(att, "csa2_bf16_lowm_proj", lambda x, w: x)
-    monkeypatch.setattr(att, "csa2_compressor_project", lambda *a: ("lat", "k"))
-    layer = NS(layer=3, sources=(3,), ratios={3: ratio}, ratio=ratio, c_wkv=None, c_wkvg=0, c_wkvg_bf16=0, c_norm=None,
-               eps=None, i_wk=None)  # fmt: skip
-    ctx = NS(hist_end=torch.tensor([5, 0], dtype=torch.int32, device=DEV))
-    _, _, got, _ = att._Attention._compress(layer, ctx, torch.zeros(1), None)
-    # request 0 (outputs 0-3) keeps the groups ending past 5; request 1 has no replay
-    assert got.tolist() == (
-        [-1, -1, 102, 103, 104, 105] if ratio == 2 else [-1, -1, -1, 103, 104, 105]
-    )
-    ctx.hist_end = None
-    assert att._Attention._compress(layer, ctx, torch.zeros(1), None)[2] is slots
+    owner_starts = [
+        s if p == 0 else min(e, max(s, p - p % ratio)) for s, e, p in zip(starts, ends, hist_end)
+    ]
+    assert [s.stop - s.start for s in slices] == [e - s for s, e in zip(owner_starts, ends)]
+    assert all(s.stop == t1 for s, (_, t1, _, _) in zip(slices, segs))
+    owner_starts = torch.tensor(owner_starts, dtype=torch.int32, device=DEV)
+    owner_lengths = torch.tensor(ends, dtype=torch.int32, device=DEV) - owner_starts
+    slots, first, cu = _engine_slots(owner_starts, owner_lengths, ratio, pages, page_size)
+    got = plan["owners"][3]
+    outputs = int(cu[-1])
+    assert torch.equal(got[1][:outputs], slots[:outputs])
+    assert torch.equal(got[2][:outputs], first[:outputs])
+    if ratio == 2:
+        assert torch.equal(got[7], cu)
+    assert plan["lengths"].tolist() == owner_lengths.tolist() and plan["ends"].tolist() == ends
 
 
 class _Core(NS):

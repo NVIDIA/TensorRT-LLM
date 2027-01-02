@@ -104,7 +104,7 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         _draft_takes_kept_rows=False,
         draft_kv_cache_context=draft_context,
         _run_draft_forward=run_draft_forward,
-        _step0_draft_layer_picks_rows=lambda draft_model, use_epilogue: False,
+        _step0_pick_rows=lambda *args: None,
     )
 
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
@@ -1654,7 +1654,7 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         sa_enhancer=None,
         model_config=None,
         _draft_takes_kept_rows=False,
-        _step0_draft_layer_picks_rows=lambda draft_model, use_epilogue: False,
+        _step0_pick_rows=lambda *args: None,
         _run_draft_forward=run_draft_forward,
         _fused_draft_head_for=lambda *args, **kwargs: None,
         _draft_head_shards=lambda *args, **kwargs: False,
