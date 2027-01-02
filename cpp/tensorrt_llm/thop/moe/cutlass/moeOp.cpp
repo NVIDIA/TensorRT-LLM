@@ -1315,8 +1315,9 @@ private:
     // (ranks and weight-pointer pairs) so the in-op async H2D into the device
     // mirrors is graph-capturable; an async H2D from pageable host memory
     // silently becomes synchronous and breaks capture. Both tensors are sized
-    // at mLoraHostBufCapacity (max_num_tokens) and reused across calls so the
-    // source and destination addresses are stable across capture and replay.
+    // at mLoraHostBufCapacity (max_num_tokens). The device tensors are reused
+    // across calls so their addresses are stable across capture and replay. The
+    // eager per-request path takes new pinned tensors for each call.
     // Only the first num_tokens entries are valid each call.
     at::Tensor mLoraExpandFC1RanksPinned;        // [max_num_tokens]      int32
     at::Tensor mLoraExpandFC1WeightPtrsPinned;   // [max_num_tokens * 2]  int64 (A, B)
@@ -1720,6 +1721,19 @@ private:
         }
     }
 
+    void allocateLoraExpandPinnedBuffers(int64_t capacity)
+    {
+        auto const pinned_int_opts = at::TensorOptions().dtype(at::kInt).pinned_memory(true);
+        auto const pinned_long_opts = at::TensorOptions().dtype(at::kLong).pinned_memory(true);
+
+        mLoraExpandFC1RanksPinned = at::empty({capacity}, pinned_int_opts);
+        mLoraExpandFC2RanksPinned = at::empty({capacity}, pinned_int_opts);
+        mLoraExpandGatedRanksPinned = at::empty({capacity}, pinned_int_opts);
+        mLoraExpandFC1WeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
+        mLoraExpandFC2WeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
+        mLoraExpandGatedWeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
+    }
+
     // Internal helper: (re)allocate the six pinned-host + six device tensor
     // pairs to hold capacity expanded tokens. Called by reserveLoraHostBuffers
     // (public warmup) and by buildMoeLoraParams (lazy on first capture-sized
@@ -1728,17 +1742,10 @@ private:
     // either been destroyed or never replays again.
     void ensureLoraExpandBuffers(int64_t capacity)
     {
-        auto const pinned_int_opts = at::TensorOptions().dtype(at::kInt).pinned_memory(true);
-        auto const pinned_long_opts = at::TensorOptions().dtype(at::kLong).pinned_memory(true);
         auto const dev_int_opts = at::TensorOptions().dtype(at::kInt).device(at::kCUDA);
         auto const dev_long_opts = at::TensorOptions().dtype(at::kLong).device(at::kCUDA);
 
-        mLoraExpandFC1RanksPinned = at::empty({capacity}, pinned_int_opts);
-        mLoraExpandFC2RanksPinned = at::empty({capacity}, pinned_int_opts);
-        mLoraExpandGatedRanksPinned = at::empty({capacity}, pinned_int_opts);
-        mLoraExpandFC1WeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
-        mLoraExpandFC2WeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
-        mLoraExpandGatedWeightPtrsPinned = at::empty({capacity * 2}, pinned_long_opts);
+        allocateLoraExpandPinnedBuffers(capacity);
 
         mLoraExpandFC1RanksDevice = at::empty({capacity}, dev_int_opts);
         mLoraExpandFC2RanksDevice = at::empty({capacity}, dev_int_opts);
@@ -2011,6 +2018,10 @@ private:
                 mLoraHostBufCapacity = num_tokens;
             }
 
+            // All layers share this runner, and the copies of earlier calls can still be pending. Write this call into
+            // new buffers: the caching host allocator reuses a block only after the copies from it are done.
+            allocateLoraExpandPinnedBuffers(num_tokens);
+
             expandPerRequestLoraTo(*fc1_lora_ranks, *fc1_lora_weight_ptrs, *host_request_types, *host_context_lengths,
                 num_tokens, mLoraExpandFC1RanksPinned.data_ptr<int32_t>(),
                 mLoraExpandFC1WeightPtrsPinned.data_ptr<int64_t>());
@@ -2184,14 +2195,16 @@ private:
         // launchMoeLoraPointerExpand consumes. The copy source is pinned, so the
         // copy is truly async and capturable, and the destination is a
         // persistent device buffer with an address stable across captures.
+        // The mirrors can be inference tensors. Skip the in-place check, as the raw copies of the slot path do.
+        at::AutoDispatchBelowADInplaceOrView const below_inplace_check;
         auto issue_h2d = [&](at::Tensor const& src, at::Tensor& dst, int64_t numel)
         {
             if (numel == 0)
             {
                 return;
             }
-            TLLM_CUDA_CHECK(cudaMemcpyAsync(dst.data_ptr(), src.data_ptr(),
-                static_cast<size_t>(numel) * src.element_size(), cudaMemcpyHostToDevice, stream));
+            // copy_ records the stream use of src in the caching host allocator; a raw cudaMemcpyAsync does not.
+            dst.narrow(0, 0, numel).copy_(src.narrow(0, 0, numel), /*non_blocking=*/true);
         };
         issue_h2d(mLoraExpandFC1RanksPinned, mLoraExpandFC1RanksDevice, mLoraExpandFC1Size);
         issue_h2d(mLoraExpandFC1WeightPtrsPinned, mLoraExpandFC1WeightPtrsDevice, mLoraExpandFC1Size * 2);
