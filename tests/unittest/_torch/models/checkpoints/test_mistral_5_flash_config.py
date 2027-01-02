@@ -697,6 +697,10 @@ def test_base_llm_try_load_hf_model_config_uses_native_format_for_m5f_and_ml4(
 def test_create_input_processor_mistral_v2_dispatch_and_unpatched_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    unregistered_cfg = SimpleNamespace(
+        architectures=["MistralLarge4ForCausalLM"],
+        model_type="mistral_large_4",
+    )
     cfg = Mistral5FlashConfig(vision_config=Mistral5FlashVisionConfig())
     created: list[tuple[type, str]] = []
 
@@ -711,21 +715,32 @@ def test_create_input_processor_mistral_v2_dispatch_and_unpatched_fallback(
             created.append((type(self), model_path))
 
     monkeypatch.setattr(
-        MistralConfigLoader,
-        "load",
-        lambda self, path: SimpleNamespace(pretrained_config=cfg),
-    )
-    monkeypatch.setattr(
         modeling_mistral_mod,
         "MistralNativeInputProcessor",
         _FakeNativeProcessor,
     )
 
-    # Without patching modeling_v2_input_processor, Mistral-native configs fall back cleanly.
-    proc_unpatched = create_input_processor("/fake/m5f", None, CheckpointFormat.MISTRAL)
+    # Without patching modeling_v2_input_processor, Mistral-native configs with no V2 processor
+    # fall back cleanly to MistralNativeInputProcessor.
+    monkeypatch.setattr(
+        MistralConfigLoader,
+        "load",
+        lambda self, path: SimpleNamespace(pretrained_config=unregistered_cfg),
+    )
+    proc_unpatched = create_input_processor("/fake/ml4", None, CheckpointFormat.MISTRAL)
     assert isinstance(proc_unpatched, _FakeNativeProcessor)
 
-    # Dispatches to the Modeling V2 processor when registered.
+    # Mistral 5 Flash resolves its registered Modeling V2 input processor unpatched, and
+    # create_input_processor dispatches to the Modeling V2 processor class.
+    resolved_cls = router_index_mod.modeling_v2_input_processor(cfg)
+    assert resolved_cls is not None
+    assert resolved_cls.__name__ == "Mistral5FlashInputProcessor"
+
+    monkeypatch.setattr(
+        MistralConfigLoader,
+        "load",
+        lambda self, path: SimpleNamespace(pretrained_config=cfg),
+    )
     monkeypatch.setattr(
         router_index_mod,
         "modeling_v2_input_processor",
@@ -734,7 +749,7 @@ def test_create_input_processor_mistral_v2_dispatch_and_unpatched_fallback(
     proc_v2 = create_input_processor("/fake/m5f", None, CheckpointFormat.MISTRAL)
     assert isinstance(proc_v2, _FakeV2Processor)
     assert created == [
-        (_FakeNativeProcessor, "/fake/m5f"),
+        (_FakeNativeProcessor, "/fake/ml4"),
         (_FakeV2Processor, "/fake/m5f"),
     ]
 

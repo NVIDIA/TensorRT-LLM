@@ -102,6 +102,61 @@ mistralai/Mistral-Large-4-1T-A52B:
     extra_acc_spec: native-mm-full
     num_samples: 900
     accuracy: 64.55555555555556
+# Mistral 5 Flash MXFP4 routed-expert checkpoint (W4A16_MXFP4), Tekken v15 chat template,
+# reasoning_effort=low, mistral_large_4 parser, max_tokens=8192, seed=0.
+# Measured on 4xGB300 90-sample quick split (3 questions per subject x 30 subjects):
+# BF16 KV tep4 78.89 (71/90), tp4 76.67 (69/90), dep4 74.44 (67/90) -> mean 76.67;
+# 528-B FP8 KV tep4 78.89 (71/90), dep4 76.67 (69/90) -> mean 77.78.
+# Provisional baselines (including 900-sample native-mm-full) to be re-verified once CI
+# LLM_MODELS_ROOT stages the public checkpoint.
+mistralai/NemoChonk-Flash-422B-A24B-Preview:
+  - quant_algo: W4A16_MXFP4
+    num_samples: 90
+    accuracy: 76.67
+  - quant_algo: W4A16_MXFP4
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 76.67
+  - quant_algo: W4A16_MXFP4
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 76.67
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: MTP
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 76.67
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: MTP
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 76.67
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    num_samples: 90
+    accuracy: 77.78
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 77.78
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 77.78
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    extra_acc_spec: native-mm-quick
+    num_samples: 90
+    accuracy: 77.78
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    extra_acc_spec: native-mm-full
+    num_samples: 900
+    accuracy: 77.78
 # DeepSeek-V4.1-Flash-NVFP4 (hf_quant_config MIXED_PRECISION, FP8 KV cache), image + text through the modeling_v2
 # deepseek_v41 targets' image classes. Reference: the built-in implementation on the same engine (dep2 layout: TP2 +
 # attention DP + MoE EP2, GB300), lm_eval's mmmu_val prompts and scoring, the checkpoint's chat template in its
