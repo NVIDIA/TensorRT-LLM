@@ -227,5 +227,168 @@ class TestHandleControlRequest:
         assert ex._control_drain_transfer_deadline is None
 
 
+class TestControlActionShutdownDeadlock:
+    """control_action() and _sleep_wakeup_listener_loop() wake promptly on loop crash or shutdown."""
+
+    @staticmethod
+    def _make_stub(*, rank: int = 0, wait_entered: threading.Event | None = None) -> PyExecutor:
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+        from tensorrt_llm._torch.pyexecutor.py_executor import _ControlBarrierEvent
+
+        class _SignalingCondition(threading.Condition):
+            def wait(self, timeout=None):
+                if wait_entered is not None:
+                    wait_entered.set()
+                return super().wait(timeout=timeout)
+
+        dist = SimpleNamespace(rank=rank, tp_size=1, pp_size=1, cp_size=1, world_size=1)
+        queue = ExecutorRequestQueue(
+            dist=dist,
+            max_batch_size=4,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0.0,
+        )
+        ex = object.__new__(PyExecutor)
+        ex.dist = dist
+        ex.executor_request_queue = queue
+        ex._control_action_lock = threading.Lock()
+        ex._control_barrier_cond = _SignalingCondition()
+        ex.control_request_barrier = _ControlBarrierEvent(ex._control_barrier_cond)
+        ex.control_action_done = threading.Event()
+        ex.shutdown_event = threading.Event()
+        ex.is_shutdown = False
+        ex._event_loop_error = None
+        ex._intake_window = threading.Event()
+        ex._stage_responses = False
+        ex._response_channel = None
+        ex.num_micro_batches = 0
+        ex._executor_events = None
+        ex._event_loop_completed = False
+        ex.checkpoint = SimpleNamespace(session_id="ckpt-1")
+        ex._active_control_id = None
+        ex.device_id = 0
+        return ex
+
+    def test_control_action_unblocks_when_event_loop_crashes_mid_drain(self):
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
+
+        entered_wait = threading.Event()
+        ex = self._make_stub(wait_entered=entered_wait)
+        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
+        outcome: list[BaseException | str] = []
+
+        def caller() -> None:
+            try:
+                with ex.control_action(drain=True):
+                    outcome.append("entered")
+            except BaseException as exc:  # noqa: BLE001
+                outcome.append(exc)
+
+        t = threading.Thread(target=caller, daemon=True)
+        t.start()
+        assert entered_wait.wait(timeout=2.0)
+
+        boom = RuntimeError("CUDA out of memory while draining")
+        ex._event_loop_error = boom
+        ex._executor_loop_cleanup()
+
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert len(outcome) == 1 and isinstance(outcome[0], RuntimeError)
+        assert outcome[0].__cause__ is boom
+        assert not ex.control_request_barrier.is_set()
+        assert not ex._control_action_lock.locked()
+        assert ex.executor_request_queue.get_admission_state() is RequestAdmissionState.FAILED
+
+    def test_control_action_rejects_after_shutdown(self):
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
+
+        ex = self._make_stub()
+        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
+        ex.executor_request_queue.enqueue_shutdown_request()
+        ex._executor_loop_cleanup()
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            with ex.control_action(drain=True):
+                pass
+        assert not ex._control_action_lock.locked()
+        assert ex.executor_request_queue.get_admission_state() is RequestAdmissionState.FAILED
+
+        # Checkpoint owner also fails its checkpoint transition on stopped loop.
+        ex_ckpt = self._make_stub()
+        failed_ckpt: list[bool] = []
+        ex_ckpt.executor_request_queue.fail_checkpoint = lambda: failed_ckpt.append(True)
+        ex_ckpt.executor_request_queue.enqueue_shutdown_request()
+        ex_ckpt._executor_loop_cleanup()
+
+        with pytest.raises(RuntimeError, match="shut down"):
+            with ex_ckpt.control_action(drain=True, checkpoint_owner=ex_ckpt.checkpoint):
+                pass
+        assert failed_ckpt == [True]
+        assert not ex_ckpt._control_action_lock.locked()
+
+    def test_control_action_fails_transition_when_enqueue_rejects_inactive_queue(self):
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestAdmissionState
+
+        ex = self._make_stub()
+        ex.executor_request_queue.begin_sleep_transition(("kv_cache",))
+        ex.executor_request_queue.enqueue_shutdown_request()
+
+        with pytest.raises(RuntimeError, match="inactive|shut-down"):
+            with ex.control_action(drain=True):
+                pass
+        assert not ex._control_action_lock.locked()
+        assert ex.executor_request_queue.get_admission_state() is RequestAdmissionState.FAILED
+
+    def test_enqueue_control_request_rejects_inactive_queue(self):
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+
+        queue = ExecutorRequestQueue(
+            dist=SimpleNamespace(rank=0),
+            max_batch_size=4,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0.0,
+        )
+        queue.enqueue_shutdown_request()
+        with pytest.raises(RuntimeError, match="inactive|shut-down"):
+            queue.enqueue_control_request(drain=True)
+
+    def test_sleep_wakeup_listener_unblocks_when_event_loop_crashes(self):
+        from tensorrt_llm._torch.pyexecutor.py_executor import _SleepWakeupAction
+
+        entered_wait = threading.Event()
+        ex = self._make_stub(rank=1, wait_entered=entered_wait)
+        acks: list[dict] = []
+        messages = iter(
+            [
+                {"action": _SleepWakeupAction.SLEEP, "tags": ("kv_cache",), "op_id": "op-1"},
+                {"action": _SleepWakeupAction.SHUTDOWN},
+            ]
+        )
+
+        class _FakeComm:
+            def recv(self, *args, **kwargs):
+                return next(messages)
+
+            def send(self, obj, *args, **kwargs):
+                acks.append(obj)
+
+        ex._sleep_wakeup_comm = _FakeComm()
+
+        t = threading.Thread(target=ex._sleep_wakeup_listener_loop, daemon=True)
+        t.start()
+        assert entered_wait.wait(timeout=2.0)
+
+        ex._event_loop_error = RuntimeError("rank 1 OOM")
+        ex._executor_loop_cleanup()
+
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert len(acks) == 2
+        assert acks[0]["status"] == "error"
+        assert "rank 1 OOM" in acks[0]["error"]
+        assert acks[1]["phase"] == _SleepWakeupAction.SHUTDOWN
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

@@ -671,6 +671,19 @@ class _SleepWakeupTag(IntEnum):
     ACK = 1  # non-rank-0 -> rank-0: ACK after action completes
 
 
+class _ControlBarrierEvent(threading.Event):
+    """Event that notifies a shared condition on set() for shutdown-aware waits."""
+
+    def __init__(self, cond: threading.Condition) -> None:
+        super().__init__()
+        self._cond = cond
+
+    def set(self) -> None:
+        with self._cond:
+            super().set()
+            self._cond.notify_all()
+
+
 class _SleepWakeupAction(StrEnum):
     """Action values carried in sleep/wakeup control messages."""
 
@@ -2260,7 +2273,9 @@ class PyExecutor:
         self._gen_preemption = create_gen_preemption(
             self, getattr(self, "_gen_preemption_settings", None))
 
-        self.control_request_barrier = threading.Event()
+        self._control_barrier_cond = threading.Condition()
+        self.control_request_barrier = _ControlBarrierEvent(
+            self._control_barrier_cond)
         self.control_action_done = threading.Event()
         # Deadline for a drain=True control request that is only waiting on KV
         # transfers; None whenever no such wait is in progress.
@@ -6290,6 +6305,7 @@ class PyExecutor:
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
         self.shutdown_event.set()
+        self._wake_control_waiters()
 
         # A loop that exited between the packed post-schedule exchange and
         # the end-of-pass clear must not leave a stash behind: the cuda-graph
@@ -6987,7 +7003,14 @@ class PyExecutor:
                                     _SleepWakeupAction.COMMIT,
                                     _SleepWakeupAction.SLEEP,
                                     _SleepWakeupAction.WAKEUP):
-                        self.control_request_barrier.wait()
+                        if not self._wait_for_control_barrier():
+                            release_control_request = False
+                            stop_err = self._control_loop_stopped_error()
+                            error_msg = (
+                                f"rank {self.dist.rank} '{action}' failed: "
+                                f"{stop_err}")
+                            logger.error(f"Sleep/wakeup listener: {error_msg}")
+                            continue
                         active_control_id = getattr(self, "_active_control_id",
                                                     None)
                         if op_id is not None and active_control_id != op_id:
@@ -10929,6 +10952,62 @@ class PyExecutor:
         for draft_len in sorted(failed_draft_lens):
             runner.release_padding_dummy(self.resource_manager, draft_len)
 
+    def _is_control_loop_stopped(self) -> bool:
+        """Whether the executor event loop has shut down or terminated."""
+        if getattr(self, "is_shutdown", False):
+            return True
+        shutdown_event = getattr(self, "shutdown_event", None)
+        return shutdown_event is not None and shutdown_event.is_set()
+
+    def _wake_control_waiters(self) -> None:
+        """Wake any callers blocked waiting for control_request_barrier."""
+        cond = getattr(self, "_control_barrier_cond", None)
+        if cond is not None:
+            with cond:
+                cond.notify_all()
+
+    def _control_loop_stopped_error(self) -> RuntimeError:
+        """Build a RuntimeError describing why control_action cannot proceed."""
+        err = getattr(self, "execution_error", None)
+        if err is not None:
+            return RuntimeError(
+                f"Executor event loop terminated with error before control action: {err}"
+            )
+        return RuntimeError(
+            "Executor event loop shut down before control action could run.")
+
+    def _wait_for_control_barrier(self,
+                                  timeout: Optional[float] = None) -> bool:
+        """Wait for control_request_barrier, waking early on loop shutdown/crash.
+
+        Returns True iff control_request_barrier is set. Never sets the barrier
+        on shutdown/crash, preserving invariants that inspect barrier.is_set().
+        """
+        barrier = self.control_request_barrier
+        cond = getattr(self, "_control_barrier_cond", None)
+        if isinstance(barrier, _ControlBarrierEvent) and cond is not None:
+            with cond:
+                cond.wait_for(
+                    lambda: barrier.is_set() or self._is_control_loop_stopped(),
+                    timeout=timeout,
+                )
+            return barrier.is_set()
+        # Fallback for partially constructed test stubs using a plain Event.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if barrier.is_set():
+                return True
+            if self._is_control_loop_stopped():
+                return False
+            slice_timeout = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return barrier.is_set()
+                slice_timeout = min(slice_timeout, remaining)
+            if barrier.wait(timeout=slice_timeout):
+                return True
+
     @contextmanager
     def control_action(
             self,
@@ -10987,24 +11066,60 @@ class PyExecutor:
             ) and not owner:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
-            if self.dist.rank == 0:
-                self.executor_request_queue.enqueue_control_request(
-                    drain=drain,
-                    control_id=control_id,
-                    checkpoint_session=self.checkpoint.session_id
-                    if owner else None)
-            remaining = None if deadline is None else max(
-                0, deadline - time.monotonic())
-            if not self.control_request_barrier.wait(timeout=remaining):
+            if self._is_control_loop_stopped():
                 if control_id is not None:
                     self._record_sleep_wakeup_abort(
                         control_id,
-                        "Scheduler drain timed out.",
+                        "Executor event loop stopped.",
                         release_active=True)
                 if owner:
                     self.executor_request_queue.fail_checkpoint()
                 else:
                     self.executor_request_queue.fail_sleep_wakeup_transition()
+                stop_err = self._control_loop_stopped_error()
+                cause = getattr(self, "execution_error", None)
+                if cause is not None:
+                    raise stop_err from cause
+                raise stop_err
+            if self.dist.rank == 0:
+                try:
+                    self.executor_request_queue.enqueue_control_request(
+                        drain=drain,
+                        control_id=control_id,
+                        checkpoint_session=self.checkpoint.session_id
+                        if owner else None)
+                except Exception:
+                    if control_id is not None:
+                        self._record_sleep_wakeup_abort(
+                            control_id,
+                            "Failed to enqueue control request.",
+                            release_active=True)
+                    if owner:
+                        self.executor_request_queue.fail_checkpoint()
+                    else:
+                        self.executor_request_queue.fail_sleep_wakeup_transition(
+                        )
+                    raise
+            remaining = None if deadline is None else max(
+                0, deadline - time.monotonic())
+            if not self._wait_for_control_barrier(timeout=remaining):
+                stopped = self._is_control_loop_stopped()
+                if control_id is not None:
+                    self._record_sleep_wakeup_abort(
+                        control_id,
+                        "Executor event loop stopped."
+                        if stopped else "Scheduler drain timed out.",
+                        release_active=True)
+                if owner:
+                    self.executor_request_queue.fail_checkpoint()
+                else:
+                    self.executor_request_queue.fail_sleep_wakeup_transition()
+                if stopped:
+                    stop_err = self._control_loop_stopped_error()
+                    cause = getattr(self, "execution_error", None)
+                    if cause is not None:
+                        raise stop_err from cause
+                    raise stop_err
                 raise TimeoutError(
                     "Timed out draining the scheduler for control.")
             try:
@@ -13655,6 +13770,7 @@ class PyExecutor:
                 # Response waiters wait for a response or for shutdown, and an
                 # empty response batch does not wake them, so wake them here.
                 mark_shutdown(self, getattr(self, "_response_channel", None))
+                self._wake_control_waiters()
                 break
             elif req_item.is_canceled_request:
                 token = req_item.cancel_context_token
