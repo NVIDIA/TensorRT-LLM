@@ -262,6 +262,7 @@ def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_cl
 def _make_client():
     client = StreamingDiffusionRemoteClient.__new__(StreamingDiffusionRemoteClient)
     client._sessions = {}
+    client._output_streams = {}
     client._sessions_lock = threading.Lock()
     client._closed_reason = None
     client.supports_sessions = True
@@ -312,6 +313,9 @@ def test_external_sender_failure_wakes_streaming_worker(waiting: str) -> None:
 def test_ce_coordinator_keeps_output_producer_alive_through_handoff(client_class, monkeypatch):
     async def check():
         client = client_class.__new__(client_class)
+        if client_class is StreamingDiffusionRemoteClient:
+            client._sessions_lock = threading.Lock()
+            client._output_streams = {}
         client._ce_single_flight = True
         client._ce_pending_response_ids = set()
         client.pending_requests = queue.Queue()
