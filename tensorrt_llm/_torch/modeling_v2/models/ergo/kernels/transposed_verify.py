@@ -24,6 +24,7 @@ from .paged_attention_kernel import (
     META_N,
     NEG_BIG,
     NEG_INF,
+    PLAN_N,
     PPT,
     RESCALE,
     ROW_BYTES,
@@ -67,10 +68,27 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
     prob_stride = (tile_columns // 16) * 256
     prob_bytes = 16 * prob_stride
 
-    def __init__(self, kv_heads: int, ctas: int, *, pdl: bool) -> None:
-        super().__init__(QUERY_ROWS, kv_heads, ctas, pdl=pdl)
+    def __init__(
+        self,
+        kv_heads: int,
+        ctas: int,
+        *,
+        pdl: bool,
+        boundary_merge: bool = False,
+        half_merge: bool = False,
+        merge_helpers: bool = False,
+    ) -> None:
+        super().__init__(
+            QUERY_ROWS,
+            kv_heads,
+            ctas,
+            pdl=pdl,
+            boundary_merge=boundary_merge,
+            half_merge=half_merge,
+        )
         self.softmax_warps = 12
         self.softmax_threads = 32 * self.softmax_warps
+        self.merge_helpers = merge_helpers and self.decode_merge
 
     @cute.kernel
     def kernel(
@@ -113,6 +131,9 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
         mb = alloc.allocate_array(Int64, 64, byte_alignment=8)
         sm = alloc.allocate_tensor(Float32, cute.make_layout(9 * NQ_MAX), byte_alignment=16)
         vfl = alloc.allocate_tensor(Int32, cute.make_layout(24), byte_alignment=16)
+        plan = meta
+        if const_expr(self.merge_helpers):
+            plan = alloc.allocate_tensor(Int32, cute.make_layout(PLAN_N), byte_alignment=16)
         q_base = Int32(q_s.iterator.toint())
         p_base = Int32(p_s.iterator.toint())
         sm_base = Int32(sm.iterator.toint())
@@ -203,6 +224,9 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
                 cute.arch.sync_warp()
                 P.fence_after_thread_sync()
                 self._mma_lookahead(q_base, p_base, s_tmem_base[0], sched, bars)
+            elif warp == Int32(W_SCHED):
+                if const_expr(self.merge_helpers):
+                    self._helper_plan(table, meta, plan, cta)
         elif warp >= Int32(W_VDQ0):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
@@ -243,6 +267,7 @@ class TransposedVerifyKernel(PagedGlobalAttentionKernel):
             )
             self._merge_phase(
                 table,
+                plan,
                 a,
                 b,
                 u0,

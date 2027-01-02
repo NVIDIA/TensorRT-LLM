@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM103 reference cells for Ergo's packed queries, paged KV and causal attention."""
 
+import functools
 from collections.abc import Callable
 from itertools import accumulate
 
@@ -11,6 +12,14 @@ import torch
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify import PagedVerifyPlan
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_cudnn_prefill import (
+    ergo_cudnn_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_head_prefill import (
+    SPLIT_ROWS,
+    SplitWorkspace,
+    ergo_head_prefill,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv import (
     ergo_append_kv,
     ergo_stage_kv,
@@ -21,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_prefil
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_verify import (
     ergo_paged_verify,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qk_norm import ergo_qk_norm
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qkv import (
     QkvProjectionPlan,
     ergo_qkv,
@@ -113,8 +123,17 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
     ).view(-1, 2, width)
     pool = torch.randn(table.numel(), h, 32, 128, device="cuda", generator=rng).to(E4M3)
     if s.get("packed"):
-        buf = torch.zeros((h, 2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
-        k, v = buf[:, :, 1:].permute(1, 2, 0, 3, 4).unbind()
+        first = s.get("first_head", 0)
+        if s.get("pair"):
+            # One sent head gathers its pages into a separate K and V plane.
+            pool = pool[:, first : first + 1]
+            buf = torch.zeros((2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
+            k, v = buf[:, 1:].unsqueeze(2).unbind()
+        else:
+            # An owner sends the heads from `first` on.
+            pool = pool[:, first:]
+            buf = torch.zeros((pool.size(1), 2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
+            k, v = buf[:, :, 1:].permute(1, 2, 0, 3, 4).unbind()
     else:
         k = torch.full((sum(pages) + 1, h, 32, 128), -701.0, device="cuda", dtype=BF16)
         v = -k
@@ -212,16 +231,19 @@ def test_sliding(
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     n = cell.spec["length"]
     batch = cell.spec.get("batch", 1)
+    fused = cell.spec.get("fused", False)
     lengths = [n] * batch
-    if batch > 1:
+    if batch > 1 or "kv_heads" in cell.spec:
         sliding_plan = SlidingAttention(
             sliding_plan.device,
             get_env_enable_pdl(),
             kv_heads=cell.spec.get("kv_heads", 8),
             splits=cell.spec.get("splits", 6 if batch == 5 else 5),
             heads_per_kv=8,
+            fused=fused,
         )
-        lengths[-1] = 0
+        if batch > 1:
+            lengths[-1] = 0
     start, end = max(0, n - 512 - 8) // 32, (n + 31) // 32
     live = end - start
     table = torch.full((batch, 2, end + 3), -1, device="cuda", dtype=torch.int32)
@@ -239,32 +261,113 @@ def test_sliding(
     qkv = torch.randn(9 * batch, packed + 8, device="cuda", generator=rng).bfloat16()[:, :packed]
     out = torch.full((9 * batch, width + 8), torch.nan, device="cuda", dtype=BF16)
     args = sliding_plan, qkv, pool, table, _i32(lengths), out[:, :width]
-    expected, pages = ergo_sliding_attention.reference(*args)
-    actual, written = ergo_sliding_attention(*args)
-    assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
+    extra = _sliding_norm(lengths, rng) if fused else {}
+    raw = qkv.clone()
+    expected, pages = ergo_sliding_attention.reference(*args, **extra)
+    actual, written = ergo_sliding_attention(*args, **extra)
+    if fused:
+        # Normalized keys round to BF16 next to the FP64 norm's; values are copied.
+        assert torch.equal(qkv.view(torch.int16), raw.view(torch.int16))
+        diff = written.view(torch.int16) != pages.view(torch.int16)
+        changed = diff.flatten(1).any(1).nonzero().flatten()
+        values = table[:, 1].flatten()
+        assert not torch.isin(changed, values[values >= 0]).any()
+        if changed.numel():
+            assert_within_ulp(
+                written[changed].reshape(-1, 128),
+                pages[changed].reshape(-1, 128),
+                element_ulp=2.0,
+                rms_ulp=0.5,
+            )
+    else:
+        assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
     assert out[:, width:].isnan().all()
     torch.testing.assert_close(actual, expected, atol=0.012, rtol=0.017)
+
+
+def _sliding_norm(lengths: list[int], rng: torch.Generator) -> dict:
+    """Ergo's q/k norm weights and eps, and the verify rows' RoPE positions."""
+    weight = (1.0 + 0.2 * torch.randn(2, 128, device="cuda", generator=rng)).contiguous()
+    rows = torch.arange(9, dtype=torch.int32, device="cuda")
+    positions = torch.cat([(n - 9 + rows).clamp(min=0) for n in lengths]).contiguous()
+    return dict(qk_norm=(weight, 1e-12), rope=(positions, 1_000_000.0))
+
+
+@pytest.fixture(scope="module")
+def tep8_sliding_plans() -> tuple[SlidingAttention, SlidingAttention]:
+    """The plain and the fused TEP8 sliding plans."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    plain, fused = (
+        SlidingAttention(
+            device, get_env_enable_pdl(), kv_heads=1, splits=7, heads_per_kv=8, fused=f
+        )
+        for f in (False, True)
+    )
+    return plain, fused
+
+
+# MV2-EXCEPTION(unit-test): the fused plan promises the bits of ergo_qk_norm plus the plain plan
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [545],
+        [150000],
+        [83],
+        [9],
+        [548, 0],
+        [150000, 545, 9000],
+        [519, 83, 150000, 0],
+        [150000] * 10,
+        [545] * 15 + [0],
+    ],
+    ids=lambda v: f"{len(v)}x{v[0]}",
+)
+def test_sliding_fused_matches_norm_then_plain(
+    lengths: list[int], tep8_sliding_plans: tuple[SlidingAttention, SlidingAttention]
+) -> None:
+    """The fused plan on raw rows equals ergo_qk_norm's in-place norm + RoPE followed by the plain
+    plan, bit for bit: attention output and appended pool rows."""
+    plain, fused = tep8_sliding_plans
+    rng = torch.Generator(device="cuda").manual_seed(sum(lengths) + len(lengths))
+    batch = len(lengths)
+    end = (max(lengths) + 31) // 32
+    table = torch.full((batch, 2, end + 3), -1, device="cuda", dtype=torch.int32)
+    spans = [(max(0, n - 512 - 8) // 32, (n + 31) // 32) for n in lengths]
+    pages = sum(2 * (hi - lo) for lo, hi in spans)
+    perm = torch.randperm(max(pages, 1), device="cuda", generator=rng, dtype=torch.int32)
+    k = 0
+    for r, (lo, hi) in enumerate(spans):
+        for kv in range(2):
+            table[r, kv, lo:hi] = perm[k : k + hi - lo]
+            k += hi - lo
+    pool = torch.randn(max(pages, 1) + 2, 1, 32, 128, device="cuda", generator=rng).bfloat16()
+    qkv = (2 * torch.randn(9 * batch, 10 * 128, device="cuda", generator=rng)).bfloat16()
+    extra = _sliding_norm(lengths, rng)
+    weight, eps = extra["qk_norm"]
+    positions, theta = extra["rope"]
+    normed, raw = qkv.clone(), qkv.clone()
+    pool_a, pool_b = pool.clone(), pool.clone()
+    out_a = torch.zeros(9 * batch, 1024, device="cuda", dtype=BF16)
+    out_b = torch.zeros_like(out_a)
+    ergo_qk_norm(normed, weight, eps, 8, 1, 128, position_ids=positions, base=theta)
+    ergo_sliding_attention(plain, normed, pool_a, table, _i32(lengths), out_a)
+    ergo_sliding_attention(fused, raw, pool_b, table, _i32(lengths), out_b, **extra)
+    assert torch.equal(raw.view(torch.int16), qkv.view(torch.int16))
+    assert torch.equal(out_b.view(torch.int16), out_a.view(torch.int16))
+    assert torch.equal(pool_b.view(torch.int16), pool_a.view(torch.int16))
 
 
 def _verify(cell: Cell, rng: torch.Generator) -> None:
     s = cell.spec
     b, r, h, group = s["batch"], s["rows"], s["kv_heads"], s.get("group", 8)
     device = torch.device("cuda", torch.cuda.current_device())
-    if r == 16:
-        plan = PagedVerifyPlan.for_context_tiles(
-            torch.empty((4096, 1, 32, 128), device=device, dtype=BF16)
-        )
-        assert plan is not None
-    else:
-        plan = PagedVerifyPlan.build(
-            device, r, h, group, single_tep16=s.get("single_tep16", False) and get_env_enable_pdl()
-        )
+    plan = PagedVerifyPlan.build(
+        device, r, h, group, single_tep16=s.get("single_tep16", False) and get_env_enable_pdl()
+    )
     q = torch.randn(b * r, h * (group + 2), 128, device="cuda", dtype=BF16, generator=rng)[
         :, : h * group
     ]
     pages = (max(s["lengths"]) + 31) // 32 if "lengths" in s else 17
-    if r == 16:
-        pages = (b * r + 7 + 31) // 32
     pool = torch.randn(2 * pages, h, 32, 128, device="cuda", generator=rng).to(E4M3)
     table = torch.stack(
         [
@@ -273,10 +376,7 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
         ]
     ).view(b, 2, pages)
     lengths = torch.randint(r, 545, (b,), device="cuda", dtype=torch.int32, generator=rng)
-    if r == 16:
-        table = table[:1].expand(b, -1, -1)
-        lengths = torch.arange(r, b * r + 1, r, dtype=torch.int32, device=device) + 7
-    elif b == 1 and r == 1:
+    if b == 1 and r == 1:
         lengths.fill_(2)
         key, value = table[0, :, 0].tolist()
         _probe(q, pool[key], pool[value])
@@ -334,6 +434,29 @@ def _prefill(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
+def _cudnn(cell: Cell, rng: torch.Generator) -> None:
+    s = cell.spec
+    h, qs, kvs = s["kv_heads"], s["q"], s["kv"]
+    heads = 8 * h
+    # A packed cell reads Q from QKV rows that also carry K and V.
+    width = heads + 2 * h if s.get("packed") else heads
+    q = torch.randn(sum(qs), width, 128, device="cuda", dtype=BF16, generator=rng)[:, :heads]
+    # Staged histories hold E4M3 values widened to BF16.
+    k, v = torch.randn(2, sum(kvs), h, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    _check_attention(
+        ergo_cudnn_prefill,
+        q,
+        k,
+        v,
+        _i32(tuple(accumulate(qs, initial=0))),
+        _i32(tuple(accumulate(kvs, initial=0))),
+        torch.empty((sum(qs), heads, 128), dtype=BF16, device="cuda"),
+        torch.zeros(64 << 20, dtype=torch.uint8, device="cuda"),
+        max_q=max(qs),
+        max_kv=max(kvs),
+    )
+
+
 def _ragged(cell: Cell, rng: torch.Generator) -> None:
     qs, kvs = cell.spec["q"], cell.spec["kv"]
     q = torch.randn(sum(qs), 10, 128, device="cuda", dtype=BF16, generator=rng)[:, :8]
@@ -372,6 +495,33 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
+@functools.cache
+def _split_workspace(device: torch.device) -> SplitWorkspace:
+    return SplitWorkspace(device, SPLIT_ROWS)
+
+
+def _head_prefill(cell: Cell, rng: torch.Generator) -> None:
+    qs, kvs = cell.spec["q"], cell.spec["kv"]
+    # Staged histories hold E4M3 values widened to BF16.
+    k, v = torch.randn(2, sum(kvs), 1, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    q = torch.randn(sum(qs), 8, 128, device="cuda", dtype=BF16, generator=rng)
+    args = (
+        q,
+        k,
+        v,
+        _i32(tuple(accumulate(qs, initial=0))),
+        _i32(tuple(accumulate(kvs, initial=0))),
+        torch.full_like(q, torch.nan),
+        torch.zeros(64 << 20, dtype=torch.uint8, device="cuda"),
+        _split_workspace(q.device),
+    )
+    kw = dict(max_q=max(qs), max_kv=max(kvs))
+    expected = ergo_head_prefill.reference(*args, **kw)
+    # An average over many keys is small, so the gate scales errors by each row. BF16 P and the
+    # BF16 rounding of both results stay within 4 ulp of a row's scale and 2 ulp RMS.
+    assert_within_ulp(ergo_head_prefill(*args, **kw), expected, element_ulp=4.0, rms_ulp=2.0)
+
+
 @pytest.mark.parametrize(
     "op,cell,check",
     [
@@ -381,8 +531,10 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
             (ergo_stage_kv, _stage),
             (ergo_paged_verify, _verify),
             (ergo_paged_prefill, _prefill),
+            (ergo_cudnn_prefill, _cudnn),
             (ergo_ragged_prefill, _ragged),
             (ergo_split_context, _split),
+            (ergo_head_prefill, _head_prefill),
         )
         for cell in op.CELLS
     ],

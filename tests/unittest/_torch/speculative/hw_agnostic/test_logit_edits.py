@@ -65,8 +65,11 @@ class _Request:
         self.is_last_context_chunk = last_chunk
         self.tokens = list(tokens)
 
-    def get_tokens(self, beam_idx: int) -> list[int]:
-        return list(self.tokens)
+    def get_num_tokens(self, beam_idx: int) -> int:
+        return len(self.tokens)
+
+    def get_tokens_range(self, beam_idx: int, begin: int, end: int) -> list[int]:
+        return self.tokens[max(begin, 0) : end]
 
 
 class _StubSpecWorker(SpecWorkerBase):

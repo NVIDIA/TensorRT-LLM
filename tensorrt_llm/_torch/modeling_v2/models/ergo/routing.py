@@ -8,12 +8,14 @@ Ergo has no built-in fallback. A refusal states which requirements the deploymen
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-from tensorrt_llm._utils import get_hf_rope_theta, normalize_disagg_role
+from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled, normalize_disagg_role
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -27,8 +29,11 @@ _SMS = frozenset({(10, 3)})
 _Layout = tuple[int, int, bool, int, int]
 _TEP4 = (4, 1, False, 1, 4)
 _TEP8 = (8, 2, False, 1, 8)
+_TEP16 = (16, 4, False, 1, 16)
 _DEP8 = (8, 2, True, 1, 8)
 _DEP16 = (16, 4, True, 1, 16)
+# Only as a paged generation worker.
+_DEP32 = (32, 8, True, 1, 32)
 _LAYOUTS = frozenset(
     {
         _TEP4,
@@ -97,6 +102,137 @@ def _global_kv_dtype(args: TorchLlmArgs) -> str:
     return dtype
 
 
+def _shards_temperature_only_steps(args: TorchLlmArgs) -> bool:
+    """Whether temperature-only decode steps may run on vocabulary shards: they replay CUDA graphs
+    of their own, and no guided decoder or watermark reads the full-vocabulary logits."""
+    from tensorrt_llm.llmapi.llm_args import DecodeCudaGraphConfig
+
+    graphs = args.cuda_graph_config
+    return (
+        isinstance(graphs, DecodeCudaGraphConfig)
+        and (graphs.sampling_variants is None or "temperature_only" in graphs.sampling_variants)
+        and args.guided_decoding_backend is None
+        and args.watermark_config is None
+    )
+
+
+def _ergo_drafter_refusal(spec: DecodingBaseConfig) -> str | None:
+    """How the drafter checkpoint differs from the Ergo DSpark drafter, or None; also None while
+    its config.json is not local yet."""
+    from tensorrt_llm.llmapi.llm_args import (
+        is_dflash2_checkpoint,
+        translate_speculators_dspark_config,
+    )
+
+    path = os.path.join(str(spec.speculative_model), "config.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        draft = translate_speculators_dspark_config(json.load(f))
+    found = (draft.get("model_type"), draft.get("hidden_size"), draft.get("num_hidden_layers"))
+    dtype = draft.get("dtype", draft.get("torch_dtype"))
+    dflash2 = is_dflash2_checkpoint(draft.get("architectures"), draft.get("dflash_config") or {})
+    if found == ("qwen3", 8192, 5) and dtype in (None, "bfloat16") and not dflash2:
+        return None
+    return (
+        f"five BF16 Qwen3 layers of width 8192 without DFlash 2 features, got model_type "
+        f"{found[0]!r}, hidden_size {found[1]}, {found[2]} layers, dtype {dtype!r}, "
+        f"DFlash 2 {dflash2}"
+    )
+
+
+def _device_sms() -> int:
+    """SMs of the device this deployment will run on."""
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+
+def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
+    """What the DEP32 generation worker's paired expert launch with replica slots needs and this
+    deployment lacks: each would leave it on the standard expert exchange or the plain launch."""
+    from .ops.moe.context_experts import DecodeExperts
+
+    cfg, moe = config.pretrained_config, args.moe_config
+    protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
+    # PyTorch reads PYTORCH_ALLOC_CONF only while PYTORCH_CUDA_ALLOC_CONF is unset.
+    alloc_conf = _worker_env(args, "PYTORCH_CUDA_ALLOC_CONF")
+    if alloc_conf is None:
+        alloc_conf = _worker_env(args, "PYTORCH_ALLOC_CONF") or ""
+    alloc_conf = alloc_conf.replace(" ", "").lower()
+    widths = (cfg.shared_intermediate_size, cfg.moe_intermediate_size)
+    requirements = [
+        (
+            "programmatic dependent launch (TRTLLM_ENABLE_PDL unset or 1)",
+            _worker_env(args, "TRTLLM_ENABLE_PDL") in (None, "1"),
+        ),
+        ("MPI", not mpi_disabled()),
+        (
+            "the overlap scheduler, whose loop moves hot experts into the replica slots",
+            not args.disable_overlap_scheduler,
+        ),
+        ("decode CUDA graphs", args.cuda_graph_config is not None),
+        (
+            "no deterministic mode",
+            _worker_env(args, "FORCE_DETERMINISTIC") != "1"
+            and not torch.are_deterministic_algorithms_enabled(),
+        ),
+        # Unset only: the paired shared expert declines any value and the exchange an empty one.
+        ("TRTLLM_FORCE_COMM_METHOD unset", _worker_env(args, "TRTLLM_FORCE_COMM_METHOD") is None),
+        ("no fault-tolerance mode", _worker_env(args, "TLLM_FAULT_TOLERANCE_MODE") != "1"),
+        (
+            "the sentinel protocol of the NVLink one-sided exchange "
+            "(TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL unset, auto or sentinel)",
+            protocol is None or protocol.lower() in ("auto", "sentinel"),
+        ),
+        (
+            "TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB unset",
+            not _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB"),
+        ),
+        (
+            "moe_config.tactic unset and use_low_precision_moe_combine off",
+            moe.tactic is None and not moe.use_low_precision_moe_combine,
+        ),
+        ("shared_intermediate_size 8192 and moe_intermediate_size 4096", widths == (8192, 4096)),
+        ("aarch64 hosts", platform.machine().lower() == "aarch64"),
+        (
+            "the native CUDA allocator (no backend:cudaMallocAsync in PYTORCH_CUDA_ALLOC_CONF, "
+            "or in PYTORCH_ALLOC_CONF when the former is unset)",
+            "backend:cudamallocasync" not in alloc_conf,
+        ),
+        (f"GPUs with {DecodeExperts.num_sms} SMs (GB300)", _device_sms() == DecodeExperts.num_sms),
+    ]
+    # The loader sets the captured batch sizes with the serving limits.
+    if config.max_batch_size is not None:
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
+            SENTINEL_MAX_TOKENS_ENV,
+        )
+
+        from .dp_generation import GenerationDecodeTarget
+        from .kernels.paged_verify_launch import QUERY_ROWS
+        from .ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH
+
+        rows = DecodeExperts.verify_rows
+        # The exchange carries the largest verification step: paired ranks size it to the batch.
+        step = QUERY_ROWS * min(
+            max(GenerationDecodeTarget._verify_batch_limit, config.max_batch_size),
+            DEP16_MAX_VERIFY_BATCH,
+        )
+        limit = (_worker_env(args, SENTINEL_MAX_TOKENS_ENV) or "").strip()
+        requirements.append(
+            (
+                f"{SENTINEL_MAX_TOKENS_ENV} unset or at least {step}",
+                not limit or (limit.isdigit() and int(limit) >= step),
+            )
+        )
+        requirements.append(
+            (
+                f"a decode CUDA graph of {rows[0] // QUERY_ROWS} to {rows[-1] // QUERY_ROWS} "
+                "requests per rank",
+                any(batch * QUERY_ROWS in rows for batch in config.cuda_graph_batch_sizes),
+            )
+        )
+    return [what for what, met in requirements if not met]
+
+
 def _validate_paged_worker(
     config: ModelConfig, args: TorchLlmArgs, layout: _Layout, raw_role: str | None
 ) -> None:
@@ -161,12 +297,12 @@ def _validate_paged_worker(
         )
     graph = args.prefill_cuda_graph_backend.value
     prefill = role == "context" and layout == _TEP4 and graph == "breakable"
-    decode = role == "generation" and layout == _TEP8 and graph == "disabled"
+    decode = role == "generation" and layout in (_TEP8, _TEP16) and graph == "disabled"
     if mapping.enable_attention_dp:
         # Each DP rank holds all heads. Only the prefill worker may admit mixed
         # context requests. Neither worker captures a breakable prefill graph.
         context_dp = role == "context" and layout == _DEP8
-        generation_dp = role == "generation" and layout == _DEP16
+        generation_dp = role == "generation" and layout in (_DEP16, _DEP32)
         if (
             graph != "disabled"
             or not (context_dp or generation_dp)
@@ -174,7 +310,7 @@ def _validate_paged_worker(
             or mapping.tp_size != mapping.world_size
         ):
             raise NoTarget(
-                "Paged attention DP requires a DEP8 context or DEP16 generation worker "
+                "Paged attention DP requires a DEP8 context or DEP16 or DEP32 generation worker "
                 "with prefill graphs disabled"
             )
     elif (
@@ -183,13 +319,22 @@ def _validate_paged_worker(
         or not (prefill or decode)
     ):
         raise NoTarget(
-            "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 generation worker"
+            "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 or "
+            "four-tray TP16 generation worker"
         )
+    # The TP16 generation worker has no drafter path but the Ergo drafter's own operations.
+    if role == "generation" and layout == _TEP16:
+        drafter = _ergo_drafter_refusal(spec)
+        if drafter is not None:
+            raise NoTarget(f"Paged TP16 generation requires the Ergo DSpark drafter: {drafter}")
 
     # The loader resolves the model once for defaults before it sets the serving limits.
     if config.max_batch_size is not None:
         tp = 1 if mapping.enable_attention_dp else mapping.attn_tp_size
-        kv_heads = cfg.num_key_value_heads // tp
+        # A TP16 rank holds one KV head, replicated on its neighbor.
+        kv_heads = max(1, cfg.num_key_value_heads // tp)
+        if layout == _TEP16 and config.max_batch_size != 1:
+            raise NoTarget("Paged TP16 generation requires max_batch_size 1")
         if mapping.enable_attention_dp:
             # The context rank can stage 32 histories and partitions generation into
             # independent request groups. Decode uses up to 128 request/head pairs.
@@ -205,6 +350,15 @@ def _validate_paged_worker(
     shared = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
     if _worker_env(args, shared) not in ("1", "auto"):
         raise NoTarget(f"Paged Ergo requires {shared}=1 or auto")
+
+    # DEP32 has no slower expert path to fall back on.
+    if layout == _DEP32:
+        missed = _dep32_unmet(config, args)
+        if missed:
+            raise NoTarget(
+                "Paged DEP32 generation runs only its paired expert launch with replica slots, "
+                "which requires " + "; ".join(missed)
+            )
 
 
 def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
@@ -432,8 +586,8 @@ def route(
             "first_dense_intermediate_size",
         )
     )
-    # Only the four-tray aggregate serves one complete KV head per pair of ranks.
-    replicate_kv = mixed_global and attn_tp == 16 and split[0] == 64 and split[1] == 8
+    # Four-tray mixed KV serves one complete KV head per pair of ranks.
+    replicate_kv = (mixed_global or paged) and attn_tp == 16 and split[0] == 64 and split[1] == 8
     splits_evenly = all(
         isinstance(size, int) and (size % attn_tp == 0 or (index == 1 and replicate_kv))
         for index, size in enumerate(split)
@@ -489,11 +643,12 @@ def route(
     # Mixed KV views bind a fixed page extent for each layer. Pool growth would invalidate it.
     if (mixed_global or paged) and llm_args.kv_cache_config.enable_kv_pool_rebalance:
         raise NoTarget("Ergo global FP8 KV requires fixed pool sizes")
-    tep16 = replicate_kv and layout == (16, 4, False, 1, 16)
+    tep16 = replicate_kv and layout == _TEP16
+    dep32 = paged and layout == _DEP32
     breakable = (
         prefill_graph == "breakable"
         and dspark
-        and (layout == _TEP8 or (mixed_global and layout == _TEP4) or tep16)
+        and (layout == _TEP8 or (mixed_global and (layout == _TEP4 or tep16)))
     )
     every = checkpoint.get("global_attention_every_n_layers")
     window = checkpoint.get("local_attention_window")
@@ -713,13 +868,30 @@ def route(
                 f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size}",
                 "attention TP or DP at 4 ranks in one node, at 8 ranks in one eight-GPU node "
                 "or over two four-GPU nodes, or attention DP or mixed KV TP at 16 ranks over four four-GPU "
-                "nodes, the experts over an EP group of every rank",
-                layout in _LAYOUTS or tep16,
+                "nodes, or a paged attention-DP generation worker at 32 ranks over eight four-GPU nodes, "
+                "the experts over an EP group of every rank",
+                layout in _LAYOUTS or tep16 or dep32,
             ),
         )
         if not met
     ]
-    refusal = placement_refusal(model_config, llm_args, layout)
+    # TP16 balances online replicas in every short decode step, paged TP8 in captured PDL steps.
+    online_layout = tep16 or (
+        paged
+        and layout == _TEP8
+        and normalize_disagg_role(raw_role) == "generation"
+        and llm_args.cuda_graph_config is not None
+        and _worker_env(llm_args, "TRTLLM_ENABLE_PDL") in (None, "1")
+    )
+    # Moves run in the overlap loop over MPI and can change the rounding of a repeated batch.
+    online_worker = (
+        online_layout
+        and not llm_args.disable_overlap_scheduler
+        and not mpi_disabled()
+        and _worker_env(llm_args, "FORCE_DETERMINISTIC") != "1"
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+    refusal = placement_refusal(model_config, llm_args, layout, online_worker)
     if refusal is not None:
         unmet.append(refusal)
     if unmet:
@@ -731,6 +903,13 @@ def route(
         _validate_paged_worker(model_config, llm_args, layout, raw_role)
 
     if tep16:
+        if paged:
+            from .ergo_mxfp4__sm_103__tep16.modeling import (
+                ModelingV2ErgoMxfp4Sm103Paged as Tep16Generation,
+            )
+
+            model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
+            return Tep16Generation
         from .ergo_mxfp4__sm_103__tep16.modeling import ModelingV2ErgoMixedGlobalKV as Tep16GlobalKV
 
         return Tep16GlobalKV
@@ -741,6 +920,9 @@ def route(
                 ModelingV2ErgoMxfp4Sm103Paged as Tep8Generation,
             )
 
+            model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(
+                llm_args
+            )
             return Tep8Generation
         if mixed_global:
             from .ergo_mxfp4__sm_103__tep8.modeling import (
@@ -767,6 +949,17 @@ def route(
 
         return ModelingV2ErgoDep8
 
+    if dep32:
+        from .ergo_mxfp4__sm_103__dep32.modeling import (
+            ModelingV2ErgoPagedAttentionDP as Dep32Generation,
+        )
+
+        model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
+        # Only the overlap loop calls the executor events that move experts between steps.
+        model_config.extra_attrs["ergo_overlap_scheduler"] = not llm_args.disable_overlap_scheduler
+        model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(llm_args)
+        return Dep32Generation
+
     if layout == _DEP16:
         if paged:
             from .ergo_mxfp4__sm_103__dep16.modeling import (
@@ -774,6 +967,12 @@ def route(
             )
 
             model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
+            # Only the overlap loop calls the executor events that move experts between steps.
+            overlap = not llm_args.disable_overlap_scheduler
+            model_config.extra_attrs["ergo_overlap_scheduler"] = overlap
+            model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(
+                llm_args
+            )
             return Dep16Generation
         from .ergo_mxfp4__sm_103__dep16.modeling import ModelingV2ErgoDep16
 

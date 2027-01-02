@@ -247,6 +247,7 @@ def test_executor_factory_enables_chunk_item_scheduling_only_for_v2(
         spec_config=None,
         mapping=mapping,
         mm_encoder_item_scheduling_enabled=True,
+        disagg_gen_prefetch_requests=0,
         mm_encoder_cache=TensorLRUCache(8),
         encoder_batch_size=2,
         encoder_max_num_tokens=8,

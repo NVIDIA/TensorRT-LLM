@@ -138,6 +138,8 @@ from .ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from .ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from .ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_balanced_slots, ergo_replica_router
 from .ops.moe.ergo_router import DOT_ROWS, ergo_prefill_router, ergo_router, ergo_router_logits
+from .ops.moe.ergo_shared_context_experts import ergo_shared_context_experts
+from .ops.moe.ergo_shared_route import ergo_shared_route
 from .ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
     ergo_feed_forward_join,
@@ -153,6 +155,7 @@ if TYPE_CHECKING:
     from types import SimpleNamespace, TracebackType
 
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.pyexecutor.forward_progress import LayerProgress
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
@@ -162,6 +165,9 @@ if TYPE_CHECKING:
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
     from .ops.moe.context_experts import ContextExperts, DecodeExperts
+    from .ops.moe.decode_placement import DecodePlacement
+    from .ops.moe.expert_placement import ExpertPlacement
+    from .ops.moe.online_replicas import OnlineReplicas
     from .ops.residual.ergo_gated_residual import VerifyResidualPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
@@ -262,11 +268,12 @@ class LayerWeights(NamedTuple):
 
 
 class ExpertStep(NamedTuple):
-    """The residual writes quantized inputs directly to the selected expert workspace."""
+    """The residual writes quantized inputs directly to the selected expert workspace.
+    `forward` takes a layer's weights, `x`, `h`, the next norm and the layer's index."""
 
     inputs: tuple[torch.Tensor, torch.Tensor]
     forward: Callable[
-        [LayerWeights, torch.Tensor, torch.Tensor, torch.Tensor],
+        [LayerWeights, torch.Tensor, torch.Tensor, torch.Tensor, int],
         tuple[torch.Tensor, torch.Tensor],
     ]
 
@@ -292,7 +299,7 @@ def _layer_views(
         )
         owner = (
             ExpertShard(*(v[: d.local_experts] for v in slots))
-            if slots is not None and d.replica_offset is not None
+            if slots is not None and d.local_slots > d.local_experts
             else slots
         )
         layers.append(
@@ -371,12 +378,13 @@ def prepare_expert_exchange(
     config = core.model_config
     mapping = config.mapping
     comm = MnnvlMemory.get_comm(mapping)
-    verify = mapping.moe_ep_size == 16
+    # The DEP16 and DEP32 generation workers verify through the sentinel protocol; DEP8 prefills.
+    verify = mapping.moe_ep_size in (16, 32)
     supported = (
         enabled
         and config.use_cuda_graph == verify
         and platform.machine().lower() == "aarch64"
-        and comm.Get_size() == mapping.moe_ep_size in (8, 16)
+        and comm.Get_size() == mapping.moe_ep_size in (8, 16, 32)
         and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank == mapping.rank
         and config.moe_tactic is None
         and not config.use_low_precision_moe_combine
@@ -498,7 +506,11 @@ class _TargetEmbedding(nn.Module):
 
 class ErgoDecoder(DecoderModel):
     _shared_group: list[int] | None = None
+    # Empty expert slots per rank after its own experts, which the decode placement fills.
+    _decode_replicas = 0
     _mixed_global = False
+    # The progress that both step targets report (RuntimeHooks.late_context_schedule).
+    layer_progress: LayerProgress | None = None
 
     def __init__(
         self,
@@ -565,13 +577,14 @@ class ErgoDecoder(DecoderModel):
         if prepare_global_attention is not None:
             self._declare_global_storage()
 
-        self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group)
+        self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group, self._decode_replicas)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
-        if model_config.moe_load_balancer is not None:
+        # The engine balances static replicas only; the decode target moves online ones itself.
+        if model_config.moe_load_balancer is not None and not self.dims.online_replicas:
             from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
 
             slots = EplbSlots.from_assignments(
-                replica_assignments(m.moe_ep_size),
+                replica_assignments(m.moe_ep_size, self.dims.local_experts),
                 self.dims.num_experts,
                 m.moe_ep_size,
                 m.moe_ep_rank,
@@ -604,6 +617,8 @@ class ErgoDecoder(DecoderModel):
         self._prefill: "LayerTarget | None" = None
         self._decode: "LayerTarget | None" = None
         self._decode_experts: DecodeExperts | None = None
+        self._expert_placement: ExpertPlacement | None = None
+        self._decode_placement: DecodePlacement | None = None
 
     def _declare_global_storage(self) -> None:
         cfg = self.checkpoint
@@ -627,6 +642,16 @@ class ErgoDecoder(DecoderModel):
         if decode._collective is not None:
             self.add_module("_row_exchange", decode._collective.whole_rows)
         self._prefill, self._decode = prefill, decode
+
+    @property
+    def online_replicas(self) -> OnlineReplicas | None:
+        """The online expert replicas that the decode target moves between steps, or None."""
+        return None if self._decode is None else self._decode._replicas
+
+    @property
+    def decode_placement(self) -> DecodePlacement | None:
+        """The placement that moves routed experts between steps, or None."""
+        return self._decode_placement
 
     def _build_targets(self, tp_sum: Callable) -> tuple[LayerTarget, LayerTarget]:
         layers = _layer_views(self.w, self.dims, self.is_local)
@@ -720,6 +745,19 @@ def _rows_per_generation(
     return rows
 
 
+def _padding_slots(
+    spec_metadata: DFlashSpecMetadata | None, requests: int
+) -> tuple[torch.Tensor, int] | None:
+    """The step's per-request sampler slots and the slot of CUDA-graph padding requests. The
+    engine publishes `dummy_slot_row` only with a slot table that it rewrites every step."""
+    if spec_metadata is None or spec_metadata.is_ragged_verify:
+        return None
+    slots, dummy = spec_metadata.batch_slot_ids, spec_metadata.dummy_slot_row
+    if slots is None or dummy <= 0 or slots.numel() < requests:
+        return None
+    return slots[:requests], dummy
+
+
 def _static_experts(feature: MoeLoadBalancer) -> bool:
     return feature.mode == "static" and feature.moe_ep_size in (8, 16)
 
@@ -734,13 +772,40 @@ class LayerTarget:
     _decode: bool
     _single_request_prefill = False
     _bind_context_batch = False
+    # Full-head context-only steps normalize q/k per four-row tile and k-head group.
     _group_context_qk = False
     _use_prefill_experts = False
     _verify_residual: VerifyResidualPlan | None = None
     _use_row_join = False
+    # Short MoE joins fold the expert route reduction at every token count they serve.
+    _fold_short_joins = False
+    # Short collective joins launch with programmatic dependent launch.
+    _pdl_short_joins = False
+    # TP8 MoE joins send the shared expert's partial before the routed rows exist.
+    _early_shared_joins = False
+    # Folding joins read their routing ids, weights and expert norms before the PDL wait.
+    _fold_preload = False
+    # Early short TP8 MoE joins multicast the routed partial to every rank.
+    _oneshot_routed = False
+    # Shared-memory carveout percent of the short collective joins (0 keeps the driver's choice).
+    _join_carveout = 0
+    # Whole-row joins hint the weights of the projections after them into L2.
+    _row_prefetch = False
+    # Captured Q/K norms launch with programmatic dependent launch.
+    _pdl_qk_norm = False
+    # Global layers hand the q/k norm to the attention's KV append launch.
+    _fold_global_qk_norm = False
+    # Uniform verify steps of four-row q/k norm tiles hand it there as well.
+    _fold_verify_qk_norm = False
+    # The decode target moves online expert replicas between steps.
+    _online_replicas = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
+    # Verification steps whose sliding attention normalizes and rotates the raw local rows itself.
+    _fused_sliding_rows: frozenset[int] = frozenset()
+    # Decode expert launches of at most this many rows let CTAs claim their units dynamically.
+    _short_expert_rows = 0
 
     def __init__(
         self,
@@ -760,6 +825,10 @@ class LayerTarget:
         self._enable_pdl = get_env_enable_pdl()
         cfg = core.checkpoint
         d = core.dims
+        if decode and d.online_replicas and not self._online_replicas:
+            raise ValueError(
+                "Online expert replicas run only on the paged TP8 generation and TP16 decode targets"
+            )
         w = core.w
         device = w["final_norm"].device
         mapping = core.model_config.mapping
@@ -782,10 +851,20 @@ class LayerTarget:
             and (d.heads_kv, cfg.head_dim, core.theta) == (1, 128, 1_000_000.0)
             and d.dtype == torch.bfloat16
         )
+        # Fixed here: every prefill step of the context worker carries context rows only.
+        self._context_qk_groups = (
+            self._group_context_qk
+            and core.attention_dp
+            and (d.heads_q, d.heads_kv, cfg.head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
+            and core.theta == 1_000_000.0
+        )
         self._decode_expert_plan = None
         self._dp_verify_experts: Callable[..., torch.Tensor] | None = None
         self._replica_plan = None
         self._balance_plan: tuple[BalancedSlotPlan, DecodeExpertPlan] | None = None
+        # Online replicas: their per-layer tables, and the balancer of joint-routed short steps.
+        self._replicas: OnlineReplicas | None = None
+        self._short_balance: BalancedSlotPlan | None = None
         self._router_plan = None
         self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
             ergo_router_logits
@@ -800,6 +879,8 @@ class LayerTarget:
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
         self._expert_ranks = mapping.moe_ep_size
+        # TEP8 expert launches load every route id in one round before building their tile tables.
+        self._preload_expert_ids = mapping.world_size == 8
         if (
             specialized
             and decode
@@ -812,7 +893,11 @@ class LayerTarget:
             from .kernels.routed_experts import DecodeExpertPlan
 
             self._decode_expert_plan = DecodeExpertPlan.build(
-                device, d.local_experts, enable_pdl=self._enable_pdl
+                device,
+                d.local_experts,
+                enable_pdl=self._enable_pdl,
+                short_rows=self._short_expert_rows,
+                preload_ids=self._preload_expert_ids,
             )
             short_replicas = d.replica_offset is not None and (
                 not self._balance_rows or (self._enable_pdl and core.model_config.use_cuda_graph)
@@ -831,9 +916,16 @@ class LayerTarget:
                     offset,
                     local,
                     enable_pdl=self._enable_pdl,
+                    short_pdl=self._pdl_short_joins,
+                    fold_all=self._fold_short_joins,
+                    early_shared=self._early_shared_joins,
+                    fold_preload=self._fold_preload,
+                    oneshot_routed=self._oneshot_routed,
+                    short_carveout=self._join_carveout,
+                    row_prefetch=self._row_prefetch,
                     whole_rows=self._use_row_join
                     and d.replica_offset is not None
-                    and d.local_slots == 64
+                    and d.local_slots > d.local_experts
                     and core.model_config.use_cuda_graph
                     and not mpi_disabled()
                     and mpi_comm().Get_size() == mapping.tp_size
@@ -858,6 +950,7 @@ class LayerTarget:
             else None
         )
         self._layers = layers
+        self._layer_progress = core.layer_progress
         self._tp_sum = tp_sum
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False,
         # where the values are unused.
@@ -865,7 +958,7 @@ class LayerTarget:
         # The MoE kernel's three output-scale operands; MXFP4 weights with MXFP8 activations
         # leave them at 1.
         ones = torch.ones(d.local_slots, dtype=torch.float32, device=device)
-        self._scale_ones = ones[: d.local_experts] if d.replica_offset is not None else ones
+        self._scale_ones = ones[: d.local_experts]
         self._slot_ones = ones
         # The fp8 pool's write and read scales, both 1.0: the kernels dereference them
         # whenever the pool is quantized. None over a bf16 pool.
@@ -900,14 +993,39 @@ class LayerTarget:
         from .kernels.routed_experts import DecodeExpertPlan
 
         self._replica_plan = DecodeExpertPlan.build(
-            device, self.core.dims.local_slots, enable_pdl=self._enable_pdl
+            device,
+            self.core.dims.local_slots,
+            enable_pdl=self._enable_pdl,
+            short_rows=self._short_expert_rows,
+            preload_ids=self._preload_expert_ids,
         )
-        self._router_plan = ReplicaRouterPlan.build(device, self._expert_ranks, self._enable_pdl)
+        self._router_plan = ReplicaRouterPlan.build(
+            device, self._expert_ranks, self._enable_pdl, self.core.dims.online_replicas
+        )
+
+    def _replica_rows(self, layer: int) -> tuple[torch.Tensor, ...]:
+        """The replica table and statistics row the balancers read under online replicas."""
+        return () if self._replicas is None else self._replicas.rows(layer)
+
+    def _route_ready(
+        self, joint: SharedProjectionPlan, rows: int
+    ) -> tuple[torch.Tensor, int] | None:
+        """The ready count of a joint routing launch of `rows` rows, if `_moe_feed_forward` runs a
+        balanced slot assignment after it."""
+        if (self._balance_plan is not None and rows in self._balance_rows) or (
+            self._short_balance is not None and 0 < rows <= MAX_REPLICA_ROWS
+        ):
+            return joint.route_ready(rows)
+        return None
 
     def _bind_expert_step(
-        self, rows: int, spec_metadata: DFlashSpecMetadata | None
+        self,
+        rows: int,
+        spec_metadata: DFlashSpecMetadata | None,
+        padding: tuple[torch.Tensor, int] | None,
     ) -> ExpertStep | None:
-        """Optionally bind a verification schedule for a uniform batch across all ranks."""
+        """Optionally bind a verification schedule for a uniform batch across all ranks.
+        `padding` (`_padding_slots`) keeps padding requests' rows out of the expert exchange."""
         return None
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
@@ -979,7 +1097,7 @@ class LayerTarget:
         ):
             local_step = thop_attention.bind_context(attention_window_size=core.window, **fixed)
 
-        def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
+        def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int, **extra) -> torch.Tensor:
             local = self._layers[layer].is_local
             if local and local_step is not None:
                 return local_step(qkv, out, layer)
@@ -989,6 +1107,7 @@ class LayerTarget:
                 local_layer_idx=layer,
                 attention_window_size=core.window if local else full_window,
                 **fixed,
+                **extra,
             )
 
         return attend
@@ -1097,9 +1216,18 @@ class LayerTarget:
             if core.comm is not None
             else (None, None)
         )
+        # MV2-EXCEPTION(target): without the overlap loop, no executor event would move the experts
+        if context_plan is not None and core._expert_placement is not None:
+            # Every rank takes the native exchange at the same steps, so placements change together.
+            core._expert_placement.step()
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
-        expert_output = context_plan.inputs(num_tokens) if context_plan is not None else None
+        # A step above one native launch quantizes into its own rows; each launch copies its part.
+        expert_output = (
+            context_plan.inputs(num_tokens)
+            if context_plan is not None and len(context_chunks) == 1
+            else None
+        )
         expert_join_sms = (
             context_plan.num_sms
             if context_plan is not None
@@ -1123,33 +1251,34 @@ class LayerTarget:
         )
         expert_opts = attn_opts
         expert_step = None
+        # An exchange of local rows routes the rows of CUDA-graph padding requests to no expert.
+        padding = _padding_slots(spec_metadata, attn_metadata.num_seqs) if uniform_verify else None
         if uniform_verify and expert_join_sms and pdl:
             if dp_sizes is None:
-                expert_step = self._bind_expert_step(num_tokens, spec_metadata)
+                expert_step = self._bind_expert_step(num_tokens, spec_metadata, padding)
             if expert_step is not None:
                 expert_output = expert_step.inputs
-            elif self._verify_residual is not None:
+            if self._verify_residual is not None:
                 expert_opts = {**attn_opts, "verify_plan": self._verify_residual}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
         attention = projected or self._body_attention(attn_metadata, spec_metadata)
         # Full-head context and verification batches share Q/K weights and RoPE frequencies.
-        group_qk_rows = (
+        group_qk_rows = self._context_qk_groups or (
             core.attention_dp
             and (d.heads_q, d.heads_kv, head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
             and core.theta == 1_000_000.0
-            and (
-                uniform_verify
-                or (
-                    self._group_context_qk
-                    and not captured
-                    and 0 < attn_metadata.num_contexts == attn_metadata.num_seqs
-                    and num_tokens == attn_metadata.num_ctx_tokens
-                )
-            )
+            and uniform_verify
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
+        fold_qk_norm = self._fold_global_qk_norm or (
+            self._fold_verify_qk_norm and uniform_verify and group_qk_rows
+        )
+        # Raw rows need fused local RoPE: the separate RoPE below would rotate them before the plan does.
+        raw_local_rows = (
+            fuse_local_rope and uniform_verify and num_tokens in self._fused_sliding_rows
+        )
         # The joint projection keeps the full-grid exchange off concurrent auxiliary streams.
         whole_rows = (
             uniform_verify
@@ -1158,7 +1287,7 @@ class LayerTarget:
             and self._balance_plan is not None
             and num_tokens in self._balance_rows
             and self._shared_projection is not None
-            and num_tokens in self._shared_projection.rows
+            and num_tokens in self._shared_projection.route_rows
         )
         try:
             for i, L in enumerate(self._layers):
@@ -1167,17 +1296,27 @@ class LayerTarget:
                 if projected is not None:
                     attn_out = projected(x, attn_out, i)
                 else:
-                    qkv = ergo_qk_norm(
-                        ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
-                        self._qk_weight[i],
-                        eps,
-                        d.heads_q,
-                        d.heads_kv,
-                        head_dim,
-                        position_ids=pos if L.is_local and fuse_local_rope else None,
-                        base=core.theta,
-                        group_rows=group_qk_rows,
-                    )
+                    qkv = self._project(x, L.qkv, "qkv", captured, pdl)
+                    extra = {}
+                    if fold_qk_norm and not L.is_local:
+                        # The attention's KV append launch normalizes q and k first.
+                        extra = dict(qk_norm=(self._qk_weight[i], eps))
+                    elif L.is_local and raw_local_rows:
+                        extra = dict(qk_norm=(self._qk_weight[i], eps), rope=(pos, core.theta))
+                    else:
+                        qkv = ergo_qk_norm(
+                            qkv,
+                            self._qk_weight[i],
+                            eps,
+                            d.heads_q,
+                            d.heads_kv,
+                            head_dim,
+                            position_ids=pos if L.is_local and fuse_local_rope else None,
+                            base=core.theta,
+                            group_rows=group_qk_rows,
+                            enable_pdl=captured and pdl and self._pdl_qk_norm,
+                            head_groups=self._context_qk_groups,
+                        )
                     if L.is_local and not fuse_local_rope:
                         qkv = fused_qk_norm_rope(
                             qkv,
@@ -1194,11 +1333,15 @@ class LayerTarget:
                             position_ids=pos,
                             is_qk_norm=False,
                         )
-                    attn_out = attention(qkv, attn_out, i)
+                    attn_out = attention(qkv, attn_out, i, **extra)
                 partial = self._project(attn_out, L.o, "o", captured, pdl)
                 if projections is not None and L.router is not None:
                     projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
                 expert_input = None
+                # Whole-row joins bring the next projections' weights into L2 under their exchange.
+                hint = (
+                    collective is not None and collective is self._row_join and self._row_prefetch
+                )
                 if collective is not None:
                     operands = (
                         collective,
@@ -1212,7 +1355,19 @@ class LayerTarget:
                     if L.router is None:
                         h, x = ergo_collective_join(*operands)
                     else:
-                        h, x, data, scales = ergo_collective_join(*operands, quant=True)
+                        # Only the joint and shared-down CTAs that start after the join read late.
+                        late = ()
+                        if hint:
+                            late = self._shared_projection.late_weights(
+                                num_tokens,
+                                collective.spare_row_ctas(False, num_tokens),
+                                L.shared_up,
+                                L.router,
+                                L.shared_down,
+                            )
+                        h, x, data, scales = ergo_collective_join(
+                            *operands, quant=True, l2_prefetch=late
+                        )
                         expert_input = (data, scales)
                 else:
                     o = self._tp_sum(partial)
@@ -1279,7 +1434,7 @@ class LayerTarget:
                         )
                     del up, f
                 elif expert_step is not None:
-                    h, x = expert_step.forward(L, x, h, next_norm)
+                    h, x = expert_step.forward(L, x, h, next_norm, i)
                 else:
                     prefetch = None
                     if projections is not None and i + 1 < len(self._layers):
@@ -1300,10 +1455,17 @@ class LayerTarget:
                         prefetch,
                         context_chunks,
                         context_plan,
+                        layer=i,
+                        padding=padding,
+                        l2_prefetch=(self._layers[i + 1].qkv,)
+                        if hint and i + 1 < len(self._layers)
+                        else (),
                     )
                 # The drafter conditions on the residual stream after this layer, before any norm.
                 if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                     spec_metadata.maybe_capture_hidden_states(i, h)
+                if self._layer_progress is not None:
+                    self._layer_progress.on_layer(i, len(self._layers))
         finally:
             if projections is not None:
                 projections.finish()
@@ -1324,10 +1486,13 @@ class LayerTarget:
         prefetch: Callable[[], None] | None = None,
         context_chunks: list[list[int]] | None = None,
         context_plan: ContextExperts | None = None,
+        *,
+        layer: int,
+        padding: tuple[torch.Tensor, int] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
-        the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
-        `captured` is whether the step runs for a CUDA graph."""
+        """A MoE layer's feed-forward sublayer on `x` `[T, H]` and stream `h`: the next stream
+        and the next sublayer's input. `padding` keeps padding rows out of an expert exchange."""
         core = self.core
         cfg = core.checkpoint
         d = core.dims
@@ -1337,7 +1502,7 @@ class LayerTarget:
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         group = core._shared_group
         joint = self._shared_projection if captured and pdl else None
-        if joint is not None and num_tokens not in joint.rows:
+        if joint is not None and num_tokens not in joint.route_rows:
             joint = None
         # The fused context exchange requires full device residency on every rank.
         side = self._shared_stream if joint is None and context_plan is None else None
@@ -1358,49 +1523,63 @@ class LayerTarget:
                 router_stream.wait_stream(main)
             side.wait_stream(main)
         routes = None
+        shared = None
+        # The joint routing launch's ready count, which the balanced slot assignment must consume.
+        ready = None
         fused_prefill = self._tp16_prefill and num_tokens > 0
-        with torch.cuda.stream(side) if side is not None else nullcontext():
-            sizes = None
-            shared_input = x
-            if group is not None:
-                sizes = [dp_sizes[r] for r in group] if dp_sizes is not None else None
-                shared_input = allgather(x, sizes, group)
-            up = (
-                L.shared_up
-                if joint is not None
-                else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
-            )
-            del shared_input
-            if fused_prefill or joint is not None:
-                ids, weights, up = ergo_prefill_router(
-                    x,
-                    L.router,
-                    L.router_bias,
-                    cfg.moe_routed_scaling_factor,
-                    up,
-                    enable_pdl=pdl,
-                    plan=joint,
+        # The native context exchange runs the shared expert inside its expert launch.
+        if context_plan is None:
+            with torch.cuda.stream(side) if side is not None else nullcontext():
+                sizes = None
+                shared_input = x
+                if group is not None:
+                    sizes = [dp_sizes[r] for r in group] if dp_sizes is not None else None
+                    shared_input = allgather(x, sizes, group)
+                up = (
+                    L.shared_up
+                    if joint is not None
+                    else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
                 )
-                routes = (ids, weights)
-            else:
-                up = self._activate(up, pdl)
-            if joint is not None:
-                shared = ergo_decode_projection(
-                    up, L.shared_down, "shared_down", joint, captured, pdl
-                )
-            elif group is not None:
-                partial = cublas_mm(up, L.shared_down)
-                shared = ergo_reduce_scatter(
-                    partial,
-                    sizes,
-                    group,
-                    core.rank - group[0],
-                    # Uniform G2 steps consume both BF16 contributions in the residual join.
-                    defer_sum=side is not None and sizes is None and len(group) == 2,
-                )
-                del partial
-            else:
-                shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
+                del shared_input
+                if fused_prefill:
+                    ids, weights, up = ergo_prefill_router(
+                        x,
+                        L.router,
+                        L.router_bias,
+                        cfg.moe_routed_scaling_factor,
+                        up,
+                        enable_pdl=pdl,
+                    )
+                    routes = (ids, weights)
+                elif joint is None:
+                    up = self._activate(up, pdl)
+                if joint is not None:
+                    # After the joint projection, one launch projects shared units down and routes.
+                    ready = self._route_ready(joint, num_tokens)
+                    shared, ids, weights = ergo_shared_route(
+                        x,
+                        up,
+                        L.router,
+                        L.shared_down,
+                        L.router_bias,
+                        cfg.moe_routed_scaling_factor,
+                        joint,
+                        ready=ready is not None,
+                    )
+                    routes = (ids, weights)
+                elif group is not None:
+                    partial = cublas_mm(up, L.shared_down)
+                    shared = ergo_reduce_scatter(
+                        partial,
+                        sizes,
+                        group,
+                        core.rank - group[0],
+                        # Uniform G2 steps consume both BF16 contributions in the residual join.
+                        defer_sum=side is not None and sizes is None and len(group) == 2,
+                    )
+                    del partial
+                else:
+                    shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The DP exchange routes local rows and sends each row to its expert owners.
         # Other DP steps route the gathered rows on every rank.
         exchange = context_chunks is not None or (
@@ -1429,21 +1608,49 @@ class LayerTarget:
                         cfg.moe_routed_scaling_factor,
                         self._expert_rank,
                         self._router_plan,
+                        *self._replica_rows(layer),
                     )
                     expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
                     offset, local = 0, d.local_slots
                 else:
+                    # Padding shows only in local rows; gathered rows are placed, not counted.
+                    placement = core._decode_placement
                     ids, weights = ergo_router(
-                        logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
+                        logits,
+                        L.router_bias,
+                        d.top_k,
+                        cfg.moe_routed_scaling_factor,
+                        padding=padding if exchange and context_chunks is None else None,
+                        placement=None if placement is None else placement.rows(layer, exchange),
                     )
+                    if core._expert_placement is not None:
+                        ids = core._expert_placement.route(layer, ids, context_plan is not None)
             if router_stream is not None and main is not None:
                 # The next use of this private stream waits on the main stream,
                 # including the consumers of these temporary routing tensors.
                 main.wait_stream(router_stream)
         if self._balance_plan is not None and captured and route_rows in self._balance_rows:
             assignment, plan = self._balance_plan
-            ids = ergo_balanced_slots(ids, self._expert_rank, assignment)
+            ids = ergo_balanced_slots(
+                ids, self._expert_rank, assignment, *self._replica_rows(layer), ready=ready
+            )
             expert, ones = L.slots, self._slot_ones
+            offset, local = 0, d.local_slots
+        elif (
+            routes is not None
+            and self._short_balance is not None
+            and 0 < route_rows <= MAX_REPLICA_ROWS
+        ):
+            # Joint-routed short steps hand replicated experts over on the replica plan's 8-row tiles.
+            ids = ergo_balanced_slots(
+                ids,
+                self._expert_rank,
+                self._short_balance,
+                *self._replica_rows(layer),
+                tile=8,
+                ready=ready,
+            )
+            expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
         if expert is None:
             raise ValueError("A routed layer requires expert weights on every rank")
@@ -1464,6 +1671,7 @@ class LayerTarget:
                 next_norm,
                 shared_stream=side,
                 prefetch=prefetch,
+                l2_prefetch=l2_prefetch,
             )
         # Only the TP append consumes the shared rows inside the expert op.
         run_experts: Callable[..., torch.Tensor] = (
@@ -1487,42 +1695,78 @@ class LayerTarget:
             if expert_input is None:
                 assert context_plan is None
                 expert_input = mxfp8_quantize(x_route, False)
-        parts = []
-        for start in range(0, route_rows, limit):
-            launch = run_experts
-            if context_chunks is not None:
-                launch = functools.partial(
-                    run_experts, exchange=transport, exchange_rows=context_chunks[start // limit]
-                )
-            stop = min(start + limit, route_rows)
-            if expert_input is None:
-                chunk = x_route[start:stop]
-            else:
-                data, scales = expert_input
-                blocks = d.hidden // 32
-                chunk = (data[start:stop], scales[start * blocks : stop * blocks])
-            parts.append(
-                launch(
-                    chunk,
-                    ids[start:stop],
-                    weights[start:stop],
+        if context_plan is not None:
+            # Each launch runs its part of this rank's routed rows and of the shared expert's rows.
+            parts, shared_parts = [], []
+            spans = context_plan.spans(num_tokens, context_chunks)
+            for (span, kept), exchange_rows in zip(spans, context_chunks, strict=True):
+                part = expert_input
+                if len(context_chunks) > 1:
+                    # The native exchange reads its inputs from the plan's own slots.
+                    data, scales = expert_input
+                    blocks = d.hidden // 32
+                    part = context_plan.inputs(span.stop - span.start)
+                    part[0].copy_(data[span])
+                    part[1].copy_(scales[span.start * blocks : span.stop * blocks])
+                out, shared_out = ergo_shared_context_experts(
+                    part,
+                    ids[span],
+                    weights[span],
                     expert.fc1_w,
                     expert.fc1_s,
                     expert.fc2_w,
                     expert.fc2_s,
-                    ones,
                     expert.norm,
-                    d.num_experts,
-                    d.top_k,
-                    d.inter,
-                    offset,
-                    local,
                     eps,
-                    dtype,
-                    append,
-                    pdl,
+                    x[span],
+                    L.shared_up.t(),
+                    L.shared_down.t(),
+                    exchange=context_plan,
+                    exchange_rows=exchange_rows,
                 )
-            )
+                if kept:
+                    parts.append(out)
+                    shared_parts.append(shared_out)
+            shared = shared_parts[0] if len(shared_parts) == 1 else torch.cat(shared_parts, 0)
+        else:
+            parts = []
+            for start in range(0, route_rows, limit):
+                launch = run_experts
+                if context_chunks is not None:
+                    launch = functools.partial(
+                        run_experts,
+                        exchange=transport,
+                        exchange_rows=context_chunks[start // limit],
+                    )
+                stop = min(start + limit, route_rows)
+                if expert_input is None:
+                    chunk = x_route[start:stop]
+                else:
+                    data, scales = expert_input
+                    blocks = d.hidden // 32
+                    chunk = (data[start:stop], scales[start * blocks : stop * blocks])
+                parts.append(
+                    launch(
+                        chunk,
+                        ids[start:stop],
+                        weights[start:stop],
+                        expert.fc1_w,
+                        expert.fc1_s,
+                        expert.fc2_w,
+                        expert.fc2_s,
+                        ones,
+                        expert.norm,
+                        d.num_experts,
+                        d.top_k,
+                        d.inter,
+                        offset,
+                        local,
+                        eps,
+                        dtype,
+                        append,
+                        pdl,
+                    )
+                )
         if core.attention_dp:
             # The exchange returns complete sums. Gathered inputs still need reduce-scatter.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
@@ -1601,9 +1845,12 @@ class StagedTarget(LayerTarget):
             output: torch.Tensor,
             local_layer_idx: int,
             predicted_tokens_per_seq: int,
+            qk_norm: tuple[torch.Tensor, float] | None = None,
             **_,
         ) -> torch.Tensor:
-            pages.attend(step, q, output, local_layer_idx, predicted_tokens_per_seq)
+            pages.attend(
+                step, q, output, local_layer_idx, predicted_tokens_per_seq, qk_norm=qk_norm
+            )
             return output
 
         return global_attention, thop_attention
@@ -1677,17 +1924,21 @@ class PagedTarget(LayerTarget):
             local_layer_idx: int,
             predicted_tokens_per_seq: int,
             kv_cache_block_offsets: torch.Tensor,
+            qk_norm: tuple[torch.Tensor, float] | None = None,
             **_,
         ) -> torch.Tensor:
             binding = manager.get_e4m3_attention_pages(local_layer_idx)
             table = kv_cache_block_offsets[binding.table_index, : md.num_seqs]
-            return attend(q, output, binding.blocks, table, md, predicted_tokens_per_seq)
+            extra = {} if qk_norm is None else dict(qk_norm=qk_norm)
+            return attend(q, output, binding.blocks, table, md, predicted_tokens_per_seq, **extra)
 
         return global_attention, thop_attention
 
 
 class ErgoModel(SpecDecOneEngineForCausalLM[ErgoDecoder, PretrainedConfig]):
     step_targets = (PlainPrefillTarget, PlainDecodeTarget)
+    # A request whose prefetched KV lands late waits for a free slot instead of pausing a running one.
+    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, landed_generation_last=True)
 
     @classmethod
     def get_model_defaults(cls, llm_args: TorchLlmArgs) -> dict:
@@ -1855,8 +2106,10 @@ class StagedDecoder(ErgoDecoder):
         share_heads: bool = False,
         generation_only: bool = False,
         shared_group: list[int] | None = None,
+        decode_replicas: int = 0,
     ) -> None:
         self._shared_group = shared_group
+        self._decode_replicas = decode_replicas
         self._mixed_global = mixed_global
         super().__init__(model_config, step_targets=step_targets)
         self._share_heads = share_heads
@@ -1908,14 +2161,14 @@ class BreakableModel(ErgoModel):
 
 
 class MixedGlobalModel(BreakableModel):
-    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, kv_cache_manager_cls=ErgoKVCacheManager)
+    runtime_hooks = replace(ErgoModel.runtime_hooks, kv_cache_manager_cls=ErgoKVCacheManager)
     mixed_global = True
 
 
 class PagedModel(ErgoModel):
     """A disaggregated worker with a common target and draft KV allocator."""
 
-    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, kv_cache_manager_cls=ErgoKVCacheManager)
+    runtime_hooks = replace(ErgoModel.runtime_hooks, kv_cache_manager_cls=ErgoKVCacheManager)
 
     def __init__(self, model_config: ModelConfig) -> None:
         from .kernels.paged_verify_launch import PAGE
@@ -1932,7 +2185,7 @@ class PagedModel(ErgoModel):
             self.spec_worker.enable_paged_verification()
             mapping = model_config.mapping
             if (mapping.tp_size == 8 and not mapping.enable_attention_dp) or (
-                mapping.tp_size == 16 and mapping.enable_attention_dp
+                mapping.tp_size in (16, 32) and mapping.enable_attention_dp
             ):
                 self.spec_worker.enable_ergo_kv(self.draft_model)
 

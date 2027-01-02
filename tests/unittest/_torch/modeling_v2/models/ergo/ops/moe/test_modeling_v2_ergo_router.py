@@ -13,13 +13,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.router_projection import (
     RouterProjectionPlan,
 )
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection import (
-    SharedProjectionPlan,
-)
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection_kernel import (
-    JOINT_TILES,
-    SPLITS,
-)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     DOT_ROWS,
     ergo_prefill_router,
@@ -86,6 +79,46 @@ def _inputs(tokens: int, experts: int, seed: int):
     return logits, bias
 
 
+def _copy_table(slot_of: torch.Tensor, ranks: int = 32, copies: int = 4) -> torch.Tensor:
+    """The copy table `[E, 1 + copies]` of a DEP32 launch with one replica slot per rank: each
+    expert's primary at its slot of `slot_of`, and every rank's replica slot a copy of one of
+    twelve hot experts."""
+    experts = slot_of.shape[0]
+    per_rank = experts // ranks
+    table = torch.zeros(experts, 1 + copies, dtype=torch.int32)
+    owner = slot_of.long().cpu()
+    table[:, 0] = 1
+    table[:, 1] = (owner // per_rank * (per_rank + 1) + owner % per_rank).int()
+    hot = torch.arange(0, experts, experts // 12)[:12]
+    for rank in range(ranks):
+        e = int(hot[rank % len(hot)])
+        held = int(table[e, 0])
+        table[e, 1 + held] = rank * (per_rank + 1) + per_rank
+        table[e, 0] = held + 1
+    return table.to(slot_of.device)
+
+
+def _place(ids: torch.Tensor, table: torch.Tensor, holder: int) -> torch.Tensor:
+    """The slots `ergo_router` writes for expert ids `ids` under the slot or copy table."""
+    table = table.long()
+    if table.dim() == 1:
+        return table[ids.long()].int()
+    row = torch.arange(ids.shape[0], device=ids.device)[:, None]
+    ids = ids.long()
+    return table[ids, 1 + (row + holder) % table[ids, 0]].int()
+
+
+def _expert_of(table: torch.Tensor) -> torch.Tensor:
+    """The expert each slot of the slot or copy table holds."""
+    if table.dim() == 1:
+        return table.argsort()
+    out = torch.full((int(table[:, 1:].max()) + 1,), -1, dtype=torch.long, device=table.device)
+    for e, row in enumerate(table.tolist()):
+        for slot in row[1 : 1 + row[0]]:
+            out[slot] = e
+    return out
+
+
 def _unbiased_weights(logits: torch.Tensor, ids: torch.Tensor, scale: float) -> torch.Tensor:
     """The weights of the chosen experts from the unbiased scores, in fp64."""
     scores = torch.sigmoid(logits.double()).gather(1, ids.long())
@@ -98,15 +131,59 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     tokens, experts, top_k, scale = spec["tokens"], spec["experts"], spec["top_k"], spec["scale"]
     logits, bias = _inputs(tokens, experts, _seed(cell.why))
-    ids, weights = op(logits, bias, top_k, scale)
-    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale)
+    padding = routes = None
+    if spec.get("padding"):
+        # The last requests carry the padding slot; the real ones keep their own.
+        requests, dummy = tokens // 9, 64
+        slots = torch.arange(requests, dtype=torch.int64, device="cuda")
+        slots[requests - spec["padding"] :] = dummy
+        padding = (slots, dummy)
+    if spec.get("routes"):
+        # The native exchange's int64 ID and FP32 weight slots.
+        routes = (
+            torch.empty(tokens, top_k, dtype=torch.int64, device="cuda"),
+            torch.empty(tokens, top_k, dtype=torch.float32, device="cuda"),
+        )
+    placement = counts = None
+    holder = spec.get("holder", 0)
+    if spec.get("placement"):
+        # A permutation of the experts over the slots, and counts of earlier steps.
+        g = torch.Generator(device="cuda").manual_seed(_seed(cell.why) + 1)
+        slot_of = torch.randperm(experts, generator=g, device="cuda").int()
+        if spec.get("copies"):
+            slot_of = _copy_table(slot_of)
+        if spec.get("count"):
+            counts = torch.randint(0, 1000, (experts,), generator=g, device="cuda").int()
+        placement = (slot_of, counts)
+    before = None if counts is None else counts.clone()
+    kwargs = dict(routes=routes, padding=padding, placement=placement, holder=holder)
+    ids, weights = op(logits, bias, top_k, scale, **kwargs)
+    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale, **kwargs)
 
-    assert ids.shape == (tokens, top_k) and ids.dtype == torch.int32
+    assert ids.shape == (tokens, top_k)
+    assert ids.dtype == (torch.int32 if routes is None else torch.int64)
     assert weights.shape == (tokens, top_k) and weights.dtype == torch.float32
+    real = tokens - 9 * spec.get("padding", 0)
+    if placement is not None and counts is not None:
+        # fp32 and fp64 can route a near tie apart, so compare with the kernel's own routes.
+        experts_of = _expert_of(placement[0])[ids[:real].long()].flatten()
+        assert torch.equal(counts - before, torch.bincount(experts_of, minlength=experts).int())
+    if padding is not None:
+        assert torch.equal(ids[real:], ref_ids[real:]) and (ids[real:] == -1).all()
+        assert (weights[real:] == 0).all() and torch.equal(weights[real:], ref_weights[real:])
+        # Real rows route as without padding.
+        plain_ids, plain_weights = op(logits[:real], bias, top_k, scale)
+        if placement is not None:
+            plain_ids = _place(plain_ids, placement[0], holder)
+        assert torch.equal(ids[:real].int(), plain_ids)
+        assert torch.equal(weights[:real], plain_weights)
+        logits, ids, weights = logits[:real], ids[:real], weights[:real]
+        ref_ids, ref_weights = ref_ids[:real], ref_weights[:real]
     # The selection is a set; order the two by expert id before comparing.
     order, ref_order = ids.long().sort(-1), ref_ids.long().sort(-1)
     assert (order.values[:, 1:] != order.values[:, :-1]).all(), "an expert was chosen twice"
-    assert order.values.min() >= 0 and order.values.max() < experts
+    slots = experts if placement is None else _expert_of(placement[0]).shape[0]
+    assert order.values.min() >= 0 and order.values.max() < slots
 
     # fp32 and fp64 may choose differently only where the last expert in and the first one
     # out are within an fp32 rounding of each other. Everywhere else the choice is the same.
@@ -269,20 +346,7 @@ def test_router_logits_certified_cells(
         assert_within_ulp(out, ref, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
 
 
-_joint_grid = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_properties("cuda").multi_processor_count < JOINT_TILES * SPLITS,
-    reason="The cooperative joint projection needs one resident CTA per tile and split",
-)
-
-
-@pytest.mark.parametrize(
-    "cell",
-    [
-        pytest.param(cell, id=cell.why, marks=_joint_grid if cell.spec.get("joint") else ())
-        for cell in ergo_prefill_router.CELLS
-    ],
-)
+@pytest.mark.parametrize("cell", ergo_prefill_router.CELLS, ids=lambda c: c.why)
 def test_prefill_router(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
@@ -299,22 +363,13 @@ def test_prefill_router(
     router[:, 1] = -128
     bias = torch.zeros(256, device="cuda")
     bias[7] = 0.75
-    plan = None
-    if cell.spec.get("joint"):
-        plan = SharedProjectionPlan(x.device)
-        # Exercise every K partition. All sums are exact multiples of 1/16.
-        x[:, 511::512] = 1
-        router[:, 511::512] = 1 / 16
-        up = torch.randint(-4, 5, (1024, 8192), device="cuda", generator=g).bfloat16().t()
-    else:
-        up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=g)
+    up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=g)
     args = x, router, bias, SCALE, up
-    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"], plan=plan)
-    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"], plan=plan)
+    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"])
+    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"])
     assert torch.equal(ids, expected[0])
     torch.testing.assert_close(weights, expected[1], atol=0, rtol=WEIGHT_RTOL)
-    if plan is None:
-        assert activated is up
+    assert activated is up
     assert torch.equal(activated, expected[2])
 
 

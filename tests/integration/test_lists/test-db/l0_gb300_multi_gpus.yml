@@ -22,6 +22,8 @@ l0_gb300_multi_gpus:
   - accuracy/test_disaggregated_serving.py::TestMiniMaxM31Flash::test_kv_cache_offload_block_reuse[kv_dtype=nvfp4]
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
+  # Ergo DEP16 tray verification and drafting, one tray member per GPU.
+  - unittest/_torch/modeling_v2/models/ergo/speculative/test_modeling_v2_ergo_tray_verify.py TIMEOUT (30)
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/comm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/comm

@@ -214,7 +214,10 @@ def _core(cfg, sharding: _Sharding, rank: int) -> SimpleNamespace:
     """The configuration surface `dims` reads, on rank `rank` of `sharding`."""
     core = SimpleNamespace(
         model_config=SimpleNamespace(
-            pretrained_config=cfg, mapping=sharding.mapping(rank), torch_dtype=BF16
+            pretrained_config=cfg,
+            mapping=sharding.mapping(rank),
+            torch_dtype=BF16,
+            moe_load_balancer=None,
         )
     )
     core.dims = TABLE.dims(core)

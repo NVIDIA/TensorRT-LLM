@@ -302,7 +302,9 @@ class LogitEditState:
 
             # Only rules with a prefix read the tail; skip the token-history copy otherwise.
             if any(len(word) > 1 for word in getattr(request, "py_bad_words", None) or ()):
-                history = request.get_tokens(0)[-_TAIL_LEN:]
+                # Copy only the tail; get_tokens would copy the whole prompt.
+                end = request.get_num_tokens(0)
+                history = request.get_tokens_range(0, end - _TAIL_LEN, end)
                 tail_slots.append(slot)
                 tails.append([_NO_TOKEN] * (_TAIL_LEN - len(history)) + list(history))
 

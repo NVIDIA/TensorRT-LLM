@@ -19,9 +19,53 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
+    from .ergo_fmha_sliding import FmhaSlidingAttention
+
+
+def window_pools(
+    manager: KVCacheManagerV2, tables: torch.Tensor, kv_heads: int, window: int
+) -> dict[int, tuple[torch.Tensor, int]]:
+    """The BF16 sliding-window pool view and the pool index of each target layer."""
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal import thop
+
+    views = {}
+    for layer in manager.target_layer_ids:
+        spec = manager.get_layer_cache_spec(layer)
+        if spec.dtype == DataType.FP8:
+            continue
+        if not (
+            spec.dtype == DataType.BF16
+            and spec.sliding_window_size in (None, window)
+            and spec.num_kv_heads == kv_heads
+            and spec.head_dim == HEAD_DIM
+            and manager.tokens_per_block == PAGE
+            and manager.get_layer_kv_factor(layer) == 2
+        ):
+            raise ValueError("Unexpected BF16 sliding KV geometry")
+        local = manager.layer_offsets[layer]
+        pool, _, _ = thop.build_trtllm_gen_kv_cache_metadata(
+            manager.kv_cache_pool_pointers,
+            manager.kv_cache_pool_mapping,
+            tables,
+            local,
+            kv_heads,
+            PAGE,
+            HEAD_DIM,
+            2,
+            manager.get_attention_page_extent(local),
+            0,
+            0,
+            1,
+            torch.bfloat16,
+        )
+        views[layer] = pool, int(manager.kv_cache_pool_mapping[local, 0])
+    return views
+
 
 class SlidingAttention:
-    """Prepare the launch at load and bind each manager's BF16 target pools on first use."""
+    """Prepare the launch at load and bind each manager's BF16 target pools on first use.
+    With `fused` (TEP8 geometry), the kernel does the local q/k norm and RoPE on the raw rows."""
 
     def __init__(
         self,
@@ -31,6 +75,7 @@ class SlidingAttention:
         kv_heads: int = 1,
         splits: int = 7,
         heads_per_kv: int | None = None,
+        fused: bool = False,
     ) -> None:
         import cutlass
         import cutlass.cute as cute
@@ -38,18 +83,19 @@ class SlidingAttention:
 
         from ...kernels.sliding_attention import WINDOW, ErgoSlidingAttentionKernel
 
-        kernel = ErgoSlidingAttentionKernel(enable_pdl, kv_heads, splits, heads_per_kv)
+        kernel = ErgoSlidingAttentionKernel(enable_pdl, kv_heads, splits, heads_per_kv, fused=fused)
         self.heads = kernel.heads_per_kv * kv_heads
         self.kv_heads = kv_heads
         self.window = WINDOW
         self.device = device
+        self.fused = fused
         self._bindings: WeakKeyDictionary = WeakKeyDictionary()
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
                 device
             ) != (10, 3):
                 raise RuntimeError("Prepare sliding attention on SM103 before capture")
-            ptr, size = cutlass.Int64(0), cutlass.Int32(1)
+            ptr, size, scalar = cutlass.Int64(0), cutlass.Int32(1), cutlass.Float32(1.0)
             self.launch = cute.compile(
                 kernel,
                 ptr,
@@ -63,62 +109,40 @@ class SlidingAttention:
                 size,
                 ptr,
                 size,
+                ptr,
+                ptr,
+                scalar,
+                scalar,
                 driver.CUstream(torch.cuda.current_stream(device).cuda_stream),
             )
-
-    def _views(
-        self, manager: KVCacheManagerV2, tables: torch.Tensor
-    ) -> dict[int, tuple[torch.Tensor, int]]:
-        from tensorrt_llm.bindings import DataType
-        from tensorrt_llm.bindings.internal import thop
-
-        views = {}
-        for layer in manager.target_layer_ids:
-            spec = manager.get_layer_cache_spec(layer)
-            if spec.dtype == DataType.FP8:
-                continue
-            if not (
-                spec.dtype == DataType.BF16
-                and spec.sliding_window_size in (None, self.window)
-                and spec.num_kv_heads == self.kv_heads
-                and spec.head_dim == HEAD_DIM
-                and manager.tokens_per_block == PAGE
-                and manager.get_layer_kv_factor(layer) == 2
-            ):
-                raise ValueError("Unexpected BF16 sliding KV geometry")
-            local = manager.layer_offsets[layer]
-            pool, _, _ = thop.build_trtllm_gen_kv_cache_metadata(
-                manager.kv_cache_pool_pointers,
-                manager.kv_cache_pool_mapping,
-                tables,
-                local,
-                self.kv_heads,
-                PAGE,
-                HEAD_DIM,
-                2,
-                manager.get_attention_page_extent(local),
-                0,
-                0,
-                1,
-                torch.bfloat16,
-            )
-            views[layer] = pool, int(manager.kv_cache_pool_mapping[local, 0])
-        return views
 
     def bind(
         self, manager: KVCacheManagerV2, tables: torch.Tensor, lengths: torch.Tensor
     ) -> Callable:
         """Keep only pool views across steps. Each graph has its own table and lengths."""
         if manager not in self._bindings:
-            self._bindings[manager] = self._views(manager, tables)
+            self._bindings[manager] = window_pools(manager, tables, self.kv_heads, self.window)
         pools = self._bindings[manager]
 
         def attend(
-            *, q: torch.Tensor, output: torch.Tensor, local_layer_idx: int, **_
+            *,
+            q: torch.Tensor,
+            output: torch.Tensor,
+            local_layer_idx: int,
+            qk_norm: tuple[torch.Tensor, float] | None = None,
+            rope: tuple[torch.Tensor, float] | None = None,
+            **_,
         ) -> torch.Tensor:
             pool, index = pools[local_layer_idx]
             result, _ = ergo_sliding_attention(
-                self, q, pool, tables[index, : lengths.numel()], lengths, output
+                self,
+                q,
+                pool,
+                tables[index, : lengths.numel()],
+                lengths,
+                output,
+                qk_norm=qk_norm,
+                rope=rope,
             )
             return result
 
@@ -145,11 +169,47 @@ class ErgoSlidingAttention(OpWrapper):
             why="eight queries per KV head on a TP8 rank with a cross-page append",
             spec=dict(length=545, batch=10, kv_heads=1, splits=7),
         ),
+        Cell(
+            why="one TP8 request at the smallest verification batch",
+            spec=dict(length=545, batch=1, kv_heads=1, splits=7),
+        ),
+        Cell(
+            why="a TP8 request beside a padded lane at two requests",
+            spec=dict(length=548, batch=2, kv_heads=1, splits=7),
+        ),
+        Cell(
+            why="sixteen TP8 requests with a cross-page append",
+            spec=dict(length=545, batch=16, kv_heads=1, splits=7),
+        ),
+        Cell(
+            why="raw TP8 rows: q/k norm and RoPE in the kernel, one request",
+            spec=dict(length=545, batch=1, kv_heads=1, splits=7, fused=True),
+        ),
+        Cell(
+            why="raw TP8 rows beside a padded lane at two requests",
+            spec=dict(length=548, batch=2, kv_heads=1, splits=7, fused=True),
+        ),
+        Cell(
+            why="raw TP8 rows whose append crosses two CTA ranges on one page",
+            spec=dict(length=83, batch=1, kv_heads=1, splits=7, fused=True),
+        ),
+        Cell(
+            why="raw TP8 rows of a block with only new keys",
+            spec=dict(length=QUERY_ROWS, batch=4, kv_heads=1, splits=7, fused=True),
+        ),
+        Cell(
+            why="raw TP8 rows at ten requests",
+            spec=dict(length=545, batch=10, kv_heads=1, splits=7, fused=True),
+        ),
+        Cell(
+            why="raw TP8 rows at sixteen requests with a cross-page append",
+            spec=dict(length=545, batch=16, kv_heads=1, splits=7, fused=True),
+        ),
     )
 
     def bind_verify(
         self,
-        plans: Mapping[int, SlidingAttention],
+        plans: Mapping[int, SlidingAttention | FmhaSlidingAttention],
         md: TrtllmAttentionMetadata,
         fallback: Callable,
     ) -> Callable:
@@ -175,10 +235,23 @@ class ErgoSlidingAttention(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         out: torch.Tensor,
+        *,
+        qk_norm: tuple[torch.Tensor, float] | None = None,
+        rope: tuple[torch.Tensor, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A fused plan takes the raw rows with `qk_norm` (the layer's FP32 `[2, head_dim]` q/k
+        weights and eps) and `rope` (the rows' int32 positions and base). `qkv` stays unchanged."""
         from cuda.bindings import driver
-        from cutlass import Int32, Int64
+        from cutlass import Float32, Int32, Int64
 
+        if plan.fused != (qk_norm is not None) or plan.fused != (rope is not None):
+            raise ValueError(
+                "A fused sliding plan takes qk_norm and rope; a plain plan takes neither"
+            )
+        if rope is not None and rope[0].dtype != torch.int32:
+            raise ValueError("The fused sliding kernel reads int32 positions")
+        weight, eps = qk_norm if qk_norm is not None else (None, 0.0)
+        positions, theta = rope if rope is not None else (None, 1.0)
         lengths = lengths.contiguous()
         plan.launch(
             Int64(qkv.data_ptr()),
@@ -192,6 +265,10 @@ class ErgoSlidingAttention(OpWrapper):
             Int32(table.stride(1)),
             Int64(lengths.data_ptr()),
             Int32(lengths.numel() * plan.kv_heads),
+            Int64(0 if weight is None else weight.data_ptr()),
+            Int64(0 if positions is None else positions.data_ptr()),
+            Float32(eps),
+            Float32(theta),
             driver.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream),
         )
         return out, pool
@@ -204,16 +281,30 @@ class ErgoSlidingAttention(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         out: torch.Tensor,
+        *,
+        qk_norm: tuple[torch.Tensor, float] | None = None,
+        rope: tuple[torch.Tensor, float] | None = None,
     ) -> None:
         assert qkv.is_cuda and all(
             t.device == plan.device for t in (qkv, out, pool, table, lengths)
         )
+        assert plan.fused == (qk_norm is not None) == (rope is not None)
+        if plan.fused:
+            weight, _ = qk_norm
+            positions, theta = rope
+            assert plan.heads == 8 and plan.kv_heads == 1
+            assert weight.dtype == torch.float32 and weight.shape == (2, HEAD_DIM)
+            assert weight.is_contiguous() and weight.device == plan.device
+            assert weight.data_ptr() % 16 == 0
+            assert positions.dtype == torch.int32 and positions.shape == (qkv.shape[0],)
+            assert positions.is_contiguous() and positions.device == plan.device
+            assert theta > 0
         assert qkv.dtype == out.dtype == pool.dtype == torch.bfloat16
         b = lengths.numel()
         if plan.heads == 4:
             assert b == 1
         elif plan.heads == 8:
-            assert 5 <= b <= 10
+            assert 1 <= b <= 16
         else:
             assert 2 <= b <= 9
         for tensor, heads in ((qkv, plan.heads + 2 * plan.kv_heads), (out, plan.heads)):
@@ -249,8 +340,27 @@ class ErgoSlidingAttention(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
         out: torch.Tensor,
+        *,
+        qk_norm: tuple[torch.Tensor, float] | None = None,
+        rope: tuple[torch.Tensor, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Append to a copy and attend over the exact causal window in FP32."""
+        """Append to a copy and attend over the exact causal window in FP32, after the FP64 q/k
+        norm and RoPE of `ergo_qk_norm.reference` for raw rows."""
+        if qk_norm is not None:
+            from .ergo_qk_norm import ergo_qk_norm
+
+            weight, eps = qk_norm
+            positions, theta = rope
+            qkv = ergo_qk_norm.reference(
+                qkv,
+                weight,
+                eps,
+                plan.heads,
+                plan.kv_heads,
+                HEAD_DIM,
+                position_ids=positions,
+                base=theta,
+            )
         cache = pool.clone()
         result = torch.zeros_like(out)
         groups = plan.heads // plan.kv_heads

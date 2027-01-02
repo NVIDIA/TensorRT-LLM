@@ -295,7 +295,9 @@ def _deferred_close_executor(monkeypatch, calls: list) -> PyExecutor:
     executor.dist = Mock(tp_size=1, world_size=1)
     executor._defer_generation_only_release = True
     executor.kv_cache_manager = SimpleNamespace(
-        enable_deferred_close=lambda enabled: calls.append(("enable_deferred_close", enabled)),
+        enable_deferred_close=lambda enabled, include_context_only: calls.append(
+            ("enable_deferred_close", enabled, include_context_only)
+        ),
         flush_deferred_closes=lambda: calls.append(("flush_deferred_closes",)),
     )
     return executor
@@ -318,7 +320,7 @@ def test_executor_loop_overlap_flushes_deferred_closes(monkeypatch) -> None:
         ("flush_deferred_closes",),
         ("pace_idle",),
     ]
-    assert calls == [("enable_deferred_close", True)] + idle_pass + _SHUTDOWN_PASS
+    assert calls == [("enable_deferred_close", True, False)] + idle_pass + _SHUTDOWN_PASS
 
 
 def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(monkeypatch) -> None:
@@ -335,7 +337,7 @@ def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(mo
         ("flush_pending_transfer_responses",),
         ("flush_deferred_closes",),
     ]
-    assert calls == [("enable_deferred_close", True)] + retried_pass + _SHUTDOWN_PASS
+    assert calls == [("enable_deferred_close", True, False)] + retried_pass + _SHUTDOWN_PASS
 
 
 @pytest.mark.parametrize("defer", [False, True], ids=["release_now", "defer_release"])

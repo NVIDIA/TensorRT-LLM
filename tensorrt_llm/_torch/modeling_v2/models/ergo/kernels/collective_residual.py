@@ -5,6 +5,7 @@
 The tensor-parallel cluster kernel uses three regions: publish in the current region, clear the one two
 steps ahead, and wait for every peer before advancing. One-shot transport broadcasts each
 partial; two-shot transport assigns each column tile to an owner that broadcasts its sum.
+The early-shared MoE join's one-shot routed slots are cleared by their reader on consumption.
 The TP8 whole-row kernel uses two regions and clears each slot on consumption.
 All ranks must run the tensor-parallel joins in the same order on the device.
 The local attention join does not synchronize ranks.
@@ -40,6 +41,11 @@ STATE_STRIDE = 128
 NEG0 = -2147483648
 KIND_ATTN = 0
 KIND_MOE = 1
+# `combine_routes`' program (`_COMBINE_WARPS`): thread t holds elements 8t.. and 4096 + 8t...
+_FOLD_WARPS = 16
+_FOLD_THREADS = 32 * _FOLD_WARPS
+# Bytes of one L2 hint of the next grids' weights (16 KiB).
+_PREFETCH_CHUNK = 16 * 1024
 
 _add, _mul, _fma, _div_rn, _rsqrt = _m._add, _m._mul, _m._fma, _m._div_rn, _m._rsqrt
 _lo, _hi, _pack_bf16, _sanitize, _e4m3x2 = _m._lo, _m._hi, _m._pack_bf16, _m._sanitize, _m._e4m3x2
@@ -142,6 +148,34 @@ def st_u8(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def ld_cg_v4(addr: Int64, *, loc=None, ip=None) -> tuple[Int32, Int32, Int32, Int32]:
+    """Four 32-bit words through L2 only (inputs of earlier grids read before the PDL wait)."""
+    words = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def shfl_idx(x: Float32, src: int, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip), Int32(src).ir_value(loc=loc, ip=ip)],
+            "shfl.sync.idx.b32 $0, $1, $2, 31, -1;",
+            "=f,f,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def globaltimer(*, loc=None, ip=None) -> Int64:
     return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc=loc, ip=ip))
 
@@ -155,6 +189,13 @@ def ld8f(addr: Int64) -> list[Float32]:
     """Eight FP32 at a 16-byte aligned address."""
     a = _ld_v4(addr)
     b = _ld_v4(addr + Int64(16))
+    return [as_f32(w) for w in a] + [as_f32(w) for w in b]
+
+
+def ld8f_cg(addr: Int64) -> list[Float32]:
+    """Eight FP32 through L2 only (an earlier grid's output read before the PDL wait)."""
+    a = ld_cg_v4(addr)
+    b = ld_cg_v4(addr + Int64(16))
     return [as_f32(w) for w in a] + [as_f32(w) for w in b]
 
 
@@ -234,9 +275,29 @@ class ErgoCollectiveResidualKernel:
         ranks: int,
         enable_pdl: bool = False,
         whole_rows: bool = False,
+        short_pdl: bool = False,
+        early_shared: bool = False,
+        preload: bool = False,
+        oneshot_offset: int = 0,
+        owner_reduce: bool = False,
+        prefetch: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
-        assert not whole_rows or (ranks == 8 and enable_pdl and two_shot and not fold)
+        assert not whole_rows or (ranks == 8 and enable_pdl and two_shot)
+        assert not (whole_rows and fold) or kind == KIND_MOE
+        assert not owner_reduce or whole_rows
+        # Owner CTAs reduce their own tokens' rows when the grid has no room for reducing CTAs.
+        self.owner_reduce = owner_reduce
+        # Whole-row joins: idle CTAs prefetch the next grids' weights into L2 once the previous grid completed.
+        self.prefetch = prefetch and whole_rows
+        # TP8 MoE joins can send the shared partial before the routed rows; whole-row joins always do.
+        self.early = (
+            kind == KIND_MOE and two_shot and ranks == CTAS and (early_shared or whole_rows)
+        )
+        # Short early joins at `oneshot_offset` multicast the routed partial to every rank.
+        self.oneshot_offset = oneshot_offset if self.early and not whole_rows else 0
+        # Folds can read routing ids, weights and expert norms before the PDL wait; whole rows do.
+        self.preload = fold and (preload or whole_rows)
         self.whole_rows = whole_rows
         self.warps = ROW_THREADS // 32 if whole_rows else WARPS
         self.ranks = ranks
@@ -251,12 +312,14 @@ class ErgoCollectiveResidualKernel:
         self.scatter_bytes = scatter_bytes
         self.local_offset = local_offset
         self.local_experts = local_experts
-        self.use_pdl = enable_pdl and (whole_rows or (ranks == 16 and two_shot))
+        self.use_pdl = enable_pdl and (whole_rows or (ranks == 16 and two_shot) or short_pdl)
         self.sink_words = THREADS if self.use_pdl else 0
 
     def smem_bytes(self) -> int:
         if self.whole_rows:
-            return 4 * (self.nph * self.warps + ROW_THREADS) + 64
+            fold = 4 * (ROW_THREADS + _FOLD_WARPS + 16 + 2 * TOPK) + 64 if self.fold else 0
+            totals = 4 * self.nph * CTAS + 16
+            return 4 * (self.nph * self.warps + ROW_THREADS) + 64 + fold + totals
 
         def up16(n: int) -> int:
             return (n + 15) // 16 * 16
@@ -291,6 +354,12 @@ class ErgoCollectiveResidualKernel:
         mcast: Int64,
         ctl: Int64,
         peers: Int64,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
         timeout_ns: Int64,
         rank: Int32,
         num_rows: Int32,
@@ -319,6 +388,19 @@ class ErgoCollectiveResidualKernel:
                 timeout_ns,
                 rank,
                 num_rows,
+                rows,
+                e2p,
+                ids,
+                topw,
+                enorm,
+                rows_stride,
+                grid,
+                pf0,
+                pb0,
+                pf1,
+                pb1,
+                pf2,
+                pb2,
             ).launch(
                 grid=(ROW_GRID, 1, 1),
                 block=(ROW_THREADS, 1, 1),
@@ -364,6 +446,17 @@ class ErgoCollectiveResidualKernel:
             )
 
     @cute.jit
+    def _release_inputs(self, fl, tidx, msg, res) -> None:
+        """Consume each input before a dependent grid can reuse its storage."""
+        sink = [res[i] ^ res[i + 4] ^ msg[i] for i in range(4)]
+        if const_expr(self.kind == KIND_MOE):
+            sink = [sink[i] ^ msg[4 + i] for i in range(4)]
+        addr = _smem_addr(fl.iterator) + Int32(32) + Int32(4) * tidx
+        _m._sink4(addr, sink[0], sink[1], sink[2], sink[3])
+        cute.arch.sync_threads()
+        griddepcontrol_launch_dependents()
+
+    @cute.jit
     def creduce(
         self,
         v: Float32,
@@ -382,10 +475,18 @@ class ErgoCollectiveResidualKernel:
             _st_shared_f32(red_addr + Int32(4) * warp, v)
         cute.arch.sync_threads()
         if const_expr(self.whole_rows):
-            # Each group of four warps has the same tree as one CTA of the cluster join.
-            out = Float32(0.0)
-            for p in cutlass.range_constexpr(CTAS):
-                out = _add(out, _tree_sum_smem(red_addr + Int32(4 * WARPS * p), WARPS))
+            # Same summation tree as a cluster-join CTA per 4-warp group; lane 0 of warp 0 adds the groups in order.
+            if warp == Int32(0):
+                tree = Float32(0.0)
+                if lane < Int32(CTAS):
+                    tree = _tree_sum_smem(red_addr + Int32(4 * WARPS) * lane, WARPS)
+                total = Float32(0.0)
+                for p in cutlass.range_constexpr(CTAS):
+                    total = _add(total, shfl_idx(tree, p))
+                if lane == Int32(0):
+                    _st_shared_f32(csum_addr, total)
+            cute.arch.sync_threads()
+            out = _ld_shared_f32(csum_addr)
         else:
             total = _tree_sum_smem(red_addr, WARPS)
             if tidx < Int32(CTAS):
@@ -434,6 +535,71 @@ class ErgoCollectiveResidualKernel:
             for j in cutlass.range_constexpr(count):
                 _st_v4(base + Int64(j) * stride, neg0, neg0, neg0, neg0)
 
+    @cute.jit
+    def poll_others(
+        self,
+        base: Int64,
+        stride: Int64,
+        count: cutlass.Constexpr,
+        skip: Int32,
+        got: cute.Tensor,
+        timeout_ns: Int64,
+    ) -> None:
+        """``poll`` of every vector but ``skip``, the caller's own (its words are in registers)."""
+        neg0 = Int32(NEG0)
+        t0 = globaltimer()
+        pending = Int32(1)
+        while pending != Int32(0):
+            pending = Int32(0)
+            for j in cutlass.range_constexpr(count):
+                if Int32(j) != skip:
+                    a, b, c, d = _ld_volatile_v4(base + Int64(j) * stride)
+                    got[4 * j + 0] = a
+                    got[4 * j + 1] = b
+                    got[4 * j + 2] = c
+                    got[4 * j + 3] = d
+                    if a == neg0:
+                        pending = Int32(1)
+                    if b == neg0:
+                        pending = Int32(1)
+                    if c == neg0:
+                        pending = Int32(1)
+                    if d == neg0:
+                        pending = Int32(1)
+            if pending != Int32(0):
+                if globaltimer() - t0 > timeout_ns:
+                    trap()
+
+    @cute.jit
+    def peek_others(
+        self, base: Int64, stride: Int64, count: cutlass.Constexpr, skip: Int32, got: cute.Tensor
+    ) -> Int32:
+        """One pass of ``poll_others``: 1 when every vector but ``skip`` is present."""
+        neg0 = Int32(NEG0)
+        ready = Int32(1)
+        for j in cutlass.range_constexpr(count):
+            if Int32(j) != skip:
+                a, b, c, d = _ld_volatile_v4(base + Int64(j) * stride)
+                got[4 * j + 0] = a
+                got[4 * j + 1] = b
+                got[4 * j + 2] = c
+                got[4 * j + 3] = d
+                if (a == neg0) | (b == neg0) | (c == neg0) | (d == neg0):
+                    ready = Int32(0)
+        return ready
+
+    @cute.jit
+    def sum_ranks(self, got: cute.Tensor, own, rank: Int32, out: cute.Tensor) -> None:
+        """BF16 words of the FP32 rank-order sums of ``got[4 r + i]``, with ``own`` as rank ``rank``'s."""
+        for i in cutlass.range_constexpr(4):
+            lo = Float32(0.0)
+            hi = Float32(0.0)
+            for r in cutlass.range_constexpr(self.ranks):
+                w = cutlass.select_(Int32(r) == rank, own[i], got[r * 4 + i])
+                lo = _add(lo, _lo(w))
+                hi = _add(hi, _hi(w))
+            out[i] = _sanitize(_pack_bf16(lo, hi))
+
     @cute.kernel
     def row_kernel(
         self,
@@ -456,8 +622,22 @@ class ErgoCollectiveResidualKernel:
         timeout_ns: Int64,
         rank: Int32,
         tokens: Int32,
+        rows: Int64,
+        e2p: Int64,
+        ids: Int64,
+        topw: Int64,
+        enorm: Int64,
+        rows_stride: Int32,
+        route_rows: Int32,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
     ) -> None:
-        """One CTA per token pushes and joins. The last CTAs reduce one message row each."""
+        """One CTA per token pushes and joins; the last CTAs, or with `owner_reduce` each token's owner CTA,
+        reduce the message rows. With `fold`, a token's CTA sums its routes' normalized expert rows."""
         nr: cutlass.Constexpr = self.nr
         w: cutlass.Constexpr = self.ranks
         tid, _, _ = cute.arch.thread_idx()
@@ -470,13 +650,64 @@ class ErgoCollectiveResidualKernel:
             Float32, cute.make_layout((self.nph * self.warps,)), byte_alignment=16
         )
         flags = smem.allocate_tensor(Int32, cute.make_layout((8 + ROW_THREADS,)), byte_alignment=16)
-        griddepcontrol_wait()
-        # Every CTA toggles, even when its row is empty. Calls of either type use the same
-        # two regions. Reaching call n+2 requires every peer to have pushed in n+1, after
-        # draining and clearing all its slots in n.
+        totals = smem.allocate_tensor(
+            Float32, cute.make_layout((self.nph * CTAS,)), byte_alignment=16
+        )
+        totals_s = _smem_addr(totals.iterator)
+        fold_s = Int32(0)
+        if const_expr(self.fold):
+            # The fold's scratch, then the token's routing ids and weights.
+            fs = smem.allocate_tensor(
+                Float32,
+                cute.make_layout((ROW_THREADS + _FOLD_WARPS + 16 + 2 * TOPK,)),
+                byte_alignment=16,
+            )
+            fold_s = _smem_addr(fs.iterator)
+        # Every CTA toggles, even with an empty row; both call types share two regions, reused once all peers drained.
+        # The previous call completed before this launch, so its phase word and the peer table load before the wait.
         word = ctl + Int64(bid) * Int64(STATE_STRIDE)
         if tid == Int32(0):
             flags[0] = _ld_cg_s32(word)
+        peer = _ld_s64(peers + Int64(bid % Int32(w)) * Int64(8))
+        pre_residual = cute.make_rmem_tensor((VEC,), Float32)
+        pre_shared = cute.make_rmem_tensor((4,), Int32)
+        if const_expr(self.early):
+            # Each thread reads the phase itself, so the early push needs no barrier.
+            early_offset = Int64(_ld_cg_s32(word)) * Int64(self.region_bytes) + vec
+        if const_expr(self.early or self.preload):
+            # The router, the shared projection and the previous join completed; all loads issue before any use.
+            if bid < tokens:
+                first = Int64(bid) * Int64(HIDDEN) + col
+                if const_expr(self.early):
+                    words = ld_cg_v4(s + first * Int64(2))
+                    for i in cutlass.range_constexpr(4):
+                        pre_shared[i] = words[i]
+                if const_expr(self.preload):
+                    loaded = ld8f_cg(res + first * Int64(4))
+                    for e in cutlass.range_constexpr(VEC):
+                        pre_residual[e] = loaded[e]
+                    self._preload_routes(bid, tid, col, ids, topw, enorm, fold_s)
+        if const_expr(self.early):
+            if bid < tokens:
+                slot_row = (bid // Int32(w) * Int32(w) + rank) * Int32(nr) + Int32(1)
+                _st_v4(
+                    peer + early_offset + Int64(slot_row) * row_bytes,
+                    *[_sanitize(pre_shared[i]) for i in range(4)],
+                )
+            else:
+                if const_expr(not self.owner_reduce):
+                    if (Int32(ROW_GRID - 1) - bid) % Int32(nr) == Int32(1):
+                        self._reduce_row(
+                            Int32(ROW_GRID - 1) - bid,
+                            own,
+                            mcast,
+                            early_offset,
+                            early_offset + Int64(self.scatter_bytes),
+                            rank,
+                            tokens,
+                            timeout_ns,
+                        )
+        griddepcontrol_wait()
         cute.arch.sync_threads()
         phase = flags[0]
         if tid == Int32(0):
@@ -484,15 +715,24 @@ class ErgoCollectiveResidualKernel:
         offset = Int64(phase) * Int64(self.region_bytes) + vec
         broadcast = offset + Int64(self.scatter_bytes)
         if bid < tokens:
-            peer = _ld_s64(peers + Int64(bid % Int32(w)) * Int64(8))
             idx = bid // Int32(w) * Int32(w) + rank
             rowe = Int64(bid) * Int64(HIDDEN) + col
-            residual = ld8f(res + rowe * Int64(4))
-            for row in cutlass.range_constexpr(nr):
-                src = x if const_expr(row == 0) else s
-                a, b, c, d = _ld_v4(src + rowe * Int64(2))
-                dst = peer + offset + Int64(idx * Int32(nr) + Int32(row)) * row_bytes
-                _st_v4(dst, _sanitize(a), _sanitize(b), _sanitize(c), _sanitize(d))
+            routed = []
+            if const_expr(self.fold):
+                routed = self._fold_routes(
+                    bid, tid, col, rows, e2p, enorm, rows_stride, route_rows, fold_s
+                )
+            if const_expr(self.preload):
+                residual = [pre_residual[e] for e in range(VEC)]
+            else:
+                residual = ld8f(res + rowe * Int64(4))
+            # The first message row; a MoE join pushed its shared row before the wait.
+            if const_expr(self.fold):
+                a, b, c, d = routed
+            else:
+                a, b, c, d = _ld_v4(x + rowe * Int64(2))
+            dst = peer + offset + Int64(idx * Int32(nr)) * row_bytes
+            _st_v4(dst, _sanitize(a), _sanitize(b), _sanitize(c), _sanitize(d))
             # Dependents may recycle the residual's storage after the trigger.
             words = [as_i32(residual[i]) ^ as_i32(residual[i + 4]) for i in range(4)]
             _m._sink4(
@@ -504,6 +744,20 @@ class ErgoCollectiveResidualKernel:
             )
             cute.arch.sync_threads()
             griddepcontrol_launch_dependents()
+            if const_expr(self.owner_reduce):
+                if bid % Int32(w) == rank:
+                    # The shared row first: its normalization overlaps the routed sum's arrival.
+                    for i in cutlass.range_constexpr(nr):
+                        self._reduce_row(
+                            bid // Int32(w) * Int32(nr) + Int32(nr - 1 - i),
+                            own,
+                            mcast,
+                            offset,
+                            broadcast,
+                            rank,
+                            tokens,
+                            timeout_ns,
+                        )
 
             pw = ld8f(postw + col * Int64(4))
             bcv = ld8f(bcw + col * Int64(4))
@@ -512,14 +766,34 @@ class ErgoCollectiveResidualKernel:
             swv = pw
             if const_expr(self.kind == KIND_MOE):
                 swv = ld8f(sharedw + col * Int64(4))
+            red_s = _smem_addr(red.iterator)
             sumw = cute.make_rmem_tensor((nr * 4,), Int32)
-            self.poll(
-                own + broadcast + Int64(bid * Int32(nr)) * row_bytes,
-                row_bytes,
-                nr,
-                sumw,
-                timeout_ns,
-            )
+            scaled = None
+            if const_expr(self.early):
+                # The shared sum is normalized while the routed rows are in flight.
+                self.poll(
+                    own + broadcast + Int64(bid * Int32(nr) + Int32(1)) * row_bytes,
+                    row_bytes,
+                    1,
+                    sumw,
+                    timeout_ns,
+                )
+                scaled = self._scaled_shared(sumw, red_s, totals_s, Int32(0), Int32(0), tid)
+                self.poll(
+                    own + broadcast + Int64(bid * Int32(nr)) * row_bytes,
+                    row_bytes,
+                    1,
+                    sumw,
+                    timeout_ns,
+                )
+            else:
+                self.poll(
+                    own + broadcast + Int64(bid * Int32(nr)) * row_bytes,
+                    row_bytes,
+                    nr,
+                    sumw,
+                    timeout_ns,
+                )
             self.join(
                 sumw,
                 residual,
@@ -535,35 +809,198 @@ class ErgoCollectiveResidualKernel:
                 rowe,
                 bid,
                 tid,
-                _smem_addr(red.iterator),
-                Int32(0),
+                red_s,
+                totals_s,
                 Int32(0),
                 Int32(0),
                 tid,
+                scaled,
             )
         else:
             griddepcontrol_launch_dependents()
-            pair = Int32(ROW_GRID - 1) - bid
-            slot = pair // Int32(nr)
-            token = slot * Int32(w) + rank
-            row_id = pair % Int32(nr)
-            if token < tokens:
-                start = own + offset + Int64(slot * Int32(w * nr) + row_id) * row_bytes
-                stride = Int64(nr) * row_bytes
-                # Poll two ranks at a time, accumulating BF16 inputs in FP32 in rank order.
-                got = cute.make_rmem_tensor((8,), Int32)
-                lo = [Float32(0.0)] * 4
-                hi = [Float32(0.0)] * 4
-                for group in cutlass.range_constexpr(w // 2):
-                    self.poll(start + Int64(group * 2) * stride, stride, 2, got, timeout_ns)
-                    for r in cutlass.range_constexpr(2):
-                        for i in cutlass.range_constexpr(4):
-                            value = got[r * 4 + i]
-                            lo[i] = _add(lo[i], _lo(value))
-                            hi[i] = _add(hi[i], _hi(value))
-                packed = [_sanitize(_pack_bf16(lo[i], hi[i])) for i in range(4)]
-                dst = mcast + broadcast + Int64(token * Int32(nr) + row_id) * row_bytes
-                _st_v4(dst, packed[0], packed[1], packed[2], packed[3])
+            if const_expr(not self.owner_reduce):
+                pair = Int32(ROW_GRID - 1) - bid
+                if const_expr(self.early):
+                    if pair % Int32(nr) == Int32(0):
+                        self._reduce_row(
+                            pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns
+                        )
+                else:
+                    self._reduce_row(pair, own, mcast, offset, broadcast, rank, tokens, timeout_ns)
+            if const_expr(self.prefetch):
+                self._prefetch_next(bid, tid, tokens, pf0, pb0, pf1, pb1, pf2, pb2)
+
+    @cute.jit
+    def _reduce_row(
+        self,
+        pair: Int32,
+        own: Int64,
+        mcast: Int64,
+        offset: Int64,
+        broadcast: Int64,
+        rank: Int32,
+        tokens: Int32,
+        timeout_ns: Int64,
+    ) -> None:
+        """A reducing CTA: one message row of a token this rank owns, summed over the ranks and
+        multicast to every rank's broadcast slot."""
+        nr: cutlass.Constexpr = self.nr
+        w: cutlass.Constexpr = self.ranks
+        row_bytes = Int64(2 * HIDDEN)
+        slot = pair // Int32(nr)
+        token = slot * Int32(w) + rank
+        row_id = pair % Int32(nr)
+        if token < tokens:
+            start = own + offset + Int64(slot * Int32(w * nr) + row_id) * row_bytes
+            stride = Int64(nr) * row_bytes
+            # Poll two ranks at a time, accumulating BF16 inputs in FP32 in rank order.
+            got = cute.make_rmem_tensor((8,), Int32)
+            lo = [Float32(0.0)] * 4
+            hi = [Float32(0.0)] * 4
+            for group in cutlass.range_constexpr(w // 2):
+                self.poll(start + Int64(group * 2) * stride, stride, 2, got, timeout_ns)
+                for r in cutlass.range_constexpr(2):
+                    for i in cutlass.range_constexpr(4):
+                        value = got[r * 4 + i]
+                        lo[i] = _add(lo[i], _lo(value))
+                        hi[i] = _add(hi[i], _hi(value))
+            packed = [_sanitize(_pack_bf16(lo[i], hi[i])) for i in range(4)]
+            dst = mcast + broadcast + Int64(token * Int32(nr) + row_id) * row_bytes
+            _st_v4(dst, packed[0], packed[1], packed[2], packed[3])
+
+    @cute.jit
+    def _prefetch_next(
+        self,
+        bid: Int32,
+        tid: Int32,
+        tokens: Int32,
+        pf0: Int64,
+        pb0: Int64,
+        pf1: Int64,
+        pb1: Int64,
+        pf2: Int64,
+        pb2: Int64,
+    ) -> None:
+        """The CTAs between the token CTAs and the reducing CTAs split the three byte ranges into
+        chunks. The lanes of their first warp hint one chunk each into L2."""
+        reducers = Int32(0)
+        if const_expr(not self.owner_reduce):
+            reducers = Int32(self.nr) * ((tokens + Int32(CTAS - 1)) // Int32(CTAS))
+        spare = Int32(ROW_GRID) - reducers - tokens
+        j = bid - tokens
+        if (j < spare) & (tid < Int32(32)):
+            chunk = Int64(_PREFETCH_CHUNK)
+            n0 = (pb0 + chunk - Int64(1)) // chunk
+            n1 = (pb1 + chunk - Int64(1)) // chunk
+            n2 = (pb2 + chunk - Int64(1)) // chunk
+            c = Int64(j) * Int64(32) + Int64(tid)
+            while c < n0 + n1 + n2:
+                base = pf0
+                size = pb0
+                k = c
+                if c >= n0 + n1:
+                    base = pf2
+                    size = pb2
+                    k = c - n0 - n1
+                elif c >= n0:
+                    base = pf1
+                    size = pb1
+                    k = c - n0
+                left = size - k * chunk
+                _prefetch_bulk(base + k * chunk, Int32(cutlass.min(left, chunk)))
+                c += Int64(spare) * Int64(32)
+
+    @cute.jit
+    def _preload_routes(
+        self,
+        tok: Int32,
+        tid: Int32,
+        col: Int64,
+        ids: Int64,
+        topw: Int64,
+        enorm: Int64,
+        fold_s: Int32,
+    ) -> None:
+        """Before the PDL wait: the token's eight routing ids and weights into shared memory, and
+        this thread's slice of each local expert's norm into L2."""
+        pre = fold_s + Int32(4 * (ROW_THREADS + _FOLD_WARPS + 16))
+        slots = [Int64(tok) * Int64(TOPK) + Int64(k) for k in range(TOPK)]
+        experts = [_ld_cg_s32(ids + slot * Int64(4)) for slot in slots]
+        weight = _ld_cg_s32(topw + (Int64(tok) * Int64(TOPK) + Int64(tid % Int32(TOPK))) * Int64(4))
+        for k in cutlass.range_constexpr(TOPK):
+            expert = experts[k] - Int32(self.local_offset)
+            if tid == Int32(k):
+                _st_shared_f32(pre + Int32(4 * k), as_f32(expert))
+                _st_shared_f32(pre + Int32(4 * (TOPK + k)), as_f32(weight))
+            if (expert >= Int32(0)) & (expert < Int32(self.local_experts)):
+                _prefetch(enorm + (Int64(expert) * Int64(HIDDEN) + col) * Int64(4))
+
+    @cute.jit
+    def _fold_routes(
+        self,
+        tok: Int32,
+        tid: Int32,
+        col: Int64,
+        rows: Int64,
+        e2p: Int64,
+        enorm: Int64,
+        rows_stride: Int32,
+        route_rows: Int32,
+        fold_s: Int32,
+    ) -> list[Int32]:
+        """BF16 words of this thread's 8 elements of sum_k w_k * norm_k * rmsnorm(row_k) in route
+        order. Thread t < 512 is the combine program's thread t; t + 512 holds its upper half."""
+        xch = fold_s
+        wsum = fold_s + Int32(4 * ROW_THREADS)
+        total_s = wsum + Int32(4 * _FOLD_WARPS)
+        pre = total_s + Int32(4 * 16)
+        vt = tid % Int32(_FOLD_THREADS)
+        lane = tid % Int32(32)
+        acc = cute.make_rmem_tensor((VEC,), Float32)
+        for e in cutlass.range_constexpr(VEC):
+            acc[e] = Float32(0.0)
+        # All eight route positions in flight at once.
+        rids = [
+            _ld_s32(e2p + (Int64(tok) * Int64(TOPK) + Int64(k)) * Int64(4)) for k in range(TOPK)
+        ]
+        for k in cutlass.range_constexpr(TOPK):
+            rid = rids[k]
+            if (rid >= Int32(0)) & (rid < route_rows):
+                # `_preload_routes` staged the routing ids and weights before the PDL wait.
+                expert = as_i32(_ld_shared_f32(pre + Int32(4 * k)))
+                wk = _ld_shared_f32(pre + Int32(4 * (TOPK + k)))
+                expert = cutlass.min(cutlass.max(expert, Int32(0)), Int32(self.local_experts - 1))
+                words = _ld_v4(rows + (Int64(rid) * Int64(rows_stride) + col) * Int64(2))
+                r = unpack8(list(words))
+                nv = ld8f(enorm + (Int64(expert) * Int64(HIDDEN) + col) * Int64(4))
+                lo = _add(_fma(r[0], r[0], _mul(r[2], r[2])), _fma(r[4], r[4], _mul(r[6], r[6])))
+                hi = _add(_fma(r[1], r[1], _mul(r[3], r[3])), _fma(r[5], r[5], _mul(r[7], r[7])))
+                if tid >= Int32(_FOLD_THREADS):
+                    _st_shared_f32(xch + Int32(8) * vt, lo)
+                    _st_shared_f32(xch + Int32(8) * vt + Int32(4), hi)
+                cute.arch.sync_threads()
+                if tid < Int32(_FOLD_THREADS):
+                    lo_all = _add(lo, _ld_shared_f32(xch + Int32(8) * vt))
+                    hi_all = _add(hi, _ld_shared_f32(xch + Int32(8) * vt + Int32(4)))
+                    part = warp_sum(_add(lo_all, hi_all))
+                    if lane == Int32(0):
+                        _st_shared_f32(wsum + Int32(4) * (tid // Int32(32)), part)
+                cute.arch.sync_threads()
+                if tid < Int32(32):
+                    w0 = _ld_shared_f32(wsum + Int32(4) * (tid % Int32(_FOLD_WARPS)))
+                    w1 = _add(w0, _shfl_bfly(w0, Int32(8)))
+                    w2 = _add(w1, _shfl_bfly(w1, Int32(4)))
+                    w3 = _add(w2, _shfl_bfly(w2, Int32(2)))
+                    w4 = _add(w3, _shfl_bfly(w3, Int32(1)))
+                    if tid == Int32(0):
+                        _st_shared_f32(total_s, w4)
+                cute.arch.sync_threads()
+                rs = _rsqrt_ftz(
+                    _fma(Float32(1.0 / HIDDEN), _ld_shared_f32(total_s), Float32(self.eps))
+                )
+                for e in cutlass.range_constexpr(VEC):
+                    acc[e] = _fma(_mul(_mul(rs, r[e]), nv[e]), wk, acc[e])
+        return pack8([acc[e] for e in range(VEC)])
 
     @cute.kernel
     def kernel(
@@ -650,6 +1087,62 @@ class ErgoCollectiveResidualKernel:
         swv = pw
         if const_expr(self.kind == KIND_MOE):
             swv = ld8f(sharedw + col * Int64(4))
+        vb = Int64(THREADS * 16)  # bytes per (rank, row) slot row of vectors
+
+        # Before the PDL wait, read only outputs of grids that completed before this launch: the router's ids and
+        # weights, the shared projection and the previous join's phase word; all loads issue before any use.
+        if const_expr(self.early):
+            if tidx == Int32(0):
+                fl[0] = _ld_cg_s32(ctl + Int64(bid) * Int64(STATE_STRIDE))
+            # Each thread reads the phase itself, so the push needs no barrier.
+            n0 = _ld_cg_s32(ctl + Int64(bid) * Int64(STATE_STRIDE))
+            hw = ld_cg_v4(s + rowe * Int64(2))
+        if const_expr(self.preload):
+            pid = cute.make_rmem_tensor((TOPK,), Int32)
+            pwk = cute.make_rmem_tensor((TOPK,), Float32)
+            en = cute.make_rmem_tensor((TOPK * VEC,), Float32)
+            for k in cutlass.range_constexpr(TOPK):
+                slot = Int64(tok) * Int64(TOPK) + Int64(k)
+                pid[k] = _ld_cg_s32(ids + slot * Int64(4))
+            for k in cutlass.range_constexpr(TOPK):
+                slot = Int64(tok) * Int64(TOPK) + Int64(k)
+                pwk[k] = as_f32(_ld_cg_s32(topw + slot * Int64(4)))
+        shsum = cute.make_rmem_tensor((4,), Int32)
+        shared_done = cute.make_rmem_tensor((1,), Int32)
+        got_s = cute.make_rmem_tensor((W * 4,), Int32)
+        if const_expr(self.early):
+            # The shared partial goes to its column owner now; the owner sums and multicasts it once all ranks pushed.
+            shared_done[0] = Int32(0)
+            sc0 = (
+                Int64(n0) * Int64(REGION)
+                + (Int64(tok) * Int64(W * NR)) * vb
+                + Int64(tidx) * Int64(16)
+            )
+            bc0 = (
+                Int64(n0) * Int64(REGION)
+                + Int64(SCATTER)
+                + (Int64(bid) * Int64(NR)) * vb
+                + Int64(tidx) * Int64(16)
+            )
+            peer0 = _ld_s64(peers + Int64(part) * Int64(8))
+            mine_s = [_sanitize(v) for v in hw]
+            _st_v4(peer0 + sc0 + (Int64(rank) * Int64(NR) + Int64(1)) * vb, *mine_s)
+        if const_expr(self.preload):
+            for k in cutlass.range_constexpr(TOPK):
+                pid[k] = pid[k] - Int32(self.local_offset)
+                for e in cutlass.range_constexpr(VEC):
+                    en[VEC * k + e] = Float32(0.0)
+                if (pid[k] >= Int32(0)) & (pid[k] < Int32(self.local_experts)):
+                    ev = ld8f(enorm + (Int64(pid[k]) * Int64(HIDDEN) + col) * Int64(4))
+                    for e in cutlass.range_constexpr(VEC):
+                        en[VEC * k + e] = ev[e]
+        if const_expr(self.early):
+            if part == rank:
+                # Only the last rank to arrive finds the others here; waiting elsewhere would hold the cluster's fold.
+                if self.peek_others(own + sc0 + vb, Int64(NR) * vb, W, rank, got_s) != Int32(0):
+                    self.sum_ranks(got_s, mine_s, rank, shsum)
+                    _st_v4(mcast + bc0 + vb, shsum[0], shsum[1], shsum[2], shsum[3])
+                    shared_done[0] = Int32(1)
 
         if const_expr(self.use_pdl):
             griddepcontrol_wait()
@@ -658,48 +1151,79 @@ class ErgoCollectiveResidualKernel:
         r0, r1, r2, r3 = _ld_v4(res + rowe * Int64(4))
         r4, r5, r6, r7 = _ld_v4(res + rowe * Int64(4) + Int64(16))
         rsv = [as_f32(w) for w in (r0, r1, r2, r3, r4, r5, r6, r7)]
-        if tidx == Int32(0):
-            fl[0] = _ld_cg_s32(ctl + Int64(bid) * Int64(STATE_STRIDE))
+        if const_expr(not self.early):
+            if tidx == Int32(0):
+                fl[0] = _ld_cg_s32(ctl + Int64(bid) * Int64(STATE_STRIDE))
         msg = []  # this rank's message words: NR rows x 4 words
         if const_expr(self.kind == KIND_ATTN):
             a0, a1, a2, a3 = _ld_v4(x + rowe * Int64(2))
             msg = [a0, a1, a2, a3]
         else:
-            h0, h1, h2, h3 = _ld_v4(s + rowe * Int64(2))
+            if const_expr(self.early):
+                h0, h1, h2, h3 = hw
+            else:
+                h0, h1, h2, h3 = _ld_v4(s + rowe * Int64(2))
             if const_expr(not self.fold):
                 f0, f1, f2, f3 = _ld_v4(x + rowe * Int64(2))
                 msg = [f0, f1, f2, f3, h0, h1, h2, h3]
             else:
                 # ---- the MoE combine, folded: this rank's routes of the token ----
                 rv = cute.make_rmem_tensor((TOPK * 4,), Int32)
-                en = cute.make_rmem_tensor((TOPK * VEC,), Float32)
+                if const_expr(not self.preload):
+                    en = cute.make_rmem_tensor((TOPK * VEC,), Float32)
                 wk = cute.make_rmem_tensor((TOPK,), Float32)
                 ok = cute.make_rmem_tensor((TOPK,), Int32)
+                pos = cute.make_rmem_tensor((TOPK,), Int32)
+                if const_expr(self.preload):
+                    # All eight route positions in flight at once.
+                    for k in cutlass.range_constexpr(TOPK):
+                        pos[k] = _ld_s32(e2p + (Int64(tok) * Int64(TOPK) + Int64(k)) * Int64(4))
                 for k in cutlass.range_constexpr(TOPK):
                     slot = Int64(tok) * Int64(TOPK) + Int64(k)
-                    idx = _ld_s32(e2p + slot * Int64(4))
+                    if const_expr(not self.preload):
+                        pos[k] = _ld_s32(e2p + slot * Int64(4))
+                    idx = pos[k]
                     ok[k] = Int32(0)
                     wk[k] = Float32(0.0)
                     for i in cutlass.range_constexpr(4):
                         rv[4 * k + i] = Int32(0)
-                    for e in cutlass.range_constexpr(VEC):
-                        en[VEC * k + e] = Float32(0.0)
+                    if const_expr(not self.preload):
+                        for e in cutlass.range_constexpr(VEC):
+                            en[VEC * k + e] = Float32(0.0)
                     if idx >= Int32(0):
                         if idx < num_rows:
                             ok[k] = Int32(1)
-                            ex = _ld_s32(ids + slot * Int64(4)) - Int32(self.local_offset)
-                            ex = _m._max0(_m._min_s32(ex, Int32(self.local_experts - 1)))
-                            wk[k] = as_f32(_ld_s32(topw + slot * Int64(4)))
-                            q0, q1, q2, q3 = _ld_v4(
-                                rows + (Int64(idx) * Int64(rows_stride) + col) * Int64(2)
-                            )
-                            rv[4 * k + 0] = q0
-                            rv[4 * k + 1] = q1
-                            rv[4 * k + 2] = q2
-                            rv[4 * k + 3] = q3
-                            ev = ld8f(enorm + (Int64(ex) * Int64(HIDDEN) + col) * Int64(4))
-                            for e in cutlass.range_constexpr(VEC):
-                                en[VEC * k + e] = ev[e]
+                            if const_expr(self.preload):
+                                wk[k] = pwk[k]
+                                q0, q1, q2, q3 = _ld_v4(
+                                    rows + (Int64(idx) * Int64(rows_stride) + col) * Int64(2)
+                                )
+                                rv[4 * k + 0] = q0
+                                rv[4 * k + 1] = q1
+                                rv[4 * k + 2] = q2
+                                rv[4 * k + 3] = q3
+                                # Experts place exactly the local routes, so this clamped reload never runs.
+                                if (pid[k] < Int32(0)) | (pid[k] >= Int32(self.local_experts)):
+                                    ex = _m._max0(
+                                        _m._min_s32(pid[k], Int32(self.local_experts - 1))
+                                    )
+                                    ev = ld8f(enorm + (Int64(ex) * Int64(HIDDEN) + col) * Int64(4))
+                                    for e in cutlass.range_constexpr(VEC):
+                                        en[VEC * k + e] = ev[e]
+                            else:
+                                ex = _ld_s32(ids + slot * Int64(4)) - Int32(self.local_offset)
+                                ex = _m._max0(_m._min_s32(ex, Int32(self.local_experts - 1)))
+                                wk[k] = as_f32(_ld_s32(topw + slot * Int64(4)))
+                                q0, q1, q2, q3 = _ld_v4(
+                                    rows + (Int64(idx) * Int64(rows_stride) + col) * Int64(2)
+                                )
+                                rv[4 * k + 0] = q0
+                                rv[4 * k + 1] = q1
+                                rv[4 * k + 2] = q2
+                                rv[4 * k + 3] = q3
+                                ev = ld8f(enorm + (Int64(ex) * Int64(HIDDEN) + col) * Int64(4))
+                                for e in cutlass.range_constexpr(VEC):
+                                    en[VEC * k + e] = ev[e]
                 # per-route sums of squares over the cluster (one reduction for all routes)
                 lane = tidx % Int32(32)
                 warp = tidx // Int32(32)
@@ -738,10 +1262,10 @@ class ErgoCollectiveResidualKernel:
         n = fl[0]
         pq = (n + Int32(2)) % Int32(3)
         neg0 = Int32(NEG0)
-        vb = Int64(THREADS * 16)  # bytes per (rank, row) slot row of vectors
         got = cute.make_rmem_tensor((W * NR * 4,), Int32)
         sumw = cute.make_rmem_tensor((NR * 4,), Int32)
         words = [_sanitize(w) for w in msg]
+        scaled = None
 
         if const_expr(not self.two_shot):
             # ---- one-shot: one multicast store into slot [cta][rank][row] of region n on every rank ----
@@ -755,6 +1279,8 @@ class ErgoCollectiveResidualKernel:
                     words[4 * row + 2],
                     words[4 * row + 3],
                 )
+            if const_expr(self.use_pdl):
+                self._release_inputs(fl, tidx, msg, (r0, r1, r2, r3, r4, r5, r6, r7))
             if tidx == Int32(0):
                 _st_s32(ctl + Int64(bid) * Int64(STATE_STRIDE), (n + Int32(1)) % Int32(3))
             clr = Int64(pq) * Int64(REGION) + Int64(bid) * Int64(blk) + Int64(tidx) * Int64(16)
@@ -787,23 +1313,24 @@ class ErgoCollectiveResidualKernel:
                 + (Int64(bid) * Int64(NR)) * vb
                 + Int64(tidx) * Int64(16)
             )
-            for row in cutlass.range_constexpr(NR):
-                _st_v4(
-                    peer + sc + (Int64(rank) * Int64(NR) + Int64(row)) * vb,
-                    words[4 * row],
-                    words[4 * row + 1],
-                    words[4 * row + 2],
-                    words[4 * row + 3],
-                )
+            OS: cutlass.Constexpr = self.oneshot_offset
+            if const_expr(OS > 0):
+                # Slots [column part][rank] of every rank's routed slice for this CTA, in region n.
+                osd = Int64(n) * Int64(REGION) + Int64(OS) + (Int64(bid) * Int64(W)) * vb
+                osd = osd + Int64(tidx) * Int64(16)
+                _st_v4(mcast + osd + Int64(rank) * vb, words[0], words[1], words[2], words[3])
+            else:
+                # With the shared row already sent, only the routed row remains.
+                for row in cutlass.range_constexpr(1 if self.early else NR):
+                    _st_v4(
+                        peer + sc + (Int64(rank) * Int64(NR) + Int64(row)) * vb,
+                        words[4 * row],
+                        words[4 * row + 1],
+                        words[4 * row + 2],
+                        words[4 * row + 3],
+                    )
             if const_expr(self.use_pdl):
-                # Consume each input before a dependent grid can reuse its storage.
-                sink = [r0 ^ r4 ^ msg[0], r1 ^ r5 ^ msg[1], r2 ^ r6 ^ msg[2], r3 ^ r7 ^ msg[3]]
-                if const_expr(self.kind == KIND_MOE):
-                    sink = [sink[i] ^ msg[4 + i] for i in range(4)]
-                addr = _smem_addr(fl.iterator) + Int32(32) + Int32(4) * tidx
-                _m._sink4(addr, sink[0], sink[1], sink[2], sink[3])
-                cute.arch.sync_threads()
-                griddepcontrol_launch_dependents()
+                self._release_inputs(fl, tidx, msg, (r0, r1, r2, r3, r4, r5, r6, r7))
             if tidx == Int32(0):
                 _st_s32(ctl + Int64(bid) * Int64(STATE_STRIDE), (n + Int32(1)) % Int32(3))
             bclr = (
@@ -814,36 +1341,78 @@ class ErgoCollectiveResidualKernel:
             )
             for row in cutlass.range_constexpr(NR):
                 _st_v4(own + bclr + Int64(row) * vb, neg0, neg0, neg0, neg0)
-            if owner == rank:
-                sclr = (
-                    Int64(pq) * Int64(REGION)
-                    + (Int64(tok) * Int64(W * NR)) * vb
-                    + Int64(tidx) * Int64(16)
-                )
-                for j in cutlass.range_constexpr(W * NR):
-                    _st_v4(own + sclr + Int64(j) * vb, neg0, neg0, neg0, neg0)
-                self.poll(own + sc, vb, W * NR, got, timeout_ns)
-                for row in cutlass.range_constexpr(NR):
-                    for i in cutlass.range_constexpr(4):
-                        lo = Float32(0.0)
-                        hi = Float32(0.0)
-                        for r in cutlass.range_constexpr(W):
-                            w = got[(r * NR + row) * 4 + i]
-                            lo = _add(lo, _lo(w))
-                            hi = _add(hi, _hi(w))
-                        sumw[4 * row + i] = _sanitize(_pack_bf16(lo, hi))
-                for row in cutlass.range_constexpr(NR):
-                    _st_v4(
-                        mcast + bc + Int64(row) * vb,
-                        sumw[4 * row],
-                        sumw[4 * row + 1],
-                        sumw[4 * row + 2],
-                        sumw[4 * row + 3],
+            if const_expr(self.early):
+                if owner == rank:
+                    sclr = (
+                        Int64(pq) * Int64(REGION)
+                        + (Int64(tok) * Int64(W * NR)) * vb
+                        + Int64(tidx) * Int64(16)
                     )
+                    for j in cutlass.range_constexpr(W * NR):
+                        _st_v4(own + sclr + Int64(j) * vb, neg0, neg0, neg0, neg0)
+                    if shared_done[0] == Int32(0):
+                        self.poll_others(own + sc + vb, Int64(NR) * vb, W, rank, got_s, timeout_ns)
+                        self.sum_ranks(got_s, mine_s, rank, shsum)
+                        _st_v4(mcast + bc + vb, shsum[0], shsum[1], shsum[2], shsum[3])
+                else:
+                    self.poll(own + bc + vb, vb, 1, got, timeout_ns)
+                    for j in cutlass.range_constexpr(4):
+                        shsum[j] = got[j]
+                # The shared norm runs while the routed rows are in flight.
+                scaled = self._scaled_shared(shsum, red_addr, csum_addr, mb_addr, part, tidx)
+                if const_expr(OS > 0):
+                    # This rank's own slice is in registers; only the other ranks' are polled.
+                    self.poll_others(own + osd, vb, W, rank, got, timeout_ns)
+                    self.sum_ranks(got, words[:4], rank, sumw)
+                    for j in cutlass.range_constexpr(W):
+                        if Int32(j) != rank:
+                            _st_v4(own + osd + Int64(j) * vb, neg0, neg0, neg0, neg0)
+                else:
+                    if owner == rank:
+                        self.poll(own + sc, Int64(NR) * vb, W, got, timeout_ns)
+                        for i in cutlass.range_constexpr(4):
+                            lo = Float32(0.0)
+                            hi = Float32(0.0)
+                            for r in cutlass.range_constexpr(W):
+                                lo = _add(lo, _lo(got[r * 4 + i]))
+                                hi = _add(hi, _hi(got[r * 4 + i]))
+                            sumw[i] = _sanitize(_pack_bf16(lo, hi))
+                        _st_v4(mcast + bc, sumw[0], sumw[1], sumw[2], sumw[3])
+                    else:
+                        self.poll(own + bc, vb, 1, got, timeout_ns)
+                        for j in cutlass.range_constexpr(4):
+                            sumw[j] = got[j]
             else:
-                self.poll(own + bc, vb, NR, got, timeout_ns)
-                for j in cutlass.range_constexpr(NR * 4):
-                    sumw[j] = got[j]
+                if owner == rank:
+                    sclr = (
+                        Int64(pq) * Int64(REGION)
+                        + (Int64(tok) * Int64(W * NR)) * vb
+                        + Int64(tidx) * Int64(16)
+                    )
+                    for j in cutlass.range_constexpr(W * NR):
+                        _st_v4(own + sclr + Int64(j) * vb, neg0, neg0, neg0, neg0)
+                    self.poll(own + sc, vb, W * NR, got, timeout_ns)
+                    for row in cutlass.range_constexpr(NR):
+                        for i in cutlass.range_constexpr(4):
+                            lo = Float32(0.0)
+                            hi = Float32(0.0)
+                            for r in cutlass.range_constexpr(W):
+                                w = got[(r * NR + row) * 4 + i]
+                                lo = _add(lo, _lo(w))
+                                hi = _add(hi, _hi(w))
+                            sumw[4 * row + i] = _sanitize(_pack_bf16(lo, hi))
+                    for row in cutlass.range_constexpr(NR):
+                        _st_v4(
+                            mcast + bc + Int64(row) * vb,
+                            sumw[4 * row],
+                            sumw[4 * row + 1],
+                            sumw[4 * row + 2],
+                            sumw[4 * row + 3],
+                        )
+                else:
+                    self.poll(own + bc, vb, NR, got, timeout_ns)
+                    for j in cutlass.range_constexpr(NR * 4):
+                        sumw[j] = got[j]
 
         self.join(
             sumw,
@@ -865,7 +1434,23 @@ class ErgoCollectiveResidualKernel:
             mb_addr,
             part,
             tidx,
+            scaled,
         )
+
+    @cute.jit
+    def _scaled_shared(self, shw, red_addr, csum_addr, mb_addr, part, tidx) -> list[Float32]:
+        """The shared rank sum times its inverse RMS (the join's first reduction)."""
+        sh = unpack8([shw[i] for i in range(4)])
+        tS = self.creduce(
+            sumsq(sh),
+            red_addr + Int32(4 * self.warps * 2),
+            csum_addr + Int32(4 * CTAS * 2),
+            mb_addr + Int32(16),
+            part,
+            tidx,
+        )
+        rS = _rsqrt(_add(_div_rn(tS, Float32(float(HIDDEN))), Float32(self.eps)))
+        return [_mul(sh[e], rS) for e in range(VEC)]
 
     @cute.jit
     def join(
@@ -889,22 +1474,18 @@ class ErgoCollectiveResidualKernel:
         mb_addr,
         part,
         tidx,
+        scaled=None,
     ):
-        """Join the complete rank sums and optionally emit the next layer's MXFP8 input."""
+        """Join the complete rank sums and optionally emit the next layer's MXFP8 input. ``scaled``:
+        the normalized shared sum when it was computed before the routed sum arrived."""
         if const_expr(self.kind == KIND_MOE):
             rt = unpack8([sumw[i] for i in range(4)])
-            sh = unpack8([sumw[4 + i] for i in range(4)])
-            tS = self.creduce(
-                sumsq(sh),
-                red_addr + Int32(4 * self.warps * 2),
-                csum_addr + Int32(4 * CTAS * 2),
-                mb_addr + Int32(16),
-                part,
-                tidx,
-            )
-            rS = _rsqrt(_add(_div_rn(tS, Float32(float(HIDDEN))), Float32(self.eps)))
+            if const_expr(scaled is None):
+                scaled = self._scaled_shared(
+                    [sumw[4 + i] for i in range(4)], red_addr, csum_addr, mb_addr, part, tidx
+                )
             # (routed + rmsnorm(shared)) rounded to BF16, as the composition rounds it
-            br = [_m._bf16r(_fma(_mul(sh[e], rS), swv[e], rt[e])) for e in range(VEC)]
+            br = [_m._bf16r(_fma(scaled[e], swv[e], rt[e])) for e in range(VEC)]
         else:
             br = unpack8([sumw[i] for i in range(4)])
         t1 = self.creduce(sumsq(br), red_addr, csum_addr, mb_addr, part, tidx)
@@ -937,8 +1518,36 @@ ErgoCollectiveResidualKernel.row_kernel.set_name_prefix(
 
 
 @dsl_user_op
+def _rsqrt_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "rsqrt.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _prefetch(addr: Int64, *, loc=None, ip=None) -> None:
     _asm(None, [addr.ir_value(loc=loc, ip=ip)], "prefetch.global.L2 [$0];", "l", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _prefetch_bulk(addr: Int64, size: Int32, *, loc=None, ip=None) -> None:
+    """Hint ``size`` bytes (a multiple of 16) from ``addr`` into L2."""
+    _asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int32(size).ir_value(loc=loc, ip=ip)],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _load_halves(ptr: Int64, col: Int64) -> list[Float32]:

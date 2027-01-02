@@ -133,6 +133,7 @@ async def test_total_includes_inline_preprocessing_but_not_generation(
         server._extract_metrics = AsyncMock()
     now = [1.0]
     server._collect_perf_metrics = True
+    server._expose_perf_metrics = True
     server._adjusted_steady_clock = SimpleNamespace(
         now=lambda: now[0], to_reference_time=lambda value: value
     )

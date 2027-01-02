@@ -501,6 +501,17 @@ class ErgoGatedResidualForExperts(OpWrapper):
             spec=dict(tokens=81, hidden=8192, branch_dtype=torch.bfloat16, verify=True, pdl=True),
         ),
         Cell(
+            why="six fused verification requests: the four-CTA join writes the expert workspace",
+            spec=dict(
+                tokens=54,
+                hidden=8192,
+                branch_dtype=torch.bfloat16,
+                verify=True,
+                direct=True,
+                pdl=True,
+            ),
+        ),
+        Cell(
             why="a partial wave writing directly to the expert exchange buffers",
             spec=dict(tokens=1025, hidden=8192, branch_dtype=torch.bfloat16, direct=True),
         ),
@@ -531,11 +542,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         if verify_plan is not None:
             weights = (norm_weight, branch_coeff, residual_coeff, next_weight)
             # A normal epsilon keeps rsqrt inputs normal even on a zero row.
-            if (
-                expert_output is None
-                and eps >= 2.0**-126
-                and verify_plan.supports(branch, residual, weights)
-            ):
+            if eps >= 2.0**-126 and verify_plan.supports(branch, residual, weights):
                 verify_plan.launch(branch, residual, weights, (out, nxt, data, scales), eps)
                 return out, nxt, data, scales
         _launch_gated_residual(

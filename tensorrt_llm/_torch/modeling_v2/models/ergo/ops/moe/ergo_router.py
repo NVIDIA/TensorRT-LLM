@@ -13,7 +13,9 @@ each rank run only its own experts on them.
 The router has four entries.
 
 * `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
-  biased scores and writes its ids and weights.
+  biased scores and writes its ids and weights. With a placement, it writes the slot that
+  holds each chosen expert and can count the routes of each expert. With a copy table, the rows
+  of an expert take its copies in turn.
 * `ergo_router_logits` computes the logits, on one of two kernels by the step's row count. A
   few rows are fp32 dot products, one program per token and expert block: a decode step has
   too few rows for a GEMM library call to pay off. A larger step is `gemm/cublas_mm` at an
@@ -41,7 +43,6 @@ from ..residual.ergo_gated_residual import _start_row
 
 if TYPE_CHECKING:
     from ...kernels.router_projection import RouterProjectionPlan
-    from ...kernels.small_projection import SharedProjectionPlan
 
 _ROUTER_WARPS = 4
 # The sort key holds `255 - id` in its low 32 bits, so an expert id is at most 255.
@@ -49,17 +50,15 @@ _MAX_EXPERTS = 256
 
 
 @triton.jit
-def _router_kernel(
+def _top_k_routes(
     logits_ptr,  # [T, EXPERTS] fp32
     bias_ptr,  # [EXPERTS] fp32
-    ids_ptr,  # [T, TOP_K] int32 or native int64
-    weights_ptr,  # [T, TOP_K] fp32
     scale,
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
 ):
-    """Top-k of `sigmoid(logits) + bias`, weighted by the unbiased scores renormalized to sum
-    to `scale`. Picks come out in descending order; an exact tie goes to the lowest id."""
+    """Top-k of `sigmoid(logits) + bias` per row, weighted by unbiased scores that sum to `scale`.
+    Returns `(lane, ids, weights)`, valid where `lane < TOP_K`; descending, ties to lowest id."""
     tl.static_assert(EXPERTS <= 256)
     row = tl.program_id(0)
     expert = tl.arange(0, EXPERTS)
@@ -84,8 +83,125 @@ def _router_kernel(
         picked = tl.exp(log_scores - tl.max(log_scores, axis=0))
         total = tl.sum(picked, axis=0)
     weights = tl.div_rn(picked, total) * scale
+    return expert, ids, weights
+
+
+@triton.jit
+def _router_kernel(
+    logits_ptr,  # [T, EXPERTS] fp32
+    bias_ptr,  # [EXPERTS] fp32
+    ids_ptr,  # [T, TOP_K] int32 or native int64
+    weights_ptr,  # [T, TOP_K] fp32
+    scale,
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """`_top_k_routes` of each row, stored."""
+    row = tl.program_id(0)
+    expert, ids, weights = _top_k_routes(logits_ptr, bias_ptr, scale, EXPERTS, TOP_K)
     tl.store(ids_ptr + row * TOP_K + expert, ids, expert < TOP_K)
     tl.store(weights_ptr + row * TOP_K + expert, weights, expert < TOP_K)
+
+
+@triton.jit(do_not_specialize=["dummy"])
+def _padded_router_kernel(
+    logits_ptr,
+    bias_ptr,
+    ids_ptr,
+    weights_ptr,
+    scale,
+    slots_ptr,  # [T / ROWS] int64: each request's sampler slot
+    dummy,  # the slot of CUDA-graph padding requests
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`_router_kernel` for real requests; a padding request's rows get id -1 and weight 0."""
+    row = tl.program_id(0)
+    if tl.load(slots_ptr + row // ROWS) == dummy:
+        expert = tl.arange(0, EXPERTS)
+        tl.store(ids_ptr + row * TOP_K + expert, tl.full([EXPERTS], -1, tl.int32), expert < TOP_K)
+        tl.store(
+            weights_ptr + row * TOP_K + expert, tl.zeros([EXPERTS], tl.float32), expert < TOP_K
+        )
+    else:
+        _router_kernel(logits_ptr, bias_ptr, ids_ptr, weights_ptr, scale, EXPERTS, TOP_K)
+
+
+@triton.jit(do_not_specialize=["holder"])
+def _placed_router_kernel(
+    logits_ptr,
+    bias_ptr,
+    ids_ptr,
+    weights_ptr,
+    scale,
+    slot_of_ptr,  # [EXPERTS] int32: the slot that holds each expert, or [EXPERTS, 1 + COPIES]
+    counts_ptr,  # [EXPERTS] int32: routes per expert, added to with COUNT
+    holder,  # with COPIES: the row offset at which the rows take an expert's copies in turn
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    COUNT: tl.constexpr,
+    COPIES: tl.constexpr,
+):
+    """`_router_kernel` writing each route's slot in place of its expert id: `slot_of[id]`, or
+    with COPIES the slot `(row + holder) % n` of the copy table row `[n, slot 0, ..., slot n - 1]`."""
+    row = tl.program_id(0)
+    expert, ids, weights = _top_k_routes(logits_ptr, bias_ptr, scale, EXPERTS, TOP_K)
+    picks = expert < TOP_K
+    if COUNT:
+        tl.atomic_add(counts_ptr + ids, tl.full([EXPERTS], 1, tl.int32), mask=picks)
+    if COPIES > 0:
+        table = slot_of_ptr + ids * (COPIES + 1)
+        held = tl.load(table, mask=picks, other=1)
+        slots = tl.load(table + 1 + (row + holder) % held, mask=picks, other=0)
+    else:
+        slots = tl.load(slot_of_ptr + ids, mask=picks, other=0)
+    tl.store(ids_ptr + row * TOP_K + expert, slots, picks)
+    tl.store(weights_ptr + row * TOP_K + expert, weights, picks)
+
+
+@triton.jit(do_not_specialize=["holder", "dummy"])
+def _placed_padded_router_kernel(
+    logits_ptr,
+    bias_ptr,
+    ids_ptr,
+    weights_ptr,
+    scale,
+    slot_of_ptr,
+    counts_ptr,
+    holder,
+    slots_ptr,
+    dummy,
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    ROWS: tl.constexpr,
+    COUNT: tl.constexpr,
+    COPIES: tl.constexpr,
+):
+    """`_placed_router_kernel` for real requests; a padding request's rows get id -1 and
+    weight 0 and are not counted."""
+    row = tl.program_id(0)
+    if tl.load(slots_ptr + row // ROWS) == dummy:
+        expert = tl.arange(0, EXPERTS)
+        tl.store(ids_ptr + row * TOP_K + expert, tl.full([EXPERTS], -1, tl.int32), expert < TOP_K)
+        tl.store(
+            weights_ptr + row * TOP_K + expert, tl.zeros([EXPERTS], tl.float32), expert < TOP_K
+        )
+    else:
+        _placed_router_kernel(
+            logits_ptr,
+            bias_ptr,
+            ids_ptr,
+            weights_ptr,
+            scale,
+            slot_of_ptr,
+            counts_ptr,
+            holder,
+            EXPERTS,
+            TOP_K,
+            COUNT,
+            COPIES,
+        )
 
 
 @triton.jit
@@ -111,10 +227,8 @@ def _router_logits_kernel(
 
 
 class ErgoRouter(OpWrapper):
-    """`logits` `[T, E]` fp32, `router_bias` `[E]` fp32 ->
-    `(ids [T, top_k], weights [T, top_k] fp32)`.
-
-    The default ID type is int32. A native exchange provides disjoint int64 and FP32 destinations."""
+    """`(ids, weights)` `[T, top_k]` of `logits` `[T, E]`; `padding` rows get id -1 and weight 0.
+    `placement` writes slot ids (copies round-robin by row) and adds real routes to `counts`."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -126,6 +240,61 @@ class ErgoRouter(OpWrapper):
         Cell(
             why="one decode token",
             spec=dict(tokens=1, experts=256, top_k=8, scale=2.8284271247461903),
+        ),
+        Cell(
+            why="a DEP16 verification step with two padding requests in six",
+            spec=dict(tokens=54, experts=256, top_k=8, scale=2.8284271247461903, padding=2),
+        ),
+        Cell(
+            why="the fused DEP16 step: five padding requests in sixteen, into native route slots",
+            spec=dict(
+                tokens=144, experts=256, top_k=8, scale=2.8284271247461903, padding=5, routes=True
+            ),
+        ),
+        Cell(
+            why="placed DEP16 exchange of four requests, one padding: real routes counted",
+            spec=dict(
+                tokens=36,
+                experts=256,
+                top_k=8,
+                scale=2.8284271247461903,
+                padding=1,
+                placement=True,
+                count=True,
+            ),
+        ),
+        Cell(
+            why="placed fused DEP16 step of twelve requests, two padding, into native route slots",
+            spec=dict(
+                tokens=108,
+                experts=256,
+                top_k=8,
+                scale=2.8284271247461903,
+                padding=2,
+                routes=True,
+                placement=True,
+                count=True,
+            ),
+        ),
+        Cell(
+            why="placed DEP16 rows gathered from every rank: renamed, not counted",
+            spec=dict(tokens=432, experts=256, top_k=8, scale=2.8284271247461903, placement=True),
+        ),
+        Cell(
+            why="placed fused DEP32 step of twelve requests, two padding, into native route slots: "
+            "a copy table splits the rows of twelve hot experts over their copies from row offset 5",
+            spec=dict(
+                tokens=108,
+                experts=256,
+                top_k=8,
+                scale=2.8284271247461903,
+                padding=2,
+                routes=True,
+                placement=True,
+                count=True,
+                copies=True,
+                holder=5,
+            ),
         ),
     )
 
@@ -145,6 +314,9 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
+        placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens, experts = logits.shape
         if routes is None:
@@ -152,6 +324,51 @@ class ErgoRouter(OpWrapper):
             weights = torch.empty((tokens, top_k), dtype=torch.float32, device=logits.device)
         else:
             ids, weights = routes
+        if placement is not None:
+            slot_of, counts = placement
+            # Without counts the kernel never reads the second table.
+            args = (logits, router_bias, ids, weights, routed_scaling_factor, slot_of)
+            args += (slot_of if counts is None else counts, holder)
+            copies = slot_of.shape[1] - 1 if slot_of.dim() == 2 else 0
+            if padding is None:
+                _placed_router_kernel[(tokens,)](
+                    *args,
+                    EXPERTS=experts,
+                    TOP_K=top_k,
+                    COUNT=counts is not None,
+                    COPIES=copies,
+                    num_warps=_ROUTER_WARPS,
+                )
+            else:
+                slots, dummy = padding
+                _placed_padded_router_kernel[(tokens,)](
+                    *args,
+                    slots,
+                    dummy,
+                    EXPERTS=experts,
+                    TOP_K=top_k,
+                    ROWS=tokens // slots.shape[0],
+                    COUNT=counts is not None,
+                    COPIES=copies,
+                    num_warps=_ROUTER_WARPS,
+                )
+            return ids, weights
+        if padding is not None:
+            slots, dummy = padding
+            _padded_router_kernel[(tokens,)](
+                logits,
+                router_bias,
+                ids,
+                weights,
+                routed_scaling_factor,
+                slots,
+                dummy,
+                EXPERTS=experts,
+                TOP_K=top_k,
+                ROWS=tokens // slots.shape[0],
+                num_warps=_ROUTER_WARPS,
+            )
+            return ids, weights
         _router_kernel[(tokens,)](
             logits,
             router_bias,
@@ -172,14 +389,29 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
+        placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
-        in id order, so a tie goes to the lower id as in the kernel."""
+        """fp64 torch reference; a stable sort breaks ties toward the lower id like the kernel.
+        `counts` stay unchanged: the test checks them against the kernel's routes."""
         scores = torch.sigmoid(logits.double())
         ranked = torch.argsort(scores + router_bias.double(), dim=-1, descending=True, stable=True)
         ids = ranked[:, :top_k]
         selected = torch.nn.functional.logsigmoid(logits.double().gather(1, ids))
         weights = torch.softmax(selected, dim=-1) * routed_scaling_factor
+        if placement is not None:
+            table = placement[0].long()
+            if table.dim() == 2:
+                row = torch.arange(ids.shape[0], device=ids.device)[:, None]
+                ids = table[ids, 1 + (row + holder) % table[ids, 0]]
+            else:
+                ids = table[ids]
+        if padding is not None:
+            slots, dummy = padding
+            pad = (slots == dummy).repeat_interleave(logits.shape[0] // slots.shape[0])
+            ids = ids.masked_fill(pad[:, None], -1)
+            weights = weights.masked_fill(pad[:, None], 0.0)
         if routes is not None:
             return ids.contiguous(), weights.float()
         return ids.to(torch.int32), weights.float()
@@ -192,6 +424,9 @@ class ErgoRouter(OpWrapper):
         routed_scaling_factor: float,
         *,
         routes: tuple[torch.Tensor, torch.Tensor] | None = None,
+        padding: tuple[torch.Tensor, int] | None = None,
+        placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        holder: int = 0,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, (
             "logits are fp32 [T, E]: bf16 logits lose the differences the top-k decides on"
@@ -218,6 +453,32 @@ class ErgoRouter(OpWrapper):
                     dst.data_ptr() + dst.nbytes <= src.data_ptr()
                     or src.data_ptr() + src.nbytes <= dst.data_ptr()
                 )
+        if padding is not None:
+            slots, dummy = padding
+            assert slots.dtype == torch.int64 and slots.ndim == 1 and slots.is_contiguous()
+            assert slots.device == logits.device and isinstance(dummy, int)
+            assert 0 < slots.shape[0] and logits.shape[0] % slots.shape[0] == 0, (
+                "every request contributes the same number of rows"
+            )
+        if placement is not None:
+            slot_of, counts = placement
+            tables = (slot_of,) if counts is None else (slot_of, counts)
+            for table in tables:
+                assert (
+                    table.dtype == torch.int32
+                    and table.shape[0] == logits.shape[1]
+                    and table.is_contiguous()
+                    and table.device == logits.device
+                ), "placement tables are contiguous int32 [E] on the logits' device"
+            assert counts is None or counts.dim() == 1, "the route counts are int32 [E]"
+            # A copy table holds each expert's copy count and at least one slot.
+            assert slot_of.dim() == 1 or (slot_of.dim() == 2 and slot_of.shape[1] > 1)
+            assert 0 <= holder < 2**31
+            assert (
+                counts is None
+                or counts.data_ptr() + counts.nbytes <= slot_of.data_ptr()
+                or slot_of.data_ptr() + slot_of.nbytes <= counts.data_ptr()
+            ), "the counts would overwrite the slot table"
 
 
 #: The largest step the dot-product kernel is certified at: its largest cell below. A
@@ -366,11 +627,10 @@ def _prefill_router_kernel(
 
 
 class ErgoPrefillRouter(OpWrapper):
-    """Route BF16 rows and activate the shared projection.
+    """Route BF16 rows and activate the shared projection in place.
 
     The input has shape [T, 8192]. Router rows have shape [256, 8192].
-    The FP32 bias has one entry per expert. Without a plan, activate [T, W] BF16 rows in place.
-    With a TEP8 plan, shared_up is the [8192, 1024] weight. Project both matrices together.
+    The FP32 bias has one entry per expert. The shared rows are [T, W] BF16.
     Return [T, 8] int32 IDs, [T, 8] FP32 weights and the activated shared rows.
     """
 
@@ -378,8 +638,6 @@ class ErgoPrefillRouter(OpWrapper):
     CELLS = (
         Cell(why="two rows use dot products", spec=dict(tokens=2, pdl=True)),
         Cell(why="three rows use the FP32-output GEMM", spec=dict(tokens=3, pdl=True)),
-        Cell(why="five TEP8 verification blocks", spec=dict(tokens=45, pdl=True, joint=True)),
-        Cell(why="ten TEP8 verification blocks", spec=dict(tokens=90, pdl=True, joint=True)),
         Cell(why="a prefill chunk without dependent launch", spec=dict(tokens=513, pdl=False)),
     )
 
@@ -392,12 +650,8 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if plan is None:
-            logits = ergo_router_logits(x, router, 2)
-        else:
-            shared_up, logits = plan.up_router(x, shared_up, router)
+        logits = ergo_router_logits(x, router, 2)
         tokens, width = shared_up.shape
         ids = torch.empty((tokens, 8), dtype=torch.int32, device=x.device)
         weights = torch.empty_like(ids, dtype=torch.float32)
@@ -426,17 +680,13 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> None:
         ergo_router_logits.is_valid(x, router, 2)
         assert x.ndim == 2 and x.shape[0] > 0 and x.shape[1] == 8192
         assert router.shape == (256, 8192)
         assert bias.is_contiguous() and bias.shape == (256,) and bias.dtype == torch.float32
-        if plan is None:
-            ergo_relu2.is_valid(shared_up)
-            assert shared_up.shape[0] == x.shape[0] and shared_up.shape[1] > 0
-        else:
-            assert enable_pdl and plan.supports(x, shared_up, router)
+        ergo_relu2.is_valid(shared_up)
+        assert shared_up.shape[0] == x.shape[0] and shared_up.shape[1] > 0
         assert x.dtype == shared_up.dtype == torch.bfloat16
         assert x.device == router.device == bias.device == shared_up.device
 
@@ -449,11 +699,7 @@ class ErgoPrefillRouter(OpWrapper):
         shared_up: torch.Tensor,
         *,
         enable_pdl: bool,
-        plan: SharedProjectionPlan | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if plan is not None:
-            with true_fp32_matmul():
-                shared_up = (x.float() @ shared_up.float()).to(x.dtype)
         logits = ergo_router_logits.reference(x, router, 2).double()
         ids = torch.argsort(logits.sigmoid() + bias.double(), descending=True, stable=True)[:, :8]
         selected = torch.nn.functional.logsigmoid(logits.gather(1, ids))

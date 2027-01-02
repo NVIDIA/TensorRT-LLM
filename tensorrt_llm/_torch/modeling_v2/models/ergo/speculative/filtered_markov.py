@@ -73,6 +73,14 @@ def _anchor_embedding(previous: torch.Tensor, w1: torch.Tensor) -> torch.Tensor:
     return anchor
 
 
+def first_bias(
+    previous: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The first draft position's anchors and their BF16 Markov logit bias, as ``sample`` makes them."""
+    anchor = _anchor_embedding(previous, w1)
+    return anchor, torch.nn.functional.linear(anchor, w2)
+
+
 def _warmup_markov_inputs(w1: torch.Tensor) -> None:
     """Compile each input specialization before the TEP16 ranks start polling one another."""
     slot = torch.ones(1, dtype=torch.int64, device=w1.device)
@@ -159,7 +167,9 @@ class FilteredMarkovSampler:
             and not mapping.enable_attention_dp
             and mapping.tp_group_shares_requests
         )
-        if mapping.world_size != mapping.tp_size or not (tp8 or mapping.tp_size == _TP):
+        # DEP32 ranks sample their own requests with the replicated projection, as DEP16's do.
+        dep32 = mapping.tp_size == 32 and mapping.enable_attention_dp
+        if mapping.world_size != mapping.tp_size or not (tp8 or dep32 or mapping.tp_size == _TP):
             return None
         replicated = tp8 or mapping.enable_attention_dp
         comm = TpMnnvlMemory.get_comm(mapping)
@@ -267,11 +277,13 @@ class FilteredMarkovSampler:
         w2: torch.Tensor,
         metadata: SpecMetadata,
         params: tuple[torch.Tensor | None, ...],
+        first: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | None:
         """Read each request's filters and store each conditional proposal in its live slot.
 
         The caller owns the private FP32 draft logits after vocabulary gather. Only padding
         can be overwritten. All rank-local addresses are read again for each graph capture.
+        ``first`` is ``first_bias(previous, w1, w2)``, made earlier by the caller.
         """
         # The decode window is common to all ranks. Local addresses and strides are not.
         if logits.ndim != 3 or logits.shape[1:] != (_STEPS, _VOCAB):
@@ -335,7 +347,10 @@ class FilteredMarkovSampler:
         import cuda.bindings.driver as cuda
         import cutlass
 
-        anchor = _anchor_embedding(previous, w1)
+        if first is None or self.distributed:
+            anchor, bias = _anchor_embedding(previous, w1), None
+        else:
+            anchor, bias = first
         tokens = logits.new_empty((rows, _STEPS), dtype=torch.int32)
         i64, i32 = cutlass.Int64, cutlass.Int32
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
@@ -368,7 +383,8 @@ class FilteredMarkovSampler:
         else:
             embeddings = w1.new_empty((2, rows, _DIM))
             for step in range(_STEPS):
-                bias = torch.nn.functional.linear(anchor, w2)
+                if step or bias is None:
+                    bias = torch.nn.functional.linear(anchor, w2)
                 anchor = embeddings[step % 2]
                 self._launch(
                     i64(logits.data_ptr()),

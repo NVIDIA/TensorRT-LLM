@@ -30,6 +30,7 @@ import datetime
 import threading
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.benchmark_request_stages import (
@@ -975,7 +976,7 @@ class TestBenchmarkFillAdmissionFlowControl:
 
         ex.dist = Mock()
         ex.dist.tp_size = tp_size
-        ex.adp_router = Mock()
+        ex.adp_router = Mock(plans_benchmark_fill=False)
         ex.adp_router.pop_requests.return_value = ([], {})
         return ex
 
@@ -1189,6 +1190,7 @@ def _make_unscheduled_request_item(req_id=None):
     # No conversation: WorkAwareADPRouter charges the whole prompt.
     req_item.request.py_conversation_params = None
     req_item.request.input_token_ids = [1, 2, 3]
+    req_item.request.get_input_token_ids_array.return_value = np.array([1, 2, 3], dtype=np.int32)
     req_item.id = req_id if req_id is not None else id(req_item)
     # RequestQueueItem.child_req_ids is Optional[list]; a bare Mock attribute
     # is truthy and not iterable.
@@ -1844,7 +1846,7 @@ class TestFillPhaseEndToEnd:
         # Phase 0: Fill-phase admission uses the real waiting-queue path and
         # pulls only tp_size requests per iteration, rather than the full
         # tp_size * max_batch_size queue.
-        ex.adp_router = Mock()
+        ex.adp_router = Mock(plans_benchmark_fill=False)
         ex.adp_router.pop_requests.return_value = ([], {})
         ex._pop_from_waiting_queue(
             waiting_queue=Mock(),

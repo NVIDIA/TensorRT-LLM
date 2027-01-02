@@ -14,7 +14,8 @@ declared at this rank's share. Every share is computed once, in `dims`, from the
 
 * **Routed experts** use EP. Each rank reads the expert IDs in
   `[expert_offset, expert_offset + local_experts)` from the checkpoint.
-  Static replicas add a second window for the left neighbor's experts.
+  Replicas add slots for the left neighbor's experts: static replicas hold its whole window,
+  online replicas fewer slots that start with the window's last experts.
   Each window includes the up and down projections, their scales and the expert output norm scales.
   Each expert runs on one rank because its output needs normalization before the route sum.
 
@@ -39,6 +40,8 @@ from typing import TYPE_CHECKING, Callable, cast
 
 import torch
 import torch.nn as nn
+
+from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 from .ops.moe.ergo_mxfp4_experts import kernel_scales, kernel_weights
 
@@ -158,14 +161,16 @@ def _kernel_scales(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
 @dataclass(frozen=True)
 class _ExpertWindows:
     owner: slice
-    replica: slice
+    # None: the decode placement fills the replica slots with copies while serving.
+    replica: slice | None
 
 
 def _expert_window(d: SimpleNamespace) -> slice | _ExpertWindows:
     owner = slice(d.expert_offset, d.expert_offset + d.local_experts)
     if d.replica_offset is None:
-        return owner
-    return _ExpertWindows(owner, slice(d.replica_offset, d.replica_offset + d.local_experts))
+        return owner if d.local_slots == d.local_experts else _ExpertWindows(owner, None)
+    end = d.replica_offset + d.local_experts
+    return _ExpertWindows(owner, slice(end - (d.local_slots - d.local_experts), end))
 
 
 class ErgoMxfp4Weights:
@@ -302,8 +307,11 @@ class ErgoMxfp4Weights:
         ),
     )
 
-    def dims(self, core: ErgoDecoder, shared_group: list[int] | None = None) -> SimpleNamespace:
-        """Every per-rank width, from the config and the engine's Mapping."""
+    def dims(
+        self, core: ErgoDecoder, shared_group: list[int] | None = None, decode_replicas: int = 0
+    ) -> SimpleNamespace:
+        """Every per-rank width, from the config and the engine's Mapping. `decode_replicas` empty
+        expert slots per rank follow its own experts."""
         cfg = cast("ErgoConfig", core.model_config.pretrained_config)
         m = core.model_config.mapping
         # Under attention DP a rank holds all attention heads.
@@ -338,7 +346,15 @@ class ErgoMxfp4Weights:
         if replicate_kv:
             assert heads_q * 2 * cfg.num_key_value_heads == cfg.num_attention_heads
         local_experts = cfg.num_experts // m.moe_ep_size
-        replicated = getattr(core.model_config, "moe_load_balancer", None) is not None
+        # Routing admits standard EPLB only, whose extra slots replicate the left neighbor's experts.
+        balancer = core.model_config.moe_load_balancer
+        replicas, online = 0, False
+        if isinstance(balancer, MoeLoadBalancerConfig):
+            replicas = balancer.num_slots // m.moe_ep_size - local_experts
+            online = balancer.layer_updates_per_iter > 0
+        assert not (replicas and decode_replicas), (
+            "the decode placement's replica slots do not combine with other expert replicas"
+        )
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             num_dense=cfg.num_dense_blocks,
@@ -356,10 +372,13 @@ class ErgoMxfp4Weights:
             num_experts=cfg.num_experts,
             top_k=cfg.num_experts_per_tok,
             local_experts=local_experts,
-            local_slots=2 * local_experts if replicated else local_experts,
+            local_slots=local_experts + replicas + decode_replicas,
             replica_offset=((m.moe_ep_rank - 1) % m.moe_ep_size) * local_experts
-            if replicated
+            if replicas
             else None,
+            # The decode target moves the replicas while serving.
+            online_replicas=online,
+            decode_replicas=decode_replicas,
             expert_offset=m.moe_ep_rank * local_experts,
             inter=cfg.moe_intermediate_size,
             shared_local=cfg.shared_intermediate_size // shared_tp,
@@ -450,7 +469,8 @@ class ErgoMxfp4Weights:
             if isinstance(window, _ExpertWindows):
                 # Pack each window directly into its final slots without a double-width staging copy.
                 fill(dst[: d.local_experts], ckpt_key, window.owner, entry.transform)
-                fill(dst[d.local_experts :], ckpt_key, window.replica, entry.transform)
+                if window.replica is not None:
+                    fill(dst[d.local_experts :], ckpt_key, window.replica, entry.transform)
             else:
                 fill(dst, ckpt_key, window, entry.transform)
         # The transforms leave temporaries in the allocator's cache.

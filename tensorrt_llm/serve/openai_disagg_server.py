@@ -781,9 +781,13 @@ class OpenAIDisaggServer:
         self._extract_conversation_id(
             req, raw_req,
             self._config.conversation_affinity_header_for_subagents)
+        # A record is kept for the JSONL writer or for a client that asks for it.
+        keep_record = self._collect_perf_metrics and (
+            self._config.perf_metrics_output_dir is not None or
+            (self._expose_perf_metrics and raw_req.state.perf_metrics_return))
         return self.response_hooks_cls(
             raw_req, self._perf_metrics_collector.queue_latency_seconds,
-            self._collect_perf_metrics)
+            keep_record)
 
     async def _refuse_prompt_embeds_parts(self, req: UCompletionRequest,
                                           raw_req: Request) -> None:

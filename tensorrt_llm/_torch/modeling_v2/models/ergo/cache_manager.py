@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
+import numpy as np
 import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig, _get_kv_cache_layer_specs
@@ -35,6 +36,17 @@ class E4m3AttentionPages:
     table_index: int
 
 
+@dataclass
+class _TableExtents:
+    """How many columns of each row plane (one row's K or V of one per-layer table) of a page-table
+    storage may hold page indices. The engine's batch-size views of the storage share them."""
+
+    address: int
+    nbytes: int
+    columns: np.ndarray
+    views: list[weakref.ReferenceType[torch.Tensor]] = field(default_factory=list)
+
+
 class ErgoKVCacheManager(KVCacheManagerV2):
     """Bind global attention to the E4M3 pages of a mixed KV cache."""
 
@@ -42,8 +54,8 @@ class ErgoKVCacheManager(KVCacheManagerV2):
     native_per_layer_copy = True
     _supports_defer_decode_resize = True
     _e4m3_attention_pages: tuple[E4m3AttentionPages | None, ...] = ()
-    # Only the last single-row destination can still have the known invalid suffix.
-    _per_layer_extent: tuple[weakref.ReferenceType[torch.Tensor], int, int] | None = None
+    # The storage that bounded per-layer copies write, and the extents of its row planes.
+    _table_extents: _TableExtents | None = None
     _captured_per_layer_copy = False
 
     @classmethod
@@ -216,7 +228,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
             raise ValueError(f"Layer {global_layer_id} has no bound E4M3 target pages")
         return binding
 
-    def _copy_single_per_layer_row(
+    def _copy_bounded_per_layer_rows(
         self,
         dst_tensor: torch.Tensor,
         request_ids: list[int],
@@ -224,41 +236,64 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         num_seqs: int,
         max_blocks: int | None,
     ) -> bool:
-        """Copy the live columns and clear the previous request's remaining columns.
-
-        The host row contains BAD_PAGE_INDEX after the allocated blocks, including
-        the speculative reservation. The native conversion preserves that value.
-        A full first write establishes the same suffix in the destination.
-        """
-        previous = self._per_layer_extent
-        self._per_layer_extent = None
+        """Copy the live columns and clear what earlier rows left beyond them. Host rows hold
+        BAD_PAGE_INDEX after their blocks, reservation included, and the conversion keeps it."""
+        state, self._table_extents = self._table_extents, None
         if dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing():
             # A captured writer can run again without a call to this method.
             self._captured_per_layer_copy = True
+        width = self.max_blocks_per_seq
         if (
             self._captured_per_layer_copy
             or max_blocks is not None
-            or num_seqs != 1
-            or len(request_ids) != 1
+            or num_seqs < 1
+            or len(request_ids) != num_seqs
             or self.max_beam_width != 1
             or self.kv_cache_type == CacheTypeCpp.CROSS
             or self.enable_swa_scratch_reuse
             or self._page_table_materializer.uses_device_staging
-            or dst_tensor.shape[1:] != (1, 2, self.max_blocks_per_seq)
+            or dst_tensor.dim() != 4
+            or dst_tensor.dtype != torch.int32
+            or dst_tensor.shape[1] < num_seqs
+            or dst_tensor.shape[2:] != (2, width)
             or not dst_tensor.is_contiguous()
+            or dst_tensor.storage_offset() % width
         ):
             return False
-        cache = self.kv_cache_map.get(request_ids[0])
-        if cache is None or cache.batch_row is not None:
-            return False
-        allocated = int(cache.num_blocks)
-        width = self.max_blocks_per_seq
-        address = dst_tensor.data_ptr()
-        if previous is not None and previous[0]() is dst_tensor and previous[1] == address:
-            # Include the attention kernel's prefetch margin beyond the live range.
-            width = min(width, max(allocated, previous[2]) + 64)
-        self._copy_per_layer_block_offsets(dst_tensor, copy_idx, 1, width, self._stream)
-        self._per_layer_extent = (weakref.ref(dst_tensor), address, allocated)
+        allocated = []
+        for request_id in request_ids:
+            cache = self.kv_cache_map.get(request_id)
+            if cache is None or cache.batch_row is not None:
+                return False
+            allocated.append(int(cache.num_blocks))
+        storage = dst_tensor.untyped_storage()
+        if (
+            state is None
+            or state.address != storage.data_ptr()
+            or state.nbytes != storage.nbytes()
+            # A view the engine dropped: its storage may have been rebound.
+            or any(view() is None for view in state.views)
+        ):
+            # Until its first bounded write, a plane may hold page indices in every column.
+            count = storage.nbytes() // (dst_tensor.element_size() * width)
+            state = _TableExtents(
+                storage.data_ptr(), storage.nbytes(), np.full(count, width, dtype=np.int64)
+            )
+        if all(view() is not dst_tensor for view in state.views):
+            state.views.append(weakref.ref(dst_tensor))
+        # The storage planes of the batch's K and V rows in every per-layer table.
+        tables = np.arange(self.num_attention_op_pools)[:, None]
+        first = dst_tensor.storage_offset() // width
+        planes = first + 2 * (tables * dst_tensor.shape[1] + np.arange(num_seqs)[None, :])
+        planes = np.stack((planes, planes + 1), axis=-1)
+        live = np.asarray(allocated, dtype=np.int64)
+        # Rewrite every column an earlier row may have filled, plus the kernels' prefetch margin.
+        reach = max(int(state.columns[planes].max()), int(live.max()))
+        self._copy_per_layer_block_offsets(
+            dst_tensor, copy_idx, num_seqs, min(width, reach + 64), self._stream
+        )
+        state.columns[planes] = live[None, :, None]
+        self._table_extents = state
         return True
 
     def _copy_batch_block_offsets_per_layer(
@@ -270,7 +305,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         num_seqs: int,
         max_blocks: int | None,
     ) -> None:
-        if self.limit_per_layer_block_offsets and self._copy_single_per_layer_row(
+        if self.limit_per_layer_block_offsets and self._copy_bounded_per_layer_rows(
             dst_tensor, request_ids, copy_idx, num_seqs, max_blocks
         ):
             return

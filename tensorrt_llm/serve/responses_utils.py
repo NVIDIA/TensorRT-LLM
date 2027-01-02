@@ -3776,6 +3776,10 @@ class ResponseHooks(ABC):
     Hooks for response processing and (disagg) service perf observability.
     """
 
+    # Whether the request keeps a perf metrics record; without one, the
+    # workers are not asked for their metrics.
+    collect_perf_metrics: bool = True
+
     @abstractmethod
     def on_req_begin(self, request: UCompletionRequest):
         pass

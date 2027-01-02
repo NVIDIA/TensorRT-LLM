@@ -326,6 +326,7 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
     monkeypatch.setattr(util_module, "create_kv_cache_transceiver", creation)
     engine = SimpleNamespace(
         mm_encoder_item_scheduling_enabled=False,
+        disagg_gen_prefetch_requests=0,
         model=SimpleNamespace(
             model_config=SimpleNamespace(
                 pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False

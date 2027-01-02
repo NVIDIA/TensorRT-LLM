@@ -18,6 +18,7 @@ from cutlass.experimental.cuda import (
 from . import paged_attention_ptx as ptx
 from .small_projection_ptx import (
     mma_ss_f16,
+    relu2_bf16x2,
     st_g_bf16,
     tma_load_2d,
     tmem_dealloc_at,
@@ -34,21 +35,35 @@ SHARED = 1024
 EXPERTS = 256
 SPLITS = 11
 JOINT_TILES = (SHARED + EXPERTS) // TILE_M
+# A TP8 rank's QKV rows: eight query heads, one key head and one value head.
+QKV_WIDTH = 1280
+# Shared memory for the stage ring; leaves room for barriers and alignment.
+RING_BYTES = 224 * 1024
 
 
 class ErgoSmallProjectionKernel:
-    """Compute 128 output channels per CTA. Tokens form the N dimension.
+    """128 output channels per CTA, tokens as N; the shared-up/router grid splits K eleven ways, reduced in order.
+    Shared rows leave as `relu(x)^2` of the BF16 rounding (squared in FP32); router logits FP32, QKV rows BF16."""
 
-    Output projections use a single CTA per tile. The shared up and router projections
-    share a cooperative grid with eleven K partitions per tile. The final four warps
-    reduce those partitions in a fixed order. Only the shared output rounds to BF16.
-    """
-
-    def __init__(self, enable_pdl: bool, rows: int = ROWS, input_width: int = INPUT_WIDTH) -> None:
+    def __init__(
+        self,
+        enable_pdl: bool,
+        rows: int = ROWS,
+        input_width: int = INPUT_WIDTH,
+        qkv: bool = False,
+        ring_bytes: int = RING_BYTES,
+        cooperative: bool = True,
+    ) -> None:
         self.enable_pdl = enable_pdl
         self.rows = rows
         self.k = input_width
         self.joint = self.k == OUTPUT_WIDTH
+        assert not qkv or self.joint
+        # Partitions wait only on their tile's others; the next grid launches after all CTAs' loads, so no gang launch.
+        self.cooperative = cooperative
+        # Output channels written in BF16; the router channels after them are FP32 logits.
+        self.bf16_width = QKV_WIDTH if qkv else SHARED
+        self.qkv = qkv
         self.split = SPLITS if self.joint else 1
         self.tiles = JOINT_TILES if self.joint else OUTPUT_WIDTH // TILE_M
         self.tile_n = (rows + 15) // 16 * 16
@@ -56,7 +71,7 @@ class ErgoSmallProjectionKernel:
         self.input_bytes = self.tile_n * TILE_K * 2
         self.stage_bytes = WEIGHT_BYTES + self.input_bytes
         # The first load wave fits the shortest K partition. Reserve room for alignment and barriers.
-        self.stages = min(self.k // TILE_K // self.split, (224 * 1024) // self.stage_bytes)
+        self.stages = min(self.k // TILE_K // self.split, ring_bytes // self.stage_bytes)
         self.barriers = 2 * self.stages + 1
         self.smem_bytes = self.stages * self.stage_bytes + 1024 + 128 + 8 * (self.barriers + 1)
 
@@ -84,7 +99,10 @@ class ErgoSmallProjectionKernel:
         stream: cuda.CUstream,
     ) -> None:
         x_map = self._tensor_map(x, self.rows, self.tile_n)
-        if const_expr(self.joint):
+        if const_expr(self.qkv):
+            weight_map = self._tensor_map(weight, QKV_WIDTH, TILE_M)
+            router_map = weight_map
+        elif const_expr(self.joint):
             weight_map = self._tensor_map(weight, SHARED, TILE_M)
             router_map = self._tensor_map(router, EXPERTS, TILE_M)
         else:
@@ -96,7 +114,7 @@ class ErgoSmallProjectionKernel:
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.enable_pdl,
-            cooperative=self.joint,
+            cooperative=self.joint and self.cooperative,
             min_blocks_per_mp=1,
         )
 
@@ -111,8 +129,22 @@ class ErgoSmallProjectionKernel:
         workspace: Int64,
         counters: Int64,
     ) -> None:
-        tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
+        self._project(x_map, weight_map, router_map, out, logits, workspace, counters, Int32(bid))
+
+    @cute.jit
+    def _project(
+        self,
+        x_map,
+        weight_map,
+        router_map,
+        out: Int64,
+        logits: Int64,
+        workspace: Int64,
+        counters: Int64,
+        bid: Int32,
+    ) -> None:
+        tid, _, _ = cute.arch.thread_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         tile = Int32(bid) // Int32(self.split)
@@ -152,7 +184,7 @@ class ErgoSmallProjectionKernel:
         if warp == Int32(0):
             tw = weight_map.get_ptr().toint()
             weight_row = first_channel
-            if const_expr(self.joint):
+            if const_expr(self.joint and not self.qkv):
                 is_router = first_channel >= Int32(SHARED)
                 tw = cutlass.select_(is_router, router_map.get_ptr().toint(), tw)
                 weight_row = cutlass.select_(
@@ -308,11 +340,16 @@ class ErgoSmallProjectionKernel:
             if v < end:
                 row = v // Int32(TILE_M // 4)
                 col = tile * Int32(TILE_M) + (v % Int32(TILE_M // 4)) * Int32(4)
-                if tile < Int32(SHARED // TILE_M):
-                    dst = out + Int64(2) * Int64(row * Int32(SHARED) + col)
-                    ptx.st_g_v2b32(
-                        dst, ptx.pack_bf16x2(acc[0], acc[1]), ptx.pack_bf16x2(acc[2], acc[3])
-                    )
+                if tile < Int32(self.bf16_width // TILE_M):
+                    dst = out + Int64(2) * Int64(row * Int32(self.bf16_width) + col)
+                    if const_expr(self.qkv):
+                        ptx.st_g_v2b32(
+                            dst, ptx.pack_bf16x2(acc[0], acc[1]), ptx.pack_bf16x2(acc[2], acc[3])
+                        )
+                    else:
+                        ptx.st_g_v2b32(
+                            dst, relu2_bf16x2(acc[0], acc[1]), relu2_bf16x2(acc[2], acc[3])
+                        )
                 else:
                     dst = logits + Int64(4) * Int64(row * Int32(EXPERTS) + col - Int32(SHARED))
                     ptx.st_g_v4f32(dst, acc[0], acc[1], acc[2], acc[3])

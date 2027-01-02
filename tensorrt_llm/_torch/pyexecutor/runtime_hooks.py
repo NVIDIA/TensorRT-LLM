@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .forward_progress import LayerProgress
     from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
@@ -459,7 +460,9 @@ class ExecutorEvents(Protocol):
     """Points in the executor's life a model may act at.
 
     An implementation may also provide ``on_iteration(iteration)``. The overlap executor loop
-    calls it before scheduling each iteration. The hook is for host bookkeeping and must not raise.
+    calls it before scheduling each iteration. The hook may run collectives that every rank
+    reaches at the same iteration. An exception from it ends serving: the event loop arms the
+    rank-crash watchdog, which releases the peers waiting in such a collective.
     """
 
     def after_warmup(self) -> None:
@@ -658,12 +661,16 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # The planner above admits in queue order, so the router also lets it place the benchmark fill.
+    kv_balanced_benchmark_fill: bool = field(default=False, kw_only=True)
     # Prefer a cached prefix over the soft request quota when routing prefill work.
     prefer_cached_prefix: bool = field(default=False, kw_only=True)
     # Let runnable requests use the slots and tokens of requests waiting for an active prefix.
     lend_prefix_wait_budget: bool = field(default=False, kw_only=True)
     # Keep the last two committed sliding windows on each continuing prefix.
     retain_prefix_windows: bool = field(default=False, kw_only=True)
+    # With retain_prefix_windows, also pin the windows where context requests fork; see enable_prefix_window_retention.
+    pin_fork_windows: bool = field(default=False, kw_only=True)
     # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
     # MV2-EXCEPTION(modelcore): the V2 scheduler assigns the chunk before the model sees its rows.
     block_aligned_context_chunks: bool = field(default=False, kw_only=True)
@@ -721,6 +728,14 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - postlaunch_admission: builds admitted generation-only requests
     # after the forward launch on attention-DP disagg generation servers; admission is the executor's.
     postlaunch_admission: bool = False
+    # The model reports here each decoder layer that it enqueues. The overlap loop of an attention-DP disaggregated
+    # worker then schedules the next batch late in the forward in flight. It frees the context sends that settled
+    # meanwhile. When every rank's next batch holds only context-only requests, it finishes the batch in flight inside
+    # the next forward, after LayerProgress.finish_layer. Finished context-only requests close their KV caches after
+    # the next forward is queued. The loop needs KV cache manager V2 and no pipeline or context parallelism.
+    # MV2-EXCEPTION(modelcore): engine executor loop - late_context_schedule: the schedule point and the finish of the
+    # batch in flight are the executor's; the model only reports the layers that it enqueues.
+    late_context_schedule: Optional[LayerProgress] = field(default=None, kw_only=True)
     # Time the executor (per-request perf metrics, the iteration log's device step) with %globaltimer stamps
     # recorded on a follower stream instead of timed CUDA events, whose record waits for the stream to drain
     # (perf_metrics_manager.GpuTimestamp). Read by this model's executor at construction; kill switch
@@ -776,6 +791,8 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_overlap_prefetch: the engine sizes
     # the pools before the executor checks the model's default and transfer eligibility.
     disagg_gen_overlap_prefetch: Optional[OverlapPrefetch] = field(default=None, kw_only=True)
+    # With dedicated KV prefetch, schedule a request whose KV just landed after the running decodes.
+    landed_generation_last: bool = field(default=False, kw_only=True)
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.

@@ -48,6 +48,7 @@ class _Rank:
 
     _commit_overlap_samples = PyExecutor._commit_overlap_samples
     _retire_inflight_batch_for_control = PyExecutor._retire_inflight_batch_for_control
+    _finish_inflight_batch = PyExecutor._finish_inflight_batch
 
     def __init__(
         self,
@@ -82,7 +83,8 @@ class _Rank:
         self.calls.append("first_token")
         self.gathers += 1
 
-    def _flush_pending_transfer_responses(self):
+    def _flush_pending_transfer_responses(self, merge=False):
+        assert not merge
         self.calls.append("flush")
         self.gathers += 1  # gathers whenever attention-DP is on
 
@@ -92,7 +94,8 @@ class _Rank:
     def _wait_for_model_engine_input_copy(self):
         self.calls.append("wait_input_copy")
 
-    def _process_previous_batch(self, current_batch=None, *, scheduled_next=None):
+    def _process_previous_batch(self, current_batch=None, *, scheduled_next=None, launched=()):
+        assert current_batch is None and not launched
         self.calls.append("process_previous_batch")
         self.gathers += 1  # _handle_responses -> one _enqueue_responses gather
 

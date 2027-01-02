@@ -359,6 +359,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
         block_aligned_context_chunks: bool = False,
         lend_prefix_wait_budget: bool = False,
+        landed_generation_last: bool = False,
     ) -> None:
         """Build the scheduler.
 
@@ -441,6 +442,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 boundary while keeping the minimum scheduling budget of one chunk unit.
             lend_prefix_wait_budget: Let other requests use the slot and tokens reserved
                 for a starved request that must wait for a prefix throughout this pass.
+            landed_generation_last: Schedule the running decodes before generation requests
+                whose KV transfer has completed but that have not run a step, in arrival order
+                within each group. With KV prefetch, a late landing then waits for a free slot.
+                ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1`` takes precedence over this order.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
@@ -688,6 +693,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._unpaid_prefix_keys: dict = {}
         self._encoder_init_state_value = LlmRequestState.ENCODER_INIT.value
         self._disagg_gen_init_state_value = LlmRequestState.DISAGG_GENERATION_INIT.value
+        self._disagg_gen_trans_complete_state_value = (
+            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+        )
         self._gen_to_complete_state_value = LlmRequestState.GENERATION_TO_COMPLETE.value
 
         # Opt-in (default off): on the disagg generation server, schedule
@@ -697,6 +705,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prioritize_first_token_gen = (
             os.environ.get("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "0") == "1"
         )
+        self._landed_generation_last = landed_generation_last
 
         # Long-prefill demotion (opt-in). Context scheduling is FCFS, so a
         # multi-hundred-k-token prefill takes the whole token budget for as many
@@ -1570,6 +1579,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     0 if (req.is_generation_only_request and req.py_decoding_iter == 0) else 1
                 )
             )
+        elif self._landed_generation_last:
+            # Landed requests go after the running decodes; the stable sort keeps arrival order.
+            landed = self._disagg_gen_trans_complete_state_value
+            if any(req.state_value == landed for req in requests_list):
+                requests_list.sort(key=lambda req: req.state_value == landed)
 
         regular_attempts = None
         prefetch_closed = False
@@ -1582,7 +1596,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             requests_list.sort(key=lambda req: priority.get(req.state_value, 0))
             regular_attempts = self._free_prefetch_seats(active_requests)
 
-        # Resume deadlines take precedence over the first-token preference.
+        # Resume deadlines take precedence over the orders above.
         if self._gen_resumed_ids:
             requests_list.sort(key=lambda req: req.py_request_id not in self._gen_resumed_ids)
 
@@ -2948,12 +2962,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         Keeps the cached answer within the current Phase-2 pass across skipped fresh first
         chunks and consecutive failed fresh first-chunk prepares; cleared when the pressure
         latch drops, on any other scheduling attempt, on ``RemoteMemError``, and at pass
-        boundaries.
+        boundaries. A target pool above the limit is read again after its deferred closes run.
         """
         cached = self._phase2_gpu_can_resume
         if cached is not None:
             return cached
         can_resume = bool(self.kv_cache_manager.can_resume_fresh_cache())
+        if not can_resume and self.kv_cache_manager.flush_deferred_closes():
+            # Deferred closes still hold pages; running them now is never earlier than the
+            # immediate close they replace, as in _try_schedule_generation.
+            can_resume = bool(self.kv_cache_manager.can_resume_fresh_cache())
         draft_mgr = self.draft_kv_cache_manager
         if can_resume and draft_mgr is not None and draft_mgr is not self.kv_cache_manager:
             can_resume = bool(draft_mgr.can_resume_fresh_cache())
@@ -4379,7 +4397,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         success = False
         if self.kv_cache_manager.flush_deferred_closes():
             # Finished requests whose close is deferred
-            # (kv_cache_config.defer_generation_only_release) still hold pages.
+            # (kv_cache_config.defer_generation_only_release, or context-only
+            # requests on the late context schedule) still hold pages.
             # Closing them now is never earlier than the immediate close they
             # replace, and costs no running request a suspend or a recompute.
             success = self._try_allocate_generation(req)

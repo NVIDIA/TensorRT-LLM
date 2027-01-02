@@ -73,6 +73,9 @@ E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # The model's shape on an EP4 rank, as the entry's first cell carries it.
 MODEL = {k: op.CELLS[0].spec[k] for k in ("hidden", "intermediate", "experts", "local", "top_k")}
 
+# The exchange cells need eight ranks: `_ergo_packed_norm_context_experts_rank_job.py` runs them.
+LOCAL_CELLS = tuple(c for c in op.CELLS if "exchange_rows" not in c.spec)
+
 
 def _seed(text: str) -> int:
     return zlib.crc32(text.encode()) % 2**31
@@ -213,22 +216,31 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def expert_plans() -> Callable[[int, int | None], DecodeExpertPlan]:
+def expert_plans() -> Callable[..., DecodeExpertPlan]:
     device = torch.device("cuda", torch.cuda.current_device())
 
     @cache
-    def plan(local: int, balanced_rows: int | None) -> DecodeExpertPlan:
-        return DecodeExpertPlan.build(device, local, enable_pdl=PDL, balanced_rows=balanced_rows)
+    def plan(
+        local: int, balanced_rows: int | None, short_rows: int, preload_ids: bool = False
+    ) -> DecodeExpertPlan:
+        return DecodeExpertPlan.build(
+            device,
+            local,
+            enable_pdl=PDL,
+            balanced_rows=balanced_rows,
+            short_rows=short_rows,
+            preload_ids=preload_ids,
+        )
 
     return plan
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
+@pytest.mark.parametrize("cell", LOCAL_CELLS, ids=[c.why[:48] for c in LOCAL_CELLS])
 def test_certified_cells(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
     expert_weights: Callable,
-    expert_plans: Callable[[int, int | None], DecodeExpertPlan],
+    expert_plans: Callable[[int, int | None, int], DecodeExpertPlan],
 ) -> None:
     """Each cell under inference mode, as the engine runs every forward.
 
@@ -239,21 +251,28 @@ def test_certified_cells(
     spec = cell.spec
     tokens = spec["tokens"]
     call_args, ref_args = _args(
-        spec, _seed(cell.why), expert_weights, rank=spec["rank"], append=spec["append"]
+        spec,
+        _seed(cell.why),
+        expert_weights,
+        rank=spec["rank"],
+        local_routes=spec.get("local_routes", LOCAL_ROUTES),
+        append=spec["append"],
     )
     plan = None
     inputs = call_args[0]
     if spec.get("fused"):
-        plan = expert_plans(spec["local"], spec.get("balanced_rows"))
+        plan = expert_plans(spec["local"], spec.get("balanced_rows"), spec.get("short_rows", 0))
     elif spec.get("prefill"):
-        plan = replace(expert_plans(spec["local"], None), prefill=True)
+        plan = replace(expert_plans(spec["local"], None, 0), prefill=True)
         inputs = mxfp8_quantize.reference(inputs, False)
         ref_args[0] = inputs
     ref = op.reference(*ref_args)
     with torch.inference_mode():
         out = op(inputs, *call_args[1:], decode_plan=plan)
     if plan is not None:
+        # The next launch of the plan, such as a graph replay, starts from zeroed counters.
         assert not plan.counters.any()
+        assert plan.queue is None or not plan.queue.any()
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.
@@ -261,6 +280,30 @@ def test_certified_cells(
         assert torch.equal(out[tokens:], behind), "the appended rows are copied as they are"
         assert torch.equal(ref[tokens:], behind)
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
+
+
+# MV2-EXCEPTION(unit-test): preloading the route ids promises the same sums bit for bit
+@pytest.mark.parametrize("tokens", [9, 27, 36, 45, 72, 90])
+def test_preloaded_route_ids_match(
+    tokens: int, expert_weights, expert_plans: Callable[..., DecodeExpertPlan]
+) -> None:
+    """Launches that load every route id in one round before the tile tables return the same sums
+    bit for bit on the balanced, short and small launchers."""
+    spec = dict(MODEL, tokens=tokens, local=48)
+    call_args, _ = _args(
+        spec, _seed(f"preload {tokens}"), expert_weights, rank=0, local_routes=(5, 2, 7, 1, 6, 3)
+    )
+    balanced = 90 if tokens > 36 else None
+    short = 27 if tokens <= 27 else 0
+    outs = []
+    for preload in (False, True):
+        plan = expert_plans(48, balanced, short, preload)
+        with torch.inference_mode():
+            outs.append(op(*call_args, decode_plan=plan))
+        torch.cuda.synchronize()
+        assert not plan.counters.any()
+        assert plan.queue is None or not plan.queue.any()
+    assert torch.equal(outs[0], outs[1])
 
 
 def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:

@@ -931,12 +931,34 @@ def target_logprob_divisor(request: "LlmRequest",
     return params.temperature
 
 
+def _edits_shard_logits(request: "LlmRequest", max_bad_words: int) -> bool:
+    """Whether ``request`` edits its logits beyond a temperature and ``max_bad_words`` bad words:
+    penalties, a bias, more bad words or a logits post-processor."""
+    config = getattr(request, "sampling_config", None)
+    value = SpecMetadata._penalty_value
+    return (value(config, "repetition_penalty", 1.0) != 1.0
+            or value(config, "presence_penalty", 0.0) != 0.0
+            or value(config, "frequency_penalty", 0.0) != 0.0
+            or getattr(request, "py_embedding_bias", None) is not None
+            or len(getattr(request, "py_bad_words", None) or ()) > max_bad_words
+            or bool(getattr(request, "py_logits_post_processors", None)))
+
+
+def _shard_bad_word_budget(spec_metadata: "SpecMetadata") -> Optional[int]:
+    """The bad words a temperature-only request may carry on a worker that samples from shards
+    and applies no other logit edit there; None when it applies every edit."""
+    if not spec_metadata.samples_from_vocab_shards:
+        return None
+    return spec_metadata.shard_max_bad_words
+
+
 def one_model_sampling_mode(requests, spec_metadata: "SpecMetadata") -> int:
     """A batch's sampling mode as attention-DP ranks exchange it: bit 0 when every request is greedy and none asks
     for logprobs, bit 1 when every request is greedy or unseeded temperature-only and none asks for logprobs (the two flags of
     ``_scan_one_model_sampling``, with its sampling_variants gates)."""
     greedy = spec_metadata.greedy_graphs
     temperature_only = spec_metadata.shard_temperature_only_graphs
+    budget = _shard_bad_word_budget(spec_metadata)
     for request in requests:
         params = OneModelSamplingParams.of_request(request)
         # A request scoring its tokens needs the dense target logits, which the greedy and the vocabulary-sharded
@@ -944,7 +966,9 @@ def one_model_sampling_mode(requests, spec_metadata: "SpecMetadata") -> int:
         wants_logprobs = getattr(request, "py_return_log_probs", False)
         greedy &= params.is_greedy and not wants_logprobs
         temperature_only &= ((params.is_greedy or params.is_shard_sampleable)
-                             and not wants_logprobs)
+                             and not wants_logprobs
+                             and not (budget is not None
+                                      and _edits_shard_logits(request, budget)))
     return int(greedy) | int(temperature_only) << 1
 
 
@@ -1111,6 +1135,9 @@ class SpecMetadata:
     # Deploy-time: the worker samples greedy and temperature-only target rows from this
     # rank's LM-head columns; temperature-only steps are a CUDA graph variant of their own.
     samples_from_vocab_shards: bool = False
+    # Deploy-time: such a worker applies no logit edit on its shards but bans of at most this many
+    # bad words, so requests with other edits make a batch not temperature-only (None: every edit).
+    shard_max_bad_words: Optional[int] = None
     # Part of the CUDA graph key: the batch is not all greedy, every sampled row sets
     # only a temperature and no seed, and the worker samples such rows from vocabulary shards.
     is_all_temperature_only: bool = False
@@ -1851,6 +1878,31 @@ class SpecMetadata:
         self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
         self.draft_probs[slots, :draft_len, 0] = 1.0
 
+    def write_point_mass_draft_probs(self, slot: int,
+                                     tokens: List[int]) -> bool:
+        """Write the point mass at each of ``tokens`` into the proposal rows of
+        ``slot``; rejection sampling of fixed draft tokens against them is exact.
+
+        Returns False, and writes nothing, if the rows do not hold the tokens:
+        a drafter with a vocabulary of its own indexes them by draft ids.
+        """
+        probs = self.draft_probs
+        if (probs is None or self.draft_vocab_size not in (0, self.vocab_size)
+                or not 0 <= slot < self.dummy_slot_row
+                or not 0 < len(tokens) <= probs.shape[1]
+                or not 0 <= min(tokens) <= max(tokens) < probs.shape[2]):
+            return False
+        index = device_copy.upload(CopySite.SPEC_POINT_MASS_TOKENS,
+                                   tokens,
+                                   dtype=torch.long,
+                                   device=probs.device)
+        # A forward allocated the buffer, so it is an inference tensor.
+        with torch.inference_mode():
+            rows = probs[slot, :len(tokens)]
+            rows.zero_()
+            rows.scatter_(1, index.view(-1, 1), 1.0)
+        return True
+
     def write_real_draft_rows(self, real_draft_rows: List[bool],
                               draft_prob_lens: List[int]) -> None:
         """Write which generation rows verify drafts the drafter made.
@@ -1979,6 +2031,7 @@ class SpecMetadata:
         logprob_divisors: list[float] = []
         ragged_verify = self.is_ragged_verify
         default_generation_tokens = 1 + self.runtime_draft_len
+        budget = _shard_bad_word_budget(self)
 
         for request in requests:
             params = OneModelSamplingParams.of_request(request)
@@ -2000,9 +2053,11 @@ class SpecMetadata:
             # vocabulary-sharded temperature variants do not materialise (see one_model_sampling_mode).
             wants_logprobs = logprob_divisor != 0.0
             has_non_greedy_requests |= not params.is_greedy or wants_logprobs
-            all_temperature_only &= ((params.is_greedy
-                                      or params.is_shard_sampleable)
-                                     and not wants_logprobs)
+            all_temperature_only &= (
+                (params.is_greedy or params.is_shard_sampleable)
+                and not wants_logprobs
+                and not (budget is not None
+                         and _edits_shard_logits(request, budget)))
 
             per_request_normalized.append(
                 (params.temperature, params.top_k, params.top_p, params.min_p,
@@ -2844,8 +2899,8 @@ class SpecWorkerBase(nn.Module, ABC):
         # Not every worker has one (SAWorker); those run on the engine's.
         mapping = getattr(self, "mapping", None) or getattr(
             attn_metadata, "mapping", None)
-        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
-                                         spec_metadata, mapping)
+        nonfinite = self._nonfinite_flags(hidden_states, attn_metadata,
+                                          spec_metadata, mapping)
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2871,6 +2926,14 @@ class SpecWorkerBase(nn.Module, ABC):
                     outputs, nonfinite, spec_metadata, num_contexts,
                     self._verified_rows_per_request(spec_metadata))
         return outputs
+
+    def _nonfinite_flags(self, hidden_states: object, attn_metadata: object,
+                         spec_metadata: object,
+                         mapping: Optional[Mapping]) -> Optional[torch.Tensor]:
+        """This step's ``_nonfinite_row_flags``. A worker may make them on a side stream if the
+        current stream waits for that stream before ``_forward_impl`` returns."""
+        return _nonfinite_row_flags(hidden_states, attn_metadata, spec_metadata,
+                                    mapping)
 
     def _verified_rows_per_request(self,
                                    spec_metadata: object) -> Optional[int]:

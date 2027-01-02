@@ -53,11 +53,14 @@ class PerfMetricsMiddleware:
             return
         is_stream = False
         metrics_headers = None
-        records = scope.setdefault("state", {}).setdefault("perf_metrics_records", [])
+        state = scope.setdefault("state", {})
+        records = state.setdefault("perf_metrics_records", [])
         return_metrics = self._expose_headers and any(
             name.lower() == _RETURN_METRICS_HEADER_BYTES and value.strip() == b"1"
             for name, value in scope.get("headers", [])
         )
+        # Servers read this decision, not the headers, so duplicate headers cannot split it.
+        state["perf_metrics_return"] = return_metrics
         records_submitted = False
 
         def submit_records_once() -> None:

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ergo aggregate TEP16 prefill and DSpark verification on four GB300 trays."""
+"""Ergo TEP16 aggregate DSpark and single-request generation worker on four GB300 trays."""
 
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 from ..core import (
     ErgoDecoder,
+    ErgoModel,
     LayerWeights,
     MixedGlobalModel,
+    PagedModel,
+    StagedDecoder,
     StagedDecodeTarget,
     StagedPrefillTarget,
 )
@@ -66,6 +69,10 @@ class PrefillTarget(StagedPrefillTarget):
 class DecodeTarget(StagedDecodeTarget):
     """Fuse the verification projections with normalized QKV and the paged KV append."""
 
+    _online_replicas = True
+    # A verification block's expert units are few and unequal, so CTAs claim them dynamically.
+    _short_expert_rows = QUERY_ROWS
+
     def __init__(
         self,
         core: ErgoDecoder,
@@ -106,6 +113,24 @@ class DecodeTarget(StagedDecodeTarget):
                 device, eps=cfg.rms_norm_eps, theta=core.theta, enable_pdl=self._enable_pdl
             )
             self._sliding = SlidingAttention(device, self._enable_pdl)
+
+    def prepare_communication(self) -> None:
+        super().prepare_communication()
+        core = self.core
+        d = core.dims
+        if not d.online_replicas:
+            return
+        if self._router_plan is None or not self._router_plan.dynamic:
+            raise ValueError("Online expert replicas require the TEP16 replica router")
+        from ..ops.moe.online_replicas import OnlineReplicas
+
+        # All ranks allocate the replicas' staging buffer together, after the collective joins.
+        self._replicas = OnlineReplicas(
+            self._layers,
+            core.model_config.mapping,
+            d.local_slots - d.local_experts,
+            core.w["final_norm"].device,
+        )
 
     def _overlap_shared(
         self,
@@ -161,11 +186,12 @@ class DecodeTarget(StagedDecodeTarget):
         return attend
 
 
-class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
-    """Four-tray DSpark with a sharded vocabulary projection and a replicated KV head."""
+class _SingleRequestDraft(ErgoModel):
+    """Bind the single-request TP16 drafter, verifier and logits gather."""
 
-    step_targets = (PrefillTarget, DecodeTarget)
     _tp16_draft = False
+    # A generation worker has no other path for the drafter's paged context and block writes.
+    _requires_ergo_draft = False
 
     def _build_dspark(self, model_config: ModelConfig, spec_config: DSparkDecodingConfig) -> None:
         super()._build_dspark(model_config, spec_config)
@@ -181,7 +207,15 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
             self.runtime_hooks = replace(
                 self.runtime_hooks, skip_verify_row_gather=True, limit_per_layer_block_offsets=True
             )
-            self.spec_worker.enable_ergo_draft(self.draft_model)
+            # Routing checks the drafter's config.json; only load sees the backend AUTO resolves to.
+            if (
+                not self.spec_worker.enable_ergo_draft(self.draft_model)
+                and self._requires_ergo_draft
+            ):
+                raise ValueError(
+                    "The TP16 generation worker requires the Ergo DSpark drafter: five BF16 "
+                    "Qwen3 layers of width 8192 with TRTLLM attention"
+                )
             if spec_config.enable_penalty:
                 self.spec_worker.enable_fused_logit_edits()
             if (
@@ -197,6 +231,10 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
+        replicas = self.model.online_replicas
+        if replicas is not None:
+            # The executor loop moves the online replicas between steps.
+            self.runtime_hooks = replace(self.runtime_hooks, executor_events=replicas)
         if self.spec_worker is None or self.spec_config is None or not self._tp16_draft:
             return
         from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
@@ -209,3 +247,22 @@ class ModelingV2ErgoMixedGlobalKV(MixedGlobalModel):
         comm = TpMnnvlMemory.get_comm(self.model.model_config.mapping)
         if all(comm.allgather(self._can_bind_ancestral_sampler())):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
+
+
+class ModelingV2ErgoMixedGlobalKV(_SingleRequestDraft, MixedGlobalModel):
+    """Four-tray DSpark with a sharded vocabulary projection and a replicated KV head."""
+
+    step_targets = (PrefillTarget, DecodeTarget)
+
+
+class ModelingV2ErgoMxfp4Sm103Paged(_SingleRequestDraft, PagedModel):
+    """Single-request TP16 generation worker over transferred E4M3 global and BF16 window KV."""
+
+    step_targets = (PrefillTarget, DecodeTarget)
+    _requires_ergo_draft = True
+
+    @classmethod
+    def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
+        return StagedDecoder(
+            model_config, step_targets=cls.step_targets, mixed_global=True, generation_only=True
+        )

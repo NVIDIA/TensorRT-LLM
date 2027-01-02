@@ -27,13 +27,27 @@ struct ExpertLayout
     int64_t weights;    //!< Routing weight offset.
 };
 
-//! The CUDA translation unit instantiates this interface for its own expert group.
-template <int Ranks, int MaxRows>
+//! BF16 shared expert operands, (out, in) row-major; a decode launch takes a pair's [2 x rows] and this rank's halves.
+//! With the pair return, `out` is in this rank's symmetric workspace and the partner's rows go to its same offset.
+struct SharedOperands
+{
+    void const* x;
+    void const* up;
+    void const* down;
+    void* inter;
+    void* out;
+};
+
+//! Each CUDA translation unit instantiates this for its expert group and variant. `Replicas` adds that many slots
+//! per rank for copies of other ranks' experts; routes name slots, `kRanks * kExpertsPerRank` of them.
+template <int Ranks, int MaxRows, int Variant = 0, int Replicas = 0>
 struct ExpertGroup
 {
     static constexpr int kRanks = Ranks;
     static constexpr int kMaxRows = MaxRows;
-    static constexpr int kExpertsPerRank = kExperts / kRanks;
+    static constexpr int kVariant = Variant;
+    static constexpr int kReplicas = Replicas;
+    static constexpr int kExpertsPerRank = kExperts / kRanks + kReplicas;
     using Peers = std::array<int64_t, kRanks>;
 
     //! Return the rank-local workspace layout.

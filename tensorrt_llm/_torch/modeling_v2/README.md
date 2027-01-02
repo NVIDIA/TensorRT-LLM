@@ -616,6 +616,12 @@ MoE layers into it:
 | Resolver | Builds a ModelCore for an EPLB deployment only if its innermost step target(s) declare the deployment's mode with `@MoeLoadBalancer.supported` (see [Routing](#routing)). |
 | Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and runs every forward in its layers' forward scope. |
 
+Under online standard EPLB, the engine creates no balancer for an architecture in
+`target_online_moe_model_arch_list` (`moe/core/moe_load_balancer.py`). Its targets
+move their own replicas, and its `route` checks `moe_config.load_balancer`. The
+[Ergo](models/ergo/README.md#online-expert-replicas-on-tp8-generation-workers-and-tp16)
+TP8 generation worker and TP16 deployments are examples.
+
 Modeling V1 and V2 register layers with the same [active load balancer](../moe/core/eplb/context.py).
 For static and online EPLB, the ModelCore owns the layers it registers through
 [`EplbLayers`](eplb/eplb.py). Only online EPLB uses a shared auxiliary stream and

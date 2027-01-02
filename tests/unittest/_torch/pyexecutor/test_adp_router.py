@@ -79,14 +79,17 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _MockRequest(MagicMock):
-    """Mock executor Request whose ``num_input_tokens`` mirrors the real binding
-    (it equals ``len(input_token_ids)``) instead of an auto-generated child mock,
-    so the routers' cheap token-count reads work without setting it per call site.
+    """Mock executor Request whose ``num_input_tokens`` and ``get_input_token_ids_array()``
+    mirror the real binding instead of returning auto-generated child mocks,
+    so the routers' prompt reads work without setting them per call site.
     """
 
     @property
     def num_input_tokens(self):
         return len(self.input_token_ids)
+
+    def get_input_token_ids_array(self):
+        return np.asarray(self.input_token_ids, dtype=np.int32)
 
 
 def _mock_dist(tp_rank=0, tp_size=1, has_cp_helix=False, has_pp=False):

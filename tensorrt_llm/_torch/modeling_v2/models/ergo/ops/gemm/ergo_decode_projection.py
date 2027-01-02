@@ -92,6 +92,8 @@ class ErgoDecodeProjection(OpWrapper):
 
     The activation is row-major [T, K]. The weight is a column-major view [K, N].
     The attention output and shared expert down projections use the same kernel.
+    A TEP8 plan serves QKV on its QKV steps and the attention output on its output steps.
+    QKV uses the joint kernel's BF16 mode.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -105,8 +107,44 @@ class ErgoDecodeProjection(OpWrapper):
             spec=dict(projection="shared_up", k=8192, n=512),
         ),
         Cell(
-            why="TEP8 shared expert output for ten verification blocks",
-            spec=dict(projection="shared_down", k=1024, n=8192, tokens=90),
+            why="TEP8 attention output for two verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=18, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for five verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=45, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for seven verification blocks: 64-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=63, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for eight verification blocks: 80-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=72, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for ten verification blocks",
+            spec=dict(projection="o", k=1024, n=8192, tokens=90, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for twelve verification blocks: 112-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=108, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for fourteen verification blocks: 128-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=126, tep8=True),
+        ),
+        Cell(
+            why="TEP8 attention output for sixteen verification blocks: 144-token tiles",
+            spec=dict(projection="o", k=1024, n=8192, tokens=144, tep8=True),
+        ),
+        Cell(
+            why="TEP8 QKV with eleven K partitions for two verification blocks",
+            spec=dict(projection="qkv", k=8192, n=1280, tokens=18, tep8=True),
+        ),
+        Cell(
+            why="TEP8 QKV with eleven K partitions for four verification blocks",
+            spec=dict(projection="qkv", k=8192, n=1280, tokens=36, tep8=True),
         ),
     )
 
@@ -136,10 +174,15 @@ class ErgoDecodeProjection(OpWrapper):
                 and weight.data_ptr() % 128 == 0
             ):
                 return plan.shared_up(x, weight)
-        elif plan is not None and captured and enable_pdl and projection == "shared_down":
-            shared = plan.down(x, weight)
-            if shared is not None:
-                return shared
+        elif plan is not None and captured and enable_pdl:
+            rows = x.shape[0]
+            out = None
+            if projection == "o" and rows in plan.output_rows:
+                out = plan.down(x, weight)
+            elif projection == "qkv" and rows in plan.qkv_rows:
+                out = plan.qkv(x, weight)
+            if out is not None:
+                return out
         return ergo_mm(x, weight, SMALL_ROWS, captured, enable_pdl)
 
     def reference(

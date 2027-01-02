@@ -87,6 +87,12 @@ class _CacheManager:
         self.requested.append((owner.py_request_id, num_tokens))
         return self.snapshot_ok
 
+    def begin_prefix_wait_pass(self):
+        pass
+
+    def hold_prefix_for_claim(self, owner, num_tokens):
+        pass
+
 
 def _request(request_id, tokens, salt=None):
     return SimpleNamespace(

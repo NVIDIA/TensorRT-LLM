@@ -496,6 +496,21 @@ class ErgoMxfp4Experts(OpWrapper):
             ),
         ),
         Cell(
+            why="balanced TEP8 at sixteen requests appends the shared rows",
+            spec=dict(
+                tokens=144,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=64,
+                top_k=8,
+                rank=0,
+                append=True,
+                fused=True,
+                balanced_rows=144,
+            ),
+        ),
+        Cell(
             why="a TP16 owner appends shared rows after nine speculative rows",
             spec=dict(
                 tokens=9,
@@ -523,6 +538,227 @@ class ErgoMxfp4Experts(OpWrapper):
                 fused=True,
             ),
         ),
+        # TEP8 ranks claim expert units for up to three verify blocks, own or replica slots.
+        Cell(
+            why="one verification block claims units on a TEP8 generation rank's 32 experts",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=5,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="two verification blocks claim units on a TEP8 generation rank's 32 experts",
+            spec=dict(
+                tokens=18,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=3,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="three verification blocks fill the short launcher on a rank's 32 experts",
+            spec=dict(
+                tokens=27,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=7,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="one verification block claims units over 48 online replica slots",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=48,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="two verification blocks claim units over 48 online replica slots",
+            spec=dict(
+                tokens=18,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=48,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="three verification blocks claim units over 48 online replica slots",
+            spec=dict(
+                tokens=27,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=48,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        Cell(
+            why="three verification blocks claim units over 64 static replica slots",
+            spec=dict(
+                tokens=27,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=64,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=27,
+            ),
+        ),
+        # TEP16 ranks claim expert units for one verify block, own or static replica slots.
+        Cell(
+            why="one TEP16 verification block claims units on a rank's 16 experts",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=16,
+                top_k=8,
+                rank=6,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
+        Cell(
+            why="one TEP16 verification block claims units over 32 static replica slots",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
+        Cell(
+            why="a single-row TEP16 step keeps the fixed unit assignment on the short launcher",
+            spec=dict(
+                tokens=1,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=16,
+                top_k=8,
+                rank=13,
+                append=False,
+                fused=True,
+                short_rows=9,
+            ),
+        ),
+        Cell(
+            why="three local experts keep a short launch on the fixed unit assignment",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=48,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+                short_rows=27,
+                local_routes=(1, 0, 0),
+            ),
+        ),
+        # DEP8: rank r sends `exchange_rows[r]` rows; skewed routes all go to ranks 2 and 3.
+        Cell(
+            why="every DEP8 context rank sends a full step, all of it to two ranks' experts",
+            spec=dict(
+                exchange_rows=(8192,) * 8,
+                routes="skewed",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="every DEP8 context rank sends a full step over all experts",
+            spec=dict(
+                exchange_rows=(8192,) * 8,
+                routes="uniform",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="uneven DEP8 context ranks: partial M blocks and an idle rank's one dummy row",
+            spec=dict(
+                exchange_rows=(8192, 8192, 6000, 8192, 1, 8192, 4097, 8192),
+                routes="skewed",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
+        Cell(
+            why="uneven DEP8 context ranks over all experts: a partial last M block per expert",
+            spec=dict(
+                exchange_rows=(8192, 8192, 6000, 8192, 1, 8192, 4097, 8192),
+                routes="uniform",
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                append=False,
+            ),
+        ),
     )
 
     note = """
@@ -543,6 +779,10 @@ class ErgoMxfp4Experts(OpWrapper):
 
     `enable_pdl` is whether the quantize and the MoE kernel launch with programmatic dependent
     launch: the `TRTLLM_ENABLE_PDL` switch, which a ModelCore reads once at load.
+
+    The cells with `exchange_rows` run on eight ranks over two GB300 trays. No CI test launches
+    these cells yet, so `ops/moe/_ergo_packed_norm_context_experts_rank_job.py` runs them by hand
+    under srun. The single-GPU test runs the other cells.
     """
 
     def __call__(
@@ -835,7 +1075,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 8192,
                 4096,
                 8,
-                256 // exchange.ep_size,
+                256 // exchange.ep_size + exchange.replicas,
                 256,
             )
             assert enable_pdl and out_dtype == torch.bfloat16 and append is None and eps > 0
@@ -855,7 +1095,8 @@ class ErgoMxfp4Experts(OpWrapper):
             if exchange_rows is None:
                 assert (
                     dep16_verify
-                    and exchange.ep_size == 16
+                    and exchange.ep_size in (16, 32)
+                    and exchange.ep_size * local_num_experts == num_experts
                     and exchange.max_num_tokens_per_rank >= tokens
                     and exchange.sentinel_max_tokens >= tokens
                 )
@@ -872,11 +1113,11 @@ class ErgoMxfp4Experts(OpWrapper):
             assert exchange.ep_rank * local_num_experts == local_expert_offset
         if dep16_verify and not isinstance(exchange, DecodeExperts):
             assert decode_plan is not None and not decode_plan.prefill
-            assert local_num_experts == 16 and num_experts == 256 and append is None
+            assert local_num_experts in (16, 8) and num_experts == 256 and append is None
+            # A verification block holds nine rows of every DP rank: DEP16's or DEP32's.
+            block = 9 * (num_experts // local_num_experts)
             rows = tokens if exchange is None else tokens * exchange.ep_size
-            assert rows in range(
-                _DEP16_BLOCK_ROWS, DEP16_MAX_VERIFY_BATCH * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS
-            )
+            assert rows in range(block, DEP16_MAX_VERIFY_BATCH * block + 1, block)
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:

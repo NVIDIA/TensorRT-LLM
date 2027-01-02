@@ -716,6 +716,31 @@ class ContextDraft:
 
 
 @dataclass
+class SideStreamResult:
+    """Tensors a worker made from ``source`` on a side stream during a decode step.
+
+    ``join`` makes the current stream wait for them before it reads them.
+    """
+
+    source: torch.Tensor
+    tensors: tuple[torch.Tensor | None, ...]
+    done: torch.cuda.Event | None
+
+    def join(self) -> tuple[torch.Tensor | None, ...]:
+        """Wait once on the current stream and return the tensors."""
+        if self.done is not None:
+            stream = torch.cuda.current_stream()
+            stream.wait_event(self.done)
+            if not torch.cuda.is_current_stream_capturing():
+                # Made on the side stream and read on this one.
+                for tensor in self.tensors:
+                    if tensor is not None:
+                        tensor.record_stream(stream)
+            self.done = None
+        return self.tensors
+
+
+@dataclass
 class DFlashSpecMetadata(SpecMetadata):
     """Metadata for DFlash speculative decoding.
 
@@ -727,6 +752,23 @@ class DFlashSpecMetadata(SpecMetadata):
     batch_indices_cuda: Optional[torch.Tensor] = None
     spec_resource_manager: Optional[BaseResourceManager] = None
     context_draft: ContextDraft | None = field(default=None, init=False, repr=False)
+    # This decode step's generation target rows (source) with their drafter projection and context
+    # K/V, which a worker made on a side stream before the verification; None when it made none.
+    # Its projection of enable_target_rows_projection takes them.
+    target_rows_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # The first draft position's Markov anchors and bias, made from its previous tokens (source) on
+    # a side stream during the draft logits exchange; None when none were made.
+    markov_first_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # This step's draft block table (source), which a worker decoded on a side stream during the
+    # verification (_refresh_step_block_tables); its drafter inputs wait for it.
+    draft_table_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # This step's non-finite verify-row flags, which a worker made from the hidden states (source)
+    # on a side stream (SpecWorkerBase._nonfinite_flags); the step waits for them before it ends.
+    nonfinite_ahead: SideStreamResult | None = field(default=None, init=False, repr=False)
+    # Host: IDs of this step's context-only requests whose chunk ends their prompt.
+    context_only_last_chunk_ids: frozenset[int] = field(
+        default_factory=frozenset, init=False, repr=False
+    )
 
     # Hidden state capture fields
     layers_to_capture: Optional[List[int]] = None
@@ -1015,6 +1057,13 @@ class DFlashSpecMetadata(SpecMetadata):
 # ``(draft_model, local_block, inputs) -> [num_gens, K]`` int32.
 VocabParallelDraftTokens = Callable[[nn.Module, torch.Tensor, dict], torch.Tensor]
 
+# A target's projection of a generation step's captured rows (enable_target_rows_projection):
+# ``(draft_model, rows, spec_metadata) -> (projected, context K/V or None)``, or None.
+TargetRowsProjection = Callable[
+    [nn.Module, torch.Tensor, DFlashSpecMetadata],
+    Optional[tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]]]],
+]
+
 
 @dataclass
 class VocabParallelSelection:
@@ -1103,6 +1152,7 @@ class DFlashWorker(SpecWorkerBase):
     # replacements of stock steps (None keeps the stock lines). Class-level so
     # workers built without __init__ take the stock lines.
     _lean_glue = False
+    _target_rows_projection = None
     _fused_ctx_store = None
     _fused_prefill_store = None
     _fused_block_refresh = None
@@ -1695,6 +1745,11 @@ class DFlashWorker(SpecWorkerBase):
             block_offset=self._ctx_block_offset,
         )
         return True
+
+    def _refresh_step_block_tables(self, attn_metadata, spec_metadata, num_seqs: int) -> None:
+        """Decode this step's draft block table (_refresh_ctx_block_tables). A worker may decode it on a side stream
+        if the current stream waits for that stream before prepare_1st_drafter_inputs reads the table."""
+        self._refresh_ctx_block_tables(attn_metadata, num_seqs)
 
     def _reads_shared_manager_offsets(self, draft_kv_cache_manager, attn_metadata) -> bool:
         """Whether the drafter's context layers live in the target's KV cache manager and are
@@ -2401,6 +2456,16 @@ class DFlashWorker(SpecWorkerBase):
         if hasattr(draft_model, "_dflash_lean_glue"):
             draft_model._dflash_lean_glue = bool(enabled)
 
+    def enable_target_rows_projection(self, projection: TargetRowsProjection | None) -> bool:
+        """Install a target's projection of the generation rows on the stock drafter-input path (None keeps it).
+
+        ``projection(draft_model, rows, spec_metadata)`` returns ``draft_model.project_target_hidden(rows)``,
+        which it may have made before the verification, with its ``precompute_context_kv`` K/V at the rows'
+        context positions or None; or None for rows it did not project. The fused context store then also
+        gets that K/V as ``context_kv``."""
+        self._target_rows_projection = projection
+        return projection is not None
+
     def enable_fused_ctx_store(self, store) -> bool:
         """Install a target's one-launch context K / V store (None, the default, keeps the stock path).
 
@@ -2408,7 +2473,8 @@ class DFlashWorker(SpecWorkerBase):
         tokens_per_request)`` must write exactly what precompute_context_kv + the accept mask + _store_context_kv_paged
         write, and return False (writing nothing) for a drafter or cache it does not reproduce. It is first called with
         ``cols`` None and the keywords ``capacity_counts`` (bound pool: pages per block-table row) / ``max_col`` (the
-        private arena's last column), to derive each row's column from its position as the stock clamp does."""
+        private arena's last column), to derive each row's column from its position as the stock clamp does. That
+        call also gets ``context_kv`` when a target-rows projection (enable_target_rows_projection) made the K/V."""
         self._fused_ctx_store = store
         return store is not None
 
@@ -2475,6 +2541,12 @@ class DFlashWorker(SpecWorkerBase):
             return False
         draft_model._dflash_fused_indices = indices
         return indices is not None
+
+    def enable_decode_table(self, draft_model, table) -> bool:
+        """Install a target's page table for all layers of the draft model's windowed block decode (None, the default,
+        lets each layer expand the shared table); ``table`` returns ``block_tables`` for a layout it declines."""
+        draft_model._dflash_decode_table = table
+        return table is not None
 
     def enable_fused_qk_norm_rope(self, draft_model, fused) -> bool:
         """Install a target's one-launch q / k RMSNorm + RoPE for the draft model's flashinfer-RoPE branch (None, the
@@ -3068,9 +3140,9 @@ class DFlashWorker(SpecWorkerBase):
             # New buffers clear request slots; seed them before generation.
             spec_metadata.prepare()
         # Before any store: prefill and decode both address pages through it.
-        # Returning False here means an empty batch -- the missing-offsets case
-        # raises inside, with the metadata type in the message.
-        self._refresh_ctx_block_tables(attn_metadata, batch_size)
+        # An empty batch fills no table -- the missing-offsets case raises
+        # inside, with the metadata type in the message.
+        self._refresh_step_block_tables(attn_metadata, spec_metadata, batch_size)
 
         # Save context lengths so both warmup and a failed forward can roll
         # back the in-place _ctx_len updates made during drafting.
@@ -3464,6 +3536,15 @@ class DFlashWorker(SpecWorkerBase):
         """
         return None
 
+    @staticmethod
+    def _trained_mask_embedding(draft_model, mask_token_id: int) -> Optional[torch.Tensor]:
+        """The drafter's own trained mask row, if it kept one for the mask id in use."""
+        return (
+            getattr(draft_model, "mask_token_embedding", None)
+            if mask_token_id == getattr(draft_model, "mask_token_id", None)
+            else None
+        )
+
     def _draft_block_embedding(
         self,
         draft_model,
@@ -3721,12 +3802,7 @@ class DFlashWorker(SpecWorkerBase):
             spec_metadata.hidden_size if spec_metadata.hidden_size > 0 else hidden_states.shape[-1]
         )
         lilicorr_anchor = None
-        # The drafter's own trained mask row, if it kept one for the mask id in use.
-        trained_mask_embedding = (
-            getattr(draft_model, "mask_token_embedding", None)
-            if mask_token_id == getattr(draft_model, "mask_token_id", None)
-            else None
-        )
+        trained_mask_embedding = self._trained_mask_embedding(draft_model, mask_token_id)
 
         if num_gens > 0 and self._fused_gen_prepare_applies(spec_metadata):
             return self._prepare_paged_latent_gen_inputs(
@@ -3813,7 +3889,16 @@ class DFlashWorker(SpecWorkerBase):
                 # The K+1 target rows per gen req are the full set we need to project.
                 gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
                 gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
-                projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                ahead = None
+                if self._target_rows_projection is not None:
+                    ahead = self._target_rows_projection(
+                        draft_model, gen_hs_to_project, spec_metadata
+                    )
+                if ahead is None:
+                    projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                    context_kv = None
+                else:
+                    projected_to_store, context_kv = ahead
                 if getattr(draft_model, "lilicorr", None) is not None:
                     # The last accepted output is predicted by the corresponding input
                     # row; the newly committed token itself has no target row yet.
@@ -3830,6 +3915,8 @@ class DFlashWorker(SpecWorkerBase):
                 fused_stored = False
                 if self._fused_ctx_store is not None and self._ctx_paged:
                     bound = self._ctx_block_tables is not None
+                    # The K/V made with the projection go to the store with it.
+                    made_kv = {} if context_kv is None else {"context_kv": context_kv}
                     fused_stored = self._fused_ctx_store(
                         draft_model,
                         projected_to_store.to(self._ctx_kv_buf[0].dtype),
@@ -3842,6 +3929,7 @@ class DFlashWorker(SpecWorkerBase):
                         K + 1,
                         capacity_counts=self._ctx_block_counts if bound else None,
                         max_col=None if bound else self._max_ctx - 1,
+                        **made_kv,
                     )
                 if not fused_stored:
                     if gen_num_accepted_long is None:

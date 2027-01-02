@@ -15,12 +15,13 @@
 
 """Resolve the EPLB mode for a deployment."""
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 __all__ = [
     "MOE_LOAD_BALANCER_MODES",
@@ -28,6 +29,7 @@ __all__ = [
     "moe_load_balancer_mode",
     "moe_model_arch_list",
     "per_layer_dynamic_only_moe_model_arch_list",
+    "target_online_moe_model_arch_list",
 ]
 
 moe_model_arch_list = [
@@ -76,6 +78,12 @@ per_layer_dynamic_only_moe_model_arch_list = [
     "KimiK31ForConditionalGeneration",
 ]
 
+# Architectures whose targets move their own replicas under online standard EPLB, so the
+# engine creates no balancer for them in that mode (the Ergo TP8 and TP16 generation targets).
+target_online_moe_model_arch_list = [
+    "ErgoForCausalLM",
+]
+
 
 def _balances_architecture(architecture: Optional[str], mode: str) -> bool:
     """Whether the engine balances ``architecture`` under the EPLB config's
@@ -111,7 +119,8 @@ def moe_load_balancer_mode(model_config: "ModelConfig", mapping: Mapping | None)
     Returns:
         Standard EPLB uses ``"static"`` for zero updates and ``"online"`` for a positive count.
         Other modes return ``"per_layer_dynamic"`` or ``"adaptive"``.
-        Missing settings, unsupported architectures and incompatible parallel layouts return None.
+        Missing settings, unsupported architectures and incompatible parallel layouts return None,
+        as does online standard EPLB of an architecture in ``target_online_moe_model_arch_list``.
 
     Raises:
         ValueError: If an eligible standard configuration has a negative ``layer_updates_per_iter``.
@@ -128,7 +137,10 @@ def moe_load_balancer_mode(model_config: "ModelConfig", mapping: Mapping | None)
     if mode == "per_layer_dynamic" and mapping.moe_tp_size != 1:
         return None
     if mode == "standard":
-        if config.layer_updates_per_iter < 0:
+        updates = cast("MoeLoadBalancerConfig", config).layer_updates_per_iter
+        if updates < 0:
             raise ValueError("layer_updates_per_iter must be non-negative")
-        return "online" if config.layer_updates_per_iter > 0 else "static"
+        if updates == 0:
+            return "static"
+        return None if architectures[0] in target_online_moe_model_arch_list else "online"
     return mode

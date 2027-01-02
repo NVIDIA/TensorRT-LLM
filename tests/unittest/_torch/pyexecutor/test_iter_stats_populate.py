@@ -757,6 +757,7 @@ def test_early_context_retirement_excludes_scheduled_prefill_from_queued_stats()
     for name in (
         "_maybe_retire_ready_context_batch",
         "_retire_inflight_batch_for_control",
+        "_finish_inflight_batch",
         "_process_previous_batch",
         "_process_iter_stats",
         "_update_iter_stats",

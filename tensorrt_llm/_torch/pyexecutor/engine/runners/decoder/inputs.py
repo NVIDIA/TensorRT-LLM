@@ -4066,12 +4066,16 @@ class DecoderInputPreparer:
             total_draft_lens = sum(host.lists.draft_lens)
             spec_metadata.draft_tokens = self._buffers.draft_tokens_cuda[:total_draft_lens]
             spec_metadata.request_ids = host.lists.request_ids
-            if isinstance(spec_metadata, DFlashSpecMetadata) and (
-                scheduled_requests.num_context_requests or self._context_draft is not None
-            ):
-                self._prepare_context_draft(
-                    host, scheduled_requests, spec_metadata, runtime_draft_len
+            if isinstance(spec_metadata, DFlashSpecMetadata):
+                spec_metadata.context_only_last_chunk_ids = frozenset(
+                    req.py_request_id
+                    for req in scheduled_requests.context_requests_last_chunk
+                    if req.is_context_only_request and not req.is_dummy
                 )
+                if scheduled_requests.num_context_requests or self._context_draft is not None:
+                    self._prepare_context_draft(
+                        host, scheduled_requests, spec_metadata, runtime_draft_len
+                    )
             spec_metadata.paused_in_place_ids = getattr(
                 scheduled_requests, "paused_in_place_ids", frozenset()
             )

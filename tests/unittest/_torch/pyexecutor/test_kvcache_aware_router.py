@@ -67,6 +67,7 @@ def _make_request_item(
     item.request = MagicMock()
     item.request.py_scheduling_params = scheduling_params
     item.request.input_token_ids = list(range(num_tokens))
+    item.request.get_input_token_ids_array.return_value = np.arange(num_tokens, dtype=np.int32)
     item.request.cache_salt = cache_salt
     if lora_task_id is not None:
         lora_config = MagicMock()

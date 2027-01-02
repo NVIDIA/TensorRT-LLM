@@ -7,22 +7,28 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import accumulate, groupby
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import torch
 
 PAGE_TOKENS = 32
 QUERY_TILE = 256
-# Minimum causal query/key pairs per exchanged key token.
-HEAD_SHARE_MIN_ROWS = 1024
-# A full tile wave amortizes the exchange on busy ranks. A shorter query can
-# benefit when each rank has at most one long history to process.
-SHARED_QUERY_ROWS = 2048
+# A step whose busiest rank has fewer rows keeps every head local.
 MIN_SHARED_QUERY_ROWS = 256
-# Express the cost of moving one BF16 K/V token across the two trays
-# in equivalent query rows on SM103. Charge for the entire last page.
-_HEAD_TRANSFER_ROWS = 768
 INT32_MAX = 2**31 - 1
+
+# Costs are in causal pairs of a local 64-head cuDNN call; shared heads run at 17/16 that rate.
+_UNIT_RATE = (17, 16)
+# Fixed costs of one local request and of one shared head (launches and copy latency).
+_LOCAL_REQUEST = 1 << 20
+_UNIT_FIXED = 4 << 20
+# Moving one head's E4M3 K/V token or BF16 Q/O row to a peer; staging a sent one on the owner.
+_UNIT_TOKEN = 48
+_UNIT_ROW = 768
+_STAGE_TOKEN = 24
+# Smallest head worth moving, and the most requests one step shares.
+_MIN_UNIT = 8 << 20
+_MAX_SHARED_REQUESTS = 16
 
 
 def ceildiv(n: int, d: int) -> int:
@@ -37,7 +43,6 @@ class Limits:
     max_sequence: int
     max_requests: int
     max_query_tokens: int
-    paged_only: bool = False
 
     def __post_init__(self) -> None:
         values = (
@@ -61,7 +66,7 @@ class Limits:
     @property
     def split_capacity(self) -> int:
         # This split schedule is qualified for eight query heads on a full SM103 device.
-        if self.paged_only or self.query_heads != 8 or self.sms != 152:
+        if self.query_heads != 8 or self.sms != 152:
             return 0
         return min(16384, self.max_query_tokens * 16)
 
@@ -82,112 +87,79 @@ def _page_groups(pages: Sequence[int], capacity: int) -> Iterator[slice]:
         yield slice(start, len(pages))
 
 
-def shared_head_owners(
-    batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
-) -> tuple[tuple[int, slice], ...]:
-    """Choose at most one stage per rank to share, in descending order of rank load.
-
-    All ranks see the same request lengths in rank order. The shared stage stays
-    in the owner's scratch until its peers finish reading, so all other stages
-    on that rank contribute to the local part of the critical path.
-    """
-    work = [
-        [n * (2 * length - n + 1) // 2 for n, length in zip(q, kv, strict=True)]
-        for q, kv in batches
-    ]
-    loads = [sum(w) for w in work]
-    order = sorted(range(len(batches)), key=loads.__getitem__, reverse=True)
-    peak = best = loads[order[0]]
-    shared = residual = count = 0
-    owners = []
-    for rank, next_rank in zip(order, order[1:], strict=False):
-        _, kv = batches[rank]
-        pages = [ceildiv(k, PAGE_TOKENS) for k in kv]
-        if any(count > scratch_pages for count in pages):
-            break
-        # Maximize work removed from the owner after charging its own head and transfers.
-        gain = 0
-        choice = None
-        for requests in _page_groups(pages, scratch_pages):
-            load = sum(work[rank][requests])
-            if load < 64 * 1024**2 or load < HEAD_SHARE_MIN_ROWS * sum(kv[requests]):
-                continue
-            transfer = sum(pages[requests]) * PAGE_TOKENS * _HEAD_TRANSFER_ROWS
-            saved = (len(batches) - 1) * load - transfer
-            if saved > gain:
-                gain = saved
-                choice = requests, load, transfer
-        if choice is None:
-            break
-        requests, load, transfer = choice
-        owners.append((rank, requests))
-        shared += load + transfer
-        residual = max(residual, loads[rank] - load)
-        cost = max(residual, loads[next_rank]) + ceildiv(shared, len(batches))
-        if cost < best:
-            count = len(owners)
-            best = cost
-    # Leave headroom for the two synchronization points per layer.
-    return tuple(owners[:count]) if 4 * best < 3 * peak else ()
+class SharedRequest(NamedTuple):
+    rank: int
+    request: int
+    # Rank that attends each of the request's eight KV heads; the owner may keep some.
+    heads: tuple[int, ...]
 
 
-def shared_head_chunks(
-    batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
-) -> tuple[tuple[int, int], ...]:
-    """Move requests off the slowest rank until local and exchanged causal work balance."""
-    # Under light load the two barriers can outweigh a per-request split.
-    single = all(len(q) <= 1 for q, _ in batches)
-    if not single and sum(sum(q) for q, _ in batches) < 2 * SHARED_QUERY_ROWS * len(batches):
-        return ()
-    loads = []
+def staging_capacity(sent: int, send_pages: int, staging_pages: int) -> int:
+    """Pages of one local K or V staging group below an owner's `sent` send pages."""
+    return min(staging_pages, (send_pages - sent) // 2) if sent else staging_pages
+
+
+def balanced_head_plan(
+    batches: Sequence[tuple[list[int], list[int]]], send_pages: int, staging_pages: int
+) -> tuple[SharedRequest, ...]:
+    """Move whole KV heads of the slowest ranks' requests so that every rank finishes together.
+    All ranks compute the same plan; an owner's send pages and staging share `send_pages`."""
+    ranks = len(batches)
+    costs = []
+    pages = []
     candidates = []
     for q, kv in batches:
-        costs = [n * (2 * k - n + 1) // 2 for n, k in zip(q, kv, strict=True)]
-        loads.append(sum(costs))
-        candidates.append(
-            {
-                # Prefer full query waves before extending a multi-request plan.
-                i: (single or n >= SHARED_QUERY_ROWS, costs[i])
-                for i, (n, k) in enumerate(zip(q, kv, strict=True))
-                if (n >= SHARED_QUERY_ROWS and k >= 32768)
-                or (single and n >= MIN_SHARED_QUERY_ROWS and k >= 65536)
-                or (n >= HEAD_SHARE_MIN_ROWS and k >= 131072)
-            }
+        costs.append(
+            [n * (2 * k - n + 1) // 2 + _LOCAL_REQUEST for n, k in zip(q, kv, strict=True)]
         )
-    # Require a 1/16 reduction to start sharing. For a shorter multi-request
-    # query, require the same incremental saving over the best plan so far.
-    best = ceildiv(15 * max(loads), 16)
-    extended = False
-    used = [0] * len(batches)
+        pages.append([ceildiv(k, PAGE_TOKENS) for k in kv])
+        eligible = [i for i, c in enumerate(costs[-1]) if c >= 8 * _MIN_UNIT]
+        # Largest first; ties keep request order on every rank.
+        candidates.append(sorted(eligible, key=lambda i, c=costs[-1]: (-c[i], i)))
+    finish = [sum(c) for c in costs]
+    peak = best = max(finish)
+    local = [set(range(len(p))) for p in pages]
+    sent = [0] * ranks
+
+    def fits(rank: int, i: int) -> bool:
+        capacity = staging_capacity(sent[rank] + pages[rank][i], send_pages, staging_pages)
+        return all(pages[rank][j] <= capacity for j in local[rank] if j != i)
+
     chosen = []
-    shared = count = 0
-    # Process the same deterministic prefix on every rank, including ranks with no local queries.
-    while True:
-        rank = max(range(len(loads)), key=loads.__getitem__)
-        options = candidates[rank]
-        if not options:
-            break
-        request = max(options, key=options.__getitem__)
-        regular, load = options.pop(request)
-        q, kv = batches[rank]
-        n, k = q[request], kv[request]
-        pages = ceildiv(k, PAGE_TOKENS)
-        if used[rank] + pages > scratch_pages:
-            continue
-        if not regular and not extended:
-            if not count:
+    count = 0
+    while len(chosen) < _MAX_SHARED_REQUESTS:
+        pick = None
+        for rank in sorted(range(ranks), key=lambda r: (-finish[r], r)):
+            i = next((i for i in candidates[rank] if fits(rank, i)), None)
+            if i is not None:
+                pick = rank, i
                 break
-            best = ceildiv(15 * best, 16)
-            extended = True
-        used[rank] += pages
-        chosen.append((rank, request))
-        loads[rank] -= load
-        # FP8 halves the transfer cost. Both BF16 Q and O have eight heads per KV head.
-        shared += load + (pages * PAGE_TOKENS + 16 * n) * (_HEAD_TRANSFER_ROWS // 2)
-        cost = max(loads) + ceildiv(shared, len(batches))
-        if cost < best:
-            best, count = cost, len(chosen)
-    return tuple(chosen[:count])
+        if pick is None:
+            break
+        rank, i = pick
+        candidates[rank].remove(i)
+        local[rank].remove(i)
+        n = batches[rank][0][i]
+        tokens = pages[rank][i] * PAGE_TOKENS
+        sent[rank] += pages[rank][i]
+        finish[rank] -= costs[rank][i]
+        num, den = _UNIT_RATE
+        unit = (costs[rank][i] - _LOCAL_REQUEST) * num // (8 * den) + _UNIT_FIXED
+        move = tokens * (_UNIT_TOKEN + _STAGE_TOKEN) + n * _UNIT_ROW
+        heads = []
+        for _ in range(8):
+            r = min(range(ranks), key=lambda j: (finish[j] + (0 if j == rank else move), j))
+            finish[r] += unit + (0 if r == rank else tokens * _UNIT_TOKEN + n * _UNIT_ROW)
+            if r != rank:
+                finish[rank] += tokens * _STAGE_TOKEN
+            heads.append(r)
+        # The owner's own heads come first, so it sends one contiguous range of heads.
+        heads.sort(key=lambda r: r != rank)
+        chosen.append(SharedRequest(rank, i, tuple(heads)))
+        if max(finish) < best:
+            best, count = max(finish), len(chosen)
+    # Sharing adds two synchronization points per layer: require a 1/32 reduction.
+    return tuple(chosen[:count]) if 32 * best <= 31 * peak else ()
 
 
 @dataclass(frozen=True)
@@ -299,6 +271,60 @@ def _ragged_calls(pieces: list[Piece], limits: Limits) -> tuple[Call, ...]:
 
 
 @dataclass(frozen=True)
+class TokenCall:
+    """Requests with adjacent query rows whose histories are adjacent token-major staging rows."""
+
+    first_row: int
+    first_key: int
+    query_offsets: tuple[int, ...]
+    kv_offsets: tuple[int, ...]
+
+    @property
+    def max_q(self) -> int:
+        return max(b - a for a, b in zip(self.query_offsets, self.query_offsets[1:]))
+
+    @property
+    def max_kv(self) -> int:
+        return max(b - a for a, b in zip(self.kv_offsets, self.kv_offsets[1:]))
+
+
+def _token_calls(
+    reqs: Sequence[int],
+    starts: Sequence[int],
+    query_lengths: Sequence[int],
+    kv_lengths: Sequence[int],
+    keys: Sequence[int],
+) -> tuple[TokenCall, ...]:
+    """Merge consecutive requests while both their query rows and staged histories stay adjacent."""
+    calls = []
+    run: list[int] = []
+
+    def close() -> None:
+        r0 = run[0]
+        calls.append(
+            TokenCall(
+                starts[reqs[r0]],
+                keys[r0],
+                tuple(accumulate((query_lengths[reqs[i]] for i in run), initial=0)),
+                tuple(accumulate((kv_lengths[reqs[i]] for i in run), initial=0)),
+            )
+        )
+
+    for i, r in enumerate(reqs):
+        if run:
+            last = reqs[run[-1]]
+            rows_adjacent = starts[last] + query_lengths[last] == starts[r]
+            keys_adjacent = keys[run[-1]] + kv_lengths[last] == keys[i]
+            if not (rows_adjacent and keys_adjacent):
+                close()
+                run = []
+        run.append(i)
+    if run:
+        close()
+    return tuple(calls)
+
+
+@dataclass(frozen=True)
 class Stage:
     requests: tuple[int, ...]
     pages: tuple[int, ...]
@@ -306,8 +332,12 @@ class Stage:
     calls: tuple[Call, ...]
     split_calls: tuple[SplitCall, ...]
     ragged_calls: tuple[Call, ...]
+    token_calls: tuple[TokenCall, ...] = ()
+    token_spans: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
     def compact_spans(self) -> tuple[list[int], list[int]] | None:
+        if self.token_spans is not None:
+            return list(self.token_spans[0]), list(self.token_spans[1])
         if not any(len(c.pieces) > 1 for c in self.ragged_calls):
             return None
         starts = [p * PAGE_TOKENS for p in self.first_pages]
@@ -375,8 +405,11 @@ def plan_context(
     kv_lengths: Sequence[int],
     *,
     shared: frozenset[int] = frozenset(),
+    token_major: bool = False,
+    group_pages: int | None = None,
 ) -> ContextPlan:
-    """Group complete KV histories by staging capacity, and partition only query rows for FMHA."""
+    """Group complete KV histories by staging capacity, and partition only query rows for FMHA.
+    `token_major` stages whole requests token-major; `group_pages` caps every staging group."""
     if len(query_lengths) != len(kv_lengths) or len(query_lengths) > limits.max_requests:
         raise ValueError("invalid context count")
     if (
@@ -391,11 +424,20 @@ def plan_context(
     if shared and limits.query_heads != 64:
         raise ValueError("Only eight-way attention DP can omit shared requests")
     pages = tuple(0 if i in shared else ceildiv(k, PAGE_TOKENS) for i, k in enumerate(kv_lengths))
+    capacity = limits.scratch_pages if group_pages is None else group_pages
+    if max(pages, default=0) > capacity:
+        raise ValueError("every local history must fit in one staging group")
     stages = []
-    for group in _page_groups(pages, limits.scratch_pages):
+    for group in _page_groups(pages, capacity):
         reqs = tuple(i for i in range(group.start, group.stop) if pages[i])
         counts = tuple(pages[i] for i in reqs)
         first = tuple(accumulate(counts, initial=0))[:-1]
+        if token_major:
+            keys = tuple(accumulate((kv_lengths[i] for i in reqs), initial=0))[:-1]
+            spans = (keys, tuple(kv_lengths[i] for i in reqs))
+            token_calls = _token_calls(reqs, starts, query_lengths, kv_lengths, keys)
+            stages.append(Stage(reqs, counts, first, (), (), (), token_calls, spans))
+            continue
         calls = []
         current = []
         tiles = 0

@@ -59,6 +59,17 @@ def _join_operands(
         _operand(w, (h,), torch.float32, dev)
 
 
+def _l2_hints(plan: CollectiveResidualPlan, tensors: tuple[torch.Tensor, ...]) -> None:
+    """At most `_PREFETCH_RANGES` dense 2D tensors on the plan's device, only hinted into L2."""
+    from ...kernels.collective_residual_plan import _PREFETCH_RANGES
+
+    assert len(tensors) <= _PREFETCH_RANGES
+    for t in tensors:
+        assert t.device == plan.device and t.dim() == 2
+        assert t.is_contiguous() or t.t().is_contiguous()
+        assert t.data_ptr() % 16 == 0 and t.numel() * t.element_size() % 16 == 0
+
+
 class ErgoCollectiveJoin(OpWrapper):
     """Sum BF16 partial projections in rank order, join the FP32 residual and emit the next BF16 input."""
 
@@ -74,6 +85,13 @@ class ErgoCollectiveJoin(OpWrapper):
             spec=dict(tokens=36, quant=True),
         ),
         Cell(why="TP8 whole-row join with MXFP8 output", spec=dict(tokens=45, quant=True)),
+        Cell(why="TP8 whole-row join of ten verification blocks", spec=dict(tokens=90, quant=True)),
+        Cell(
+            why="largest TP8 whole-row join with reducing CTAs", spec=dict(tokens=135, quant=True)
+        ),
+        Cell(
+            why="TP8 whole-row join reduced by the token owners", spec=dict(tokens=144, quant=True)
+        ),
     )
 
     def __call__(
@@ -87,8 +105,18 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
-        return plan.attn(partial, residual, norm, branch, residual_coeff, next_weight, quant=quant)
+        return plan.attn(
+            partial,
+            residual,
+            norm,
+            branch,
+            residual_coeff,
+            next_weight,
+            quant=quant,
+            l2_prefetch=l2_prefetch,
+        )
 
     def is_valid(
         self,
@@ -101,9 +129,11 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         _operand(partial, residual.shape, torch.bfloat16, residual.device)
+        _l2_hints(plan, l2_prefetch)
 
     def reference(
         self,
@@ -116,8 +146,9 @@ class ErgoCollectiveJoin(OpWrapper):
         next_weight: torch.Tensor,
         *,
         quant: bool = False,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
-        """The collective reference takes all partials in TP rank order."""
+        """The collective reference takes all partials in TP rank order; L2 hints change no value."""
         assert len(partials_by_rank) == plan.ranks
         total = ergo_mnnvl_sum.reference(partials_by_rank)
         operands = (total, residual, norm, branch, residual_coeff, next_weight, plan.eps)
@@ -134,6 +165,10 @@ class ErgoCollectiveExperts(OpWrapper):
         Cell(why="one speculative block using replica slots", spec=dict(tokens=9, replicas=True)),
         Cell(why="four rows of owner-routed partials", spec=dict(tokens=4, replicas=False)),
         Cell(
+            why="one speculative block over each rank's own experts",
+            spec=dict(tokens=9, replicas=False),
+        ),
+        Cell(
             why="the shared expert runs on a second stream during TEP8 route reduction",
             spec=dict(tokens=36, replicas=False),
         ),
@@ -145,7 +180,39 @@ class ErgoCollectiveExperts(OpWrapper):
             why="separate route reduction before the last two-shot exchange",
             spec=dict(tokens=28, replicas=True),
         ),
+        Cell(
+            why="TP8 whole-row join folds the expert routes of five verification blocks",
+            spec=dict(tokens=45, replicas=True),
+        ),
         Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
+        Cell(
+            why="largest TP8 whole-row expert join with reducing CTAs",
+            spec=dict(tokens=117, replicas=True),
+        ),
+        Cell(
+            why="TP8 whole-row expert join reduced by the token owners",
+            spec=dict(tokens=144, replicas=True),
+        ),
+        Cell(
+            why="one verification block over TP8 online replica slots",
+            spec=dict(tokens=9, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 online replicas hold 16 of the left neighbor's experts",
+            spec=dict(tokens=36, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join of five verification blocks over online replica slots",
+            spec=dict(tokens=45, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join over online replica slots",
+            spec=dict(tokens=90, replicas=True, online=True),
+        ),
+        Cell(
+            why="TP8 whole-row join of sixteen verification blocks over online replica slots",
+            spec=dict(tokens=144, replicas=True, online=True),
+        ),
     )
 
     def __call__(
@@ -166,6 +233,7 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         tokens, hidden = residual.shape
         rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset)
@@ -202,6 +270,7 @@ class ErgoCollectiveExperts(OpWrapper):
             residual_coeff,
             next_weight,
             fold=fold,
+            l2_prefetch=l2_prefetch,
         )
 
     def is_valid(
@@ -222,17 +291,19 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> None:
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         t, h = residual.shape
         dev = residual.device
         assert prefetch is None or callable(prefetch)
+        _l2_hints(plan, l2_prefetch)
         if shared_stream is not None:
             assert shared_stream.device == dev
         e = experts.local_experts
         local = 256 // plan.ranks
-        assert e == plan.local_experts and e in (local, 2 * local)
-        assert plan.local_offset == (0 if e == 2 * local else plan.rank * e)
+        assert e == plan.local_experts and local <= e <= 2 * local
+        assert plan.local_offset == (0 if e > local else plan.rank * e)
         data, scales = xq
         _operand(shared, (t, h), torch.bfloat16, dev)
         _operand(shared_norm, (h,), torch.float32, dev)
@@ -264,6 +335,7 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
         prefetch: Callable[[], None] | None = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, ...]:
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist
