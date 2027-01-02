@@ -144,7 +144,13 @@ add_tllm_gtest(
   TIMEOUT
   60)
 if(TARGET tensorrt_llm_ucx_wrapper)
-  target_link_libraries(ucxCommTest PRIVATE tensorrt_llm_ucx_wrapper)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(UCX_TEST_ZMQ REQUIRED IMPORTED_TARGET libzmq)
+  target_link_libraries(ucxCommTest PRIVATE tensorrt_llm_ucx_wrapper
+                                            PkgConfig::UCX_TEST_ZMQ)
+  target_include_directories(ucxCommTest
+                             PRIVATE ${CMAKE_BINARY_DIR}/_deps/cppzmq-src)
+  target_compile_definitions(ucxCommTest PRIVATE TEST_UCX_ZMQ_AVAILABLE=1)
 endif()
 
 # NIXL bounce-buffer v2 KV-cache transfer tests live in their own subdirectory
