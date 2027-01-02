@@ -35,8 +35,10 @@ def map_runtime_lora_names(names: dict[str, str]) -> dict[str, str]:
     ):
         return {}
     mapped = {}
-    for name in names:
-        target = name
+    for name, alias in names.items():
+        # Rewrite the prefix-stripped alias, so a bare key and the same key
+        # under a known prefix map to the same module.
+        target = alias
         if target.startswith("blocks."):
             target = "transformer_blocks." + target[len("blocks.") :]
         target = target.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.")
