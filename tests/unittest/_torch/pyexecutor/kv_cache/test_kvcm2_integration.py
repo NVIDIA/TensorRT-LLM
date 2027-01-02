@@ -2201,6 +2201,104 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
     ]
 
 
+@pytest.mark.cpu_only
+def test_disk_tier_forwards_bypass_host_on_retained_copy(tmp_path) -> None:
+    _, default_ctor = _make_manager_for_cache_tier_test(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            disk_cache_size=16 << 20,
+            disk_cache_path=str(tmp_path),
+        ),
+        [Mock()],
+    )
+    default_disk_tiers = [
+        tier
+        for tier in default_ctor.call_args.args[0].cache_tiers
+        if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(default_disk_tiers) == 1
+    assert default_disk_tiers[0].bypass_host_on_retained_copy is False
+
+    _, enabled_ctor = _make_manager_for_cache_tier_test(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            disk_cache_size=16 << 20,
+            disk_cache_path=str(tmp_path),
+            disk_keep_copy_after_restore=True,
+            disk_bypass_host_on_retained_copy=True,
+        ),
+        [Mock()],
+    )
+    enabled_disk_tiers = [
+        tier
+        for tier in enabled_ctor.call_args.args[0].cache_tiers
+        if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(enabled_disk_tiers) == 1
+    assert enabled_disk_tiers[0].bypass_host_on_retained_copy is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mapping", "is_disagg", "enable_block_reuse", "expected_bypass"),
+    [
+        (Mapping(world_size=2, tp_size=2), False, True, False),
+        (Mapping(world_size=2, pp_size=2), False, True, False),
+        (
+            Mapping(world_size=2, cp_size=2, tp_size=1, cp_config={"cp_type": "HELIX"}),
+            True,
+            False,
+            False,
+        ),
+        (Mapping(world_size=2, tp_size=2, enable_attention_dp=True), False, True, True),
+    ],
+)
+def test_disk_tier_disables_bypass_on_lockstep_ranks(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: Mapping,
+    is_disagg: bool,
+    enable_block_reuse: bool,
+    expected_bypass: bool,
+) -> None:
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist)
+        ),
+    )
+    with patch.object(kv_cache_v2_module.logger, "warning_once") as warning_once:
+        _, ctor = _make_manager_for_cache_tier_test(
+            KvCacheConfig(
+                enable_block_reuse=enable_block_reuse,
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=16 << 20,
+                disk_cache_size=16 << 20,
+                disk_cache_path=str(tmp_path),
+                disk_keep_copy_after_restore=True,
+                disk_bypass_host_on_retained_copy=True,
+            ),
+            [Mock()],
+            is_disagg=is_disagg,
+            mapping=mapping,
+        )
+    disk_tiers = [
+        tier for tier in ctor.call_args.args[0].cache_tiers if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(disk_tiers) == 1
+    assert disk_tiers[0].bypass_host_on_retained_copy is expected_bypass
+    bypass_warnings = [
+        call
+        for call in warning_once.call_args_list
+        if call.kwargs.get("key") == "kvcm2_disk_bypass_lockstep_disabled"
+    ]
+    assert bool(bypass_warnings) is (not expected_bypass)
+
+
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
     with pytest.raises(_CacheTierInitError, match="disk tier init failed"):
         _make_manager_for_cache_tier_test(

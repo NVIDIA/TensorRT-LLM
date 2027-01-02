@@ -706,9 +706,9 @@ private:
     void _prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
         MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
-    //! `keepAlive` collects the pages each level accepts for migration. A frame's own containers die as an exception
-    //! unwinds it, before the rollback guards of the frames above run; whoever owns `keepAlive` keeps those pages
-    //! alive until then, so that the guards can put them back.
+    //! `keepAlive` collects pages each level accepts for migration or parks across levels (bypassed or reclaimed). A
+    //! frame's own containers die as an exception unwinds it, before the rollback guards of the frames above run;
+    //! whoever owns `keepAlive` keeps those pages alive until then, so that the guards can put them back.
     void _prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>& goals, CacheLevel lvlId,
         PagesByLifeCycle& fallenPages, std::vector<SharedPtr<Page>>& keepAlive,
         MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {},
@@ -972,8 +972,9 @@ private:
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
     void eraseRetainedCopy(RetainedCopyList::iterator iter);
 
-    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk/remote tier
-    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk/remote tier
+    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;     // per level: keepCopyAfterRestore of that disk/remote tier
+    TypedVec<CacheLevel, float> mProtectedCopyFractionAt;   // per level: protectedCopyFraction of that disk/remote tier
+    TypedVec<CacheLevel, bool> mBypassHostOnRetainedCopyAt; // per level: bypassHostOnRetainedCopy of that disk tier
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.

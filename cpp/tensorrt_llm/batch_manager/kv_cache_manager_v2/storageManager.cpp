@@ -738,6 +738,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // write-through.
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
+    mBypassHostOnRetainedCopyAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     bool hasDiskWriteThrough = false;
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
@@ -756,6 +757,14 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     "[kvCacheManagerV2] disk tier %d: write_through needs a host tier right above it; disabled",
                     static_cast<int>(level.value()));
             }
+            if (disk->bypassHostOnRetainedCopy && !hostAbove)
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] disk tier %d: bypass_host_on_retained_copy needs a host tier right above it; "
+                    "disabled",
+                    static_cast<int>(level.value()));
+            }
+            mBypassHostOnRetainedCopyAt[level] = disk->bypassHostOnRetainedCopy && hostAbove;
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
@@ -802,13 +811,24 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
-        if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level])
+        if (cacheTier(level) == CacheTier::DISK)
         {
-            char const* const tierName = cacheTier(level) == CacheTier::REMOTE ? "remote" : "disk";
+            if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level] || mBypassHostOnRetainedCopyAt[level])
+            {
+                TLLM_LOG_INFO(
+                    "[kvCacheManagerV2] disk tier %d: keep_copy_after_restore=%d write_through=%d "
+                    "protected_copy_fraction=%g bypass_host_on_retained_copy=%d",
+                    static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
+                    static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]),
+                    static_cast<int>(mBypassHostOnRetainedCopyAt[level]));
+            }
+        }
+        else if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level])
+        {
             TLLM_LOG_INFO(
-                "[kvCacheManagerV2] %s tier %d: keep_copy_after_restore=%d write_through=%d "
+                "[kvCacheManagerV2] remote tier %d: keep_copy_after_restore=%d write_through=%d "
                 "protected_copy_fraction=%g",
-                tierName, static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
+                static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
                 static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]));
         }
     }
@@ -3948,9 +3968,59 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             { return count + slotCountValueFromSize(pagesByLifeCycle.at(lifeCycle).size()); });
     };
 
+    // Droppable GPU pages that hold a completed retained copy on the adjacent disk tier skip host allocation and D2H
+    // migration. They fall directly to that disk tier to reclaim their retained slots.
+    PagesByLifeCycle bypassedToDisk(numLifeCycles());
+    if (!isLast && cacheTier(lvlId) == CacheTier::HOST_MEM)
+    {
+        CacheLevel const diskLevel = lvlId + 1;
+        if (cacheTier(diskLevel) == CacheTier::DISK && mBypassHostOnRetainedCopyAt[diskLevel]
+            && numRetainedCopies(diskLevel) > 0)
+        {
+            auto canBypassHostToRetainedDisk = [&](Page const& page) -> bool
+            {
+                if (page.cacheLevel != kHotLevel || page.status() != PageStatus::DROPPABLE
+                    || !validateRetainedCopy(page, diskLevel))
+                {
+                    return false;
+                }
+                auto const it = mRetainedByPage.find(&page);
+                if (it == mRetainedByPage.end() || it->second->level != diskLevel)
+                {
+                    return false;
+                }
+                auto const& copy = *it->second;
+                return copy.ioTicket != nullptr
+                    ? copy.ioTicket->query() == DiskReadStatus::kOk
+                    : (copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete());
+            };
+            for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
+            {
+                auto& pages = fallenPages.at(lifeCycle);
+                PageQueue remaining;
+                while (!pages.empty())
+                {
+                    auto page = std::move(pages.front());
+                    pages.pop_front();
+                    if (canBypassHostToRetainedDisk(*page))
+                    {
+                        keepAlive.push_back(page);
+                        bypassedToDisk.at(lifeCycle).push_back(std::move(page));
+                    }
+                    else
+                    {
+                        remaining.push_back(std::move(page));
+                    }
+                }
+                pages = std::move(remaining);
+            }
+        }
+    }
+
     // Keep-disk-copy: a fallen page whose copy is retained at this level takes that slot back, so it needs no free
     // slot here. Reserve those copies, then reclaim other retained copies only for what eviction cannot cover.
     PagesByLifeCycle keptPages(numLifeCycles());
+    std::vector<SharedPtr<Page>> reclaimedBypassed;
     // Kept pages came out of the caller's fallenPages, which may hold their only references. If this frame fails
     // before accepting them, hand them back so the caller's rollback reschedules them instead of dropping them.
     bool keptPagesAccepted = false;
@@ -4023,8 +4093,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         if (isLast)
         {
             // Held pages must fit at the last level. A reserved copy of a droppable page only saves that page a
-            // write, so when held pages need the room, give the copy up: the page then falls like any other
-            // droppable page and is placed only if a slot is left.
+            // write, so when held pages need the room, give the copy up. A bypassed GPU page is dropped instead of
+            // copied to disk; other droppable pages fall and are placed only if a slot is left.
             bool movedKeptPages = false;
             for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(lvlId); ++pgIdx)
             {
@@ -4056,9 +4126,18 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                             ++mDiskCopyCounters.reclaimed;
                             ++room;
                         }
-                        fallenPages.at(lifeCycle).push_back(std::move(*it));
+                        if ((*it)->cacheLevel == kHotLevel && cacheTier(lvlId) == CacheTier::DISK
+                            && mBypassHostOnRetainedCopyAt[lvlId])
+                        {
+                            keepAlive.push_back(*it);
+                            reclaimedBypassed.push_back(std::move(*it));
+                        }
+                        else
+                        {
+                            fallenPages.at(lifeCycle).push_back(std::move(*it));
+                            movedKeptPages = true;
+                        }
                         it = kept.erase(it);
-                        movedKeptPages = true;
                     }
                 }
             }
@@ -4270,6 +4349,17 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     }
     if (!isLast)
     {
+        for (LifeCycleId lifeCycle{0}; lifeCycle < bypassedToDisk.size(); ++lifeCycle)
+        {
+            auto& bypassed = bypassedToDisk.at(lifeCycle);
+            if (!bypassed.empty())
+            {
+                auto& fallen = fallenPages.at(lifeCycle);
+                fallen.insert(
+                    fallen.end(), std::make_move_iterator(bypassed.begin()), std::make_move_iterator(bypassed.end()));
+                bypassed.clear();
+            }
+        }
         sortFallenPagesByPriority(fallenPages);
         _prepareFreeSlots(goals, lvlId + 1, fallenPages, keepAlive, migrationRecorder, dropRecorder, localityDomainId);
     }
@@ -4321,6 +4411,17 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
     rescheduleEvictedPagesOnFailure.cancel();
+    if (!reclaimedBypassed.empty())
+    {
+        if (dropRecorder)
+        {
+            dropRecorder(reclaimedBypassed, kHotLevel);
+        }
+        for (auto const& page : reclaimedBypassed)
+        {
+            recordDroppedPage(*page);
+        }
+    }
     if (dropRecorder)
         for (auto const& pages : belowOffloadThreshold)
             if (!pages.empty())
@@ -4549,9 +4650,47 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         updateReadyEvents.run();
 
         trimRetainedPageIndices(pageIndices);
-        if (migrationRecorder && !defrag)
+        if (migrationRecorder && !defrag && numNewSlots > 0)
         {
-            migrationRecorder(srcPages, dstSlots, srcLevel, dstLevel);
+            if (numNewSlots == numSlots)
+            {
+                migrationRecorder(srcPages, dstSlots, srcLevel, dstLevel);
+            }
+            else
+            {
+                std::vector<SharedPtr<Page>> copiedPages;
+                std::vector<Slot> copiedSlots;
+                std::vector<std::size_t> copiedIndices;
+                copiedPages.reserve(static_cast<std::size_t>(numNewSlots));
+                copiedSlots.reserve(static_cast<std::size_t>(numNewSlots));
+                copiedIndices.reserve(static_cast<std::size_t>(numNewSlots));
+                for (std::size_t i = 0; i < srcPages.size(); ++i)
+                {
+                    if (!reusedCopy.at(i))
+                    {
+                        copiedPages.push_back(srcPages.at(i));
+                        copiedIndices.push_back(i);
+                        copiedSlots.push_back(std::move(dstSlots.at(i)));
+                    }
+                }
+                auto restoreCopiedSlots = [&]() noexcept
+                {
+                    for (std::size_t k = 0; k < copiedSlots.size(); ++k)
+                    {
+                        dstSlots.at(copiedIndices.at(k)) = std::move(copiedSlots.at(k));
+                    }
+                };
+                try
+                {
+                    migrationRecorder(copiedPages, copiedSlots, srcLevel, dstLevel);
+                }
+                catch (...)
+                {
+                    restoreCopiedSlots();
+                    throw;
+                }
+                restoreCopiedSlots();
+            }
         }
         std::set<std::pair<std::string, int>> emittedCacheLevelUpdates;
         bool const emitCacheLevelUpdates

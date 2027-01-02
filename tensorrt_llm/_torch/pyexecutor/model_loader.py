@@ -192,11 +192,13 @@ def _validate_and_adjust_mamba_snapshot_config(
             updates["block_reuse_config"] = block_reuse_config.model_copy(
                 update={"swa_endpoint_rewind_tokens": 0})
         if (kv_cache_config.disk_keep_copy_after_restore
-                or kv_cache_config.disk_write_through):
+                or kv_cache_config.disk_write_through
+                or kv_cache_config.disk_bypass_host_on_retained_copy):
             logger.warning(
-                "kv_cache_config.disk_keep_copy_after_restore and "
-                "disk_write_through have no effect with "
-                "enable_block_reuse=False: they act only on reusable blocks.")
+                "kv_cache_config.disk_keep_copy_after_restore, "
+                "disk_write_through, and disk_bypass_host_on_retained_copy "
+                "have no effect with enable_block_reuse=False: they act only "
+                "on reusable blocks.")
         has_explicit_reuse_option = (
             "enable_block_reuse" in kv_cache_config.model_fields_set
             or cleared_periodic_snapshot
@@ -205,7 +207,8 @@ def _validate_and_adjust_mamba_snapshot_config(
             or "max_num_turns" in block_reuse_config.model_fields_set
             or block_reuse_config.drop_extended_turns
             or kv_cache_config.disk_keep_copy_after_restore
-            or kv_cache_config.disk_write_through)
+            or kv_cache_config.disk_write_through
+            or kv_cache_config.disk_bypass_host_on_retained_copy)
         if has_explicit_reuse_option:
             logger.warning(
                 "Disabling KV cache block reuse for the hybrid Mamba model "

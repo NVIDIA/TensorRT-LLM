@@ -7836,6 +7836,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
     )
+    disk_bypass_host_on_retained_copy: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Opt-in (default False). When a reusable block leaves the GPU with a finished disk copy, "
+        "it skips host memory and takes that disk copy back. Cuts GPU-to-host traffic and disk writes, "
+        "at the cost of extra disk reads for host-resident blocks. Disabled on lock-step ranks "
+        "(TP without attention DP, PP, or CP). Only used by KV cache manager v2 with a disk cache."
+    )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
         description=
@@ -8367,6 +8376,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_bypass_host_on_retained_copy",
+                 self.disk_bypass_host_on_retained_copy),
             ) if value
         ]
         if disk_options:
@@ -8379,10 +8390,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                     f"kv_cache_config.{', '.join(disk_options)} requires use_kv_cache_manager_v2"
                 )
             if not self.enable_block_reuse and (
-                    self.disk_keep_copy_after_restore
-                    or self.disk_write_through):
+                    self.disk_keep_copy_after_restore or self.disk_write_through
+                    or self.disk_bypass_host_on_retained_copy):
                 logger.warning(
-                    "kv_cache_config.disk_keep_copy_after_restore and disk_write_through have no effect with "
+                    "kv_cache_config.disk_keep_copy_after_restore, disk_write_through, and "
+                    "disk_bypass_host_on_retained_copy have no effect with "
                     "enable_block_reuse=False: they act only on reusable blocks."
                 )
             if (self.disk_protected_copy_fraction != 1.0
@@ -8392,6 +8404,13 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                     "kv_cache_config.disk_protected_copy_fraction has no effect without "
                     "disk_keep_copy_after_restore or disk_write_through: there are no disk copies to limit."
                 )
+            if (self.disk_bypass_host_on_retained_copy
+                    and not (self.disk_keep_copy_after_restore
+                             or self.disk_write_through)):
+                logger.warning(
+                    "kv_cache_config.disk_bypass_host_on_retained_copy has no effect without "
+                    "disk_keep_copy_after_restore or disk_write_through: there are no retained disk copies to "
+                    "bypass to.")
         return self
 
     @model_validator(mode='after')

@@ -3783,15 +3783,18 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     assert default.disk_keep_copy_after_restore is False
     assert default.disk_write_through is False
     assert default.disk_protected_copy_fraction == 1.0
+    assert default.disk_bypass_host_on_retained_copy is False
 
     config = KvCacheConfig(disk_cache_size=2048,
                            disk_cache_path=str(tmp_path),
                            disk_io_threads=16,
                            disk_keep_copy_after_restore=True,
-                           disk_write_through=True)
+                           disk_write_through=True,
+                           disk_bypass_host_on_retained_copy=True)
     assert config.disk_io_threads == 16
     assert config.disk_keep_copy_after_restore is True
     assert config.disk_write_through is True
+    assert config.disk_bypass_host_on_retained_copy is True
 
     disk = {"disk_cache_size": 2048, "disk_cache_path": str(tmp_path)}
     # Write-through does not need keep-copy, only the I/O pool.
@@ -3840,6 +3843,31 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     # Without retained copies it only warns: there is nothing for it to limit.
     KvCacheConfig(**disk, disk_protected_copy_fraction=0.5)
 
+    with pytest.raises(
+            ValidationError,
+            match="disk_bypass_host_on_retained_copy requires disk_cache_size"):
+        KvCacheConfig(disk_bypass_host_on_retained_copy=True)
+    with pytest.raises(
+            ValidationError,
+            match=
+            "disk_bypass_host_on_retained_copy requires use_kv_cache_manager_v2"
+    ):
+        KvCacheConfig(**disk,
+                      disk_bypass_host_on_retained_copy=True,
+                      use_kv_cache_manager_v2=False)
+    # Without retained copies or block reuse it only warns.
+    with patch.object(llm_args_mod.logger, "warning") as warning:
+        KvCacheConfig(**disk, disk_bypass_host_on_retained_copy=True)
+    assert any("disk_bypass_host_on_retained_copy has no effect without" in
+               call.args[0] for call in warning.call_args_list)
+    with patch.object(llm_args_mod.logger, "warning") as warning:
+        KvCacheConfig(**disk,
+                      disk_bypass_host_on_retained_copy=True,
+                      enable_block_reuse=False)
+    assert any("disk_bypass_host_on_retained_copy have no effect with "
+               "enable_block_reuse=False" in call.args[0]
+               for call in warning.call_args_list)
+
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskCacheTierConfig
 
     tier = DiskCacheTierConfig(2048, str(tmp_path))
@@ -3847,15 +3875,18 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     assert tier.keep_copy_after_restore is False
     assert tier.write_through is False
     assert tier.protected_copy_fraction == 1.0
+    assert tier.bypass_host_on_retained_copy is False
     tier.validate()
 
     tier = DiskCacheTierConfig(2048,
                                str(tmp_path),
                                num_io_threads=16,
                                keep_copy_after_restore=True,
-                               write_through=True)
+                               write_through=True,
+                               bypass_host_on_retained_copy=True)
     tier.validate()
     assert tier.num_io_threads == 16
+    assert tier.bypass_host_on_retained_copy is True
 
     DiskCacheTierConfig(2048,
                         str(tmp_path),

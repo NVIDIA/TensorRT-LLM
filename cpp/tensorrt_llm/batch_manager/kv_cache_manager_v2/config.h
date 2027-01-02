@@ -114,6 +114,11 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
+    //! Opt-in (default false). Skip host allocation and GPU-to-host copies for reusable GPU pages with a finished
+    //! disk copy. Those pages take their disk copy back directly, saving host traffic and disk writes at the cost of
+    //! extra disk reads. Requires a host tier right above this disk tier.
+    bool bypassHostOnRetainedCopy = false;
+
     [[nodiscard]] CacheTier tier() const noexcept
     {
         return CacheTier::DISK;
