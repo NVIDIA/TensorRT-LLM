@@ -892,6 +892,52 @@ def test_triton_fp8_quantize_1x128_large_m(dtype, use_ue8m0):
                                    f"use_ue8m0={use_ue8m0}")
 
 
+@pytest.mark.no_xdist
+@pytest.mark.skipif(
+    getSMVersion() < 89,
+    reason="triton_fp8_quantize_1x128 requires SM89+ (FP8 E4M3). "
+    "Current SM is %d." % getSMVersion(),
+)
+@pytest.mark.parametrize("use_ue8m0", [True, False])
+def test_triton_fp8_quantize_1x128_int64_offsets(use_ue8m0):
+    """Verify 64-bit pointer arithmetic when m * k exceeds signed int32 max."""
+    from tensorrt_llm.quantization.utils.fp8_quantize import triton_fp8_quantize_1x128
+
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 9 * (1024**3):
+        pytest.skip("Requires at least 9 GiB free GPU memory")
+
+    m, k = 262_145, 8192  # row 262,144 starts at 262,144 * 8192 = 2^31 > INT32_MAX
+    x = torch.zeros((m, k), device='cuda', dtype=torch.bfloat16)
+    g = torch.Generator(device='cuda').manual_seed(42)
+    row_first = torch.randn((1, k), generator=g, device='cuda',
+                            dtype=torch.bfloat16) * 1.5
+    row_last = torch.randn((1, k), generator=g, device='cuda',
+                           dtype=torch.bfloat16) * 3.5 + 0.5
+    x[0] = row_first[0]
+    x[-1] = row_last[0]
+
+    ref_first_fp8, ref_first_scale = triton_fp8_quantize_1x128(
+        row_first, use_ue8m0=use_ue8m0)
+    ref_last_fp8, ref_last_scale = triton_fp8_quantize_1x128(
+        row_last, use_ue8m0=use_ue8m0)
+
+    out_fp8, out_scale = triton_fp8_quantize_1x128(x, use_ue8m0=use_ue8m0)
+
+    assert torch.equal(out_fp8[0].view(torch.uint8),
+                       ref_first_fp8[0].view(torch.uint8))
+    assert torch.equal(out_fp8[-1].view(torch.uint8),
+                       ref_last_fp8[0].view(torch.uint8))
+    torch.testing.assert_close(out_scale[:, 0],
+                               ref_first_scale[:, 0],
+                               atol=0.0,
+                               rtol=0.0)
+    torch.testing.assert_close(out_scale[:, -1],
+                               ref_last_scale[:, 0],
+                               atol=0.0,
+                               rtol=0.0)
+
+
 # ---------------------------------------------------------------------------
 # Round-trip tests for inverse_transform_sf / unpack_col_major_tma_aligned_packed_tensor
 # ---------------------------------------------------------------------------
