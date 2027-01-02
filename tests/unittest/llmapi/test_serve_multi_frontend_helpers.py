@@ -1191,11 +1191,17 @@ def test_watchdog_disables_periodic_health_probe_when_health_failures_is_none(
     assert not deaths
 
 
-def test_launcher_logs_an_attached_frontend_that_dies(monkeypatch) -> None:
+def test_launcher_logs_an_attached_frontend_that_dies(monkeypatch, tmp_path) -> None:
     errors = []
     monkeypatch.setattr(_frontend_processes.logger, "error", errors.append)
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
     children = [subprocess.Popen(sleeper) for _ in range(2)]
+    # Its gauges that are summed over the live frontends go; its counters stay.
+    live_gauge = tmp_path / f"gauge_livesum_{children[0].pid}.db"
+    counter = tmp_path / f"counter_{children[0].pid}.db"
+    live_gauge.touch()
+    counter.touch()
     try:
         stopping = _watch_attached_frontends(children, interval_s=0.01)
         children[0].kill()
@@ -1212,6 +1218,7 @@ def test_launcher_logs_an_attached_frontend_that_dies(monkeypatch) -> None:
             child.wait()
     assert len(errors) == 1
     assert "frontend 1 " in errors[0] and "signal 9" in errors[0] and "2 of 3" in errors[0]
+    assert not live_gauge.exists() and counter.exists()
 
 
 @pytest.mark.parametrize("doing_shutdown", [False, True])

@@ -9,6 +9,7 @@ from tqdm import tqdm
 from tensorrt_llm._utils import nvtx_range_debug
 from tensorrt_llm.inputs import create_input_processor, prompt_inputs
 from tensorrt_llm.inputs.data import PromptInputs
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
 from ..executor.mpi_session import external_mpi_comm_available
@@ -47,6 +48,11 @@ class MultimodalEncoder(_TorchLLM):
             raise ValueError(
                 "MultimodalEncoder is not supported with TLLM_ENGINE_ENDPOINT.")
         BaseLLM._build_model(self)
+        if self.args.multimodal_config.preprocessor_cache_max_bytes:
+            logger.warning(
+                "multimodal_config.preprocessor_cache_max_bytes has no effect "
+                "on MultimodalEncoder. The standalone encoder does not support "
+                "the multimodal preprocessor cache.")
         # Tokenizer loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.
         self._tokenizer = self._try_load_tokenizer()

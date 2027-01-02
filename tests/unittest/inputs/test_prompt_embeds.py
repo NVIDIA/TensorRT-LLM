@@ -475,7 +475,7 @@ def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry:
     llm._preprocess.return_value = (processed_ids, None, None, None)
     if processed_ids == "in_place":
 
-        def truncate_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+        def truncate_in_place(inputs: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
             del inputs["prompt_token_ids"][0]
             return inputs["prompt_token_ids"], None, None, None
 
@@ -490,7 +490,7 @@ def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry:
             multimodal_lengths=[3],
         )
 
-        def expand_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+        def expand_in_place(inputs: Dict[str, Any], *args: Any, **kwargs: Any) -> tuple:
             inputs["prompt_token_ids"][1:2] = [11, 11, 11]
             media = SimpleNamespace(multimodal_input=image, multimodal_data=None)
             return inputs["prompt_token_ids"], None, media, None

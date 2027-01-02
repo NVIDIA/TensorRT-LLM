@@ -285,7 +285,12 @@ async def _serving() -> None:
 
 
 async def _multiprocess(attached: bool) -> None:
+    # This worker runs as a script outside the pytest import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from utils.mm_preprocessor_cache import _fetch
+
     from tensorrt_llm.grpc.openengine.metrics import OpenEngineMetrics
+    from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
 
     def get_stats(timeout):
         del timeout
@@ -305,9 +310,13 @@ async def _multiprocess(attached: bool) -> None:
             },
         ]
 
-    llm = SimpleNamespace(args=_args(), get_stats=get_stats)
+    # Each frontend has a multimodal preprocessor cache of its own.
+    cache = MMPreprocessorCache(1 << 20)
+    llm = SimpleNamespace(args=_args(), get_stats=get_stats, _mm_preprocessor_cache=cache)
     metrics = OpenEngineMetrics(llm, "test-model", "127.0.0.1", 0, owner=not attached)
     metrics.record_result(SimpleNamespace(candidate_metrics=[_result_metrics(1, 2)]))
+    for _ in range(2):  # One miss, then one hit.
+        _fetch(cache, "a")
     await metrics.start()
     try:
         if attached:
@@ -332,7 +341,23 @@ async def _multiprocess(attached: bool) -> None:
         for rank, used, reused in expected_kv:
             assert _sample(text, "trtllm_kv_cache_used_blocks", dp_rank=rank) == used
             assert _sample(text, "trtllm_kv_cache_reused_blocks_total", dp_rank=rank) == reused
+        # The cache series add up over the frontends, gauges included.
+        cache_series = ("hits_total", "misses_total", "evictions_total", "items", "max_bytes")
+        assert [
+            _sample(text, f"trtllm_multimodal_preprocessor_cache_{name}") for name in cache_series
+        ] == [2, 2, 0, 2, 2 << 20]
         assert "pid=" not in text
+        # A frontend that is marked dead leaves the gauges and stays in the counters.
+        from prometheus_client import multiprocess
+
+        directory = Path(os.environ["PROMETHEUS_MULTIPROC_DIR"])
+        pids = {int(path.stem.rpartition("_")[2]) for path in directory.glob("gauge_livesum_*.db")}
+        (attached_pid,) = pids - {os.getpid()}
+        multiprocess.mark_process_dead(attached_pid)
+        text = await _scrape(metrics.port)
+        assert [
+            _sample(text, f"trtllm_multimodal_preprocessor_cache_{name}") for name in cache_series
+        ] == [2, 2, 0, 1, 1 << 20]
         # Another live group using the same parent cannot see these counters.
         _run_worker("isolated")
         assert _sample(await _scrape(metrics.port), "trtllm_request_success_total") == 2

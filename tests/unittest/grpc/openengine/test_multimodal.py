@@ -244,7 +244,8 @@ class _ImageLlm:
         self.generate_kwargs = kwargs
         return self.result_handle
 
-    def preprocess(self, inputs, sampling_params, disaggregated_params):
+    def preprocess(self, inputs, sampling_params, disaggregated_params, cache_salt=None):
+        self.preprocess_salt = cache_salt
         return inputs
 
 
@@ -2368,11 +2369,14 @@ async def test_generate_submits_image_and_reports_expanded_prompt_usage(image_ll
                 raw_bytes=b"image",
             )
         ],
+        kv=generation_pb2.KvOptions(cache_salt="tenant-a"),
     )
 
     responses = [response async for response in servicer.Generate(request, FakeServicerContext())]
 
     assert llm.generate_kwargs["inputs"]["multi_modal_data"] == {"image": ["decoded"]}
+    # Preprocessing gets the salt too: it scopes the multimodal preprocessor cache.
+    assert llm.preprocess_salt == llm.generate_kwargs["cache_salt"] == "tenant-a"
     assert responses[-1].usage.prompt_tokens == 6
     assert responses[-1].usage.total_tokens == 7
 
@@ -2428,7 +2432,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
         async def async_load_bytes(self, data):
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
-    def preprocess(inputs, sampling_params, disaggregated_params):
+    def preprocess(inputs, sampling_params, disaggregated_params, cache_salt=None):
         processor.multimodal_hashing_supported = True
         return inputs
 
@@ -2513,7 +2517,7 @@ async def test_media_preprocessing_is_offloaded_and_abort_aware(
 
             return await BaseMediaIO._run_in_executor(decode)
 
-    def preprocess(inputs, sampling_params, disaggregated_params):
+    def preprocess(inputs, sampling_params, disaggregated_params, cache_salt=None):
         assert threading.get_ident() != serving_thread
         assert threading.current_thread().name.startswith("test_input")
         assert request_context.get() == "image-request"
@@ -2628,7 +2632,7 @@ async def test_media_preprocessing_is_offloaded_and_abort_aware(
         assert len(submitted) == (2 if outcome == "complete" else 1)
         assert servicer.active_request_count() == 0
         if outcome != "complete":
-            monkeypatch.setattr(llm, "preprocess", lambda *args: preprocessed)
+            monkeypatch.setattr(llm, "preprocess", lambda *args, **kwargs: preprocessed)
             responses = [
                 response async for response in servicer.Generate(request, FakeServicerContext())
             ]
@@ -3173,7 +3177,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
     )
     monkeypatch.setattr(processor, "restore_decode_state", restore_decode_state)
 
-    def consume(inputs, sampling, params):
+    def consume(inputs, sampling, params, cache_salt=None):
         assert "multi_modal_data" not in inputs
         assert params.request_type == (
             "context_only" if separate_prefill_decode else "context_and_generation"
@@ -3187,7 +3191,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
         return inputs
 
     consumer.preprocess = consume
-    decoder.preprocess = lambda *_: pytest.fail("decode must reuse prefill preparation")
+    decoder.preprocess = lambda *_, **__: pytest.fail("decode must reuse prefill preparation")
     servers = []
     channels = []
     try:
@@ -3492,7 +3496,7 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
     )
     llm = _ImageLlm(processor, config)
     llm.tokenizer = tok
-    llm.preprocess = lambda inputs, sampling_params, disaggregated_params=None: processor(
+    llm.preprocess = lambda inputs, sampling_params, disaggregated_params=None, **_: processor(
         inputs, sampling_params
     )
 

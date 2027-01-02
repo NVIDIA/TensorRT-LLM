@@ -568,7 +568,7 @@ def test_failed_preprocess_releases_prepared_exports_once(tmp_path, monkeypatch,
     llm.input_processor = template.input_processor
     llm.tokenizer = template.tokenizer
     llm._prepare_sampling_params = lambda sampling: sampling
-    llm._preprocess = lambda *args: (_ for _ in ()).throw(ValueError("bad handoff"))
+    llm._preprocess = lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad handoff"))
 
     released = []
     real_release = SharedTensorContainer.release_dict

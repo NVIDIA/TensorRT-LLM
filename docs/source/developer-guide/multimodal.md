@@ -125,6 +125,25 @@ under the same directory name. A processor with a fixed setting outside these
 files that changes the encoder output or the item layout overrides it and adds
 the setting to the digest, as Nemotron-H does for `video_pruning_rate`.
 
+The [multimodal preprocessor cache](../features/multi-modality.md#multimodal-preprocessor-cache)
+keeps the output of the checkpoint processor's image step. See the feature
+guide for startup messages, warnings and metrics.
+
+To support the cache, override
+`split_mm_preprocessor_cache_items(modality, fields, num_items)`.
+Return one mapping per image. Use `split_batched_mm_fields` if every field
+contains one entry per image. Call the checkpoint processor that
+`self._with_mm_item_step(processor)` returns.
+Add the class to `_MM_PREPROCESSOR_CACHE_PROCESSORS` in
+[`tests/unittest/inputs/test_mm_preprocessor_cache.py`](source:tests/unittest/inputs/test_mm_preprocessor_cache.py)
+for `test_mm_preprocessor_cache_conformance`.
+
+The step processes only missing images. Keep the default hook if an
+image's result depends on other images or its position in the batch.
+For example, a list of per-image options can give the wrong option to
+an image after a cache hit. Restore the default hook in subclasses that
+change the step.
+
 `get_mm_item_hash_inputs(modality, items, inputs)` returns one mapping per
 image or video item with the request-decided values that change what the
 encoder gets for the item and that the item, its format, the fingerprint and

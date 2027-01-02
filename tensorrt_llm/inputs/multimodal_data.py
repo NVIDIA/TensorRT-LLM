@@ -9,7 +9,6 @@ import struct
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
 
 import numpy as np
@@ -138,14 +137,11 @@ class MultimodalHasher:
         processor_kwargs: dict[str, Any],
         prefix: bytes = b"",
     ) -> bytes:
-        try:
-            chunks = list(cls._iter_serialized_item(processor_kwargs, settings=True))
-        except (TypeError, ValueError, OverflowError, RuntimeError):
-            # Settings without a canonical encoding (RecursionError is a RuntimeError)
-            # cannot key shared entries. A random scope keeps these items out of shared
-            # KV blocks and encoder outputs.
-            chunks = [b"<unserializable settings>", os.urandom(32)]
-        return cls._hash_chunks(chain((prefix, processor.get_cache_fingerprint()), chunks)).digest()
+        settings = cls.try_serialize_item(processor_kwargs, settings=True)
+        if settings is None:
+            # A random scope prevents reuse of KV blocks and encoder outputs.
+            settings = b"<unserializable settings>" + os.urandom(32)
+        return cls._hash_chunks((prefix, processor.get_cache_fingerprint(), settings)).digest()
 
     @classmethod
     def _audio_chunks(cls, audio: "AudioData") -> Iterator[_Chunk]:
@@ -224,6 +220,17 @@ class MultimodalHasher:
         example transposed image dimensions or reshaped arrays).
         """
         return b"".join(cls._iter_serialized_item(obj))
+
+    @classmethod
+    def try_serialize_item(cls, obj: object, *, settings: bool = False) -> bytes | None:
+        """Return the canonical encoding or None if the value cannot key a shared entry.
+
+        Processor settings also allow mappings, torch devices and torch dtypes.
+        """
+        try:
+            return b"".join(cls._iter_serialized_item(obj, settings=settings))
+        except (TypeError, ValueError, OverflowError, RuntimeError):
+            return None
 
     @staticmethod
     @lru_cache(maxsize=None)
@@ -452,11 +459,8 @@ class MultimodalHasher:
                         options.append(object())
                     else:
                         options.append(dict(record))
-                try:
-                    serialized = cls.serialize_item(options)
-                except (TypeError, ValueError, OverflowError, RuntimeError):
-                    # As for request settings: a value without a canonical
-                    # encoding cannot key a shared entry.
+                serialized = cls.try_serialize_item(options)
+                if serialized is None:
                     serialized = b"<unserializable settings>" + os.urandom(32)
                 item_scopes[modality, i] = cls._hash_chunks((scope, serialized)).digest()
             if len(conventions) > 1:

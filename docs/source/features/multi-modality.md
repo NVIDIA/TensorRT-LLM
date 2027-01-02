@@ -99,8 +99,42 @@ TensorRT LLM incorporates some key optimizations to enhance the performance of m
 * **In-Flight Batching**: Batches multimodal requests within the GPU executor to improve GPU utilization and throughput.
 * **CPU/GPU Concurrency**: Asynchronously overlaps data preprocessing on the CPU with image encoding on the GPU.
 * **Raw data hashing**: Leverages image hashes and token chunk information to improve KV cache reuse and minimize collisions.
+* The [multimodal preprocessor cache](#multimodal-preprocessor-cache) lets the frontend reuse processed images across requests. It defaults to off.
 
 Further optimizations are under development and will be updated as they become available.
+
+## Multimodal preprocessor cache
+
+Agent sessions often send the same screenshots on every turn. The cache lets the frontend reuse preprocessed images. The default capacity of 0 disables it. Set a capacity with `trtllm-serve --mm_preprocessor_cache_max_bytes <size>` or the LLM API configuration.
+
+```yaml
+multimodal_config:
+  preprocessor_cache_max_bytes: 4294967296  # 4 GiB
+```
+
+The flag and the LLM API also accept size strings such as `4GiB` (binary units). The YAML schema for `--config` requires an integer byte count, as it does for `encoder_cache_max_bytes`.
+
+The cache supports images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (including Qwen3.8-Flash-Next). A processor must override `split_mm_preprocessor_cache_items` and use the common image step. Other modalities bypass this cache.
+
+With a nonzero capacity, each frontend logs an INFO message at startup when it enables the cache. An unsupported processor, a worker with `disable_mm_encoder` or the standalone `MultimodalEncoder` logs a WARNING instead. Each process also logs a WARNING the first time it bypasses the cache for each reason. The LLM API displays each message only if the configured log level includes it.
+
+- A request can use the cache only when TensorRT LLM decodes every image from a URL, base64 data, bytes or a file path. If the caller decodes even one image, the entire request bypasses the cache.
+- The SMG gRPC service and the Triton `llmapi` backend's `image_url` input deliver decoded images to the LLM. So do `load_image`, `async_load_image` and Python prompt builders such as `default_multimodal_input_loader` and `async_build_multimodal_prompt`. None of these inputs use the cache.
+- The model receives the same request with the cache on or off. The frontend still fetches remote images and decodes and hashes every image on a hit.
+- Reuse requires the same item digest, image step options and `cache_salt`. The KV cache and encoder cache use the same digest. It covers the encoded bytes, optional UUID, checkpoint processor configuration and `mm_processor_kwargs`.
+- Requests without a `cache_salt` share one scope. Chat completions and OpenEngine `Generate` use the request salt. The Responses API uses the scope without a salt. Pass the same `cache_salt` to `LLM.preprocess()` and `LLM.generate_async()`.
+- Each `LLM` instance that enables the cache owns a separate one. The capacity applies per frontend process. With `--num_serve_frontends N`, the caches together can hold up to N times the configured capacity. The OpenAI HTTP server normally starts eight frontends.
+- The cache allocates memory as it stores images. For Qwen3-VL with a 16-bit model dtype, a 1080p image takes 23.9 MiB and a 448x448 image takes 2.3 MiB. A 4 GiB cache holds 171 such 1080p images. When `vision_gpu_normalize` produces uint8 patches, a 1080p entry uses about half the space (12 MiB). Size the cache as `sessions x images per session x entry size`.
+- The capacity limits only what the cache retains. Active requests hold their own copies. The allocator can also retain memory after a request releases its copies.
+- With metrics on, `/prometheus/metrics` exposes `trtllm_multimodal_preprocessor_cache_*` hits, misses, evictions, bytes, items and capacity. See [Input processing and encoder metrics](#input-processing-and-encoder-metrics). Check `trtllm_input_processing_seconds{stage="processor"}` on routes that record this stage.
+- A lookup logs the frontend hit rate, item count and bytes at INFO level at most once every 30 seconds. This log works without metrics. A frontend without lookups logs no hit rate.
+
+The following CPU measurements used Qwen3-VL-8B-Instruct, 1080p screenshots and a 4 GiB cache. They cover host preprocessing time only.
+
+- Each session kept the last three screenshots. On one frontend, the hit rate was about 0.72. At 1, 8 and 64 concurrent sessions, median preprocessing took 0.758, 0.688 and 0.776 times the uncached time, respectively.
+- A replay sent the same sessions through eight independent 4 GiB caches. Keeping each session on one frontend gave a hit rate of about 0.72. Choosing a frontend uniformly at random per request reduced it to about 0.19.
+- Use `--num_serve_frontends 1` or set `serve_frontend_affinity_port_stride` with a client that pins each conversation to one frontend. See [Multiple serving frontends](prefix-tokenization-cache.md#multiple-serving-frontends).
+- For requests with one new image, preprocessing took 1.06 to 1.08 times the uncached time. At concurrency 1, the cache added about 0.7 ms per 1080p image.
 
 ## Encoder attention backends
 
@@ -258,6 +292,9 @@ enable_iter_perf_stats: true
 | `trtllm_media_processing_seconds{stage="decode", modality="image"}` | Per-item decode execution in the common media worker, separate from queue time. Local file decoding includes file IO; inline decoding includes base64 conversion. |
 | `trtllm_media_processing_seconds{stage="decode_queue", modality="image"}` | Per-item wait for a media decode worker. |
 | `trtllm_media_processing_seconds{stage="decode", modality="other"}` | Per-item decode of a base64 tensor payload, such as an `image_embeds` part, in the common media worker. Its `decode_queue` wait has the same label, and the JSONL key is `media_decode_other`. |
+| `trtllm_multimodal_preprocessor_cache_hits_total`, `trtllm_multimodal_preprocessor_cache_misses_total` | Counters: media items that a request looked up in the [multimodal preprocessor cache](#multimodal-preprocessor-cache) and found or did not find. An item that a request holds twice counts once. The hit rate is `rate(hits) / (rate(hits) + rate(misses))`. |
+| `trtllm_multimodal_preprocessor_cache_evictions_total` | Counter: items evicted to stay within the capacity. |
+| `trtllm_multimodal_preprocessor_cache_bytes`, `trtllm_multimodal_preprocessor_cache_items`, `trtllm_multimodal_preprocessor_cache_max_bytes` | Gauges: bytes and items that the cache holds, and its capacity, each summed over the live frontend processes. An attached `trtllm-serve` frontend that exits leaves these sums; its counters stay. |
 | `trtllm_multimodal_encoder_gpu_time_seconds` | Rank-0 CUDA-event elapsed time per encoder call through `MultimodalModelMixin`, including item scheduling, inline encoding and side-stream prefetch. |
 | `trtllm_multimodal_encoder_cache_hits_total` | Counter. Lookups of one media item in the multimodal encoder cache that found a stored encoder output. |
 | `trtllm_multimodal_encoder_cache_misses_total` | Counter. Lookups of one media item that found no stored output. |
@@ -267,6 +304,8 @@ enable_iter_perf_stats: true
 | `trtllm_multimodal_encoder_cache_max_bytes` | Gauge. Cache capacity in bytes: `multimodal_config.encoder_cache_max_bytes`, or, with item scheduling, the output budget of one encoder iteration when that is larger. |
 
 Input timings are captured in a request context independently of Prometheus. When a route emits a completed executor metrics record, it also carries them in `perf_metrics.input_processing_metrics` in the existing JSONL output (`perf_metrics_output_dir`). Values are seconds: request-level stages use keys such as `total`, `media_load`, `chat_template`, `processor` and `processor_queue`. Per-item times are summed by stage and modality within each request, for example `media_download_image` and `media_decode_image`; these sums can exceed elapsed request time when items overlap. Batched completion inputs share the HTTP request's frontend timings. Anthropic Message Batch items have separate request contexts and JSONL records.
+
+Only frontends with a multimodal preprocessor cache export its metrics. The counters include every lookup across all routes. Per-request records (JSONL, `Server-Timing` and the streaming event) carry no cache counts. Requests that bypass the cache before lookup count neither hits nor misses. An oversized item or an item that the processor cannot split counts as a miss on each lookup. The `processor` stage includes cache operations on routes that record it.
 
 `/health_generate` probes do not contribute to the input-processing histograms; their request-local timings and existing executor metrics remain available. For Anthropic Messages, `total` starts in the delegated chat handler and excludes Anthropic request conversion and validation. Shared HTTP session initialization remains included in `media_load` and `total`.
 

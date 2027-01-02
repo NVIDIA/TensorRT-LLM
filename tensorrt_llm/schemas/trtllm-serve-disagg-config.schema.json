@@ -3992,6 +3992,14 @@
           "title": "Mm Encoder Only",
           "type": "boolean"
         },
+        "mm_preprocessor_cache_max_bytes": {
+          "default": 0,
+          "description": "Capacity of the multimodal preprocessor cache in bytes per LLM instance. The default (0) disables the cache. Processors that declare a per-image step, such as those in the Qwen3-VL family, can reuse preprocessed images within the same cache_salt. TensorRT LLM must decode every image in the request. Each trtllm-serve frontend process owns a separate cache. Together the caches can hold up to num_serve_frontends times this capacity. Requests in flight hold their own copies outside this capacity. Size the cache by the number of sessions, images per session and bytes per image. String values such as '512MB' and '1GiB' use binary units.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Preprocessor Cache Max Bytes",
+          "type": "integer"
+        },
         "mnnvl_allreduce_fp8_payload": {
           "default": false,
           "description": "Lossy. MNNVL two-shot all-reduces fused with a residual RMSNorm (BF16, hidden size a multiple of 1024, TP 2/4/8) exchange E4M3 values with one FP32 scale per 256 elements instead of BF16, which halves the NVLink bytes of both stages.",
@@ -9420,6 +9428,14 @@
           "title": "Encoder Side Stream Max Ahead",
           "type": "integer"
         },
+        "preprocessor_cache_max_bytes": {
+          "default": 0,
+          "description": "Capacity of the multimodal preprocessor cache in bytes per LLM instance. The default (0) disables the cache. Processors that declare a per-image step, such as those in the Qwen3-VL family, can reuse preprocessed images within the same cache_salt. TensorRT LLM must decode every image in the request. Each trtllm-serve frontend process owns a separate cache. Together the caches can hold up to num_serve_frontends times this capacity. Requests in flight hold their own copies outside this capacity. Size the cache by the number of sessions, images per session and bytes per image. String values such as '512MB' and '1GiB' use binary units.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Preprocessor Cache Max Bytes",
+          "type": "integer"
+        },
         "video_pruning_rate": {
           "anyOf": [
             {
@@ -14648,6 +14664,14 @@
       "status": "prototype",
       "title": "Mm Encoder Only",
       "type": "boolean"
+    },
+    "mm_preprocessor_cache_max_bytes": {
+      "default": 0,
+      "description": "Capacity of the multimodal preprocessor cache in bytes per LLM instance. The default (0) disables the cache. Processors that declare a per-image step, such as those in the Qwen3-VL family, can reuse preprocessed images within the same cache_salt. TensorRT LLM must decode every image in the request. Each trtllm-serve frontend process owns a separate cache. Together the caches can hold up to num_serve_frontends times this capacity. Requests in flight hold their own copies outside this capacity. Size the cache by the number of sessions, images per session and bytes per image. String values such as '512MB' and '1GiB' use binary units.",
+      "minimum": 0,
+      "status": "prototype",
+      "title": "Preprocessor Cache Max Bytes",
+      "type": "integer"
     },
     "mnnvl_allreduce_fp8_payload": {
       "default": false,

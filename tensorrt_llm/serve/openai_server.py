@@ -1470,6 +1470,8 @@ class OpenAIServer:
             set_prometheus_multiproc_dir()
             self.metrics_collector = MetricsCollector.from_args(
                 self.generator.args, self.model)
+            self.metrics_collector.observe_mm_preprocessor_cache(
+                getattr(self.generator, "_mm_preprocessor_cache", None))
             # One config-info series per server, not per frontend process.
             if self._launcher_forwarder is None:
                 self.metrics_collector.log_config_from_args(
@@ -3413,9 +3415,11 @@ class OpenAIServer:
             # loop; through preprocess() generate_async would copy and hash it
             # again on the loop, so prompt_embeds go to generate_async directly.
             if preprocess_fn is not None and not prompt_embeds_parts:
-                preprocess = functools.partial(preprocess_fn, prompt,
+                preprocess = functools.partial(preprocess_fn,
+                                               prompt,
                                                sampling_params,
-                                               disaggregated_params)
+                                               disaggregated_params,
+                                               cache_salt=request.cache_salt)
                 if self._tokenization_owners is not None:
                     # A disaggregated context worker gets the sub-agent's
                     # parent id only from the signed header.

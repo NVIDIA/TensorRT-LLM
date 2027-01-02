@@ -2802,6 +2802,146 @@ def test_qwen3vl_image_batch_array_is_keyed_per_image() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() -> None:
+    from typing import Literal
+
+    from utils.mm_preprocessor_cache import _loaded, _plain
+
+    from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import (
+        _InputProcessorCallable,
+        create_input_processor_with_hash,
+    )
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+
+    def outcome(process: _InputProcessorCallable, request: dict) -> object:
+        try:
+            return _plain(process(request, SamplingParams()))
+        except (ValueError, IndexError, TypeError) as error:
+            return type(error)
+
+    @dataclass
+    class Case:
+        prompt: str
+        media: dict
+        extra: dict
+        result: Literal["accepted", "refused", "before_step"] = "accepted"
+        independent: bool = True
+        entry_bytes: int | None = None
+
+    a, b, c, thin = (
+        _loaded(11, 64, 64),
+        _loaded(12, 64, 96),
+        _loaded(13, 128, 64),
+        _loaded(14, 3, 64),
+    )
+    clip = VideoData(
+        list(torch.rand(4, 3, 64, 64, generator=torch.Generator().manual_seed(5))),
+        {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]},
+    )
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    cases = [
+        # The first entry holds 16 patches in the model dtype and one grid.
+        Case(frame, {"image": [a]}, {}, entry_bytes=16 * 1536 * 2 + 3 * 8),
+        Case("see " + frame + " and " + frame + frame + " then", {"image": [a, b, c]}, {}),
+        # Repeated images, with and without a UUID.
+        Case(
+            frame * 4,
+            {"image": [b, a, b, b]},
+            {"multi_modal_uuids": {"image": ["u", None, "", "u"]}},
+        ),
+        # A side that reads as a channel count puts the whole request in the digest.
+        Case(frame * 2, {"image": [thin, a]}, {}, independent=False),
+        Case(
+            frame * 2,
+            {"image": [_loaded(15, 3, 64, format="np"), _loaded(16, 64, 64, format="np")]},
+            {},
+            independent=False,
+        ),
+        # Options of the request, and a video that disables device normalization for all images.
+        Case(
+            frame * 2,
+            {"image": [a, b]},
+            {"mm_processor_kwargs": {"min_pixels": 16 * 16, "max_pixels": 32 * 32}},
+        ),
+        Case(frame * 2, {"image": [a, b]}, {"mm_processor_kwargs": {"do_rescale": False}}),
+        Case(
+            frame * 2 + "<|vision_start|><|video_pad|><|vision_end|>",
+            {"image": [a, b], "video": [clip]},
+            {},
+            independent=False,
+        ),
+        # The cut falls inside the run of the second image.
+        Case(
+            frame * 2,
+            {"image": [a, b]},
+            {"mm_processor_kwargs": {"truncation": True, "max_length": 8}},
+            result="refused",
+        ),
+        # Text that the processor rewrites, and prompts that do not fit the images.
+        Case(frame + "<|placeholder|>", {"image": [a]}, {}, result="refused"),
+        Case(frame * 3, {"image": [a, b]}, {}, result="refused"),
+        Case(frame, {"image": [a, b]}, {}, result="refused"),
+        Case("<|image_pad|>", {"image": [a]}, {}, result="refused"),
+        Case(
+            frame,
+            {"image": [a]},
+            {"mm_processor_kwargs": {"padding": "max_length", "max_length": 64}},
+            result="before_step",
+        ),
+    ]
+    uncached = create_input_processor_with_hash(processor)
+
+    def cached() -> tuple:
+        cache = MMPreprocessorCache(1 << 24)
+        return cache, create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
+
+    # One cache for all requests: an image meets the items that other options left there.
+    cache, process = cached()
+    for device_normalize in (False, True):
+        processor._vision_gpu_normalize = device_normalize
+        for case in cases:
+            prompt, media, extra = case.prompt, case.media, case.extra
+            request = {"prompt": prompt, "multi_modal_data": media, **extra}
+            expected = outcome(uncached, request)
+            before = cache.stats()
+            # New, through one call of the image step, or cached, the images
+            # give the request, or the error, of the step without the cache.
+            assert outcome(process, request) == expected, prompt
+            assert outcome(process, request) == expected, prompt
+            lookups, hits = (cache.stats()[name] - before[name] for name in ("lookups", "hits"))
+            if case.result == "before_step":
+                assert expected is TypeError and lookups == 0, prompt
+                continue
+            assert isinstance(expected, list) == (case.result == "accepted"), prompt
+            # The second request finds every item of the first.
+            assert lookups > 0 and hits >= lookups / 2, prompt
+            if case.entry_bytes is not None and not device_normalize:
+                assert cache.stats()["bytes"] == cache._ENTRY_OVERHEAD_BYTES + case.entry_bytes
+            # Alone equals together, which is what overriding the hook promises:
+            # with every image, or every second one, preprocessed by a request
+            # of its own, the request is the same.
+            images, uuids = media["image"], extra.get("multi_modal_uuids", {}).get("image")
+            for stride in (1, 2):
+                alone_cache, alone = cached()
+                for position in range(0, len(images), stride):
+                    single = {**request, "prompt": frame}
+                    single["multi_modal_data"] = {"image": [images[position]]}
+                    if uuids:
+                        single["multi_modal_uuids"] = {"image": [uuids[position]]}
+                    outcome(alone, single)
+                seeded = alone_cache.stats()
+                assert outcome(alone, request) == expected, (prompt, stride)
+                if case.result == "accepted" and case.independent:
+                    # The request took those images from the cache.
+                    hits = alone_cache.stats()["hits"] - seeded["hits"]
+                    assert hits == seeded["entries"] > 0, (prompt, extra, stride)
+
+
+@pytest.mark.cpu_only
 def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash

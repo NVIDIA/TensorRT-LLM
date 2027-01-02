@@ -46,6 +46,7 @@ from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.mapping import Mapping
 
 from ...inputs import (
+    BaseMultimodalInputProcessor,
     ContentFormat,
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
@@ -986,6 +987,11 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
 
     # Keep the frames of an already sampled clip unless the request asks for sampling.
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
+    # The image step reads per_image_kwargs by position. Keep the default
+    # because the cache sends only missing images to the step.
+    split_mm_preprocessor_cache_items = (
+        BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+    )
 
     def __init__(self, *args, **kwargs):
         register_cosmos3_edge_processor()

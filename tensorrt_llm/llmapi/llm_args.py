@@ -93,7 +93,8 @@ SERVE_CLI_CONFIG_FIELDS = {
         "kv_cache_dtype": "dtype",
     },
     "multimodal_config": {
-        "video_pruning_rate": "video_pruning_rate"
+        "video_pruning_rate": "video_pruning_rate",
+        "mm_preprocessor_cache_max_bytes": "preprocessor_cache_max_bytes",
     },
 }
 
@@ -951,6 +952,23 @@ class MultimodalConfig(StrictBaseModel):
         status="prototype",
     )
 
+    preprocessor_cache_max_bytes: NonNegativeInt = Field(
+        default=0,
+        description=(
+            "Capacity of the multimodal preprocessor cache in bytes per LLM "
+            "instance. The default (0) disables the cache. Processors that "
+            "declare a per-image step, such as those in the Qwen3-VL family, "
+            "can reuse preprocessed images within the same cache_salt. "
+            "TensorRT LLM must decode every image in the request. Each "
+            "trtllm-serve frontend process owns a separate cache. Together "
+            "the caches can hold up to num_serve_frontends times this capacity. "
+            "Requests in flight hold their own copies outside this capacity. "
+            "Size the cache by the number of sessions, images per session "
+            "and bytes per image. String values such as '512MB' and '1GiB' "
+            "use binary units."),
+        status="prototype",
+    )
+
     encoder_scheduling_policy: MultimodalEncoderSchedulingPolicy = Field(
         default=MultimodalEncoderSchedulingPolicy.DEFAULT,
         description=(
@@ -977,9 +995,11 @@ class MultimodalConfig(StrictBaseModel):
         status="prototype",
     )
 
-    @field_validator('encoder_cache_max_bytes', mode='before')
+    @field_validator('encoder_cache_max_bytes',
+                     'preprocessor_cache_max_bytes',
+                     mode='before')
     @classmethod
-    def parse_encoder_cache_max_bytes(cls, value):
+    def parse_cache_max_bytes(cls, value: object) -> object:
         return _parse_binary_byte_string(value)
 
     @field_validator('encoder_attention_backend', mode='before')

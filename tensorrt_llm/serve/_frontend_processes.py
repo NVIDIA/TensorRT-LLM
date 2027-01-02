@@ -378,8 +378,10 @@ def _watch_attached_frontends(children: list, interval_s: float = 1.0) -> thread
 
     The kernel drops a dead frontend's socket from the shared port, so the
     others keep serving and only its in-flight requests are lost; nothing else
-    reports it. Set the returned event before terminating the group, so the
-    expected exits stay quiet.
+    reports it. Its gauges that are summed over the live frontends, such as
+    the bytes of its multimodal preprocessor cache, leave the sum. Set the
+    returned event before terminating the group, so the expected exits stay
+    quiet.
     """
     stopping = threading.Event()
 
@@ -391,6 +393,11 @@ def _watch_attached_frontends(children: list, interval_s: float = 1.0) -> thread
                 if code is None or stopping.is_set():
                     continue
                 del alive[frontend_id]
+                if envs.PROMETHEUS_MULTIPROC_DIR:
+                    # Lazy: prometheus_client reads the directory at import.
+                    from prometheus_client import multiprocess
+
+                    multiprocess.mark_process_dead(child.pid)
                 if code == 0:  # e.g. Ctrl-C reaching the whole process group
                     logger.info(f"Attached serving frontend {frontend_id} (pid {child.pid}) exited")
                     continue
