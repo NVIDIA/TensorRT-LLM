@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor._util import _get_num_storage_pool_groups
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import DummyRequestFactory
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    CUDA_GRAPH_DUMMY_REQUEST_ID,
     BlockReusePolicy,
     HostMemoryLimits,
     KVCacheLayerOwner,
@@ -62,7 +63,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     sparse_arena_shapes,
     sparse_batch_shape,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
+    LlmRequest,
+    LlmRequestState,
+    LlmRequestType,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -4456,42 +4462,45 @@ def _adp_dummy_executor(
     *,
     joint_reuse: bool,
     transactional: bool,
+    managers: dict[ResourceManagerType, KVCacheManagerV2] | None = None,
 ) -> tuple[PyExecutor, dict[ResourceManagerType, KVCacheManagerV2]]:
     """An attention-DP executor over real target and draft KV pools.
 
     ``joint_reuse`` pairs the two pools (block reuse on both); without it the
     draft pool is an unpaired mirror of the target pool.
     """
-    managers = {}
-    for resource_type, is_draft in (
-        (ResourceManagerType.KV_CACHE_MANAGER, False),
-        (ResourceManagerType.DRAFT_KV_CACHE_MANAGER, True),
-    ):
-        manager = KVCacheManagerV2(
-            KvCacheConfig(enable_block_reuse=joint_reuse, max_gpu_total_bytes=4 << 20),
-            CacheType.SELF,
-            num_layers=1,
-            num_kv_heads=2,
-            head_dim=64,
-            tokens_per_block=32,
-            max_seq_len=128,
-            max_batch_size=4,
-            max_num_tokens=128,
-            mapping=Mapping(),
-            spec_config=spec,
-            is_draft=is_draft,
-            joint_kv_cache_reuse=joint_reuse,
-        )
-        cleanup.callback(manager.shutdown)
-        managers[resource_type] = manager
+    if managers is None:
+        managers = {}
+        for resource_type, is_draft in (
+            (ResourceManagerType.KV_CACHE_MANAGER, False),
+            (ResourceManagerType.DRAFT_KV_CACHE_MANAGER, True),
+        ):
+            manager = KVCacheManagerV2(
+                KvCacheConfig(enable_block_reuse=joint_reuse, max_gpu_total_bytes=4 << 20),
+                CacheType.SELF,
+                num_layers=1,
+                num_kv_heads=2,
+                head_dim=64,
+                tokens_per_block=32,
+                max_seq_len=128,
+                max_batch_size=4,
+                max_num_tokens=128,
+                mapping=Mapping(),
+                spec_config=spec,
+                is_draft=is_draft,
+                joint_kv_cache_reuse=joint_reuse,
+            )
+            cleanup.callback(manager.shutdown)
+            managers[resource_type] = manager
 
+    target = managers[ResourceManagerType.KV_CACHE_MANAGER]
     executor = object.__new__(PyExecutor)
     executor.resource_manager = ResourceManager(managers)
-    executor.kv_cache_manager = managers[ResourceManagerType.KV_CACHE_MANAGER]
+    executor.kv_cache_manager = target
     executor.draft_kv_cache_manager = managers[ResourceManagerType.DRAFT_KV_CACHE_MANAGER]
     executor.scheduler = KVCacheV2Scheduler(
-        max_batch_size=4,
-        max_num_tokens=128,
+        max_batch_size=target.max_batch_size,
+        max_num_tokens=target.max_seq_len,
         kv_cache_manager=executor.kv_cache_manager,
         draft_kv_cache_manager=executor.draft_kv_cache_manager,
         scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
@@ -4504,7 +4513,7 @@ def _adp_dummy_executor(
     executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
     executor.active_requests = []
     executor.expected_num_active_requests = 1
-    executor.max_num_active_requests = 4
+    executor.max_num_active_requests = target.max_batch_size
     executor.max_total_draft_tokens = spec.max_draft_len
     executor._adp_dummy_is_gen = True
     executor._pending_adp_dummy_request = None
@@ -4599,14 +4608,11 @@ def test_adp_dummy_holds_paired_draft_kv(path: str, draft_len: int) -> None:
 
 @pytest.mark.parametrize("path", ["plain", "transactional", "empty_batch"])
 def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
-    """An unpaired draft pool sizes the attention-DP dummy's mirror in prepare_resources.
+    """An unpaired draft pool reserves and sizes the attention-DP dummy before preparation.
 
-    The dummy is created in the target pool only. The scheduler admits the
-    draft mirror while it schedules the dummy but leaves it empty, and the
-    empty-batch path leaves no mirror at all, so the draft manager has to grow
-    it by one generation step. An empty mirror cannot take the history of the
-    previous iteration's finished dummy, which shares its ID and which the
-    overlap loop applies once this iteration is prepared.
+    Scheduled dummies grow in the scheduler; empty-batch padding preallocates
+    both pools through ``add_dummy_requests`` so draft pressure degrades to an
+    empty batch instead of raising in ``prepare_resources``.
     """
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -4626,26 +4632,36 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
             if path == "empty_batch":
                 executor._pad_empty_attention_dp_batch(batch)
                 (dummy,) = batch.generation_requests
-                assert dummy.py_request_id not in draft.kv_cache_map
+                expected_cap = executor.kv_cache_manager.kv_cache_map[dummy.py_request_id].capacity
+                assert draft.kv_cache_map[dummy.py_request_id].capacity == expected_cap
             else:
                 executor._pad_attention_dp_dummy_request()
                 (dummy,) = executor.active_requests
                 scheduled = executor.scheduler.schedule_request(executor.active_requests, set())
                 assert scheduled.generation_requests == [dummy]
                 batch.generation_requests.append(dummy)
-                # Admitted by the scheduler, not sized.
-                assert draft.kv_cache_map[dummy.py_request_id].capacity == 0
+                # Admitted and grown by the scheduler, where a shortage rolls back.
+                expected_cap = draft._required_gen_capacity(dummy, 0)
+                assert draft.kv_cache_map[dummy.py_request_id].capacity == expected_cap
             executor._finalize_adp_dummy_allocation(True)
 
             executor.resource_manager.prepare_resources(batch)
             draft_cache = draft.kv_cache_map[dummy.py_request_id]
-            assert draft_cache.capacity == draft._required_gen_capacity(dummy, 0)
+            assert draft_cache.capacity == expected_cap
 
             if previous_batch is not None:
                 # _process_previous_batch: the deferred batch still holds the
                 # finished dummy, whose ID now maps to this iteration's mirror.
+                cap_before = draft_cache.capacity
+                hist_before = draft_cache.history_length
+                inflight_before = list(draft._inflight_draft_lens.get(dummy.py_request_id, ()))
                 executor.resource_manager.update_resources(
                     previous_batch, skip_kv_cache_manager=True
+                )
+                assert draft_cache.capacity == cap_before
+                assert draft_cache.history_length == hist_before
+                assert (
+                    list(draft._inflight_draft_lens.get(dummy.py_request_id, ())) == inflight_before
                 )
             # _terminate_attention_dp_dummy_requests.
             dummy.state = LlmRequestState.GENERATION_COMPLETE
@@ -4663,6 +4679,8 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
     [
         # Paired pool: add_dummy_requests sized the dummy's mirror with the dummy.
         pytest.param(True, True, 24, False, id="paired-dummy-preallocated"),
+        # Unpaired pool, empty-batch padding: add_dummy_requests sized the dummy's mirror.
+        pytest.param(False, True, 24, False, id="unpaired-dummy-preallocated"),
         # Unpaired pool: the scheduler admitted the dummy's mirror, still empty.
         pytest.param(False, True, 0, True, id="unpaired-dummy-admitted-empty"),
         # Unpaired pool, empty-batch padding: the dummy has no mirror yet.
@@ -10186,3 +10204,1460 @@ def test_helix_generation_dummy_cache_covers_speculative_positions(
         for request in requests or []:
             manager.free_resources(request)
         manager.shutdown()
+
+
+def _make_unpaired_draft_pools(
+    cleanup: ExitStack,
+    *,
+    draft_gpu_bytes: int = 1 << 20,
+    target_gpu_bytes: int = 8 << 20,
+    host_cache_size: int = 4 << 20,
+    num_layers: int = 1,
+    max_seq_len: int = 16384,
+    max_batch_size: int = 32,
+    max_draft_len: int = 4,
+    max_attention_window: list[int] | None = None,
+    is_disagg: bool = True,
+    enable_recompute_pause: bool = False,
+    ctx_chunk_config: tuple | None = None,
+    disable_overlap_scheduler: bool = False,
+    joint_reuse: bool = False,
+    spec_config=None,
+) -> tuple[KVCacheManagerV2, KVCacheManagerV2, ResourceManager, KVCacheV2Scheduler, object]:
+    """Build real target and smaller unpaired disaggregated draft KV pools."""
+    spec = (
+        spec_config
+        if spec_config is not None
+        else DFlashDecodingConfig(max_draft_len=max_draft_len, speculative_model="draft")
+    )
+    tokens_per_block = 32
+    cleanup.callback(torch.cuda.empty_cache)
+    managers: list[KVCacheManagerV2] = []
+    for is_draft, gpu_bytes in ((False, target_gpu_bytes), (True, draft_gpu_bytes)):
+        mgr = KVCacheManagerV2(
+            KvCacheConfig(
+                enable_block_reuse=joint_reuse,
+                max_gpu_total_bytes=gpu_bytes,
+                host_cache_size=host_cache_size,
+                max_util_for_resume=0.95,
+                max_attention_window=max_attention_window if is_draft else None,
+            ),
+            CacheType.SELF,
+            num_layers=num_layers,
+            num_kv_heads=2,
+            head_dim=64,
+            tokens_per_block=tokens_per_block,
+            max_seq_len=max_seq_len,
+            max_batch_size=max_batch_size,
+            max_num_tokens=max_seq_len,
+            mapping=Mapping(),
+            dtype=DataType.HALF,
+            spec_config=spec,
+            is_draft=is_draft,
+            is_disagg=is_disagg,
+            disable_overlap_scheduler=disable_overlap_scheduler,
+            joint_kv_cache_reuse=joint_reuse,
+        )
+        cleanup.callback(mgr.shutdown)
+        managers.append(mgr)
+    target, draft = managers
+    resources = ResourceManager(
+        {
+            ResourceManagerType.KV_CACHE_MANAGER: target,
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+        }
+    )
+    scheduler = KVCacheV2Scheduler(
+        max_batch_size=max_batch_size,
+        max_num_tokens=max_seq_len,
+        kv_cache_manager=target,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        draft_kv_cache_manager=draft,
+        enable_recompute_pause=enable_recompute_pause,
+        ctx_chunk_config=ctx_chunk_config,
+    )
+    return target, draft, resources, scheduler, spec
+
+
+def _make_disagg_gen_init_request(
+    request_id: int, prompt_len: int, *, max_new_tokens: int = 16, draft_len: int = 4
+) -> LlmRequest:
+    req = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[1] * prompt_len,
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        draft_tokens=[1] * draft_len,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+    )
+    req.state = LlmRequestState.DISAGG_GENERATION_INIT
+    return req
+
+
+def test_unpaired_draft_shortage_backpressures_disagg_init_and_generation() -> None:
+    """A smaller unpaired draft pool defers disagg gen-init and evicts on decode growth."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    requests: list[LlmRequest] = []
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup, host_cache_size=8 << 20, max_seq_len=4096, max_batch_size=8
+        )
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        assert 4 <= draft_blocks < target.num_free_gpu_blocks()
+
+        # Six requests exceed the draft GPU pool while fitting easily in target.
+        prompt_blocks = max(2, draft_blocks // 4)
+        prompt_len = prompt_blocks * tokens_per_block - 2
+        requests = [
+            _make_disagg_gen_init_request(
+                rid, prompt_len, max_new_tokens=512, draft_len=spec.max_draft_len
+            )
+            for rid in range(6)
+        ]
+        cleanup.callback(lambda: [resources.free_resources(r) for r in requests])
+
+        # Phase 1: disagg gen-init admission must defer once draft fills.
+        out = scheduler.schedule_request(requests, set())
+        admitted = list(out.fitting_disagg_gen_init_requests)
+        deferred = [r for r in requests if r not in admitted]
+        assert 0 < len(admitted) < len(requests)
+        for req in deferred:
+            assert req.py_request_id not in target.kv_cache_map
+            assert req.py_request_id not in draft.kv_cache_map
+        disagg_batch = ScheduledRequests()
+        disagg_batch.context_requests_last_chunk = admitted
+        resources.prepare_resources(disagg_batch)
+
+        # Phase 2: generation steps cross block boundaries until draft pressure evicts.
+        for req in admitted:
+            req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        saw_eviction = False
+        max_steps = (draft.num_free_gpu_blocks() // len(admitted) + 3) * tokens_per_block
+        post_eviction_steps = 0
+        for _ in range(max_steps):
+            out = scheduler.schedule_request(admitted, set())
+            assert len(out.generation_requests) > 0
+            if out.paused_requests:
+                saw_eviction = True
+            batch = ScheduledRequests()
+            batch.generation_requests = list(out.generation_requests)
+            resources.prepare_resources(batch)
+            for req in batch.generation_requests:
+                req.add_new_token(1, 0)
+            resources.update_resources(batch)
+            if saw_eviction:
+                post_eviction_steps += 1
+                if post_eviction_steps >= 2:
+                    break
+        assert saw_eviction
+
+
+@pytest.mark.parametrize("refusal", ["resume", "resize"])
+def test_unpaired_draft_disagg_gen_init_refusal_releases_both_pools_and_index_slots(
+    refusal: str,
+) -> None:
+    """Disagg gen-init refusal on draft resume or resize cleans up both pools and IndexMapper."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(cleanup)
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        assert draft_blocks < target.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        if refusal == "resume":
+            # Occupy >95% of draft blocks in one cache so draft resume fails while target stays low.
+            occ_blocks = draft_blocks - 1
+            cand_blocks = 1
+        else:
+            # Occupy ~75% of draft blocks so draft resume succeeds and resize fails.
+            occ_blocks = max(1, (draft_blocks * 3) // 4)
+            cand_blocks = draft_blocks - occ_blocks + 4
+
+        occupant = _make_disagg_gen_init_request(
+            100, occ_blocks * tokens_per_block - overhead, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(occupant))
+        out = scheduler.schedule_request([occupant], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [100]
+        occ_batch = ScheduledRequests()
+        occ_batch.context_requests_last_chunk = [occupant]
+        draft.prepare_resources(occ_batch)
+        assert draft.can_resume_fresh_cache() is (refusal == "resize")
+
+        target_slots_before = target.index_mapper.num_free_slots()
+        draft_slots_before = draft.index_mapper.num_free_slots()
+        target_free_before = target.num_free_gpu_blocks()
+        draft_free_before = draft.num_free_gpu_blocks()
+
+        candidate = _make_disagg_gen_init_request(
+            11, cand_blocks * tokens_per_block, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(candidate))
+        out = scheduler.schedule_request([candidate], set())
+
+        assert out.fitting_disagg_gen_init_requests == []
+        assert 11 not in target.kv_cache_map
+        assert 11 not in draft.kv_cache_map
+        assert target.index_mapper.num_free_slots() == target_slots_before
+        assert draft.index_mapper.num_free_slots() == draft_slots_before
+        assert target.num_free_gpu_blocks() == target_free_before
+        assert draft.num_free_gpu_blocks() == draft_free_before
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["full_attention", "sliding_window", "mixed_distinct_pools", "mixed_shared_pool"],
+)
+def test_gpu_only_unpaired_draft_disagg_admission_completes_without_deadlock(
+    layout: str,
+) -> None:
+    """A GPU-only disagg draft pool reserves completion headroom so admitted work completes."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        if layout == "mixed_distinct_pools":
+            # Two full-attention layers + one SWA layer produce distinct GPU pool
+            # groups (2x vs 1x slot size) where the SWA pool has fewer pages.
+            pool_kwargs = dict(
+                draft_gpu_bytes=8 << 20,
+                target_gpu_bytes=32 << 20,
+                num_layers=3,
+                max_seq_len=8192,
+                max_attention_window=[8192, 8192, 192],
+            )
+        elif layout == "mixed_shared_pool":
+            # One full-attention layer + one SWA layer share a single GPU pool group.
+            pool_kwargs = dict(
+                draft_gpu_bytes=4 << 20,
+                target_gpu_bytes=16 << 20,
+                num_layers=2,
+                max_seq_len=8192,
+                max_attention_window=[8192, 192],
+            )
+        else:
+            # For sliding_window, max_attention_window=[948] yields an unaligned
+            # 980-token effective draft retention window after DFlash's slot trail.
+            pool_kwargs = dict(
+                draft_gpu_bytes=2 << 20,
+                target_gpu_bytes=16 << 20,
+                num_layers=2,
+                max_seq_len=4096,
+                max_attention_window=[948] if layout == "sliding_window" else None,
+            )
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            host_cache_size=0,
+            max_batch_size=8,
+            **pool_kwargs,
+        )
+        assert not draft.has_cache_tier_below_gpu
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        assert 8 <= draft_blocks < target.num_free_gpu_blocks()
+        decode_steps = 256 if layout == "mixed_shared_pool" else 64
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+
+        if layout == "sliding_window":
+            # Size prompts whose logical lengths exceed 2x the window while their
+            # initial resident pages sum to draft_blocks exactly (zero free pages
+            # left if all are admitted simultaneously).
+            lc = draft._life_cycle_by_layer_group()[0]
+            assert lc.window_size is not None
+            base = lc.window_size + 32 * tokens_per_block
+            by_resident: dict[tuple[int, bool], int] = {}
+            for plen in range(base, base + tokens_per_block * 4):
+                num_blocks = (plen + overhead + tokens_per_block - 1) // tokens_per_block
+                stale_beg, stale_end = draft._stale_block_range(0, plen)
+                resident = num_blocks - max(0, min(num_blocks, stale_end) - stale_beg)
+                next_blocks = (
+                    plen + overhead + 1 + spec.max_draft_len + tokens_per_block - 1
+                ) // tokens_per_block
+                by_resident.setdefault((resident, next_blocks > num_blocks), plen)
+            base_r = min(r for r, grows_step1 in by_resident if grows_step1)
+            n_reqs = draft_blocks // base_r
+            rem = draft_blocks - n_reqs * base_r
+            prompt_lens = [
+                by_resident.get((base_r + 1, True)) or by_resident[(base_r + 1, False)]
+                for _ in range(rem)
+            ] + [by_resident[(base_r, True)] for _ in range(n_reqs - rem)]
+        elif layout == "mixed_distinct_pools":
+            life_cycles = draft._life_cycle_by_layer_group()
+            pool_ids = [int(p) for p in draft.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)]
+            stats = draft.get_storage_statistics(GPU_LEVEL)
+            full_lg = next(i for i, lc in enumerate(life_cycles) if lc.window_size is None)
+            swa_lg = next(i for i, lc in enumerate(life_cycles) if lc.window_size is not None)
+            assert pool_ids[full_lg] != pool_ids[swa_lg]
+            full_avail = int(stats[pool_ids[full_lg]].available)
+            swa_avail = int(stats[pool_ids[swa_lg]].available)
+            assert full_avail > swa_avail >= 16
+            # Req 0 alone exceeds swa_avail full-attention pages (so clamping by
+            # num_free_gpu_blocks() would truncate its bound below held pages),
+            # while req 0 + req 1 leave fewer full-attention pages than their
+            # combined decode growth requires.
+            req0_blocks = max(swa_avail + 8, (full_avail * 7) // 10)
+            grow_blocks = (
+                decode_steps
+                + draft._completion_lead(
+                    _make_disagg_gen_init_request(0, tokens_per_block, max_new_tokens=decode_steps)
+                )
+                + tokens_per_block
+                - 1
+            ) // tokens_per_block
+            req1_blocks = full_avail - req0_blocks - grow_blocks
+            assert req0_blocks > swa_avail and req1_blocks >= 8
+            prompt_lens = [
+                req0_blocks * tokens_per_block - overhead,
+                req1_blocks * tokens_per_block - overhead,
+            ]
+        elif layout == "mixed_shared_pool":
+            life_cycles = draft._life_cycle_by_layer_group()
+            pool_ids = [int(p) for p in draft.impl.get_life_cycle_pool_group_indices(GPU_LEVEL)]
+            stats = draft.get_storage_statistics(GPU_LEVEL)
+            full_lg = next(i for i, lc in enumerate(life_cycles) if lc.window_size is None)
+            swa_lg = next(i for i, lc in enumerate(life_cycles) if lc.window_size is not None)
+            assert pool_ids[full_lg] == pool_ids[swa_lg]
+            shared_avail = int(stats[pool_ids[full_lg]].available)
+            swa_lc = life_cycles[swa_lg]
+            assert swa_lc.window_size is not None
+            # Compute resident SWA pages at the same (-overhead) block alignment.
+            sample_len = (
+                (swa_lc.window_size // tokens_per_block) + 16
+            ) * tokens_per_block - overhead
+            sample_blocks = (sample_len + overhead) // tokens_per_block
+            stale_beg, stale_end = draft._stale_block_range(swa_lg, sample_len)
+            swa_held = sample_blocks - max(0, min(sample_blocks, stale_end) - stale_beg)
+            # Req 0 exceeds shared_avail // 2 (so a single-minimum bound would be
+            # truncated below its held pages), while req 1 fits within the
+            # remaining (avail // 2) yet combined decode growth exceeds shared_avail.
+            grow_blocks = (
+                decode_steps
+                + draft._completion_lead(
+                    _make_disagg_gen_init_request(0, tokens_per_block, max_new_tokens=decode_steps)
+                )
+                + tokens_per_block
+                - 1
+            ) // tokens_per_block
+            req0_blocks = shared_avail - swa_held - 2 * (grow_blocks + swa_held - 1)
+            rem_after_req0 = shared_avail - (req0_blocks + swa_held)
+            req1_blocks = rem_after_req0 // 2 - grow_blocks
+            assert req0_blocks > shared_avail // 2 and req1_blocks >= 4
+            prompt_lens = [
+                req0_blocks * tokens_per_block - overhead,
+                req1_blocks * tokens_per_block - overhead,
+            ]
+        else:
+            # Exact initial fit: prompt_blocks_0 + prompt_blocks_1 == draft_blocks,
+            # so without completion reservation both mirrors fit with zero pages left.
+            half = draft_blocks // 2
+            prompt_lens = [
+                (draft_blocks - half) * tokens_per_block - overhead,
+                half * tokens_per_block - overhead,
+            ]
+
+        requests = [
+            _make_disagg_gen_init_request(
+                rid, plen, max_new_tokens=decode_steps, draft_len=spec.max_draft_len
+            )
+            for rid, plen in enumerate(prompt_lens)
+        ]
+        cleanup.callback(lambda: [resources.free_resources(r) for r in requests])
+
+        active = list(requests)
+        completed: list[int] = []
+        generated = {r.py_request_id: 0 for r in requests}
+        first_pass = True
+        for _ in range(decode_steps * (len(requests) + 2)):
+            if not active:
+                break
+            out = scheduler.schedule_request(active, set())
+            assert not out.failed_requests
+            assert not out.paused_requests
+            if first_pass:
+                # Completion headroom must defer at least one request even though
+                # all initial mirrors fit in draft_blocks.
+                admitted_ids = {r.py_request_id for r in out.fitting_disagg_gen_init_requests}
+                assert 0 < len(admitted_ids) < len(requests)
+                for req in requests:
+                    if req.py_request_id not in admitted_ids:
+                        assert req.py_request_id not in target.kv_cache_map
+                        assert req.py_request_id not in draft.kv_cache_map
+                first_pass = False
+            if out.fitting_disagg_gen_init_requests:
+                disagg_batch = ScheduledRequests()
+                disagg_batch.context_requests_last_chunk = list(
+                    out.fitting_disagg_gen_init_requests
+                )
+                resources.prepare_resources(disagg_batch)
+                for req in out.fitting_disagg_gen_init_requests:
+                    req.state = LlmRequestState.GENERATION_IN_PROGRESS
+            if out.generation_requests:
+                gen_batch = ScheduledRequests()
+                gen_batch.generation_requests = list(out.generation_requests)
+                resources.prepare_resources(gen_batch)
+                for req in gen_batch.generation_requests:
+                    req.add_new_token(1, 0)
+                    generated[req.py_request_id] += 1
+                    if generated[req.py_request_id] >= decode_steps:
+                        req.state = LlmRequestState.GENERATION_COMPLETE
+                resources.update_resources(gen_batch)
+                for req in list(gen_batch.generation_requests):
+                    if req.state == LlmRequestState.GENERATION_COMPLETE:
+                        resources.free_resources(req)
+                        active.remove(req)
+                        completed.append(req.py_request_id)
+        assert sorted(completed) == list(range(len(requests)))
+        assert draft.num_free_gpu_blocks() == draft_blocks
+
+
+def test_cancelled_draft_completion_bound_frees_headroom_before_retirement() -> None:
+    """Releasing a cancelled receive's draft bound frees headroom while pages await retirement."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+        )
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        req0_blocks = draft_blocks // 2
+        req0 = _make_disagg_gen_init_request(
+            0,
+            req0_blocks * tokens_per_block - overhead,
+            max_new_tokens=96,
+            draft_len=spec.max_draft_len,
+        )
+        # Fits in the remaining free pages once req0's unallocated headroom is dropped,
+        # but not while req0's completion bound reserves extra growth pages.
+        req1_blocks = draft_blocks - req0_blocks - 4
+        req1 = _make_disagg_gen_init_request(
+            1,
+            req1_blocks * tokens_per_block - overhead,
+            max_new_tokens=16,
+            draft_len=spec.max_draft_len,
+        )
+        cleanup.callback(lambda: [resources.free_resources(r) for r in (req1, req0)])
+
+        admitted = scheduler.schedule_request([req0], set()).fitting_disagg_gen_init_requests
+        assert [r.py_request_id for r in admitted] == [0]
+        free_with_req0 = draft.num_free_gpu_blocks()
+        assert scheduler.schedule_request([req1], set()).fitting_disagg_gen_init_requests == []
+        assert 1 not in draft.kv_cache_map
+
+        # Commit cancellation while req0's physical pages remain pinned awaiting retirement.
+        draft.release_cancelled_completion_bound(req0)
+        assert 0 in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == free_with_req0
+
+        out = scheduler.schedule_request([req1], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [1]
+
+
+def test_adp_empty_batch_padding_degrades_when_unpaired_draft_refuses() -> None:
+    """Empty-batch ADP padding must degrade to an empty batch when unpaired draft refuses."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup, max_draft_len=8
+        )
+        executor, _ = _adp_dummy_executor(
+            cleanup,
+            spec,
+            joint_reuse=False,
+            transactional=True,
+            managers={
+                ResourceManagerType.KV_CACHE_MANAGER: target,
+                ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+            },
+        )
+        executor.scheduler = scheduler
+
+        # Fill the draft pool above max_util_for_resume (leaving 1 free block so
+        # get_num_available_tokens still passes, while draft resume refuses!).
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        occ_blocks = draft_blocks - 1
+        occupant = _make_disagg_gen_init_request(
+            200, occ_blocks * draft.tokens_per_block - overhead, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(occupant))
+        admitted = executor.scheduler.schedule_request([occupant], set())
+        assert [r.py_request_id for r in admitted.fitting_disagg_gen_init_requests] == [200]
+        occ_batch = ScheduledRequests()
+        occ_batch.context_requests_last_chunk = [occupant]
+        executor.resource_manager.prepare_resources(occ_batch)
+        assert not draft.can_resume_fresh_cache()
+        assert target.can_resume_fresh_cache()
+
+        target_slots_before = target.index_mapper.num_free_slots()
+        draft_slots_before = draft.index_mapper.num_free_slots()
+        batch = ScheduledRequests()
+        executor._pad_empty_attention_dp_batch(batch)
+
+        assert batch.generation_requests == []
+        assert batch.context_requests == []
+        assert executor._pending_adp_dummy_request is None
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in target.kv_cache_map
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert target.index_mapper.num_free_slots() == target_slots_before
+        assert draft.index_mapper.num_free_slots() == draft_slots_before
+
+
+def test_gpu_only_unpaired_draft_admits_request_beside_retained_padding_dummy() -> None:
+    """Retained CUDA graph padding shrinks idle capacity instead of blocking executable requests."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+        )
+        assert not draft.has_cache_tier_below_gpu
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks_before = draft.num_free_gpu_blocks()
+        assert 8 <= draft_blocks_before < target.num_free_gpu_blocks()
+
+        dummies = target.add_dummy_requests(
+            [CUDA_GRAPH_DUMMY_REQUEST_ID],
+            is_gen=True,
+            max_num_draft_tokens=spec.max_draft_len,
+            draft_kv_cache_manager=draft,
+        )
+        assert dummies is not None and len(dummies) == 1
+        padding_dummy = dummies[0]
+        cleanup.callback(lambda: resources.free_resources(padding_dummy))
+        assert CUDA_GRAPH_DUMMY_REQUEST_ID in draft.kv_cache_map
+        idle_after_dummy = draft.num_free_gpu_blocks()
+        assert idle_after_dummy == draft_blocks_before - 1
+
+        # Size a request whose initial mirror + first decode step fit exactly in
+        # idle_after_dummy pages while required_end + lead would exceed it.
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        prompt_len = idle_after_dummy * tokens_per_block - overhead - (1 + spec.max_draft_len)
+        req = _make_disagg_gen_init_request(
+            300, prompt_len, max_new_tokens=2, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(req))
+
+        out = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [300]
+        assert 300 in draft.kv_cache_map
+        disagg_batch = ScheduledRequests()
+        disagg_batch.context_requests_last_chunk = [req]
+        resources.prepare_resources(disagg_batch)
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        gen_out = scheduler.schedule_request([req], set())
+        assert not gen_out.failed_requests
+        assert [r.py_request_id for r in gen_out.generation_requests] == [300]
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [req]
+        resources.prepare_resources(gen_batch)
+        req.add_new_token(1, 0)
+        resources.update_resources(gen_batch)
+
+        resources.free_resources(req)
+        resources.free_resources(padding_dummy)
+        assert 300 not in draft.kv_cache_map
+        assert CUDA_GRAPH_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks_before
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "boundary_first_decode",
+        "long_horizon",
+        "gpu_only_resume_watermark",
+        "host_backed_resume_watermark",
+    ],
+)
+def test_gpu_only_paired_draft_adp_dummy_defers_and_admits_gen_init(case: str) -> None:
+    """Paired pre-schedule ADP padding defers GEN-init once, then yields so it admits and decodes."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    is_watermark = case in ("gpu_only_resume_watermark", "host_backed_resume_watermark")
+    host_cache_size = (4 << 20) if case == "host_backed_resume_watermark" else 0
+    max_draft_len = 4 if is_watermark else 8
+    with ExitStack() as cleanup:
+        target, draft, _, _, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=host_cache_size,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+            max_draft_len=max_draft_len,
+            is_disagg=True,
+            joint_reuse=True,
+        )
+        executor, _ = _adp_dummy_executor(
+            cleanup,
+            spec,
+            joint_reuse=True,
+            transactional=True,
+            managers={
+                ResourceManagerType.KV_CACHE_MANAGER: target,
+                ResourceManagerType.DRAFT_KV_CACHE_MANAGER: draft,
+            },
+        )
+        resources = executor.resource_manager
+        scheduler = executor.scheduler
+        assert isinstance(scheduler, KVCacheV2Scheduler)
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        retained_dummy: LlmRequest | None = None
+        if case == "boundary_first_decode":
+            # Initial mirror fits beside the 1-page ADP dummy; first decode needs all draft_blocks.
+            prompt_len = (draft_blocks - 1) * tokens_per_block - overhead
+            max_new_tokens = 2
+        elif case == "long_horizon":
+            # Initial mirror and first decode fit beside the dummy; full reservation hits draft_blocks.
+            prompt_len = 1024
+            max_new_tokens = 1000
+        else:
+            # Park retained pages just below max_util_for_resume=0.95 so the 1-page ADP dummy
+            # pushes utilization past the resume watermark while completion reservation still fits.
+            gpu_stat = draft._get_storage_statistics(GPU_LEVEL)[0]
+            retained_blocks = int(0.95 * int(gpu_stat.total)) - int(gpu_stat.unavailable)
+            retained = target.add_dummy_requests(
+                [CUDA_GRAPH_DUMMY_REQUEST_ID],
+                token_nums=[retained_blocks * tokens_per_block - target._kv_alloc_extra_tokens],
+                is_gen=False,
+                draft_kv_cache_manager=draft,
+            )
+            assert retained is not None and len(retained) == 1
+            retained_dummy = retained[0]
+            cleanup.callback(lambda: resources.free_resources(retained_dummy))
+            assert draft.can_resume_fresh_cache()
+            draft_blocks = draft.num_free_gpu_blocks()
+            prompt_len = 32
+            max_new_tokens = 4
+        init_end = prompt_len + overhead
+        assert (init_end + tokens_per_block - 1) // tokens_per_block <= draft_blocks - 1
+
+        req1 = _make_disagg_gen_init_request(
+            305, prompt_len, max_new_tokens=max_new_tokens, draft_len=spec.max_draft_len
+        )
+        req2 = _make_disagg_gen_init_request(
+            306, 32 if is_watermark else 64, max_new_tokens=4, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(req1))
+        cleanup.callback(lambda: resources.free_resources(req2))
+        executor.active_requests = [req1, req2]
+        executor.expected_num_active_requests = 1
+
+        # Pass 1: paired pre-schedule padding allocates ATTENTION_DP_DUMMY_REQUEST_ID in both pools;
+        # req1 defers instead of raising CompletionCapacityError and installs _completion_waiter.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks - 1
+        if is_watermark:
+            assert not draft.can_resume_fresh_cache()
+        out1 = scheduler.schedule_request(executor.active_requests, set())
+        assert out1.fitting_disagg_gen_init_requests == []
+        assert scheduler.take_lost_kv_requests() == []
+        assert [r.py_request_id for r in out1.generation_requests] == [
+            ATTENTION_DP_DUMMY_REQUEST_ID
+        ]
+        assert draft._completion_waiter == 305
+        (adp_dummy,) = out1.generation_requests
+        executor._finalize_adp_dummy_allocation(True)
+        dummy_batch = ScheduledRequests()
+        dummy_batch.generation_requests = [adp_dummy]
+        resources.prepare_resources(dummy_batch)
+        # Retire the one-forward ADP dummy at forward update.
+        adp_dummy.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(adp_dummy)
+        executor.active_requests.remove(adp_dummy)
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks
+
+        # Pass 2: pre-schedule padding yields to the active draft waiter instead of recreating the
+        # dummy, so req1 admits immediately and clears its waiter.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        out2 = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in out2.fitting_disagg_gen_init_requests] == [305]
+        assert scheduler.take_lost_kv_requests() == []
+        if is_watermark:
+            # req1's pages now push utilization above max_util_for_resume without an ADP dummy,
+            # so req2 defers without installing a waiter.
+            assert draft._completion_waiter is None
+        empty_batch2 = ScheduledRequests()
+        executor._pad_empty_attention_dp_batch(empty_batch2)
+        if not is_watermark:
+            assert empty_batch2.batch_size == 0
+            assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        elif empty_batch2.batch_size:
+            (pad_dummy,) = empty_batch2.generation_requests
+            executor._finalize_adp_dummy_allocation(True)
+            pad_dummy.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(pad_dummy)
+            executor.active_requests.remove(pad_dummy)
+        disagg_batch = _context_batch(req1)
+        resources.prepare_resources(disagg_batch)
+        req1.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Pass 3: req1 schedules, grows on first decode, prepares, and updates KV resources.
+        executor._pad_attention_dp_dummy_request()
+        assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        gen_out = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in gen_out.generation_requests] == [305]
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [req1]
+        resources.prepare_resources(gen_batch)
+        req1.add_new_token(42, 0)
+        req1.py_decoding_iter += 1
+        resources.update_resources(gen_batch)
+        assert req1.get_num_tokens(0) == prompt_len + 1
+        if case == "boundary_first_decode":
+            assert draft.kv_cache_map[305].num_blocks == draft_blocks
+
+        # Pass 4: once req1 finishes, later arrival req2 admits and empty-batch padding still works.
+        req1.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(req1)
+        executor.active_requests.remove(req1)
+        if not is_watermark:
+            executor._pad_attention_dp_dummy_request()
+        out4 = scheduler.schedule_request(executor.active_requests, set())
+        assert [r.py_request_id for r in out4.fitting_disagg_gen_init_requests] == [306]
+        assert draft._completion_waiter is None
+        if is_watermark:
+            # Free req2 so utilization returns below 0.95, install a waiter naturally beside an
+            # ADP dummy, then replace the dummy with a non-ADP page above 0.95 and verify that
+            # retrying without an ADP dummy clears the stale waiter.
+            req2.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(req2)
+            executor.active_requests.remove(req2)
+            assert draft.can_resume_fresh_cache()
+            req3 = _make_disagg_gen_init_request(
+                307, 16, max_new_tokens=1, draft_len=spec.max_draft_len
+            )
+            cleanup.callback(lambda: resources.free_resources(req3))
+            executor.active_requests = [req3]
+            executor._pad_attention_dp_dummy_request()
+            assert ATTENTION_DP_DUMMY_REQUEST_ID in draft.kv_cache_map
+            out5 = scheduler.schedule_request(executor.active_requests, set())
+            assert out5.fitting_disagg_gen_init_requests == []
+            assert draft._completion_waiter == 307
+            (adp_dummy5,) = out5.generation_requests
+            executor._finalize_adp_dummy_allocation(True)
+            adp_dummy5.state = LlmRequestState.GENERATION_COMPLETE
+            resources.free_resources(adp_dummy5)
+            executor.active_requests.remove(adp_dummy5)
+            assert draft.can_resume_fresh_cache()
+
+            blocker = target.add_dummy_requests(
+                [CUDA_GRAPH_DUMMY_REQUEST_ID - 1],
+                token_nums=[1],
+                is_gen=False,
+                draft_kv_cache_manager=draft,
+            )
+            assert blocker is not None and len(blocker) == 1
+            blocker_req = blocker[0]
+            cleanup.callback(lambda: resources.free_resources(blocker_req))
+            assert not draft.can_resume_fresh_cache()
+
+            # Next pass yields pre-schedule padding; req3 still fails resume without an ADP dummy
+            # and clears its stale waiter instead of leaving it installed.
+            executor._pad_attention_dp_dummy_request()
+            assert ATTENTION_DP_DUMMY_REQUEST_ID not in draft.kv_cache_map
+            out6 = scheduler.schedule_request(executor.active_requests, set())
+            assert out6.fitting_disagg_gen_init_requests == []
+            assert draft._completion_waiter is None
+            return
+        empty_batch4 = ScheduledRequests()
+        executor._pad_empty_attention_dp_batch(empty_batch4)
+        assert [r.py_request_id for r in empty_batch4.generation_requests] == [
+            ATTENTION_DP_DUMMY_REQUEST_ID
+        ]
+        (post_dummy,) = empty_batch4.generation_requests
+        executor._finalize_adp_dummy_allocation(True)
+        resources.prepare_resources(empty_batch4)
+        post_dummy.state = LlmRequestState.GENERATION_COMPLETE
+        resources.free_resources(post_dummy)
+        executor.active_requests.remove(post_dummy)
+
+
+def test_gpu_only_unpaired_draft_lazy_padding_refusal_preserves_admitted_progress() -> None:
+    """Lazy CUDA graph padding cannot steal draft pages promised to an admitted request."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+        )
+        assert not draft.has_cache_tier_below_gpu
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        assert 16 <= draft_blocks < target.num_free_gpu_blocks()
+
+        # Keep enough free blocks after step 1 that draft resume and resize would
+        # both succeed without completion-bound protection, while the admitted
+        # request's decode horizon requires every remaining draft page.
+        reserve_blocks = max(5, draft_blocks // 8)
+        prompt_blocks = draft_blocks - reserve_blocks
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        prompt_len = prompt_blocks * tokens_per_block - overhead
+        decode_steps = reserve_blocks * tokens_per_block - spec.max_draft_len - 1
+        req = _make_disagg_gen_init_request(
+            301, prompt_len, max_new_tokens=decode_steps + 1, draft_len=spec.max_draft_len
+        )
+        cleanup.callback(lambda: resources.free_resources(req))
+
+        out = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [301]
+        disagg_batch = ScheduledRequests()
+        disagg_batch.context_requests_last_chunk = [req]
+        resources.prepare_resources(disagg_batch)
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Step 1 grows into the first reserved block while staying below max_util_for_resume.
+        step1 = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in step1.generation_requests] == [301]
+        step1_batch = ScheduledRequests()
+        step1_batch.generation_requests = [req]
+        resources.prepare_resources(step1_batch)
+        req.add_new_token(1, 0)
+        resources.update_resources(step1_batch)
+        assert draft.can_resume_fresh_cache()
+        assert draft.num_free_gpu_blocks() >= 2
+
+        target_slots_before = target.index_mapper.num_free_slots()
+        draft_slots_before = draft.index_mapper.num_free_slots()
+        target_free_before = target.num_free_gpu_blocks()
+        draft_free_before = draft.num_free_gpu_blocks()
+
+        # Lazy CUDA graph padding must be refused and rolled back in both pools.
+        assert (
+            target.add_dummy_requests(
+                [CUDA_GRAPH_DUMMY_REQUEST_ID],
+                is_gen=True,
+                max_num_draft_tokens=spec.max_draft_len,
+                draft_kv_cache_manager=draft,
+            )
+            is None
+        )
+        assert CUDA_GRAPH_DUMMY_REQUEST_ID not in target.kv_cache_map
+        assert CUDA_GRAPH_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert target.index_mapper.num_free_slots() == target_slots_before
+        assert draft.index_mapper.num_free_slots() == draft_slots_before
+        assert target.num_free_gpu_blocks() == target_free_before
+        assert draft.num_free_gpu_blocks() == draft_free_before
+
+        # The admitted request completes all remaining decode steps using every draft page.
+        for _ in range(decode_steps - 1):
+            step = scheduler.schedule_request([req], set())
+            assert not step.failed_requests
+            assert not step.paused_requests
+            assert [r.py_request_id for r in step.generation_requests] == [301]
+            gen_batch = ScheduledRequests()
+            gen_batch.generation_requests = [req]
+            resources.prepare_resources(gen_batch)
+            req.add_new_token(1, 0)
+            resources.update_resources(gen_batch)
+        assert draft.num_free_gpu_blocks() == 0
+
+        # Once the admitted request finishes, the padding dummy fits and cleans up.
+        resources.free_resources(req)
+        dummies = target.add_dummy_requests(
+            [CUDA_GRAPH_DUMMY_REQUEST_ID],
+            is_gen=True,
+            max_num_draft_tokens=spec.max_draft_len,
+            draft_kv_cache_manager=draft,
+        )
+        assert dummies is not None and len(dummies) == 1
+        resources.free_resources(dummies[0])
+        assert CUDA_GRAPH_DUMMY_REQUEST_ID not in draft.kv_cache_map
+        assert draft.num_free_gpu_blocks() == draft_blocks
+
+
+def test_gpu_only_unpaired_draft_completion_waiter_recovers_and_never_strands_smaller_requests() -> (
+    None
+):
+    """Draft waiter gates transient pressure, resumes on headroom, and never strands behind oversized prompts."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+        )
+        assert not draft.has_cache_tier_below_gpu
+        tokens_per_block = draft.tokens_per_block
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        draft_blocks = draft.num_free_gpu_blocks()
+
+        # Retain one CUDA graph padding dummy so usable idle capacity is draft_blocks - 1.
+        dummies = target.add_dummy_requests(
+            [CUDA_GRAPH_DUMMY_REQUEST_ID],
+            is_gen=True,
+            max_num_draft_tokens=spec.max_draft_len,
+            draft_kv_cache_manager=draft,
+        )
+        assert dummies is not None and len(dummies) == 1
+        padding_dummy = dummies[0]
+        cleanup.callback(lambda: resources.free_resources(padding_dummy))
+        idle_after_dummy = draft.num_free_gpu_blocks()
+        assert idle_after_dummy == draft_blocks - 1
+
+        # Part 1: Transient pressure holds small_behind behind satisfiable_waiter, then both recover.
+        resident = _make_disagg_gen_init_request(
+            400, (idle_after_dummy // 2) * tokens_per_block - overhead, max_new_tokens=64
+        )
+        satisfiable_waiter = _make_disagg_gen_init_request(
+            401, ((idle_after_dummy * 3) // 4) * tokens_per_block - overhead, max_new_tokens=16
+        )
+        small_behind = _make_disagg_gen_init_request(402, 2 * tokens_per_block - overhead)
+        cleanup.callback(
+            lambda: [
+                resources.free_resources(r) for r in (resident, satisfiable_waiter, small_behind)
+            ]
+        )
+        out = scheduler.schedule_request([resident], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [400]
+        resident.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Under transient pressure, satisfiable_waiter defers and gates small_behind.
+        out = scheduler.schedule_request(
+            [resident, satisfiable_waiter, small_behind], {resident.py_request_id}
+        )
+        assert out.fitting_disagg_gen_init_requests == []
+        assert 401 not in target.kv_cache_map and 401 not in draft.kv_cache_map
+        assert 402 not in target.kv_cache_map and 402 not in draft.kv_cache_map
+
+        # Once resident frees its pages, satisfiable_waiter is admitted and clears the gate.
+        resources.free_resources(resident)
+        out = scheduler.schedule_request([satisfiable_waiter, small_behind], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [401, 402]
+        resources.free_resources(satisfiable_waiter)
+        resources.free_resources(small_behind)
+
+        # Part 1b: A departed waiter releases the gate on the next pass (begin_completion_admission).
+        departing_waiter = _make_disagg_gen_init_request(
+            409, ((idle_after_dummy * 3) // 4) * tokens_per_block - overhead, max_new_tokens=16
+        )
+        behind_departed = _make_disagg_gen_init_request(410, 2 * tokens_per_block - overhead)
+        resident_dep = _make_disagg_gen_init_request(
+            411, (idle_after_dummy // 2) * tokens_per_block - overhead, max_new_tokens=64
+        )
+        cleanup.callback(
+            lambda: [
+                resources.free_resources(r)
+                for r in (resident_dep, departing_waiter, behind_departed)
+            ]
+        )
+        out = scheduler.schedule_request([resident_dep], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [411]
+        resident_dep.state = LlmRequestState.GENERATION_IN_PROGRESS
+        out = scheduler.schedule_request(
+            [resident_dep, departing_waiter, behind_departed], {resident_dep.py_request_id}
+        )
+        assert out.fitting_disagg_gen_init_requests == []
+        # Drop departing_waiter from active_requests; behind_departed must now be admitted.
+        out = scheduler.schedule_request(
+            [resident_dep, behind_departed], {resident_dep.py_request_id}
+        )
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [410]
+        resources.free_resources(behind_departed)
+        resources.free_resources(resident_dep)
+
+        # Part 2: An oversized prompt needing idle_after_dummy + 1 pages is rejected alone
+        # before target allocation and never strands smaller requests.
+        resident2 = _make_disagg_gen_init_request(
+            403, (idle_after_dummy // 3) * tokens_per_block - overhead, max_new_tokens=32
+        )
+        oversized = _make_disagg_gen_init_request(
+            404, idle_after_dummy * tokens_per_block - overhead + 1, max_new_tokens=2
+        )
+        small_exec = _make_disagg_gen_init_request(405, 2 * tokens_per_block - overhead)
+        cleanup.callback(
+            lambda: [resources.free_resources(r) for r in (resident2, oversized, small_exec)]
+        )
+        out = scheduler.schedule_request([resident2], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [403]
+        resident2.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Even while resident2 holds pages, oversized is rejected and small_exec is admitted.
+        out = scheduler.schedule_request(
+            [resident2, oversized, small_exec], {resident2.py_request_id}
+        )
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [405]
+        rejected_ids = [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()]
+        assert rejected_ids == [404]
+        assert 404 not in target.kv_cache_map and 404 not in draft.kv_cache_map
+        resources.free_resources(small_exec)
+        resources.free_resources(resident2)
+
+        # After resident2 releases pages, oversized is still rejected and small_exec2 proceeds.
+        small_exec2 = _make_disagg_gen_init_request(406, 2 * tokens_per_block - overhead)
+        cleanup.callback(lambda: resources.free_resources(small_exec2))
+        out = scheduler.schedule_request([oversized, small_exec2], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [406]
+        rejected_ids = [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()]
+        assert rejected_ids == [404]
+        assert 404 not in target.kv_cache_map and 404 not in draft.kv_cache_map
+        resources.free_resources(small_exec2)
+
+        # Part 3: A prompt whose initial mirror fits idle_after_dummy pages exactly
+        # but whose first decode spills to idle_after_dummy + 1 pages is rejected
+        # alone and never strands a following executable request.
+        first_decode_overflow = _make_disagg_gen_init_request(
+            407, idle_after_dummy * tokens_per_block - overhead, max_new_tokens=2
+        )
+        small_exec3 = _make_disagg_gen_init_request(408, 2 * tokens_per_block - overhead)
+        cleanup.callback(
+            lambda: [resources.free_resources(r) for r in (first_decode_overflow, small_exec3)]
+        )
+        out = scheduler.schedule_request([first_decode_overflow, small_exec3], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [408]
+        rejected_ids = [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()]
+        assert rejected_ids == [407]
+        assert 407 not in target.kv_cache_map and 407 not in draft.kv_cache_map
+
+
+def test_unpaired_draft_impossible_context_and_decode_reject_without_preempting() -> None:
+    """An unpaired draft context chunk or decode step exceeding idle capacity rejects alone."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+            is_disagg=False,
+            enable_recompute_pause=True,
+        )
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        assert draft_blocks < target.num_free_gpu_blocks()
+
+        # Keep one small running generation request that must not be preempted.
+        running = LlmRequest(
+            request_id=500,
+            max_new_tokens=16,
+            input_tokens=[1] * 64,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        # Context prompt fits target easily, but exceeds the entire idle draft pool.
+        impossible_ctx = LlmRequest(
+            request_id=501,
+            max_new_tokens=16,
+            input_tokens=[1] * (draft_blocks * tokens_per_block + 16),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        cleanup.callback(lambda: [resources.free_resources(r) for r in (running, impossible_ctx)])
+
+        out = scheduler.schedule_request([running], set())
+        assert [r.py_request_id for r in out.context_requests] == [500]
+        resources.prepare_resources(_context_batch(running))
+        running.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        out = scheduler.schedule_request([running, impossible_ctx], set())
+        assert [r.py_request_id for r in out.generation_requests] == [500]
+        assert out.context_requests == []
+        assert out.paused_requests == []
+        rejected = [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()]
+        assert rejected == [501]
+        assert 501 not in target.kv_cache_map and 501 not in draft.kv_cache_map
+        resources.free_resources(running)
+
+        # Decode step exceeding idle draft pool rejects the request alone without stalling.
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        max_fit_req = LlmRequest(
+            request_id=502,
+            max_new_tokens=16,
+            input_tokens=[1] * (draft_blocks * tokens_per_block - overhead),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        cleanup.callback(lambda: resources.free_resources(max_fit_req))
+        out = scheduler.schedule_request([max_fit_req], set())
+        assert [r.py_request_id for r in out.context_requests] == [502]
+        resources.prepare_resources(_context_batch(max_fit_req))
+        max_fit_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        out = scheduler.schedule_request([max_fit_req], set())
+        assert out.generation_requests == []
+        assert out.paused_requests == []
+        rejected = [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()]
+        assert rejected == [502]
+
+
+def test_unpaired_draft_overlap_decode_defers_until_rewind_then_succeeds() -> None:
+    """Overlap decode with unreconciled draft slots must defer until rewind, then succeed."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+            is_disagg=False,
+            enable_recompute_pause=True,
+            disable_overlap_scheduler=False,
+        )
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        idle_tokens = draft_blocks * tokens_per_block
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        # Context + first decode fits idle_tokens - 4; step N holds 4 unreconciled draft slots.
+        req = LlmRequest(
+            request_id=520,
+            max_new_tokens=16,
+            input_tokens=[1] * (idle_tokens - overhead - 6),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        cleanup.callback(lambda: resources.free_resources(req))
+
+        out = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in out.context_requests] == [520]
+        resources.prepare_resources(_context_batch(req))
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+        # Step N succeeds, leaving 4 draft slots in draft._inflight_draft_lens[520].
+        out = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in out.generation_requests] == [520]
+        assert draft._inflight_draft_lens.get(520)
+        step_n_cap = draft.kv_cache_map[520].capacity
+        assert step_n_cap <= idle_tokens
+        assert draft._required_gen_capacity(req, step_n_cap) > idle_tokens
+
+        # Overlap schedules step N+1 before step N's update_resources runs:
+        # pass inflight_request_ids=set() so the scheduler actually enters
+        # _try_allocate_generation while step N's draft slots await rewind.
+        out = scheduler.schedule_request([req], set())
+        assert out.generation_requests == []
+        assert out.paused_requests == []
+        assert scheduler.take_lost_kv_requests() == []
+
+        # Reconcile step N with 0 accepted drafts so the 4 unused slots rewind.
+        req.py_num_accepted_draft_tokens = 0
+        req.py_rewind_len = spec.max_draft_len
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [req]
+        resources.update_resources(gen_batch)
+        assert not draft._inflight_draft_lens.get(520)
+        assert draft._required_gen_capacity(req, draft.kv_cache_map[520].capacity) <= idle_tokens
+
+        # Next pass must now succeed.
+        out = scheduler.schedule_request([req], set())
+        assert [r.py_request_id for r in out.generation_requests] == [520]
+        assert scheduler.take_lost_kv_requests() == []
+
+
+def test_gpu_only_draft_validate_completion_capacity_allows_exact_fit_context_only_request() -> (
+    None
+):
+    """Context-only arrival validation must not charge a decode step when max_new_tokens == 1."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import CompletionCapacityError
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    with ExitStack() as cleanup:
+        target, draft, _resources, _scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+            disable_overlap_scheduler=False,
+        )
+        executor = SimpleNamespace(
+            model_engine=SimpleNamespace(model=SimpleNamespace()),
+            _is_kv_manager_v2=True,
+            kv_cache_manager=target,
+            draft_kv_cache_manager=draft,
+            kv_cache_transceiver=None,
+            max_beam_width=1,
+            sampler=Mock(),
+            _configure_csa2_remote_tail=Mock(),
+            _validate_token_id_range=Mock(),
+            _validate_request_budget=Mock(),
+            _validate_embedding_bias=Mock(),
+            _num_embeddings=1234,
+        )
+        idle_tokens = draft.num_free_gpu_blocks() * draft.tokens_per_block
+        req = LlmRequest(
+            request_id=530,
+            max_new_tokens=1,
+            input_tokens=[1] * (idle_tokens - draft._kv_alloc_extra_tokens),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        )
+        # Context-only with max_new_tokens=1 fits exact idle slots through PyExecutor._validate_request.
+        PyExecutor._validate_request(executor, req)
+
+        oversized = LlmRequest(
+            request_id=531,
+            max_new_tokens=1,
+            input_tokens=[1] * (idle_tokens - draft._kv_alloc_extra_tokens + 1),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        )
+        with pytest.raises(CompletionCapacityError):
+            PyExecutor._validate_request(executor, oversized)
+
+
+def test_host_backed_unpaired_draft_disagg_rejects_impossible_mirror_and_defers_transient() -> None:
+    """Host-backed disaggregated draft pool rejects impossible mirrors while deferring transient ones."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=4 << 20,
+            num_layers=2,
+            max_seq_len=4096,
+            max_batch_size=8,
+        )
+        assert draft.has_cache_tier_below_gpu
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+
+        # Impossible full-attention mirror exceeds entire idle GPU draft pool -> rejected.
+        impossible = _make_disagg_gen_init_request(
+            540, (draft_blocks + 2) * tokens_per_block - overhead, max_new_tokens=4
+        )
+        small = _make_disagg_gen_init_request(541, 2 * tokens_per_block - overhead)
+        cleanup.callback(lambda: [resources.free_resources(r) for r in (impossible, small)])
+        out = scheduler.schedule_request([impossible, small], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [541]
+        assert [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()] == [540]
+        assert 540 not in target.kv_cache_map and 540 not in draft.kv_cache_map
+        resources.free_resources(small)
+
+        # Transient pressure still defers without rejecting.
+        resident = _make_disagg_gen_init_request(
+            542, (draft_blocks - 4) * tokens_per_block - overhead, max_new_tokens=8
+        )
+        transient = _make_disagg_gen_init_request(
+            543, 8 * tokens_per_block - overhead, max_new_tokens=8
+        )
+        cleanup.callback(lambda: [resources.free_resources(r) for r in (resident, transient)])
+        out = scheduler.schedule_request([resident], set())
+        assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [542]
+        resident.state = LlmRequestState.GENERATION_IN_PROGRESS
+        out = scheduler.schedule_request([resident, transient], {542})
+        assert out.fitting_disagg_gen_init_requests == []
+        assert scheduler.take_lost_kv_requests() == []
+
+
+def test_unpaired_draft_mixed_pool_chunked_context_rejects_before_first_chunk() -> None:
+    """Mixed full+SWA chunked context rejects an oversized prompt on Pass 1 without prefill."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
+
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=3 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=3,
+            max_seq_len=4096,
+            max_batch_size=8,
+            max_attention_window=[4096, 4096, 128],
+            is_disagg=False,
+            enable_recompute_pause=True,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        tokens_per_block = draft.tokens_per_block
+        full_limit_blocks = draft.num_free_gpu_blocks()
+
+        impossible_mixed = LlmRequest(
+            request_id=551,
+            max_new_tokens=16,
+            input_tokens=[1] * ((full_limit_blocks + 2) * tokens_per_block),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        cleanup.callback(lambda: resources.free_resources(impossible_mixed))
+        # Full-attention layer group bounds the prompt regardless of history, so an oversized
+        # prompt must be rejected on Pass 1 before any chunk prefill or preemption.
+        out = scheduler.schedule_request([impossible_mixed], set())
+        assert out.context_requests == []
+        assert out.paused_requests == []
+        assert [r.py_request_id for r, _ in scheduler.take_lost_kv_requests()] == [551]
+        assert 551 not in draft.kv_cache_map
+
+
+@pytest.mark.parametrize("spec_kind", ["dflash", "pard"])
+def test_unpaired_draft_swa_chunked_prefill_and_first_decode_with_default_opt_ins(
+    spec_kind: str,
+) -> None:
+    """Default draft_pool_fixes=False SWA draft pool completes last-page chunked prefill and first decode."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.init()
+    from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy, PARDDecodingConfig
+
+    spec_config = (
+        DFlashDecodingConfig(max_draft_len=4, speculative_model="draft")
+        if spec_kind == "dflash"
+        else PARDDecodingConfig(max_draft_len=4, speculative_model="draft")
+    )
+    with ExitStack() as cleanup:
+        target, draft, resources, scheduler, spec = _make_unpaired_draft_pools(
+            cleanup,
+            draft_gpu_bytes=2 << 20,
+            target_gpu_bytes=16 << 20,
+            host_cache_size=0,
+            num_layers=1,
+            max_seq_len=8192,
+            max_batch_size=8,
+            max_attention_window=[128],
+            is_disagg=False,
+            enable_recompute_pause=True,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+            spec_config=spec_config,
+        )
+        # Even with draft_pool_fixes=False (default), admission uses _resize_draft_context so
+        # stale window pages are released before growing the next chunk, and the executor context
+        # update advances target-view draft history across context->generation transition.
+        assert not draft._draft_pool_fixes
+        assert not draft._mirror_uses_draft_view
+        assert draft._is_dflash_draft == (spec_kind == "dflash")
+
+        executor = object.__new__(PyExecutor)
+        executor._is_kv_manager_v2 = True
+        executor.kv_cache_manager = target
+        executor.draft_kv_cache_manager = draft
+        executor.enable_joint_kv_cache_reuse = False
+        executor.disable_overlap_scheduler = True
+        executor.resource_manager = resources
+        executor.active_requests = []
+        executor._release_multimodal_resources = lambda _req: None
+        executor._terminate_attention_dp_dummy_requests = lambda: None
+
+        tokens_per_block = draft.tokens_per_block
+        draft_blocks = draft.num_free_gpu_blocks()
+        overhead = spec.max_draft_len + draft._kv_alloc_extra_tokens
+        # Size prompt to fill the entire idle SWA draft pool on chunk 2 (last-page boundary), so
+        # first decode would exceed idle capacity if history stayed at chunk 1's end.
+        chunk1_cap = draft.max_idle_gpu_pool_tokens(0)
+        assert chunk1_cap is not None
+        chunk1 = ((chunk1_cap - draft._kv_alloc_extra_tokens) // 32) * 32
+        chunk2_cap = draft.max_idle_gpu_pool_tokens(chunk1)
+        assert chunk2_cap is not None
+        prompt_len = chunk2_cap - overhead
+        assert prompt_len > draft_blocks * tokens_per_block
+        assert not draft.can_fit_idle_gpu_pool(
+            prompt_len + overhead + 1 + spec.max_draft_len, chunk1
+        )
+        assert draft.can_fit_idle_gpu_pool(
+            prompt_len + overhead + 1 + spec.max_draft_len, prompt_len
+        )
+
+        swa_req = LlmRequest(
+            request_id=552,
+            max_new_tokens=8,
+            input_tokens=[1] * prompt_len,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=[1] * spec.max_draft_len,
+        )
+        cleanup.callback(lambda: resources.free_resources(swa_req))
+
+        steps = 0
+        while swa_req.context_remaining_length > 0:
+            steps += 1
+            assert steps <= 8, "SWA chunked prefill failed to make progress"
+            out = scheduler.schedule_request([swa_req], set())
+            assert scheduler.take_lost_kv_requests() == []
+            assert [r.py_request_id for r in out.context_requests] == [552]
+            batch = _context_batch(swa_req)
+            resources.prepare_resources(batch)
+            resources.update_resources(batch)
+            PyExecutor._update_request_states_tp(executor, batch)
+            PyExecutor._update_v2_context_resources(executor, batch)
+        assert steps >= 2
+        assert swa_req.state == LlmRequestState.GENERATION_IN_PROGRESS
+        assert draft.kv_cache_map[552].history_length == prompt_len
+
+        # Transition to first decode at the last-page boundary and verify real decode progress.
+        gen_out = scheduler.schedule_request([swa_req], set())
+        assert scheduler.take_lost_kv_requests() == []
+        assert [r.py_request_id for r in gen_out.generation_requests] == [552]
+        gen_batch = ScheduledRequests()
+        gen_batch.generation_requests = [swa_req]
+        resources.prepare_resources(gen_batch)
+        swa_req.add_new_token(42, 0)
+        swa_req.py_decoding_iter += 1
+        resources.update_resources(gen_batch)
+        assert swa_req.get_num_tokens(0) == prompt_len + 1
+        assert draft.kv_cache_map[552].history_length >= prompt_len

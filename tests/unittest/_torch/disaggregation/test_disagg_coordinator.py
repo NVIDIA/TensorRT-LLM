@@ -198,7 +198,8 @@ def test_coordinator_passes_failure_without_writing_request_state(
 def test_committed_cancellation_releases_the_completion_bound(
     outcome: ReceiveCancellation, released: bool
 ) -> None:
-    harness = CoordinatorHarness()
+    draft_manager = Mock(spec=["release_cancelled_completion_bound"])
+    harness = CoordinatorHarness(draft_kv_cache_manager=draft_manager)
     request = TransferRequest(
         1,
         is_context_only_request=False,
@@ -212,5 +213,7 @@ def test_committed_cancellation_releases_the_completion_bound(
 
     if released:
         harness.kv_cache_manager.release_cancelled_completion_bound.assert_called_once_with(request)
+        draft_manager.release_cancelled_completion_bound.assert_called_once_with(request)
     else:
         harness.kv_cache_manager.release_cancelled_completion_bound.assert_not_called()
+        draft_manager.release_cancelled_completion_bound.assert_not_called()

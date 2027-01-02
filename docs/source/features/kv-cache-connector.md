@@ -463,6 +463,14 @@ declares it. The reservation covers
 full-attention models only, without beam search or pipeline
 parallelism. Recurrent layers and attention windows smaller than the maximum sequence
 length, including mixed-precision tail windows, disable this policy.
+Separate one-model V2 draft KV pools on GPU-only disaggregated generation workers reserve
+per-layer-group draft completion headroom automatically for generation-init admissions
+(including windowed and mixed draft layouts) so admitted requests can grow on decode.
+Disaggregated V2 draft pools reject requests whose required mirror exceeds idle GPU draft capacity
+(excluding the one-forward attention-DP padding dummy, and yielding pre-schedule attention-DP
+padding on PP=1 while a draft completion waiter retries admission). On optional conditional-routing
+setups that run local prefill on a disaggregated generation worker, context chunk growth on the
+separate draft pool does not deduct pages reserved for concurrent generation-init requests.
 
 A disaggregated generation server without a connector opts in through the configuration. Without a
 connector the host tier is provisioned automatically, so set `host_cache_size: 0` and configure no

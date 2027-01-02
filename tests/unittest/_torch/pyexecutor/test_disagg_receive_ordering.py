@@ -68,6 +68,8 @@ def _manager() -> Mock:
     manager._pending_preemption = {}
     # Completion reservation is explicitly disabled for receive-ordering tests.
     manager._reserves_disagg_completion = False
+    manager._reserves_draft_disagg_completion = False
+    manager._draft_disagg_completion_limits = {}
     manager.completion_admission_blocked = MethodType(
         KVCacheManagerV2.completion_admission_blocked, manager
     )

@@ -972,6 +972,9 @@ reserve prompt completion; full and generation-only requests also reserve decode
 growth. Later admissions wait behind a request deferred for capacity. See
 [Completion headroom on disaggregated servers](kv-cache-connector.md#completion-headroom-on-disaggregated-servers)
 for connector declarations and eligibility diagnostics.
+Separate one-model V2 draft KV pools on GPU-only disaggregated generation workers also reserve
+per-layer-group draft completion headroom automatically for generation-init admissions (across
+full-attention, sliding-window, and mixed layouts) so admitted requests can grow on decode.
 
 ### Deprecated Properties
 

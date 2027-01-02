@@ -3786,9 +3786,8 @@ class KvCacheCreator:
 
         Every consumer of draft KV bytes must go through here. If the budget split
         and the allocation read different dtypes, the split charges fp8 bytes for a
-        bf16 pool and the draft manager gets HALF the target's tokens. The capacity
-        scheduler admits on the target pool alone, so past ~50% target utilization it
-        raises "Draft KV cache context resize failed", fatal to every rank.
+        bf16 pool and the draft manager gets HALF the target's tokens, so the draft
+        pool, not the target, caps how many requests the scheduler admits.
         """
         effective_draft_config = self._get_effective_draft_config()
         # Narrower than is_external_drafter(), matching
@@ -4003,9 +4002,10 @@ class KvCacheCreator:
         per-token funding therefore does not bound the mirrors, and the pool is
         funded as a fixed cost for the mirrors that can be resident at once
         (``_standalone_draft_pool_cost``). The opt-in matters because only with
-        it does a mirror release its stale window pages before a context chunk
-        is allocated (``_resize_draft_context``), which the windowed funding
-        relies on.
+        it do the standalone draft-pool funding (``ceil(heads / tp)``) and
+        prepare/generation-dummy window-release resizes apply (context admission
+        in ``try_allocate_draft_context`` always uses ``_resize_draft_context``
+        when a committed-history hint is present).
         """
         spec_dec_mode = self._speculative_config.spec_dec_mode
         if not (spec_dec_mode.is_dflash() or spec_dec_mode.is_dspark()):

@@ -1656,9 +1656,10 @@ class DisaggTransferCoordinator:
             return outcome
         # The committed outcome is the same on every rank this pass, so the
         # GUARANTEED_NO_EVICT ledger can drop the bound here in step.
-        release_bound = getattr(self._kv_cache_manager, "release_cancelled_completion_bound", None)
-        if release_bound is not None:
-            release_bound(request)
+        for manager in (self._kv_cache_manager, self._draft_kv_cache_manager):
+            release_bound = getattr(manager, "release_cancelled_completion_bound", None)
+            if release_bound is not None:
+                release_bound(request)
         if not self.request_cancellation(request):
             self._retiring_gen_receives[request.py_request_id] = request
         return outcome
