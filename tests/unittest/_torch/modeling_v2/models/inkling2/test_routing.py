@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Inkling 2 route: the gated deployment is admitted, and each other one is
 refused with the condition it lacks."""
@@ -391,12 +391,18 @@ def test_refuses_deterministic_moe_finalize_env(
     args = TorchLlmArgs(model="/tmp/dummy_model", modeling_v2=mode, **_GATED)
 
     monkeypatch.setenv(env_var, "0")
-    target = _router_index.modeling_v2_resolve(_model_config(pretrained), args)
+    config = _model_config(pretrained)
+    assert not config.moe_disable_finalize_fusion
+    target = _router_index.modeling_v2_resolve(config, args)
     assert target is not None and target.__name__ == _TARGET
 
     monkeypatch.setenv(env_var, "1")
+    override = TorchLlmArgs(
+        model="/tmp/dummy_model", modeling_v2=mode, env_overrides={env_var: "0"}, **_GATED
+    )
+    assert _router_index.modeling_v2_resolve(config, override) is target
     with pytest.raises(ValueError, match="no deterministic MoE finalize") as refused:
-        _router_index.modeling_v2_resolve(_model_config(pretrained), args)
+        _router_index.modeling_v2_resolve(config, args)
     if mode == "auto":
         assert isinstance(refused.value, NoTarget)
         assert "has no built-in fallback" in str(refused.value)
