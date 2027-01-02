@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU deployment-check and runtime-hooks tests for all six Mistral Large 4 ModelCores."""
 
@@ -24,7 +24,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     fused_spec_offsets_op,
 )
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
-from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1342,8 +1341,7 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
 def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     monkeypatch, core_key: str, inner_name: str, layout: str, world: int
 ) -> None:
-    """Each SM107 ModelCore shell wires an active copy plan on CUDA graphs, an empty plan in
-    eager mode, and passes `check_one_copy_path` against its runtime hooks."""
+    """SM107 shells merge copies only for graph replay and use NUMA-local buffers in both modes."""
     from dataclasses import replace as dc_replace
 
     from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
@@ -1366,12 +1364,9 @@ def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     mc = dc_replace(_model_cfg(m), use_cuda_graph=True)
     mc.pretrained_config.softmax_tanh_gating = 30.0
     shell = shell_cls(mc)
-    plan = copy_plan_of(shell)
-    hooks = runtime_hooks_of(shell)
-    assert plan
-    check_one_copy_path(shell, plan, hooks)
+    assert copy_plan_of(shell).merge
+    assert runtime_hooks_of(shell).numa_local_pinned_buffers
 
     eager_shell = shell_cls(dc_replace(mc, use_cuda_graph=False))
-    eager_plan = copy_plan_of(eager_shell)
-    assert eager_plan == CopyPlan()
-    check_one_copy_path(eager_shell, eager_plan, runtime_hooks_of(eager_shell))
+    assert copy_plan_of(eager_shell) == CopyPlan()
+    assert runtime_hooks_of(eager_shell).numa_local_pinned_buffers
