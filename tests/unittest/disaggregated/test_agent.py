@@ -21,6 +21,7 @@ from tensorrt_llm._torch.disaggregation.base.agent import (
     RegMemoryDescs,
     TransferOp,
     TransferRequest,
+    TransferRequestCreationError,
     TransferStatus,
 )
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
@@ -517,6 +518,22 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             )
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
             self.assertTrue(any("LIBFABRIC" in msg for msg in warnings))
+
+    @pytest.mark.cpu_only
+    def test_submit_transfer_requests_creation_error_translation(self):
+        agent = self._agent_with_mock_cpp()
+        for err, certified in (
+            (RuntimeError("createXferReq failed"), True),
+            (None, True),
+            (RuntimeError("unrelated failure"), False),
+        ):
+            agent._cpp_agent.submit_transfer_requests.side_effect = err
+            agent._cpp_agent.submit_transfer_requests.return_value = None
+            with self.assertRaises(
+                TransferRequestCreationError if certified else RuntimeError
+            ) as exc:
+                agent.submit_transfer_requests(Mock())
+            self.assertIs(isinstance(exc.exception, TransferRequestCreationError), certified)
 
 
 if __name__ == "__main__":

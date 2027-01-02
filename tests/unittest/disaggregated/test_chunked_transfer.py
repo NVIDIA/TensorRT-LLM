@@ -205,13 +205,14 @@ def _make_projection_sender() -> Sender:
     registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
     registrar.self_extractor = extractor
     registrar.get_peer_rank_info.return_value = peer_ri
+    registrar.get_registered_pools.return_value = SimpleNamespace(
+        info=peer_ri,
+        extractor=extractor,
+        pairs=(((0, 0), (0, 0)), ((1, 0), (1, 0))),
+        has_host_pools=False,
+    )
     registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0])
     registrar.should_send_kv.return_value = True
-    registrar.get_pool_mapping.return_value = {
-        (0, 0): (0, 0),
-        (1, 0): (1, 0),
-    }
-    registrar.peer_extractor.return_value = extractor
     registrar.get_kv_map.return_value = mapper
 
     sender = Sender.__new__(Sender)
