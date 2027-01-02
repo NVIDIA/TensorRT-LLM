@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "direct_grpc/disaggWire.h"
 #include "engine/v1/capabilities.pb.h"
 #include "engine/v1/common.pb.h"
 #include "engine/v1/request.pb.h"
@@ -149,10 +150,16 @@ struct BatchValidationResult
 class ProtocolValidator
 {
 public:
-    explicit ProtocolValidator(::trtllm::engine::v1::Capabilities capabilities = {});
+    explicit ProtocolValidator(::trtllm::engine::v1::Capabilities capabilities = {}, HmacKeyMap hmacKeys = {});
 
     //! Replace the capabilities snapshot atomically under caller synchronization.
     void setCapabilities(::trtllm::engine::v1::Capabilities capabilities);
+
+    //! Replace HMAC verification keys used for SignedHandoff and RendezvousTicket validation.
+    void setHmacKeys(HmacKeyMap hmacKeys);
+
+    //! Return configured HMAC verification keys.
+    [[nodiscard]] HmacKeyMap const& hmacKeys() const noexcept;
 
     //! Return the full (unfiltered) capabilities snapshot.
     [[nodiscard]] ::trtllm::engine::v1::Capabilities const& capabilities() const noexcept;
@@ -165,8 +172,11 @@ public:
         uint32_t index, uint32_t effectiveMinor, uint64_t maxRequestBytes = 0U, size_t serializedBytes = 0U) const;
 
     //! Validate a whole SubmitBatch, recording per-row rejections and intra-batch duplicate handles.
-    [[nodiscard]] BatchValidationResult validateSubmitBatch(
-        ::trtllm::engine::v1::SubmitBatch const& batch, BatchAdmissionContext const& ctx) const;
+    //! When prevalidated is non-null, precomputed per-row validateRequest() results are reused instead of
+    //! re-running validateRequest() under the caller's session lock.
+    [[nodiscard]] BatchValidationResult validateSubmitBatch(::trtllm::engine::v1::SubmitBatch const& batch,
+        BatchAdmissionContext const& ctx,
+        std::vector<std::optional<ValidationError>> const* prevalidated = nullptr) const;
 
     //! Populate a proto SubmitAck from a BatchValidationResult.
     static void populateSubmitAck(uint64_t batchSeq, BatchValidationResult const& result, uint32_t effectiveMinor,
@@ -174,6 +184,7 @@ public:
 
 private:
     ::trtllm::engine::v1::Capabilities mCaps;
+    HmacKeyMap mHmacKeys{};
 };
 
 } // namespace tensorrt_llm::executor::direct_grpc

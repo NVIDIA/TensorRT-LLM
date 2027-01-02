@@ -17,11 +17,15 @@
 
 #pragma once
 
+#include "direct_grpc/blobStream.h"
+#include "direct_grpc/controlDispatch.h"
+#include "direct_grpc/disaggWire.h"
 #include "direct_grpc/frameCoalescer.h"
 #include "direct_grpc/protocolValidator.h"
 #include "direct_grpc/ringBridge.h"
 #include "engine/v1/control.pb.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -33,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -77,6 +82,9 @@ struct SessionEvent
     uint64_t sessionId = 0U;
     std::string frontendLabel{};
     std::string closeReason{};
+    bool wantIterationStats = false;
+    uint64_t consumedFrameSeq = 0U;
+    std::vector<uint64_t> undeliveredDoneHandles{};
 };
 
 //! Default ring and session backpressure parameters for DirectServerConfig (single source of truth).
@@ -111,6 +119,9 @@ struct DirectServerConfig
     uint32_t maxConcurrentControlRpcs = 64U;
     uint32_t controlRpcTimeoutMs = 5000U;
     uint64_t sessionBlobQuotaBytes = uint64_t{64U} << 20U;
+    uint64_t hostBlobQuotaBytes = uint64_t{512U} << 20U;
+    uint32_t blobTtlMs = 300000U;
+    uint32_t blobFetchChunkBytes = uint32_t{256U} << 10U;
     uint64_t maxReceiveMessageBytes = uint64_t{64U} << 20U;
     uint64_t maxSendMessageBytes = uint64_t{64U} << 20U;
     std::string hostBuild{};
@@ -139,6 +150,8 @@ public:
 
     //! Health & lifecycle state management (atomically reflected in grpc.health.v1 and ControlService.Health).
     [[nodiscard]] ServerHealthState healthState() const noexcept;
+    [[nodiscard]] bool isDraining() const noexcept;
+    [[nodiscard]] std::tuple<bool, bool, std::string> transceiverHealth() const;
     void setHealthState(ServerHealthState state, std::string detail = {});
     void enterDraining(std::string message = "host draining");
     void enterDead(std::string message = "engine dead");
@@ -149,11 +162,31 @@ public:
     //! Update zero-GIL snapshots published by ControlService and SessionAccepted.
     void updateCapabilities(::trtllm::engine::v1::Capabilities capabilities);
     void updateCapabilitiesBytes(std::string_view serializedCapabilities);
+    void updateDisaggHmacKeys(HmacKeyMap hmacKeys);
+    void updateDisaggHmacKeysAndCapabilitiesBytes(HmacKeyMap hmacKeys, std::string_view serializedCapabilities);
     void updateLoadInfoBytes(std::string const& payload);
     void updateKvCapacityBytes(std::string_view serializedKvCapacity);
+    void setStartupMetrics(std::unordered_map<std::string, double> metricsMs);
+    void setTransceiverHealth(bool enabled, bool ok, std::string message = {});
+
+    //! Retrieve and remove a cached 32-byte v1 request_digest precomputed during SubmitBatch admission.
+    [[nodiscard]] std::optional<std::array<uint8_t, 32U>> takeRequestDigest(uint64_t sessionId, uint64_t handle);
+
+    //! Broadcast a non-barrier LoraSetChanged delta to every active accepted session.
+    size_t broadcastLoraSetChangedBytes(std::string_view serializedLoraSetChanged);
+
+    //! Push an IterationStats message to the earliest-opened session requesting stats pushes.
+    //! Returns the target session_id, or 0 if no active session requested iteration stats.
+    uint64_t pushIterationStatsBytes(std::string_view serializedIterationStats);
 
     //! Shared MPSC ingress ring fed by C++20 gRPC callbacks and drained by Python DirectRuntime.
     [[nodiscard]] std::shared_ptr<RingBridge> ringBridge() const noexcept;
+
+    //! Thread-safe zero-GIL blob store serving BlobService RPCs and Python blob integration.
+    [[nodiscard]] std::shared_ptr<NativeBlobStore> blobStore() const noexcept;
+
+    //! Non-blocking bridge serving dynamic ControlService unary RPCs and SubscribeKvEvents streams.
+    [[nodiscard]] std::shared_ptr<ControlDispatchBridge> controlBridge() const noexcept;
 
     //! Poll pending session open/close lifecycle events for Python DirectRuntime.
     [[nodiscard]] std::vector<SessionEvent> pollSessionEvents();
@@ -194,13 +227,16 @@ private:
     void signalIngressEvent() noexcept;
     void watchdogLoop();
     [[nodiscard]] bool tryRegisterSession(std::shared_ptr<SessionRecord> rec);
-    void unregisterSession(uint64_t sessionId, std::string const& closeReason);
+    void unregisterSession(uint64_t sessionId, std::string const& closeReason, uint64_t consumedFrameSeq = 0U,
+        std::vector<uint64_t> undeliveredDoneHandles = {});
     [[nodiscard]] std::vector<std::shared_ptr<SessionRecord>> snapshotSessions() const;
     [[nodiscard]] std::shared_ptr<SessionRecord> findSession(uint64_t sessionId) const;
     ::trtllm::engine::v1::SessionLimits buildSessionLimits() const;
 
     DirectServerConfig mConfig;
     std::shared_ptr<RingBridge> mRingBridge;
+    std::shared_ptr<NativeBlobStore> mBlobStore;
+    std::shared_ptr<ControlDispatchBridge> mControlBridge;
     std::unique_ptr<GenericServiceImpl> mGenericService;
     std::unique_ptr<::grpc::Server> mServer;
 
@@ -219,7 +255,7 @@ private:
 
     std::atomic<int32_t> mHealthState{static_cast<int32_t>(ServerHealthState::kStarting)};
     std::atomic<bool> mDraining{false};
-    std::atomic<uint64_t> mNextSessionId{1U};
+    std::atomic<uint64_t> mNextSessionOpenSeq{1U};
     std::atomic<uint64_t> mTotalInflight{0U};
 
     mutable std::mutex mControlMu;
@@ -227,12 +263,21 @@ private:
 
     mutable std::mutex mSnapshotMu;
     std::shared_ptr<ProtocolValidator const> mValidator;
+    HmacKeyMap mHmacKeys{};
     std::string mHealthDetail{"initializing"};
+    bool mTransceiverEnabled = false;
+    bool mTransceiverOk = true;
+    std::string mTransceiverMessage{};
+    std::unordered_map<std::string, double> mStartupMetricsMs{};
     ::trtllm::engine::v1::LoadInfo mLoadInfo{};
     ::trtllm::engine::v1::KvCapacityResponse mKvCapacity{};
 
     mutable std::mutex mSessionsMu;
     std::unordered_map<uint64_t, std::shared_ptr<SessionRecord>> mSessions;
+
+    // Lock order: always acquire mRecord->mu before mDigestsMu (never reverse).
+    mutable std::mutex mDigestsMu;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::array<uint8_t, 32U>>> mPendingRequestDigests;
 
     std::mutex mEventsMu;
     std::deque<SessionEvent> mSessionEvents;

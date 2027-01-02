@@ -127,6 +127,10 @@ public:
         return mDoneHandles;
     }
 
+    //! Collect handles whose REQUEST_DONE row is still buffered or in the outbox (not yet written)
+    //! (used on session disconnect to reclaim undelivered CONTEXT_DONE handoffs while preserving written ones).
+    [[nodiscard]] std::vector<uint64_t> collectUndeliveredDoneHandles(SessionOutbox* outbox);
+
 private:
     static constexpr size_t kMaxRetainedDoneHandles = 16384U;
 

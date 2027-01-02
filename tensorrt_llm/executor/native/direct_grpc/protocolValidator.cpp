@@ -126,6 +126,20 @@ std::string truncateForError(std::string_view raw)
     return truncateUtf8(raw, kMaxErrorEchoBytes) + "...";
 }
 
+template <typename RepeatedContainer, typename Value>
+bool containsRepeated(RepeatedContainer const& values, Value const& target) noexcept
+{
+    // Explicit index loop avoids protobuf RepeatedField iterator symbols leaking from the leaf .so.
+    for (int i = 0; i < values.size(); ++i)
+    {
+        if (values.Get(i) == target)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <typename ScalarT, typename DomainProto>
 std::optional<ValidationError> checkScalarDomain(
     uint32_t index, uint64_t handle, std::string_view fieldName, ScalarT value, DomainProto const& domain)
@@ -188,14 +202,15 @@ std::optional<ValidationError> checkScalarDomain(
     case pbv1::PARAM_DOMAIN_KIND_VALUES:
     case pbv1::PARAM_DOMAIN_KIND_NO_EFFECT_ONLY:
     {
-        for (auto const allowed : domain.values())
+        auto const& allowedValues = domain.values();
+        for (int i = 0; i < allowedValues.size(); ++i)
         {
-            if (valuesMatch(value, static_cast<ScalarT>(allowed)))
+            if (valuesMatch(value, static_cast<ScalarT>(allowedValues.Get(i))))
             {
                 return std::nullopt;
             }
         }
-        if (domain.kind() == pbv1::PARAM_DOMAIN_KIND_NO_EFFECT_ONLY && domain.values().empty()
+        if (domain.kind() == pbv1::PARAM_DOMAIN_KIND_NO_EFFECT_ONLY && allowedValues.empty()
             && domain.has_default_value() && valuesMatch(value, static_cast<ScalarT>(domain.default_value())))
         {
             return std::nullopt;
@@ -217,23 +232,29 @@ bool modelInputUsesV13(pbv1::ModelInput const& mi, std::string& fieldOut)
     case pbv1::ModelInput::kEmbeddingIndex: fieldOut = "mm.model_inputs.embedding_index"; return true;
     case pbv1::ModelInput::kBytesValue: fieldOut = "mm.model_inputs.bytes_value"; return true;
     case pbv1::ModelInput::kSequence:
-        for (auto const& elem : mi.sequence().values())
+    {
+        auto const& seqValues = mi.sequence().values();
+        for (int i = 0; i < seqValues.size(); ++i)
         {
-            if (modelInputUsesV13(elem, fieldOut))
+            if (modelInputUsesV13(seqValues.Get(i), fieldOut))
             {
                 return true;
             }
         }
         return false;
+    }
     case pbv1::ModelInput::kMapping:
-        for (auto const& entry : mi.mapping().entries())
+    {
+        auto const& entries = mi.mapping().entries();
+        for (int i = 0; i < entries.size(); ++i)
         {
-            if (modelInputUsesV13(entry, fieldOut))
+            if (modelInputUsesV13(entries.Get(i), fieldOut))
             {
                 return true;
             }
         }
         return false;
+    }
     default: return false;
     }
 }
@@ -299,10 +320,11 @@ std::optional<ValidationError> checkMinorVersionAllowlist(
                     return rejectMinor(fieldName, 3U);
                 }
             }
-            for (auto const& mi : mm.model_inputs())
+            auto const& modelInputs = mm.model_inputs();
+            for (int i = 0; i < modelInputs.size(); ++i)
             {
                 std::string v13Field;
-                if (modelInputUsesV13(mi, v13Field))
+                if (modelInputUsesV13(modelInputs.Get(i), v13Field))
                 {
                     return rejectMinor(std::move(v13Field), 3U);
                 }
@@ -389,8 +411,10 @@ std::optional<ValidationError> validateSampling(
                     "sampling.beam_width_array", "beam_width_array is not supported by this engine");
             }
             uint32_t prev = 0U;
-            for (uint32_t const w : s.beam_width_array())
+            auto const& bwArr = s.beam_width_array();
+            for (int i = 0; i < bwArr.size(); ++i)
             {
+                uint32_t const w = bwArr.Get(i);
                 if (w == 0U || w > bc.max_beam_width() || w < prev)
                 {
                     return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -478,10 +502,12 @@ std::optional<ValidationError> validateSampling(
                 "logit_bias entry count exceeds engine max_entries");
         }
         std::unordered_set<int32_t> seenTokens;
-        seenTokens.reserve(static_cast<size_t>(s.logit_bias().size()));
+        auto const& logitBias = s.logit_bias();
+        seenTokens.reserve(static_cast<size_t>(logitBias.size()));
         uint32_t const vocabSize = caps.model().vocab_size();
-        for (auto const& lb : s.logit_bias())
+        for (int i = 0; i < logitBias.size(); ++i)
         {
+            auto const& lb = logitBias.Get(i);
             if (lb.token_id() < 0 || (vocabSize > 0U && static_cast<uint32_t>(lb.token_id()) >= vocabSize))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -501,8 +527,7 @@ std::optional<ValidationError> validateSampling(
     }
     if (s.logprobs_mode() != pbv1::LOGPROBS_MODE_UNSPECIFIED)
     {
-        auto const& modes = caps.logprobs().modes();
-        if (std::find(modes.begin(), modes.end(), s.logprobs_mode()) == modes.end())
+        if (!containsRepeated(caps.logprobs().modes(), static_cast<int>(s.logprobs_mode())))
         {
             return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
                 "sampling.logprobs_mode", "logprobs_mode is not supported by this engine");
@@ -566,8 +591,9 @@ std::optional<ValidationError> validateStop(
             return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
                 std::string(fieldName), std::string(fieldName) + " count exceeds limit");
         }
-        for (auto const& seq : seqs)
+        for (int i = 0; i < seqs.size(); ++i)
         {
+            auto const& seq = seqs.Get(i);
             if (seq.tokens().empty())
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -601,8 +627,9 @@ std::optional<ValidationError> validateStop(
                 std::string(fieldName),
                 std::string(fieldName) + " exceeds maximum length of " + std::to_string(kMaxSuppressTokenIds));
         }
-        for (int32_t const tokenId : tokenIds)
+        for (int i = 0; i < tokenIds.size(); ++i)
         {
+            int32_t const tokenId = tokenIds.Get(i);
             if (tokenId < 0 || (vocabSize > 0U && static_cast<uint32_t>(tokenId) >= vocabSize))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -684,8 +711,10 @@ std::optional<ValidationError> validateOutputAndExtras(
             }
             auto hasAdditional = [&](std::string const& name, pbv1::AdditionalOutputAxis axis) -> bool
             {
-                for (auto const& spec : oc.additional_names())
+                auto const& specs = oc.additional_names();
+                for (int i = 0; i < specs.size(); ++i)
                 {
+                    auto const& spec = specs.Get(i);
                     if (spec.name() == name && spec.axis() == axis)
                     {
                         return true;
@@ -693,8 +722,10 @@ std::optional<ValidationError> validateOutputAndExtras(
                 }
                 return false;
             };
-            for (auto const& name : t.additional_context())
+            auto const& addCtx = t.additional_context();
+            for (int i = 0; i < addCtx.size(); ++i)
             {
+                auto const& name = addCtx.Get(i);
                 if (!hasAdditional(name, pbv1::ADDITIONAL_OUTPUT_AXIS_CONTEXT))
                 {
                     return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
@@ -702,8 +733,10 @@ std::optional<ValidationError> validateOutputAndExtras(
                         "Unregistered additional_context output: " + truncateForError(name));
                 }
             }
-            for (auto const& name : t.additional_generation())
+            auto const& addGen = t.additional_generation();
+            for (int i = 0; i < addGen.size(); ++i)
             {
+                auto const& name = addGen.Get(i);
                 if (!hasAdditional(name, pbv1::ADDITIONAL_OUTPUT_AXIS_GENERATION))
                 {
                     return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
@@ -728,8 +761,7 @@ std::optional<ValidationError> validateOutputAndExtras(
         }
         if (out.return_expanded_prompt())
         {
-            auto const& modes = caps.mm().modes();
-            if (std::find(modes.begin(), modes.end(), pbv1::MULTIMODAL_MODE_MEDIA) == modes.end())
+            if (!containsRepeated(caps.mm().modes(), static_cast<int>(pbv1::MULTIMODAL_MODE_MEDIA)))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
                     "output.return_expanded_prompt", "return_expanded_prompt requires MEDIA multimodal mode");
@@ -779,8 +811,7 @@ std::optional<ValidationError> validateOutputAndExtras(
             break;
         default: break;
         }
-        auto const& kinds = caps.guided().kinds();
-        if (std::find(kinds.begin(), kinds.end(), needed) == kinds.end())
+        if (!containsRepeated(caps.guided().kinds(), static_cast<int>(needed)))
         {
             return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, std::move(fieldName),
                 "Guided decoding kind is not supported by this engine");
@@ -790,9 +821,11 @@ std::optional<ValidationError> validateOutputAndExtras(
     if (!req.logits_processors().empty())
     {
         auto const& registered = caps.proc().registered_names();
-        for (auto const& name : req.logits_processors())
+        auto const& requestedProcs = req.logits_processors();
+        for (int i = 0; i < requestedProcs.size(); ++i)
         {
-            if (std::find(registered.begin(), registered.end(), name) == registered.end())
+            auto const& name = requestedProcs.Get(i);
+            if (!containsRepeated(registered, name))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE,
                     "logits_processors", "Unregistered logits processor: " + truncateForError(name));
@@ -816,9 +849,10 @@ std::optional<ValidationError> validateOutputAndExtras(
         if (!req.lora().has_path())
         {
             bool found = false;
-            for (auto const& loaded : lc.loaded())
+            auto const& loadedList = lc.loaded();
+            for (int i = 0; i < loadedList.size(); ++i)
             {
-                if (loaded.adapter_id() == req.lora().adapter_id())
+                if (loadedList.Get(i).adapter_id() == req.lora().adapter_id())
                 {
                     found = true;
                     break;
@@ -930,8 +964,10 @@ std::optional<ValidationError> validateOutputAndExtras(
                 return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
                     "kv.retention.decode_priority", "decode_priority must be in [0, 100]");
             }
-            for (auto const& rng : kv.retention().ranges())
+            auto const& ranges = kv.retention().ranges();
+            for (int i = 0; i < ranges.size(); ++i)
             {
+                auto const& rng = ranges.Get(i);
                 if (rng.priority() > 100U || (rng.has_token_end() && rng.token_end() < rng.token_start()))
                 {
                     return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -942,8 +978,7 @@ std::optional<ValidationError> validateOutputAndExtras(
         if (kv.has_hints())
         {
             auto const& versions = kvc.hints().versions();
-            if (versions.empty()
-                || std::find(versions.begin(), versions.end(), kv.hints().protocol_version()) == versions.end())
+            if (versions.empty() || !containsRepeated(versions, kv.hints().protocol_version()))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "kv.hints",
                     "kv.hints protocol_version is not supported");
@@ -964,8 +999,7 @@ std::optional<ValidationError> validateOutputAndExtras(
         auto const& mm = req.mm();
         if (mm.mode() != pbv1::MULTIMODAL_MODE_NONE)
         {
-            auto const& modes = caps.mm().modes();
-            if (std::find(modes.begin(), modes.end(), mm.mode()) == modes.end())
+            if (!containsRepeated(caps.mm().modes(), static_cast<int>(mm.mode())))
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "mm.mode",
                     "Multimodal mode is not supported by this engine");
@@ -1028,14 +1062,25 @@ pbv1::RetryScope retryScopeForPhase(pbv1::Phase phase, bool retryable) noexcept
     return pbv1::RETRY_SCOPE_SAME_REQUEST;
 }
 
-ProtocolValidator::ProtocolValidator(pbv1::Capabilities capabilities)
+ProtocolValidator::ProtocolValidator(pbv1::Capabilities capabilities, HmacKeyMap hmacKeys)
     : mCaps(std::move(capabilities))
+    , mHmacKeys(std::move(hmacKeys))
 {
 }
 
 void ProtocolValidator::setCapabilities(pbv1::Capabilities capabilities)
 {
     mCaps = std::move(capabilities);
+}
+
+void ProtocolValidator::setHmacKeys(HmacKeyMap hmacKeys)
+{
+    mHmacKeys = std::move(hmacKeys);
+}
+
+HmacKeyMap const& ProtocolValidator::hmacKeys() const noexcept
+{
+    return mHmacKeys;
 }
 
 pbv1::Capabilities const& ProtocolValidator::capabilities() const noexcept
@@ -1050,8 +1095,10 @@ pbv1::Capabilities ProtocolValidator::filterCapabilitiesForMinor(uint32_t effect
     {
         auto* mm = filtered.mutable_mm();
         google::protobuf::RepeatedPtrField<pbv1::ModelInputSpec> kept;
-        for (auto const& spec : mm->model_input_names())
+        auto const& inputNames = mm->model_input_names();
+        for (int i = 0; i < inputNames.size(); ++i)
         {
+            auto const& spec = inputNames.Get(i);
             if (spec.kind() != pbv1::MODEL_INPUT_VALUE_KIND_EXTERNAL_TENSOR
                 && spec.kind() != pbv1::MODEL_INPUT_VALUE_KIND_BYTES)
             {
@@ -1093,15 +1140,17 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
             "Request.prompt_tokens must not be empty");
     }
     uint32_t const vocabSize = mCaps.model().vocab_size();
-    for (int32_t const tok : request.prompt_tokens())
+    auto const& promptTokens = request.prompt_tokens();
+    for (int i = 0; i < promptTokens.size(); ++i)
     {
+        int32_t const tok = promptTokens.Get(i);
         if (tok < 0 || (vocabSize > 0U && static_cast<uint32_t>(tok) >= vocabSize))
         {
             return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "prompt_tokens",
                 "Prompt token id out of vocab bounds");
         }
     }
-    uint64_t const promptLen = static_cast<uint64_t>(request.prompt_tokens().size());
+    uint64_t const promptLen = static_cast<uint64_t>(promptTokens.size());
     uint32_t const maxSeqLen = mCaps.model().max_seq_len();
     if (maxSeqLen > 0U && promptLen >= maxSeqLen)
     {
@@ -1109,7 +1158,7 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
             "Prompt length reaches or exceeds max_seq_len");
     }
     uint32_t const maxNumTokens = mCaps.model().max_num_tokens();
-    if (maxNumTokens > 0U && !mCaps.model().chunked_prefill())
+    if (request.phase() != pbv1::PHASE_GENERATION_ONLY && maxNumTokens > 0U && !mCaps.model().chunked_prefill())
     {
         uint32_t const cpSize = (mCaps.parallel().cp() > 0U) ? mCaps.parallel().cp() : 1U;
         uint64_t const perRankTokens = (promptLen + cpSize - 1U) / cpSize;
@@ -1141,16 +1190,14 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
     }
     else
     {
-        if (!mCaps.has_disagg() || mCaps.disagg().transfer_backend().empty())
+        uint64_t const nowUnixMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        DisaggValidationResult const disaggRes = validateDisaggRequest(request, mCaps, mHmacKeys, nowUnixMs);
+        if (!disaggRes.ok)
         {
-            return makeError(index, handle, pbv1::ERROR_CODE_DISAGG_UNAVAILABLE, pbv1::RETRY_SCOPE_NONE, "phase",
-                "Disaggregated serving is not enabled on this engine");
-        }
-        auto const& phases = mCaps.disagg().phases();
-        if (std::find(phases.begin(), phases.end(), phase) == phases.end())
-        {
-            return makeError(index, handle, pbv1::ERROR_CODE_PHASE_NOT_SUPPORTED, pbv1::RETRY_SCOPE_NONE, "phase",
-                "Requested disagg phase is not supported by this engine");
+            return makeError(
+                index, handle, disaggRes.errorCode, disaggRes.retryScope, disaggRes.field, disaggRes.message);
         }
     }
 
@@ -1169,8 +1216,8 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
     return std::nullopt;
 }
 
-BatchValidationResult ProtocolValidator::validateSubmitBatch(
-    pbv1::SubmitBatch const& batch, BatchAdmissionContext const& ctx) const
+BatchValidationResult ProtocolValidator::validateSubmitBatch(pbv1::SubmitBatch const& batch,
+    BatchAdmissionContext const& ctx, std::vector<std::optional<ValidationError>> const* prevalidated) const
 {
     BatchValidationResult out{};
     out.acceptedIndices.reserve(static_cast<size_t>(batch.requests().size()));
@@ -1223,7 +1270,15 @@ BatchValidationResult ProtocolValidator::validateSubmitBatch(
                 retryScopeForPhase(phase, true), "", "Session reached max_inflight_requests"));
             continue;
         }
-        if (auto err = validateRequest(req, idx, ctx.effectiveMinor, ctx.maxRequestBytes))
+        if (prevalidated != nullptr && idx < prevalidated->size())
+        {
+            if ((*prevalidated)[idx].has_value())
+            {
+                out.rejections.push_back(*(*prevalidated)[idx]);
+                continue;
+            }
+        }
+        else if (auto err = validateRequest(req, idx, ctx.effectiveMinor, ctx.maxRequestBytes))
         {
             out.rejections.push_back(std::move(*err));
             continue;

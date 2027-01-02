@@ -691,6 +691,24 @@ bool FrameCoalescer::hasPendingWork(SessionOutbox const& outbox) const noexcept
     return !mBufferedRows.empty() || !mPendingAcks.empty() || outbox.stats().pendingCount > 0U;
 }
 
+std::vector<uint64_t> FrameCoalescer::collectUndeliveredDoneHandles(SessionOutbox* outbox)
+{
+    if (outbox != nullptr)
+    {
+        (void) drainOutboxRows(*outbox);
+    }
+    std::vector<uint64_t> undelivered;
+    HandleSet seen;
+    for (auto const& row : mBufferedRows)
+    {
+        if ((row.frame.rowFlags & kRowFlagRequestDone) != 0U && seen.insert(row.frame.handle).second)
+        {
+            undelivered.push_back(row.frame.handle);
+        }
+    }
+    return undelivered;
+}
+
 CoalescerStats FrameCoalescer::stats(SessionOutbox const& outbox) const noexcept
 {
     return CoalescerStats{.emittedFrameSeq = mEmittedFrameSeq,

@@ -182,6 +182,9 @@ if(TRTLLM_ENABLE_ENGINE_GRPC)
   set(DIRECT_GRPC_SOURCES
       ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/protocolValidator.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/frameCoalescer.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/disaggWire.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/blobStream.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/controlDispatch.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/grpcServer.cpp
       PARENT_SCOPE)
 else()

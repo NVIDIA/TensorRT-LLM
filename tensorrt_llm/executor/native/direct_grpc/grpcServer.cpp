@@ -16,6 +16,7 @@
  */
 
 #include "direct_grpc/grpcServer.h"
+#include "direct_grpc/byteBufferUtil.h"
 
 #include <grpcpp/generic/async_generic_service.h>
 #include <grpcpp/grpcpp.h>
@@ -41,9 +42,11 @@
 #endif
 
 #if !defined(TRTLLM_DIRECT_ENGINE_SERVICE_NO_NANOBIND)
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
+#include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 #endif
 
@@ -274,31 +277,9 @@ DirectServerConfig validateServerConfig(DirectServerConfig config)
     return config;
 }
 
-std::string byteBufferToString(grpc::ByteBuffer const& buf)
-{
-    std::vector<grpc::Slice> slices;
-    (void) buf.Dump(&slices);
-    size_t total = 0U;
-    for (auto const& s : slices)
-    {
-        total += s.size();
-    }
-    std::string out;
-    out.reserve(total);
-    for (auto const& s : slices)
-    {
-        out.append(reinterpret_cast<char const*>(s.begin()), s.size());
-    }
-    return out;
-}
-
-grpc::ByteBuffer stringToByteBuffer(std::string_view data)
-{
-    grpc::Slice slice(data.data(), data.size());
-    return grpc::ByteBuffer(&slice, 1);
-}
-
 constexpr size_t kMaxFrontendLabelBytes = 256U;
+// Keep server-assigned session_id in [1, 2^62 - 1], disjoint from Python ephemeral blob_session_id [2^62, 2^63 - 1].
+constexpr uint64_t kSessionIdMask = (uint64_t{1U} << 62U) - 1U;
 
 bool isValidPort(std::string_view portStr) noexcept
 {
@@ -389,6 +370,7 @@ bool isLoopbackOrUdsEndpoint(std::string_view endpoint)
 struct DirectGrpcServer::SessionRecord
 {
     uint64_t sessionId = 0U;
+    uint64_t openSeq = 0U;
     std::shared_ptr<SessionOutbox> outbox;
     std::mutex mu;
     SessionBidiReactor* reactor = nullptr;
@@ -407,15 +389,17 @@ struct DirectGrpcServer::SessionRecord
     bool cancelRequested = false;
     bool done = false;
     bool openedEventEmitted = false;
+    bool wantIterationStats = false;
     grpc::Status pendingFinishStatus = grpc::Status::OK;
     std::string closeReason{};
     std::deque<std::string> priorityMessages{};
+    std::deque<std::string> pendingStatsMessages{};
+    static constexpr size_t kMaxPendingStatsMessages = 64U;
     HandleSet activeHandles{};
     HandleSet cancelledHandles{};
 
-    SessionRecord(uint64_t id, CoalescerConfig const& cfg)
-        : sessionId(id)
-        , coalescer(cfg)
+    explicit SessionRecord(CoalescerConfig const& cfg)
+        : coalescer(cfg)
         , createdAt(std::chrono::steady_clock::now())
     {
     }
@@ -431,6 +415,30 @@ struct DirectGrpcServer::ControlRpcRecord
     bool done{false};
     bool cancelling{false};
     std::thread::id cancelThread{};
+
+    void tryCancel(bool force, std::chrono::steady_clock::time_point now = {}, std::chrono::milliseconds timeout = {})
+    {
+        grpc::GenericCallbackServerContext* ctxToCancel = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (done || cancelRequested || ctx == nullptr || (!force && (now - createdAt) < timeout))
+            {
+                return;
+            }
+            cancelRequested = true;
+            cancelling = true;
+            cancelThread = std::this_thread::get_id();
+            ctxToCancel = ctx;
+        }
+        ctxToCancel->TryCancel();
+        std::lock_guard<std::mutex> lock(mu);
+        cancelling = false;
+        cancelThread = std::thread::id{};
+        if (done)
+        {
+            cv.notify_all();
+        }
+    }
 };
 
 class DirectGrpcServer::UnaryControlReactor final : public grpc::ServerGenericBidiReactor
@@ -439,11 +447,15 @@ public:
     UnaryControlReactor(DirectGrpcServer& server, std::string method, grpc::GenericCallbackServerContext* ctx)
         : mServer(server)
         , mMethod(std::move(method))
+        , mPeer(ctx != nullptr ? ctx->peer() : std::string{})
+        , mState(std::make_shared<DeferredState>())
     {
+        mState->reactor = this;
         if (!isSupportedControlMethod(mMethod))
         {
-            Finish(grpc::Status(
-                grpc::StatusCode::UNIMPLEMENTED, "Method not implemented: " + truncateControlMethod(mMethod)));
+            finishOnce(grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
+                           "Method not implemented: " + truncateControlMethod(mMethod)),
+                {});
             return;
         }
         uint32_t const cap = (mServer.mConfig.maxConcurrentControlRpcs > 0U) ? mServer.mConfig.maxConcurrentControlRpcs
@@ -459,7 +471,7 @@ public:
         }
         if (mRecord == nullptr)
         {
-            Finish(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many concurrent control RPCs"));
+            finishOnce(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many concurrent control RPCs"), {});
             return;
         }
         StartRead(&mReqBuf);
@@ -470,27 +482,84 @@ public:
         if (!ok)
         {
             mReqBuf.Clear();
-            Finish(grpc::Status(grpc::StatusCode::CANCELLED, "request read cancelled"));
+            finishOnce(grpc::Status(grpc::StatusCode::CANCELLED, "request read cancelled"), {});
             return;
         }
         if (mReqBuf.Length() > kMaxControlRequestBytes)
         {
             mReqBuf.Clear();
-            Finish(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                "control request exceeds maximum size of " + std::to_string(kMaxControlRequestBytes) + " bytes"));
+            finishOnce(
+                grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                    "control request exceeds maximum size of " + std::to_string(kMaxControlRequestBytes) + " bytes"),
+                {});
             return;
         }
         std::string const reqBytes = byteBufferToString(mReqBuf);
         mReqBuf.Clear();
+        if (mMethod == kControlHealthMethod)
+        {
+            pbv1::HealthRequest req;
+            if (!req.ParseFromString(reqBytes))
+            {
+                finishOnce(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid HealthRequest"), {});
+                return;
+            }
+            if (req.probe())
+            {
+                auto state = mState;
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    if (state->cancelled || state->finished || state->done)
+                    {
+                        return;
+                    }
+                }
+                auto [callId, submitStatus] = mServer.mControlBridge->submitDeferredUnary(mMethod, reqBytes, mPeer,
+                    [state](grpc::Status status, std::string respBytes)
+                    { completeState(state, std::move(status), std::move(respBytes)); });
+                if (callId == 0U)
+                {
+                    finishOnce(std::move(submitStatus), {});
+                    return;
+                }
+                bool needCancelDeferred = false;
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    if (!state->cancelled && !state->finished && !state->done)
+                    {
+                        state->deferredCallId = callId;
+                    }
+                    else
+                    {
+                        needCancelDeferred = true;
+                    }
+                }
+                if (needCancelDeferred)
+                {
+                    mServer.mControlBridge->cancelDeferredUnary(callId);
+                }
+                return;
+            }
+        }
         std::string respBytes;
         grpc::Status const status = dispatchControl(reqBytes, respBytes);
-        if (!status.ok())
+        finishOnce(status, std::move(respBytes));
+    }
+
+    void OnCancel() override
+    {
+        uint64_t callId = 0U;
         {
-            Finish(status);
-            return;
+            std::lock_guard<std::mutex> lock(mState->mu);
+            mState->cancelled = true;
+            callId = mState->deferredCallId;
+            mState->deferredCallId = 0U;
         }
-        mRespBuf = stringToByteBuffer(respBytes);
-        StartWriteAndFinish(&mRespBuf, grpc::WriteOptions{}, grpc::Status::OK);
+        if (callId != 0U)
+        {
+            mServer.mControlBridge->cancelDeferredUnary(callId);
+        }
+        finishOnce(grpc::Status(grpc::StatusCode::CANCELLED, "control RPC cancelled by peer"), {});
     }
 
     void OnDone() override
@@ -507,10 +576,83 @@ public:
             mRecord->cv.wait(
                 lock, [&]() { return !mRecord->cancelling || mRecord->cancelThread == std::this_thread::get_id(); });
         }
-        delete this;
+        uint64_t callId = 0U;
+        bool shouldDelete = false;
+        {
+            std::lock_guard<std::mutex> lock(mState->mu);
+            callId = mState->deferredCallId;
+            mState->deferredCallId = 0U;
+            mState->reactor = nullptr;
+            mState->done = true;
+            if (mState->liveRefs > 0U && --mState->liveRefs == 0U)
+            {
+                shouldDelete = true;
+            }
+        }
+        if (callId != 0U)
+        {
+            mServer.mControlBridge->cancelDeferredUnary(callId);
+        }
+        if (shouldDelete)
+        {
+            delete this;
+        }
     }
 
 private:
+    struct DeferredState
+    {
+        std::mutex mu;
+        UnaryControlReactor* reactor = nullptr;
+        uint64_t deferredCallId = 0U;
+        uint32_t liveRefs = 1U;
+        bool cancelled = false;
+        bool finished = false;
+        bool done = false;
+    };
+
+    static void completeState(std::shared_ptr<DeferredState> const& state, grpc::Status status, std::string respBytes)
+    {
+        UnaryControlReactor* reactor = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (state->finished || state->done || state->reactor == nullptr)
+            {
+                return;
+            }
+            state->finished = true;
+            state->deferredCallId = 0U;
+            reactor = state->reactor;
+            ++state->liveRefs;
+        }
+        if (status.ok())
+        {
+            reactor->mRespBuf = stringToByteBuffer(respBytes);
+            reactor->StartWriteAndFinish(&reactor->mRespBuf, grpc::WriteOptions{}, grpc::Status::OK);
+        }
+        else
+        {
+            reactor->Finish(status);
+        }
+        bool shouldDelete = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mu);
+            if (state->liveRefs > 0U && --state->liveRefs == 0U)
+            {
+                shouldDelete = true;
+            }
+        }
+        if (shouldDelete)
+        {
+            delete reactor;
+        }
+    }
+
+    void finishOnce(grpc::Status status, std::string respBytes)
+    {
+        completeState(mState, std::move(status), std::move(respBytes));
+    }
+
     grpc::Status dispatchControl(std::string const& reqBytes, std::string& respBytes)
     {
         if (mMethod == kControlHealthMethod)
@@ -522,12 +664,26 @@ private:
             }
             pbv1::HealthResponse resp;
             auto const st = mServer.healthState();
-            resp.set_state(static_cast<pbv1::HealthState>(static_cast<int32_t>(st)));
             std::string detail;
+            bool transceiverEnabled = false;
+            bool transceiverOk = true;
+            std::string transceiverMsg;
+            uint32_t activeHandoffs = 0U;
             {
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
                 detail = mServer.mHealthDetail;
+                transceiverEnabled = mServer.mTransceiverEnabled;
+                transceiverOk = mServer.mTransceiverOk;
+                transceiverMsg = mServer.mTransceiverMessage;
+                // probe=false reads the LoadInfo snapshot so active_handoffs stays consistent with GetLoad.
+                activeHandoffs = mServer.mLoadInfo.disagg().active_handoffs();
             }
+            auto effectiveState = static_cast<pbv1::HealthState>(static_cast<int32_t>(st));
+            if (st == ServerHealthState::kServing && transceiverEnabled && !transceiverOk)
+            {
+                effectiveState = pbv1::HEALTH_STATE_DEGRADED;
+            }
+            resp.set_state(effectiveState);
             bool const checkOk = (st == ServerHealthState::kServing || st == ServerHealthState::kDegraded);
             auto* loopCheck = resp.add_checks();
             loopCheck->set_name("executor_loop");
@@ -537,6 +693,17 @@ private:
             adapterCheck->set_name("adapter");
             adapterCheck->set_ok(checkOk);
             adapterCheck->set_message(detail);
+            if (transceiverEnabled)
+            {
+                auto* txCheck = resp.add_checks();
+                txCheck->set_name("transceiver");
+                txCheck->set_ok(checkOk && transceiverOk);
+                txCheck->set_message(transceiverMsg.empty() ? detail : transceiverMsg);
+            }
+            if (mServer.mDraining.load(std::memory_order_acquire))
+            {
+                resp.set_active_handoffs(activeHandoffs);
+            }
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
         }
@@ -548,9 +715,11 @@ private:
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid GetInfoRequest");
             }
             std::shared_ptr<ProtocolValidator const> validator;
+            std::unordered_map<std::string, double> startupMetrics;
             {
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
                 validator = mServer.mValidator;
+                startupMetrics = mServer.mStartupMetricsMs;
             }
             pbv1::GetInfoResponse resp;
             *resp.mutable_capabilities() = validator->capabilities();
@@ -560,6 +729,10 @@ private:
             srv->set_host_build(mServer.mConfig.hostBuild);
             srv->set_started_at_unix_ms(mServer.mStartedAtUnixMs.load(std::memory_order_acquire));
             srv->set_host_clock_ns(steadyClockNs());
+            for (auto const& [k, v] : startupMetrics)
+            {
+                (*srv->mutable_startup_metrics_ms())[k] = v;
+            }
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
         }
@@ -601,6 +774,8 @@ private:
 
     DirectGrpcServer& mServer;
     std::string mMethod;
+    std::string mPeer;
+    std::shared_ptr<DeferredState> mState;
     grpc::ByteBuffer mReqBuf;
     grpc::ByteBuffer mRespBuf;
     std::shared_ptr<ControlRpcRecord> mRecord;
@@ -793,6 +968,12 @@ public:
                 {
                     scheduleNextPriorityWrite();
                 }
+                else if (rec->accepted && !rec->finishing && !rec->pendingStatsMessages.empty())
+                {
+                    std::string wire = std::move(rec->pendingStatsMessages.front());
+                    rec->pendingStatsMessages.pop_front();
+                    scheduleWrite(std::move(wire));
+                }
                 else if (rec->accepted && !rec->finishing && rec->outbox != nullptr)
                 {
                     CoalescedMessage msg = rec->coalescer.buildNextMessage(*rec->outbox);
@@ -945,6 +1126,8 @@ public:
         std::string reason;
         size_t leftoverInflight = 0U;
         bool emitClose = false;
+        uint64_t consumedFrameSeq = 0U;
+        std::vector<uint64_t> undeliveredDoneHandles;
         std::shared_ptr<SessionOutbox> outboxToClose;
         {
             std::lock_guard<std::mutex> lock(rec->mu);
@@ -957,16 +1140,19 @@ public:
             rec->cancelledHandles.clear();
             emitClose = rec->openedEventEmitted;
             outboxToClose = rec->outbox;
+            if (outboxToClose != nullptr)
+            {
+                outboxToClose->close();
+                consumedFrameSeq = rec->coalescer.stats(*outboxToClose).consumedFrameSeq;
+                undeliveredDoneHandles = rec->coalescer.collectUndeliveredDoneHandles(outboxToClose.get());
+            }
         }
         if (leftoverInflight > 0U)
         {
             server.mTotalInflight.fetch_sub(leftoverInflight, std::memory_order_acq_rel);
         }
-        if (outboxToClose != nullptr)
-        {
-            outboxToClose->close();
-        }
-        server.unregisterSession(sid, emitClose ? reason : std::string{});
+        server.unregisterSession(
+            sid, emitClose ? reason : std::string{}, consumedFrameSeq, std::move(undeliveredDoneHandles));
         // Release gRPC's ownership ref LAST so another thread's releaseRef() cannot delete `this` prematurely.
         (void) releaseRef(rec, this, /*decrementOp=*/false);
     }
@@ -1055,6 +1241,7 @@ private:
         auto outbox = std::make_shared<SessionOutbox>(mServer.mConfig.egressRingCapacity,
             mServer.mConfig.sessionSoftUnconsumedBytes, mServer.mConfig.sessionHardUnconsumedBytes);
         std::string label = truncateUtf8(open.frontend_label(), kMaxFrontendLabelBytes);
+        bool const wantStats = open.has_want() && open.want().want_iteration_stats();
         {
             std::lock_guard<std::mutex> lock(mRecord->mu);
             if (mRecord->finishing || mRecord->finishSent || mRecord->done)
@@ -1072,12 +1259,14 @@ private:
             mRecord->effectiveMinor = neg.effectiveMinor;
             mRecord->accepted = true;
             mRecord->openedEventEmitted = true;
+            mRecord->wantIterationStats = wantStats;
             mRecord->priorityMessages.push_back(std::move(replyBytes));
         }
         mServer.pushSessionEvent(SessionEvent{.kind = SessionEventKind::kOpened,
             .sessionId = mRecord->sessionId,
             .frontendLabel = std::move(label),
-            .closeReason = {}});
+            .closeReason = {},
+            .wantIterationStats = wantStats});
     }
 
     void handleSubmitBatch(pbv1::SubmitBatch& batch)
@@ -1098,6 +1287,41 @@ private:
         {
             std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
             validator = mServer.mValidator;
+        }
+
+        uint32_t effectiveMinor = kDirectProtocolMinor;
+        {
+            std::lock_guard<std::mutex> lock(mRecord->mu);
+            if (mRecord->outbox == nullptr || mRecord->finishing || mRecord->done)
+            {
+                return;
+            }
+            effectiveMinor = mRecord->effectiveMinor;
+        }
+
+        // Run per-request validation and CONTEXT_FIRST SHA-256 request_digest computation outside mRecord->mu
+        // so concurrent egress StartWrite / OnWriteDone callbacks are not blocked by admission CPU work.
+        int const numRequests = batch.requests().size();
+        uint64_t const maxRequestBytes = mServer.mConfig.maxRequestBytes;
+        std::vector<std::optional<ValidationError>> prevalidated(static_cast<size_t>(numRequests));
+        std::vector<std::optional<std::array<uint8_t, 32U>>> precomputedDigests(static_cast<size_t>(numRequests));
+        for (int i = 0; i < numRequests; ++i)
+        {
+            pbv1::Request const& req = batch.requests(i);
+            auto const idx = static_cast<size_t>(i);
+            prevalidated[idx]
+                = validator->validateRequest(req, static_cast<uint32_t>(i), effectiveMinor, maxRequestBytes);
+            if (!prevalidated[idx].has_value() && req.phase() == pbv1::PHASE_CONTEXT_ONLY && req.has_disagg()
+                && req.disagg().schedule_style() == pbv1::SCHEDULE_STYLE_CONTEXT_FIRST)
+            {
+                std::string const digestStr = computeRequestDigestV1(req);
+                if (digestStr.size() == 32U)
+                {
+                    std::array<uint8_t, 32U> arr{};
+                    std::memcpy(arr.data(), digestStr.data(), arr.size());
+                    precomputedDigests[idx] = arr;
+                }
+            }
         }
 
         bool pushedAny = false;
@@ -1127,18 +1351,23 @@ private:
                     .softOverloaded = (bp != BackpressureLevel::kNormal),
                     .currentInflight = mRecord->activeHandles.size(),
                     .maxInflightRequests = mServer.mConfig.maxInflightRequests,
-                    .maxRequestBytes = mServer.mConfig.maxRequestBytes,
+                    .maxRequestBytes = maxRequestBytes,
                     .activeHandles = &mRecord->activeHandles,
                     .doneHandles = &mRecord->coalescer.doneHandles()};
 
-                BatchValidationResult valRes = validator->validateSubmitBatch(batch, ctx);
+                BatchValidationResult valRes = validator->validateSubmitBatch(batch, ctx, &prevalidated);
                 uint64_t newlyAccepted = 0U;
                 for (uint32_t const idx : valRes.acceptedIndices)
                 {
                     pbv1::Request* req = batch.mutable_requests(static_cast<int>(idx));
                     uint64_t const handle = req->handle();
-                    auto promptVec = std::make_shared<std::vector<int32_t> const>(
-                        req->prompt_tokens().begin(), req->prompt_tokens().end());
+                    auto const& promptTokens = req->prompt_tokens();
+                    std::vector<int32_t> promptCopy(static_cast<size_t>(promptTokens.size()));
+                    for (int j = 0; j < promptTokens.size(); ++j)
+                    {
+                        promptCopy[static_cast<size_t>(j)] = promptTokens.Get(j);
+                    }
+                    auto promptVec = std::make_shared<std::vector<int32_t> const>(std::move(promptCopy));
                     uint64_t const maxTokens
                         = (req->has_stop() && req->stop().has_max_tokens()) ? req->stop().max_tokens() : 0U;
                     // Prompt tokens travel zero-copy in promptTokens; omit them from serialized metadata payload.
@@ -1151,9 +1380,20 @@ private:
                         .aux = maxTokens,
                         .promptTokens = std::move(promptVec),
                         .payload = std::move(payload)};
+                    bool const hasDigest
+                        = (static_cast<size_t>(idx) < precomputedDigests.size() && precomputedDigests[idx].has_value());
+                    if (hasDigest)
+                    {
+                        std::lock_guard<std::mutex> digestLock(mServer.mDigestsMu);
+                        mServer.mPendingRequestDigests[mRecord->sessionId][handle] = *precomputedDigests[idx];
+                    }
                     PushStatus const st = mServer.mRingBridge->tryPushIngress(std::move(item));
                     if (st != PushStatus::kOk)
                     {
+                        if (hasDigest)
+                        {
+                            (void) mServer.takeRequestDigest(mRecord->sessionId, handle);
+                        }
                         pbv1::ErrorCode const errCode
                             = (st == PushStatus::kClosed) ? pbv1::ERROR_CODE_DRAINING : pbv1::ERROR_CODE_OVERLOADED;
                         valRes.rejections.push_back(ValidationError{.index = idx,
@@ -1226,10 +1466,12 @@ private:
                 size_t const activeCount = mRecord->activeHandles.size();
                 if (mRecord->cancelledHandles.size() < activeCount)
                 {
+                    auto const& cancels = cb.cancels();
                     validCancels.reserve(std::min<size_t>(
-                        static_cast<size_t>(cb.cancels().size()), activeCount - mRecord->cancelledHandles.size()));
-                    for (auto const& c : cb.cancels())
+                        static_cast<size_t>(cancels.size()), activeCount - mRecord->cancelledHandles.size()));
+                    for (int i = 0; i < cancels.size(); ++i)
                     {
+                        auto const& c = cancels.Get(i);
                         if (mRecord->activeHandles.find(c.handle()) != mRecord->activeHandles.end())
                         {
                             enqueueOne(c.handle(), static_cast<int32_t>(c.reason()));
@@ -1273,15 +1515,26 @@ public:
             {
                 return new SessionBidiReactor(mServer, nullptr, nullptr);
             }
-            uint64_t const sid = mServer.mNextSessionId.fetch_add(1U, std::memory_order_acq_rel);
             CoalescerConfig const coalCfg{.maxRowsPerFrame = mServer.mConfig.maxRowsPerFrame,
                 .maxFrameBytes = mServer.mConfig.maxFrameBytes,
                 .mergeUnconsumedBytes = mServer.mConfig.mergeUnconsumedBytes,
                 .softUnconsumedBytes = mServer.mConfig.sessionSoftUnconsumedBytes,
                 .hardUnconsumedBytes = mServer.mConfig.sessionHardUnconsumedBytes,
                 .stallTimeoutMs = mServer.mConfig.sessionStallTimeoutMs};
-            auto rec = std::make_shared<SessionRecord>(sid, coalCfg);
+            auto rec = std::make_shared<SessionRecord>(coalCfg);
             return new SessionBidiReactor(mServer, std::move(rec), ctx);
+        }
+        if (auto* blobReactor = createBlobServiceReactor(method, mServer.mBlobStore))
+        {
+            return blobReactor;
+        }
+        if (isSubscribeKvEventsMethod(method))
+        {
+            return mServer.mControlBridge->createKvStreamReactor(ctx);
+        }
+        if (isDynamicUnaryControlMethod(method))
+        {
+            return mServer.mControlBridge->createUnaryReactor(method, ctx->peer());
         }
         return new UnaryControlReactor(mServer, method, ctx);
     }
@@ -1293,6 +1546,13 @@ private:
 DirectGrpcServer::DirectGrpcServer(DirectServerConfig config)
     : mConfig(validateServerConfig(std::move(config)))
     , mRingBridge(std::make_shared<RingBridge>(mConfig.ingressRingCapacity))
+    , mBlobStore(std::make_shared<NativeBlobStore>(BlobStoreConfig{.sessionQuotaBytes = mConfig.sessionBlobQuotaBytes,
+          .hostQuotaBytes = mConfig.hostBlobQuotaBytes,
+          .defaultTtlMs = mConfig.blobTtlMs,
+          .fetchChunkBytes = mConfig.blobFetchChunkBytes}))
+    , mControlBridge(std::make_shared<ControlDispatchBridge>((mConfig.maxConcurrentControlRpcs > 0U)
+              ? mConfig.maxConcurrentControlRpcs
+              : kDefaultMaxConcurrentControlRpcs))
     , mGenericService(std::make_unique<GenericServiceImpl>(*this))
     , mValidator(std::make_shared<ProtocolValidator const>())
 {
@@ -1388,8 +1648,11 @@ void DirectGrpcServer::start()
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES, kHttp2MaxPingStrikes);
     if (mConfig.maxSessions > 0U)
     {
-        int const maxStreams = static_cast<int>(
-            std::min<uint64_t>(static_cast<uint64_t>(mConfig.maxSessions) + kControlRpcStreamHeadroom,
+        uint64_t const effectiveControlCap = (mConfig.maxConcurrentControlRpcs > 0U) ? mConfig.maxConcurrentControlRpcs
+                                                                                     : kDefaultMaxConcurrentControlRpcs;
+        uint64_t const controlHeadroom = std::max<uint64_t>(kControlRpcStreamHeadroom, effectiveControlCap);
+        int const maxStreams
+            = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(mConfig.maxSessions) + controlHeadroom,
                 static_cast<uint64_t>(std::numeric_limits<int>::max())));
         builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, maxStreams);
     }
@@ -1529,6 +1792,23 @@ void DirectGrpcServer::stop(uint32_t graceMs)
     } stopDoneGuard{*this};
 
     mRingBridge->close();
+    if (mBlobStore != nullptr)
+    {
+        mBlobStore->shutdown();
+    }
+    mControlBridge->shutdown(std::string(kShutdownNoticeMessage));
+
+    {
+        std::vector<std::shared_ptr<ControlRpcRecord>> controlSnapshot;
+        {
+            std::lock_guard<std::mutex> cLock(mControlMu);
+            controlSnapshot.assign(mActiveControlRpcs.begin(), mActiveControlRpcs.end());
+        }
+        for (auto const& rec : controlSnapshot)
+        {
+            rec->tryCancel(/*force=*/true);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> wLock(mWatchdogMu);
@@ -1592,6 +1872,11 @@ void DirectGrpcServer::stop(uint32_t graceMs)
         serverToShutdown->Wait();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mDigestsMu);
+        mPendingRequestDigests.clear();
+    }
+
 #if defined(__linux__)
     if (!udsToUnlink.empty() && hasBoundUdsIdentity)
     {
@@ -1632,6 +1917,17 @@ ServerHealthState DirectGrpcServer::healthState() const noexcept
     return static_cast<ServerHealthState>(mHealthState.load(std::memory_order_acquire));
 }
 
+bool DirectGrpcServer::isDraining() const noexcept
+{
+    return mDraining.load(std::memory_order_acquire);
+}
+
+std::tuple<bool, bool, std::string> DirectGrpcServer::transceiverHealth() const
+{
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    return {mTransceiverEnabled, mTransceiverOk, mTransceiverMessage};
+}
+
 void DirectGrpcServer::applyBuiltInHealthState()
 {
     if (!mServer)
@@ -1652,6 +1948,7 @@ void DirectGrpcServer::applyBuiltInHealthState()
     health->SetServingStatus("liveness", alive);
     health->SetServingStatus("trtllm.engine.v1.SessionService", serving);
     health->SetServingStatus("trtllm.engine.v1.ControlService", alive);
+    health->SetServingStatus("trtllm.engine.v1.BlobService", alive);
 }
 
 ServerHealthState DirectGrpcServer::transitionHealthStateLocked(
@@ -1788,9 +2085,8 @@ void DirectGrpcServer::broadcastNotice(pbv1::SessionNoticeKind kind, std::string
 
 void DirectGrpcServer::updateCapabilities(pbv1::Capabilities capabilities)
 {
-    auto next = std::make_shared<ProtocolValidator const>(std::move(capabilities));
     std::lock_guard<std::mutex> lock(mSnapshotMu);
-    mValidator = std::move(next);
+    mValidator = std::make_shared<ProtocolValidator const>(std::move(capabilities), mHmacKeys);
 }
 
 void DirectGrpcServer::updateCapabilitiesBytes(std::string_view serializedCapabilities)
@@ -1801,6 +2097,27 @@ void DirectGrpcServer::updateCapabilitiesBytes(std::string_view serializedCapabi
         throw std::invalid_argument("Malformed trtllm.engine.v1.Capabilities protobuf bytes");
     }
     updateCapabilities(std::move(caps));
+}
+
+void DirectGrpcServer::updateDisaggHmacKeys(HmacKeyMap hmacKeys)
+{
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mHmacKeys = std::move(hmacKeys);
+    pbv1::Capabilities capsCopy = mValidator->capabilities();
+    mValidator = std::make_shared<ProtocolValidator const>(std::move(capsCopy), mHmacKeys);
+}
+
+void DirectGrpcServer::updateDisaggHmacKeysAndCapabilitiesBytes(
+    HmacKeyMap hmacKeys, std::string_view serializedCapabilities)
+{
+    pbv1::Capabilities caps;
+    if (!caps.ParseFromArray(serializedCapabilities.data(), static_cast<int>(serializedCapabilities.size())))
+    {
+        throw std::invalid_argument("Malformed trtllm.engine.v1.Capabilities protobuf bytes");
+    }
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mHmacKeys = std::move(hmacKeys);
+    mValidator = std::make_shared<ProtocolValidator const>(std::move(caps), mHmacKeys);
 }
 
 void DirectGrpcServer::updateLoadInfoBytes(std::string const& payload)
@@ -1825,9 +2142,124 @@ void DirectGrpcServer::updateKvCapacityBytes(std::string_view serializedKvCapaci
     mKvCapacity = std::move(cap);
 }
 
+void DirectGrpcServer::setStartupMetrics(std::unordered_map<std::string, double> metricsMs)
+{
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mStartupMetricsMs = std::move(metricsMs);
+}
+
+void DirectGrpcServer::setTransceiverHealth(bool enabled, bool ok, std::string message)
+{
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mTransceiverEnabled = enabled;
+    mTransceiverOk = ok;
+    mTransceiverMessage = std::move(message);
+}
+
+std::optional<std::array<uint8_t, 32U>> DirectGrpcServer::takeRequestDigest(uint64_t sessionId, uint64_t handle)
+{
+    std::lock_guard<std::mutex> lock(mDigestsMu);
+    auto const sIt = mPendingRequestDigests.find(sessionId);
+    if (sIt == mPendingRequestDigests.end())
+    {
+        return std::nullopt;
+    }
+    auto const hIt = sIt->second.find(handle);
+    if (hIt == sIt->second.end())
+    {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 32U> digest = hIt->second;
+    sIt->second.erase(hIt);
+    if (sIt->second.empty())
+    {
+        mPendingRequestDigests.erase(sIt);
+    }
+    return digest;
+}
+
+size_t DirectGrpcServer::broadcastLoraSetChangedBytes(std::string_view serializedLoraSetChanged)
+{
+    pbv1::ServerMessage msg;
+    if (!msg.mutable_lora_set_changed()->ParseFromArray(
+            serializedLoraSetChanged.data(), static_cast<int>(serializedLoraSetChanged.size())))
+    {
+        throw std::invalid_argument("Malformed trtllm.engine.v1.LoraSetChanged protobuf bytes");
+    }
+    std::string wire;
+    msg.SerializeToString(&wire);
+    size_t delivered = 0U;
+    for (auto const& rec : snapshotSessions())
+    {
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(rec->mu);
+            if (rec->accepted && !rec->done && !rec->finishSent && !rec->finishing)
+            {
+                rec->priorityMessages.push_back(wire);
+                queued = true;
+            }
+        }
+        if (queued)
+        {
+            SessionBidiReactor::driveWriteOrFinish(rec, *this);
+            ++delivered;
+        }
+    }
+    return delivered;
+}
+
+uint64_t DirectGrpcServer::pushIterationStatsBytes(std::string_view serializedIterationStats)
+{
+    pbv1::ServerMessage msg;
+    if (!msg.mutable_iteration_stats()->ParseFromArray(
+            serializedIterationStats.data(), static_cast<int>(serializedIterationStats.size())))
+    {
+        throw std::invalid_argument("Malformed trtllm.engine.v1.IterationStats protobuf bytes");
+    }
+    std::string wire;
+    msg.SerializeToString(&wire);
+    auto sessions = snapshotSessions();
+    std::sort(sessions.begin(), sessions.end(),
+        [](std::shared_ptr<SessionRecord> const& a, std::shared_ptr<SessionRecord> const& b)
+        { return a->openSeq < b->openSeq; });
+    for (auto const& rec : sessions)
+    {
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lock(rec->mu);
+            if (rec->accepted && rec->wantIterationStats && !rec->done && !rec->finishSent && !rec->finishing)
+            {
+                if (rec->pendingStatsMessages.size() >= SessionRecord::kMaxPendingStatsMessages)
+                {
+                    rec->pendingStatsMessages.pop_front();
+                }
+                rec->pendingStatsMessages.push_back(std::move(wire));
+                queued = true;
+            }
+        }
+        if (queued)
+        {
+            SessionBidiReactor::driveWriteOrFinish(rec, *this);
+            return rec->sessionId;
+        }
+    }
+    return 0U;
+}
+
 std::shared_ptr<RingBridge> DirectGrpcServer::ringBridge() const noexcept
 {
     return mRingBridge;
+}
+
+std::shared_ptr<NativeBlobStore> DirectGrpcServer::blobStore() const noexcept
+{
+    return mBlobStore;
+}
+
+std::shared_ptr<ControlDispatchBridge> DirectGrpcServer::controlBridge() const noexcept
+{
+    return mControlBridge;
 }
 
 void DirectGrpcServer::pushSessionEvent(SessionEvent event)
@@ -1987,22 +2419,41 @@ bool DirectGrpcServer::tryRegisterSession(std::shared_ptr<SessionRecord> rec)
     {
         return false;
     }
-    mSessions.emplace(rec->sessionId, std::move(rec));
+    uint64_t sid = 0U;
+    do
+    {
+        sid = randomNonZeroId64(kSessionIdMask);
+    } while (mSessions.find(sid) != mSessions.end());
+    rec->sessionId = sid;
+    rec->openSeq = mNextSessionOpenSeq.fetch_add(1U, std::memory_order_acq_rel);
+    mSessions.emplace(sid, std::move(rec));
     return true;
 }
 
-void DirectGrpcServer::unregisterSession(uint64_t sessionId, std::string const& closeReason)
+void DirectGrpcServer::unregisterSession(uint64_t sessionId, std::string const& closeReason, uint64_t consumedFrameSeq,
+    std::vector<uint64_t> undeliveredDoneHandles)
 {
     {
         std::lock_guard<std::mutex> lock(mSessionsMu);
         mSessions.erase(sessionId);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mDigestsMu);
+        mPendingRequestDigests.erase(sessionId);
+    }
+    if (mBlobStore != nullptr)
+    {
+        (void) mBlobStore->releaseSession(sessionId);
     }
     if (!closeReason.empty())
     {
         pushSessionEvent(SessionEvent{.kind = SessionEventKind::kClosed,
             .sessionId = sessionId,
             .frontendLabel = {},
-            .closeReason = closeReason});
+            .closeReason = closeReason,
+            .wantIterationStats = false,
+            .consumedFrameSeq = consumedFrameSeq,
+            .undeliveredDoneHandles = std::move(undeliveredDoneHandles)});
     }
 }
 
@@ -2031,6 +2482,10 @@ void DirectGrpcServer::watchdogLoop()
             }
         }
         auto const now = std::chrono::steady_clock::now();
+        if (mBlobStore != nullptr)
+        {
+            (void) mBlobStore->sweepExpired(now);
+        }
         for (auto const& rec : snapshotSessions())
         {
             bool triggerDrive = false;
@@ -2084,26 +2539,7 @@ void DirectGrpcServer::watchdogLoop()
             auto const timeout = std::chrono::milliseconds(mConfig.controlRpcTimeoutMs);
             for (auto const& rec : controlSnapshot)
             {
-                grpc::GenericCallbackServerContext* ctxToCancel = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(rec->mu);
-                    if (rec->done || rec->cancelRequested || rec->ctx == nullptr || (now - rec->createdAt) < timeout)
-                    {
-                        continue;
-                    }
-                    rec->cancelRequested = true;
-                    rec->cancelling = true;
-                    rec->cancelThread = std::this_thread::get_id();
-                    ctxToCancel = rec->ctx;
-                }
-                ctxToCancel->TryCancel();
-                std::lock_guard<std::mutex> lock(rec->mu);
-                rec->cancelling = false;
-                rec->cancelThread = std::thread::id{};
-                if (rec->done)
-                {
-                    rec->cv.notify_all();
-                }
+                rec->tryCancel(/*force=*/false, now, timeout);
             }
         }
     }
@@ -2178,6 +2614,149 @@ std::tuple<std::vector<uint32_t>, nb::bytes> validateSubmitBatchDetailedPy(Proto
     return {res.acceptedIndices, nb::bytes(out.data(), out.size())};
 }
 
+HmacKeyMap parseHmacKeyDictPy(nb::dict const& keyDict)
+{
+    HmacKeyMap out;
+    for (auto const& [kObj, vObj] : keyDict)
+    {
+        std::string const keyId = nb::cast<std::string>(kObj);
+        if (nb::isinstance<nb::bytes>(vObj))
+        {
+            nb::bytes const raw = nb::cast<nb::bytes>(vObj);
+            out.emplace(keyId, std::string(raw.c_str(), raw.size()));
+        }
+        else if (nb::isinstance<nb::str>(vObj))
+        {
+            out.emplace(keyId, nb::cast<std::string>(vObj));
+        }
+        else
+        {
+            throw std::invalid_argument("HMAC key values must be bytes or str");
+        }
+    }
+    return out;
+}
+
+nb::bytes sha256BytesPy(nb::bytes data)
+{
+    auto const digest = sha256(std::string_view(data.c_str(), data.size()));
+    return nb::bytes(reinterpret_cast<char const*>(digest.data()), digest.size());
+}
+
+nb::bytes hmacSha256BytesPy(nb::bytes key, nb::bytes data)
+{
+    auto const mac = hmacSha256(std::string_view(key.c_str(), key.size()), std::string_view(data.c_str(), data.size()));
+    return nb::bytes(reinterpret_cast<char const*>(mac.data()), mac.size());
+}
+
+nb::bytes signHandoffBytesPy(nb::bytes handoffBytes, std::string const& keyId, nb::bytes secret)
+{
+    pbv1::KvHandoff handoff;
+    if (!handoff.ParseFromArray(handoffBytes.c_str(), static_cast<int>(handoffBytes.size())))
+    {
+        throw std::invalid_argument("Malformed KvHandoff protobuf bytes");
+    }
+    pbv1::SignedHandoff const signedMsg = signHandoff(handoff, std::string_view(secret.c_str(), secret.size()), keyId);
+    std::string wire;
+    signedMsg.SerializeToString(&wire);
+    return nb::bytes(wire.data(), wire.size());
+}
+
+std::tuple<bool, int32_t, std::string, std::string, nb::bytes> verifyAndUnpackHandoffBytesPy(
+    nb::bytes signedBytes, nb::dict const& hmacKeysDict, bool requireSignature, uint32_t maxHandoffBytes)
+{
+    pbv1::SignedHandoff signedMsg;
+    if (!signedMsg.ParseFromArray(signedBytes.c_str(), static_cast<int>(signedBytes.size())))
+    {
+        return {false, static_cast<int32_t>(pbv1::ERROR_CODE_HANDOFF_INVALID), "disagg.handoff",
+            "Malformed SignedHandoff protobuf bytes", nb::bytes("")};
+    }
+    HmacKeyMap const keys = parseHmacKeyDictPy(hmacKeysDict);
+    UnpackHandoffResult const res = verifyAndUnpackHandoff(signedMsg, keys, requireSignature, maxHandoffBytes);
+    if (!res.ok)
+    {
+        return {false, static_cast<int32_t>(res.errorCode), res.field, res.message, nb::bytes("")};
+    }
+    std::string handoffWire;
+    res.handoff.SerializeToString(&handoffWire);
+    return {true, static_cast<int32_t>(pbv1::ERROR_CODE_UNSPECIFIED), "", "",
+        nb::bytes(handoffWire.data(), handoffWire.size())};
+}
+
+nb::bytes signRendezvousTicketBytesPy(nb::bytes ticketBytes, std::string const& keyId, nb::bytes secret)
+{
+    pbv1::RendezvousTicket ticket;
+    if (!ticket.ParseFromArray(ticketBytes.c_str(), static_cast<int>(ticketBytes.size())))
+    {
+        throw std::invalid_argument("Malformed RendezvousTicket protobuf bytes");
+    }
+    pbv1::RendezvousTicket const signedTicket
+        = signRendezvousTicket(std::move(ticket), std::string_view(secret.c_str(), secret.size()), keyId);
+    std::string wire;
+    signedTicket.SerializeToString(&wire);
+    return nb::bytes(wire.data(), wire.size());
+}
+
+std::tuple<bool, int32_t, std::string, std::string> verifyRendezvousTicketBytesPy(nb::bytes ticketBytes,
+    nb::dict const& hmacKeysDict, bool requireSignature, uint64_t nowUnixMs, uint64_t maxClockSkewMs)
+{
+    pbv1::RendezvousTicket ticket;
+    if (!ticket.ParseFromArray(ticketBytes.c_str(), static_cast<int>(ticketBytes.size())))
+    {
+        return {false, static_cast<int32_t>(pbv1::ERROR_CODE_HANDOFF_INVALID), "disagg.rendezvous",
+            "Malformed RendezvousTicket protobuf bytes"};
+    }
+    HmacKeyMap const keys = parseHmacKeyDictPy(hmacKeysDict);
+    uint64_t const nowMs = (nowUnixMs == 0U) ? unixClockMs() : nowUnixMs;
+    DisaggValidationResult const res = verifyRendezvousTicket(ticket, keys, requireSignature, nowMs, maxClockSkewMs);
+    return {res.ok, static_cast<int32_t>(res.errorCode), res.field, res.message};
+}
+
+nb::bytes computeRequestDigestV1BytesPy(nb::bytes requestBytes)
+{
+    std::string raw(requestBytes.c_str(), requestBytes.size());
+    std::string digest;
+    {
+        nb::gil_scoped_release release;
+        pbv1::Request req;
+        if (!req.ParseFromString(raw))
+        {
+            throw std::invalid_argument("Malformed Request protobuf bytes");
+        }
+        digest = computeRequestDigestV1(req);
+    }
+    return nb::bytes(digest.data(), digest.size());
+}
+
+int32_t classifyDisaggRuntimeErrorPy(std::string const& message)
+{
+    return static_cast<int32_t>(classifyDisaggRuntimeError(message));
+}
+
+std::tuple<bool, int32_t, int32_t, std::string, std::string> validateDisaggRequestBytesPy(nb::bytes requestBytes,
+    nb::bytes capsBytes, nb::dict const& hmacKeysDict, uint64_t nowUnixMs, uint64_t maxClockSkewMs)
+{
+    pbv1::Request req;
+    if (!req.ParseFromArray(requestBytes.c_str(), static_cast<int>(requestBytes.size())))
+    {
+        throw std::invalid_argument("Malformed Request protobuf bytes");
+    }
+    pbv1::Capabilities caps;
+    if (capsBytes.size() > 0U && !caps.ParseFromArray(capsBytes.c_str(), static_cast<int>(capsBytes.size())))
+    {
+        throw std::invalid_argument("Malformed Capabilities protobuf bytes");
+    }
+    HmacKeyMap const keys = parseHmacKeyDictPy(hmacKeysDict);
+    uint64_t const nowMs = (nowUnixMs == 0U) ? unixClockMs() : nowUnixMs;
+    DisaggValidationResult const res = validateDisaggRequest(req, caps, keys, nowMs, maxClockSkewMs);
+    if (res.ok)
+    {
+        return {true, static_cast<int32_t>(pbv1::ERROR_CODE_UNSPECIFIED), static_cast<int32_t>(pbv1::RETRY_SCOPE_NONE),
+            "", ""};
+    }
+    return {false, static_cast<int32_t>(res.errorCode), static_cast<int32_t>(res.retryScope), res.field, res.message};
+}
+
 } // namespace
 
 void initDirectEngineServiceBindings(nb::module_& m)
@@ -2202,6 +2781,22 @@ void initDirectEngineServiceBindings(nb::module_& m)
         [](int32_t code, uint32_t effectiveMinor)
         { return static_cast<int32_t>(sanitizeErrorCodeForMinor(static_cast<pbv1::ErrorCode>(code), effectiveMinor)); },
         nb::arg("code"), nb::arg("effective_minor"));
+    m.def("sha256_bytes", &sha256BytesPy, nb::arg("data"));
+    m.def("hmac_sha256_bytes", &hmacSha256BytesPy, nb::arg("key"), nb::arg("data"));
+    m.def("sign_handoff_bytes", &signHandoffBytesPy, nb::arg("handoff_bytes"), nb::arg("key_id") = "",
+        nb::arg("secret") = nb::bytes(""));
+    m.def("verify_and_unpack_handoff_bytes", &verifyAndUnpackHandoffBytesPy, nb::arg("signed_bytes"),
+        nb::arg("hmac_keys") = nb::dict{}, nb::arg("require_signature") = false, nb::arg("max_handoff_bytes") = 0U);
+    m.def("sign_rendezvous_ticket_bytes", &signRendezvousTicketBytesPy, nb::arg("ticket_bytes"), nb::arg("key_id") = "",
+        nb::arg("secret") = nb::bytes(""));
+    m.def("verify_rendezvous_ticket_bytes", &verifyRendezvousTicketBytesPy, nb::arg("ticket_bytes"),
+        nb::arg("hmac_keys") = nb::dict{}, nb::arg("require_signature") = false, nb::arg("now_unix_ms") = 0U,
+        nb::arg("max_clock_skew_ms") = 30000U);
+    m.def("compute_request_digest_v1_bytes", &computeRequestDigestV1BytesPy, nb::arg("request_bytes"));
+    m.def("classify_disagg_runtime_error", &classifyDisaggRuntimeErrorPy, nb::arg("message"));
+    m.def("validate_disagg_request_bytes", &validateDisaggRequestBytesPy, nb::arg("request_bytes"),
+        nb::arg("capabilities_bytes") = nb::bytes(""), nb::arg("hmac_keys") = nb::dict{}, nb::arg("now_unix_ms") = 0U,
+        nb::arg("max_clock_skew_ms") = 30000U);
 
     nb::class_<NegotiatedVersion>(m, "NegotiatedVersion")
         .def_ro("ok", &NegotiatedVersion::ok)
@@ -2225,7 +2820,123 @@ void initDirectEngineServiceBindings(nb::module_& m)
         .def_ro("kind", &SessionEvent::kind)
         .def_ro("session_id", &SessionEvent::sessionId)
         .def_ro("frontend_label", &SessionEvent::frontendLabel)
-        .def_ro("close_reason", &SessionEvent::closeReason);
+        .def_ro("close_reason", &SessionEvent::closeReason)
+        .def_ro("want_iteration_stats", &SessionEvent::wantIterationStats)
+        .def_ro("consumed_frame_seq", &SessionEvent::consumedFrameSeq)
+        .def_ro("undelivered_done_handles", &SessionEvent::undeliveredDoneHandles);
+
+    nb::enum_<BlobLookupStatus>(m, "BlobLookupStatus")
+        .value("OK", BlobLookupStatus::kOk)
+        .value("NOT_FOUND", BlobLookupStatus::kNotFound)
+        .value("PERMISSION_DENIED", BlobLookupStatus::kPermissionDenied);
+
+    nb::class_<BlobReleaseEvent>(m, "BlobReleaseEvent")
+        .def_ro("session_id", &BlobReleaseEvent::sessionId)
+        .def_ro("blob_ids", &BlobReleaseEvent::blobIds)
+        .def_ro("handles", &BlobReleaseEvent::handles);
+
+    nb::class_<BlobStoreStats>(m, "BlobStoreStats")
+        .def_ro("host_bytes_used", &BlobStoreStats::hostBytesUsed)
+        .def_ro("host_quota_bytes", &BlobStoreStats::hostQuotaBytes)
+        .def_ro("session_quota_bytes", &BlobStoreStats::sessionQuotaBytes)
+        .def_ro("reserved_bytes", &BlobStoreStats::reservedBytes)
+        .def_ro("blob_count", &BlobStoreStats::blobCount)
+        .def_ro("expired_count", &BlobStoreStats::expiredCount)
+        .def_ro("released_count", &BlobStoreStats::releasedCount);
+
+    nb::class_<NativeBlobStore>(m, "NativeBlobStore")
+        .def(
+            "put_blob",
+            [](NativeBlobStore& self, uint64_t sessionId, nb::bytes data, std::optional<uint64_t> handle,
+                uint32_t ttlMs) -> std::tuple<bool, uint64_t, nb::bytes>
+            {
+                auto stored = self.putBlob(sessionId, std::string(data.c_str(), data.size()), handle, ttlMs);
+                if (stored == nullptr)
+                {
+                    return {false, 0U, nb::bytes("")};
+                }
+                return {true, stored->blobId,
+                    nb::bytes(reinterpret_cast<char const*>(stored->sha256Digest.data()), stored->sha256Digest.size())};
+            },
+            nb::arg("session_id"), nb::arg("data"), nb::arg("handle") = std::nullopt, nb::arg("ttl_ms") = 0U)
+        .def(
+            "get_blob",
+            [](NativeBlobStore& self, uint64_t requesterSessionId, uint64_t blobId)
+                -> std::tuple<BlobLookupStatus, nb::bytes, nb::bytes, uint64_t, std::optional<uint64_t>>
+            {
+                auto const res = self.getBlob(requesterSessionId, blobId);
+                if (res.status != BlobLookupStatus::kOk || res.blob == nullptr || res.blob->data == nullptr)
+                {
+                    return {res.status, nb::bytes(""), nb::bytes(""), 0U, std::nullopt};
+                }
+                return {BlobLookupStatus::kOk, nb::bytes(res.blob->data->data(), res.blob->data->size()),
+                    nb::bytes(
+                        reinterpret_cast<char const*>(res.blob->sha256Digest.data()), res.blob->sha256Digest.size()),
+                    res.blob->sessionId, res.blob->handle};
+            },
+            nb::arg("requester_session_id"), nb::arg("blob_id"))
+        .def("release_blobs", &NativeBlobStore::releaseBlobs, nb::arg("session_id"),
+            nb::arg("blob_ids") = std::vector<uint64_t>{}, nb::arg("handles") = std::vector<uint64_t>{})
+        .def("release_session", &NativeBlobStore::releaseSession, nb::arg("session_id"))
+        .def("poll_release_events", &NativeBlobStore::pollReleaseEvents)
+        .def("sweep_expired", [](NativeBlobStore& self) { return self.sweepExpired(); })
+        .def("session_bytes_used", &NativeBlobStore::sessionBytesUsed, nb::arg("session_id"))
+        .def("stats", &NativeBlobStore::stats);
+
+    nb::class_<ControlUnaryCall>(m, "ControlUnaryCall")
+        .def_ro("call_id", &ControlUnaryCall::callId)
+        .def_ro("method", &ControlUnaryCall::method)
+        .def_prop_ro("request_bytes",
+            [](ControlUnaryCall const& c) { return nb::bytes(c.requestBytes.data(), c.requestBytes.size()); })
+        .def_ro("peer", &ControlUnaryCall::peer);
+
+    nb::enum_<KvStreamEventKind>(m, "KvStreamEventKind")
+        .value("OPENED", KvStreamEventKind::kOpened)
+        .value("CLOSED", KvStreamEventKind::kClosed);
+
+    nb::class_<KvStreamEvent>(m, "KvStreamEvent")
+        .def_ro("kind", &KvStreamEvent::kind)
+        .def_ro("stream_id", &KvStreamEvent::streamId)
+        .def_ro("has_from_event_id", &KvStreamEvent::hasFromEventId)
+        .def_ro("from_event_id", &KvStreamEvent::fromEventId);
+
+    nb::class_<ControlDispatchBridge>(m, "ControlDispatchBridge")
+        .def("set_handler_active", &ControlDispatchBridge::setHandlerActive, nb::arg("active"))
+        .def_prop_ro("is_handler_active", &ControlDispatchBridge::isHandlerActive)
+        .def("wait_for_work", &ControlDispatchBridge::waitForWork, nb::arg("timeout_ms") = 10U,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("poll_unary_calls", &ControlDispatchBridge::pollUnaryCalls, nb::arg("max_items") = 64U)
+        .def("poll_kv_stream_events", &ControlDispatchBridge::pollKvStreamEvents)
+        .def(
+            "complete_unary_call",
+            [](ControlDispatchBridge& self, uint64_t callId, int32_t statusCode, std::string const& message,
+                nb::bytes responseBytes)
+            {
+                std::string payload(responseBytes.c_str(), responseBytes.size());
+                nb::gil_scoped_release release;
+                return self.completeUnaryCall(callId, statusCode, message, std::move(payload));
+            },
+            nb::arg("call_id"), nb::arg("status_code"), nb::arg("message") = "",
+            nb::arg("response_bytes") = nb::bytes(""))
+        .def(
+            "push_kv_event_batch",
+            [](ControlDispatchBridge& self, uint64_t streamId, nb::bytes responseBytes)
+            {
+                std::string payload(responseBytes.c_str(), responseBytes.size());
+                nb::gil_scoped_release release;
+                return self.pushKvEventBatch(streamId, std::move(payload));
+            },
+            nb::arg("stream_id"), nb::arg("response_bytes"))
+        .def(
+            "finish_kv_stream",
+            [](ControlDispatchBridge& self, uint64_t streamId, int32_t statusCode, std::string const& message)
+            {
+                nb::gil_scoped_release release;
+                self.finishKvStream(streamId, statusCode, message);
+            },
+            nb::arg("stream_id"), nb::arg("status_code") = 0, nb::arg("message") = "")
+        .def_prop_ro("active_kv_stream_count", &ControlDispatchBridge::activeKvStreamCount)
+        .def_prop_ro("pending_unary_call_count", &ControlDispatchBridge::pendingUnaryCallCount);
 
     nb::enum_<CoalesceStatus>(m, "CoalesceStatus")
         .value("EMPTY", CoalesceStatus::kEmpty)
@@ -2265,7 +2976,7 @@ void initDirectEngineServiceBindings(nb::module_& m)
 
     nb::class_<ProtocolValidator>(m, "ProtocolValidator")
         .def(nb::new_(
-                 [](nb::bytes capsBytes)
+                 [](nb::bytes capsBytes, nb::dict const& hmacKeysDict)
                  {
                      pbv1::Capabilities caps;
                      if (capsBytes.size() > 0U
@@ -2273,9 +2984,14 @@ void initDirectEngineServiceBindings(nb::module_& m)
                      {
                          throw std::invalid_argument("Malformed Capabilities protobuf bytes");
                      }
-                     return ProtocolValidator(std::move(caps));
+                     return ProtocolValidator(std::move(caps), parseHmacKeyDictPy(hmacKeysDict));
                  }),
-            nb::arg("capabilities_bytes") = nb::bytes(""))
+            nb::arg("capabilities_bytes") = nb::bytes(""), nb::arg("hmac_keys") = nb::dict{})
+        .def(
+            "set_hmac_keys",
+            [](ProtocolValidator& self, nb::dict const& hmacKeysDict)
+            { self.setHmacKeys(parseHmacKeyDictPy(hmacKeysDict)); },
+            nb::arg("hmac_keys"))
         .def("filter_capabilities_bytes", &filterCapsPy, nb::arg("effective_minor"))
         .def("validate_submit_batch_detailed", &validateSubmitBatchDetailedPy, nb::arg("batch_bytes"),
             nb::arg("batch_seq") = 1U, nb::arg("effective_minor") = kDirectProtocolMinor, nb::arg("draining") = false,
@@ -2307,6 +3023,10 @@ void initDirectEngineServiceBindings(nb::module_& m)
             "build_next_message",
             [](FrameCoalescer& self, SessionOutbox& outbox) { return self.buildNextMessage(outbox); },
             nb::arg("outbox"))
+        .def(
+            "collect_undelivered_done_handles",
+            [](FrameCoalescer& self, SessionOutbox& outbox) { return self.collectUndeliveredDoneHandles(&outbox); },
+            nb::arg("outbox"))
         .def("stats", &FrameCoalescer::stats, nb::arg("outbox"));
 
     nb::class_<DirectServerConfig>(m, "DirectServerConfig")
@@ -2334,6 +3054,9 @@ void initDirectEngineServiceBindings(nb::module_& m)
         .def_rw("max_concurrent_control_rpcs", &DirectServerConfig::maxConcurrentControlRpcs)
         .def_rw("control_rpc_timeout_ms", &DirectServerConfig::controlRpcTimeoutMs)
         .def_rw("session_blob_quota_bytes", &DirectServerConfig::sessionBlobQuotaBytes)
+        .def_rw("host_blob_quota_bytes", &DirectServerConfig::hostBlobQuotaBytes)
+        .def_rw("blob_ttl_ms", &DirectServerConfig::blobTtlMs)
+        .def_rw("blob_fetch_chunk_bytes", &DirectServerConfig::blobFetchChunkBytes)
         .def_rw("max_receive_message_bytes", &DirectServerConfig::maxReceiveMessageBytes)
         .def_rw("max_send_message_bytes", &DirectServerConfig::maxSendMessageBytes)
         .def_rw("host_build", &DirectServerConfig::hostBuild);
@@ -2347,6 +3070,8 @@ void initDirectEngineServiceBindings(nb::module_& m)
         .def_prop_ro("bound_address", &DirectGrpcServer::boundAddress)
         .def_prop_ro("bound_port", &DirectGrpcServer::boundPort)
         .def_prop_ro("health_state", &DirectGrpcServer::healthState)
+        .def("is_draining", &DirectGrpcServer::isDraining)
+        .def("transceiver_health", &DirectGrpcServer::transceiverHealth)
         .def("set_health_state", &DirectGrpcServer::setHealthState, nb::arg("state"), nb::arg("detail") = "",
             nb::call_guard<nb::gil_scoped_release>())
         .def("enter_draining", &DirectGrpcServer::enterDraining, nb::arg("message") = "host draining",
@@ -2362,6 +3087,19 @@ void initDirectEngineServiceBindings(nb::module_& m)
             { self.updateCapabilitiesBytes(std::string_view(raw.c_str(), raw.size())); },
             nb::arg("capabilities_bytes"))
         .def(
+            "update_disagg_hmac_keys",
+            [](DirectGrpcServer& self, nb::dict const& hmacKeysDict)
+            { self.updateDisaggHmacKeys(parseHmacKeyDictPy(hmacKeysDict)); },
+            nb::arg("hmac_keys"))
+        .def(
+            "update_disagg_hmac_keys_and_capabilities_bytes",
+            [](DirectGrpcServer& self, nb::dict const& hmacKeysDict, nb::bytes raw)
+            {
+                self.updateDisaggHmacKeysAndCapabilitiesBytes(
+                    parseHmacKeyDictPy(hmacKeysDict), std::string_view(raw.c_str(), raw.size()));
+            },
+            nb::arg("hmac_keys"), nb::arg("capabilities_bytes"))
+        .def(
             "update_load_info_bytes",
             [](DirectGrpcServer& self, nb::bytes raw)
             { self.updateLoadInfoBytes(std::string(raw.c_str(), raw.size())); },
@@ -2371,7 +3109,39 @@ void initDirectEngineServiceBindings(nb::module_& m)
             [](DirectGrpcServer& self, nb::bytes raw)
             { self.updateKvCapacityBytes(std::string_view(raw.c_str(), raw.size())); },
             nb::arg("kv_capacity_bytes"))
+        .def("set_startup_metrics", &DirectGrpcServer::setStartupMetrics, nb::arg("metrics_ms"))
+        .def("set_transceiver_health", &DirectGrpcServer::setTransceiverHealth, nb::arg("enabled"), nb::arg("ok"),
+            nb::arg("message") = "")
+        .def(
+            "take_request_digest",
+            [](DirectGrpcServer& self, uint64_t sessionId, uint64_t handle) -> nb::bytes
+            {
+                auto const digest = self.takeRequestDigest(sessionId, handle);
+                return digest.has_value() ? nb::bytes(reinterpret_cast<char const*>(digest->data()), digest->size())
+                                          : nb::bytes("", 0);
+            },
+            nb::arg("session_id"), nb::arg("handle"))
+        .def(
+            "broadcast_lora_set_changed_bytes",
+            [](DirectGrpcServer& self, nb::bytes raw)
+            {
+                std::string payload(raw.c_str(), raw.size());
+                nb::gil_scoped_release release;
+                return self.broadcastLoraSetChangedBytes(payload);
+            },
+            nb::arg("lora_set_changed_bytes"))
+        .def(
+            "push_iteration_stats_bytes",
+            [](DirectGrpcServer& self, nb::bytes raw)
+            {
+                std::string payload(raw.c_str(), raw.size());
+                nb::gil_scoped_release release;
+                return self.pushIterationStatsBytes(payload);
+            },
+            nb::arg("iteration_stats_bytes"))
         .def("ring_bridge", &DirectGrpcServer::ringBridge)
+        .def("blob_store", &DirectGrpcServer::blobStore)
+        .def("control_bridge", &DirectGrpcServer::controlBridge)
         .def("poll_session_events", &DirectGrpcServer::pollSessionEvents)
         .def("poll_cancel_events", &DirectGrpcServer::pollCancelEvents)
         .def("get_session_outbox", &DirectGrpcServer::getSessionOutbox, nb::arg("session_id"))
