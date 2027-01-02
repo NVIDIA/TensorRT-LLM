@@ -38,10 +38,22 @@ import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.nvgpu.cpasync.copy import CopyBulkTensorTileG2SMulticastTrait
 from cutlass.cute.typing import AddressSpace
-from cutlass.cutlass_dsl import Int32
+from cutlass.cutlass_dsl import Boolean, Int32, Int64
 
-from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from .....helpers.ptx_helpers import barrier_sync_unaligned
+from .....api import (
+    ImplDesc,
+    KernelComponent,
+    OptionalRequirement,
+    ProblemDesc,
+    StaticOrRuntimeIntegerType,
+)
+from .....helpers import scale_codes
+from .....helpers.cluster_pipeline import mbarrier_arrive_release_cluster, with_cluster_acquire_full
+
+try:  # the code-chunk barriers
+    from cutlass.pipeline import MbarrierArray as _MbarrierArray
+except ImportError:  # pragma: no cover - older CuTe DSL layouts
+    from cutlass.pipeline.sm90 import MbarrierArray as _MbarrierArray
 from .....helpers.cute_py_helpers import (
     Tcgen05MmaInstruction,
     Tcgen05TmemPlan,
@@ -49,25 +61,40 @@ from .....helpers.cute_py_helpers import (
     tcgen05_block_scaled_acc_dtype,
     tcgen05_smem_alloc_type,
 )
-from .....helpers.dsl_helpers import ReadyFlag, wait_ready, mark_alignment, spin_wait, tma_multicast_mask
+from .....helpers.dsl_helpers import (
+    ReadyFlag,
+    mark_alignment,
+    spin_wait,
+    tma_multicast_mask,
+    wait_ready,
+)
 from .....helpers.iket_compat import iket
+from .....helpers.ptx_helpers import TmaCacheHintEvictFirst, barrier_sync_unaligned, tma_load_1d
 from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.utils import ceil_div, round_up
 from .....quant_def import QuantKind
+from ....blackwell.custom_mix_cga_helpers import (
+    bind_executable_tma_load_fields,
+    make_executable_tma_atom_or_pair,
+)
 from ....schedulers.base import SchedulerConsumer
 from ....schedulers.fc12_mapping import BlockPhase
+from ..local_mega.tma_gather import sm107_tma_gather4_load
 from . import dynamic_mainloop
 from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
 from .shared_expert_mainloop import SharedKindMainloopMixin
-from ..local_mega.tma_gather import sm107_tma_gather4_load
-from ....blackwell.custom_mix_cga_helpers import bind_executable_tma_load_fields, make_executable_tma_atom_or_pair
 
 
-def _bind_tma_issue(exec_atom: cute.CopyAtom, tma_barrier: cute.Pointer, mcast_mask) -> cute.CopyAtom:
-    """Bind one stage's barrier (and, on multicast atoms, the mask) to an executable TMA load atom."""
+def _bind_tma_issue(
+    exec_atom: cute.CopyAtom, tma_barrier: cute.Pointer, mcast_mask, cache_policy: Optional[Int64] = None
+) -> cute.CopyAtom:
+    """Bind one stage's barrier (and, on multicast atoms, the mask; with ``cache_policy``, the load's L2 cache
+    policy) to an executable TMA load atom."""
     if not isinstance(exec_atom._trait, CopyBulkTensorTileG2SMulticastTrait):
         mcast_mask = None
-    return bind_executable_tma_load_fields(exec_atom, tma_bar_ptr=tma_barrier, tma_desc_ptr=None, mcast_mask=mcast_mask)
+    return bind_executable_tma_load_fields(
+        exec_atom, tma_bar_ptr=tma_barrier, tma_desc_ptr=None, mcast_mask=mcast_mask, cache_policy=cache_policy
+    )
 
 class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, KernelComponent):
     """Own all Rubin load, MMA, pipeline, SMEM, and TMEM mainloop state."""
@@ -88,6 +115,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
     tmem_deallocation_mbarrier_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.tmem_deallocation_mbarrier"
     tmem_allocation_barrier_id: ClassVar[int] = 2
     fc1_gather_sync_barrier_id: ClassVar[int] = 3
+    # weight_scale_codes: per weight stage, its code chunk's barrier and the decode warpgroup's action.
+    scale_code_mbarriers_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.scale_code_mbarriers"
+    scale_code_meta_region: ClassVar[str] = "rubin.genphase_fc12.mainloop.scale_code_meta"
+    scale_decode_barrier_id: ClassVar[int] = 15
+    CODE_STOP: ClassVar[int] = 0
+    CODE_DECODE: ClassVar[int] = 1
+    CODE_PASS: ClassVar[int] = 2
     # Four warps rather than one because the gather4 row operands live in uniform
     # registers and stay live across the whole K-tile loop: the per-warp row count
     # is the uniform register pressure, so splitting it is what keeps it bounded.
@@ -145,6 +179,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             "mainloop_smem_budget_bytes": int,
             "num_accumulator_consumer_warps_per_cta": int,
             "sf_padding_block": int,
+            # Routed SFs come as exponent-offset codes (helpers/scale_codes.py) that a decode warpgroup expands in SMEM.
+            "weight_scale_codes": OptionalRequirement(bool),
+            # L2 evict-first weight / SF loads: decode streams each tile about once; keep L2 for what others re-read.
+            "weight_evict_first": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -168,9 +206,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         self.tmem_plan = impl_desc["tmem_plan"]
         self.mainloop_smem_budget_bytes = impl_desc["mainloop_smem_budget_bytes"]
         self.num_accumulator_consumer_warps_per_cta = impl_desc["num_accumulator_consumer_warps_per_cta"]
+        self.weight_scale_codes = bool(impl_desc.get("weight_scale_codes", False))
+        self.weight_evict_first = bool(impl_desc.get("weight_evict_first", False))
 
         self.architecture = "sm_107"
         self.mma_cta_count = 2 if self.use_2cta_instrs else 1
+        # The peer CTA's decode warpgroup completes the leader's weight stages with scales the leader's MMA reads.
+        self.scale_handoff_across_ctas = self.weight_scale_codes and self.mma_cta_count == 2
         self.instruction_k = self.mma_instruction_mnk[2]
         self.num_mma_instructions_per_ab_stage = self.mma_tiler_mnk[2] // self.instruction_k
         self._validate_configuration()
@@ -263,6 +305,17 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             if self.num_tma_load_bytes % 2 != 0:
                 raise ValueError("Genphase MegaMoE total AB transaction bytes must split evenly across two arrivals.")
         self.ab_pipeline_tx_count_per_producer = self.num_tma_load_bytes // 2
+        if self.weight_scale_codes:
+            self._validate_weight_scale_codes()
+            if self.shared_enabled and not self.heterogeneous_shared:
+                # A same-kind shared expert takes the routed load path, whose stages would all be decoded.
+                raise ValueError("weight_scale_codes supports a fused shared expert of another quant kind only.")
+            # Routed SFs arrive on their code-chunk barrier once decoded; shared-expert SFs keep the TMA count.
+            self.weight_pipeline_tx_count = self.a_stage_tma_bytes
+            routed_tma_bytes = self.num_tma_load_bytes - self.sfa_stage_tma_bytes
+            if not self.uses_asymmetric_ab_stages and routed_tma_bytes % 2 != 0:
+                raise ValueError("weight_scale_codes: the routed AB bytes must split evenly across two arrivals.")
+            self.ab_pipeline_tx_count_per_producer = routed_tma_bytes // 2
         if self.heterogeneous_shared:
             # Shared tiles override the barrier's static expectation per producer (``expected_tx``).
             self.shared_weight_tx_count = self.shared_a_stage_tma_bytes + self.shared_sfa_stage_tma_bytes
@@ -430,6 +483,27 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         smem_workspace.register_mbarrier(self.acc_pipeline_mbarriers_region, self.num_accumulator_pipeline_stages * 2)
         smem_workspace.register_mbarrier(self.tmem_deallocation_mbarrier_region, 1)
         smem_workspace.register_tensor(self.tmem_holding_buffer_region, cutlass.Int32, (1,), byte_alignment=8)
+        if self.weight_scale_codes:
+            smem_workspace.register_mbarrier(self.scale_code_mbarriers_region, self.num_weight_ab_stages)
+            smem_workspace.register_tensor(
+                self.scale_code_meta_region, cutlass.Int32, (self.num_weight_ab_stages,), byte_alignment=4
+            )
+
+    def _validate_weight_scale_codes(self) -> None:
+        """The codes describe 128-row CTA tiles of 256-wide K, one 2048-byte E4M3 stage each,
+        loaded by this CTA alone."""
+        if (
+            self.quant_kind != QuantKind.nvfp4
+            or self.sf_vec_size != 16
+            or self.cta_tile_m != scale_codes.CTA_ROWS
+            or self.mma_tile_k != scale_codes.K_TILE
+            or self.is_a_mcast
+            or self.sfa_stage_tma_bytes != scale_codes.SF_STAGE_BYTES * self.mma_cta_count
+            or self.sfa_smem_region.nbytes != scale_codes.SF_STAGE_BYTES * self.num_weight_ab_stages
+        ):
+            raise ValueError(
+                "weight_scale_codes needs NVFP4 weights in 128-row CTA tiles of 256-wide K, without A multicast."
+            )
 
     @property
     def n64_decode_tile(self) -> Tuple[int, int, int]:
@@ -503,6 +577,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             sfa_stage_bytes = max(sfa_stage_bytes, shared_stage_one_regions[2].nbytes)
             sfb_stage_bytes = max(sfb_stage_bytes, shared_stage_one_regions[3].nbytes)
         weight_stage_cost_bytes = a_stage_bytes + sfa_stage_bytes + 2 * mbarrier_bytes
+        if self.weight_scale_codes:
+            # the stage's code barrier and its meta word
+            weight_stage_cost_bytes += mbarrier_bytes + 4
         token_stage_cost_bytes = b_stage_bytes + sfb_stage_bytes + 2 * mbarrier_bytes
 
         def plan_stages() -> Tuple[int, int]:
@@ -964,6 +1041,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         self.fc1_k_tile_count = ceil_div(bound_hidden_size, self.mma_tile_k)
         self.fc2_k_tile_count = ceil_div(bound_intermediate_gateup_size // 2, self.mma_tile_k)
         self._set_shared_k_tile_counts()
+        if cutlass.const_expr(self.weight_scale_codes):
+            self.scale_code_meta = smem_workspace.tensor(self.scale_code_meta_region, smem_base)
+            self.sfa_smem_address = smem_workspace.ptr(self.sfa_smem_tensor_region, smem_base).toint()
+            # 128-row CTA tiles per expert: FC1's rows are the gate/up outputs, FC2's the hidden ones.
+            self.fc1_code_m_tiles = bound_intermediate_gateup_size // scale_codes.CTA_ROWS
+            self.fc2_code_m_tiles = bound_hidden_size // scale_codes.CTA_ROWS
         self.sfb_vmnk_coord = (0, cta_coord_in_cluster[0], cta_coord_in_cluster[1], cta_coord_in_cluster[2])
 
     @cute.jit
@@ -976,10 +1059,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         Gather-B never arrives: it only lets its completions decrement the byte
         count that TMA-B already registered.
         """
-        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2)
+        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 2 + self._scale_decode_arrivals())
         num_tma_consumers = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_tma_consumers)
-        return pipeline.PipelineTmaUmma.create(
+        ab_pipeline = pipeline.PipelineTmaUmma.create(
             barrier_storage=smem_workspace.ptr(self.ab_pipeline_mbarriers_region, smem_base),
             num_stages=self.num_ab_pipeline_stages,
             producer_group=producer_group,
@@ -988,6 +1071,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             cta_layout_vmnk=self.cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(self.scale_handoff_across_ctas):
+            ab_pipeline = with_cluster_acquire_full(ab_pipeline)
+        return ab_pipeline
 
     @cute.jit
     def create_weight_pipeline(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> pipeline.PipelineAsync:
@@ -997,10 +1083,10 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         issues -- unlike the shared pipeline, where two producers each register
         half of a combined count that matches neither warp's traffic.
         """
-        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
+        producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1 + self._scale_decode_arrivals())
         num_tma_consumers = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_tma_consumers)
-        return pipeline.PipelineTmaUmma.create(
+        weight_pipeline = pipeline.PipelineTmaUmma.create(
             barrier_storage=smem_workspace.ptr(self.ab_pipeline_mbarriers_region, smem_base),
             num_stages=self.num_weight_ab_stages,
             producer_group=producer_group,
@@ -1009,6 +1095,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             cta_layout_vmnk=self.cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(self.scale_handoff_across_ctas):
+            weight_pipeline = with_cluster_acquire_full(weight_pipeline)
+        return weight_pipeline
 
     @cute.jit
     def create_token_pipeline(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> pipeline.PipelineAsync:
@@ -1030,6 +1119,21 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             tx_count=self.token_pipeline_tx_count,
             cta_layout_vmnk=self.cluster_layout_vmnk,
             defer_sync=True,
+        )
+
+    def _scale_decode_arrivals(self) -> int:
+        """Extra arrivals on a weight stage's full barrier: one decode warpgroup per CTA of the MMA pair."""
+        return self.mma_cta_count if self.weight_scale_codes else 0
+
+    def create_scale_code_barriers(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer):
+        """Per weight stage, the barrier TMA-A's code chunk (or a bare arrival) completes for the decode warpgroup."""
+        if not self.weight_scale_codes:
+            return None
+        return _MbarrierArray(
+            barrier_storage=smem_workspace.ptr(self.scale_code_mbarriers_region, smem_base),
+            num_stages=self.num_weight_ab_stages,
+            agent=(pipeline.PipelineOp.TmaLoad, pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)),
+            tx_count=scale_codes.CHUNK_BYTES,
         )
 
     @cute.jit
@@ -1148,11 +1252,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         expected_tx: Optional[Int32] = None,
         progress_mbarrier=None,
         claim_gate_k_tile: Optional[Int32] = None,
+        scale_code_mode: cutlass.Constexpr[int] = 0,
+        scale_code_barriers=None,
+        code_base: Optional[Int64] = None,
+        code_m_tiles: Optional[Int32] = None,
+        cache_policy: Optional[Int64] = None,
     ) -> pipeline.PipelineState:
-        """Load one tile's A/SFA k tiles; ``kind`` bundles MMA, tiler, template views, SMEM tensors and extension.
-
-        With ``claim_gate_k_tile``, TMA-A arrives on ``progress_mbarrier`` (the scheduler warp's claim gate) right
-        before it loads that k tile of the unit."""
+        """Load one tile's A/SFA k tiles; ``CODE_DECODE`` loads code chunks in place of the SFA for the decode
+        warpgroup, and with ``claim_gate_k_tile`` TMA-A arrives on ``progress_mbarrier`` before that k tile."""
         (
             tiled_mma,
             mma_tiler_mnk,
@@ -1191,6 +1298,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         mma_tile_m = kernel_extension.local_tile_m(work_tile) // self.mma_cta_count
         global_a_slice = partitioned_global_a[(None, mma_tile_m, None, 0)]
         global_sfa_slice = partitioned_global_sfa[(None, mma_tile_m, None, 0)]
+        code_address = Int64(0)
+        if cutlass.const_expr(scale_code_mode == self.CODE_DECODE):
+            code_address = self._scale_code_chunk(code_base, work_tile, mma_tile_m, code_m_tiles, k_tile_count)
 
         empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
         for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
@@ -1205,16 +1315,91 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             if k_tile_idx + 1 < k_tile_count:
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
             cute.copy(
-                _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask),
+                _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask, cache_policy),
                 global_a_slice[(None, k_tile_idx)],
                 partitioned_smem_a[(None, stage_index)],
             )
-            cute.copy(
-                _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask),
-                global_sfa_slice[(None, k_tile_idx)],
-                partitioned_smem_sfa[(None, stage_index)],
-            )
+            if cutlass.const_expr(scale_code_mode == self.CODE_DECODE):
+                self._load_scale_codes(scale_code_barriers, stage_index, code_address)
+                code_address = code_address + Int64(scale_codes.CHUNK_BYTES)
+            else:
+                cute.copy(
+                    _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask, cache_policy),
+                    global_sfa_slice[(None, k_tile_idx)],
+                    partitioned_smem_sfa[(None, stage_index)],
+                )
+                if cutlass.const_expr(scale_code_mode == self.CODE_PASS):
+                    self._signal_scale_codes(scale_code_barriers, stage_index, self.CODE_PASS)
         return ab_pipeline_state
+
+    @cute.jit
+    def _scale_code_chunk(self, codes_base: Int64, work_tile, mma_tile_m: Int32, code_m_tiles, k_tile_count) -> Int64:
+        """Address of the code chunk of this CTA's 128-row tile at K tile 0; the K tiles follow
+        one chunk apart. Chunks are stored (expert, 128-row tile, K tile)."""
+        cta_tile_m = mma_tile_m * Int32(self.mma_cta_count) + self.mma_cta_index
+        chunk = (work_tile.expert_idx * Int32(code_m_tiles) + cta_tile_m) * Int32(k_tile_count)
+        return codes_base + Int64(chunk) * Int64(scale_codes.CHUNK_BYTES)
+
+    @cute.jit
+    def _load_scale_codes(self, scale_code_barriers, stage_index: Int32, chunk_address: Int64) -> None:
+        """Bulk-load one code chunk into the tail of the stage's scale-factor buffer it expands into."""
+        barrier = scale_code_barriers.get_barrier(stage_index)
+        with cute.arch.elect_one():
+            self.scale_code_meta[stage_index] = Int32(self.CODE_DECODE)
+            cute.arch.mbarrier_arrive_and_expect_tx(barrier, scale_codes.CHUNK_BYTES)
+            tma_load_1d(
+                self.sfa_smem_tensor.iterator
+                + (stage_index * Int32(scale_codes.SF_STAGE_BYTES) + Int32(scale_codes.CHUNK_OFFSET)),
+                chunk_address,
+                barrier,
+                Int32(scale_codes.CHUNK_BYTES),
+            )
+
+    @cute.jit
+    def _signal_scale_codes(self, scale_code_barriers, stage_index: Int32, meta: int) -> None:
+        """Hand the decode warpgroup a stage without a chunk: one whose scales are not coded, or the end."""
+        with cute.arch.elect_one():
+            self.scale_code_meta[stage_index] = Int32(meta)
+            cute.arch.mbarrier_arrive(scale_code_barriers.get_barrier(stage_index))
+
+    @cute.jit
+    def run_scale_decode(self, *, ab_pipeline: pipeline.PipelineAsync, scale_code_barriers, first_thread: int) -> None:
+        """Run the decode warpgroup (a thread per weight row): expand each weight stage's code chunk into its E4M3
+        scale factors in place, then add this CTA's arrival to the stage's full barrier in the pair's leader CTA."""
+        thread_idx, _, _ = cute.arch.thread_idx()
+        row = thread_idx - Int32(first_thread)
+        # The row's word in each 128x4 scale atom (32x4x4 byte order); a K tile's four atoms lie 512 bytes apart.
+        sf_row_offset = (row % Int32(32)) * Int32(16) + (row // Int32(32)) * Int32(4)
+        leader_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) - self.mma_cta_index
+        stage = Int32(0)
+        phase = Int32(0)
+        active = Boolean(True)
+        while active:
+            cute.arch.mbarrier_wait(scale_code_barriers.get_barrier(stage), phase)
+            meta = self.scale_code_meta[stage]
+            if meta == Int32(self.CODE_STOP):
+                active = Boolean(False)
+            else:
+                if meta == Int32(self.CODE_DECODE):
+                    sf_stage = self.sfa_smem_address + stage * Int32(scale_codes.SF_STAGE_BYTES)
+                    code_word = scale_codes.ld_shared_u32(sf_stage + Int32(scale_codes.CHUNK_OFFSET) + row * Int32(4))
+                    # Every row holds its word before any row overwrites the chunk.
+                    cute.arch.barrier(barrier_id=self.scale_decode_barrier_id, number_of_threads=scale_codes.CTA_ROWS)
+                    scale_codes.expand_scale_row(code_word, sf_stage + sf_row_offset)
+                    # The MMA's scale-factor copy reads the stage through the async proxy.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                # Every row is done with the stage (its meta included) before the stage can be released.
+                cute.arch.barrier(barrier_id=self.scale_decode_barrier_id, number_of_threads=scale_codes.CTA_ROWS)
+                if row == Int32(0):
+                    if cutlass.const_expr(self.scale_handoff_across_ctas):
+                        # The leader's MMA, which waits on this barrier at cluster scope, reads this CTA's scales.
+                        mbarrier_arrive_release_cluster(ab_pipeline.sync_object_full.get_barrier(stage), leader_rank)
+                    else:
+                        cute.arch.mbarrier_arrive(ab_pipeline.sync_object_full.get_barrier(stage), leader_rank)
+                stage = stage + Int32(1)
+                if stage == Int32(self.num_weight_ab_stages):
+                    stage = Int32(0)
+                    phase = phase ^ Int32(1)
 
     @cute.jit
     def run_tma_a(
@@ -1242,8 +1427,11 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         shared_fc2_tma_a_atom: Optional[cute.CopyAtom] = None,
         shared_fc2_tma_sfa_atom: Optional[cute.CopyAtom] = None,
         shared_kernel_extension: Optional[BlockScaledSwapAbFc12Extension] = None,
+        scale_code_barriers=None,
+        scale_code_bases: Optional[Tuple[Int64, Int64]] = None,
     ) -> None:
-        """Run the TMA-A warp for every phase; the tile's phase selects the executable atoms."""
+        """Run the TMA-A warp for every phase; the tile's phase selects the executable atoms (with
+        ``weight_scale_codes``, routed tiles load their code chunks in place of their SFA)."""
         self._check_phase_tma_types(
             "A", (fc1_tma_a_atom, fc2_tma_a_atom), (shared_fc1_tma_a_atom, shared_fc2_tma_a_atom)
         )
@@ -1293,6 +1481,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         # (Done included). With late_claim_gate_k_tiles = (FC1, FC2), an FC1 / FC2 unit arrives right before it loads
         # the k tile that many k tiles before its end (0: before its first k tile), and Done does not arrive.
         late_claim_gate = progress_mbarrier is not None and late_claim_gate_k_tiles is not None
+        weight_cache_kw = (
+            {"cache_policy": Int64(TmaCacheHintEvictFirst)} if cutlass.const_expr(self.weight_evict_first) else {}
+        )
         work_tile = sched_consumer.consume_work()
         if cutlass.const_expr(progress_mbarrier is not None and not late_claim_gate):
             with cute.arch.elect_one():
@@ -1339,6 +1530,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         Int32(self.shared_weight_tx_count),
                         progress_mbarrier=progress_mbarrier if late_claim_gate else None,
                         claim_gate_k_tile=claim_gate_k_tile,
+                        scale_code_mode=self.CODE_PASS if self.weight_scale_codes else 0,
+                        scale_code_barriers=scale_code_barriers,
+                        **weight_cache_kw,
                     )
                 else:
                     ab_pipeline_state = self._issue_tma_a_tile(
@@ -1353,6 +1547,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         ab_pipeline_state,
                         progress_mbarrier=progress_mbarrier if late_claim_gate else None,
                         claim_gate_k_tile=claim_gate_k_tile,
+                        **self._routed_scale_code_kwargs(phase, scale_code_barriers, scale_code_bases),
+                        **weight_cache_kw,
                     )
             else:
                 ab_pipeline_state = self._issue_tma_a_tile(
@@ -1369,6 +1565,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                     ab_pipeline_state,
                     progress_mbarrier=progress_mbarrier if late_claim_gate else None,
                     claim_gate_k_tile=claim_gate_k_tile,
+                    **self._routed_scale_code_kwargs(phase, scale_code_barriers, scale_code_bases),
+                    **weight_cache_kw,
                 )
             iket.range_pop()
             work_tile = sched_consumer.consume_work()
@@ -1380,7 +1578,23 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             # No work is left to claim: this CTA's last tile is already in flight, so
             # the polling top-k reduce may become resident while it drains.
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.weight_scale_codes):
+            # Once the next stage is free, its code barrier tells the decode warpgroup that no stage follows.
+            ab_pipeline.sync_object_empty.wait(ab_pipeline_state.index, ab_pipeline_state.phase)
+            self._signal_scale_codes(scale_code_barriers, ab_pipeline_state.index, self.CODE_STOP)
         ab_pipeline.producer_tail(ab_pipeline_state)
+
+    def _routed_scale_code_kwargs(self, phase, scale_code_barriers, scale_code_bases) -> dict:
+        """``_issue_tma_a_tile`` keywords of a routed tile: its code chunks with
+        weight_scale_codes (FC1's or FC2's codes and 128-row tile count by phase), none otherwise."""
+        if not self.weight_scale_codes:
+            return {}
+        return dict(
+            scale_code_mode=self.CODE_DECODE,
+            scale_code_barriers=scale_code_barriers,
+            code_base=self._select_by_phase(phase, scale_code_bases[0], scale_code_bases[1]),
+            code_m_tiles=self._select_by_phase(phase, Int32(self.fc1_code_m_tiles), Int32(self.fc2_code_m_tiles)),
+        )
 
     @cute.jit
     def _issue_tma_b_tile(

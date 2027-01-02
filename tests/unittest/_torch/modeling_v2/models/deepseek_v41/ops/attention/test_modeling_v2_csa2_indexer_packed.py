@@ -83,11 +83,16 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     plan = csa2_indexer_plan(segs, ratio, mp, s.get("budget", BUDGET), DEV)
     want = (8, 50) if s.get("cand") else None
     args = (q, w, vis, pool, table, ratio, TOPK, plan, mp, want)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
     ref = csa2_indexer_topk_packed.reference(*args)
 
     def check(workspace):
         with validating(csa2_indexer_topk_packed):
-            got, cand = csa2_indexer_topk_packed(*args, fused_prefix=workspace)
+            got, cand = csa2_indexer_topk_packed(*args, fused_prefix=workspace, **det)
+        if det:  # the TP replicas' build repeats its picks bit for bit
+            assert torch.equal(
+                got, csa2_indexer_topk_packed(*args, fused_prefix=workspace, **det)[0]
+            )
         assert got.shape == ref.shape
         assert torch.equal(got < 0, ref < 0)
         assert overlap(got, ref) > 0.97

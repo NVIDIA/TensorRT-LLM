@@ -31,7 +31,7 @@ import torch
 from torch import nn
 from typing_extensions import NotRequired, TypedDict
 
-from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, is_sm_100f, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -39,6 +39,7 @@ from tensorrt_llm.mapping import Mapping
 from ..distributed import AllReduceStrategy
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.multi_stream_utils import do_multi_stream, private_stream
+from ..pyexecutor import device_copy
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from .dflash import DFlashWorker, VocabParallelDraftTokens, dflash_draft_slot_ids
 from .dspark_schedule import NEUTRAL_CONFIDENCE_LOGIT
@@ -64,6 +65,11 @@ _GROUP_VERIFY_MAX_ROWS = 256
 
 # Widest draft the one-warp acceptance and next-token kernels serve: a lane per verified token.
 _ONE_WARP_MAX_DRAFT_LEN = 31
+
+
+class DSv4DSparkCopySite(device_copy.CopySiteEnum):
+    # The context draft's batch rows, their prompts' last rows and their slots, in one upload.
+    CONTEXT_DRAFT_INDEX = ("dspark.context_draft_index", device_copy.Direction.H2D)
 
 
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
@@ -286,6 +292,8 @@ class DSparkSpecMetadata(SpecMetadata):
     # the ordinary full-capture contract; zero means this chunk has no capture.
     context_capture_lens: tuple[int, ...] | None = field(default=None, init=False, repr=False)
     context_chunking_ids: frozenset[int] = field(default_factory=frozenset, init=False, repr=False)
+    # Context requests whose prefill completes this step and that the worker drafts for.
+    context_draft_ids: frozenset[int] = field(default_factory=frozenset, init=False, repr=False)
 
     # Hidden state capture fields
     layers_to_capture: Optional[List[int]] = None
@@ -901,6 +909,26 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         prepare = getattr(draft_model, "prepare_greedy_proposals", None)
         if prepare is not None and not self.spec_config.use_rejection_sampling:
             prepare()
+        # Only drafts that return their distributions without confidence scoring read the Markov table.
+        if (
+            draft_model is not None
+            and self.spec_config.use_rejection_sampling
+            and not self.return_confidence
+        ):
+            draft_model.prepare_markov_table()
+
+    def drafts_context_requests(self) -> bool:
+        """Whether a context step can draft a block for the requests whose prefill it completes (for a model
+        declaring RuntimeHooks.dspark_context_draft): no stored proposal distribution, every rank in one batch."""
+        draft_model = None if self._draft_model_ref is None else self._draft_model_ref()
+        return (
+            draft_model is not None
+            and not self.spec_config.use_rejection_sampling
+            and not self.mapping.enable_attention_dp
+            and not self.mapping.has_cp()
+            and getattr(draft_model, "context_kv_only", False) is not True
+            and getattr(draft_model, "is_dspark_context_worker", False) is not True
+        )
 
     def prepare_vocab_sharded_sampling(self, lm_head: nn.Module) -> None:
         """Exchange buffers for greedy target sampling from a column-parallel ``lm_head``, or, with
@@ -958,6 +986,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._vocab_sharded_sampler = VocabShardedSampler.create(
             lm_head.mapping, lm_head.out_features, lm_head.num_embeddings
         )
+        # At TEP16 the fused verify head runs over both replicas' 16 ranks (head16.py); collective.
+        from .head16 import maybe_head16_sampler
+
+        self._vocab_sharded_sampler = maybe_head16_sampler(self._vocab_sharded_sampler, lm_head)
         self._supports_fused_target_gumbel = self._can_capture_fused_target_gumbel(lm_head)
 
     def _supports_replicated_bf16_head(self, lm_head: nn.Module) -> bool:
@@ -1122,7 +1154,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             and self.mapping is not None
             and (
                 self.mapping.enable_attention_dp
-                or (self.mapping.pp_size == 1 and self.mapping.cp_size == 1)
+                or (not self.mapping.has_pp() and self.mapping.cp_size == 1)
             )
         ):
             try:
@@ -1260,6 +1292,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         every member, gathered with their sampling parameters."""
         group = self.group_verify
         if group is None:
+            fused = self._head_with_sampling(lm_head, spec_metadata)
+            if fused is not None:
+                return fused
             return super().vocab_sharded_head(lm_head, spec_metadata)
         params = (None, None, None)
         if spec_metadata.is_all_temperature_only:
@@ -1267,6 +1302,27 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
             params = (spec_metadata.temperatures[:rows], seeds, offsets)
         return lambda normalized: group.logits(normalized, *params)
+
+    def _head_with_sampling(self, lm_head: nn.Module, spec_metadata):
+        """This rank's BF16 head fused with the sharded sampling (SM107): target tokens ``[rows, 1]`` int64 for
+        ``_fused_accept`` in place of logits; None where it does not apply (on every rank of the group alike)."""
+        sampler = self._vocab_sharded_sampler
+        rows = spec_metadata.gather_ids.shape[0]
+        if (
+            lm_head.bias is not None
+            or lm_head.output_dtype not in (None, torch.bfloat16)
+            or not sampler.supports_head(lm_head.weight, rows)
+        ):
+            return None
+        params = {}
+        if spec_metadata.is_all_temperature_only:
+            seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
+            params = dict(
+                temperatures=spec_metadata.temperatures[:rows], seeds=seeds, offsets=offsets
+            )
+        return lambda normalized: sampler.sample_head(
+            normalized.contiguous(), lm_head.weight, **params
+        ).view(-1, 1)
 
     def _publish_position_ceiling(self, draft_model, attn_metadata, block_size: int) -> None:
         """Size the drafter's RoPE table from the runtime bound, and bound positions by it.
@@ -1643,6 +1699,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         draft_tokens = self._reshape_draft_tokens_for_accept(spec_metadata, num_gens, device)
         if fused_tokens is not None and logits.shape[1] == 0 and not vocab_sharded:
             target_tokens = fused_tokens
+        elif not logits.is_floating_point():
+            # The head sampled them (`_head_with_sampling`).
+            target_tokens = logits.view(-1)
         elif group is not None:
             target_tokens = group.sample(logits)
         elif vocab_sharded and spec_metadata.is_all_temperature_only:
@@ -1667,8 +1726,6 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             warmup_force = (
                 spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
             )
-            if force_frac > 0.0 and not warmup_force:
-                self._force_accept_rng_counter += 1
         force = dict(
             warmup_force=warmup_force,
             force_base=force_base,
@@ -1683,8 +1740,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             ),
         )
         if prepare is None:
+            if force_frac > 0.0 and not warmup_force:
+                self._force_accept_rng_counter += 1
             return dspark_strict_accept(target_tokens, draft_tokens, **force)
         position_ids, num_rows = prepare
+        # dspark_accept_prepare advances the fractional draws' counter (inside its single-CTA launch)
         return dspark_accept_prepare(
             target_tokens,
             draft_tokens,
@@ -1698,6 +1758,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             scratch_slot=self._scratch_slot,
             window=self._win,
             position_cap=self._position_cap,
+            advance_counter=force_frac > 0.0,
             **force,
         )
 
@@ -1734,7 +1795,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         return (
             (
                 self.mapping.enable_attention_dp
-                or (self.mapping.pp_size == 1 and self.mapping.cp_size == 1)
+                or (not self.mapping.has_pp() and self.mapping.cp_size == 1)
             )
             and self.guided_decoder is None
             and self._d2t is None
@@ -1974,6 +2035,88 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         if confidence is not None:
             self._store_confidence(slots, confidence)
         return draft_output[0].to(torch.int32) if return_tokens else draft_output[2]
+
+    def _context_draft_cache(self, rows: torch.Tensor) -> dict:
+        """``forward_batched``'s draft-history arguments for the context batch rows ``rows``."""
+        return {"kv_windows": self._kv_windows}
+
+    def _draft_context_requests(
+        self,
+        draft_model,
+        spec_metadata: "DSparkSpecMetadata",
+        attn_metadata,
+        accepted_tokens: torch.Tensor,
+        total_target_tokens: int,
+        batch_size: int,
+    ) -> Optional[torch.Tensor]:
+        """Draft the ``context_draft_ids`` rows from their seeded state (``[num_contexts, K]`` int32, zero elsewhere,
+        or None)."""
+        draft_ids = spec_metadata.context_draft_ids
+        # Rejection sampling and attention DP (generation-only draft MoE counts) keep the placeholders.
+        if (
+            not draft_ids
+            or spec_metadata.use_rejection_sampling
+            or spec_metadata.all_rank_num_gens is not None
+        ):
+            return None
+        num_contexts = attn_metadata.num_contexts
+        capture_lens = spec_metadata.context_capture_lens
+        rows, main_rows, slots = [], [], []
+        end = 0
+        for i in range(num_contexts):
+            chunk_len = int(attn_metadata._seq_lens[i])
+            end += chunk_len
+            rid = spec_metadata.request_ids[i]
+            slot = self._req_to_slot.get(rid, self._scratch_slot)
+            capture_len = chunk_len if capture_lens is None else capture_lens[i]
+            # The main row is the prompt's last row, the end of the captured suffix.
+            if rid in draft_ids and slot != self._scratch_slot and capture_len > 0:
+                rows.append(i)
+                main_rows.append(end - 1)
+                slots.append(slot)
+        if not rows:
+            return None
+        captured = spec_metadata.get_hidden_states(total_target_tokens)
+        if captured is None:
+            raise RuntimeError(
+                "DSpark context drafting requires captured target hidden states; "
+                "check target_layer_ids and the target model's capture hooks."
+            )
+        device = accepted_tokens.device
+        rows_t, main_rows_t, slots_t = (
+            device_copy.upload(
+                DSv4DSparkCopySite.CONTEXT_DRAFT_INDEX,
+                rows + main_rows + slots,
+                dtype=torch.long,
+                device=device,
+            )
+            .view(3, -1)
+            .unbind(0)
+        )
+        # ctx_len is the frame of the prompt's last token; the block forward rewrites it and advances no slot state.
+        start_pos = self._ctx_len.index_select(0, slots_t)
+        if self._position_cap is not None:
+            start_pos = start_pos.clamp(max=self._position_cap)
+        return_tokens = self._can_reuse_draft_tokens(draft_model, spec_metadata)
+        output = draft_model.forward_batched(
+            None,
+            accepted_tokens[:, 0].index_select(0, rows_t).long(),
+            start_pos,
+            slots=slots_t,
+            valid_len=self._valid_len.index_select(0, slots_t),
+            temperature=0.0,
+            return_logits=not return_tokens,
+            main_x=draft_model.project_captured_rows(captured, main_rows_t.unsqueeze(1))[:, 0],
+            **self._context_draft_cache(rows_t),
+        )
+        if return_tokens:
+            tokens = output[0].to(torch.int32)
+        else:
+            tokens = self.sample_draft_tokens(
+                output[2], spec_metadata, batch_size, num_contexts=num_contexts
+            )
+        drafts = torch.zeros((num_contexts, self.max_draft_len), dtype=torch.int32, device=device)
+        return drafts.index_copy_(0, rows_t, tokens)
 
     def _snapshot_persistent_state(self) -> tuple:
         """Copies of the state a forward advances, for a warmup pass to put back."""
@@ -2294,7 +2437,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         markov_next = (
             num_contexts == 0
             and num_gens > 0
-            and is_blackwell_datacenter()
+            and is_sm_100f()
             and hasattr(draft_model, "take_next_new_tokens")
         )
         if num_gens > 0:
@@ -2342,13 +2485,21 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
             gen_vocab = None
 
-        # Context requests are not drafted by the block worker (zero placeholder
-        # token); fill their draft-prob slot rows with a legal one-hot so they are
-        # a valid distribution when they become gen requests next iteration.
+        # Under rejection sampling, context requests keep the placeholder draft and get a legal one-hot draft-prob row.
         self.write_context_onehot_draft_probs(spec_metadata, num_contexts, num_gens, K, gen_vocab)
 
         if num_contexts > 0:
-            ctx_draft_tokens = torch.zeros((num_contexts, K), dtype=torch.int32, device="cuda")
+            # Drafted only where every rank runs this batch, so the draft MoE's collectives stay in step.
+            ctx_draft_tokens = self._draft_context_requests(
+                draft_model,
+                spec_metadata,
+                attn_metadata,
+                accepted_tokens,
+                total_target_tokens,
+                batch_size,
+            )
+            if ctx_draft_tokens is None:
+                ctx_draft_tokens = torch.zeros((num_contexts, K), dtype=torch.int32, device="cuda")
             next_draft_tokens = torch.cat([ctx_draft_tokens, gen_draft_tokens], dim=0)
         else:
             next_draft_tokens = gen_draft_tokens

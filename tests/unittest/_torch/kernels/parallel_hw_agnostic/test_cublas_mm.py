@@ -90,5 +90,44 @@ def test_cublas_mm_out_fp32(dtype, m, k_n):
     np.testing.assert_allclose(ref.float().cpu(), output.float().cpu(), atol=0.01, rtol=0.01)
 
 
+@pytest.mark.parametrize("m, n, k", [(132, 4096, 1280)])
+def test_cublaslt_bf16_gemm_runner(m, n, k):
+    """The heuristic's algo and ids this cuBLAS rejects both write x @ w.T into a row-strided output; a captured
+    run replays as it ran eagerly."""
+    torch.random.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02
+    ref = x.float() @ w.float().t()
+    out = torch.empty(m, 3, n, device="cuda", dtype=torch.bfloat16)[:, 0]
+    runner = torch.classes.trtllm.CublasLtBf16GemmRunner()
+    rejected = [0, 66, 1 << 30, 0, 1, 0, 0, 0, 0]
+    for tactic in ([], rejected):
+        out.zero_()
+        runner.run_gemm(x, w, out, tactic)
+        torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+
+    runner.run_gemm(x, w, out, [])
+    eager = out.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.run_gemm(x, w, out, [])
+    out.zero_()
+    graph.replay()
+    assert torch.equal(out, eager)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("other", ["w", "out"])
+def test_cublaslt_bf16_gemm_runner_refuses_another_device(other):
+    """An operand on another GPU is refused before the runner launches on x's device and stream."""
+    m, n, k = 8, 256, 128
+    device = {"x": "cuda:0", "w": "cuda:0", "out": "cuda:0", other: "cuda:1"}
+    x = torch.randn(m, k, device=device["x"], dtype=torch.bfloat16)
+    w = torch.randn(n, k, device=device["w"], dtype=torch.bfloat16)
+    out = torch.empty(m, n, device=device["out"], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="on one device"):
+        torch.classes.trtllm.CublasLtBf16GemmRunner().run_gemm(x, w, out, [])
+
+
 if __name__ == "__main__":
     test_cublas_mm(torch.float16, 12, (8192, 10240))

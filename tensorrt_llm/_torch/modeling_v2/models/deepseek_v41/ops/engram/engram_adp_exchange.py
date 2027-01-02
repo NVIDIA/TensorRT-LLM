@@ -61,7 +61,7 @@ class EngramAdpExchangeHashes(OpWrapper):
     `hashes`: one `[counts[rank], heads]` int64 tensor per layer (unit column stride; any row stride). `counts`: the
     group's token counts in group-rank order."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep8 c7000 decode: 160 rows per rank (40 requests x 1 + 3 drafts), 2 layers of 24 heads",
@@ -123,7 +123,7 @@ class EngramAdpPush(OpWrapper):
     `layer_index` and stores them into the requesters' receive buffers. Never waits on another rank, so it may run on
     a side stream; the effect is read by `engram_adp_receive` (whose reference states the values)."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = EngramAdpExchangeHashes.CELLS
     note = "No output of its own: the test gates it through `engram_adp_receive`, bit for bit."
 
@@ -151,7 +151,7 @@ class EngramAdpReceive(OpWrapper):
     every head, waiting until each owner has pushed them. The caller's stream must already be ordered after this
     rank's own push of the layer (an event), so no rank sits in a later collective while its push is pending."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = EngramAdpExchangeHashes.CELLS
     note = """
     The reference is the full (unsharded) table's lookup of this rank's own hashes; the test attaches one full table

@@ -36,7 +36,8 @@ from tensorrt_llm._torch.distributed import (AllReduce, AllReduceFusionOp,
 from tensorrt_llm._torch.distributed.allreduce_helper import \
     CustomAllReduceHelper
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
-from tensorrt_llm._torch.distributed.ops import get_allreduce_workspace
+from tensorrt_llm._torch.distributed.ops import (MNNVLAllReduce,
+                                                 get_allreduce_workspace)
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
     LamportAllReduce, MnnvlLamportAllReduce, MoeUnfinalized,
@@ -1296,7 +1297,7 @@ def _mhc_allreduce_and_lamport(tp_size: int, mnnvl: bool, rank: int):
 @torch.inference_mode()
 def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
     """Fused boundary vs the library all-reduce + boundary, eager and replayed, interleaved with
-    library all-reduces on the same workspace."""
+    library all-reduces: on the same workspace over IPC, on a workspace of its own over MNNVL."""
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     try:
@@ -1318,7 +1319,7 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
                 lamport,
                 store_residual=store_residual)
 
-        # Interleaved with library all-reduces of other sizes: both advance the same triple buffer.
+        # Interleaved with library all-reduces of other sizes (over IPC both advance the same triple buffer).
         for m in (1, 24):
             args = _mhc_inputs(m, m, rank)
             want = reference(*args)
@@ -1351,10 +1352,11 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
 
-        # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token.
-        for m in (6, 24):
+        # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token; and the
+        # attention-TP DSpark draft's (one request: 5 rows, top-3), whose boundary takes its un-finalized MoE.
+        for m, top_k in ((5, 3), (6, 6), (24, 6)):
             parts, res, post, comb, pre, weight = _mhc_moe_inputs(
-                m, 300 + m, rank)
+                m, 300 + m, rank, top_k)
             want = reference(parts.finalize(), res, post, comb, pre, weight)
             for g, w in zip(fused(parts, res, post, comb, pre, weight), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
@@ -1405,6 +1407,11 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             torch.testing.assert_close(g, w, rtol=0, atol=0)
         assert torch.equal(captured_norm.view(torch.int16),
                            want[1].view(torch.int16))
+        if mnnvl:
+            # The boundary launched on a workspace that no library registry entry holds.
+            own = int(lamport.table[0])
+            assert all(own != workspace["uc_buffer"].data_ptr() for workspace in
+                       MNNVLAllReduce.allreduce_mnnvl_workspaces.values())
     except Exception:
         traceback.print_exc()
         raise

@@ -1992,6 +1992,37 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
                 **dict(_DSV41, intermediate=576),
             ),
         ),
+        Cell(
+            why="deepseek_v41 tep8 at TP16 (moe tp4 x ep4): the last 96-wide window at intermediate 576, nine "
+            "rows (the fewest not on the routing tables)",
+            spec=dict(
+                tokens=9,
+                local_expert_offset=288,
+                local_num_experts=96,
+                **dict(_DSV41, intermediate=576),
+            ),
+        ),
+    ),
+    "deepseek_v41/flash_nvfp4__sm_107__tep16_moe_tp4_ep4": (
+        Cell(
+            why="deepseek_v41 tep16 (moe tp4 x ep4): the last 96-wide window at intermediate 576, nine rows "
+            "(the fewest not on the routing tables)",
+            spec=dict(
+                tokens=9,
+                local_expert_offset=288,
+                local_num_experts=96,
+                **dict(_DSV41, intermediate=576),
+            ),
+        ),
+        Cell(
+            why="deepseek_v41 tep16 (moe tp4 x ep4): a full 8192-row prefill chunk over the first 96-wide window",
+            spec=dict(
+                tokens=8192,
+                local_expert_offset=0,
+                local_num_experts=96,
+                **dict(_DSV41, intermediate=576),
+            ),
+        ),
     ),
     "mistral_large4/mistral_large_4_nvfp4__sm_10x__default": tuple(
         Cell(

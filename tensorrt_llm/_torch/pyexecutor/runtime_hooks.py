@@ -202,6 +202,25 @@ class SparseAttentionClasses:
 
 
 @dataclass(frozen=True)
+class CtxDecoderHoldPolicy:
+    """Decoder-tail batching bounds of an attention-DP context server (``scheduler/ctx_decoder_batch.py``)."""
+
+    # The largest rank's final-window rows one pass may hold; the next pass runs them with its own.
+    max_rows: int = 1536
+    # Passes one request's final window may be held in total.
+    max_times: int = 1
+    # Also hold under forced chunking, keeping every expected snapshot point a chunk end.
+    forced_chunking: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_rows < 1 or self.max_times < 1:
+            raise ValueError(
+                f"CtxDecoderHoldPolicy needs max_rows >= 1 and max_times >= 1, got "
+                f"{self.max_rows} and {self.max_times}"
+            )
+
+
+@dataclass(frozen=True)
 class QsaRuntimePolicy:
     """QSA sparse-attention metadata preparation a model may opt into.
 
@@ -562,6 +581,10 @@ class RuntimeHooks:
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
+    # Scheduling passes between two agreements of the ranks on KV-cache admission failures (at least 64).
+    scheduler_failure_vote_every: int = 64
+    # Overlap the per-pass request-count probe with a busy pass (a request is admitted at most one pass later).
+    pipelined_request_probe: bool = False
     # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
     # None skips the multi-step protocol. Participating models report their
@@ -573,6 +596,9 @@ class RuntimeHooks:
     # tag back, so the iteration-1 chunk can carry no content). Emission only;
     # tokens are unchanged. 1 keeps the stock schedule.
     first_content_emit_iters: int = 1
+    # With TRTLLM_WORKER_DISABLE_GC=1 the worker's postprocess processes freeze their heap and collect from a thread.
+    # MV2-EXCEPTION(modelcore): engine response path - postproc_frozen_heap_gc: the worker tells its postproc processes.
+    postproc_frozen_heap_gc: bool = False
     # On SM107, run FlashInfer's CuTe DSL MXFP8 GEMM above 32 rows at the pinned tuned tactics of
     # custom_ops/mxfp8_cute_pinned_tactics (bitwise the default tactic's output, faster). The GEMM runner does not
     # know the model, so the executor arms the table process-wide when the model opts in.
@@ -586,6 +612,10 @@ class RuntimeHooks:
     # uploads into the step-input pack (pack_step_inputs), or into the steady MTP
     # stager's slab on the steps it prepares, instead of four separate copies.
     pack_spec_rng_uploads: bool = False
+    # With steady_decode_prepare: the steady MTP staging kernel also writes the spec sampler's Philox seeds and offsets.
+    steady_stage_rng: bool = False
+    # With steady_decode_prepare and zero-copy slabs: the staging kernel reads its arguments from the slab's header.
+    steady_stage_slab_args: bool = False
     # The one-model speculative step's small per-step uploads: the accepted-draft
     # counts join the step-input pack, and the spec sampler keeps its slot ids in
     # a device buffer it re-uploads only when they change.
@@ -607,6 +637,8 @@ class RuntimeHooks:
     # Copy the one-model speculative sampler's per-slot store to the host on the sampler's D2H side
     # stream, so those copies overlap the next step's input staging instead of preceding it.
     sampler_d2h_side_stream: bool = False
+    # The one-model speculative sampler keeps a forward's non-finite request flags in its per-slot store.
+    sampler_store_nonfinite_flags: bool = False
     # Time the iteration log's device step with one timing event per iteration boundary, recorded on a side
     # stream that waits for the current stream, instead of an end and a start event back to back on the
     # current stream (the same instant, with no GPU work between them). The reported step times are unchanged.
@@ -614,18 +646,33 @@ class RuntimeHooks:
     # Record the per-request perf-metrics timing events (return_perf_metrics) on a side stream that waits for
     # the current stream, so a timing record does not cost the current stream. The elapsed times are unchanged.
     perf_metrics_timing_side_stream: bool = False
+    # Upload the warmup expert placement's live-row inputs in one side-stream copy beside the forward's own work.
+    # MV2-EXCEPTION(modelcore): engine executor loop - warmup_placement_side_upload: the engine's decoder runner
+    # uploads the placement controller's inputs; model code is not on that path.
+    warmup_placement_side_upload: bool = False
+    # Seconds between the iteration statistics' device-memory reads; None keeps the engine's period.
+    # MV2-EXCEPTION(modelcore): engine statistics - iteration_stats_mem_refresh_s: the statistics are the executor's.
+    iteration_stats_mem_refresh_s: Optional[float] = None
     # The one-model speculative sampler's tail bookkeeping without its no-op launches, bitwise the same outputs
     # (copied to spec_metadata.tail_bookkeep).
     # MV2-EXCEPTION(modelcore): engine executor loop - spec_tail_bookkeep: the engine copies it to
     # SpecMetadata.tail_bookkeep, which the shared one-model speculative sampler reads to drop its no-op tail launches;
     # those sampler methods have no protected seam a model-owned worker could override.
     spec_tail_bookkeep: bool = False
+    # With context_onehot_index_fill: write the padding slots' one-hot draft-probability rows with basic-indexed fills.
+    # MV2-EXCEPTION(modelcore): engine executor loop - padding_onehot_fills: the engine's input preparation writes the
+    # padding one-hot draft-prob rows; model code is not on that path.
+    padding_onehot_fills: bool = False
     # Write the context one-hot draft-probability rows with index_fill_ instead of an advanced-index put that
     # synchronizes the host with the GPU (SpecMetadata.context_onehot_index_fill, set by the decoder runner on this
     # model's spec metadata only).
     # MV2-EXCEPTION(modelcore): engine executor loop - context_onehot_index_fill: the engine's input preparation writes
     # the context one-hot draft-prob rows with index_fill_ (no host sync); model code is not on that path.
     context_onehot_index_fill: bool = False
+    # The steady decode prepare also admits first steps whose received drafts need one-hot draft-probability rows.
+    # MV2-EXCEPTION(modelcore): engine executor loop - steady_onehot_admission: the engine's input preparation admits
+    # the step; model code is not on that path.
+    steady_onehot_admission: bool = False
     # The model's DSpark worker draws sampled Markov-head drafts through the installed ancestral block or glue
     # override even when ``use_ancestral_draft_sampling`` is unset (DSparkWorker.enable_ancestral_override, called by
     # the decoder runner on this model's spec worker only). An explicit False keeps it off.
@@ -634,6 +681,9 @@ class RuntimeHooks:
     # worker subclass; it changes the acceptance length, so its load-time switch
     # TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE stays.
     dspark_ancestral_override: bool = False
+    # A context step drafts the first block of the requests whose prefill it completes (DSv4DSparkWorker).
+    # MV2-EXCEPTION(modelcore): engine executor loop - dspark_context_draft: the engine's input preparation lists them.
+    dspark_context_draft: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
     # QSA sparse-attention metadata preparation.
@@ -655,6 +705,8 @@ class RuntimeHooks:
     # prefill is enabled and the chunking policy is not FORCE_CHUNK; prices prefixes settled in
     # ``prepare_context`` (not post-sizing synchronous connector shifts). None disables it.
     context_chunk_cost_policy: Optional[ContextChunkCostPolicy] = None
+    # Plain requests take short paths through the executor's, V2 scheduler's and spec sampler's per-request loops.
+    lean_request_loops: bool = False
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
@@ -753,6 +805,18 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
+    # Decoder-tail batching bounds on an attention-DP context server (None: CtxDecoderHoldPolicy()).
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_decoder_hold: how many final-window rows a context pass holds to
+    # the next, how often per request, and whether under forced chunking; context chunking is the scheduler's.
+    ctx_decoder_hold: Optional[CtxDecoderHoldPolicy] = None
+    # The two ranks of an attention-DP context server run the pair of their next passes of closest cost.
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_pass_pairing: which waiting context requests a pass runs;
+    # context ordering is the scheduler's.
+    ctx_pass_pairing: bool = False
+    # On a disaggregated context server, a finished context-only request's KV close runs after the next forward launch.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - defer_context_only_release: defers finished context-only
+    # requests' KV close past the next forward launch on a disagg context server; page release is the manager's.
+    defer_context_only_release: bool = False
     # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
     # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
     # admits a prefix of single-beam generation requests within its token and request budgets.
@@ -776,6 +840,17 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_overlap_prefetch: the engine sizes
     # the pools before the executor checks the model's default and transfer eligibility.
     disagg_gen_overlap_prefetch: Optional[OverlapPrefetch] = field(default=None, kw_only=True)
+    # An attention-DP disagg generation server decodes at most its largest decode CUDA graph's batch per step.
+    # MV2-EXCEPTION(modelcore): engine scheduler - decode_batch_at_graph_cap: the per-step request budget of a
+    # generation server, below its resident requests; scheduling is the scheduler's.
+    decode_batch_at_graph_cap: bool = False
+    # N > 1: an attention-DP disagg generation server joins received requests on every N-th pass, the same on all ranks.
+    # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_join_every: scheduling is the executor's.
+    disagg_gen_join_every: int = 0
+    # A disagg generation server whose MPI TP group shares every request agrees on cancellation and admission by votes.
+    # MV2-EXCEPTION(modelcore): engine executor loop - disagg_gen_compact_votes: the collectives of the TP group's
+    # cancellation and admission agreements; the agreements are the executor's.
+    disagg_gen_compact_votes: bool = False
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.
@@ -836,6 +911,24 @@ class RuntimeHooks:
     # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
     conversation_adp_router_cls: Optional[type] = None
     dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
+
+    def __post_init__(self) -> None:
+        if self.scheduler_failure_vote_every < 64:
+            raise ValueError(
+                f"scheduler_failure_vote_every must be at least 64, got {self.scheduler_failure_vote_every}"
+            )
+        if self.disagg_gen_join_every < 0:
+            raise ValueError(
+                f"disagg_gen_join_every must be at least 0, got {self.disagg_gen_join_every}"
+            )
+        if (
+            self.iteration_stats_mem_refresh_s is not None
+            and self.iteration_stats_mem_refresh_s <= 0
+        ):
+            raise ValueError(
+                "iteration_stats_mem_refresh_s must be positive, got "
+                f"{self.iteration_stats_mem_refresh_s}"
+            )
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:

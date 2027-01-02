@@ -97,6 +97,8 @@ INDEX_ROW_WORDS = 16
 INDEX_PAGE_WORDS = INDEX_PAGE_ROWS * (INDEX_ROW_WORDS + 1)
 # Packed prefill piece: request, key width, key offset, first query row, row in group.
 PREFIX_DESC_WIDTH = 5
+# Query rows per CTA of the SWA slot refresh (each CTA walks its rows' page tables one after another).
+SWA_REFRESH_TILE = 8
 
 
 def dsl_available() -> bool:
@@ -172,13 +174,14 @@ def _glue_kernels():
         are compile-time constants, so the slot arithmetic avoids 64-bit division.
         """
 
-        tile = 8
-
-        def __init__(self, window: int, block: int):
+        def __init__(self, window: int, block: int, tile: int = SWA_REFRESH_TILE):
             if window <= 0 or window > 1024:
                 raise ValueError("CSA2 SWA window must be within 1..1024")
+            if tile < 1:
+                raise ValueError("CSA2 SWA refresh needs at least one query row per CTA")
             self.window = window
             self.block = block
+            self.tile = tile
             self.threads = max(32, min(1024, -(-window // 32) * 32))
 
         @cute.jit
@@ -310,6 +313,10 @@ def _glue_kernels():
                             if column == window - 1:
                                 writes_t[row] = slot
 
+    SwaRefreshKernel.kernel.set_name_prefix(
+        SwaRefreshKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     # ------------------------------------------------ K1b: page-table convert
 
     class PageTableConvertKernel:
@@ -332,11 +339,14 @@ def _glue_kernels():
             with_low: bool,
             with_dst_rows: bool = False,
             with_row_columns: bool = False,
+            unroll: int = 1,
         ):
             self.with_scratch = with_scratch
             self.with_low = with_low
             self.with_dst_rows = with_dst_rows
             self.with_row_columns = with_row_columns
+            # columns per thread loaded before their stores (`_glue_unroll`; 1: one column at a time)
+            self.unroll = int(unroll)
 
         @cute.jit
         def __call__(
@@ -458,19 +468,36 @@ def _glue_kernels():
                 bound = Int32(tensor1d(row_columns, Int64(seqs))[seq])
                 if bound < columns:
                     columns = bound
-            for column in cutlass.range(tid, columns, self.threads):
-                page = Int32(src[src_base + Int64(column)])
-                value = bad
-                if page != bad:
-                    value = page * scale + offset
-                if cutlass.const_expr(self.with_scratch):
-                    if (scratch_pages > 0) & (page == bad) & (column >= begin) & (column < end):
-                        total = (column - begin) * scratch_pages
-                        slot = Int32(
-                            slots[scratch_row * Int64(slot_stride) + Int64(total // scale)]
-                        )
-                        value = slot * scale + (total % scale + offset) % scale
-                dst[dst_base + Int64(column)] = value
+            if cutlass.const_expr(self.unroll > 1 and not self.with_scratch):
+                # `unroll` column loads in flight per thread, then their stores; indices stay within the row's columns.
+                pages = cute.make_rmem_tensor((self.unroll,), Int32)
+                last = columns - 1
+                for first in cutlass.range(tid, columns, self.threads * self.unroll):
+                    for u in cutlass.range_constexpr(self.unroll):
+                        column = first + u * self.threads
+                        pages[u] = Int32(src[src_base + Int64(cutlass.min(column, last))])
+                    for u in cutlass.range_constexpr(self.unroll):
+                        column = first + u * self.threads
+                        if column < columns:
+                            page = pages[u]
+                            value = bad
+                            if page != bad:
+                                value = page * scale + offset
+                            dst[dst_base + Int64(column)] = value
+            else:
+                for column in cutlass.range(tid, columns, self.threads):
+                    page = Int32(src[src_base + Int64(column)])
+                    value = bad
+                    if page != bad:
+                        value = page * scale + offset
+                    if cutlass.const_expr(self.with_scratch):
+                        if (scratch_pages > 0) & (page == bad) & (column >= begin) & (column < end):
+                            total = (column - begin) * scratch_pages
+                            slot = Int32(
+                                slots[scratch_row * Int64(slot_stride) + Int64(total // scale)]
+                            )
+                            value = slot * scale + (total % scale + offset) % scale
+                    dst[dst_base + Int64(column)] = value
 
     PageTableConvertKernel.kernel.set_name_prefix(
         PageTableConvertKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
@@ -485,9 +512,13 @@ def _glue_kernels():
 
         threads = 128
 
-        def __init__(self, with_row_columns: bool = False, with_row_indices: bool = False) -> None:
+        def __init__(
+            self, with_row_columns: bool = False, with_row_indices: bool = False, unroll: int = 1
+        ) -> None:
             self.with_row_columns = with_row_columns
             self.with_row_indices = with_row_indices
+            # columns per thread loaded before their stores (`_glue_unroll`; 1: one column at a time)
+            self.unroll = int(unroll)
 
         @cute.jit
         def __call__(
@@ -532,8 +563,21 @@ def _glue_kernels():
                 dst = tensor1d(_int32_ptr(desc[table, 1]), Int64(2**62))
                 src_base = Int64(row) * Int64(desc[table, 4])
                 dst_base = Int64(row) * Int64(desc[table, 5])
-                for column in cutlass.range(tid, columns, self.threads):
-                    dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
+                if cutlass.const_expr(self.unroll > 1):
+                    # loads first (indices clamped to the row's last column), then the stores
+                    vals = cute.make_rmem_tensor((self.unroll,), Int32)
+                    last = columns - 1
+                    for first in cutlass.range(tid, columns, self.threads * self.unroll):
+                        for u in cutlass.range_constexpr(self.unroll):
+                            column = first + u * self.threads
+                            vals[u] = Int32(src[src_base + Int64(cutlass.min(column, last))])
+                        for u in cutlass.range_constexpr(self.unroll):
+                            column = first + u * self.threads
+                            if column < columns:
+                                dst[dst_base + Int64(column)] = vals[u]
+                else:
+                    for column in cutlass.range(tid, columns, self.threads):
+                        dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
 
     TableCopyKernel.kernel.set_name_prefix(
         TableCopyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
@@ -844,6 +888,206 @@ def _glue_kernels():
                 if clamped < 1:
                     clamped = Int32(1)
                 tensor1d(context, n)[q] = clamped
+
+    class LeanIndexerDescriptorsKernel:
+        """``IndexerDescriptorsKernel``'s entries for wide decode batches: ``ROWS`` queries per CTA, each pass
+        issuing its ``PAGES`` table loads before its stores."""
+
+        THREADS = 256
+        PAGES = 16
+
+        def __init__(self, pages_per_source_page: int, masked: bool = False, rows: int = 2):
+            self.pages_per_source_page = pages_per_source_page
+            self.masked = masked
+            self.ROWS = rows
+
+        @cute.jit
+        def __call__(
+            self,
+            table: cute.Pointer,  # int32 [requests, source_pages] strided
+            token_requests: cute.Pointer,  # int64 [count]
+            decode_visible: cute.Pointer,  # int64 [count]
+            blocks: cute.Pointer,  # int32 [count, page_capacity] strided (out)
+            context: cute.Pointer,  # int32 [count, 1] (out)
+            visible: cute.Pointer,  # int32 [count] (out)
+            valid: cute.Pointer,  # uint8 [count, page_capacity] strided (out)
+            masked_blocks: cute.Pointer,  # int32 laid out as ``blocks`` (out, ``masked``)
+            count: Int32,
+            request_count: Int32,
+            source_pages: Int32,
+            table_stride: Int64,
+            context_requests: Int32,
+            page_capacity: Int32,
+            blocks_stride: Int64,
+            valid_stride: Int64,
+            chunks: Int32,
+            stream: cuda.CUstream,
+        ):
+            self.kernel(
+                table,
+                token_requests,
+                decode_visible,
+                blocks,
+                context,
+                visible,
+                valid,
+                masked_blocks,
+                count,
+                request_count,
+                source_pages,
+                table_stride,
+                context_requests,
+                page_capacity,
+                blocks_stride,
+                valid_stride,
+            ).launch(
+                grid=[(count + self.ROWS - 1) // self.ROWS, chunks, 1],
+                block=[self.THREADS, 1, 1],
+                stream=stream,
+            )
+
+        @cute.jit
+        def row(
+            self,
+            q: Int32,
+            tid: Int32,
+            chunk: Int32,
+            chunks: Int32,
+            table: cute.Pointer,
+            token_requests: cute.Pointer,
+            decode_visible: cute.Pointer,
+            blocks: cute.Pointer,
+            context: cute.Pointer,
+            visible: cute.Pointer,
+            valid: cute.Pointer,
+            masked_blocks: cute.Pointer,
+            count: Int32,
+            request_count: Int32,
+            source_pages: Int32,
+            table_stride: Int64,
+            context_requests: Int32,
+            page_capacity: Int32,
+            blocks_stride: Int64,
+            valid_stride: Int64,
+            load: cutlass.Constexpr,
+        ):
+            n = Int64(count)
+            request = Int32(tensor1d(token_requests, n)[q]) - context_requests
+            admitted = (request >= 0) & (request < request_count)
+            safe_request = request
+            if safe_request < 0:
+                safe_request = Int32(0)
+            if safe_request > request_count - 1:
+                safe_request = request_count - 1
+            end = Int32(0)
+            if admitted:
+                end = Int32(tensor1d(decode_visible, n)[q])
+            table_t = tensor2d(table, Int64(request_count), Int64(source_pages), table_stride)
+            blocks_t = tensor2d(blocks, n, Int64(page_capacity), blocks_stride)
+            valid_t = tensor2d(valid, n, Int64(page_capacity), valid_stride)
+            pps = self.pages_per_source_page
+            span = self.THREADS * self.PAGES
+            last_source = source_pages - 1
+            for base in cutlass.range(chunk * span, page_capacity, chunks * span):
+                physical_pages = []
+                for item in cutlass.range_constexpr(self.PAGES):
+                    if cutlass.const_expr(load):
+                        # (its own name: `source` below is assigned under a runtime branch)
+                        load_source = (base + item * self.THREADS + tid) // pps
+                        if load_source > last_source:
+                            load_source = last_source
+                        physical_pages.append(Int32(table_t[safe_request, load_source]))
+                    else:
+                        physical_pages.append(Int32(-1))
+                for item in cutlass.range_constexpr(self.PAGES):
+                    index = base + item * self.THREADS + tid
+                    if index < page_capacity:
+                        source = index // pps
+                        native = Int32(0)
+                        backed = cutlass.Uint8(0)
+                        physical = physical_pages[item]
+                        if (
+                            admitted
+                            & (source < source_pages)
+                            & (request_count > 0)
+                            & (physical >= 0)
+                        ):
+                            native = physical * pps + index % pps
+                            backed = cutlass.Uint8(1)
+                        blocks_t[q, index] = native
+                        valid_t[q, index] = backed
+                        if cutlass.const_expr(self.masked):
+                            entry = native
+                            if admitted & (backed == cutlass.Uint8(0)):
+                                entry = native | Int32(DEEPGEMM_MASKED_PAGE)
+                            tensor2d(masked_blocks, n, Int64(page_capacity), blocks_stride)[
+                                q, index
+                            ] = entry
+            if (chunk == 0) & (tid == 0):
+                tensor1d(visible, n)[q] = end
+                clamped = end
+                if clamped < 1:
+                    clamped = Int32(1)
+                tensor1d(context, n)[q] = clamped
+
+        @cute.kernel
+        def kernel(
+            self,
+            table: cute.Pointer,
+            token_requests: cute.Pointer,
+            decode_visible: cute.Pointer,
+            blocks: cute.Pointer,
+            context: cute.Pointer,
+            visible: cute.Pointer,
+            valid: cute.Pointer,
+            masked_blocks: cute.Pointer,
+            count: Int32,
+            request_count: Int32,
+            source_pages: Int32,
+            table_stride: Int64,
+            context_requests: Int32,
+            page_capacity: Int32,
+            blocks_stride: Int64,
+            valid_stride: Int64,
+        ):
+            tid, _, _ = cute.arch.thread_idx()
+            group, chunk, _ = cute.arch.block_idx()
+            # the chunk count is the grid's y extent
+            _, chunks, _ = cute.arch.grid_dim()
+            can_load = (request_count > 0) & (source_pages > 0)
+            for r in cutlass.range_constexpr(self.ROWS):
+                q = group * self.ROWS + r
+                if q < count:
+                    args = (
+                        q,
+                        tid,
+                        chunk,
+                        chunks,
+                        table,
+                        token_requests,
+                        decode_visible,
+                        blocks,
+                        context,
+                        visible,
+                        valid,
+                        masked_blocks,
+                        count,
+                        request_count,
+                        source_pages,
+                        table_stride,
+                        context_requests,
+                        page_capacity,
+                        blocks_stride,
+                        valid_stride,
+                    )
+                    if can_load:
+                        self.row(*args, True)
+                    else:
+                        self.row(*args, False)
+
+    LeanIndexerDescriptorsKernel.kernel.set_name_prefix(
+        LeanIndexerDescriptorsKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     @dsl_user_op
     def prefetch_l2_bulk(addr, nbytes, *, loc=None, ip=None):
@@ -2331,6 +2575,7 @@ def _glue_kernels():
             self.TableCopyKernel = TableCopyKernel
             self.OwnerSlotsKernel = OwnerSlotsKernel
             self.IndexerDescriptorsKernel = IndexerDescriptorsKernel
+            self.LeanIndexerDescriptorsKernel = LeanIndexerDescriptorsKernel
             self.CandidateBlockPrefetchKernel = CandidateBlockPrefetchKernel
             self.MaskLogitsKernel = MaskLogitsKernel
             self.MaskPackedLogitsKernel = MaskPackedLogitsKernel
@@ -2469,6 +2714,16 @@ def _as_int64(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.is_contiguous() else tensor.contiguous()
 
 
+# Load-latency-bound glue loops (one CTA per sequence and table) load 16 columns per thread before storing them up
+# to this many decode rows, 4 above it.
+_GLUE_UNROLL_WIDE_MAX_ROWS = 64
+
+
+def _glue_unroll(rows: int) -> int:
+    """Columns per thread loaded first by the glue kernels for a launch over `rows` sequences (rows)."""
+    return 16 if rows <= _GLUE_UNROLL_WIDE_MAX_ROWS else 4
+
+
 def convert_page_tables(
     base: torch.Tensor,
     rows: torch.Tensor,
@@ -2553,6 +2808,7 @@ def convert_page_tables(
     else:
         row_columns = rows
     ns = _glue_kernels()
+    unroll = 1 if with_scratch else _glue_unroll(int(seqs))
     _launch(
         (
             "page_table_convert",
@@ -2560,9 +2816,12 @@ def convert_page_tables(
             with_low,
             with_dst_rows,
             with_row_columns,
+            unroll,
             out.device.index,
         ),
-        lambda: ns.PageTableConvertKernel(with_scratch, with_low, with_dst_rows, with_row_columns),
+        lambda: ns.PageTableConvertKernel(
+            with_scratch, with_low, with_dst_rows, with_row_columns, unroll
+        ),
         _ptr(base),
         _ptr(rows),
         _ptr(params),
@@ -2646,9 +2905,10 @@ def copy_tables_(
             "CSA2 table copy row indices",
         )
     ns = _glue_kernels()
+    unroll = _glue_unroll(int(max_rows))
     _launch(
-        ("table_copy", with_row_columns, with_row_indices, descriptors.device.index),
-        lambda: ns.TableCopyKernel(with_row_columns, with_row_indices),
+        ("table_copy", with_row_columns, with_row_indices, unroll, descriptors.device.index),
+        lambda: ns.TableCopyKernel(with_row_columns, with_row_indices, unroll),
         _ptr(descriptors, align=8),
         tables,
         int(max_rows),
@@ -2670,6 +2930,7 @@ def refresh_swa_slots(
     writes: torch.Tensor,
     visible: torch.Tensor,
     block: int,
+    tile: int = SWA_REFRESH_TILE,
 ) -> None:
     """Fill ``reads[S, T, W]`` and ``writes[S, T]`` of the first ``S`` (SWA) layers and
     ``visible[L, T]`` of every model layer in one launch.
@@ -2679,6 +2940,7 @@ def refresh_swa_slots(
 
     ``tables`` is int64 ``[S, 4]`` holding each SWA layer's page-table pointer,
     row stride (elements), row count and column count; ``ratios`` is int32 ``[L]``.
+    ``tile``: query rows per CTA (the same slots at every tile).
     """
     swa_layers, tokens, window = reads.shape
     layers = visible.shape[0]
@@ -2693,10 +2955,10 @@ def refresh_swa_slots(
     _check(tables.shape == (swa_layers, 4) and tables.dtype == torch.int64, "tables [S, 4] int64")
     _check(ratios.shape == (layers,) and ratios.dtype == torch.int32, "ratios [L] int32")
     ns = _glue_kernels()
-    key = ("swa_refresh", window, block, positions.device.index)
+    key = ("swa_refresh", window, block, tile, positions.device.index)
     _launch(
         key,
-        lambda: ns.SwaRefreshKernel(window, block),
+        lambda: ns.SwaRefreshKernel(window, block, tile),
         _ptr(positions),
         _ptr(requests, align=8),
         _ptr(floors, align=8),
@@ -2830,6 +3092,22 @@ def refresh_owner_slots(
     )
 
 
+# SM107 decode batches of at least this many rows build their indexer descriptors with
+# `LeanIndexerDescriptorsKernel`, since one CTA per (query, 512 pages) floods the SMs there.
+_LEAN_DESC_MIN_ROWS = 512
+_LEAN_DESC_ROWS_PER_CTA = 2
+
+
+@functools.lru_cache(maxsize=None)
+def _sm107_device(index: int) -> bool:
+    return torch.cuda.get_device_capability(index) == (10, 7)
+
+
+def _lean_descriptors(count: int, device: torch.device) -> bool:
+    """Whether `count` decode rows on `device` build their descriptors with the lean kernel."""
+    return count >= _LEAN_DESC_MIN_ROWS and _sm107_device(device.index)
+
+
 def fill_indexer_descriptors(
     table: torch.Tensor,
     token_requests: torch.Tensor,
@@ -2871,10 +3149,30 @@ def fill_indexer_descriptors(
             "masked blocks",
         )
     ns = _glue_kernels()
-    per_cta = ns.IndexerDescriptorsKernel.THREADS * ns.IndexerDescriptorsKernel.PAGES
+    pps = int(pages_per_source_page)
+    if _lean_descriptors(count, blocks.device):
+        lean = ns.LeanIndexerDescriptorsKernel
+        span = lean.THREADS * lean.PAGES
+        ctas = -(-count // _LEAN_DESC_ROWS_PER_CTA)
+        sms = torch.cuda.get_device_properties(blocks.device).multi_processor_count
+        # a CTA strides over its rows' pages; split the pages over more CTAs only to reach two per SM
+        chunks = max(1, min(-(-page_capacity // span), -(-2 * sms // ctas)))
+        key = (
+            "indexer_descriptors_lean",
+            blocks.device.index,
+            pps,
+            masked,
+            _LEAN_DESC_ROWS_PER_CTA,
+        )
+        factory = lambda: lean(pps, masked, _LEAN_DESC_ROWS_PER_CTA)  # noqa: E731
+    else:
+        per_cta = ns.IndexerDescriptorsKernel.THREADS * ns.IndexerDescriptorsKernel.PAGES
+        chunks = -(-page_capacity // per_cta)
+        key = ("indexer_descriptors", blocks.device.index, pps, masked)
+        factory = lambda: ns.IndexerDescriptorsKernel(pps, masked)  # noqa: E731
     _launch(
-        ("indexer_descriptors", blocks.device.index, int(pages_per_source_page), masked),
-        lambda: ns.IndexerDescriptorsKernel(int(pages_per_source_page), masked),
+        key,
+        factory,
         _ptr(table),
         _ptr(token_requests, align=8),
         _ptr(decode_visible, align=8),
@@ -2891,7 +3189,7 @@ def fill_indexer_descriptors(
         page_capacity,
         int(blocks.stride(0)),
         int(valid.stride(0)),
-        -(-page_capacity // per_cta),
+        chunks,
         _stream(blocks.device),
     )
 
@@ -4335,14 +4633,29 @@ def _cache_kernels():
         and the grid concatenates the jobs' CTAs, so a layer's SWA, main, index
         and index-query writes are one launch. Each thread owns four channels;
         quantization groups reduce with butterfly shuffles.
+
+        ``rows_ready``: a thread loads its row's slot, norm weights and RoPE coefficients before the
+        dependency wait and only the values after it. ``release_at_exit``: no early release; each
+        CTA releases the dependents once all its threads have fenced their stores.
         """
 
-        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
+        def __init__(
+            self,
+            jobs,
+            pdl: bool = False,
+            release_after_wait: bool = False,
+            rows_ready: bool = False,
+            release_at_exit: bool = False,
+        ):
             if not 1 <= len(jobs) <= _MAX_QUANTIZE_JOBS:
                 raise ValueError("A CSA2 quantize launch takes one to four jobs")
+            if release_after_wait and release_at_exit:
+                raise ValueError("release_after_wait and release_at_exit are exclusive")
             self.jobs = tuple(jobs)
             self.pdl = pdl
             self.release_after_wait = release_after_wait
+            self.rows_ready = rows_ready
+            self.release_at_exit = release_at_exit
             self.threads = max(job.threads for job in self.jobs)
             # A norm row wider than a warp reduces through ``partial`` and a CTA barrier, so it
             # cannot share its CTA with other rows.
@@ -4540,7 +4853,9 @@ def _cache_kernels():
         ):
             cta, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
-            pdl_prologue(self.pdl, self.release_after_wait)
+            # (``rows_ready``: every thread waits in its job's ``_job_row``, after its early loads)
+            if cutlass.const_expr(not self.rows_ready):
+                pdl_prologue(self.pdl, self.release_after_wait)
             smem = SmemAllocator()
             partial = smem.allocate_tensor(
                 Float32, cute.make_layout(max(self.threads // 32, 1)), 16
@@ -4640,6 +4955,13 @@ def _cache_kernels():
                                         eps3,
                                         partial,
                                     )
+            if cutlass.const_expr(self.pdl and self.release_at_exit):
+                # A dependent may read the rows before its own wait: only a fence ahead of the
+                # trigger makes the stores visible to it, so every thread fences, then the CTA
+                # triggers.
+                cute.arch.fence_acq_rel_gpu()
+                cute.arch.barrier()
+                base.griddepcontrol_launch_dependents()
 
         def _ctas(self, rows0, rows1, rows2, rows3):
             per = self.rows_per_cta
@@ -4675,6 +4997,21 @@ def _cache_kernels():
             """Row ``cta * rows_per_cta + tid // job.threads`` of one job, on lane ``tid % job.threads``."""
             lanes = self.jobs[job_index].threads
             row = cta * self.rows_per_cta[job_index] + tid // lanes
+            loaded = ()
+            if cutlass.const_expr(self.rows_ready):
+                loaded = self._row_operands(
+                    job_index,
+                    slots,
+                    norm_weight,
+                    positions,
+                    cos_sin,
+                    row,
+                    rows,
+                    tid % lanes,
+                    capacity,
+                    slot_stride,
+                )
+                pdl_prologue(self.pdl, self.release_after_wait)
             if row < rows:
                 self._quantize_row(
                     job_index,
@@ -4694,7 +5031,59 @@ def _cache_kernels():
                     page_rows,
                     eps,
                     partial,
+                    loaded,
                 )
+
+        @cute.jit
+        def _row_operands(
+            self,
+            job_index: cutlass.Constexpr,
+            slots: cute.Pointer,
+            norm_weight: cute.Pointer,
+            positions: cute.Pointer,
+            cos_sin: cute.Pointer,
+            row: Int32,
+            rows: Int32,
+            tid: Int32,
+            capacity: Int64,
+            slot_stride: Int64,
+        ):
+            """``(slot, norm weights [4], RoPE coefficients [4])`` of a row, loaded before the dependency wait."""
+            job = self.jobs[job_index]
+            first = tid * 4
+            active = first < job.head_dim
+            slot = Int64(row)
+            if cutlass.const_expr(not job.identity):
+                slot = Int64(-1)
+                if row < rows:
+                    slot = Int64(tensor1d(slots, Int64(2**62))[Int64(row) * slot_stride])
+            weights = cute.make_rmem_tensor((4,), Float32)
+            if cutlass.const_expr(job.norm):
+                weight_t = tensor1d(norm_weight, Int64(job.head_dim))
+                for j in cutlass.range_constexpr(4):
+                    w = Float32(0.0)
+                    if active:
+                        w = Float32(weight_t[first + j])
+                    weights[j] = w
+            coefs = cute.make_rmem_tensor((4,), Float32)
+            if cutlass.const_expr(job.rope_dim > 0):
+                nope = job.head_dim - job.rope_dim
+                rotates = active & (first >= nope) & (row < rows)
+                pos = Int64(0)
+                if rotates:
+                    pos = Int64(tensor1d(positions, Int64(2**62))[Int64(row)])
+                table = tensor1d(cos_sin, Int64(2**62))
+                base = pos * Int64(job.rope_dim)
+                pair = Int64(first - nope) // 2
+                for k in cutlass.range_constexpr(2):
+                    c = Float32(0.0)
+                    sn = Float32(0.0)
+                    if rotates & (slot >= 0) & (slot < capacity):
+                        c = Float32(table[base + pair + Int64(k)])
+                        sn = Float32(table[base + Int64(job.rope_dim // 2) + pair + Int64(k)])
+                    coefs[2 * k] = c
+                    coefs[2 * k + 1] = sn
+            return slot, weights, coefs
 
         @cute.jit
         def _quantize_row(
@@ -4716,10 +5105,13 @@ def _cache_kernels():
             page_rows: Int64,
             eps: Float32,
             partial,
+            loaded,  # ``rows_ready``: ``_row_operands``' (slot, norm weights, RoPE coefficients)
         ):
             job = self.jobs[job_index]
             slot = Int64(row)
-            if cutlass.const_expr(not job.identity):
+            if cutlass.const_expr(self.rows_ready):
+                slot = loaded[0]
+            elif cutlass.const_expr(not job.identity):
                 slot = Int64(tensor1d(slots, Int64(2**62))[Int64(row) * slot_stride])
             if (slot >= 0) & (slot < capacity):
                 first = tid * 4
@@ -4752,7 +5144,10 @@ def _cache_kernels():
                     weight_t = tensor1d(norm_weight, Int64(job.head_dim))
                     for j in cutlass.range_constexpr(4):
                         if active:
-                            w = Float32(weight_t[first + j])
+                            if cutlass.const_expr(self.rows_ready):
+                                w = loaded[1][j]
+                            else:
+                                w = Float32(weight_t[first + j])
                             x[j] = Float32(cutlass.BFloat16(x[j] * inv * w))
                 if cutlass.const_expr(job.rope_dim > 0):
                     # Interleaved GPT-J RoPE on the trailing channels: pair
@@ -4762,13 +5157,20 @@ def _cache_kernels():
                     # ``active`` keeps the spare threads of a wider job's
                     # block from reading past the end of the table.
                     if active & (first >= nope):
-                        pos = Int64(tensor1d(positions, Int64(2**62))[Int64(row)])
-                        table = tensor1d(cos_sin, Int64(2**62))
-                        base = pos * Int64(job.rope_dim)
-                        pair = Int64(first - nope) // 2
+                        if cutlass.const_expr(not self.rows_ready):
+                            pos = Int64(tensor1d(positions, Int64(2**62))[Int64(row)])
+                            table = tensor1d(cos_sin, Int64(2**62))
+                            base = pos * Int64(job.rope_dim)
+                            pair = Int64(first - nope) // 2
                         for k in cutlass.range_constexpr(2):
-                            c = Float32(table[base + pair + Int64(k)])
-                            sn = Float32(table[base + Int64(job.rope_dim // 2) + pair + Int64(k)])
+                            if cutlass.const_expr(self.rows_ready):
+                                c = loaded[2][2 * k]
+                                sn = loaded[2][2 * k + 1]
+                            else:
+                                c = Float32(table[base + pair + Int64(k)])
+                                sn = Float32(
+                                    table[base + Int64(job.rope_dim // 2) + pair + Int64(k)]
+                                )
                             a = x[2 * k]
                             b = x[2 * k + 1]
                             x[2 * k] = Float32(cutlass.BFloat16(fma_rn(c, a, -mul_rn(sn, b))))
@@ -4875,6 +5277,10 @@ def _cache_kernels():
                         if tid % job.group_lanes == 0:
                             scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
 
+    QuantizeScatterKernel.kernel.set_name_prefix(
+        QuantizeScatterKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     @dsl_user_op
     def ld_global_bf16x8(address, *, loc=None, ip=None):
         """Eight BF16 values at the 16-byte aligned global ``address`` as exact FP32, in order."""
@@ -4924,6 +5330,19 @@ def _cache_kernels():
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
 
+    @dsl_user_op
+    def st_global_b32(address, word, *, loc=None, ip=None):
+        """One aligned 32-bit global store (four packed UE8M0 scale bytes)."""
+        llvm.inline_asm(
+            None,
+            [Int64(address).ir_value(loc=loc, ip=ip), Uint32(word).ir_value(loc=loc, ip=ip)],
+            "st.global.b32 [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+
     class QuantizeScatterVecKernel(QuantizeScatterKernel):
         """``QuantizeScatterKernel`` with sixteen channels per thread, same bytes.
 
@@ -4935,12 +5354,21 @@ def _cache_kernels():
         its cross-warp sum adds the warps' totals from zero in warp order (lanes 0, 8, 16, 24
         here). Rows past the job or with an invalid slot compute on row 0 and store nothing, so
         every lane takes part in the shuffles.
+
+        ``PACKED_SCALES``: the norm weights as two 16-byte loads and four groups' UE8M0 bytes as one 32-bit store.
         """
 
         THREADS = 256
+        PACKED_SCALES = False
 
-        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
-            super().__init__(jobs, pdl, release_after_wait)
+        def __init__(
+            self,
+            jobs,
+            pdl: bool = False,
+            release_after_wait: bool = False,
+            release_at_exit: bool = False,
+        ):
+            super().__init__(jobs, pdl, release_after_wait, release_at_exit=release_at_exit)
             if any(job.head_dim not in (128, 512) for job in self.jobs):
                 raise ValueError("QuantizeScatterVecKernel takes 128- or 512-channel rows")
             self.threads = self.THREADS
@@ -5026,6 +5454,48 @@ def _cache_kernels():
             first = lane * 16
             address = values.toint() + (Int64(src_row) * value_stride + Int64(first)) * 2
             loaded = ld_global_bf16x8(address) + ld_global_bf16x8(address + 16)
+            self._finish_row_vec(
+                job_index,
+                pool,
+                scale_pool,
+                norm_weight,
+                positions,
+                cos_sin,
+                ok,
+                slot,
+                src_row,
+                loaded,
+                Int64(0),
+                False,
+                lane,
+                pool_stride,
+                page_rows,
+                eps,
+            )
+
+        @cute.jit
+        def _finish_row_vec(
+            self,
+            job_index: cutlass.Constexpr,
+            pool: cute.Pointer,
+            scale_pool: cute.Pointer,
+            norm_weight: cute.Pointer,
+            positions: cute.Pointer,
+            cos_sin: cute.Pointer,
+            ok,
+            slot,
+            src_row,
+            loaded,
+            position,
+            preloaded: cutlass.Constexpr,
+            lane: Int32,
+            pool_stride: Int64,
+            page_rows: Int64,
+            eps: Float32,
+        ):
+            """``_quantize_row_vec`` past its slot and value loads (``position`` loaded here unless ``preloaded``)."""
+            job = self.jobs[job_index]
+            first = lane * 16
             x = cute.make_rmem_tensor((16,), Float32)
             for j in cutlass.range_constexpr(16):
                 x[j] = loaded[j]
@@ -5045,13 +5515,24 @@ def _cache_kernels():
                         across = across + cute.arch.shuffle_sync(total, 8 * warp)
                     total = across
                 inv = rsqrt_approx(total / Float32(job.head_dim) + eps)
-                weight_t = tensor1d(norm_weight, Int64(job.head_dim))
-                for j in cutlass.range_constexpr(16):
-                    gamma = Float32(weight_t[first + j])
-                    x[j] = Float32(cutlass.BFloat16(x[j] * inv * gamma))
+                if cutlass.const_expr(self.PACKED_SCALES):
+                    # the 16 gammas as two 16-byte loads (exact FP32 of the same BF16 bits, same products)
+                    weight_address = norm_weight.toint() + Int64(first) * 2
+                    weight_values = ld_global_bf16x8(weight_address) + ld_global_bf16x8(
+                        weight_address + 16
+                    )
+                    for j in cutlass.range_constexpr(16):
+                        x[j] = Float32(cutlass.BFloat16(x[j] * inv * weight_values[j]))
+                else:
+                    weight_t = tensor1d(norm_weight, Int64(job.head_dim))
+                    for j in cutlass.range_constexpr(16):
+                        gamma = Float32(weight_t[first + j])
+                        x[j] = Float32(cutlass.BFloat16(x[j] * inv * gamma))
             if cutlass.const_expr(job.rope_dim > 0):
                 nope = job.head_dim - job.rope_dim
-                pos = Int64(tensor1d(positions, Int64(2**62))[Int64(src_row)])
+                pos = position
+                if cutlass.const_expr(not preloaded):
+                    pos = Int64(tensor1d(positions, Int64(2**62))[Int64(src_row)])
                 table = tensor1d(cos_sin, Int64(2**62))
                 base = pos * Int64(job.rope_dim)
                 for j in cutlass.range_constexpr(4):
@@ -5125,6 +5606,22 @@ def _cache_kernels():
                     inv_scale = Float32(0.0)
                 if group_nan:
                     scale_byte = Int32(0)
+            packed_scale = Uint32(0)
+            if cutlass.const_expr(self.PACKED_SCALES and job.cache_format != "swa_fp8"):
+                # every lane gathers four groups' UE8M0 bytes into one word before `ok`, so no lane skips a shuffle
+                scale_word0 = Uint32(scale_byte) & Uint32(0xFF)
+                if cutlass.const_expr(job.group == 32):
+                    scale_word1 = cute.arch.shuffle_sync_bfly(scale_word0, offset=2)
+                    scale_pair = scale_word0 | (scale_word1 << Uint32(8))
+                    packed_scale = scale_pair | (
+                        cute.arch.shuffle_sync_bfly(scale_pair, offset=4) << Uint32(16)
+                    )
+                else:
+                    scale_word1 = cute.arch.shuffle_sync_bfly(scale_word0, offset=1)
+                    scale_pair = scale_word0 | (scale_word1 << Uint32(8))
+                    packed_scale = scale_pair | (
+                        cute.arch.shuffle_sync_bfly(scale_pair, offset=2) << Uint32(16)
+                    )
             if ok:
                 scaled = cute.make_rmem_tensor((16,), Float32)
                 for j in cutlass.range_constexpr(16):
@@ -5173,10 +5670,118 @@ def _cache_kernels():
                         halves[0] | (halves[1] << Uint32(16)),
                         halves[2] | (halves[3] << Uint32(16)),
                     )
-                if cutlass.const_expr(job.cache_format != "swa_fp8"):
+                if cutlass.const_expr(job.cache_format != "swa_fp8" and self.PACKED_SCALES):
+                    if cutlass.const_expr(job.group == 32):
+                        if (lane & 7) == 0:
+                            st_global_b32(
+                                scale_pool.toint() + scale_base + Int64(lane // 2), packed_scale
+                            )
+                    else:
+                        if (lane & 3) == 0:
+                            st_global_b32(
+                                scale_pool.toint() + scale_base + Int64(lane), packed_scale
+                            )
+                elif cutlass.const_expr(job.cache_format != "swa_fp8"):
                     scale_t = tensor1d(scale_pool, Int64(2**62))
                     if (lane * 16) % job.group == 0:
                         scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
+
+    class QuantizeScatterVecPackedScaleKernel(QuantizeScatterVecKernel):
+        """``QuantizeScatterVecKernel`` (one row a thread) in its packed-scale form, for ``packed_scale_stores``
+        launches."""
+
+        PACKED_SCALES = True
+
+    class QuantizeScatterVecMRKernel(QuantizeScatterVecKernel):
+        """``QuantizeScatterVecKernel`` with ``rpt`` rows per thread: every row's loads are issued first, then
+        the rows are finished one by one with the base kernel's arithmetic (the same bytes)."""
+
+        def __init__(
+            self,
+            jobs,
+            pdl: bool = False,
+            release_after_wait: bool = False,
+            rpt: int = 2,
+            release_at_exit: bool = False,
+        ):
+            super().__init__(jobs, pdl, release_after_wait, release_at_exit)
+            if rpt not in (1, 2, 4):
+                raise ValueError("QuantizeScatterVecMRKernel takes 1, 2 or 4 rows per thread")
+            self.rpt = rpt
+            self.rows_per_cta = tuple(self.THREADS // lanes * rpt for lanes in self.lanes)
+
+        @cute.jit
+        def _job_row(
+            self,
+            job_index: cutlass.Constexpr,
+            cta,
+            tid,
+            pool,
+            scale_pool,
+            slots,
+            values,
+            norm_weight,
+            positions,
+            cos_sin,
+            rows,
+            capacity,
+            pool_stride,
+            slot_stride,
+            value_stride,
+            page_rows,
+            eps,
+            partial,
+        ):
+            job = self.jobs[job_index]
+            lanes = self.lanes[job_index]
+            block = self.THREADS // lanes
+            lane = tid % lanes
+            first = lane * 16
+            pre = []
+            # every row's loads in flight first
+            for r in cutlass.range_constexpr(self.rpt):
+                row = cta * self.rows_per_cta[job_index] + Int32(r * block) + tid // lanes
+                ok = row < rows
+                src_row = row
+                if not ok:
+                    src_row = Int32(0)
+                slot = Int64(src_row)
+                if cutlass.const_expr(not job.identity):
+                    slot = Int64(tensor1d(slots, Int64(2**62))[Int64(src_row) * slot_stride])
+                ok = ok & (slot >= 0) & (slot < capacity)
+                address = values.toint() + (Int64(src_row) * value_stride + Int64(first)) * 2
+                loaded = ld_global_bf16x8(address) + ld_global_bf16x8(address + 16)
+                position = Int64(0)
+                if cutlass.const_expr(job.rope_dim > 0):
+                    position = Int64(tensor1d(positions, Int64(2**62))[Int64(src_row)])
+                pre.append((ok, slot, src_row, loaded, position))
+            # then quantize and store, row by row
+            for r in cutlass.range_constexpr(self.rpt):
+                ok, slot, src_row, loaded, position = pre[r]
+                self._finish_row_vec(
+                    job_index,
+                    pool,
+                    scale_pool,
+                    norm_weight,
+                    positions,
+                    cos_sin,
+                    ok,
+                    slot,
+                    src_row,
+                    loaded,
+                    position,
+                    True,
+                    lane,
+                    pool_stride,
+                    page_rows,
+                    eps,
+                )
+
+    class QuantizeScatterVecMRPackedScaleKernel(QuantizeScatterVecMRKernel):
+        """``QuantizeScatterVecMRKernel`` with the vector norm-weight loads and packed UE8M0 scale
+        words (``QuantizeScatterVecKernel.PACKED_SCALES``): the same bytes."""
+
+        PACKED_SCALES = True
 
     # ----------------------------------------------------- K8: gather rows
 
@@ -6989,6 +7594,12 @@ def _cache_kernels():
                         self.swa_scale_exponent,
                     )
 
+    class SharedDecodeKernelR8(SharedDecodeKernel):
+        """``SharedDecodeKernel`` with eight rows per warp, every row's loads in flight before any conversion."""
+
+        ROWS_PER_WARP = 8
+        ROWS = SharedDecodeKernel.THREADS // 32 * 8
+
     class SharedRowScaleKernel(SharedDecodeKernel):
         """Write every main bank row's largest group-scale byte plus one (0 without a slot)
         into ``selected``, where ``SharedCompactKernel`` folds the selected ones.
@@ -7720,8 +8331,18 @@ def _cache_kernels():
         def __init__(self) -> None:
             self.mul_rn = mul_rn
             self.fma_rn = fma_rn
+            # The SWA-row quantizer's operations, for kernels that write SWA rows in their own launch.
+            self.rsqrt_approx = rsqrt_approx
+            self.max_nan = max_nan
+            self.div_rn = div_rn
+            self.ceil_log2_bits = ceil_log2_bits
+            self.ue8m0_to_f32 = ue8m0_to_f32
+            self.f32x2_to_e4m3x2 = f32x2_to_e4m3x2
             self.QuantizeScatterKernel = QuantizeScatterKernel
             self.QuantizeScatterVecKernel = QuantizeScatterVecKernel
+            self.QuantizeScatterVecMRKernel = QuantizeScatterVecMRKernel
+            self.QuantizeScatterVecMRPackedScaleKernel = QuantizeScatterVecMRPackedScaleKernel
+            self.QuantizeScatterVecPackedScaleKernel = QuantizeScatterVecPackedScaleKernel
             self.GatherDequantKernel = GatherDequantKernel
             self.ScatterPackedKernel = ScatterPackedKernel
             self.StageCompactKernel = StageCompactKernel
@@ -7729,6 +8350,7 @@ def _cache_kernels():
             self.StageDequantKernel = StageDequantKernel
             self.SharedCompactKernel = SharedCompactKernel
             self.SharedDecodeKernel = SharedDecodeKernel
+            self.SharedDecodeKernelR8 = SharedDecodeKernelR8
             self.SharedRowScaleKernel = SharedRowScaleKernel
             self.SharedScaleKernel = SharedScaleKernel
             self.StageScalesKernel = StageScalesKernel
@@ -7744,6 +8366,13 @@ def _cache_kernels():
 _MAX_QUANTIZE_JOBS = 4
 # 6M BF16 values: smaller quantize launches finish sooner on the four-channel kernel's extra CTAs.
 _QUANTIZE_VEC_MIN_ELEMENTS = 6 << 20
+
+
+@functools.cache
+def _vec_form(device_index: int) -> tuple[int, bool]:
+    """``(rows per thread, packed scales)`` of the vector quantize launches: SM107 takes two rows a thread and the
+    packed-scale loads and scale words (the same bytes); elsewhere one row a thread and byte stores."""
+    return (2, True) if torch.cuda.get_device_capability(device_index) == (10, 7) else (1, False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7790,6 +8419,12 @@ def _job_spec(
     return QuantizeJobSpec(cache_format, head_dim, mode, identity, norm, rope_dim, scale_exponent)
 
 
+@functools.cache
+def _shared_decode_rows_per_warp(device_index: int) -> int:
+    """Bank rows per warp of the shared decode on this device: eight on SM107, whose loads are latency-bound at four."""
+    return 8 if torch.cuda.get_device_capability(device_index) == (10, 7) else 4
+
+
 def _swa_scale_exponent(cache_format: str) -> int:
     """Storage-scale exponent ``e`` of ``cache_format`` rows: swa_fp8 rows hold E4M3(x / 2**e)."""
     from .params import swa_scale_exponent
@@ -7816,6 +8451,10 @@ class QuantizeJob:
     # The tensors ``pointers`` address, kept allocated until the launch (raw addresses hold no
     # reference, and ``_fusion_args`` may make copies).
     tensors: tuple = dataclasses.field(default=(), compare=False, repr=False)
+    # Also fits the vector kernel's packed-scale form: 16-byte norm weights and 4-byte scale words.
+    packed_scales_ok: bool = False
+    # Reads the caller's own norm weight, positions and RoPE table (``_fusion_args`` copied none).
+    in_place: bool = False
 
 
 def _vec_rows(values: torch.Tensor) -> bool:
@@ -7856,6 +8495,13 @@ def _fusion_args(values: torch.Tensor, norm, rope):
         float(eps),
         tuple(tensor for tensor in (weight, positions, cos_sin) if tensor is not None),
     )
+
+
+def _in_place(norm, rope, fused: tuple) -> bool:
+    """Whether a job reads the caller's own norm weight, positions and RoPE table: ``_fusion_args`` (whose kept
+    tensors are ``fused``) launched no copy of them."""
+    given = ([] if norm is None else [norm[0]]) + ([] if rope is None else list(rope[:2]))
+    return all(any(tensor is kept for kept in fused) for tensor in given)
 
 
 def row_job(
@@ -7911,6 +8557,11 @@ def row_job(
         pool.device,
         _vec_rows(values) and pool.data_ptr() % 16 == 0 and pool.stride(0) % 16 == 0,
         (pool, slots, values, *fused),
+        packed_scales_ok=_vec_rows(values)
+        and pool.data_ptr() % 16 == 0
+        and pool.stride(0) % 16 == 0
+        and (not has_norm or weight_ptr[0] % 16 == 0),
+        in_place=_in_place(norm, rope, fused),
     )
 
 
@@ -7957,11 +8608,19 @@ def footer_job(
         pages.device,
         _vec_rows(values) and flat.data_ptr() % 16 == 0 and page_bytes % 16 == 0,
         (flat, slots, values, *fused),
+        packed_scales_ok=_vec_rows(values)
+        and flat.data_ptr() % 16 == 0
+        and page_bytes % 16 == 0
+        and (not has_norm or weight_ptr[0] % 16 == 0),
+        in_place=_in_place(norm, rope, fused),
     )
 
 
-def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) -> QuantizeJob | None:
-    """Job quantizing ``values[rows, 128]`` into separate ``data[rows, 64]`` and ``scales[rows, 4]`` bytes."""
+def split_job(
+    values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor, rope=None
+) -> QuantizeJob | None:
+    """Job quantizing ``values[rows, 128]`` into separate ``data[rows, 64]`` and ``scales[rows, 4]`` bytes;
+    ``rope=(positions, cos_sin, rope_dim)`` (one position per value row) rotates the rows first."""
     _check_cuda_devices(values, data, scales)
     rows, head_dim = values.shape
     _, data_bytes, scale_bytes = _format_geometry("index", head_dim)
@@ -7978,19 +8637,20 @@ def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) ->
         and scales.shape == (rows, scale_bytes),
         "scale",
     )
+    _, rope_dim, _, positions_ptr, cos_sin_ptr, _, fused = _fusion_args(values, None, rope)
     # Row ``r`` quantizes into row ``r``: the identity specialization reads no
-    # slot array, so the slot / norm / rope pointers are unread placeholders.
+    # slot array, so the slot / norm pointers are unread placeholders.
     values_ptr = _ptr(values, align=2)
     return QuantizeJob(
-        _job_spec("index", head_dim, "split", identity=True),
+        _job_spec("index", head_dim, "split", identity=True, rope_dim=rope_dim),
         (
             _ptr(data, align=1),
             _ptr(scales, align=1),
             _ptr(data, align=1),
             values_ptr,
             values_ptr,
-            _ptr(values, torch.int32),
-            _ptr(values, torch.float32),
+            positions_ptr,
+            cos_sin_ptr,
         ),
         int(rows),
         int(rows),
@@ -8001,13 +8661,30 @@ def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) ->
         0.0,
         values.device,
         _vec_rows(values) and data.data_ptr() % 8 == 0 and data_bytes % 8 == 0,
-        (data, scales, values),
+        (data, scales, values, *fused),
+        packed_scales_ok=_vec_rows(values)
+        and data.data_ptr() % 8 == 0
+        and data_bytes % 8 == 0
+        and scales.data_ptr() % 4 == 0
+        and scale_bytes % 4 == 0,
+        in_place=_in_place(None, rope, fused),
     )
 
 
-def quantize_scatter_jobs(jobs, *, release_after_wait: bool = False) -> None:
+def quantize_scatter_jobs(
+    jobs,
+    *,
+    release_after_wait: bool = False,
+    packed_scale_stores: bool = False,
+    rows_ready: bool = False,
+    release_at_exit: bool = False,
+) -> None:
     """Run up to four quantize jobs (``None`` entries skipped) as one launch; with
-    ``release_after_wait`` (under PDL) the next kernel may launch right after its wait."""
+    ``release_after_wait`` (under PDL) the next kernel may launch right after its wait. ``packed_scale_stores``:
+    SM107 runs small packed-scale launches with ``QuantizeScatterVecPackedScaleKernel``; ``rows_ready``: slots,
+    positions, norm weights and RoPE tables were final before the producers started, so a scalar PDL launch loads
+    them before its wait. ``release_at_exit`` (under PDL): the next kernel launches only once every CTA has fenced
+    its stores, for a next kernel that reads the rows before its own wait."""
     jobs = [job for job in jobs if job is not None]
     if not jobs:
         return
@@ -8034,14 +8711,50 @@ def quantize_scatter_jobs(jobs, *, release_after_wait: bool = False) -> None:
         ]
     pdl = _pdl()
     release = pdl and release_after_wait
+    at_exit = pdl and release_at_exit
     vec = (
         all(job.vec_ok for job in jobs)
         and sum(job.rows * job.spec.head_dim for job in jobs) >= _QUANTIZE_VEC_MIN_ELEMENTS
     )
-    kernel = ns.QuantizeScatterVecKernel if vec else ns.QuantizeScatterKernel
+    index = torch.cuda.current_device() if device.index is None else device.index
+    rpt, packed_scales = _vec_form(index) if vec else (1, False)
+    first_row = (
+        not vec
+        and packed_scale_stores
+        and _sm107_device(index)
+        and all(job.vec_ok and job.packed_scales_ok for job in jobs)
+    )
+    vec, packed_scales = vec or first_row, packed_scales or first_row
+    packed_scales = packed_scales and all(job.packed_scales_ok for job in jobs)
+    early = bool(rows_ready) and pdl and not vec and all(job.in_place for job in jobs)
+    if rpt > 1:
+        mr_kernel = (
+            ns.QuantizeScatterVecMRPackedScaleKernel
+            if packed_scales
+            else ns.QuantizeScatterVecMRKernel
+        )
+        make = lambda: mr_kernel(  # noqa: E731
+            [job.spec for job in jobs], pdl, release, rpt, release_at_exit=at_exit
+        )
+    elif early:
+        make = lambda: ns.QuantizeScatterKernel(  # noqa: E731
+            [job.spec for job in jobs], pdl, release, True, at_exit
+        )
+    else:
+        if packed_scales:
+            kernel = ns.QuantizeScatterVecPackedScaleKernel
+        else:
+            kernel = ns.QuantizeScatterVecKernel if vec else ns.QuantizeScatterKernel
+        make = lambda: kernel(  # noqa: E731
+            [job.spec for job in jobs], pdl, release, release_at_exit=at_exit
+        )
     _launch(
-        ("quantize", vec, tuple(job.spec for job in jobs), pdl, release, device.index),
-        lambda: kernel([job.spec for job in jobs], pdl, release),
+        ("quantize", vec, tuple(job.spec for job in jobs), pdl, release, device.index)
+        + ((("rows_per_thread", rpt, packed_scales),) if rpt > 1 else ())
+        + (("packed_scales",) if packed_scales and rpt == 1 else ())
+        + (("rows_ready",) if early else ())
+        + (("release_at_exit",) if at_exit else ()),
+        make,
         *args,
         _stream(device),
     )
@@ -9276,6 +9989,7 @@ def stage_shared_rows(
     if decode_sm103 is not None:
         decode_sm103()
         return
+    rows_per_warp = _shared_decode_rows_per_warp(device.index)
     _launch(
         (
             "shared_decode",
@@ -9284,8 +9998,11 @@ def stage_shared_rows(
             swa_aligned,
             fp8,
             device.index,
+            rows_per_warp,
         ),
-        lambda: ns.SharedDecodeKernel(fp8, swa_cache_format, swa_aligned),
+        lambda: (ns.SharedDecodeKernelR8 if rows_per_warp == 8 else ns.SharedDecodeKernel)(
+            fp8, swa_cache_format, swa_aligned
+        ),
         *row_args,
         _ptr(bank, align=8),
         _ptr(quant),

@@ -26,9 +26,12 @@ and with one-model speculative decoding (DSpark) also
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.executor_events import CPU_SET_SPLIT
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import OverlapPrefetch, RuntimeHooks
-from tensorrt_llm._utils import env_switch, get_sm_version
+from tensorrt_llm._utils import env_switch, get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
 
 STEP_HOOKS = RuntimeHooks(
@@ -64,3 +67,74 @@ def step_hooks(spec_config) -> RuntimeHooks:
             requested = False
         return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=requested)
     return SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS
+
+
+#: Scheduling passes between two failure agreements of a latency-bound decode loop (``decode_host_hooks``).
+_FAILURE_VOTE_EVERY = 4096
+
+
+def _spec_offsets_op():
+    """The one-launch speculative step corrections (``ops/spec/spec_offsets``) on SM107, else None (the decoder runner's
+    two ATen adds); decided when the hooks are built (load time)."""
+    import torch
+
+    if not torch.cuda.is_available() or get_sm_version() != 107:
+        return None
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.spec.spec_offsets import (
+        v41_spec_offsets,
+    )
+
+    return v41_spec_offsets
+
+
+# MV2-EXCEPTION(modelcore): the RuntimeHooks fields below are engine behaviour (decode input preparation and its
+# host-to-device copies, the failure agreement, the executor loop's CPU placement) that a model can only declare; each
+# field carries its reason at its definition in pyexecutor/runtime_hooks.py. Every step computes the same values.
+def steady_decode_hooks(spec_config) -> dict[str, Any]:
+    """Steady decode-step hooks of one-model speculative decoding (DSpark), fixed at load; none without it.
+    ``steady_decode_prepare`` only on the SM100 family, ``spec_offsets_op`` only on SM107."""
+    if spec_config is None:
+        return {}
+    hooks = dict(
+        steady_decode_prepare=is_sm_100f(), steady_stage_rng=True, steady_stage_slab_args=True
+    )
+    op = _spec_offsets_op()
+    if op is not None:
+        hooks["spec_offsets_op"] = op
+    return hooks
+
+
+#: The latency-bound decode step's copy plan: the graph inputs, positions, attention lengths and Philox uploads land
+#: with one upload and one parallel scatter before the replay; uploads an eager launch reads stay plain copies.
+DECODE_COPY_PLAN = CopyPlan(
+    merge=frozenset(
+        {
+            CopySite.GRAPH_INPUT_IDS,
+            CopySite.GRAPH_POSITION_IDS,
+            CopySite.INPUT_POSITION_IDS,
+            CopySite.ATTN_KV_LENS,
+            CopySite.ATTN_PROMPT_LENS,
+            CopySite.SPEC_RNG_REQUEST_SEEDS,
+            CopySite.SPEC_RNG_REQUEST_OFFSETS,
+            CopySite.SPEC_RNG_SEEDS,
+            CopySite.SPEC_RNG_OFFSETS,
+        }
+    ),
+    parallel_scatter=True,
+)
+
+
+def decode_host_hooks(spec_config) -> dict[str, Any]:
+    """Decode-step host hooks a latency-bound target adds to ``step_hooks``, fixed at load (``RuntimeHooks`` documents
+    each field); with DSpark the ``steady_decode_hooks`` and the speculative fields join."""
+    hooks: dict[str, Any] = dict(
+        scheduler_failure_vote_every=_FAILURE_VOTE_EVERY,
+        executor_events=CPU_SET_SPLIT,
+        pipelined_request_probe=True,
+        executor_thread_pin_cores=1,
+        postproc_frozen_heap_gc=True,
+    )
+    hooks.update(steady_decode_hooks(spec_config))
+    if spec_config is not None:
+        hooks.update(skip_greedy_rng_upload=True, dspark_context_draft=True)
+    return hooks

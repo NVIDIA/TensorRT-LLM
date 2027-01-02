@@ -35,14 +35,15 @@ programmatic dependent wait: the query and the SWA slots when ``inputs_ready`` p
 were final before that launch started, and the main rows (slots, page-table mapping, payload)
 when ``main_ready`` promises they are final when this launch starts. With both, the head-as-M
 variant computes the whole main part before the wait and leaves only the SWA rows the preceding
-cache write may have produced for after it. With ``main_ready`` alone (SM100/SM103) the main
-rows are loaded before the wait and decoded after it, and the launch releases its own
-dependents only after the wait.
+cache write may have produced for after it. With ``main_ready`` alone (SM100/SM103, and SM107's
+keys-as-M) the main rows are loaded before the wait and decoded after it, and the launch
+releases its own dependents only after the wait. ``swa_ready`` also decodes the SWA rows before it.
 
 At 8 query heads per rank (``_uses_keys_as_m``: SM100/SM103 geometries of 16 to 128 keys per
 CTA, and SM107 with a 128-token SWA window and zero or 512 main keys), the key rows form the
 MMA's M dimension and the query heads form its N dimension. Each CTA computes one softmax over
-its keys and sends its partial outputs with ``st.async``; not bitwise to the two parts.
+its keys and sends its partial outputs with ``st.async``; not bitwise to the two parts. SM107
+launches of few rows over 512 main keys can split a row over 16 CTAs instead (``cluster16``).
 """
 
 import functools
@@ -57,9 +58,14 @@ from .params import q_fp8_scale_exponent, swa_fp8_scale_exponent
 
 #: Largest query-row count per rank the generic direct decode serves (a cluster of up to 8 CTAs per row).
 MAX_ROWS = 16
+#: SM107 keys-as-M launches of at most this many rows (one wave) release their dependents after their own
+#: dependency wait, so the O-A GEMM is resident with its weights streamed when the decode completes.
+EARLY_TRIGGER_MAX_ROWS = 16
 #: Largest query-row count per rank the SM103 8-head CUDA kernel serves (1-pass 8-CTA up to 32
 #: rows, 2-pass 4-CTA from 33 to 64 rows at 2 CTAs/SM).
 H8_MAX_ROWS = 64
+#: Query rows of the SM103 keys-as-M form ``paired_rows``: one request's token and five drafts.
+_SM103_FORM_ROWS = 6
 HEAD_DIM = 512
 SWA_ROW_BYTES = 528
 SWA_FP8_ROW_BYTES = 512
@@ -106,6 +112,19 @@ def h8_sm103_enabled(device_index: int) -> bool:
     from .sm103_support import sm103_indexer_disabled
 
     return h8_sm103_supported(device_index) and not sm103_indexer_disabled()
+
+
+@functools.cache
+def cluster16_max_rows(device_index: int) -> int:
+    """Most rows of a ``cluster16`` launch on ``device_index`` (a 16-CTA cluster per row, one wave): the clusters it
+    places at one CTA per SM (8 on a 212-SM SM107 GPU; 0 off SM107 or where MIG, MPS or a green context places none)."""
+    if torch.cuda.get_device_capability(device_index) != (10, 7):
+        return 0
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.hardware import (
+        query_max_active_clusters,
+    )
+
+    return query_max_active_clusters(device_index, 16)
 
 
 def direct_decode_max_rows(
@@ -235,8 +254,9 @@ def smem_layout(
     }
 
 
-def _keys_as_m_smem_layout(keys: int, fp8: bool = False) -> dict:
-    """Byte offsets of the keys-as-M attention's shared memory."""
+def _keys_as_m_smem_layout(keys: int, cluster: int = 8, fp8: bool = False) -> dict:
+    """Byte offsets of the keys-as-M attention's shared memory (a CTA receives ``512 / cluster``
+    channels of every head from each of the ``cluster`` CTAs)."""
     key_row = _KEY_ROW_FP8 if fp8 else _KEY_ROW
     k_rows = pad_up(keys, 32) if fp8 else keys
     prow = (k_rows + 16) if fp8 else (2 * keys + 16)
@@ -245,11 +265,11 @@ def _keys_as_m_smem_layout(keys: int, fp8: bool = False) -> dict:
     p = q8 + (8 * _KEY_ROW_FP8 if fp8 else 0)
     red = pad_up(p + 8 * prow, 16)
     fac = red + 2 * 8 * 8 * 4
-    recv = pad_up(fac + 8 * 9 * 4, 128)
-    ml_off = 4 * 32 * 16
+    recv = pad_up(fac + 8 * (cluster + 1) * 4, 128)
+    ml_off = (HEAD_DIM // cluster // 16) * 32 * 16
     block = ml_off + 8 * 8
     # Three mbarriers: the partial outputs', the (max, sum) pairs', then the imported main rows'.
-    mbar = recv + 8 * block
+    mbar = recv + cluster * block
     total_bytes = mbar + 24
     extras = keys * 12 + 16 * 20 + 6 * 128 + 64 * 4
     return {
@@ -295,10 +315,10 @@ def main_rows_bytes(
 ) -> int:
     """Bytes per query row of the decoded main-row image ``direct_sparse_decode`` stores
     (``rows_out``) or loads (``rows_in``) for this geometry; 0 when the launch has none (only
-    SM100/SM103 keys-as-M launches have one)."""
+    keys-as-M launches have one: SM100/SM103, and SM107 with BF16 key rows)."""
     if not (
         main_width
-        and _datacenter_blackwell(device.index)
+        and (_datacenter_blackwell(device.index) or not saturate)
         and _uses_keys_as_m(q_heads, swa_width, main_width, device.index)
     ):
         return 0
@@ -1034,6 +1054,95 @@ def _kernel_type():
         )
         return words(out, 4, loc, ip)
 
+    # SM107 keys-as-M row decode in BF16x2: E4M3/E2M1 values and their scales make every product exact (same bits).
+    @dsl_user_op
+    def swa_scale_bf16x2(byte: Int32, *, loc=None, ip=None) -> Int32:
+        """UE8M0 byte -> packed BF16x2 {2^(byte-127), 2^(byte-127)} (byte 0 -> 2^-127 = 0x0040)."""
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(byte).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b32 r;\n\t.reg .pred p;\n\t.reg .b16 s;\n\t"
+                "setp.eq.u32 p, $1, 0;\n\tshl.b32 r, $1, 7;\n\t"
+                "selp.b32 r, 0x0040, r, p;\n\tcvt.u16.u32 s, r;\n\tmov.b32 $0, {s, s};\n\t}",
+                "=r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def e4m3_scale_bf16x2(byte: Int32, *, loc=None, ip=None) -> Int32:
+        """E4M3 byte -> packed BF16x2 {scale, scale} (exact, SM100+/SM107)."""
+        return Int32(
+            asm(
+                T.i32(),
+                [Int32(byte).ir_value(loc=loc, ip=ip)],
+                "{\n\t.reg .b16 b, s0, s1;\n\t.reg .b32 h;\n\t"
+                "cvt.u16.u32 b, $1;\n\tcvt.rn.bf16x2.e4m3x2 h, b;\n\t"
+                "mov.b32 {s0, s1}, h;\n\tmov.b32 $0, {s0, s0};\n\t}",
+                "=r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def swa_decode4_bf16(w: Int32, scale_bf2: Int32, *, loc=None, ip=None):
+        """Four E4M3 channels times UE8M0 BF16x2 scale -> two BF16 pairs (bitwise to swa_decode4)."""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 2),
+            [Int32(w).ir_value(loc=loc, ip=ip), Int32(scale_bf2).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b16 lo, hi;\n\t.reg .b32 v0, v1;\n\t"
+            "mov.b32 {lo, hi}, $2;\n\t"
+            "cvt.rn.bf16x2.e4m3x2 v0, lo;\n\tcvt.rn.bf16x2.e4m3x2 v1, hi;\n\t"
+            "mul.rn.bf16x2 $0, v0, $3;\n\tmul.rn.bf16x2 $1, v1, $3;\n\t}",
+            "=r,=r,r,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 2, loc, ip)
+
+    @dsl_user_op
+    def main_decode8_bf16(w: Int32, scale_bf2: Int32, *, loc=None, ip=None):
+        """Eight E2M1 channels times E4M3 BF16x2 scale -> four BF16 pairs (bitwise to main_decode8)."""
+        out = asm(
+            llvm.StructType.get_literal([T.i32()] * 4),
+            [Int32(w).ir_value(loc=loc, ip=ip), Int32(scale_bf2).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b8 b0, b1, b2, b3;\n\t.reg .b32 v0, v1, v2, v3;\n\t"
+            "mov.b32 {b0, b1, b2, b3}, $4;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 v0, b0;\n\tcvt.rn.bf16x2.e2m1x2 v1, b1;\n\t"
+            "cvt.rn.bf16x2.e2m1x2 v2, b2;\n\tcvt.rn.bf16x2.e2m1x2 v3, b3;\n\t"
+            "mul.rn.bf16x2 $0, v0, $5;\n\tmul.rn.bf16x2 $1, v1, $5;\n\t"
+            "mul.rn.bf16x2 $2, v2, $5;\n\tmul.rn.bf16x2 $3, v3, $5;\n\t}",
+            "=r,=r,=r,=r,r,r",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+        return words(out, 4, loc, ip)
+
+    @dsl_user_op
+    def selp_i32(cond: Int32, a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            asm(
+                T.i32(),
+                [
+                    Int32(cond).ir_value(loc=loc, ip=ip),
+                    Int32(a).ir_value(loc=loc, ip=ip),
+                    Int32(b).ir_value(loc=loc, ip=ip),
+                ],
+                "{\n\t.reg .pred p;\n\tsetp.ne.u32 p, $1, 0;\n\tselp.b32 $0, $2, $3, p;\n\t}",
+                "=r,r,r,r",
+                side_effects=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
     @dsl_user_op
     def bf16_pair(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Int32:
         return Int32(
@@ -1424,7 +1533,7 @@ def _kernel_type():
         (max, sum) pairs go to the channel owners.
 
         CTA ``rank`` of a row's cluster owns main columns ``[rank * main_keys, ...)`` (key rows
-        ``0 .. main_keys``) and SWA columns ``[rank * swa_keys, ...)`` (key rows after them). The
+        ``0 .. main_keys``) and SWA columns ``[rank * swa_share, ...)`` (key rows after them). The
         head-as-M kernel attends those ranges separately and merges them in registers. When
         both readiness flags are set, it computes the main part before the dependent wait.
         """
@@ -1459,6 +1568,9 @@ def _kernel_type():
             swa_scale_exponent: int = 0,
             saturate: bool = False,
             q_scale_exponent: int = 0,
+            trigger_wait: bool = False,
+            swa_ready: bool = False,
+            bf16x2_rows: bool = False,
         ):
             self.q_heads = q_heads or heads
             self.heads = heads
@@ -1467,8 +1579,11 @@ def _kernel_type():
             self.swa_width = swa_width
             self.main_width = main_width
             self.cluster = cluster
+            assert cluster <= 8 or (keys_as_m and not saturate), "16-CTA clusters: BF16 keys-as-M"
             self.main_keys, self.swa_keys = cta_keys(swa_width, main_width, cluster)
             self.keys = self.main_keys + self.swa_keys
+            # Window columns per CTA (a 16-CTA cluster spreads the window over all its CTAs).
+            self.swa_share = ceil_div(swa_width, cluster) if cluster > 8 else self.swa_keys
             self.mapped = mapped
             self.swa_index64 = swa_index64
             self.main_index64 = main_index64
@@ -1499,6 +1614,18 @@ def _kernel_type():
             self.pre_main = self.main_ready and inputs_ready and not keys_as_m
             # Main rows final but the query not: they are loaded before the dependent wait.
             self.main_prewait = main_prewait and use_pdl and self.main_ready and not self.pre_main
+            # Keys-as-M: dependents launch after this launch's dependency wait, not at its start.
+            self.trigger_wait = trigger_wait and keys_as_m and use_pdl and not self.main_prewait
+            # Keys-as-M with ``inputs_ready``: SWA rows decode before the dependency wait, main rows after it.
+            self.pre_swa = (
+                bool(swa_ready)
+                and keys_as_m
+                and inputs_ready
+                and swa_width > 0
+                and not self.main_ready
+            )
+            # Keys-as-M BF16 key rows decoded with BF16x2 products and stored without bank conflicts.
+            self.bf16x2_rows = bool(bf16x2_rows) and keys_as_m and not saturate and swa_scaled
             self.use_pdl = use_pdl
             self.plain_edge = plain_edge
             self.q_rope = q_rope
@@ -1511,7 +1638,7 @@ def _kernel_type():
             self.rows_out = rows_out and keys_as_m and not self.main_ready
             self.rows_in = rows_in and keys_as_m and self.main_ready
             if keys_as_m:
-                self.layout = _keys_as_m_smem_layout(self.keys, fp8=saturate)
+                self.layout = _keys_as_m_smem_layout(self.keys, cluster, fp8=saturate)
             else:
                 self.layout = smem_layout(
                     heads,
@@ -1675,8 +1802,11 @@ def _kernel_type():
                             slot,
                         )
             if const_expr(do_swa and self.swa_keys > 0):
-                column = rank * self.swa_keys + (local - self.main_keys)
-                if (local >= self.main_keys) & (column < self.swa_width):
+                column = rank * self.swa_share + (local - self.main_keys)
+                valid = (local >= self.main_keys) & (column < self.swa_width)
+                if const_expr(self.swa_share < self.swa_keys):
+                    valid = valid & (local - self.main_keys < self.swa_share)
+                if valid:
                     slot = ld_global_index(
                         Int64(swa_index.toint())
                         + (Int64(row) * swa_index_stride + Int64(column))
@@ -1812,6 +1942,78 @@ def _kernel_type():
             kinds,
         ):
             """The rows ``_load_rows`` loaded, decoded into their shared-memory rows."""
+            if const_expr(self.bf16x2_rows):
+                self._store_rows_bf16x2(
+                    warp, lane, k_addr, first, count, want, data, scale_byte, kinds
+                )
+            else:
+                self._store_rows_f32(
+                    warp, lane, k_addr, first, count, want, data, scale_byte, kinds
+                )
+
+        @cute.jit
+        def _store_rows_bf16x2(
+            self,
+            warp,
+            lane,
+            k_addr,
+            first: cutlass.Constexpr,
+            count: cutlass.Constexpr,
+            want: cutlass.Constexpr,
+            data,
+            scale_byte,
+            kinds,
+        ):
+            """``_store_rows`` with BF16x2 products; lanes with bit 2 set store their upper 16 bytes first, so
+            each quarter-warp phase hits 8 distinct 16-byte bank groups."""
+            per_warp: cutlass.Constexpr = ceil_div(count, 8)
+            swap = lane & 4
+            off0 = (lane & 4) * 4
+            off1 = off0 ^ 16
+            for i in cutlass.range_constexpr(per_warp):
+                r = first + warp + 8 * i
+                dst = k_addr + r * _KEY_ROW + 32 * lane
+                if const_expr(want & 1):
+                    if kinds[i] == 1:
+                        d0 = selp_i32(swap, data[i, 2], data[i, 0])
+                        d1 = selp_i32(swap, data[i, 3], data[i, 1])
+                        d2 = selp_i32(swap, data[i, 0], data[i, 2])
+                        d3 = selp_i32(swap, data[i, 1], data[i, 3])
+                        sb = swa_scale_bf16x2(scale_byte[i])
+                        o0, o1 = swa_decode4_bf16(d0, sb)
+                        o2, o3 = swa_decode4_bf16(d1, sb)
+                        o4, o5 = swa_decode4_bf16(d2, sb)
+                        o6, o7 = swa_decode4_bf16(d3, sb)
+                        st_shared_v4(dst + off0, o0, o1, o2, o3)
+                        st_shared_v4(dst + off1, o4, o5, o6, o7)
+                if const_expr(want & 2):
+                    if kinds[i] == 2:
+                        d0 = selp_i32(swap, data[i, 1], data[i, 0])
+                        d1 = selp_i32(swap, data[i, 0], data[i, 1])
+                        sb = e4m3_scale_bf16x2(scale_byte[i])
+                        o0, o1, o2, o3 = main_decode8_bf16(d0, sb)
+                        o4, o5, o6, o7 = main_decode8_bf16(d1, sb)
+                        st_shared_v4(dst + off0, o0, o1, o2, o3)
+                        st_shared_v4(dst + off1, o4, o5, o6, o7)
+                if const_expr(want & 4):
+                    if kinds[i] == 0:
+                        st_shared_v4(dst + off0, Int32(0), Int32(0), Int32(0), Int32(0))
+                        st_shared_v4(dst + off1, Int32(0), Int32(0), Int32(0), Int32(0))
+
+        @cute.jit
+        def _store_rows_f32(
+            self,
+            warp,
+            lane,
+            k_addr,
+            first: cutlass.Constexpr,
+            count: cutlass.Constexpr,
+            want: cutlass.Constexpr,
+            data,
+            scale_byte,
+            kinds,
+        ):
+            """``_store_rows`` with FP32 products (or the E4M3 rows of ``saturate``)."""
             per_warp: cutlass.Constexpr = ceil_div(count, 8)
             for i in cutlass.range_constexpr(per_warp):
                 r = first + warp + 8 * i
@@ -2237,8 +2439,8 @@ def _kernel_type():
                 # The partial outputs and the (max, sum) pairs complete on two mbarriers, initialized
                 # before any CTA stores (cluster barrier phase 1, waited before the push).
                 if tidx == 0:
-                    mbar_init_expect(mbar_addr, 8 * (block - 64))
-                    mbar_init_expect(mbar_addr + 8, 8 * 64)
+                    mbar_init_expect(mbar_addr, cluster * (block - 64))
+                    mbar_init_expect(mbar_addr + 8, cluster * 64)
                 cluster_arrive_relaxed()
             cta_image_bytes: cutlass.Constexpr = main_keys * lay["key_row"]
             image_src = Int64(main_rows.toint()) + Int64(row * cluster + rank) * Int64(
@@ -2250,7 +2452,7 @@ def _kernel_type():
                     mbar_init_expect(mbar_addr + 16, cta_image_bytes)
                     fence_proxy_async_shared()
                     bulk_load_global(k_addr, image_src, cta_image_bytes, mbar_addr + 16)
-            if const_expr(self.use_pdl and not self.main_prewait):
+            if const_expr(self.use_pdl and not self.main_prewait and not self.trigger_wait):
                 griddepcontrol_launch_dependents()
 
             q_heads: cutlass.Constexpr = self.q_heads
@@ -2426,9 +2628,26 @@ def _kernel_type():
                     0,
                 )
 
+            if const_expr(self.pre_swa):
+                # The (final) SWA rows decode before the wait.
+                cute.arch.sync_threads()
+                self._decode_rows(
+                    warp,
+                    lane,
+                    k_addr,
+                    swa,
+                    main,
+                    swa_stride,
+                    main_stride,
+                    sSlot,
+                    sKind,
+                    main_keys,
+                    swa_keys,
+                    5,
+                )
             if const_expr(self.use_pdl):
                 griddepcontrol_wait()
-            if const_expr(self.main_prewait):
+            if const_expr(self.main_prewait or self.trigger_wait):
                 # Started under its producers: the next projection launches once they completed.
                 griddepcontrol_launch_dependents()
 
@@ -2527,6 +2746,23 @@ def _kernel_type():
                     swa_keys,
                     5,
                 )
+            elif const_expr(self.pre_swa):
+                # The SWA rows decoded before the wait: the main rows (and empty ones) here.
+                if const_expr(main_keys > 0):
+                    self._decode_rows(
+                        warp,
+                        lane,
+                        k_addr,
+                        swa,
+                        main,
+                        swa_stride,
+                        main_stride,
+                        sSlot,
+                        sKind,
+                        0,
+                        main_keys,
+                        6,
+                    )
             else:
                 self._decode_rows(
                     warp,
@@ -2846,6 +3082,9 @@ def _kernel_type():
         ):
             """Keys-as-M attention of the 8 query heads over this CTA's key rows, then the merge."""
             kt: cutlass.Constexpr = self.keys // 16
+            cluster: cutlass.Constexpr = self.cluster
+            fac_stride: cutlass.Constexpr = cluster + 1
+            ch_per_cta: cutlass.Constexpr = HEAD_DIM // cluster
             lay = self.layout
             key_row: cutlass.Constexpr = lay["key_row"]
             k_rows: cutlass.Constexpr = lay["k_rows"]
@@ -3006,11 +3245,11 @@ def _kernel_type():
                 for w in cutlass.range_constexpr(kt):
                     hm = cute.arch.fmax(hm, ld_shared_f32(red_max + (w * 8 + tidx) * 4))
                     hl = hl + ld_shared_f32(red_sum + (w * 8 + tidx) * 4)
-                for dest in cutlass.range_constexpr(8):
+                for dest in cutlass.range_constexpr(cluster):
                     st_async_f32x2(
                         mapa(send + ml_off + tidx * 8, dest), mapa(mbar + 8, dest), hm, hl
                     )
-            # ---- O^T for channels 64w .. 64w + 63 over every key row, to their owner (rank w) ----
+            # ---- O^T for channels 64w .. 64w + 63 over every key row, to their owners ----
             oc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), Float32)
             oc.fill(0.0)
             kt_pv: cutlass.Constexpr = k_rows // 32 if self.fp8_mma else kt
@@ -3078,10 +3317,16 @@ def _kernel_type():
                             oc[i, 1] = c1
                             oc[i, 2] = c2
                             oc[i, 3] = c3
+                    owner = warp
+                    first = 0
+                    if const_expr(cluster == 16):
+                        # A CTA owns 32 channels: each half of this warp's 64 has its own owner.
+                        owner = 2 * warp + half
+                        first = 2 * half
                     for i in cutlass.range_constexpr(2 * half, 2 * half + 2):
                         st_async_f32x4(
-                            mapa(send + (i * 32 + lane) * 16, warp),
-                            mapa(mbar, warp),
+                            mapa(send + ((i - first) * 32 + lane) * 16, owner),
+                            mapa(mbar, owner),
                             oc[i, 0],
                             oc[i, 1],
                             oc[i, 2],
@@ -3092,29 +3337,54 @@ def _kernel_type():
             # ---- per head: the sources' weights against the cluster maximum (with the sink) ----
             mbar_wait0(mbar + 8)
             fac = base + lay["fac"]
-            if tidx < 64:
-                # A head's 8 sources are one lane octet.
-                fh = tidx // 8
-                fs_src = tidx % 8
-                sink_h = sSink[fh]
-                rm, rl = ld_shared_f32x2(recv_addr + fs_src * block + ml_off + fh * 8)
-                top = cute.arch.fmax(sink_h, rm)
-                for mask in (1, 2, 4):
-                    top = shfl_max(top, mask)
-                fs = Float32(0.0)
-                if rm != Float32(NEG_INF):
-                    fs = exp2(rm - top)
-                st_shared_f32(fac + (fh * 9 + fs_src) * 4, fs)
-                part = fs * rl
-                den = exp2(sink_h - top)
-                for k in cutlass.range_constexpr(8):
-                    den = den + shfl_idx8(part, k)
-                if fs_src == 0:
-                    st_shared_f32(fac + (fh * 9 + 8) * 4, Float32(self.out_scale) / den)
+            if const_expr(cluster == 8):
+                if tidx < 64:
+                    # A head's 8 sources are one lane octet.
+                    fh = tidx // 8
+                    fs_src = tidx % 8
+                    sink_h = sSink[fh]
+                    rm, rl = ld_shared_f32x2(recv_addr + fs_src * block + ml_off + fh * 8)
+                    top = cute.arch.fmax(sink_h, rm)
+                    for mask in (1, 2, 4):
+                        top = shfl_max(top, mask)
+                    fs = Float32(0.0)
+                    if rm != Float32(NEG_INF):
+                        fs = exp2(rm - top)
+                    st_shared_f32(fac + (fh * fac_stride + fs_src) * 4, fs)
+                    part = fs * rl
+                    den = exp2(sink_h - top)
+                    for k in cutlass.range_constexpr(8):
+                        den = den + shfl_idx8(part, k)
+                    if fs_src == 0:
+                        st_shared_f32(
+                            fac + (fh * fac_stride + cluster) * 4, Float32(self.out_scale) / den
+                        )
+            else:
+                if tidx < 128:
+                    # A head's 16 sources are one half-warp, their weighted sums added as a tree.
+                    fh = tidx // 16
+                    fs_src = tidx % 16
+                    sink_h = sSink[fh]
+                    rm, rl = ld_shared_f32x2(recv_addr + fs_src * block + ml_off + fh * 8)
+                    top = cute.arch.fmax(sink_h, rm)
+                    for mask in (1, 2, 4, 8):
+                        top = shfl_max(top, mask)
+                    fs = Float32(0.0)
+                    if rm != Float32(NEG_INF):
+                        fs = exp2(rm - top)
+                    st_shared_f32(fac + (fh * fac_stride + fs_src) * 4, fs)
+                    part = fs * rl
+                    for mask in (1, 2, 4, 8):
+                        part = shfl_sum(part, mask)
+                    if fs_src == 0:
+                        den = exp2(sink_h - top) + part
+                        st_shared_f32(
+                            fac + (fh * fac_stride + cluster) * 4, Float32(self.out_scale) / den
+                        )
             cute.arch.sync_threads()
             mbar_wait0(mbar)
-            # ---- this CTA's channels 64 rank .. 64 rank + 63 of every head ----
-            if tidx < 128:
+            # ---- this CTA's channels of every head, a warp per 16 of them ----
+            if tidx < 2 * ch_per_cta:
                 ti = tidx // 32
                 ln = tidx % 32
                 gg = ln // 4
@@ -3125,25 +3395,31 @@ def _kernel_type():
                 x1 = Float32(0.0)
                 x2 = Float32(0.0)
                 x3 = Float32(0.0)
-                for src in cutlass.range_constexpr(8):
-                    fa = ld_shared_f32(fac + (ha * 9 + src) * 4)
-                    fb = ld_shared_f32(fac + (hb * 9 + src) * 4)
+                for src in cutlass.range_constexpr(cluster):
+                    fa = ld_shared_f32(fac + (ha * fac_stride + src) * 4)
+                    fb = ld_shared_f32(fac + (hb * fac_stride + src) * 4)
                     y0, y1, y2, y3 = ld_shared_f32x4(recv_addr + src * block + (ti * 32 + ln) * 16)
                     x0 = x0 + fa * y0
                     x1 = x1 + fb * y1
                     x2 = x2 + fa * y2
                     x3 = x3 + fb * y3
-                inv_a = ld_shared_f32(fac + (ha * 9 + 8) * 4)
-                inv_b = ld_shared_f32(fac + (hb * 9 + 8) * 4)
-                ch = 64 * rank + 16 * ti + gg
+                inv_a = ld_shared_f32(fac + (ha * fac_stride + cluster) * 4)
+                inv_b = ld_shared_f32(fac + (hb * fac_stride + cluster) * 4)
+                ch = ch_per_cta * rank + 16 * ti + gg
                 w0 = bf16_bits(x0 * inv_a)
                 w1 = bf16_bits(x1 * inv_b)
                 w2 = bf16_bits(x2 * inv_a)
                 w3 = bf16_bits(x3 * inv_b)
-                if const_expr(self.o_rope):
+                if const_expr(self.o_rope and cluster == 8):
                     # The last CTA's channels 448 .. 511 are the RoPE ones.
                     if rank == 7:
                         pair = 8 * ti + gg // 2
+                        w0, w1 = self._rope_back_lanes(sRope, pair, gg % 2, w0, w1)
+                        w2, w3 = self._rope_back_lanes(sRope, pair + 4, gg % 2, w2, w3)
+                elif const_expr(self.o_rope):
+                    # The last two CTAs' channels 448 .. 479 and 480 .. 511 are the RoPE ones.
+                    if rank >= 14:
+                        pair = (rank - 14) * 16 + 8 * ti + gg // 2
                         w0, w1 = self._rope_back_lanes(sRope, pair, gg % 2, w0, w1)
                         w2, w3 = self._rope_back_lanes(sRope, pair + 4, gg % 2, w2, w3)
                 out_row = Int64(out.toint()) + Int64(row) * Int64(8 * HEAD_DIM * 2)
@@ -3246,10 +3522,34 @@ def _kernel_type():
                 else:
                     st_shared_b32(addr, word)
 
+    DirectSparseDecode.kernel.set_name_prefix(
+        DirectSparseDecode.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
     return DirectSparseDecode
 
 
 _COMPILED: dict = {}
+
+
+def _allow_non_portable_cluster(compiled) -> None:
+    """Let every kernel of a compiled launch take clusters of more than 8 CTAs on the current device."""
+    import cuda.bindings.driver as cuda
+
+    err, device = cuda.cuCtxGetDevice()
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuCtxGetDevice failed: {err}")
+    library = cuda.CUlibrary(int(compiled.library))
+    for name in compiled.kernel_info:
+        err, kernel = cuda.cuLibraryGetKernel(library, name.encode())
+        if err == cuda.CUresult.CUDA_SUCCESS:
+            (err,) = cuda.cuKernelSetAttribute(
+                cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+                1,
+                kernel,
+                device,
+            )
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"allowing a non-portable cluster size on {name} failed: {err}")
 
 
 def _pointer(tensor: torch.Tensor | None, dtype, align: int):
@@ -3285,6 +3585,10 @@ def direct_sparse_decode(
     rows_in: torch.Tensor | None = None,
     saturate: bool = False,
     out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    swa_ready: bool = False,
+    smem_carveout: int | None = None,
+    cluster16: bool = False,
+    paired_rows: bool = False,
 ) -> torch.Tensor:
     """Sparse attention of ``q [T, H, 512]`` (BF16) over its selected packed cache rows.
 
@@ -3296,9 +3600,11 @@ def direct_sparse_decode(
     FP32 logits, ``scale`` the softmax scale. Returns BF16 ``[T, H, 512]`` (``output`` if given),
     or E4M3 ``[1, T, 4096]`` (``out_mxfp8[0]``) when ``out_mxfp8`` is provided.
     ``inputs_ready`` means the query and SWA slots were final before the preceding launch started.
+    ``swa_ready`` (with ``inputs_ready``): the SWA rows were final then too; keys-as-M decodes them before its wait.
     ``main_ready`` means the main selections, their mapping metadata and the main KV rows are final
     when this launch starts (the preceding launch releases it only after its own dependency wait);
-    on SM100/SM103 it also promises the SWA slots, which the launch then resolves before its wait.
+    on SM100/SM103 (and SM107's keys-as-M) it also promises the SWA slots, which the launch then
+    resolves before its wait.
     ``plain_edge``: plain (not programmatic) edges from the producers; dependents still start early.
 
     ``query_rope = (positions, cos_sin)``: ``q`` is the projected query before its interleaved RoPE
@@ -3326,6 +3632,14 @@ def direct_sparse_decode(
     records round at unit scale, the RoPE'd query rounds at ``2**e_q`` (``q_fp8_scale_exponent``),
     and softmax probabilities quantize as ``E4M3(256 * exp2(s - m))`` with ``2**e / 256`` applied
     in the epilogue, matching both saturation and underflow.
+
+    ``smem_carveout``: a keys-as-M launch's preferred shared-memory carveout (%); the same bits.
+
+    ``paired_rows`` (the caller's load-time choice): an SM103 keys-as-M launch of six rows over 512 main
+    keys under PDL that writes or reads the main-row image decodes its cache rows with BF16x2 products; the
+    same bits.
+
+    ``cluster16``: split rows over 16 CTAs, up to ``cluster16_max_rows`` rows (deterministic; not bitwise to 8 CTAs).
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -3374,6 +3688,8 @@ def direct_sparse_decode(
             raise ValueError("CSA2 direct decode needs [T, W] integer selections")
     if sink.dtype != torch.float32 or sink.shape != (q_heads,) or not sink.is_contiguous():
         raise ValueError("CSA2 direct decode needs FP32 sinks per head")
+    if smem_carveout is not None and not 0 <= smem_carveout <= 100:
+        raise ValueError("CSA2 direct decode smem_carveout is a percentage (0 to 100)")
     if output is not None and out_mxfp8 is not None:
         raise ValueError("CSA2 direct decode takes either output or out_mxfp8, not both")
     if output is None and out_mxfp8 is None:
@@ -3451,7 +3767,9 @@ def direct_sparse_decode(
         if rows_io is None:
             continue
         if not row_image_bytes:
-            raise ValueError(f"CSA2 direct decode {name} needs an SM100/SM103 keys-as-M launch")
+            raise ValueError(
+                f"CSA2 direct decode {name} needs a keys-as-M launch with a main-row image"
+            )
         if bool(main_ready) != ready:
             raise ValueError(f"CSA2 direct decode {name} needs main_ready={ready}")
         if rows_io.dtype != torch.uint8 or rows_io.shape != (rows, row_image_bytes):
@@ -3490,7 +3808,33 @@ def direct_sparse_decode(
     keys_as_m = _uses_keys_as_m(q_heads, swa_width, main_width, dev_idx)
     # Paired FP32 decode and late sink/RoPE coefficients: SM100/SM103, and SM107's keys-as-M.
     fmul2 = late_coefs = datacenter or keys_as_m
-    main_prewait = bool(main_ready) and not inputs_ready and datacenter
+    sm107_keys_as_m = keys_as_m and not datacenter and not saturate
+    main_prewait = bool(main_ready) and not inputs_ready and (datacenter or sm107_keys_as_m)
+    # SM107 keys-as-M: one-wave launches release dependents after their wait; ready SWA rows decode before it.
+    trigger_wait = (
+        sm107_keys_as_m and use_pdl and not main_prewait and rows <= EARLY_TRIGGER_MAX_ROWS
+    )
+    swa_ready = bool(swa_ready) and bool(inputs_ready) and sm107_keys_as_m and not main_ready
+    # The producer and its consumers can decode pairs without changing the shared row image.
+    packed_cache_rows = (
+        paired_rows
+        and rows == _SM103_FORM_ROWS
+        and h8_geo
+        and main_width == 512
+        and keys_as_m
+        and swa_scaled
+        and not saturate
+        and use_pdl
+        and q_rope
+        and torch.cuda.get_device_capability(dev_idx) == (10, 3)
+        and (
+            (rows_in is not None and main_ready and output_rope and not mapped)
+            or (rows_out is not None and slots_out is not None and mapped and not main_ready)
+        )
+    )
+    bf16x2_rows = (sm107_keys_as_m and swa_scaled) or packed_cache_rows
+    if cluster16 and sm107_keys_as_m and main_width == 512 and rows <= cluster16_max_rows(dev_idx):
+        cluster = 16
     swa_exp = 0 if swa_scaled else swa_fp8_scale_exponent()
     q_exp = q_fp8_scale_exponent() if saturate else 0
     config = (
@@ -3522,8 +3866,13 @@ def direct_sparse_decode(
         swa_exp,
         bool(saturate),
         q_exp,
+        bool(trigger_wait),
+        bool(swa_ready),
+        bool(bf16x2_rows),
     )
-    key = (q.device.index, *config)
+    if not keys_as_m:
+        smem_carveout = None
+    key = (q.device.index, *config, smem_carveout)
     swa_index_type = cutlass.Int64 if swa_index64 else cutlass.Int32
     main_index_type = cutlass.Int64 if main_index64 else cutlass.Int32
     eff_scale = scale * (2.0 ** (q_exp + swa_exp)) if saturate else scale
@@ -3570,6 +3919,8 @@ def direct_sparse_decode(
                 raise RuntimeError("Warm up CSA2 direct decode before CUDA Graph capture")
             kernel = _kernel_type()(*config)
             compiled = cute.compile(kernel, *args)
+            if cluster > 8:
+                _allow_non_portable_cluster(compiled)
             if keys_as_m:
                 from tensorrt_llm._torch.kernels.blackwell.utils import (
                     SM107_DECODE_SMEM_CARVEOUT,
@@ -3577,7 +3928,7 @@ def direct_sparse_decode(
                 )
 
                 carveout = _ROOM_CARVEOUT if datacenter else SM107_DECODE_SMEM_CARVEOUT
-                set_smem_carveout(compiled, carveout)
+                set_smem_carveout(compiled, carveout if smem_carveout is None else smem_carveout)
         _COMPILED[key] = compiled
     compiled(*args)
     return output
@@ -3586,6 +3937,7 @@ def direct_sparse_decode(
 __all__ = [
     "H8_MAX_ROWS",
     "MAX_ROWS",
+    "cluster16_max_rows",
     "direct_decode_device_supported",
     "direct_decode_max_rows",
     "direct_sparse_decode",

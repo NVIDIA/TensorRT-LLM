@@ -3,8 +3,14 @@
 """The tep8 target's attention layers under a CUDA graph, on one GPU: the layers built at world size 1 (attention TP 1:
 every head on this rank and no output all-reduce, the same kernels a TP8 rank runs on its eight heads), random weights
 and pools as the dep target's attention test. A uniform generation step of the candidate source and its consumer is
-warmed up eagerly, captured, and replayed on new inputs: outputs and picks bit for bit the eager layers'."""
+warmed up eagerly, captured, and replayed on new inputs: outputs and picks bit for bit the eager layers'.
 
+On SM103, one TP8 rank of the TEP16 layout (8 heads, one of two attention replicas) runs a decode step (one request of
+six rows) through an owner, its Reuse layer, the candidate source, a consumer and its Reuse layer: the six-row forms the
+low-latency TEP16 server's load-time facts decide give the plain decode's outputs and picks bit for bit, on one stream
+and on the multi-stream graph's side streams."""
+
+import dataclasses
 import importlib
 import itertools
 from types import SimpleNamespace as NS
@@ -13,11 +19,14 @@ import pytest
 import torch
 
 TARGET = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2"
-pytestmark = pytest.mark.skipif(
+SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
 )
 att = importlib.import_module(f"{TARGET}.attention")
+LoadFacts = importlib.import_module(f"{TARGET}.modeling").LoadFacts
+# The low-latency TEP16 generation server, the one SM103 TP16 deployment, which takes the six-row forms
+LL_FACTS = LoadFacts(sm103=True, tp16_replicas=True)
 rope_mod = importlib.import_module(
     "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope"
 )
@@ -55,7 +64,7 @@ class _Kvm:
 
     def __init__(self, nreq):
         self.g = torch.Generator(device=DEV).manual_seed(7)
-        self.kvm, self.pools = NS(max_seq_len=MAXSEQ), {}
+        self.kvm, self.pools, self.tables = NS(max_seq_len=MAXSEQ), {}, {}
         for layer, role in itertools.product(
             (2, 20), ("SWA", "GLOBAL", "INDEX", "COMPRESSOR_KV", "COMPRESSOR_SCORE")
         ):
@@ -96,7 +105,13 @@ class _Kvm:
         return self.pools[key]
 
     def step_table(self, layer, role, nreq):
-        return torch.arange(nreq * _COLS, device=DEV, dtype=torch.int32).view(nreq, _COLS)
+        # a persistent table per (layer, role, batch), as the engine keeps: plans key on it
+        key = (layer, role, nreq)
+        if key not in self.tables:
+            self.tables[key] = torch.arange(nreq * _COLS, device=DEV, dtype=torch.int32).view(
+                nreq, _COLS
+            )
+        return self.tables[key]
 
 
 def _gen_ctx(nreq, qlen, uniform=False):
@@ -122,11 +137,13 @@ def _gen_ctx(nreq, qlen, uniform=False):
     )
 
 
-def _layer(L):
+def _layer(L, tp=1, replicas=1, facts=LoadFacts()):
     torch.manual_seed(L)
-    m = att._Attention(
-        CFG, L, NS(enable_attention_dp=False, world_size=1, tp_size=1, tp_rank=0)
-    ).to(DEV)
+    mapping = NS(
+        enable_attention_dp=False, world_size=tp * replicas, tp_size=tp, tp_rank=0, pp_size=replicas,
+        has_pp=lambda: False,
+    )  # fmt: skip
+    m = att._Attention(CFG, L, mapping).to(DEV)
     for _, p in m.named_parameters():
         if p.dtype == torch.float8_e4m3fn:
             p.data.copy_(torch.randn(p.shape, device=p.device).to(p.dtype))
@@ -135,18 +152,19 @@ def _layer(L):
         elif p.dtype.is_floating_point:
             p.data.normal_(0, 0.02)
     m.attn_sink.data.normal_(0, 1)
-    m.wo_a_scale.data.fill_(2.0**-6)
+    m.wo_a_scale.data.fill_(
+        2.0**-6 if m.wo_a_scale.dtype.is_floating_point else 121
+    )  # 2^-6, as a multiplier or a UE8M0 code
     for nm in ("q_norm", "kv_norm", "c_norm", "i_knorm"):
         if hasattr(m, nm):
             getattr(m, nm).data.fill_(1.0)
-    m.post_load()  # the target's load-time weight preparation (fused q_a | kv, swizzled scales)
+    # the target's load-time weight preparation (fused q_a | kv, swizzled scales) and forms
+    m.post_load(facts)
     return m
 
 
-def test_generation_step_cuda_graph_replays_the_eager_layers():
-    """The target's whole-layer CUDA graph contract (as the engine captures its decode steps): a uniform generation
-    step of the candidate source and its consumer (layers 20 -> 24), warmed up eagerly as the engine does, then
-    captured and replayed on new inputs, gives the eager layers' outputs and picks bit for bit."""
+def _uniform_step():
+    """SM103: a uniform 16 x 4 generation step of the candidate source and its consumer (layers 20 -> 24)."""
     nreq, qlen = 16, 4
     ctx = _gen_ctx(nreq, qlen, uniform=True)
     layers = [_layer(L) for L in (20, 24)]
@@ -154,26 +172,103 @@ def test_generation_step_cuda_graph_replays_the_eager_layers():
         m.side_stream = m.weights_stream = m.query_stream = None
     x = torch.empty(nreq * qlen, 5120, device=DEV, dtype=torch.bfloat16)
 
-    def step():
-        outs = [m(x, ctx) for m in layers]
+    def step(captured):
+        return [m(x, ctx) for m in layers], ctx.topk.clone()
+
+    def inputs(seed):
+        gen = torch.Generator(device=DEV).manual_seed(seed)
+        x.copy_(torch.randn(x.shape, device=DEV, generator=gen))
+
+    return step, inputs, lambda: None
+
+
+@SM103
+def test_generation_step_cuda_graph_replays_the_eager_layers():
+    """The target's whole-layer CUDA graph contract (as the engine captures its decode steps): a generation step,
+    warmed up eagerly as the engine does, then captured and replayed on new inputs, gives the eager layers' outputs and
+    picks bit for bit."""
+    step, inputs, advance = _uniform_step()
+    inputs(3)
+    step(False)  # the engine's warm-up: plans, workspaces and kernels built eagerly
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_outs, g_picks = step(True)
+    for seed in (4, 5, 6):
+        inputs(seed)
+        advance()
+        graph.replay()
+        torch.cuda.synchronize()
+        outs, picks = step(False)
+        torch.cuda.synchronize()
+        assert torch.equal(g_picks, picks)
+        for got, ref in zip(g_outs, outs):
+            assert torch.equal(got, ref)
+
+
+@SM103
+def test_ll_step_keys_as_m_forms_match_the_plain_decode(monkeypatch):
+    """One TP8 rank of the TEP16 layout, six-row step through layers 0, 2, 3, 20, 24, 25: the low-latency server's forms
+    give the plain path's outputs and picks bit for bit, on one stream and on the multi-stream graph's side streams."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import reindex_select as rs
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
+        csa2_indexer_decode as dec,
+    )
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+
+    nreq, qlen = 1, 6
+    x = torch.empty(nreq * qlen, 5120, device=DEV, dtype=torch.bfloat16)
+
+    def build(forms):
+        facts = LL_FACTS if forms else LoadFacts()
+        layers = [_layer(L, tp=8, replicas=2, facts=facts) for L in (0, 2, 3, 20, 24, 25)]
+        side, weights = torch.cuda.Stream(), torch.cuda.Stream()
+        for m in layers:
+            assert m.hl == 8 and m.deterministic_select
+            m.side_stream, m.weights_stream = side, weights
+        return layers
+
+    plans = torch.cuda.Stream()
+
+    def step(layers, base):
+        # a step's own context over the same pools; layer 0 joins the window plan only, the first owner the owner plan
+        ctx = dataclasses.replace(base, cache={}, swa=None, topk=None, cands=None)
+        m0 = layers[0]
+        att.prefetch_step_plans(
+            ctx, m0.sources, m0.ratios, plans, readers=(m0.side_stream, m0.weights_stream)
+        )
+        outs = [m0(x, ctx)]
+        outs += [m(x, ctx) for m in layers[1:]]
         return outs, ctx.topk.clone()
 
     def inputs(seed):
         gen = torch.Generator(device=DEV).manual_seed(seed)
         x.copy_(torch.randn(x.shape, device=DEV, generator=gen))
 
-    inputs(3)
-    step()  # the engine's warm-up: the step's plans and workspaces are built eagerly
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        g_outs, g_picks = step()
-    for seed in (4, 5):
-        inputs(seed)
-        graph.replay()
+    runs = {}
+    capable, fast = dec.csa2_full_logits_capable, rs._sm107_applies
+    for forms in (True, False):
+        # the plain path scores the index logits with DeepGEMM and selects on the base reindex kernel
+        monkeypatch.setattr(
+            dec, "csa2_full_logits_capable", capable if forms else (lambda index: False)
+        )
+        monkeypatch.setattr(rs, "_sm107_applies", fast if forms else (lambda *a: False))
+        layers = build(forms)
+        assert all(m._sm103_image == forms for m in layers)
+        ctx = _gen_ctx(nreq, qlen, uniform=True)
+        inputs(3)
+        # on one stream, then on the multi-stream graph's side streams, where the late queries and their forms run
+        eager = step(layers, ctx)
         torch.cuda.synchronize()
-        want, want_picks = step()
+        eager = ([o.clone() for o in eager[0]], eager[1])
+        with with_multi_stream(True):
+            multi = step(layers, ctx)
         torch.cuda.synchronize()
-        assert torch.equal(g_picks, want_picks)
-        for got, ref in zip(g_outs, want):
+        assert torch.equal(multi[1], eager[1])
+        for got, ref in zip(multi[0], eager[0]):
             assert torch.equal(got, ref)
+        runs[forms] = eager
+    (outs_on, picks_on), (outs_off, picks_off) = runs[True], runs[False]
+    assert torch.equal(picks_on, picks_off)
+    for a, b in zip(outs_on, outs_off):
+        assert torch.equal(a, b)

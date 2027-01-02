@@ -18,7 +18,7 @@ import functools
 import itertools
 import os
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import (TYPE_CHECKING, Callable, ClassVar, List, Optional, Protocol,
@@ -75,6 +75,8 @@ from .block_verification import block_verify, counter_uniforms
 from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
+from .sampler_rows import (fill_padding_rows_, gather_slot_rows,
+                           scatter_slot_rows_)
 from .spec_tail_kernels import strict_accept
 from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
@@ -250,9 +252,9 @@ def set_chain_speculative_sampling_override(
 # ``col0_value`` when that is not None), leaves the other rows untouched, and
 # returns ``rows``, or None (the stock masked fills then run). The padding rows
 # get exactly the stock fills' values. _zero_padding_rows hands it a copy of
-# the logits, so the caller's logits stay unchanged as with the stock
-# out-of-place fill; _uniform_padding_probs hands it the probs it fills in
-# place. None (the default) keeps the stock fills.
+# the logits, so the caller's logits stay unchanged; _uniform_padding_probs
+# hands it the probs it fills in place. None (the default) keeps the stock
+# fills.
 _PaddingFillOverride = Callable[
     [torch.Tensor, torch.Tensor, float, Optional[float]],
     Optional[torch.Tensor]]
@@ -667,8 +669,8 @@ class SpeculativeDecodingMode(IntEnum):
         return self.is_pard() or self.is_dflash() or self.is_dspark()
 
     def drafts_context_requests(self) -> bool:
-        """Whether a context step drafts for its requests. The parallel-draft
-        workers do not: they give context requests zero placeholder drafts."""
+        """Whether every context step drafts; parallel-draft workers draft only
+        ``DSparkSpecMetadata.context_draft_ids``."""
         return not self.is_parallel_draft()
 
     def is_ngram(self):
@@ -1150,6 +1152,10 @@ class SpecMetadata:
     # advanced-index put (RuntimeHooks.context_onehot_index_fill, set by the
     # decoder runner).
     context_onehot_index_fill: bool = False
+    # With context_onehot_index_fill: write each padding slot's one-hot rows
+    # with fills of a basic-indexed view instead of a slot upload
+    # (RuntimeHooks.padding_onehot_fills, set by the decoder runner).
+    padding_onehot_fills: bool = False
     # Verify a generation-only step's hidden states without the row gather
     # (deploy-time; RuntimeHooks.skip_verify_row_gather).
     skip_verify_row_gather: bool = False
@@ -1836,6 +1842,13 @@ class SpecMetadata:
                 f"max_num_requests={self.max_num_requests}, "
                 f"is_cuda_graph={self.is_cuda_graph})")
         if getattr(self, "context_onehot_index_fill", False):
+            if self.padding_onehot_fills:
+                # Fills of a basic-indexed row take the value as a kernel argument.
+                for slot in padding_slot_ids:
+                    rows = self.draft_probs[slot, :draft_len]
+                    rows[:, :onehot_vocab].fill_(0.0)
+                    rows[:, 0].fill_(1.0)
+                return
             # A device tensor built from a list blocks the host until the
             # stream drains; a pinned upload does not.
             slots = torch.tensor(padding_slot_ids,
@@ -2417,16 +2430,19 @@ def _skip_nonfinite_check(spec_metadata: object, reason: str) -> None:
 
 
 def _nonfinite_row_flags(
-        hidden_states: object,
-        attn_metadata: object,
-        spec_metadata: object,
-        mapping: Optional[Mapping] = None) -> Optional[torch.Tensor]:
+    hidden_states: object,
+    attn_metadata: object,
+    spec_metadata: object,
+    mapping: Optional[Mapping] = None,
+    exchange: Optional[Callable[[torch.Tensor], Optional[torch.Tensor]]] = None,
+    stock_gather: bool = True,
+) -> Optional[torch.Tensor]:
     """Flag the verify rows holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
 
     The verify rows are ``hidden_states[spec_metadata.gather_ids]``, one per
-    verified token, checked by ``_flag_nonfinite_rows``. Returns None when the
-    shapes do not show that every id indexes ``hidden_states`` (gather ids are
-    built below ``num_tokens``).
+    verified token, checked by ``_flag_nonfinite_rows`` (``stock_gather`` as
+    there). Returns None when the shapes do not show that every id indexes
+    ``hidden_states`` (gather ids are built below ``num_tokens``).
 
     The metadata fields are read with defaults: model shells and their tests
     pass their own metadata types, and a step the check cannot read is
@@ -2455,22 +2471,33 @@ def _nonfinite_row_flags(
         rows = hidden_states
     else:
         rows = hidden_states[gather_ids]
-    return _flag_nonfinite_rows(rows, mapping)
+    return _flag_nonfinite_rows(rows, mapping, exchange, stock_gather)
 
 
-def _flag_nonfinite_rows(rows: torch.Tensor,
-                         mapping: Optional[Mapping] = None) -> torch.Tensor:
+def _flag_nonfinite_rows(
+    rows: torch.Tensor,
+    mapping: Optional[Mapping] = None,
+    exchange: Optional[Callable[[torch.Tensor], Optional[torch.Tensor]]] = None,
+    stock_gather: bool = True,
+) -> Optional[torch.Tensor]:
     """Flag the rows of ``rows`` holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
 
     When every rank of ``mapping``'s TP group serves the same requests, each
     rank checks its own copy of the rows. A row is flagged when any rank flags
-    it, so all ranks fail the same requests.
+    it, so all ranks fail the same requests. ``exchange`` may OR the flags
+    across the group instead; without ``stock_gather`` its declines give None.
     """
     # x * 0 is 0 for finite x and NaN for NaN or +-inf, and a sum of zeros cannot overflow.
     flags = (rows * 0).sum(dim=-1).isnan()
     if (mapping is None or mapping.tp_size <= 1
             or not mapping.tp_group_shares_requests):
         return flags
+    if exchange is not None:
+        shared = exchange(flags)
+        if shared is not None:
+            return shared
+    if not stock_gather:
+        return None
     from ..distributed.ops import allgather
     gathered = allgather(flags, mapping, dim=0)
     assert isinstance(gathered, torch.Tensor)
@@ -2600,6 +2627,15 @@ class SpecWorkerBase(nn.Module, ABC):
     # Per-worker target-installed collective; None retains the stock gather.
     _draft_logits_gather_op: Optional[Callable[[torch.Tensor],
                                                Optional[torch.Tensor]]] = None
+    # Per-worker target-installed OR of the non-finite row flags across the TP group; None keeps the all-gather.
+    _nonfinite_flags_op: Optional[Callable[[torch.Tensor],
+                                           Optional[torch.Tensor]]] = None
+    # Side stream of a non-finite check run beside the worker's passes; None checks on the main stream.
+    _nonfinite_stream: Optional[torch.cuda.Stream] = None
+    # Per-worker target-installed source of a step's non-finite request flags computed with its verify head
+    # (enable_carried_nonfinite_flags); None checks the rows here.
+    _carried_nonfinite_flags: Optional[Callable[[torch.Tensor, object, object],
+                                                Optional[torch.Tensor]]] = None
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
     # (skips an int32 -> int64 -> int32 round trip); False keeps the widening.
     _block_tokens_keep_int32: bool = False
@@ -2825,6 +2861,8 @@ class SpecWorkerBase(nn.Module, ABC):
         The rows are the worker's input, so a non-finite value that the LM
         head creates from finite rows is missed. So is one from a further
         norm or collapse before the head (DeepSeek-V4, Qwen4-Exp, Step3.7, ...).
+        A target whose verify head already flagged the rows hands the flags
+        over instead (``enable_carried_nonfinite_flags``).
         """
         attn_metadata = kwargs.get("attn_metadata")
         spec_metadata = kwargs.get("spec_metadata")
@@ -2844,33 +2882,86 @@ class SpecWorkerBase(nn.Module, ABC):
         # Not every worker has one (SAWorker); those run on the engine's.
         mapping = getattr(self, "mapping", None) or getattr(
             attn_metadata, "mapping", None)
-        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
-                                         spec_metadata, mapping)
+        carried = self._carried_flags(hidden_states, attn_metadata,
+                                      spec_metadata)
+        side = (self._nonfinite_side_stream(hidden_states)
+                if carried is None else None)
+        main = torch.cuda.current_stream() if side is not None else None
+        nonfinite = None
         try:
-            outputs = self._forward_impl(*args, **kwargs)
+            if side is not None:
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    nonfinite = _nonfinite_row_flags(hidden_states,
+                                                     attn_metadata,
+                                                     spec_metadata,
+                                                     mapping,
+                                                     self._nonfinite_flags_op,
+                                                     stock_gather=False)
+                if nonfinite is None:
+                    # A skipped step, or flags the exchange declines: the stock all-gather keeps the main stream.
+                    main.wait_stream(side)
+                    side = None
+            if side is None and carried is None:
+                nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
+                                                 spec_metadata, mapping,
+                                                 self._nonfinite_flags_op)
+            try:
+                outputs = self._forward_impl(*args, **kwargs)
+            finally:
+                self._ensure_spec_dec_state_restored(attn_metadata,
+                                                     spec_metadata)
+            if (spec_metadata is not None
+                    and spec_metadata.sharded_target_logits
+                    and isinstance(outputs, dict)):
+                # The engine gathers the step's shard target_logits for any logits post-processor.
+                outputs['logits_vocab_shard'] = True
+            if isinstance(outputs, dict):
+                logits = kwargs.get("logits")
+                gathered = outputs.get("logits")
+                if (isinstance(gathered, torch.Tensor)
+                        and not isinstance(logits, torch.Tensor)
+                        and not outputs.get("logits_vocab_shard")):
+                    # The worker already gathered the shards: score those dense logits, no second all-gather.
+                    logits = gathered
+                publish_target_logprobs(outputs, logits, spec_metadata,
+                                        num_contexts)
+                if carried is not None:
+                    outputs[NONFINITE_REQUEST_FLAGS_KEY] = carried
+                elif nonfinite is not None:
+                    with (torch.cuda.stream(side)
+                          if side is not None else nullcontext()):
+                        _publish_nonfinite_request_flags(
+                            outputs, nonfinite, spec_metadata, num_contexts,
+                            self._verified_rows_per_request(spec_metadata))
+                    flags = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
+                    if side is not None and flags is not None:
+                        # Made on the side stream, read on the main one by SpecSampler's copy.
+                        flags.record_stream(main)
         finally:
-            self._ensure_spec_dec_state_restored(attn_metadata, spec_metadata)
-        if (spec_metadata is not None and spec_metadata.sharded_target_logits
-                and isinstance(outputs, dict)):
-            # The step returns the shard target_logits produced; the engine
-            # gathers it for any logits post-processor.
-            outputs['logits_vocab_shard'] = True
-        if isinstance(outputs, dict):
-            logits = kwargs.get("logits")
-            gathered = outputs.get("logits")
-            if (isinstance(gathered, torch.Tensor)
-                    and not isinstance(logits, torch.Tensor)
-                    and not outputs.get("logits_vocab_shard")):
-                # The worker already gathered the shards into dense logits: score those rather than
-                # all-gathering the shards a second time.
-                logits = gathered
-            publish_target_logprobs(outputs, logits, spec_metadata,
-                                    num_contexts)
-            if nonfinite is not None:
-                _publish_nonfinite_request_flags(
-                    outputs, nonfinite, spec_metadata, num_contexts,
-                    self._verified_rows_per_request(spec_metadata))
+            if side is not None:
+                # The flags, and the side stream's reads of hidden_states, precede the step's later work.
+                main.wait_stream(side)
         return outputs
+
+    def _carried_flags(self, hidden_states: object, attn_metadata: object,
+                       spec_metadata: object) -> Optional[torch.Tensor]:
+        """The step's request flags from the target's verify head (``enable_carried_nonfinite_flags``), or None."""
+        source = self._carried_nonfinite_flags
+        if (source is None or not isinstance(hidden_states, torch.Tensor)
+                or attn_metadata is None or spec_metadata is None):
+            return None
+        return source(hidden_states, attn_metadata, spec_metadata)
+
+    def _nonfinite_side_stream(
+            self, hidden_states: object) -> Optional[torch.cuda.Stream]:
+        """The side stream of a check enabled beside the worker's passes
+        (``enable_nonfinite_flags_op``), for rows on its device; else None."""
+        side = self._nonfinite_stream
+        if (side is None or not isinstance(hidden_states, torch.Tensor)
+                or hidden_states.device != side.device):
+            return None
+        return side
 
     def _verified_rows_per_request(self,
                                    spec_metadata: object) -> Optional[int]:
@@ -3383,9 +3474,12 @@ class SpecWorkerBase(nn.Module, ABC):
         if real_rows is None:
             num_accepted_tokens[num_contexts:] = force_total_tokens
         else:
-            # Static shapes: a select, not a filtered write.
+            # Static shapes: one in-place select, not a filtered write.
             gen = num_accepted_tokens[num_contexts:]
-            gen.copy_(torch.where(real_rows, force_total_tokens, gen))
+            if isinstance(force_total_tokens, torch.Tensor):
+                torch.where(real_rows, force_total_tokens, gen, out=gen)
+            else:
+                gen.masked_fill_(real_rows, force_total_tokens)
         return num_accepted_tokens
 
     def _fused_force_params(self, runtime_draft_len: int,
@@ -3755,10 +3849,12 @@ class SpecWorkerBase(nn.Module, ABC):
                     draft_probs = None
                     slot_rows = (spec_metadata.draft_probs, gen_slot_ids,
                                  draft_len, stored_vocab)
+                    probs_fixed = False
                 else:
-                    draft_probs = spec_metadata.draft_probs[
-                        gen_slot_ids, :draft_len, :stored_vocab]
                     slot_rows = None
+                    draft_probs, probs_fixed = self._gather_draft_prob_rows(
+                        spec_metadata, gen_slot_ids, draft_tokens, stored_vocab,
+                        logits.shape[-1])
                 accepted = self._sample_and_accept_draft_tokens_rejection(
                     logits,
                     draft_tokens,
@@ -3766,12 +3862,38 @@ class SpecWorkerBase(nn.Module, ABC):
                     num_contexts,
                     batch_size,
                     spec_metadata,
-                    draft_probs_slot_rows=slot_rows)
+                    draft_probs_slot_rows=slot_rows,
+                    draft_probs_fixed=probs_fixed)
                 return self._commit_accepted_tokens(accepted, batch_size,
                                                     spec_metadata)
         accepted = self._sample_and_accept_draft_tokens_base(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata)
         return self._commit_accepted_tokens(accepted, batch_size, spec_metadata)
+
+    @staticmethod
+    def _gather_draft_prob_rows(spec_metadata: "SpecMetadata",
+                                gen_slot_ids: torch.Tensor,
+                                draft_tokens: torch.Tensor, stored_vocab: int,
+                                target_vocab: int) -> tuple[torch.Tensor, bool]:
+        """The gen requests' stored proposals ``draft_probs[slots, :K, :V]``,
+        and whether their fixed positions already hold the point masses."""
+        draft_len = draft_tokens.shape[1]
+        prob_lens = spec_metadata.draft_prob_lens
+        # Only without vocabulary expansion or a ragged layout does the
+        # rejection step fix these same rows.
+        fix = (prob_lens is not None and stored_vocab == target_vocab
+               and not spec_metadata.is_ragged_verify)
+        gathered = gather_slot_rows(
+            spec_metadata.draft_probs,
+            gen_slot_ids,
+            draft_len,
+            stored_vocab,
+            tokens=draft_tokens.to(torch.int32).contiguous() if fix else None,
+            prob_lens=prob_lens if fix else None)
+        if gathered is not None:
+            return gathered, fix
+        return spec_metadata.draft_probs[
+            gen_slot_ids, :draft_len, :stored_vocab], False
 
     def _commit_accepted_tokens(
             self, accepted: tuple[torch.Tensor, torch.Tensor], batch_size: int,
@@ -3867,6 +3989,24 @@ class SpecWorkerBase(nn.Module, ABC):
                 return gathered
         from ..distributed.ops import allgather
         return allgather(logits, self.mapping, dim=-1)
+
+    # MV2-EXCEPTION(op): DeepSeek-V4.1 targets install their flags exchange or side stream here; no other seam exists.
+    def enable_nonfinite_flags_op(self,
+                                  op,
+                                  *,
+                                  beside_passes: bool = False) -> bool:
+        """Install ``op`` on every rank: all ranks' ``[R]`` non-finite flags OR-ed, or None (by shape) to all-gather.
+        ``beside_passes``: check on a side stream; ``op`` then must use nothing ``_forward_impl`` launches on."""
+        self._nonfinite_flags_op = op
+        self._nonfinite_stream = torch.cuda.Stream() if beside_passes else None
+        return op is not None
+
+    # MV2-EXCEPTION(op): the DeepSeek-V4.1 tep8 target hands over the flags its TP16 verify head gathers; no other seam
+    # exists.
+    def enable_carried_nonfinite_flags(self, source) -> None:
+        """Take a step's int32 ``[B]`` non-finite request flags, OR-ed over the TP group, from
+        ``source(hidden_states, attn_metadata, spec_metadata)``; its None checks the rows here."""
+        self._carried_nonfinite_flags = source
 
     # MV2-EXCEPTION(op): SpecWorkerBase.enable_draft_logits_gather_op - the M3.1 TP2 / TP8 targets hand their worker the
     # family draft-logits all-gather op at load; the stock all-gather call has no protected seam. None keeps the stock
@@ -4027,7 +4167,9 @@ class SpecWorkerBase(nn.Module, ABC):
             packed_verify: use the ragged verification lengths for target logits;
                 draft-step logits retain their uniform layout.
         Returns:
-            ``logits`` with the padding requests' rows zeroed.
+            ``logits`` with the padding requests' rows zeroed: the caller's
+            tensor where the row kernel takes it (no consumer reads a padding
+            row), else a copy.
         """
         is_padding = SpecWorkerBase._padding_row_mask(
             spec_metadata,
@@ -4044,6 +4186,10 @@ class SpecWorkerBase(nn.Module, ABC):
                 _PADDING_ONEHOT_LOGIT if _CHEAP_PADDING_ROWS else None)
             if filled is not None:
                 return filled
+        elif fill_padding_rows_(
+                logits, is_padding, 0.0,
+                _PADDING_ONEHOT_LOGIT if _CHEAP_PADDING_ROWS else None):
+            return logits
         logits = logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
         if _CHEAP_PADDING_ROWS:
             logits[:, 0].masked_fill_(is_padding, _PADDING_ONEHOT_LOGIT)
@@ -4074,8 +4220,12 @@ class SpecWorkerBase(nn.Module, ABC):
             packed_verify=packed_verify)
         if is_padding is not None:
             value = 1.0 / probs.shape[-1]
-            if (_PADDING_FILL_OVERRIDE is None or _PADDING_FILL_OVERRIDE(
-                    probs, is_padding, value, None) is None):
+            if _PADDING_FILL_OVERRIDE is not None:
+                filled = _PADDING_FILL_OVERRIDE(probs, is_padding, value,
+                                                None) is not None
+            else:
+                filled = fill_padding_rows_(probs, is_padding, value)
+            if not filled:
                 probs.masked_fill_(is_padding.unsqueeze(-1), value)
         return probs
 
@@ -4307,6 +4457,7 @@ class SpecWorkerBase(nn.Module, ABC):
         batch_size: int,
         spec_metadata,
         draft_probs_slot_rows: Optional[tuple] = None,
+        draft_probs_fixed: bool = False,
     ):
         """
         Rejection-sampling acceptance for one-model speculative decoding.
@@ -4320,6 +4471,8 @@ class SpecWorkerBase(nn.Module, ABC):
         Per-token sampling-parameter tensors (`temperatures / top_ks / top_ps / min_ps`)
         are laid out as `[ctx (1 each), gen (draft_len+1 each)]`, matching the
         logits layout, so slicing is symmetric for both subsets.
+        ``draft_probs_fixed`` says the gathered ``draft_probs`` already carry the
+        point masses of the positions past each request's proposal length.
         """
         device = logits.device
         vocab_size = logits.shape[-1]
@@ -4488,7 +4641,7 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
-            if prob_lens is not None:
+            if prob_lens is not None and not draft_probs_fixed:
                 # Received IDs and unwritten suffixes are fixed proposals. Select
                 # them after vocabulary expansion because a submitted target ID
                 # can be absent from the draft vocabulary. Keep reusable rows intact.
@@ -4612,9 +4765,13 @@ class SpecWorkerBase(nn.Module, ABC):
         # count grows. The slice bounds are static during CUDA graph capture.
         suffix = accepted[:, 1:drafts.shape[1] + 1]
         real_rows = _real_draft_rows(spec_metadata, drafts.shape[0])
-        if real_rows is not None:
-            drafts = torch.where(real_rows.unsqueeze(1), drafts, suffix)
-        suffix.copy_(drafts)
+        if real_rows is None:
+            suffix.copy_(drafts)
+        elif drafts.dtype == suffix.dtype:
+            # Rows it does not force keep the kernel's tokens, written in place.
+            torch.where(real_rows.unsqueeze(1), drafts, suffix, out=suffix)
+        else:
+            suffix.copy_(torch.where(real_rows.unsqueeze(1), drafts, suffix))
 
     @staticmethod
     def _tail_bookkeep_takes_outputs(gen_accepted, gen_num_accepted,
@@ -4904,7 +5061,8 @@ class SpecWorkerBase(nn.Module, ABC):
     def _store_block_draft_probs(draft_probs, slot_ids, probs) -> None:
         """Store each request's block proposal at its stable slot."""
         _, K, vocab = probs.shape
-        draft_probs[slot_ids, :K, :vocab] = probs
+        if not scatter_slot_rows_(draft_probs, slot_ids, probs):
+            draft_probs[slot_ids, :K, :vocab] = probs
 
     def _block_sampling_params(self, spec_metadata: "SpecMetadata",
                                num_contexts: int, batch_size: int, K: int):

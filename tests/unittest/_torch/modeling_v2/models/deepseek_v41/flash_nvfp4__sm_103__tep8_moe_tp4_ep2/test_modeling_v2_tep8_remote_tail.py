@@ -37,13 +37,21 @@ class _Ctx:
     paged: bool = False
     published: bool = False
     floor: Optional[torch.Tensor] = None
+    cache: dict = dataclasses.field(default_factory=dict)
 
 
 class _StubLayer:
     def __init__(self, idx, log):
         self.idx, self.log = idx, log
         self.attn_norm, self.norm_eps = torch.full((DIM,), 3.0), 1e-6
-        self.attn = NS(publish_global=lambda h, ctx: log.append(("publish_source", idx, h.clone())))
+        # a context step builds no step plans (`prefetch_step_plans` reads only the first layer's geometry and streams)
+        self.attn = NS(
+            publish_global=lambda h, ctx: log.append(("publish_source", idx, h.clone())),
+            sources=(),
+            ratios=(),
+            side_stream=None,
+            weights_stream=None,
+        )
 
     def publish_global(self, residual, pre_mix, ctx):
         self.log.append(("publish", self.idx, residual.clone(), pre_mix.clone()))
@@ -76,7 +84,8 @@ def _core(log):
     core.embed_tokens = None
     core._pre_mix0 = None
     core.ll_gather, core.encoder_replay_enabled = None, True
-    core._engram_launch = lambda engram, step, ids: {}
+    core._plans_stream = None
+    core._engram_launch = lambda engram, step, ids, ctx: {}
     core._engram_hash = lambda step, ids: None
     core._close = lambda st: ("closed", st)
     return core
@@ -103,7 +112,7 @@ def _run(mode, starts=(), nctx=0, lens=(3, 1)):
     n = sum(lens)
     rid = torch.repeat_interleave(torch.arange(len(lens)), torch.tensor(lens))
     pos = torch.arange(n, dtype=torch.int32)
-    step = NS(positions=pos, hash_positions=pos, n=n, tok_req=rid)
+    step = NS(positions=pos, hash_positions=pos, n=n, tok_req=rid, spans_ready=None)
     ctx = _Ctx(rid=rid, nreq=len(lens))
     md = NS(
         csa2_remote_tail_mode=mode,

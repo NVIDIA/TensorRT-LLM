@@ -59,6 +59,17 @@ def _modules():
     return cutlass, cute_dsl_custom_ops, impl, entry
 
 
+@pytest.fixture
+def no_scheduler_pin(monkeypatch):
+    """TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER unset for one test; its once-per-process read is cleared on entry and on
+    exit, before the variable comes back."""
+    _, ops, _, _ = _modules()
+    monkeypatch.delenv("TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER", raising=False)
+    ops._dense_gemm_scheduler_override.cache_clear()
+    yield
+    ops._dense_gemm_scheduler_override.cache_clear()
+
+
 def _can(runner, c_dtype, n=KV_B_N, split_k=1, tile=(128, 128, 128), inst=(128, 128, 64)):
     return runner.kernel_class.can_implement(
         (8192, n, KV_B_K, 1),
@@ -77,9 +88,8 @@ def _can(runner, c_dtype, n=KV_B_N, split_k=1, tile=(128, 128, 128), inst=(128, 
     )
 
 
-def test_host_side(monkeypatch):
+def test_host_side(no_scheduler_pin):
     cutlass, ops, impl, _ = _modules()
-    monkeypatch.delenv("TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER", raising=False)
     runner_cls = impl.K3MXFP8Fp8OutRubinRunner
     runner = runner_cls()
     assert runner.output_dtype == torch.float8_e4m3fn and runner.c_dtype == cutlass.Float8E4M3FN
@@ -161,9 +171,8 @@ def test_fixed_tactic_matches_bf16_then_quant(m, use_tvm_ffi):
 
 
 @sm107
-def test_untuned_tile_matches_bf16_then_quant(monkeypatch):
+def test_untuned_tile_matches_bf16_then_quant(no_scheduler_pin):
     _, ops, impl, _ = _modules()
-    monkeypatch.delenv("TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER", raising=False)
     a, b, a_sf, b_sf = _operands(2048, KV_B_N, KV_B_K, 108)
     alpha = torch.ones((), dtype=torch.float32, device="cuda")
     inputs = [a, b, a_sf, b_sf, alpha]

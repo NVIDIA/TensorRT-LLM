@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
+from .megamoe_workspace import megamoe_index_dtype
+
 _SF_VEC = 16
 
 
@@ -33,7 +35,7 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
     `[S, n, E]`, see `dsv4_router_logits(partials=True)`): the launch routes on their sum, s = 0..S-1.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="one row (a one-token step)",
@@ -67,6 +69,7 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
         replicas: bool = False,
         mxfp8=None,
         counters=None,
+        pdl: bool = False,
     ) -> tuple:
         """With `staged` = a MegaMoE bucket's (index, weights, NVFP4 rows, scale rows) the launch writes the routing and
         the quantized rows there (the bucket's other rows get slot -1, weight 0); `slot_of_expert` (the placement table,
@@ -76,7 +79,9 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
         `counters` = (histogram int32 `[E]`, flag int32 `[1]`, live-row bound int32 `[1]`, row mask int8 or None, the
         launch's first row in the forward): the engine's warmup expert placement counters (`RouteCounters`). While the
         flag is set, the launch adds the expert picks of every counted row to the histogram: rows below the bound (`-1`:
-        every row) whose mask byte is set (with a mask) and whose logits are not all zero. Nothing else changes."""
+        every row) whose mask byte is set (with a mask) and whose logits are not all zero. Nothing else changes.
+
+        `pdl`: launch as a programmatic dependent of the stream's previous launch on SM107 too (the same bytes)."""
         from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
             dsv4_route_nvfp4_quant,
         )
@@ -94,6 +99,7 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
             replicas=replicas,
             mxfp8=mxfp8,
             counters=counters,
+            pdl=pdl,
         )[:4]
 
     def reference(
@@ -127,8 +133,20 @@ class Dsv4RouteNvfp4Quant(OpWrapper):
         replicas: bool = False,
         mxfp8=None,
         counters=None,
+        pdl: bool = False,
     ) -> None:
         assert weights_dtype in (torch.bfloat16, torch.float32)
+        if staged is not None:
+            slots, weights, data, scales = staged
+            rows = slots.shape[0]
+            assert slots.dtype == megamoe_index_dtype(x.device)
+            assert slots.shape == weights.shape == (rows, top_k)
+            assert weights.dtype == weights_dtype
+            assert data.dtype == scales.dtype == torch.uint8
+            assert data.shape == (rows, x.shape[1] // 2)
+            assert x.shape[1] % 64 == 0, "staged NVFP4 scale rows must contain whole 32-bit words"
+            assert scales.shape == (rows, x.shape[1] // _SF_VEC)
+            assert all(t.is_contiguous() and t.device == x.device for t in staged)
         if counters is not None:
             hist, flag, bound, mask, _ = counters
             assert hist.dtype == flag.dtype == bound.dtype == torch.int32 and hist.is_contiguous()

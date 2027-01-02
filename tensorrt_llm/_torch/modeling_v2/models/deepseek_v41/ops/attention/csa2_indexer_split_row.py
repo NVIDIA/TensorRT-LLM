@@ -60,13 +60,15 @@ def block_select_rows(
 
 def consumer_block_topk(scores: torch.Tensor, top_k: int) -> bool:
     """The engine's `CSA2Indexer._consumer_block_topk`: whether a candidate consumer's decode batch of bf16 sparse
-    logits selects with `csa2_sparse_logits_topk`."""
+    logits selects with `csa2_sparse_logits_topk`, also on SM107 (the other exact select: same picks, slower)."""
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
         sparse_logits_topk_supported,
     )
-    from tensorrt_llm._utils import is_blackwell_datacenter
+    from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
-    if scores.shape[0] <= CONSUMER_BLOCK_TOPK_MIN_ROWS or not is_blackwell_datacenter():
+    if scores.shape[0] <= CONSUMER_BLOCK_TOPK_MIN_ROWS:
+        return False
+    if not (is_blackwell_datacenter() or get_sm_version() == 107):
         return False
     return sparse_logits_topk_supported(scores, top_k)
 
@@ -79,7 +81,7 @@ class Csa2BlockSelect(OpWrapper):
     publication of its `publish_blocks` best 8-column blocks (the newest visible block pinned), in
     `publish_candidates`' format (every column written). Returns the picks `[n, top_k]` int32."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep8 c7000 FULL layer: 1280 rows, ratio 2 width, 512 picks, unmapped pages",
@@ -101,11 +103,28 @@ class Csa2BlockSelect(OpWrapper):
             why="CuTe fallback on a wide candidate source: 160 rows, 2048 published blocks",
             spec=dict(rows=160, width=996600, publish=2048),
         ),
+        Cell(
+            why="SM107 dep16 decode (K4B): 51 requests x 5 rows, ratio 1 (128-column pages), 512 picks",
+            spec=dict(rows=255, width=74560, publish=0, k4=True, ratio=1),
+        ),
+        Cell(
+            why="SM107 K4B, ratio 2 (64-column pages): 53 requests x 5 rows, 512 picks",
+            spec=dict(rows=265, width=77184, publish=0, k4=True, ratio=2),
+        ),
+        Cell(
+            why="SM107 K4B candidate source, ratio 1: 53 requests x 5 rows, 2048 published blocks",
+            spec=dict(rows=265, width=92184, publish=2048, k4=True, ratio=1),
+        ),
+        Cell(
+            why="SM107 K4B candidate source, ratio 2: 51 requests x 5 rows, 2048 published blocks",
+            spec=dict(rows=255, width=89560, publish=2048, k4=True, ratio=2),
+        ),
     )
     note = """
     The selection is exact (lowest-column ties), so the picks are compared bit for bit with the masked dense
     top-k. The publication is gated against `publish_candidates` over the same logits: equal counts and the same
-    position sets (the test draws logits without ties at the block maxima).
+    position sets (the test draws logits without ties at the block maxima). The K4B cells are the SM107 dep16
+    decode's shapes and run there; the others run on SM103.
     """
 
     def __call__(
@@ -190,7 +209,7 @@ class Csa2SparseLogitsTopk(OpWrapper):
     `positions[row, column]` in increasing column order, `-1` padding last: a candidate consumer's picks from its
     sparse logits (`positions` the source's published positions). Returns `[n, top_k]` int32."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="dep8 consumer: 160 rows of 16384 candidate columns",
@@ -200,6 +219,30 @@ class Csa2SparseLogitsTopk(OpWrapper):
             why="dep32 consumer: 150 rows, short rows", spec=dict(rows=150, width=16384, short=True)
         ),
         Cell(why="dep8 c7000 consumer: 1280 rows", spec=dict(rows=1280, width=16384)),
+        Cell(
+            why="SM107 grouped top-k above 64 rows: 65 rows, scores tied on a coarse grid",
+            spec=dict(rows=65, width=16384, ties=True),
+        ),
+        Cell(
+            why="SM107 dep16 consumer (51 requests x 5 rows): 255 rows, short rows, tied scores",
+            spec=dict(rows=255, width=16384, short=True, ties=True),
+        ),
+        Cell(
+            why="SM107 1020 rows (204 requests x 5), tied scores",
+            spec=dict(rows=1020, width=16384, ties=True),
+        ),
+        Cell(
+            why="SM107 grouped top-k at 65 rows, short rows, tied scores",
+            spec=dict(rows=65, width=16384, short=True, ties=True),
+        ),
+        Cell(
+            why="SM107 dep16 consumer: 255 rows of full candidate counts, tied scores",
+            spec=dict(rows=255, width=16384, ties=True),
+        ),
+        Cell(
+            why="SM107 1020 rows, short rows, tied scores",
+            spec=dict(rows=1020, width=16384, short=True, ties=True),
+        ),
     )
     note = "Exact selection (bf16 ties lowest column first): compared bit for bit with a stable dense sort."
 

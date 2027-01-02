@@ -545,3 +545,186 @@ def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
     assert captured_kwargs[0]["wide_fp8_epi"] is False
     # SM107 must keep m_exec == m (no SM103 TMA row padding to 32): shape_args[:3] == (m, m, 1).
     assert launched_shapes == [(m, m, 1)]
+
+
+_SM107_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 TMEM-A Q-B",
+)
+
+
+def _k64_query(inputs, m, heads):
+    """The SM107 K64 256x256 Q-B tile's E4M3 query (the TMEM-A kernel's reference bytes)."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    out = torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    assert query_projection._run_fp8_query_gemm(
+        *inputs, out, None, tile=(256, 256), cluster=(2, 1), use_sm107_mma=True
+    )
+    return out
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize("m", [1024, 1536, 2048, 2880, 4095, 4224, 16000])
+@torch.inference_mode()
+def test_sm107_tmem_a_query_matches_the_k64_tile(m):
+    """From 1024 rows the unit-alpha ``fp8_query_gemm`` runs the SM107 TMEM-A kernel: the K64 tile's E4M3 query bit for
+    bit, rows past M untouched, shared ``qb_rope_rows`` included."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    heads = 64
+    inputs = _problem(m, heads, 1280, seed=m + 3)
+    positions, rope = inputs[5], inputs[6]
+    padded = torch.empty(m + 128, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    padded[m:].fill_(7)
+    assert query_projection.fp8_query_gemm(*inputs, padded[:m], unit_alpha=True)
+    shared = torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    rows = query_projection.qb_rope_rows(positions, rope)
+    assert query_projection.fp8_query_gemm(*inputs, shared, rope_rows=rows, unit_alpha=True)
+    reference = _k64_query(inputs, m, heads)
+    torch.cuda.synchronize()
+    got = padded[:m].view(torch.uint8)
+    assert torch.equal(got, reference.view(torch.uint8))
+    assert torch.equal(got, shared.view(torch.uint8))
+    seven = torch.tensor(7.0).to(torch.float8_e4m3fn).view(torch.uint8).cuda()
+    assert bool((padded[m:].view(torch.uint8) == seven).all())
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize("m", [2048, 4224])
+@torch.inference_mode()
+def test_sm107_tmem_a_query_graph_replay_on_changed_inputs(m):
+    """The TMEM-A Q-B captured in a CUDA graph with the step's shared RoPE rows, replayed on changed activations,
+    positions and rows, writes what an eager call writes."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    heads = 64
+    inputs = _problem(m, heads, 1280, seed=m + 5)
+    positions, rope = inputs[5], inputs[6]
+    rows = query_projection.qb_rope_rows(positions, rope)
+    out = torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    assert query_projection.fp8_query_gemm(*inputs, out, rope_rows=rows, unit_alpha=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert query_projection.fp8_query_gemm(*inputs, out, rope_rows=rows, unit_alpha=True)
+    eager = torch.empty_like(out)
+    for phase in range(2):
+        for destination, source in zip(inputs, _problem(m, heads, 1280, seed=m + 50 + phase)):
+            destination.copy_(source)
+        rows.copy_(query_projection.qb_rope_rows(positions, rope))
+        graph.replay()
+        assert query_projection.fp8_query_gemm(*inputs, eager, rope_rows=rows, unit_alpha=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.uint8), eager.view(torch.uint8))
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize(
+    "m,tile,k64",
+    [(m, (128, 256), True) for m in (17, 48, 64, 257, 300, 384)]
+    + [(m, (256, 192), False) for m in (200, 255)],
+)
+@torch.inference_mode()
+def test_sm107_decode_query_rows_match_their_tile(m, tile, k64):
+    """SM107 decode rows write their tile's E4M3 query bit for bit, eager and replayed on changed inputs: the K64
+    bands, the K32 tile and early release vs the plain launch."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    heads = 64
+    inputs = _problem(m, heads, 1280, seed=m + 21)
+    out = torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    assert query_projection.fp8_query_gemm(*inputs, out, early_release=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert query_projection.fp8_query_gemm(*inputs, out, early_release=True)
+    reference = torch.empty_like(out)
+    for phase in range(2):
+        for destination, source in zip(inputs, _problem(m, heads, 1280, seed=m + 70 + phase)):
+            destination.copy_(source)
+        graph.replay()
+        assert query_projection._run_fp8_query_gemm(
+            *inputs, reference, None, tile=tile, cluster=(tile[0] // 128, 1), use_sm107_mma=k64
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.uint8), reference.view(torch.uint8))
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize("m", [768, 1020])
+@torch.inference_mode()
+def test_sm107_decode_step_shares_its_rope_rows_across_query_streams(m):
+    """Shared RoPE rows read by a side-stream and a main-stream Q-B give the K64 tile's bytes in graph replays."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    heads = 64
+    inputs = _problem(m, heads, 1280, seed=m + 41)
+    positions, rope = inputs[5], inputs[6]
+    side = torch.cuda.Stream()
+    fork, done = torch.cuda.Event(), torch.cuda.Event()
+    outs = [torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn) for _ in range(2)]
+
+    def step():
+        rows = query_projection.qb_rope_rows(positions, rope)
+        fork.record()
+        with torch.cuda.stream(side):
+            fork.wait()
+            assert query_projection.fp8_query_gemm(
+                *inputs, outs[0], rope_rows=rows, unit_alpha=True, early_release=True
+            )
+            done.record()
+        assert query_projection.fp8_query_gemm(*inputs, outs[1], rope_rows=rows, unit_alpha=True)
+        torch.cuda.current_stream().wait_event(done)
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+    for destination, source in zip(inputs, _problem(m, heads, 1280, seed=m + 95)):
+        destination.copy_(source)
+    graph.replay()
+    reference = _k64_query(inputs, m, heads)
+    torch.cuda.synchronize()
+    for out in outs:
+        assert torch.equal(out.view(torch.uint8), reference.view(torch.uint8))
+
+
+@_SM107_ONLY
+@pytest.mark.parametrize("m", [4096, 4224, 16000, 49152])
+@torch.inference_mode()
+def test_sm107_qb_2cta_matches_the_1cta_kernel(m, monkeypatch):
+    """The 2-CTA 256x128x64 TMEM-A kernel (the route from 4096 rows) gives the 1-CTA kernel's E4M3 query bit for bit:
+    the same per-element K order (k tiles 0..9 x K blocks 0..1 into one fp32 accumulator) and epilogue."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import qb_tmem_a_sm107 as tmem_a
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+
+    heads = 64
+    inputs = _problem(m, heads, 1280, seed=m + 11)
+    *_, positions, rope = inputs
+    rows = query_projection.qb_rope_rows(positions, rope)
+    routed = torch.empty(m + 256, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    routed[m:].fill_(7)
+    assert query_projection.fp8_query_gemm(*inputs, routed[:m], rope_rows=rows, unit_alpha=True)
+    single = torch.empty(m, heads * 512, device="cuda", dtype=torch.float8_e4m3fn)
+    with monkeypatch.context() as patch:
+        patch.setattr(tmem_a, "QB_2CTA_MIN_ROWS", 1 << 30)
+        assert query_projection.fp8_query_gemm(*inputs, single, rope_rows=rows, unit_alpha=True)
+    torch.cuda.synchronize()
+    got = routed[:m].view(torch.uint8)
+    assert torch.equal(got, single.view(torch.uint8))
+    seven = torch.tensor(7.0).to(torch.float8_e4m3fn).view(torch.uint8).cuda()
+    assert bool((routed[m:].view(torch.uint8) == seven).all())
+    if m != 4096:
+        return
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert query_projection.fp8_query_gemm(*inputs, routed[:m], rope_rows=rows, unit_alpha=True)
+    for phase in range(2):
+        for destination, source in zip(inputs, _problem(m, heads, 1280, seed=m + 50 + phase)):
+            destination.copy_(source)
+        rows.copy_(query_projection.qb_rope_rows(positions, rope))
+        graph.replay()
+        with monkeypatch.context() as patch:
+            patch.setattr(tmem_a, "QB_2CTA_MIN_ROWS", 1 << 30)
+            assert query_projection.fp8_query_gemm(*inputs, single, rope_rows=rows, unit_alpha=True)
+        torch.cuda.synchronize()
+        assert torch.equal(routed[:m].view(torch.uint8), single.view(torch.uint8))

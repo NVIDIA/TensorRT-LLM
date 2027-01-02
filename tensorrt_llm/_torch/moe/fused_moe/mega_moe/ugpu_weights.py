@@ -79,7 +79,8 @@ def plan_packed_weight_layout(
 
     n_split moves each expert's first N/2 rows before every expert's remaining
     rows. Its front pad aligns the die boundary exactly; expert_half retains
-    the original layout and reports the last expert's possible page spill.
+    the original layout with the first ceil(E/2) experts on die 0 (the kernel's
+    slot owner rule) and reports the boundary page's possible spill.
     """
     shape = tuple(shape)
     if len(shape) not in (2, 3) or any(type(value) is not int or value <= 0 for value in shape):
@@ -92,9 +93,7 @@ def plan_packed_weight_layout(
     for size in shape:
         payload *= size
     if mode == "expert_half":
-        if shape[0] % 2:
-            raise ValueError("expert_half requires an even local expert count")
-        exact_boundary = payload // 2
+        exact_boundary = payload // shape[0] * ((shape[0] + 1) // 2)
         boundary = exact_boundary // granularity * granularity
         reserved = (payload + granularity - 1) // granularity * granularity
         if boundary == 0 or boundary == reserved:

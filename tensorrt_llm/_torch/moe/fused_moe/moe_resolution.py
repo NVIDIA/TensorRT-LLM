@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING, Collection, Dict, FrozenSet, List, Optional, T
 import torch
 
 from tensorrt_llm._errors import UnsupportedError
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.model_config import (
+    ModelConfig,
+    megamoe_ugpu_layout,
+    resolve_megamoe_combine_format,
+)
 from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.logger import logger
@@ -70,8 +74,12 @@ from .impl_identity import (
 )
 from .interface import MoE
 from .marlin import MarlinCudaNvfp4Impl, MarlinCudaW4a16Nvfp4Impl
-from .mega_moe import DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl
-from .moe_load_balancer import get_moe_load_balancer
+from .mega_moe import (
+    DeepgemmCudaW4a8Mxfp4Mxfp8Impl,
+    TrtllmCutedslMegaMoeNvfp4Impl,
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
+)
+from .moe_load_balancer import get_moe_load_balancer, moe_load_balancer_mode
 from .trtllm_gen import (
     TrtllmTrtllmGenBf16Impl,
     TrtllmTrtllmGenFp8BlockScalesImpl,
@@ -113,6 +121,8 @@ IMPL_PRIORITY: Tuple[MoEImplClass, ...] = (
     FlashinferCutedslW4a16Nvfp4Impl,
     DeepgemmCudaW4a8Mxfp4Mxfp8Impl,  # ahead of plain CuteDSL / DeepGEMM: better perf when eligible
     TrtllmCutedslMegaMoeNvfp4Impl,
+    # SM107 MXFP4 weights; behind DeepGEMM's MXFP4 MegaMoE, so ``mega_moe`` keeps naming that one.
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
     # Disjoint ``quant`` segments, so the order between them does not matter.
     TrtllmCutedslGroupedGemmNvfp4Impl,
     TrtllmCutedslGroupedGemmNvfp4PlusImpl,
@@ -181,7 +191,9 @@ BACKEND_FAMILY: Dict[str, FrozenSet[MoEImplClass]] = {
     ),
     "TRITON": frozenset({TritonFusedMoE}),
     "MEGAMOE_DEEPGEMM": frozenset({DeepgemmCudaW4a8Mxfp4Mxfp8Impl}),
-    "MEGAMOE_CUTEDSL": frozenset({TrtllmCutedslMegaMoeNvfp4Impl}),
+    "MEGAMOE_CUTEDSL": frozenset(
+        {TrtllmCutedslMegaMoeNvfp4Impl, TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl}
+    ),
 }
 
 # Catch table drift at import time.
@@ -456,6 +468,9 @@ def build_moe_deployment(
         locality_domain_requested=bool(
             locality_domain_policy is not None and locality_domain_policy.enabled
         ),
+        eplb_online=eplb_enabled and moe_load_balancer_mode(model_config, mapping) == "online",
+        megamoe_combine_format=resolve_megamoe_combine_format(model_config),
+        megamoe_ugpu_layout=megamoe_ugpu_layout(),
     )
 
 

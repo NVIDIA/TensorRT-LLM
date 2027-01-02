@@ -1105,6 +1105,8 @@ def test_native_mxfp8_projection_checkpoint_and_atomic_load(monkeypatch, q_lora_
     weights["wkv.weight"] = torch.zeros_like(weights["wkv.weight"])
     model.load_hf_weights(weights)
     assert not bool(model._fused_qkv_weight[q_lora_rank:].view(torch.uint8).any())
+    graph.replay()
+    torch.testing.assert_close(outputs[2], torch.zeros_like(outputs[2]), atol=0, rtol=0)
 
 
 @skip_pre_blackwell
@@ -1271,13 +1273,20 @@ def test_decode_graph_q_b_normalizes_without_indexer(monkeypatch, rows):
 def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
     torch.manual_seed(944)
     model, weights = _native_model(grouped_block=block)
-    assert (model._o_a_mxfp8_scale is not None) == (block == 128)
+    # SM103 runs the stored 32-block scales on the MXFP8 O-A paths as they are.
+    stored_mxfp8 = block == 32 and torch.cuda.get_device_capability() == (10, 3)
+    assert (model._o_a_mxfp8_scale is not None) == (block == 128 or stored_mxfp8)
     model._small_m_projection = path == "small_m"
     if path == "fp8_bmm":
         model._o_a_mxfp8_scale = None
     # Without a TP reduction O-B takes the latent quantized by the O-A epilogue.
     model.o_b_proj.reduce_output = path != "mxfp8_latent"
-    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", "cute_dsl_fp8_bmm_blackwell")
+    bmm_op = (
+        "cute_dsl_fp8_bmm_rubin"
+        if torch.cuda.get_device_capability() == (10, 7)
+        else "cute_dsl_fp8_bmm_blackwell"
+    )
+    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", bmm_op)
     calls = []
     for name in names:
         original = getattr(torch.ops.trtllm, name)
@@ -1291,12 +1300,12 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
     positions = torch.tensor([1, 5, 11], dtype=torch.int32, device="cuda")
     for _ in range(3):
         model._project_output(values.clone(), positions)
-    if path in ("small_m", "mxfp8", "mxfp8_latent"):
+    if path in ("small_m", "mxfp8", "mxfp8_latent") or stored_mxfp8:
         assert "fused_inv_rope_fp8_quant_vllm_port" not in calls
-        assert "cute_dsl_fp8_bmm_blackwell" not in calls
+        assert bmm_op not in calls
     elif block == 128:
         assert "fused_inv_rope_fp8_quant_vllm_port" in calls
-        assert "cute_dsl_fp8_bmm_blackwell" in calls
+        assert bmm_op in calls
         # The fused context kernel's FP8 projection input replaces the separate quantizer exactly.
         prequantized = torch.ops.trtllm.fused_inv_rope_fp8_quant_vllm_port(
             values,
@@ -1335,6 +1344,54 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         reference = F.linear(latent, weights["wo_b.weight"].float() / 16)
         error = (captured.float() - reference).norm() / reference.norm().clamp_min(1e-6)
         assert error < 0.12
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("path", ["mxfp8", "small_m"])
+@torch.inference_mode()
+def test_stored_block32_o_a_matches_dequantized_checkpoint(monkeypatch, path):
+    """O-A reads the stored E4M3 weights with their 32x32 UE8M0 scales: every 32-row band of the
+    latent matches the dequantized checkpoint, including one 2**-27 below the rest of its 128-row
+    tile, which a 128x128 requantization flushes to zero."""
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 runs the stored 32-block O-A on the MXFP8 paths")
+    torch.manual_seed(1017)
+    model, weights = _native_model(grouped_block=32)
+    codes = torch.randint(
+        118, 128, weights["wo_a.weight_scale_inv"].shape, dtype=torch.uint8, device="cuda"
+    )
+    codes[0] = 100
+    weights["wo_a.weight_scale_inv"] = codes
+    model.load_hf_weights(weights)
+    assert not model._o_a_fp8_block128 and model._o_a_mxfp8_scale is not None
+    # O-B takes the BF16 latent, which the identity hands back.
+    model.o_b_proj.reduce_output = True
+    monkeypatch.setattr(model, "_o_b", lambda latent: latent)
+    monkeypatch.setattr(model, "_lowm_projects", lambda linear, rows: False)
+    model._small_m_projection = path == "small_m"
+    rows = 6
+    values = torch.randn(rows, 8, 512, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, 32, (rows,), dtype=torch.int32, device="cuda")
+    if path == "small_m":
+        with flashinfer_mxfp8_decode_graph_capture():
+            assert model._small_m_o_a_fits(values.flatten(1), positions)
+            latent = model._project_output(values.clone(), positions)
+    else:
+        latent = model._project_output(values.clone(), positions)
+    scale = torch.exp2(codes.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+    o_a = (weights["wo_a.weight"].float() * scale).reshape(2, 128, 2048)
+    rotated = _rotate(values, positions, model.rotary_emb.rotary_cos_sin, inverse=True)
+    expected = torch.einsum("qgd,grd->qgr", rotated.float().reshape(rows, 2, 2048), o_a)
+    latent = latent.float().reshape(rows, 2, 128)
+    # BF16 activations on the small-M kernel, MXFP8 activations on the grouped GEMM.
+    tolerance = 1e-2 if path == "small_m" else 6e-2
+    for band in range(8):
+        columns = slice(band % 4 * 32, band % 4 * 32 + 32)
+        got, want = latent[:, band // 4, columns], expected[:, band // 4, columns]
+        assert (got - want).norm() <= tolerance * want.norm(), band
 
 
 @pytest.mark.parametrize("offset", [-1, 7], ids=["below", "above"])
@@ -4351,8 +4408,10 @@ def _native_context_layers(
     weights: list[dict[str, torch.Tensor]] | None = None,
     sparse_options: dict[str, bool | str] | None = None,
     q_lora_rank: int = 128,
+    grouped_block: int = 128,
 ) -> tuple[list[DeepseekV41Attention], list[dict[str, torch.Tensor]]]:
-    """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
+    """Native MXFP8 layers with 64 heads and grouped O-A (``grouped_block`` scale blocks), one per
+    layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
     ``sparse_options`` overrides CSA2 parameters, such as the compute backend.
@@ -4369,7 +4428,7 @@ def _native_context_layers(
             layer_idx=layer_idx,
             attention_heads=64,
             num_groups=8,
-            grouped_block=128,
+            grouped_block=grouped_block,
             kv_cache_dtype=kv_cache_dtype,
             max_positions=4096,
             hidden_size=256,
@@ -4513,6 +4572,9 @@ def test_sm103_context_native_mxfp8_projection(monkeypatch, fused_context_cache)
     monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
     actual = _prefill_outputs([model], manager, requests, hidden)
     monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _: False)
+    # The reference takes the original GEMMs, not SM103's stored-weight O-A paths.
+    monkeypatch.setattr(model, "_o_a_mxfp8_scale", None)
+    monkeypatch.setattr(model, "_o_a_lowm_scale", None)
     expected = _prefill_outputs([model], manager, requests, hidden)
     assert calls == [True, False]
     # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
@@ -5137,6 +5199,31 @@ def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_contex
 @skip_no_fused_context
 @pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
 @torch.inference_mode()
+def test_context_stored_block32_o_a_reads_kernel_mxfp8_input(monkeypatch, fused_context_cache):
+    """With the stored 32-block O-A weights, the fused context kernel writes the grouped MXFP8 O-A
+    input itself; the layer outputs equal those of its BF16 output through inverse_rope_mxfp8."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 runs the stored 32-block O-A on the MXFP8 paths")
+    manager, requests = fused_context_cache
+    torch.manual_seed(91)
+    layers, _ = _native_context_layers(manager.layout, grouped_block=32)
+    assert all(model._o_a_lowm_scale is not None for model in layers)
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    fused = _prefill_outputs(layers, manager, requests, hidden)
+    # Without the small-M codes the kernel writes BF16, which the grouped MXFP8 O-A quantizes.
+    for model in layers:
+        monkeypatch.setattr(model, "_o_a_lowm_scale", None)
+    separate = _prefill_outputs(layers, manager, requests, hidden)
+    for actual, expected in zip(fused, separate, strict=True):
+        assert torch.isfinite(actual).all()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
 def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_context_cache):
     """The fused context kernel's O-A input lives in one workspace per device and stream, holding
     stale bytes of a larger earlier forward; the layer outputs equal those from fresh buffers."""
@@ -5629,6 +5716,120 @@ def test_dense_mxfp8_gemm_matches_native(rows, columns, depth):
         activation, activation_scale, weight, weight_scale, alpha, torch.bfloat16
     )
     torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 wide-output cluster rule",
+)
+@pytest.mark.parametrize("rows", [128, 255, 264, 384, 1023])
+@torch.inference_mode()
+def test_dense_mxfp8_gemm_wide_pair_clusters_keep_the_bytes(rows, monkeypatch):
+    """SM107 wide outputs on 2x1 clusters give the 2x2 form's bytes."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.modules.mxfp8_swapab import cached_max_active_clusters
+
+    columns, depth = 25600, 6144
+    if rows <= 256:
+        device = torch.cuda.current_device()
+        tiles = columns // 256
+        if not (
+            tiles <= cached_max_active_clusters(device, 2)
+            and (tiles + 1) // 2 > cached_max_active_clusters(device, 4)
+        ):
+            pytest.skip(
+                "on this GPU 2x1 clusters do not take the one-tile WKV in fewer waves than 2x2"
+            )
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = (torch.randn(rows, depth, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    activation, activation_scale = torch.ops.trtllm.mxfp8_quantize(x, True)
+    weight = (torch.randn(columns, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    weight_scale = torch.ops.trtllm.block_scale_interleave(
+        torch.randint(
+            118, 124, (columns, depth // 32), device="cuda", dtype=torch.uint8, generator=gen
+        )
+    ).reshape(-1)
+    alpha = torch.ones(1, device="cuda")
+    pair = projection.dense_mxfp8_gemm(
+        activation, activation_scale.view(-1), weight, weight_scale, alpha
+    )
+    monkeypatch.setattr(projection, "_DENSE_WIDE_PAIR_ROWS", (0, 0))
+    quad = projection.dense_mxfp8_gemm(
+        activation, activation_scale.view(-1), weight, weight_scale, alpha
+    )
+    assert torch.equal(pair.view(torch.int16), quad.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 grouped O-A row bands",
+)
+@pytest.mark.parametrize("rows", [200, 255, 300, 768, 1020, 1400])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_sm107_bands(rows):
+    """SM107's grouped O-A row bands: the 128x128 band writes the K32 default tile's bytes, the K64 bands differ in
+    FP32 summation order only, an early-release launch writes its plain launch's bytes, and a band row replays."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+
+    groups, rank, depth = projection._SM107_OA_SHAPE
+    band = projection._sm107_grouped_output_tactic(rows, groups, rank, depth)
+    assert band is not None
+    gen = torch.Generator(device="cuda").manual_seed(rows * 31)
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    weight_scale = projection.mxfp8_weight_scale(scale)
+    assert weight_scale is not None
+    cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    alpha = torch.ones(1, device="cuda")
+    quantized, scales = projection.inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    k32 = projection._GroupedOutputTactic((256, 128), (2, 1))
+
+    def banded(quantize_output):
+        return projection.grouped_output_mxfp8(
+            output, positions, cos_sin, weight, weight_scale, alpha,
+            quantize_output=quantize_output, prequantized=(quantized, scales), early_release=True,
+        )  # fmt: skip
+
+    def reference(quantize_output, tactic=k32):
+        return projection._run_grouped_output_mxfp8(
+            quantized, scales, weight, weight_scale, alpha,
+            quantize_output=quantize_output, tactic=tactic,
+        )  # fmt: skip
+
+    got_bf16, ref_bf16 = banded(False), reference(False)
+    (got_q, got_sf), (ref_q, ref_sf) = banded(True), reference(True)
+    plain_bf16, (plain_q, plain_sf) = reference(False, band), reference(True, band)
+    torch.cuda.synchronize()
+    assert torch.equal(got_bf16, plain_bf16)
+    assert torch.equal(got_q.view(torch.uint8), plain_q.view(torch.uint8))
+    assert torch.equal(got_sf, plain_sf)
+    if not band.use_sm107_mma:
+        assert torch.equal(got_bf16, ref_bf16)
+        assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(got_sf, ref_sf)
+    else:
+        # One BF16 ULP, with a floor for outputs that cancel to near zero (FP32 order error ~ 2^-18 RMS).
+        ref32 = ref_bf16.float()
+        bound = torch.finfo(torch.bfloat16).eps * ref32.abs() + 1e-4 * ref32.square().mean().sqrt()
+        assert ((got_bf16.float() - ref32).abs() <= bound).all()
+        assert (got_q.view(torch.uint8) != ref_q.view(torch.uint8)).float().mean() < 1e-3
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = banded(True)
+    assert replayed is not None
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(replayed[0].view(torch.uint8), got_q.view(torch.uint8))
 
 
 @skip_pre_blackwell

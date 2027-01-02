@@ -119,6 +119,14 @@ class _MnnvlWorkspace(TypedDict):
     captured: bool
 
 
+class MnnvlWorkspaceRegistry(typing.NamedTuple):
+    """MNNVL Lamport workspaces by mapping of a user that keeps them apart
+    from ``MNNVLAllReduce``'s class registries."""
+    workspaces: Dict[Mapping, _MnnvlWorkspace]
+    retired_workspaces: Dict[Mapping, List[_MnnvlWorkspace]]
+    pending_comms: Dict[Mapping, _MpiCommProtocol]
+
+
 _named_allreduce_topology_warmups = set()
 _named_allreduce_topology_warmups_lock = threading.Lock()
 
@@ -305,13 +313,17 @@ def _mnnvl_workspace_all_succeeded(comm, local_success: bool) -> bool:
 def get_or_scale_allreduce_mnnvl_workspace(
         mapping: Mapping,
         dtype: torch.dtype,
-        buffer_size_bytes: Optional[int] = None) -> _MnnvlWorkspace:
+        buffer_size_bytes: Optional[int] = None,
+        *,
+        registry: Optional[MnnvlWorkspaceRegistry] = None) -> _MnnvlWorkspace:
     """
     WORKSPACE is a entire memory allocation used for allreduce, while BUFFER refers to single lamport buffer.
     Each WORKSPACE contains NUM_LAMPORT_BUFFERS buffers.
+    ``registry`` holds the workspaces of a user that keeps them apart from the library's (None: MNNVLAllReduce's).
     """
 
-    allreduce_mnnvl_workspaces = MNNVLAllReduce.allreduce_mnnvl_workspaces
+    allreduce_mnnvl_workspaces = (MNNVLAllReduce.allreduce_mnnvl_workspaces
+                                  if registry is None else registry.workspaces)
     if mapping in allreduce_mnnvl_workspaces:
         workspace = allreduce_mnnvl_workspaces[mapping]
         # The handle probe is a nanobind call, which dynamo cannot trace; the
@@ -326,7 +338,8 @@ def get_or_scale_allreduce_mnnvl_workspace(
     with workspace_lock:
         return _mark_if_capturing(
             _get_or_scale_allreduce_mnnvl_workspace(mapping, dtype,
-                                                    buffer_size_bytes))
+                                                    buffer_size_bytes,
+                                                    registry))
 
 
 def _mark_if_capturing(workspace: _MnnvlWorkspace) -> _MnnvlWorkspace:
@@ -348,13 +361,18 @@ def _mark_if_capturing(workspace: _MnnvlWorkspace) -> _MnnvlWorkspace:
 def _get_or_scale_allreduce_mnnvl_workspace(
         mapping: Mapping,
         dtype: torch.dtype,
-        buffer_size_bytes: Optional[int] = None) -> _MnnvlWorkspace:
+        buffer_size_bytes: Optional[int] = None,
+        registry: Optional[MnnvlWorkspaceRegistry] = None) -> _MnnvlWorkspace:
 
     NUM_LAMPORT_BUFFERS = 3
 
     # Use MNNVLAllReduce class to share across threads
-    allreduce_mnnvl_workspaces = MNNVLAllReduce.allreduce_mnnvl_workspaces
-    pending_comms = MNNVLAllReduce.allreduce_mnnvl_pending_comms
+    if registry is None:
+        allreduce_mnnvl_workspaces = MNNVLAllReduce.allreduce_mnnvl_workspaces
+        pending_comms = MNNVLAllReduce.allreduce_mnnvl_pending_comms
+    else:
+        allreduce_mnnvl_workspaces = registry.workspaces
+        pending_comms = registry.pending_comms
 
     # The handle probe is a nanobind call, which dynamo cannot trace; the
     # compiled path relies on the pre-scaled workspace being attached.
@@ -467,8 +485,11 @@ def _get_or_scale_allreduce_mnnvl_workspace(
             # CUDA graphs captured on the previous workspace keep launching on its buffers and flags. One that no
             # capture used is released by the replacement below: every rank had synchronized its device before the
             # protocol reset above returned, so no kernel still uses it.
-            MNNVLAllReduce.allreduce_mnnvl_retired_workspaces.setdefault(
-                mapping, []).append(previous_workspace)
+            retired_workspaces = (
+                MNNVLAllReduce.allreduce_mnnvl_retired_workspaces
+                if registry is None else registry.retired_workspaces)
+            retired_workspaces.setdefault(mapping,
+                                          []).append(previous_workspace)
         allreduce_mnnvl_workspaces[mapping] = candidate_workspace
     return allreduce_mnnvl_workspaces[mapping]
 

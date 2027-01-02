@@ -339,6 +339,8 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(
         scheduler._context_init_state_value = 0
         scheduler._ctx_demote_uncached_tokens = 0
         scheduler._ctx_decoder_held = False
+        scheduler._ctx_pair_deferred = frozenset()
+        scheduler.chunking_policy = None
         scheduler._num_ctx_decoder_hold_passes = scheduler._num_ctx_decoder_held_requests = 0
         executor = SimpleNamespace(
             model_engine=SimpleNamespace(replays_final_windows_only=lambda: True),
@@ -352,7 +354,7 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(
             is_first_context_chunk=True,
             state_value=scheduler._context_init_state_value,
             py_uncached_prefill_tokens=None,
-            py_ctx_decoder_held=False,
+            py_ctx_decoder_holds=0,
             py_csa2_remote_tail_mode=None,
             context_current_position=0,
             prompt_len=180,
@@ -363,7 +365,7 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(
         batcher.before_schedule([request, backlog], set())
         assert scheduler._ctx_decoder_hold_window == 140
         first_chunk = scheduler._ctx_decoder_hold_chunk(request, 180)
-        assert request.py_ctx_decoder_held and scheduler._ctx_decoder_held
+        assert request.py_ctx_decoder_holds == 1 and scheduler._ctx_decoder_held
         chunks = [first_chunk, 180 - first_chunk]
         assert chunks == [40, 140]
         batcher.after_schedule()

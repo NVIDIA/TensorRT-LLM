@@ -16,7 +16,7 @@
 
 * ``scatter_kernel``: the sampler moves the forward's per-row outputs into its slot-indexed stores (``index_copy_``
   of new tokens, next new tokens, accepted lengths and next draft tokens, each padded or cut to its store width;
-  a row's new tokens past its accepted length are written as zeros).
+  a row's new tokens past its accepted length are written as zeros), and the rows' non-finite flags where given.
 * ``gather_kernel``: the overlap scheduler's gathers from those stores into a decode step's inputs, for the rows whose
   request ran in the previous step (``index_select`` into input ids and draft tokens by slot, into the position
   offsets by the per-token index list, and into the KV-length offsets by slot, minus the tokens per step).
@@ -56,6 +56,8 @@ def scatter_kernel(
     store_next_new_tokens: cutlass.Int64,  # int32 [next_width, num_slots]
     store_lens: cutlass.Int64,  # int32 [num_slots]
     store_next_draft: cutlass.Int64,  # int32 [num_slots, draft_width]
+    out_flags: cutlass.Int64,  # int32 [rows_total], or 0: no flags
+    store_flags: cutlass.Int64,  # int32 [num_slots], with out_flags
     rows: cutlass.Int32,
     row_begin: cutlass.Int32,
     columns: cutlass.Int32,
@@ -108,6 +110,8 @@ def scatter_kernel(
             _i32_at(store_next_draft, slot * draft_width + col)[0] = value
         if col == zero:
             _i32_at(store_lens, slot)[0] = accepted
+            if out_flags != cutlass.Int64(0):
+                _i32_at(store_flags, slot)[0] = _i32_at(out_flags, src_row)[0]
 
 
 @cute.jit
@@ -121,6 +125,8 @@ def scatter(
     store_next_new_tokens: cutlass.Int64,
     store_lens: cutlass.Int64,
     store_next_draft: cutlass.Int64,
+    out_flags: cutlass.Int64,
+    store_flags: cutlass.Int64,
     rows: cutlass.Int32,
     row_begin: cutlass.Int32,
     columns: cutlass.Int32,
@@ -141,9 +147,9 @@ def scatter(
 ) -> None:
     scatter_kernel(
         out_new_tokens, out_next_new_tokens, out_lens, out_next_draft, slots, store_new_tokens,
-        store_next_new_tokens, store_lens, store_next_draft, rows, row_begin, columns, num_slots, new_width,
-        out_new_width, next_width, out_next_width, draft_width, out_draft_width, new_row_stride, new_col_stride,
-        next_row_stride, next_col_stride, draft_row_stride, draft_col_stride,
+        store_next_new_tokens, store_lens, store_next_draft, out_flags, store_flags, rows, row_begin, columns,
+        num_slots, new_width, out_new_width, next_width, out_next_width, draft_width, out_draft_width, new_row_stride,
+        new_col_stride, next_row_stride, next_col_stride, draft_row_stride, draft_col_stride,
     ).launch(
         grid=[(rows * columns + THREADS - 1) // THREADS, 1, 1],
         block=[THREADS, 1, 1],

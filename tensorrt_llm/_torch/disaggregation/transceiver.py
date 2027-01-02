@@ -438,6 +438,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         dict[int, tuple[LlmRequest, RankInfoRegistration | str | None]] | None
     ) = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
+    # Receive failures that agent recovery keeps; _failure_intents creates the set.
+    _gen_failure_intents: Optional[set[int]] = None
     # Whether the context-side consensus spans TP x CP (Ulysses CP); set by _init_sync_policy.
     _ctx_sync_over_cp: bool = False
 
@@ -2964,6 +2966,50 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def has_pending_gen_cancellation_vote(self) -> bool:
         return bool(self._cancelled_gen_receives)
+
+    def gen_receives_idle_agreed(self) -> bool:
+        return self._gen_idle_agreed
+
+    def set_gen_receives_idle_agreed(self) -> None:
+        self._gen_idle_agreed = True
+
+    def idle_receive_snapshot(self) -> tuple[int, int, int] | None:
+        """Describe a healthy receive group with no outstanding ownership on this rank.
+
+        The transfer worker can replace its agent independently; the snapshot names the agent generation."""
+        if (
+            not self._gen_idle_poll_skip
+            or not self._gen_need_sync
+            or self._gen_idle_probe
+            or not self._ever_had_recv_session
+            or self._fp4_mla_bridge_enabled
+            or self._context_first_ownership
+            or self._recv_sessions
+            or self._recv_reqs
+            or self._gen_deferred_receives
+            or self._pending_rank_info_admissions
+            or self._rank_info_start_failures
+            or self._cancelled_gen_receives
+            or self._closed_gen_admissions
+            or self._fatal_gen_admissions
+            or self._receive_cancellation_intents
+            or self._cancelled_receive_fences
+            or self._send_sessions
+            or self._send_reqs
+            or self._wait_reqs
+            or self._gen_failure_intents
+            or self.has_pending_agent_recovery
+        ):
+            return None
+        worker = self._transfer_worker
+        sender = worker._sender
+        if (
+            worker._receiver._registrations
+            or worker._shutdown_prepared
+            or not self._local_agent_ready()
+        ):
+            return None
+        return id(worker), id(sender), sender._agent_generation
 
     def closed_gen_admission_ids(self) -> frozenset[int]:
         return self._closed_gen_admissions

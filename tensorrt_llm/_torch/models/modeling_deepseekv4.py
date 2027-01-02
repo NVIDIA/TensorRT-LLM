@@ -55,6 +55,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_block_scales import k32_shared_piece, pack_k32_scales
 
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
@@ -77,7 +78,12 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
 from ..modules.engram import Engram, EngramConfig, EngramHashProvider
 from ..modules.gated_mlp import GatedMLP
-from ..modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
+from ..modules.linear import (
+    FP8BlockScalesK32LinearMethod,
+    Linear,
+    TensorParallelMode,
+    WeightsLoadingConfig,
+)
 from ..modules.mhc.hyper_connection import HCHead, HCState, mHC
 from ..modules.multi_stream_utils import (
     do_multi_stream,
@@ -2087,8 +2093,24 @@ def full_tp_shared_expert_weights(shared_experts: GatedMLP, piece: int, pieces: 
     """FP8 weights with per-row UE8M0 scales of piece ``piece`` of ``pieces`` of this rank's
     shared-expert shard: ``(w13 [2P, H], s13 [2P, H/32], w2 [H, P], s2 [H, P/32])``, the piece's
     intermediate zero-padded to P, a multiple of the small-M kernel's 64-wide K step. None
-    without the projections' FP32 block scales or for a piece off the 32-column scale grid."""
+    without compatible scales or for a piece off the 32-column scale grid."""
     gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+    if (
+        isinstance(gate_up, Linear)
+        and isinstance(down, Linear)
+        and isinstance(gate_up.quant_method, FP8BlockScalesK32LinearMethod)
+        and isinstance(down.quant_method, FP8BlockScalesK32LinearMethod)
+    ):
+        if down.weight.shape[1] % (32 * pieces):
+            return None
+        return k32_shared_piece(
+            gate_up.weight,
+            pack_k32_scales(gate_up.weight_scale),
+            down.weight,
+            pack_k32_scales(down.weight_scale),
+            piece,
+            pieces,
+        )
     gate_up_blocks = getattr(gate_up, "weight_scale_block128", None)
     down_blocks = getattr(down, "weight_scale_block128", None)
     inter = down.weight.shape[1]
@@ -2318,8 +2340,7 @@ class DeepseekV4MoE(nn.Module):
             gate_up_quant_config == down_quant_config
             and gate_up_quant_config is not model_config.quant_config
         ):
-            shared_model_config = copy.copy(model_config)
-            shared_model_config.quant_config = gate_up_quant_config
+            shared_model_config = model_config.copy_with(quant_config=gate_up_quant_config)
 
         quantized_block_sizes = [
             quant_config.group_size
@@ -2331,6 +2352,14 @@ class DeepseekV4MoE(nn.Module):
             )
         ]
         block_size = max(quantized_block_sizes, default=1)
+        k32_shared = (
+            down_quant_config is not None
+            and down_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            and down_quant_config.group_size == 32
+        )
+        # The down projection still quantizes activations in groups of 128.
+        if k32_shared:
+            block_size = max(block_size, 128)
         shared_tp_size, self.shared_output_scale = self._compute_shared_expert_tp_size(
             shared_expert_intermediate_size, block_size
         )
@@ -2397,7 +2426,9 @@ class DeepseekV4MoE(nn.Module):
             config=shared_model_config,
             overridden_tp_size=shared_tp_size,
             reduce_output=False,
-            use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,
+            # The CuTe DSL GEMM has no K32 kernel off SM107; there K32 shared experts run DeepGEMM.
+            use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm
+            and not (k32_shared and get_sm_version() != 107),
             swiglu_limit=swiglu_limit,
             **shared_mlp_kwargs,
         )
@@ -2555,6 +2586,53 @@ class DeepseekV4MoE(nn.Module):
             and gate_up_quant_config.group_size == 128
         )
 
+    @torch.no_grad()
+    def cache_derived_state(self) -> None:
+        if self._full_tp_shared_weights is None or self._full_tp_shared_piece is None:
+            return
+        # Graphs retain the addresses of the decode piece across a refit.
+        with torch.inference_mode(False):
+            refreshed = full_tp_shared_expert_weights(
+                self.shared_experts, *self._full_tp_shared_piece
+            )
+        if refreshed is None:
+            raise ValueError("The refit changed the shared expert's decode layout")
+        cached = self._full_tp_shared_weights
+        if all(
+            not old.is_inference()
+            and old.shape == new.shape
+            and old.dtype == new.dtype
+            and old.device == new.device
+            for old, new in zip(cached, refreshed)
+        ):
+            for old, new in zip(cached, refreshed):
+                old.copy_(new)
+        else:
+            self._full_tp_shared_weights = refreshed
+
+    def shared_output(
+        self, hidden_states: torch.Tensor, fp8_1x128: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """The shared expert's output for ``hidden_states`` (``fp8_1x128``: its FP8 1x128 copy, which the FP8
+        projection reads instead), scaled by ``shared_output_scale`` where the expert is a TP shard."""
+        if hidden_states.shape[0] == 0:
+            # Shared experts have no collectives and need no empty GEMMs.
+            return torch.empty_like(hidden_states)
+        weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
+        if weights is not None:
+            return full_tp_shared_expert_forward(
+                hidden_states,
+                weights,
+                self.shared_experts.swiglu_limit,
+                use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
+                use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
+            )
+        # The FP8 projection would quantize these same bytes itself.
+        shared_output = self.shared_experts(fp8_1x128 if fp8_1x128 is not None else hidden_states)
+        if self.shared_output_scale is not None:
+            shared_output *= self.shared_output_scale
+        return shared_output
+
     def _full_tp_shared(self, hidden_states: torch.Tensor):
         """This rank's shared-expert piece for a decode-sized BF16 input (``full_tp_shared_expert_
         weights``), built on its first use outside graph capture; None runs the replicated shard."""
@@ -2595,24 +2673,7 @@ class DeepseekV4MoE(nn.Module):
                 proj.process_weights_after_loading()
             if hasattr(proj, "transform_weights"):
                 proj.transform_weights()
-        with torch.inference_mode(False):
-            refreshed = full_tp_shared_expert_weights(
-                self.shared_experts, *self._full_tp_shared_piece
-            )
-        if refreshed is None:
-            return
-        cached = self._full_tp_shared_weights
-        if all(
-            not old.is_inference()
-            and old.shape == new.shape
-            and old.dtype == new.dtype
-            and old.device == new.device
-            for old, new in zip(cached, refreshed)
-        ):
-            for old, new in zip(cached, refreshed):
-                old.copy_(new)
-        else:
-            self._full_tp_shared_weights = refreshed
+        self.cache_derived_state()
 
     def compute_routed_output(
         self,
@@ -2698,13 +2759,14 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
-        defer_moe_fold: bool | Literal["engram_fp4"] = False,
+        defer_moe_fold: bool | Literal["engram_fp4", "shared_add"] = False,
     ) -> Any:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
         ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
         MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
         (:class:`MoeSharedAdd`) directly into its post-update launch. The Engram consumer
-        can also fold existing E2M1 rows with BF16 maxima."""
+        can also fold existing E2M1 rows with BF16 maxima. ``"shared_add"`` asks for the pair
+        only: the backend keeps its own top-k reduce."""
         if not do_finalize:
             assert not self.use_dp
 
@@ -2731,6 +2793,7 @@ class DeepseekV4MoE(nn.Module):
             backend
             if (
                 fold_eligible
+                and defer_moe_fold != "shared_add"
                 and backend is not None
                 and hasattr(backend, "supports_deferred_bf16_topk_reduce")
                 and (packed_engram or backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens))
@@ -2797,26 +2860,9 @@ class DeepseekV4MoE(nn.Module):
         unreduced_plane: list[Any] = [None]
 
         def _compute_shared_output():
-            if hidden_states.shape[0] == 0:
-                # Shared experts have no collectives and need no empty GEMMs.
-                return torch.empty_like(hidden_states)
-            fp8_1x128 = getattr(hidden_states_fp4, "fp8_1x128", None)
-            weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
-            if weights is not None:
-                return full_tp_shared_expert_forward(
-                    hidden_states,
-                    weights,
-                    self.shared_experts.swiglu_limit,
-                    use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
-                    use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
-                )
-            # The FP8 projection would quantize these same bytes itself.
-            shared_output = self.shared_experts(
-                fp8_1x128 if fp8_1x128 is not None else hidden_states
-            )
-            if self.shared_output_scale is not None:
-                shared_output *= self.shared_output_scale
-            return shared_output
+            # Fp4QuantizedTensor declares fp8_1x128 (None unless its producer wrote the FP8 1x128 copy)
+            fp8_1x128 = None if hidden_states_fp4 is None else hidden_states_fp4.fp8_1x128
+            return self.shared_output(hidden_states, fp8_1x128)
 
         def _compute_routed_output(moe_hooks=None):
             if defer_backend is not None:

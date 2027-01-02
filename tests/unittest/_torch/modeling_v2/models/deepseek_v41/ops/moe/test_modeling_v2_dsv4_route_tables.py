@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The tep8 target's decode-sized routed experts on routing tables (`ops/moe/dsv4_route_tables.py`).
+"""The decode-sized routed experts on routing tables (`ops/moe/dsv4_route_tables.py`) of the tep8 and tep16 targets.
 
 `dsv4_route_nvfp4_quant_tables` must route and quantize bit for bit as the family's `dsv4_route_nvfp4_quant` (the same
 launch, with the tables written on the side). `fp4_moe_runner_tables` must give bit for bit the outputs of the
@@ -11,7 +11,9 @@ difference is a wrong table, not rounding.
 `dsv4_route_tables` (no quantization) must route as `dsv4_route_nvfp4_quant_tables` and its tables must drive the runner
 to the same rows. With dynamic expert parallelism (384 experts, both EP ranks' calls made on one GPU) every pick is on
 exactly one rank, each rank runs at most ceil(used / 2) experts, and every pick's FC2 row is bit for bit the row of the
-runner over every expert; the CuTe DSL FC2 behind the FC1-only run gives the FC2 cubins' rows bit for bit.
+runner over every expert; the CuTe DSL FC2 behind the FC1-only run gives the FC2 cubins' rows bit for bit, and so do
+the SM103 low-latency decode's forms of the dynamic EP4 split (`cute_pair`): the native FC1 and FC2, and the paired
+CuTe FC1 and FC2 on six rows.
 The boundary's NVFP4 copy (`fp4_quantize(h, g, 16, False, False)`, the family boundary's quantizer) has the same rows
 and scales as the routing launch's own quantization.
 """
@@ -22,10 +24,10 @@ from pathlib import Path
 import pytest
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # _v41_util
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _validating
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "moe"))  # _fp4_moe_test_utils
-from _v41_util import DEV, gen_for  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # _v41_util
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))  # _validating
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "moe"))  # _fp4_moe_test_utils
+from _v41_util import DEV, gen_for, skip_off_arch  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (  # noqa: E402
@@ -35,14 +37,15 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_tabl
     dsv4_route_nvfp4_quant_tables,
     dsv4_route_tables,
     dynamic_ep_applies,
+    dynamic_ep_of,
     fp4_moe_runner_tables,
     routing_table_max_ctas,
     table_permutation,
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="sm_103 (GB300)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) or sm_107 (VR200)",
 )
 H, TOPK, SCALE = 5120, 6, 2.5
 TILES = [8, 16, 32]
@@ -84,12 +87,13 @@ def test_route_tables_cells(cell, certifying):  # noqa: F811
 )
 def test_route_only_cells(cell, certifying):  # noqa: F811
     """The route-only launch routes as the quantizing one (same scope), and as the family reference."""
+    skip_off_arch(cell)
     certifying(dsv4_route_tables)
     s = cell.spec
     logits, bias, x, g = _route_inputs(s["n"], s["experts"], gen_for(cell))
-    dyn = s.get("dynamic_rank")
+    dyn, one_cluster_ep4 = s.get("dynamic_rank"), s.get("one_cluster_ep4", False)
     ids, w, tables = dsv4_route_tables(
-        logits, bias, TOPK, SCALE, H, s["first"], s["count"], TILES, dyn
+        logits, bias, TOPK, SCALE, H, s["first"], s["count"], TILES, dyn, one_cluster_ep4
     )
     ids0, w0, _, _, tables0 = dsv4_route_nvfp4_quant_tables(
         logits, bias, x, g, TOPK, SCALE, s["first"], s["count"], TILES, dyn
@@ -165,6 +169,9 @@ def _rows_combined(rows, w, perm):
 
 
 _BIG_EXPERTS, _BIG_INTER = 384, 576  # the target's: 384 experts, MoE TP4 of 2304
+# SwiGLU limit on the dequantized FC1 values, taken over the gate scalar as the loader does: it clamps most up
+# values of these inputs and leaves every FC1 block scale nonzero.
+_SWIGLU_LIMIT = 100.0
 
 
 @pytest.fixture(scope="module")
@@ -184,10 +191,26 @@ _CUTE_CELLS = [c for c in fp4_moe_runner_tables.CELLS if c.spec.get("cute_fc2")]
 
 
 @pytest.mark.parametrize("cell", _CUTE_CELLS, ids=[c.why[:48] for c in _CUTE_CELLS])
-def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
-    """384 experts: the CuTe FC2 behind the FC1-only run, the bounded grid, and the dynamic split."""
+def test_runner_cute_dynamic_cells(cell, big_layer, certifying, monkeypatch):  # noqa: F811
+    """384 experts: the CuTe FC2 behind the FC1-only run, the bounded grid, the dynamic split, and the paired CuTe FC1
+    and FC2 (`fc2_tile_k`: the FC2 tile the pair takes)."""
     from tensorrt_llm._torch.autotuner import autotune
 
+    skip_off_arch(cell)
+    tile_k = cell.spec.get("fc2_tile_k")
+    if tile_k:
+        from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+        from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+        if not decode_moe.sm103_lowm_moe_supported() or not TRTLLM_ENABLE_PDL:
+            pytest.skip("needs the native SM103 expert kernels and PDL")
+        # every FC2 cubin tile K leaves the 576 columns the same zero tail (the same rows)
+        opt_in = decode_moe.cute_fc2_opt_in
+        monkeypatch.setattr(
+            decode_moe,
+            "cute_fc2_opt_in",
+            lambda *a, **k: None if opt_in(*a, **k) is None else tile_k,
+        )
     certifying(fp4_moe_runner_tables)
     full, scalars = big_layer
     n, dyn = cell.spec["n"], cell.spec.get("dynamic_rank")
@@ -196,18 +219,23 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     if dyn is None:  # the static window of EP rank 1
         off, local = 192, 192
         ops = {k: v[off : off + local] for k, v in full.items()}
-    else:
-        off, local, ops = 192 * dyn, 192, full
+    else:  # the static window of the split's rank beside every expert
+        rank, size = dynamic_ep_of(dyn)
+        local = _BIG_EXPERTS // size
+        off, ops = local * rank, full
     held = ops["gemm1_weights"].shape[0]
     ids, w, tables = dsv4_route_tables(logits, bias, TOPK, SCALE, H, off, local, TILES, dyn)
     s1, sg, s2 = scalars(held, float(g), 1.0 / 32.0)
-    args = (xq, xsf.reshape(-1).view(torch.float8_e4m3fn), ops["gemm1_weights"], ops["gemm1_weights_scale"], None,
+    # the pair serves the clamped SwiGLU the target runs
+    clamp = _SWIGLU_LIMIT / sg if cell.spec.get("cute_pair") else None
+    args = (xq, xsf.reshape(-1).view(torch.float8_e4m3fn), ops["gemm1_weights"], ops["gemm1_weights_scale"], clamp,
             ops["gemm2_weights"], ops["gemm2_weights_scale"], s1, sg, s2, _BIG_EXPERTS, TOPK, _BIG_INTER, off, local,
             1, False, 0, w, ids, tables, TILES)  # fmt: skip
     kw = dict(
         cute_fc2=True,
         routing_max_ctas=routing_table_max_ctas(n, TOPK, _BIG_EXPERTS, dyn),
         dynamic_experts=_BIG_EXPERTS if dyn is not None else 0,
+        cute_pair=cell.spec.get("cute_pair", False),
     )
     with autotune():
         fp4_moe_runner_tables(*args, **kw)
@@ -219,7 +247,9 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     pperm, _ = table_permutation(plain, tables, TILES, n, TOPK)
     ok = perm >= 0
     assert torch.equal(ok, pperm >= 0)
-    assert torch.equal(got[0][perm[ok].long()], plain[0][pperm[ok].long()])
+    rows = plain[0][pperm[ok].long()]
+    assert rows.ne(0).float().mean() > 0.5, "the compared rows are mostly zero: nothing was proved"
+    assert torch.equal(got[0][perm[ok].long()], rows)
     # every local pick's row is the row of the runner routing itself (over every expert when dynamic)
     ref = fp4_moe_runner_tables.reference(*args, **kw)
     rperm, _ = table_permutation(ref, tables, TILES, n, TOPK)

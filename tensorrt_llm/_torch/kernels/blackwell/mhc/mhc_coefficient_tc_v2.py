@@ -32,6 +32,7 @@ class MhcCoefficientTcV2Kernel(tc.MhcCoefficientTcKernel):
 
     bk = 128
     stages = 5  # 44 KiB per stage, leaving space for barriers and mixer parameters.
+    exact_stages = 4  # 52 KiB per stage with the exact split's weight rows
 
     # Keep a distinct kernel object so the profiler name does not overwrite V1's name.
     @cute.kernel
@@ -192,7 +193,8 @@ def mhc_coefficients_tc_v2(
     max_ctas: int | None = None,
     deferred_sinkhorn: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute coefficients from BF16 [M, 4, H] and the prepared TF32 weight [48, 4*H].
+    """Compute coefficients from BF16 [M, 4, H] and the prepared TF32 weight [48, 4*H] or the exact
+    split of the FP32 mixer [80, 4*H].
 
     Set ``max_ctas`` to 32 or 64 to override automatic selection.
     Set ``deferred_sinkhorn`` to normalize the combination matrix in a separate launch.
@@ -214,9 +216,10 @@ def mhc_coefficients_tc_v2(
         raise ValueError(f"max_ctas must be one of {CTA_CAPS}")
     hidden = residual.shape[2]
     capturing = torch.cuda.is_current_stream_capturing()
+    exact = weight.shape[0] == tc.N_EXACT
     if capturing and (
         not tc.compiled(
-            hidden, 0 if deferred_sinkhorn else sinkhorn_iters, MhcCoefficientTcV2Kernel
+            hidden, 0 if deferred_sinkhorn else sinkhorn_iters, MhcCoefficientTcV2Kernel, exact
         )
         or (deferred_sinkhorn and ("sinkhorn", sinkhorn_iters) not in mhc_boundary._COMPILED)
     ):

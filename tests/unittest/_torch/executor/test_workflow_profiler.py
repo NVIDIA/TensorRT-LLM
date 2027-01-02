@@ -1152,7 +1152,10 @@ def test_executor_owner_scope_preserves_body_exception(
     error = KeyboardInterrupt("owner body")
     fail = Mock(side_effect=error)
     owner = SimpleNamespace(
-        dist=SimpleNamespace(rank=0), active_requests=[], _ended_sequence_groups=dict
+        dist=SimpleNamespace(rank=0),
+        active_requests=[],
+        _ended_sequence_groups=dict,
+        _join_cadence_armed=False,
     )
     if dependency == "sampler":
         owner.sampler = SimpleNamespace(update_requests=fail)

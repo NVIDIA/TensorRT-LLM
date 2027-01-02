@@ -303,9 +303,12 @@ def _require_h8_native() -> Callable[..., torch.Tensor | None]:
 def test_dspark_h8_rule2_cuda_graph(
     batch: int, block: int, page_size: int, pdl: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
+
     native = _require_h8_native()
     monkeypatch.delenv(_H8_SWITCH, raising=False)
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1" if pdl else "0")
+    # the import-time PDL switch the launch reads
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", pdl)
     inputs = _make_inputs(
         heads=8,
         block=block,
@@ -329,7 +332,7 @@ def test_dspark_h8_rule2_cuda_graph(
         return attention_op.fused_dsv4_dspark_attention(**(inputs | {"q": q}), pdl=True)
 
     def checked_native(*args: torch.Tensor | float | bool) -> torch.Tensor:
-        assert args[-1] is pdl
+        assert args[-2] is pdl and args[-1] is False
         out = checked(*args)
         assert out is not None
         return out
@@ -469,6 +472,40 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
     torch.testing.assert_close(inputs["kv_pages"], original_cache, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("heads,block,page_size", [(64, 5, 64), (128, 6, 128), (64, 8, 256)])
+def test_fused_dsv4_dspark_attention_pdl_is_bitwise(heads, block, page_size, monkeypatch):
+    """The programmatic-dependent launch (every arch the kernel compiles for, SM107 included) gives the bits of the
+    plain launch, eagerly and on a CUDA-graph replay: only its setup runs before the dependency wait."""
+    inputs = _make_inputs(
+        11,
+        heads=heads,
+        block=block,
+        page_size=page_size,
+        positions=[0, 17, 63, 64, 129, 257, 390, 99, 149, 213, 300],
+        valid_lengths=[0, 3, 1, 32, 2, 127, 3, 3, 1, 64, 128],
+        capacities=[512] * 11,
+    )
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
+
+    # the import-time PDL switch the launch reads (on by default)
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
+    assert attention_op._attention_pdl(True, attention_op._get_dspark_arch_str())
+    plain = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=False)
+    pdl = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+    assert torch.equal(plain.view(torch.int16), pdl.view(torch.int16))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph, keep = torch.cuda.CUDAGraph(), {}
+    with torch.cuda.graph(graph, stream=stream):
+        keep["out"] = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(plain.view(torch.int16), keep["out"].view(torch.int16))
+
+
 @pytest.mark.parametrize(
     "heads,page_size,batch_repeats,page_write",
     [
@@ -522,7 +559,9 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(
 
     forward()
     arch = attention_op._get_dspark_arch_str()
-    assert set(cache) == {(6, heads, page_size, arch, page_write and get_sm_version() != 107)}
+    assert set(cache) == {
+        (6, heads, page_size, arch, attention_op._attention_pdl(page_write, arch))
+    }
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured, draft = forward()
@@ -567,6 +606,64 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(
             torch.testing.assert_close(inputs["kv_pages"], expected_cache, rtol=0, atol=0)
         torch.testing.assert_close(draft, expected_draft, rtol=2e-2, atol=2e-2)
         assert torch.count_nonzero(draft[:, 6:]) == 0
+
+
+def _ring_inputs(seed, heads, block, starts, valid_lengths):
+    """The production window layout: one 128-row ring page per request, both table columns
+    aliasing it, ``end`` shifted by the window (``_dspark_ring_attention_metadata``)."""
+    inputs = _make_inputs(seed, heads=heads, block=block, page_size=128, positions=starts)
+    batch = len(starts)
+    starts = torch.tensor(starts, device="cuda", dtype=torch.int64)
+    inputs["kv_pages"] = torch.randn(batch, 128, 512, device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(batch, device="cuda", dtype=torch.int32)
+    inputs["block_tables"] = torch.stack((rows, rows), dim=1)
+    inputs["positions"] = starts % 128 + 129
+    inputs["valid_lengths"] = torch.tensor(valid_lengths, device="cuda", dtype=torch.int64)
+    inputs["capacities"] = torch.full_like(starts, 256)
+    return inputs
+
+
+@pytest.mark.skipif(get_sm_version() != 107, reason="The split-KV kernel serves SM107")
+@pytest.mark.parametrize("batch,block", [(1, 5), (3, 5), (4, 6)])
+def test_split_kv_attention_matches_unsplit_kernel(monkeypatch, batch, block):
+    """The split-KV kernel (8 heads, a small batch) on the production ring layout against the unsplit kernel and the
+    FP32 oracle, eagerly and in replayed graphs whose every input changes, with PDL."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark import split_kv_attention
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    heads = 8
+    starts, lengths = [300, 1, 70, 129][:batch], [128, 1, 64, 127][:batch]
+    inputs = _ring_inputs(5, heads, block, starts, lengths)
+    assert split_kv_attention.dspark_split_kv_applies(batch, block, heads, inputs["q"].device)
+    split_applies = attention_op.dspark_split_kv_applies
+
+    def every():
+        split = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+        monkeypatch.setattr(attention_op, "dspark_split_kv_applies", lambda *args: False)
+        plain = attention_op.fused_dsv4_dspark_attention(**inputs, pdl=True)
+        monkeypatch.setattr(attention_op, "dspark_split_kv_applies", split_applies)
+        return split, plain
+
+    def check(split, plain):
+        expected = _reference(**inputs)
+        torch.testing.assert_close(split, expected, rtol=5e-2, atol=3e-2)
+        torch.testing.assert_close(plain, expected, rtol=5e-2, atol=3e-2)
+        torch.testing.assert_close(split, plain, rtol=5e-2, atol=3e-2)
+
+    check(*every())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = every()
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 1024, device="cuda")
+    for step in range(4):
+        inputs["positions"].copy_((inputs["positions"] + 37 * (step + 1)) % 128 + 129)
+        inputs["valid_lengths"].copy_(inputs["valid_lengths"].flip(0))
+        for name in ("q", "draft_block", "kv_pages", "attn_sink"):
+            inputs[name].normal_()
+        phases = freqs[inputs["positions"][:, None] % 900 + torch.arange(block, device="cuda")]
+        inputs["inverse_rope_freqs"].copy_(torch.view_as_real(phases))
+        graph.replay()
+        check(*captured)
 
 
 @pytest.mark.parametrize("num_heads", [64, 128])
@@ -1512,8 +1609,9 @@ def _tp_weights(tp):
     return full, qkv, shards
 
 
+@pytest.mark.parametrize("batch", [3, 1], ids=["batch3", "batch1"])
 @pytest.mark.parametrize("paged", [False, True], ids=["ring", "paged"])
-def test_tp_attention_shards_sum_to_replicated(paged):
+def test_tp_attention_shards_sum_to_replicated(paged, batch):
     """The TP head shards of ``dspark_attention_forward_tp`` sum to the replicated BF16 path on
     the exact dequantization of the same FP8 weights, up to BF16 rounding, and every shard
     writes the replicated path's main-KV frame."""
@@ -1524,7 +1622,7 @@ def test_tp_attention_shards_sum_to_replicated(paged):
         dspark_attention_forward_tp,
     )
 
-    block, batch = 5, 3
+    block = 5
     full, qkv, shards = _tp_weights(8)
     gen = torch.Generator(device="cuda").manual_seed(batch)
     x = torch.randn(batch, block, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
@@ -1614,6 +1712,75 @@ def test_tp_attention_shards_sum_to_replicated(paged):
     actual = torch.stack([p.float() for p in partials]).sum(0).bfloat16()
     diff = actual.float() - expected.float()
     assert diff.norm() / expected.float().norm() < 1e-2
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="the fused O-B boundary launch: SM100 family",
+)
+def test_tp_attention_defers_wo_b_to_the_boundary():
+    """With the split boundary's workspace (``ob_allreduce``), a TP shard of at most 16 rows hands its ``wo_b`` to that
+    boundary (an ``ObUnprojected``), and the low-M GEMM of the deferred latent is the shard's partial bit for bit."""
+    import types
+
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        DSparkTPAttentionStep,
+        _prepare_dspark_attention_rope,
+        dspark_attention_forward_tp,
+    )
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import ObUnprojected
+
+    block, batch = 5, 3
+    full, qkv, shards = _tp_weights(8)
+    gen = torch.Generator(device="cuda").manual_seed(batch + 11)
+    x = torch.randn(batch, block, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    main_x = torch.randn(batch, 1, _TP_HIDDEN, generator=gen, device="cuda").bfloat16()
+    window = (
+        torch.randn(batch + 1, _TP_WINDOW, _TP_HEAD_DIM, generator=gen, device="cuda") / 2
+    ).bfloat16()
+    slots = torch.arange(batch, device="cuda")
+    start_pos = 3000 + 7 * torch.arange(batch, device="cuda")
+    valid_len = torch.tensor([100, 128, 3][:batch], device="cuda")
+    freqs = dspark.precompute_dspark_freqs_cis(_ROPE_DIM, 4000, device="cuda")
+    rope = _prepare_dspark_attention_rope(start_pos, block, freqs)
+    rows = batch * block
+    inverse = torch.view_as_real(rope[1])
+    step = DSparkTPAttentionStep(
+        main_rope_freqs=torch.view_as_real(rope[0]).reshape(-1, _ROPE_DIM // 2, 2),
+        block_freqs=rope[1],
+        positions=torch.arange(rows, device="cuda", dtype=torch.int32),
+        rope_table=inverse.view(rows, _ROPE_DIM // 2, 2).transpose(1, 2).contiguous(),
+        inverse_rope_freqs=inverse,
+        block_rope_freqs=inverse.view(rows, _ROPE_DIM // 2, 2),
+    )
+
+    def run(attn, wo_a_scale, **kw):
+        return dspark_attention_forward_tp(
+            x,
+            main_x,
+            start_pos,
+            window.clone(),
+            slots,
+            valid_len,
+            step,
+            attn=attn,
+            qkv=qkv,
+            wo_a_scale=wo_a_scale,
+            wkv=full["wkv"],
+            q_norm_w=full["q_norm_w"],
+            kv_norm_w=full["kv_norm_w"],
+            eps=_TP_EPS,
+            softmax_scale=_TP_HEAD_DIM**-0.5,
+            **kw,
+        )
+
+    for attn, wo_a_scale in shards[:2]:
+        plain = run(attn, wo_a_scale)
+        deferred = run(attn, wo_a_scale, ob_allreduce=types.SimpleNamespace(nranks=8))
+        assert isinstance(deferred, ObUnprojected) and deferred.o_lat.shape[0] == rows
+        projected = mxfp8_lowm_linear(deferred.o_lat, deferred.weight, deferred.scale_lin)
+        assert torch.equal(projected.view(torch.int16), plain.reshape(rows, -1).view(torch.int16))
 
 
 @pytest.mark.parametrize(

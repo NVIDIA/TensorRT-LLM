@@ -6120,12 +6120,27 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str, world_size
             (1, 1),
         )
     )
+    n256_lead10 = megamoe_op._unpack_tactic(
+        (
+            [256, 256, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 10),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            2,
+            1,
+            (1, 1),
+        )
+    )
     rows = {
         ("deepseek_v4_1_flash", 16): {
             192: n128_lead14,
             256: n128_lead14,
             384: n256_lead14,
             512: n128_lead14,
+            1024: n256_lead10,
         },
         ("kimi_k3_1", 16): {256: n128_lead27, 384: n256_lead14, 512: n256_lead14},
         ("kimi_k3_1", 32): {b: n256_lead14 for b in (192, 256, 384, 512)},
@@ -6168,7 +6183,8 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str, world_size
         assert default(8, bucket) == bucket_entry(bucket), bucket
     # Buckets without a row keep their bucket entry.
     for capacity in (128, 768, 1024):
-        assert default(world_size, capacity) == bucket_entry(capacity), capacity
+        if megamoe_op._sm107_tactic_bucket(capacity) not in rows:
+            assert default(world_size, capacity) == bucket_entry(capacity), capacity
 
 
 @pytest.mark.cpu_only
@@ -6570,6 +6586,7 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
     assert not megamoe_op._MEGAMOE_LAUNCHED_TACTICS  # a refused launch records no tactic
     # A launch that fails after that check (here: its local workspace) records none either.
     runner.adaptive_route_experts, runner.tactic_autotune = False, False
+    runner.weight_scale_codes = False
     monkeypatch.setattr(runner, "_tactic_cache_key", lambda tactic: ((),))
 
     def no_local_workspace(*args, **kwargs):

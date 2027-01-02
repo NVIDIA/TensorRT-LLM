@@ -12,16 +12,16 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.cpasync.copy import (
+    TMA_CACHE_POLICY_FIELD_NAME,
+    TMA_DESC_PTR_FIELD_NAME,
+    TMA_MBAR_PTR_FIELD_NAME,
+    TMA_MCAST_MASK_FIELD_NAME,
     CopyBulkTensorTileG2SMulticastNonExecTrait,
     CopyBulkTensorTileG2SMulticastTrait,
     CopyBulkTensorTileG2SNonExecTrait,
     CopyBulkTensorTileG2STrait,
-    TMA_DESC_PTR_FIELD_NAME,
-    TMA_MBAR_PTR_FIELD_NAME,
-    TMA_MCAST_MASK_FIELD_NAME,
 )
-from cutlass.cutlass_dsl import Boolean, Int16, Int32
-
+from cutlass.cutlass_dsl import Boolean, Int16, Int32, Int64
 
 TmaAtomOrPair = Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom]]
 
@@ -61,10 +61,19 @@ def select_tma_atom_for_cluster(atom_or_pair: TmaAtomOrPair, is_fallback_cluster
 
 @cute.jit
 def bind_executable_tma_load_fields(
-    atom: cute.CopyAtom, *, tma_bar_ptr: cute.Pointer, tma_desc_ptr: Optional[cute.Pointer], mcast_mask: Optional[Int32]
+    atom: cute.CopyAtom,
+    *,
+    tma_bar_ptr: cute.Pointer,
+    tma_desc_ptr: Optional[cute.Pointer],
+    mcast_mask: Optional[Int32],
+    cache_policy: Optional[Int64] = None,
 ) -> cute.CopyAtom:
-    """Bind per-issue fields to an already executable TMA load atom."""
+    """Bind per-issue fields to an already executable TMA load atom (``cache_policy``: the load's 64-bit L2 cache
+    policy, e.g. ``ptx_helpers.TmaCacheHintEvictFirst``; None keeps the atom's)."""
     executable_value = atom._trait.value
+    if cutlass.const_expr(cache_policy is not None):
+        policy_attr = ir.Attribute.parse(f"#cute_nvgpu.atom_copy_field_tmaload<{TMA_CACHE_POLICY_FIELD_NAME}>")
+        executable_value = _cute_nvgpu_ir.atom_set_value(executable_value, policy_attr, Int64(cache_policy).ir_value())
     if cutlass.const_expr(mcast_mask is not None):
         mcast_attr = ir.Attribute.parse(f"#cute_nvgpu.atom_copy_field_tmaload<{TMA_MCAST_MASK_FIELD_NAME}>")
         executable_value = _cute_nvgpu_ir.atom_set_value(executable_value, mcast_attr, Int16(mcast_mask).ir_value())

@@ -12,10 +12,11 @@ the expert GEMMs launch while it routes) and `fp4_moe_runner_tables` (the runner
 plus the CuTe DSL FC2 when unfinalized, the GEMM grids bounded by the tables, and dynamic expert parallelism).
 
 Dynamic expert parallelism (stock MR !11040, `ConfigurableMoE._dynamic_expert_parallelism_applies`): every rank holds
-its MoE-TP shard of all experts and the route launch splits each call's used experts over the two EP ranks home-first
-(each keeps up to ceil(used / 2) of its own half's used experts, lowest first, and hands the rest to the other), so the
-busier rank streams ceil(used / 2) experts instead of up to all of them; both ranks derive the same split from the same
-logits.
+its MoE-TP shard of all experts and the route launch splits each call's used experts over the N EP ranks home-first
+(`dsv4_route_quant.home_first_split`: each keeps up to ceil(used / N) of its own home's used experts, lowest first, and
+the rest fill the other ranks' spare capacity in rank order), so the busiest rank streams ceil(used / N) experts instead
+of up to all of them; every rank derives the same split from the same logits. N is the MoE EP size: 2 (MoE TP4 x EP2
+over 8 GPUs) or 4 (MoE TP4 x EP4 over 16 GPUs).
 
 Both launches write the tables into a buffer whose rows are 16-byte aligned (`_tables`): the next boundary reads an
 unfinalized run's permutation (a table row) as a 16-byte aligned tensor."""
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp
 )
 
 ROUTING_TABLES_MAX_TOKENS = 8  # the engine's `dsv4_route_quant.ROUTING_TABLES_MAX_TOKENS`
+DYNAMIC_EP_SIZES = (2, 4)  # the engine's `dsv4_route_quant.DYNAMIC_EP_SIZES`
 ROUTING_TABLE_TILES = (8, 16, 32)  # the engine's `dsv4_route_quant.ROUTING_TABLE_TILES`
 DYNAMIC_EP_MAX_ROWS = (
     ROUTING_TABLES_MAX_TOKENS  # the engine's `TrtllmTrtllmGenNvfp4Impl.dynamic_ep_max_rows`
@@ -44,32 +46,51 @@ DYNAMIC_EP_MIN_MOE_TP = 4
 
 
 def dynamic_ep_applies(
-    max_batch_size, tokens_per_step: int, attention_dp: bool, ep: int, moe_tp: int
+    max_batch_size,
+    tokens_per_step: int,
+    attention_dp: bool,
+    ep: int,
+    moe_tp: int,
+    sizes: Tuple[int, ...] = (2,),
 ) -> bool:
-    """Whether the target splits each call's experts over its two EP ranks (stock's rule, shapes and config only): a
+    """Whether the target splits each call's experts over its EP ranks (stock's rule, shapes and config only): a
     batch-1 worker (batch invariance: a request's sums depend only on its own routing) whose decode steps fit the
-    route launch's tables, attention TP, MoE EP 2 with MoE TP >= 4 (memory). A setup-free predicate."""
+    route launch's tables, attention TP, an MoE EP size in `sizes` (at most `DYNAMIC_EP_SIZES`) with MoE TP >= 4
+    (memory: every rank holds its MoE-TP shard of every expert). A setup-free predicate."""
     return (
         max_batch_size == 1
         and 0 < tokens_per_step <= DYNAMIC_EP_MAX_ROWS
         and not attention_dp
-        and ep == 2
+        and ep in sizes
+        and ep in DYNAMIC_EP_SIZES
         and moe_tp >= DYNAMIC_EP_MIN_MOE_TP
     )
 
 
-def routing_table_max_ctas(
-    num_tokens: int, top_k: int, num_experts: int, dynamic_rank: Optional[int]
-) -> int:
-    """The most CTAs a rank's tables of the two-rank dynamic split assign (the expert GEMMs launch that many: the
-    engine's `routing_table_max_ctas`); 0 without the split (the kernels' worst case). A setup-free helper."""
+def dynamic_ep_of(dynamic_rank) -> Optional[Tuple[int, int]]:
+    """The route launch's `(rank, N)` of a `dynamic_rank` argument: None (the static window), an EP rank of the
+    two-rank split (an int), or `(rank, N)` with N in `DYNAMIC_EP_SIZES`. A setup-free helper."""
+    if dynamic_rank is None:
+        return None
+    if isinstance(dynamic_rank, (tuple, list)):
+        rank, size = (int(v) for v in dynamic_rank)
+    else:
+        rank, size = int(dynamic_rank), 2
+    if size not in DYNAMIC_EP_SIZES or not 0 <= rank < size:
+        raise ValueError(
+            f"dynamic expert parallelism rank {rank} of {size}: N in {DYNAMIC_EP_SIZES}, 0 <= rank < N"
+        )
+    return rank, size
+
+
+def routing_table_max_ctas(num_tokens: int, top_k: int, num_experts: int, dynamic_rank) -> int:
+    """The most CTAs a rank's tables of the N-rank dynamic split assign (the engine's `routing_table_max_ctas`, which
+    the expert GEMMs launch); 0 without the split (the kernels' worst case)."""
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
         routing_table_max_ctas as max_ctas,
     )
 
-    return max_ctas(
-        num_tokens, top_k, num_experts, None if dynamic_rank is None else (dynamic_rank, 2)
-    )
+    return max_ctas(num_tokens, top_k, num_experts, dynamic_ep_of(dynamic_rank))
 
 
 _TABLE_ROW_ALIGN = 4  # int32 entries: every table row starts 16 bytes aligned
@@ -106,16 +127,18 @@ def _route_launch(
     tiles,
     hidden=None,
     dynamic_rank=None,
+    one_cluster_ep4=False,
 ):
     """The engine's routing launch with tables (`dsv4_route_nvfp4_quant` with `x`, else `dsv4_route`: each first tries
     the one-cluster `dsv4_route_one`, then the CuTe DSL route kernel), bit for bit the same arguments to the same
     kernels,
-    on the 16-byte aligned tables buffer of `_tables`. `dynamic_rank`: the two-rank dynamic split over every expert."""
+    on the 16-byte aligned tables buffer of `_tables`. `dynamic_rank`: the dynamic split over every expert
+    (`dynamic_ep_of`); `one_cluster_ep4`: route-only rows of the four-rank split may take the one-cluster kernel."""
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_one as route_one
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
 
     n, experts = logits.shape
-    dynamic_ep = None if dynamic_rank is None else (dynamic_rank, 2)
+    dynamic_ep = dynamic_ep_of(dynamic_rank)
     local = None if dynamic_ep is not None else (local_first, local_count)
     local_start, num_local = rq._local_range(local, experts)
     rq._check_dynamic_ep(dynamic_ep, local, True)
@@ -142,6 +165,7 @@ def _route_launch(
             num_local,
             pdl=rq.TRTLLM_ENABLE_PDL,
             dynamic_ep=dynamic_ep,
+            one_cluster_ep4=one_cluster_ep4,
         ):
             return ids, weights, tables
         if n > 0:
@@ -193,17 +217,20 @@ def routing_tables_fit(num_tokens: int, local_experts: int, total_experts: int) 
 # DeepseekV41ForCausalLM's `MoEDecodeOptions.cute_fc2_rows` (`_MOE_CUTE_FC2_ROWS`), which the engine's op takes as
 # `cute_fc2_rows` (it decides per call; the bring-up's op took a flag).
 _CUTE_FC2_ROWS = 16
+# The rows up to which an un-finalized `cute_pair` call runs the runner's native SM103 FC1 and FC2 (its
+# `sm103_lowm_moe_rows`, bit for bit the cubins they replace): one request's decode rows.
+_SM103_LOWM_ROWS = 8
 
 
 class Dsv4RouteNvfp4QuantTables(OpWrapper):
     """`dsv4_route_nvfp4_quant` (bit for bit: ids `[n, k]` int32 global expert ids, bf16 weights, NVFP4 rows and
     row-major scales) plus `tables [len(tiles), 5, width]` int32: the runner's routing tables for tiles `tiles` over
     the experts `[local_first, local_first + local_count)`, numbered from 0 (-1: another rank's expert); with
-    `dynamic_rank` (0 or 1) over this EP rank's home-first share of all the experts in use instead (every rank holds
-    every expert; `local_first` / `local_count` are then ignored). Up to 8 rows of 384 experts at top-6 this is the
-    engine's one-cluster route kernel (`dsv4_route_one`, quantizing in blocks 1-7), a plain launch."""
+    `dynamic_rank` (an EP rank of two, or `(rank, N)`) over this EP rank's home-first share of all the experts in use
+    instead (`local_first` / `local_count` then ignored). Up to 8 rows of 384 experts at top-6 this is the engine's
+    one-cluster route kernel (`dsv4_route_one`, quantizing in blocks 1-7), a plain launch."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: six rows, this EP rank's 192 of 384 experts, top-6",
@@ -217,6 +244,10 @@ class Dsv4RouteNvfp4QuantTables(OpWrapper):
         Cell(
             why="tep8 decode, dynamic EP rank 1",
             spec=dict(n=6, experts=384, first=0, count=384, dynamic_rank=1),
+        ),
+        Cell(
+            why="TP16 decode (MoE TP4 x EP4): six rows, dynamic EP rank 2 of 4",
+            spec=dict(n=6, experts=384, first=0, count=384, dynamic_rank=(2, 4)),
         ),
     )
     note = "The tables' format is the runner's; the runner entry's test proves them by running the experts on them."
@@ -232,7 +263,7 @@ class Dsv4RouteNvfp4QuantTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return _route_launch(
             logits,
@@ -258,7 +289,7 @@ class Dsv4RouteNvfp4QuantTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
     ) -> tuple:
         """The family entry's routing and quantization; the tables have no plain-torch form (None)."""
         return (
@@ -279,7 +310,7 @@ class Dsv4RouteNvfp4QuantTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
     ) -> None:
         dsv4_route_nvfp4_quant.is_valid(
             logits, selection_bias, x, global_scale, top_k, routed_scaling_factor
@@ -297,7 +328,7 @@ def _check_scope(
     )
     assert 0 <= local_first and local_first + local_count <= experts
     assert tiles and set(tiles) <= set(ROUTING_TABLE_TILES)
-    assert dynamic_rank in (None, 0, 1), "the dynamic split is a two-rank rule"
+    dynamic_ep_of(dynamic_rank)  # raises outside the split's (rank, N)
 
 
 class Dsv4RouteTables(OpWrapper):
@@ -306,9 +337,12 @@ class Dsv4RouteTables(OpWrapper):
     `TrtllmTrtllmGenNvfp4Impl.try_fused_route` -> `dsv4_route`). The routing and the tables are bit for bit that
     entry's; up to 8 rows of 384 experts at top-6 it is the one-cluster kernel launched as a programmatic dependent
     of the router GEMM, whose CTAs release their dependents right after their own wait: the TRTLLM-Gen FC1, which
-    reads nothing before its dependency wait, launches while the routing runs."""
+    reads nothing before its dependency wait, launches while the routing runs. Six rows of the four-rank dynamic split
+    take that kernel only with `one_cluster_ep4` (fixed at load) on SM103, where two warps build the tables while it
+    normalizes the weights: the ids and weights are the CuTe DSL route kernel's bit for bit, and a pick may take any
+    row of its expert's block. Otherwise the CuTe DSL route kernel serves that split."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: six rows, static EP window of rank 1",
@@ -330,6 +364,46 @@ class Dsv4RouteTables(OpWrapper):
             why="eight rows: the launch's table limit, dynamic EP rank 0",
             spec=dict(n=8, experts=384, first=0, count=384, dynamic_rank=0),
         ),
+        Cell(
+            why="TP16 decode (MoE TP4 x EP4): six rows, dynamic EP rank 0 of 4",
+            spec=dict(n=6, experts=384, first=0, count=384, dynamic_rank=(0, 4)),
+        ),
+        Cell(
+            why="TP16 decode (MoE TP4 x EP4): six rows, dynamic EP rank 3 of 4",
+            spec=dict(n=6, experts=384, first=0, count=384, dynamic_rank=(3, 4)),
+        ),
+        Cell(
+            why="one row, dynamic EP rank 1 of 4",
+            spec=dict(n=1, experts=384, first=0, count=384, dynamic_rank=(1, 4)),
+        ),
+        Cell(
+            why="eight rows: the launch's table limit, dynamic EP rank 2 of 4",
+            spec=dict(n=8, experts=384, first=0, count=384, dynamic_rank=(2, 4)),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode: six rows, dynamic EP rank 0 of 4 on the one-cluster kernel",
+            spec=dict(
+                n=6,
+                experts=384,
+                first=0,
+                count=384,
+                dynamic_rank=(0, 4),
+                one_cluster_ep4=True,
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode: six rows, dynamic EP rank 3 of 4 on the one-cluster kernel",
+            spec=dict(
+                n=6,
+                experts=384,
+                first=0,
+                count=384,
+                dynamic_rank=(3, 4),
+                one_cluster_ep4=True,
+                arch=Arch.SM_103,
+            ),
+        ),
     )
     note = "The runner entry's test proves the tables (static and dynamic) by running the experts on them."
 
@@ -343,7 +417,8 @@ class Dsv4RouteTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return _route_launch(
             logits,
@@ -357,6 +432,7 @@ class Dsv4RouteTables(OpWrapper):
             tiles,
             hidden_size,
             dynamic_rank=dynamic_rank,
+            one_cluster_ep4=one_cluster_ep4,
         )
 
     def reference(
@@ -369,7 +445,8 @@ class Dsv4RouteTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> tuple:
         """The family entry's routing (ids, weights); the tables have no plain-torch form (None)."""
         x = torch.zeros(logits.shape[0], hidden_size, dtype=torch.bfloat16, device=logits.device)
@@ -389,7 +466,8 @@ class Dsv4RouteTables(OpWrapper):
         local_first: int,
         local_count: int,
         tiles: Sequence[int],
-        dynamic_rank: Optional[int] = None,
+        dynamic_rank=None,
+        one_cluster_ep4: bool = False,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.is_contiguous() and logits.dim() == 2
         assert selection_bias.dtype == torch.float32 and selection_bias.shape == (logits.shape[1],)
@@ -414,9 +492,12 @@ class Fp4MoeRunnerTables(OpWrapper):
     dimension (`run_moe_bounded*`: the most the tables assign, `routing_table_max_ctas`) instead of the worst case;
     `dynamic_experts` > 0 (dynamic expert parallelism): the per-expert operands hold all that many experts and the
     tables assign this call's share of them, while the tuner and runs without the tables see the static window
-    `[local_expert_offset, local_expert_offset + local_num_experts)` of them."""
+    `[local_expert_offset, local_expert_offset + local_num_experts)` of them. `cute_pair` (fixed at load: the SM103
+    low-latency decode's dynamic EP4 split) runs an unfinalized call of up to `_SM103_LOWM_ROWS` rows on the runner's
+    native SM103 FC1 and FC2 (the same bits), and a six-row one on the paired CuTe DSL FC1 and FC2 instead (the engine's
+    `sm103_decode_pair`: `moe_lowm_fc1`, `moe_lowm_fc2_k128`), bit for bit the same rows."""
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: six rows over this rank's 128-expert window of 256, unfinalized",
@@ -436,10 +517,50 @@ class Fp4MoeRunnerTables(OpWrapper):
             why="one row, CuTe FC2 on a static window of 384 experts",
             spec=dict(n=1, finalize=False, cute_fc2=True),
         ),
+        Cell(
+            why="TP16 decode: six rows, bounded grid, dynamic EP rank 2 of 4 of 384 experts",
+            spec=dict(n=6, finalize=False, cute_fc2=True, dynamic_rank=(2, 4)),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode, dynamic EP rank 2 of 4, four rows: the native SM103 FC1 and FC2",
+            spec=dict(
+                n=4,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                dynamic_rank=(2, 4),
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode, dynamic EP rank 0 of 4, six rows: the pair behind the 512-K FC2 cubin",
+            spec=dict(
+                n=6,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                fc2_tile_k=512,
+                dynamic_rank=(0, 4),
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode, dynamic EP rank 3 of 4, six rows: the paired CuTe FC1 and FC2 on 9 tiles",
+            spec=dict(
+                n=6,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                fc2_tile_k=256,
+                dynamic_rank=(3, 4),
+                arch=Arch.SM_103,
+            ),
+        ),
     )
     note = """
-    Same kernels and tactic as the runner's own routing: the test gates the outputs bit for bit against it (a dynamic
-    run's rows against the runner over every expert, each (token, k) row wherever it is computed).
+    Same tactic as the runner's own routing, on kernels that reproduce its cubins bit for bit: the test gates the
+    outputs bit for bit against it (a dynamic run's rows against the runner over every expert, each (token, k) row
+    wherever it is computed).
     """
 
     def __call__(
@@ -472,6 +593,7 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> List[torch.Tensor]:
         return torch.ops.trtllm.fp4_block_scale_moe_runner(
             None, None, hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale, None, None, None,
@@ -482,7 +604,13 @@ class Fp4MoeRunnerTables(OpWrapper):
             topk_weights=topk_weights,
             topk_ids=topk_ids, routing_tables=routing_tables, routing_tiles=list(routing_tiles),
             cute_fc2_rows=_CUTE_FC2_ROWS if cute_fc2 else 0, dynamic_experts=dynamic_experts,
-            routing_max_ctas=routing_max_ctas,
+            sm103_lowm_moe_rows=(
+                _SM103_LOWM_ROWS
+                if cute_pair and cute_fc2 and not do_finalize
+                and dynamic_experts == 4 * local_num_experts
+                else 0
+            ),
+            routing_max_ctas=routing_max_ctas, sm103_decode_pair=cute_pair,
         )  # fmt: skip
 
     def reference(
@@ -515,9 +643,11 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> List[torch.Tensor]:
         """The catalog runner on the same operands, routing itself (the computation the tables must reproduce): over the
-        static window, or with `dynamic_experts` over every expert (each pick's FC2 row, wherever the split puts it)."""
+        static window, or with `dynamic_experts` over every expert (each pick's FC2 row, wherever the split puts it).
+        `cute_fc2`, `routing_max_ctas` and `cute_pair` change no row."""
         if dynamic_experts:
             local_expert_offset, local_num_experts = 0, dynamic_experts
         return fp4_block_scale_moe_runner(
@@ -560,6 +690,7 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> None:
         n = hidden_states.shape[0]
         assert topk_ids.shape == topk_weights.shape == (n, top_k) and topk_ids.dtype == torch.int32

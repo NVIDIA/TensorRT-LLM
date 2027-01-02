@@ -32,6 +32,11 @@ namespace kernels
 //! same convention.
 constexpr uint64_t kPerRowSubsequenceBase = 1ULL << 63;
 
+//! The one-request speculative shape that the SM103 sampler and acceptance kernels specialize: five draft tokens over
+//! the DeepSeek-V3/V4 vocabulary.
+constexpr int32_t kOneRequestDraftTokens = 5;
+constexpr int32_t kOneRequestVocabSize = 129280;
+
 //! \brief Inputs and outputs of the fused sampler.
 //!
 //! One fused invocation applies temperature, min-p, top-k and top-p together and decides

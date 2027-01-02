@@ -29,9 +29,15 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare, stage_steady_inputs
+from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
+    DECODE_HEADER_INT32,
+    DecodeStageHeader,
+    SteadyMtpPrepare,
+    stage_steady_inputs,
+)
 from tensorrt_llm._torch.speculative.interface import (
     FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
     SpecMetadata,
@@ -87,6 +93,18 @@ def _reference(buf, b, t, slots, positions, dev, kv_lens):
         buf["kv_lens_cuda"][:b].copy_(pin(kv_lens))
 
 
+def _slab(values, host: bool, packed: bool, dtype=torch.int32):
+    """The slab the launch takes and its ``packed`` argument: with ``packed`` a pinned tensor of the header
+    words, then ``values`` (the slab is the view after the header)."""
+    if not packed:
+        slab = torch.tensor(values, dtype=dtype).pin_memory()
+        return (slab if host else slab.cuda()), None
+    headed = torch.zeros(DECODE_HEADER_INT32 + len(values), dtype=dtype).pin_memory()
+    headed[DECODE_HEADER_INT32:] = torch.tensor(values, dtype=dtype)
+    words = headed[:DECODE_HEADER_INT32].view(torch.int64).numpy()
+    return headed[DECODE_HEADER_INT32:], (DecodeStageHeader(), words, headed)
+
+
 def _device_tensors(gen):
     rnd = lambda *shape: torch.randint(0, 1 << 20, shape, generator=gen, dtype=torch.int32)  # noqa: E731
     flat = rnd(SLOTS + SLOTS * MAX_DRAFT).cuda()
@@ -104,8 +122,11 @@ def _device_tensors(gen):
 @pytest.mark.parametrize("block", [None, 64])
 @pytest.mark.parametrize("b,t", [(1, 7), (3, 8), (4, 9)])
 @pytest.mark.parametrize("mrope", [True, False])
-@pytest.mark.parametrize("loads_first", [False, True])
-def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_first):
+@pytest.mark.parametrize("launch", ["legacy", "loads_first", "packed"])
+def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, launch):
+    if launch == "packed" and not host_slab:
+        pytest.skip("the packed launch reads a pinned slab")
+    loads_first = launch != "legacy"
     gen = torch.Generator().manual_seed(100 * b + t)
     n = b * t
     for _ in range(3):
@@ -116,13 +137,13 @@ def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_f
         kv_lens = [p + t for p in positions[::t]] if mrope else None
         expected, actual = _buffers(), _buffers()
         _reference(expected, b, t, slots, positions, dev, kv_lens)
-        slab = torch.tensor(slots + positions + (kv_lens or []), dtype=torch.int32).pin_memory()
+        slab, packed = _slab(slots + positions + (kv_lens or []), host_slab, launch == "packed")
         static_ids = torch.full((MAX_TOKENS,), -1, dtype=torch.int32, device="cuda")
         static_pos = torch.full(
             (3, 1, MAX_TOKENS) if mrope else (1, MAX_TOKENS), -1, dtype=torch.int32, device="cuda"
         )
         stage_steady_inputs(
-            slab if host_slab else slab.cuda(),
+            slab,
             b,
             t,
             dev,
@@ -130,11 +151,13 @@ def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_f
             static_position_ids=static_pos,
             block=block,
             loads_first=loads_first,
+            packed=packed,
             **{k: v for k, v in actual.items() if k not in ("mrope_positions", "kv_lens_cuda")},
             mrope_positions=actual["mrope_positions"] if mrope else None,
             kv_lens_cuda=actual["kv_lens_cuda"] if kv_lens else None,
         )
         torch.cuda.synchronize()
+        assert packed is None or packed[0].ok
         for name in expected:
             if name != "mrope_positions" or mrope:
                 assert torch.equal(actual[name], expected[name]), (b, t, name)
@@ -147,6 +170,36 @@ def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_f
         assert torch.equal(static_pos[..., :n], pos_ref)
 
 
+def test_packed_launch_falls_back_on_a_mistyped_pointer():
+    """A pointer argument of another element type than its header word is never packed: the launch takes the
+    argument kernel, which reads it at its own type (and the writer keeps doing so)."""
+    gen = torch.Generator().manual_seed(3)
+    dev = _device_tensors(gen)
+    b, t = 2, 3
+    slots = [1, 4]
+    positions = [10, 11, 12, 20, 21, 22]
+    slab, packed = _slab(slots + positions, True, True)
+    expected, actual = _buffers(), _buffers()
+    _reference(expected, b, t, slots, positions, dev, None)
+    dev.new_tokens_lens = dev.new_tokens_lens.long()
+    expected_offsets = dev.new_tokens_lens[[1, 1, 1, 4, 4, 4]].int()
+    stage_steady_inputs(
+        slab,
+        b,
+        t,
+        dev,
+        loads_first=True,
+        packed=packed,
+        **{k: v for k, v in actual.items() if k not in ("mrope_positions", "kv_lens_cuda")},
+        mrope_positions=None,
+    )
+    torch.cuda.synchronize()
+    assert not packed[0].ok
+    assert torch.equal(actual["input_ids"][: b * t], expected["input_ids"][: b * t])
+    assert torch.equal(actual["prev_pos_offsets"][: b * t], expected_offsets)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["args", "packed"])
 @pytest.mark.parametrize(
     "mode,b,t,host_slab",
     [
@@ -157,12 +210,14 @@ def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_f
     ]
     + [("mixed", 2, 4, True)],
 )
-def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
+def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode, packed):
     """With an RNG slab the kernel writes SpecMetadata's Philox buffers exactly as
     _populate_request_rng_state uploads them: request_* per request, and row j of request r as
     (seed_r, offset_r + j * _RNG_SLOT_SPAN)."""
     from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN
 
+    if packed and (mode == "legacy" or not host_slab):
+        pytest.skip("the packed launch is the loads-first kernel's, from a pinned slab")
     gen = torch.Generator().manual_seed(7 * b + t)
     dev = _device_tensors(gen)
     slots = torch.randperm(SLOTS, generator=gen)[:b].tolist()
@@ -182,10 +237,10 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
     from_host = mode == "admit"
     num_new = 1 if mode == "mixed" else None
     host_tokens = list(range((b if from_host else num_new or 0) * t))
-    slab = torch.tensor(slots + positions + host_tokens, dtype=torch.int32).pin_memory()
+    slab, packed_arg = _slab(slots + positions + host_tokens, host_slab, packed)
     rows = _with_output_rows(dev, slots).rows if mode == "output_rows" else None
     stage_steady_inputs(
-        slab if host_slab else slab.cuda(),
+        slab,
         b,
         t,
         dev,
@@ -203,8 +258,11 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
         rng_slab=rng_slab if host_slab else rng_slab.cuda(),
         rng_buffers=rng_buffers,
         rng_span=_RNG_SLOT_SPAN,
+        packed=packed_arg,
     )
     torch.cuda.synchronize()
+    if packed_arg is not None:
+        assert packed_arg[0].ok
     request_seeds, request_offsets, row_seeds, row_offsets = (x.cpu() for x in rng_buffers)
     n = num_rows * t
     assert request_seeds[:num_rows].tolist() == seeds
@@ -551,8 +609,9 @@ def _same(a, b):
 
 def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
     """What a step hands the model: its inputs, the step buffers, every tensor and plain field of the
-    attention metadata and its KV-cache params, and the speculative metadata fields both passes set
-    (host_position_ids is read by DFlash only, which has no steady prepare)."""
+    attention metadata and its KV-cache params, and the speculative metadata fields both passes set,
+    the stored draft proposals included (host_position_ids is read by DFlash only, which has no steady
+    prepare)."""
     n = b * t
     buffers = preparer._buffers
     state = {
@@ -580,6 +639,7 @@ def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
         "draft_tokens",
         "real_draft_rows",
         "draft_prob_lens",
+        "draft_probs",
         "gather_ids",
     ):
         state[f"spec.{name}"] = getattr(spec_metadata, name)
@@ -662,6 +722,7 @@ def _sample_stores(sampler, stored, requests):
         ("dynamic", 1),
         ("dynamic", 8),
         ("pageable", 3),
+        ("received", 3),
     ],
 )
 def test_prepare_inputs_steady_steps_match_forced_full_passes(
@@ -669,7 +730,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
 ) -> None:
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
-    at new requests' first steps."""
+    at new requests' first steps, also where their received drafts need one-hot draft-probability
+    rows (``received``, with the model's ``steady_onehot_admission``)."""
     tokens_per_block = 16
     t = draft_len + 1
     pinned = mode != "pageable" and steady_spec_prepare.prefer_pinned()
@@ -677,9 +739,11 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         pytest.skip("Mixed staging requires pinned slabs")
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
-    rejection = mode == "tp" or attention_dp or mode == "dynamic"
-    # Exercise both one-hot writes and forced acceptance on mixed batches.
-    force_accept = opted_in and draft_len > 1
+    received = mode == "received"
+    rejection = mode == "tp" or attention_dp or mode == "dynamic" or received
+    # Exercise both one-hot writes and forced acceptance on mixed batches. Received drafts verify
+    # against the one-hot rows that the join writes, which forced acceptance skips.
+    force_accept = opted_in and draft_len > 1 and not received
     first_mask = [False, True, False] if force_accept else None
     monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
 
@@ -699,6 +763,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         return np.asarray([values], dtype=np.int64)
 
     model = DummyModel(config.dtype)
+    # Some opted-in modes also launch with the arguments in the slab (steady_stage_slab_args).
+    slab_args = (mode, draft_len) in (("tp", 3), ("dynamic", 8))
+    if slab_args:
+        model.runtime_hooks = RuntimeHooks(steady_stage_slab_args=True)
+    if received:
+        model.runtime_hooks = RuntimeHooks(steady_onehot_admission=True)
     manager = KVCacheManagerV2(
         KvCacheConfig(max_tokens=2048, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -768,6 +838,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
             with patch.object(steady_spec_prepare, "prefer_pinned", return_value=pinned):
                 preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
             assert preparer._steady_mtp is not None
+            assert preparer._steady_mtp.packed_args is (slab_args and pinned)
             metadata = DecoderMetadata(
                 config=config,
                 mapping=Mapping(),
@@ -789,10 +860,12 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
                 use_rejection_sampling=rejection,
-                vocab_size=16 if mode == "dynamic" else 0,
+                vocab_size=16 if mode == "dynamic" or received else 0,
             )
             if spec_metadata.vocab_size:
                 spec_metadata.prepare_rejection_sampling_buffers()
+                # Both arms start from the same proposals; the joins' one-hot rows replace them.
+                spec_metadata.draft_probs.fill_(0.5)
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
         steady_fields, full_fields = (vars(arms[arm][1]) for arm in ("steady", "full"))
@@ -813,6 +886,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 exchanges if attention_dp else None,
                 pinned=pinned,
             )
+            # The packed launch never fell back to the argument launch.
+            assert arms["steady"][0]._steady_mtp.stage_header.ok
             if mode == "dynamic":
                 return
             exchanges.clear()
@@ -880,6 +955,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
+                        # A generation server receives the drafts without their distribution.
+                        request.py_needs_onehot_draft_probs = received
                 if first_mask and (step == 0 or joining):
                     # Both arms share requests. Restore the first step's mask for each arm.
                     for request, real in zip(requests, first_mask, strict=True):
@@ -947,6 +1024,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                     copied.append(copy.called)
                     admitted.append(steady.call_args.kwargs["admit"])
                     by_row.append(stage.call_args.kwargs["rows"] is not None)
+                assert not any(request.py_needs_onehot_draft_probs for request in requests)
                 states[arm] = _step_state(
                     preparer, inputs, attn_metadata, spec_metadata, len(rows), t
                 )
@@ -973,6 +1051,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
             )
             assert not mismatches, (step, mismatches)
         assert arms["steady"][0]._steady_mtp.record.attn_steady
+        assert arms["steady"][0]._steady_mtp.stage_header.ok
         if attention_dp:
             # Each step of each arm exchanged its counts once, steady or not.
             assert len(exchanges) == 2 * (len(schedule) + 1), exchanges

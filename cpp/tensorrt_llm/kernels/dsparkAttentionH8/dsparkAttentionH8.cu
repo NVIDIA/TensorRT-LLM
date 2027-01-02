@@ -271,6 +271,10 @@ __global__ __cluster_dims__(kClusterSize, 1, 1) __launch_bounds__(kThreads, 2) v
     if (p.usePdl)
     {
         pdlWait();
+        if (p.releaseEarly)
+        {
+            pdlLaunch();
+        }
     }
     if (thread < kHeads)
     {
@@ -608,7 +612,7 @@ __global__ __cluster_dims__(kClusterSize, 1, 1) __launch_bounds__(kThreads, 2) v
     }
     clusterWait();
 
-    if (p.usePdl)
+    if (p.usePdl && !p.releaseEarly)
     {
         pdlLaunch();
     }

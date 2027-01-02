@@ -18,6 +18,7 @@ from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 if TYPE_CHECKING:
     from .impl_contract import MoESortTables
+    from .moe_warmup_placement import RouteCounters
 
 # Global cache for perfect router logits shared across MoE modules
 _PERFECT_ROUTER_LOGITS_CACHE = {}
@@ -802,7 +803,10 @@ class DeepSeekV4MoeRoutingMethod(BaseMoeRoutingMethod):
         return self._apply_native(logits.to(torch.float32), input_ids)
 
     def _apply_draft(
-            self, logits: torch.Tensor, input_ids: Optional[torch.Tensor]
+        self,
+        logits: torch.Tensor,
+        input_ids: Optional[torch.Tensor],
+        counters: Optional["RouteCounters"] = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One launch for the draft bank; same math as ``_apply_pytorch``."""
         from ...attention.kernels.blackwell.dspark.draft_routing import \
@@ -813,11 +817,24 @@ class DeepSeekV4MoeRoutingMethod(BaseMoeRoutingMethod):
             return dspark_draft_routing(logits.contiguous(), None,
                                         input_ids.contiguous(),
                                         self.callable_tid2eid().contiguous(),
-                                        self._top_k, self.routed_scaling_factor)
+                                        self._top_k, self.routed_scaling_factor,
+                                        counters)
         bias = self.callable_e_score_correction_bias().to(
             torch.float32).contiguous()
         return dspark_draft_routing(logits.contiguous(), bias, None, None,
-                                    self._top_k, self.routed_scaling_factor)
+                                    self._top_k, self.routed_scaling_factor,
+                                    counters)
+
+    def apply_counted(
+        self, logits: torch.Tensor, counters: "RouteCounters"
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """``apply`` of a bias-selected draft bank, its launch also counting the picks into the warmup
+        placement's ``counters`` as ``count_routing`` does; None where ``apply`` runs another kernel."""
+        if (self.is_hashed or self._top_k != 3 or logits.shape[-1] != 128
+                or not logits.is_cuda or not IS_CUTLASS_DSL_AVAILABLE
+                or not is_sm_100f()):
+            return None
+        return self._apply_draft(logits, None, counters)
 
     def _apply_native(
         self,

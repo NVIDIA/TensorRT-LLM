@@ -1665,7 +1665,9 @@ def test_release_census_closes_and_coverage_is_empty(
     # The layout check is the expensive audit; prove it actually ran, on more
     # pairs than the dense tail alone.
     assert census.checked_pairs > 40000, census.checked_pairs
-    assert census.requantized > 0 and census.forwarded >= 2 * census.requantized
+    # SM103 keeps wo_a and the shared experts as stored (native K32); other devices requantize.
+    assert (census.requantized == 0) == release_model.native_k32
+    assert census.forwarded >= 2 * census.requantized
 
     unexpected, unfed = v41._v41_load_coverage(release_model, loader._forwarded.all_keys)
     assert unexpected == [] and unfed == []
@@ -4528,6 +4530,110 @@ def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected
     )
     for actual, exp in zip(moe_cache._full_tp_shared_weights, expected_shared):
         assert torch.equal(actual, exp)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_stored_shared_expert_matches_dequantized_checkpoint():
+    """A native K32 shared expert matches the dequantized checkpoint (rows a 128x128 requantization would
+    flush included), and its decode pieces and MegaMoE-fused copy dequantize to the stored weights."""
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("K32 FP8 Linears run on SM103 and SM107")
+    import torch.nn.functional as F
+
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import full_tp_shared_expert_weights
+    from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+    from tensorrt_llm._torch.modules.linear import FP8BlockScalesK32LinearMethod
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    hidden, inter, limit = 512, 512, 10.0
+    torch.manual_seed(1017)
+    stored = {}
+    for name, shape in (("w1", (inter, hidden)), ("w3", (inter, hidden)), ("w2", (hidden, inter))):
+        codes = torch.randint(118, 128, (shape[0] // 32, shape[1] // 32), dtype=torch.uint8)
+        stored[name] = (torch.randn(shape).to(torch.float8_e4m3fn), codes)
+    stored["w2"][1][0] = 100
+    forwarded = v41._remap_deepseek_v41_checkpoint_keys(
+        {
+            f"layers.0.ffn.shared_experts.{name}.{suffix}": tensor
+            for name, (weight, codes) in stored.items()
+            for suffix, tensor in (("weight", weight), ("scale", codes.view(torch.float8_e8m0fnu)))
+        },
+        num_hidden_layers=1,
+        native_k32=True,
+    )
+    k32 = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=32)
+    mlp = GatedMLP(
+        hidden_size=hidden,
+        intermediate_size=inter,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=ModelConfig(quant_config=k32),
+        reduce_output=False,
+        swiglu_limit=limit,
+    ).cuda()
+    assert isinstance(mlp.gate_up_proj.quant_method, FP8BlockScalesK32LinearMethod)
+    assert isinstance(mlp.down_proj.quant_method, FP8BlockScalesK32LinearMethod)
+
+    def part(name: str) -> dict:
+        prefix = f"model.layers.0.mlp.shared_experts.{name}"
+        return {k: forwarded[f"{prefix}.{k}"].cuda() for k in ("weight", "weight_scale_inv")}
+
+    mlp.gate_up_proj.load_weights([part("gate_proj"), part("up_proj")])
+    mlp.down_proj.load_weights([part("down_proj")])
+    for projection in (mlp.gate_up_proj, mlp.down_proj):
+        projection.post_load_weights()
+
+    def dequantized(name: str) -> torch.Tensor:
+        weight, codes = stored[name]
+        scale = torch.exp2(codes.float() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+        return (weight.float() * scale).cuda()
+
+    gate, up, down = dequantized("w1"), dequantized("w3"), dequantized("w2")
+    x = torch.randn(64, hidden, dtype=torch.bfloat16, device="cuda")
+    h = F.silu((x.float() @ gate.T).clamp(max=limit)) * (x.float() @ up.T).clamp(-limit, limit)
+    expected = h @ down.T
+    prequantized = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
+    # 1x128 FP8 activations: each 32-column band of the output against the FP32 reference.
+    for out in (mlp(x), mlp(prequantized)):
+        for band in range(hidden // 32):
+            got = out.float()[:, band * 32 : band * 32 + 32]
+            want = expected[:, band * 32 : band * 32 + 32]
+            assert (got - want).norm() <= 8e-2 * want.norm(), band
+
+    def blocks_to_rows(codes: torch.Tensor) -> torch.Tensor:
+        return torch.exp2(codes.float() - 127).repeat_interleave(32, 1)
+
+    w13, s13, w2, s2 = full_tp_shared_expert_weights(mlp, 1, 2)
+    piece = slice(inter // 2, inter)
+    torch.testing.assert_close(
+        w13.float() * blocks_to_rows(s13),
+        torch.cat((gate[piece], up[piece])),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(w2.float() * blocks_to_rows(s2), down[:, piece], rtol=0, atol=0)
+
+    fused = build_shared_expert_weights(mlp, hidden)
+    assert fused is not None
+
+    def unblocked(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+        atoms = sf.view(rows // 128, cols // 4, 32, 4, 4).permute(0, 3, 2, 1, 4)
+        return atoms.reshape(rows, cols)
+
+    def deinterleaved(tensor: torch.Tensor) -> torch.Tensor:
+        pairs = tensor.view(inter // 16, 2, 16, -1)
+        return torch.cat((pairs[:, 0].reshape(inter, -1), pairs[:, 1].reshape(inter, -1)))
+
+    fc1 = fused["fc1_weight"].float() * blocks_to_rows(
+        unblocked(fused["fc1_weight_sf"], 2 * inter, hidden // 32)
+    )
+    torch.testing.assert_close(deinterleaved(fc1), torch.cat((gate, up)), rtol=0, atol=0)
+    fc2 = fused["fc2_weight"].float() * blocks_to_rows(
+        unblocked(fused["fc2_weight_sf"], hidden, inter // 32)
+    )
+    torch.testing.assert_close(fc2, down, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

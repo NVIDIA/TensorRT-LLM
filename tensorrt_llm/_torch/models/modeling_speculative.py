@@ -16,6 +16,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (MoeLoadBalancerConfigType,
                                           auto_moe_backend_for_load_balancer)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -2066,7 +2067,10 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                  model: TModel,
                  model_config: ModelConfig[TConfig],
                  hidden_size: int | None = None,
-                 vocab_size: int | None = None) -> None:
+                 vocab_size: int | None = None,
+                 *,
+                 shell_mapping: Mapping | None = None) -> None:
+        """Run the head and embedded draft on a TP replica when supplied."""
         # Composite configs (e.g. vision-language wrappers) may not expose
         # hidden_size/vocab_size at the top level; callers can pass the
         # text-config values explicitly.
@@ -2074,10 +2078,35 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             hidden_size = model_config.pretrained_config.hidden_size
         if vocab_size is None:
             vocab_size = model_config.pretrained_config.vocab_size
+        # Keep the full decoder configuration for the executor and loaders.
+        target_config = model_config
+        head_options = {}
+        if shell_mapping is not None:
+            root = model_config.mapping
+            if (root.world_size != shell_mapping.world_size
+                    or root.rank != shell_mapping.rank
+                    or root.gpus_per_node != shell_mapping.gpus_per_node
+                    or root.enable_attention_dp or root.dwdp_enabled
+                    or root.tp_size != root.world_size
+                    or shell_mapping.tp_size >= root.tp_size
+                    or shell_mapping.has_pp() or shell_mapping.has_cp()
+                    or shell_mapping.enable_attention_dp):
+                raise ValueError(
+                    "The head and draft require a TP replica of the target")
+            spec = model_config.spec_config
+            if spec is not None and (not spec.spec_dec_mode.is_dspark()
+                                     or not spec.draft_is_embedded_in_target or
+                                     should_use_separate_draft_kv_cache(spec)):
+                raise NotImplementedError(
+                    "TP replicas require an embedded DSpark draft without a separate KV cache"
+                )
+            head_options["head_mapping"] = shell_mapping
+            model_config = model_config.copy_with(mapping=shell_mapping)
         super().__init__(model,
-                         config=model_config,
+                         config=target_config,
                          hidden_size=hidden_size,
-                         vocab_size=vocab_size)
+                         vocab_size=vocab_size,
+                         **head_options)
         self.draft_model = None
         self.draft_config = None
         self.spec_worker = None

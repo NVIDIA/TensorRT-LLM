@@ -112,12 +112,12 @@ void checkMxfp8Output(
 //! FP8 CSA2 sparse context attention over the shared KV bank; see kernels/csa2SparseContext/csa2SparseContext.h.
 //! q is E4M3 [M, 64, 512], or BF16 [M, 64, 512] with q_scale (FP32 [1]) to quantize it with. Writes output
 //! (BF16 [M, 64, 512]) on the current stream; allocates nothing and needs no workspace. With output_scale, output is
-//! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the BF16 output:
-//! E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4, M rounded up to 4].
-//! With uint8 scales, SM103 writes eight MXFP8 groups of 32-channel blocks for E4M3 queries with at most 128 keys.
+//! instead the o_a projection's input made of the output, rotated back at positions (int32 or int64 [M]) with
+//! rope_cos_sin (FP32, 32 cos then 32 sin per position): for an FP32 output_scale [groups, heads_per_group * 4, M
+//! rounded up to 4] (unit token stride), E4M3 [groups, M, heads_per_group * 512] as fused_inv_rope_fp8_quant_vllm_port
+//! (GPT-J pairs) makes it; for a uint8 one, eight MXFP8 groups E4M3 [8, M, 4096] and CUTLASS-swizzled UE8M0
+//! output_scale [8 * (M rounded up to 128) * 128]. csa2SparseContext.h says which kernels round O to BF16 first.
 //! full_swa_window hints at one continuation with a full first window. The kernel verifies overlap before reuse.
-//! Both quantized outputs use inverse RoPE
-//! at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
@@ -133,7 +133,6 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
     {
         if (mxfp8Out)
         {
-            TORCH_CHECK(!qBf16, "csa2_sparse_context: MXFP8 output requires an E4M3 query");
             checkMxfp8Output(output, *outputScale, q.device(), q.size(0), "csa2_sparse_context");
         }
         else
@@ -269,6 +268,13 @@ bool csa2SparseContextSupported()
     return csa2::isSupported();
 }
 
+//! Sets csa2_sparse_context's shared-memory attributes on the current device ahead of its first launch; whether its
+//! four-slot KV ring (SM107) is available.
+bool csa2SparseContextPrepare()
+{
+    return csa2::prepare();
+}
+
 //! SM103 exact-softmax CSA2 generation FMHA over the staged E4M3 bank (BF16 or grouped MXFP8 output).
 void csa2SparseGenFmha(at::Tensor const& bank, at::Tensor const& q, at::Tensor const& indices, at::Tensor const& lens,
     at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale, std::optional<at::Tensor> const& attnSinks,
@@ -390,6 +396,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "Tensor bmm1_scale, Tensor bmm2_scale, Tensor? attn_sinks, Tensor(a!) output, Tensor(b!)? output_scale=None, "
         "Tensor? positions=None, Tensor? rope_cos_sin=None, bool full_swa_window=False) -> ()");
     m.def("csa2_sparse_context_supported() -> bool", &tensorrt_llm::torch_ext::csa2SparseContextSupported);
+    m.def("csa2_sparse_context_prepare() -> bool", &tensorrt_llm::torch_ext::csa2SparseContextPrepare);
     m.def(
         "csa2_sparse_gen_fmha(Tensor bank, Tensor q, Tensor indices, Tensor lens, "
         "Tensor bmm1_scale, Tensor bmm2_scale, Tensor? attn_sinks, Tensor(a!) output, Tensor(b!)? output_scale=None, "

@@ -4,7 +4,8 @@
 
 * `csa2_owner_slots` (the engine's `refresh_owner_slots`) against the engine's PyTorch form, bit for bit;
 * `csa2_compressor_project` against a group-by-group fp32 reference (latents / index keys in bf16 ulps, state pools
-  exactly), on the one-launch path (<= 64 rows) and the reduction + RMSNorm + GEMM path;
+  exactly), on the one-launch path (<= 64 rows, ratio 2 up to the caller's `fuse_max_rows`) and the reduction +
+  RMSNorm + GEMM path;
 * a context chunk through the targets' path against the engine's `CSA2Compressor.project`, bit for bit.
 """
 
@@ -24,8 +25,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_comp
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (12, 0)),
-    reason="the engine's compressor kernels are certified on sm_103 and sm_120",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7), (12, 0)),
+    reason="the engine's compressor kernels are certified on sm_103, sm_107 and sm_120",
 )
 D, NI = 512, 128
 I32 = dict(dtype=torch.int32, device=DEV)
@@ -157,11 +159,12 @@ def test_compressor_project_cells(cell, certifying):  # noqa: F811
         s, gen
     )
     rstate = tuple(t.clone() if t is not None else None for t in state)
+    fm = dict(fuse_max_rows=s["fuse_max_rows"]) if "fuse_max_rows" in s else {}
     lat, k = csa2_compressor_project(
-        src, *state, ends, starts, cu_seq, cu_comp, mo, norm_w, 1e-6, wk, ratio
+        src, *state, ends, starts, cu_seq, cu_comp, mo, norm_w, 1e-6, wk, ratio, **fm
     )
     rlat, rk = csa2_compressor_project.reference(
-        src, *rstate, ends, starts, cu_seq, cu_comp, mo, norm_w, 1e-6, wk, ratio
+        src, *rstate, ends, starts, cu_seq, cu_comp, mo, norm_w, 1e-6, wk, ratio, **fm
     )
     _bf16_close(lat[:groups], rlat[:groups])
     _bf16_close(k[:groups], rk[:groups], ulps=8)

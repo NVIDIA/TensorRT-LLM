@@ -554,3 +554,75 @@ class TestGatedMLPSiTU:
         )
         x = torch.randn(64, hidden_size, dtype=torch.bfloat16, device=device) * 0.5
         torch.testing.assert_close(gated(x), reference(x), rtol=1.6e-2, atol=1e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="K32 shared experts require SM107",
+)
+@pytest.mark.parametrize("disable_deep_gemm", [False, True], ids=["deep_gemm", "cute_dsl"])
+@torch.inference_mode()
+def test_sm107_k32_shared_expert_refit(disable_deep_gemm):
+    """Run the four-row draft warmup and replay the captured graph after a refit."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    if disable_deep_gemm and not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+        pytest.skip("CuTe DSL is unavailable")
+    hidden, intermediate = 512, 768
+    config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=32),
+        skip_create_weights_in_init=True,
+    )
+    mlp = GatedMLP(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        bias=False,
+        dtype=torch.bfloat16,
+        config=config,
+        is_shared_expert=True,
+        swiglu_limit=10.0,
+        disable_deep_gemm=disable_deep_gemm,
+    )
+    for projection in (mlp.gate_up_proj, mlp.down_proj):
+        projection.create_weights()
+    mlp.cuda()
+    rng = torch.Generator(device="cuda").manual_seed(41)
+    x = torch.randint(-2, 3, (4, hidden), device="cuda", generator=rng).bfloat16()
+
+    def checkpoint(n, k):
+        weight = torch.randint(-3, 4, (n, k), device="cuda", generator=rng).to(torch.float8_e4m3fn)
+        codes = torch.randint(
+            118, 123, (n // 32, k // 32), device="cuda", generator=rng, dtype=torch.uint8
+        )
+        scales = torch.exp2(codes.double() - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
+        return {"weight": weight, "weight_scale_inv": codes}, weight.double() * scales
+
+    def load_and_reference():
+        gate, gate_ref = checkpoint(intermediate, hidden)
+        up, up_ref = checkpoint(intermediate, hidden)
+        down, down_ref = checkpoint(hidden, intermediate)
+        mlp.gate_up_proj.load_weights([gate, up])
+        mlp.down_proj.load_weights([down])
+        for projection in (mlp.gate_up_proj, mlp.down_proj):
+            projection.post_load_weights()
+
+        # The integer inputs are exact in FP8. Decode the activation scales independently of GEMM.
+        h = F.linear(x.double(), torch.cat((gate_ref, up_ref))).bfloat16()
+        q, packed = torch.ops.trtllm.silu_and_mul_fp8_quantize_1x128_packed_ue8m0(h, 10.0, False)
+        codes = packed.contiguous().view(torch.uint8)[:, : intermediate // 128]
+        values = q.double() * torch.exp2(codes.double() - 127).repeat_interleave(128, 1)
+        return F.linear(values, down_ref).bfloat16()
+
+    reference = load_and_reference()
+    torch.testing.assert_close(mlp(x), reference, rtol=0.01, atol=1e-4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mlp(x)
+    for projection in (mlp.gate_up_proj, mlp.down_proj):
+        projection.pre_reload_weights()
+    updated = load_and_reference()
+    graph.replay()
+    assert not torch.equal(reference, updated)
+    torch.testing.assert_close(captured, updated, rtol=0.01, atol=1e-4)

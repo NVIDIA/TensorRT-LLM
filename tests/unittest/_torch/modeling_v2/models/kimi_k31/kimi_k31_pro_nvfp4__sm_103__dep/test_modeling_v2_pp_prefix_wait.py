@@ -24,7 +24,7 @@ def test_pp_prefix_wait_search_preserves_owner_choice_and_depth():
     calls = []
     manager = SimpleNamespace(
         tokens_per_block=64,
-        probe_context_reuse=lambda req: 0,
+        probe_context_reuse=lambda req, max_depth=None: 0,
         context_reuse_claim_limit=lambda req: None,
         request_prefix_snapshot=lambda owner, depth: calls.append((owner, depth)) or True,
     )
@@ -48,10 +48,13 @@ def test_pp_prefix_wait_search_preserves_owner_choice_and_depth():
 
 @pytest.mark.cpu_only
 def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncached(monkeypatch):
-    probe_state = {"depth": 0, "calls": []}
+    # "capped": what a walk capped at the shared depth reuses, when it stops short of the full walk.
+    probe_state = {"depth": 0, "capped": None, "calls": []}
 
-    def probe_reuse(req):
-        probe_state["calls"].append(req.py_request_id)
+    def probe_reuse(req, max_depth=None):
+        probe_state["calls"].append((req.py_request_id, max_depth))
+        if max_depth is not None and probe_state["capped"] is not None:
+            return probe_state["capped"]
         return probe_state["depth"]
 
     kv_owner = SimpleNamespace(
@@ -85,6 +88,8 @@ def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncache
     tokens = np.arange(24576, dtype=np.int32)
     ref_req = SimpleNamespace(
         py_request_id=99,
+        is_dummy_request=False,
+        py_conversation_params=None,
         lora_task_id=None,
         cache_salt=None,
         get_tokens_view=lambda beam: tokens,
@@ -104,6 +109,7 @@ def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncache
             py_request_id=rid,
             is_first_context_chunk=True,
             is_dummy_request=False,
+            py_conversation_params=None,
             multimodal_hashes=None,
             py_prompt_embeds=None,
             lora_task_id=None,
@@ -130,7 +136,16 @@ def test_pp_prefix_wait_planner_holds_owner_until_commit_and_skips_short_uncache
     probe_state["depth"] = 16384
     waits = planner.plan([sibling])
     assert 2 in waits and waits[2] is None
-    assert probe_state["calls"] == [2]
+    # The walk capped at the shared depth (47 full 512-token units), then the full walk that confirms the wait.
+    shared = 47 * planner._unit_tokens
+    assert probe_state["calls"] == [(2, shared), (2, None)]
+
+    # The owner's snapshot check takes the full walk's reuse: past 19712 tokens no planned point is a full gain
+    # deeper, although one is past the capped walk's 8192.
+    probe_state.update(depth=19712, capped=8192, calls=[])
+    assert 2 not in planner.plan([sibling])
+    assert probe_state["calls"] == [(2, shared), (2, None)]
+    probe_state["capped"] = None
 
     # When owner has NO uncommitted planned snapshot <= shared offering >= min_gain, do NOT wait.
     short_sib = make_req(4, rem=12288, prompt_len=12288)

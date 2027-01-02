@@ -1708,6 +1708,8 @@ class Sm100BlockwiseGemmKernel:
                     #
                     # Async arrive accumulator buffer empty
                     #
+                    # The subtile TMEM loads must complete before the MMA may overwrite this stage.
+                    cute.arch.fence_view_async_tmem_load()
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()

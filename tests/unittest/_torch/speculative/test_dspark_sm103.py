@@ -17,6 +17,7 @@ from _torch.speculative.test_dspark_cute_dsl_attention import (
 from tensorrt_llm._torch.attention.kernels.blackwell.dspark import generation_prepare as prepare
 from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 from tensorrt_llm._torch.models import modeling_dspark as dspark
 from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
 from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
@@ -116,7 +117,7 @@ def test_k64_dispatch_and_rounding(edge):
 
 
 def test_k64_compile_failure_falls_back_once_per_mode(monkeypatch):
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", {})
     ordinary = {False: Mock(), True: Mock()}
@@ -154,7 +155,7 @@ def test_k64_compile_failure_falls_back_once_per_mode(monkeypatch):
 
 @pytest.mark.parametrize("pdl", [False, True])
 def test_k64_paged_attention(pdl, monkeypatch):
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     inputs = _make_inputs(
         block=1,
@@ -319,6 +320,7 @@ def _local_draft_model(batch, hidden):
     model.block_size = 1
     model.embed_tokens = SimpleNamespace(tp_size=2)
     model._attn_params = {"window_size": 1}
+    model._projection_gemm = None
     ids = torch.arange(batch, device="cuda")
     residual = _bf16(batch, 1, 4, hidden)
     layer = _bf16(batch, 1, hidden)
@@ -565,3 +567,69 @@ def test_worker_warmup_then_capture(monkeypatch, with_prepare, force):
         else:
             expected = torch.full_like(counts, 2)
         assert torch.equal(counts, torch.where(spec.real_draft_rows, expected, 1))
+
+
+def test_draft_early_release_matches_plain():
+    """The five-row draft chain with the attention's early PDL release and the early O-A weight conversion gives the
+    plain chain's bits, eagerly and over graph replays with fresh queries (an early read would see the last ones)."""
+    from tensorrt_llm._torch.modules import low_m_gemm
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+
+    if not low_m_gemm.get_env_enable_pdl():
+        pytest.skip("Requires PDL")
+    b, t, h, d, page, n, k = 1, 5, 8, 512, 64, 1024, 4096
+    assert attention._get_dspark_h8_op(torch.device("cuda"), h, b) is not None
+    g = torch.Generator(device="cuda").manual_seed(1017)
+    pages = 512 // page
+    storage = torch.randn(b * pages + 3, page, d, device="cuda", generator=g).to(torch.bfloat16)
+    perm = torch.randperm(b * pages + 3, device="cuda", generator=g)[: b * pages]
+    tables = perm.to(torch.int32).view(b, pages).contiguous()
+    positions = torch.tensor([390], device="cuda", dtype=torch.int64)
+    lengths = torch.tensor([128], device="cuda", dtype=torch.int64)
+    capacities = torch.tensor([512], device="cuda", dtype=torch.int64)
+    theta = torch.rand(b, t, 32, device="cuda", generator=g) * 6.283185
+    freqs = torch.stack((theta.cos(), theta.sin()), -1).contiguous()
+    sink = torch.randn(h, device="cuda", generator=g)
+    draft = torch.randn(b, 8, d, device="cuda", generator=g).to(torch.bfloat16)
+    w = (torch.randn(n, k, device="cuda", generator=g) * 0.5).to(torch.float8_e4m3fn)
+    s = torch.randint(118, 124, (n, k // 32), device="cuda", dtype=torch.uint8, generator=g)
+    tiles = low_m_gemm.lowm_tiles(n, b * t, n)
+
+    def chain(q, early):
+        o = attention.fused_dsv4_dspark_attention(
+            q,
+            draft,
+            storage,
+            tables,
+            positions,
+            lengths,
+            capacities,
+            sink,
+            freqs,
+            d**-0.5,
+            pdl=True,
+            early_release=early,
+        )
+        return o, low_m_gemm.fp8_grouped_lowm(
+            o.view(b * t, h * d), w, s, n, n_tiles=tiles, prefix_chunks=4 if early else 0
+        )
+
+    def same(xs, ys):
+        return all(torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(xs, ys))
+
+    q = torch.randn(b, t, h, d, device="cuda", generator=g).to(torch.bfloat16)
+    with flashinfer_mxfp8_decode_graph_capture():
+        assert same(chain(q, False), chain(q, True))
+        graphs, outs = {}, {}
+        for early in (False, True):
+            chain(q, early)
+            torch.cuda.synchronize()
+            graphs[early] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[early]):
+                outs[early] = chain(q, early)
+    for _ in range(20):
+        q.copy_(torch.randn(b, t, h, d, device="cuda", generator=g).to(torch.bfloat16))
+        graphs[False].replay()
+        plain = [x.clone() for x in outs[False]]
+        graphs[True].replay()
+        assert same(plain, outs[True])

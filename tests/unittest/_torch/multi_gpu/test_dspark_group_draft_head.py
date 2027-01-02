@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The DSpark draft head split by vocabulary over a node-local attention-DP group proposes exactly the
-replicated head's tokens, eager and from CUDA-graph replays, with ties across slices and NaN rows."""
+replicated head's tokens, eager and from CUDA-graph replays, with ties across slices and NaN rows,
+from the BF16 head as stored or from its MXFP8 copy."""
 
 import pickle
 import sys
@@ -44,7 +45,7 @@ def _init_worker(paths: list[str]) -> None:
 
 
 @torch.inference_mode()
-def _run(world_size: int) -> list[str]:
+def _run(world_size: int, mxfp8_head_copy: bool) -> list[str]:
     rank = mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
     mapping = Mapping(
@@ -79,7 +80,7 @@ def _run(world_size: int) -> list[str]:
     tied = VOCAB - 3
     head.weight.data[tied] = head.weight.data[7]
     markov.markov_w2.weight.data[tied] = markov.markov_w2.weight.data[7]
-    replicated, split = CompactTPArgmax(), CompactTPArgmax()
+    replicated, split = (CompactTPArgmax(mxfp8_head_copy=mxfp8_head_copy) for _ in range(2))
     split.group = GroupShardedDraftHead.create(mapping, VOCAB, HIDDEN, 25 * BLOCK)
     hit = 0
     if split.group is not None:
@@ -160,13 +161,7 @@ def _run(world_size: int) -> list[str]:
     return mpi_allgather(problems)
 
 
-@pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize("world_size", [2, 4, 8])
-@pytest.mark.skipif(
-    not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE, reason="Requires FlashInfer MXFP8 CuTe DSL"
-)
-@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MXFP8 draft head on SM100/SM103")
-def test_group_split_draft_head_matches_replicated(world_size: int) -> None:
+def _check_group_split_draft_head(world_size: int, mxfp8_head_copy: bool) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} GPUs")
     if mpi_world_size() > 1:
@@ -174,6 +169,25 @@ def test_group_split_draft_head_matches_replicated(world_size: int) -> None:
     with create_mpi_pool_executor(
         max_workers=world_size, initializer=_init_worker, initargs=(sys.path,)
     ) as pool:
-        results = [f.result() for f in [pool.submit(_run, world_size) for _ in range(world_size)]]
+        futures = [pool.submit(_run, world_size, mxfp8_head_copy) for _ in range(world_size)]
+        results = [f.result() for f in futures]
     problems = [p for per_rank in results[0] for p in per_rank]
     assert not problems, problems
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.skipif(
+    not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE, reason="Requires FlashInfer MXFP8 CuTe DSL"
+)
+@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MXFP8 draft head on SM100/SM103")
+def test_group_split_draft_head_matches_replicated(world_size: int) -> None:
+    _check_group_split_draft_head(world_size, mxfp8_head_copy=True)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="Group draft head on SM100/SM103")
+def test_group_split_bf16_draft_head_matches_replicated(world_size: int) -> None:
+    """The split head reads the BF16 head as stored (SM103 makes no MXFP8 copy)."""
+    _check_group_split_draft_head(world_size, mxfp8_head_copy=False)

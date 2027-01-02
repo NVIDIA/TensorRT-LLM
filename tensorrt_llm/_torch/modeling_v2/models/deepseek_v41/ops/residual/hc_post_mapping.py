@@ -14,10 +14,10 @@ class HcPostMapping(OpWrapper):
     """`-> [n, hc, d]` bf16: `post[t, i] * x[t] + sum_j comb[t, j, i] * residual[t, j]`.
 
     The engine's `mhc_post_mapping`; the same function as the plain-torch `hc_post` (bf16 stream).
-    `comb` is indexed [token, source copy, destination copy].
+    `comb`: [token, source, destination copy]; a (routed, shared) pair `x` is added with `torch.add`'s bits (sm_10x).
     """
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107, Arch.SM_120})
     CELLS = (
         Cell(why="decode rows 6", spec=dict(n=6, hc=4, d=5120)),
         Cell(why="decode rows 18", spec=dict(n=18, hc=4, d=5120)),
@@ -30,30 +30,47 @@ class HcPostMapping(OpWrapper):
         Cell(why="decode rows 1280", spec=dict(n=1280, hc=4, d=5120)),
         Cell(why="prefill tile: 8192 tokens of a chunk", spec=dict(n=8192, hc=4, d=5120)),
         Cell(why="an attention-DP rank with no rows", spec=dict(n=0, hc=4, d=5120)),
+        Cell(
+            why="dep16 decode at 255 rows: an FFN's (routed, shared) pair",
+            spec=dict(n=255, hc=4, d=5120, pair=True),
+        ),
+        Cell(
+            why="dep16 decode at 1020 rows: an FFN's (routed, shared) pair",
+            spec=dict(n=1020, hc=4, d=5120, pair=True),
+        ),
     )
     note = "Elementwise in fp32, one bf16 rounding; allocates only its output and syncs nothing."
 
     def __call__(
-        self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
+        self, x, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
     ) -> torch.Tensor:
         n, hc, d = residual.shape
-        out = torch.empty_like(residual)
         if n == 0:  # an attention-DP rank without rows
-            return out
+            return torch.empty_like(residual)
+        if not isinstance(x, torch.Tensor):
+            from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_post_update
+
+            return mhc_post_update(x, residual, post, comb)
+        out = torch.empty_like(residual)
         torch.ops.trtllm.mhc_post_mapping(residual, x, post, comb, out, n, d)
         return out
 
     def reference(
-        self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
+        self, x, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
     ) -> torch.Tensor:
-        """The plain-torch `hc_post` entry's reference (float64, the loops written out)."""
+        """The plain-torch `hc_post` entry's reference (float64, the loops written out); a pair is added first."""
+        x = x if isinstance(x, torch.Tensor) else x.finalize()
         return hc_post.reference(x, residual, post, comb)
 
-    def is_valid(
-        self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor
-    ) -> None:
+    def is_valid(self, x, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> None:
         n, hc, d = residual.shape
         assert hc == 4, "the kernel is instantiated for 4 residual copies"
+        if not isinstance(x, torch.Tensor):
+            assert torch.cuda.get_device_capability(residual.device)[0] == 10, (
+                "a (routed, shared) pair takes the sm_10x one-launch post update"
+            )
+            assert x.routed.numel() == n * d and x.routed.dtype == torch.bfloat16
+            x = x.shared
         assert x.shape == (n, d) and post.shape == (n, hc) and comb.shape == (n, hc, hc)
         assert x.dtype == residual.dtype == torch.bfloat16
         assert post.dtype == comb.dtype == torch.float32

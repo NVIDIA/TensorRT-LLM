@@ -260,10 +260,42 @@ def test_direct_decode_certified_cells(cell, certifying):  # noqa: F811
     certifying(csa2_direct_decode)
     c = _build(s["reqs"], s["ratio"], s["topk"], gen=True, heads=s["heads"])
     args = _args(c, s["ratio"], None)[1:]
-    got = csa2_direct_decode(*args)
-    ref = csa2_direct_decode.reference(*args)
+    kw = {k: s[k] for k in ("cluster16", "smem_carveout", "swa_ready") if k in s}
+    if s.get("o_rope"):
+        kw.update(q_rope=(c["pos"], _rope_table(8192)), o_rope=True)
+    if s.get("swa_ready"):
+        # an index source's launch: it exports the slots its selections resolve to
+        k64 = -(-s["topk"] // 64) * 64
+        kw.update(slots_out=torch.empty(c["q"].shape[0], k64, dtype=torch.int64, device=DEV))
+    if s.get("rows_image"):
+        # an index source exports its slots and decoded main rows; a later layer of its ratio reads both back
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.direct_decode import main_rows_bytes
+
+        n, k64 = c["q"].shape[0], -(-s["topk"] // 64) * 64
+        slots = torch.empty(n, k64, dtype=torch.int64, device=DEV)
+        image = torch.empty(
+            n, main_rows_bytes(s["heads"], WIN, k64, DEV), dtype=torch.uint8, device=DEV
+        )
+        form = dict(paired_rows=s.get("paired_rows", False), **kw)
+        ref = csa2_direct_decode.reference(*args, **kw)
+        _check(csa2_direct_decode(*args, slots_out=slots, rows_out=image, **form), ref)
+        _check(csa2_direct_decode(*args, main_slots=slots, rows_in=image, **form), ref)
+        return
+    got = csa2_direct_decode(*args, **kw)
+    ref = csa2_direct_decode.reference(*args, **kw)
     assert got.dtype == torch.bfloat16 and got.shape == c["q"].shape
     _check(got, ref)
+
+
+def _rope_table(positions):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
+        csa2_rope_table,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+        csa2_stock_rope_table,
+    )
+
+    return csa2_stock_rope_table(csa2_rope_table(64, positions, 0, 10000.0, 1.0, 32, 1, DEV))
 
 
 def _step_slots(c, ratio):
@@ -351,6 +383,96 @@ def test_direct_decode_exported_slots_feed_a_later_layer(ratio):
     with validating(csa2_direct_decode):
         got = csa2_direct_decode(later, *args[1:], reads, visible, main_slots=slots)
     assert torch.equal(got, csa2_direct_decode(later, *args[1:], reads, visible))
+
+
+@pytest.mark.parametrize(
+    "reqs, side_store",
+    [([(3000, 6)], False), ([(3000, 6), (1500, 6)], False), ([(3000, 6)], True)],
+    ids=["six_rows", "twelve_rows", "six_rows_side_store"],
+)
+@torch.inference_mode()
+def test_exit_release_qb_feeds_the_early_query_load_in_a_graph(reqs, side_store):
+    """The tep8 index source's graph chain: the late Q-B on a side stream, launched with `release_at_exit` and joined by
+    an event, feeds the direct decode that loads its query before its dependency wait (`swa_ready`). With `side_store`
+    (the tep16 candidate consumer) the Q-B releases early and the step's window rows, stored behind it on the side
+    stream with `release_at_exit`, are loaded before the wait too. Replays with new latents and window rows give the
+    eager chain's bits (six rows: the `lowm_decode_sm107` part; twelve: the CuTe low-M kernel)."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+        csa2_mxfp8_linear,
+        mxfp8_row_scales,
+        mxfp8_swizzled_scales,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
+        csa2_direct_decode_sm107_forms,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+        csa2_store_rows,
+    )
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+
+    if not csa2_direct_decode_sm107_forms(8, DEV):
+        pytest.skip("the ready-window direct decode is SM107's")
+    c = _build(reqs, 2, 512, gen=True, heads=8)
+    reads, visible = _step_slots(c, 2)
+    n, k = c["q"].shape[0], 1280
+    gen = torch.Generator(device=DEV).manual_seed(7)
+    w = (torch.randn(8 * D, k, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
+    blocks = torch.randint(
+        121, 127, (8 * D // 32, k // 32), generator=gen, device=DEV, dtype=torch.uint8
+    )
+    scale = mxfp8_row_scales(blocks, (8 * D, k))
+    sw, alpha = mxfp8_swizzled_scales(scale), torch.ones(1, device=DEV)
+    x = torch.empty(n, k, dtype=torch.bfloat16, device=DEV)
+    rope = (c["pos"], _rope_table(8192))
+    attn = (c["sink"], c["pos"], c["rid"], c["swa_pool"], c["swa_table"], WIN, D**-0.5)
+    attn += (c["main_pool"], c["main_table"], c["idx"], 2, reads, visible)
+    side, fork, done = torch.cuda.Stream(), torch.cuda.Event(), torch.cuda.Event()
+    # `side_store`: the step's window rows as the layer stores them, normalized and rotated into their pool rows
+    rows_gen = torch.Generator(device=DEV).manual_seed(11)
+    kv = torch.empty(n, D, dtype=torch.bfloat16, device=DEV)
+    norm = (torch.rand(D, generator=rows_gen, device=DEV).bfloat16() + 0.5, 1e-6)
+    slots = csa2_row_addr(c["swa_table"], c["rid"], c["pos"], 128)
+    swa = (c["swa_pool"].view(-1, 528), slots, kv, norm, (*rope, 64))
+
+    def qb(release_at_exit):
+        q = csa2_mxfp8_linear(
+            x, w, scale, sw, alpha, 0, None, None, release_at_exit=release_at_exit, sm107_ll=True
+        )
+        return q.view(n, 8, D)
+
+    def chain():
+        fork.record()
+        with torch.cuda.stream(side):
+            fork.wait()
+            q = qb(release_at_exit=not side_store)
+            if side_store:
+                csa2_store_rows(swa, None, None, None, release_at_exit=True)
+            done.record()
+        torch.cuda.current_stream().wait_event(done)
+        q.record_stream(torch.cuda.current_stream())
+        return csa2_direct_decode(
+            q, *attn, q_rope=rope, o_rope=True, swa_ready=True, smem_carveout=0, cluster16=True
+        )
+
+    with flashinfer_mxfp8_decode_graph_capture():
+        x.copy_(torch.randn(n, k, generator=gen, device=DEV) * 0.25)
+        kv.copy_(torch.randn(n, D, generator=rows_gen, device=DEV))
+        chain()  # builds the kernels the capture launches
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got = chain()
+        for _ in range(3):
+            x.copy_(torch.randn(n, k, generator=gen, device=DEV) * 0.25)
+            kv.copy_(torch.randn(n, D, generator=rows_gen, device=DEV))
+            graph.replay()
+            q = qb(release_at_exit=False)
+            if side_store:
+                csa2_store_rows(swa, None, None, None)
+            want = csa2_direct_decode(
+                q, *attn, q_rope=rope, o_rope=True, smem_carveout=0, cluster16=True
+            )
+            assert torch.equal(got, want)
+            _check(got, csa2_direct_decode.reference(q, *attn, q_rope=rope, o_rope=True))
 
 
 def test_rejections():

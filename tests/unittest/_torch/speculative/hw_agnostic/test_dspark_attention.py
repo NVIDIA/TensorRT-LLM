@@ -238,6 +238,7 @@ def test_forward_stage_honors_enable_fused_hc(monkeypatch, enable_fused_hc):
     model = types.SimpleNamespace(
         use_real_mla=False,
         _attn_params={"window_size": 2, "head_dim": 1},
+        _projection_gemm=None,
         model_config=types.SimpleNamespace(
             mapping=types.SimpleNamespace(enable_attention_dp=False, tp_size=8)
         ),
@@ -768,8 +769,10 @@ def test_cold_k64_capture_preserves_eager_compilation(
     monkeypatch: pytest.MonkeyPatch, pdl: bool
 ) -> None:
     from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    # the import-time PDL switch the launch reads
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     ordinary = {(*attention._K64_SHAPE, mode): Mock() for mode in (False, True)}
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", ordinary)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})

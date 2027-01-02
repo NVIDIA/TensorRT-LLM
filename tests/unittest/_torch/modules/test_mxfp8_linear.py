@@ -1600,6 +1600,7 @@ def test_sm107_mxfp8_prefill_linear_matches_reference(
 
     monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", "trtllm")
     monkeypatch.delenv("TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER", raising=False)
+    cute_dsl_custom_ops._dense_gemm_scheduler_override.cache_clear()  # read once per process
     torch.manual_seed(6312)
     weight, scale = quant_bf16_to_mxfp8(torch.randn(512, 512, dtype=torch.bfloat16) * 0.02, 32)
     linear = Linear(

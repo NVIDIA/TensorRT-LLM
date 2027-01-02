@@ -176,14 +176,13 @@ def load_attention_weights(
                 raise RuntimeError(
                     "CSA2 native projections cannot use the dequantized MXFP8 fallback"
                 )
-            value = torch.ops.trtllm.block_scale_interleave(
-                row_scales.to(parameter.device).contiguous()
-            )
+            rows = row_scales.to(parameter.device).contiguous()
+            value = torch.ops.trtllm.block_scale_interleave(rows)
             if value.numel() != linear.weight_scale.numel():
                 raise ValueError(
                     "CSA2 native weight-scale allocation does not match checkpoint geometry"
                 )
-            native_scales[owner_name] = value.reshape_as(linear.weight_scale)
+            native_scales[owner_name] = value.reshape_as(linear.weight_scale), rows
     if native:
         existing_scale = getattr(module, "o_a_proj_scale", None)
         if existing_scale is not None:
@@ -224,8 +223,12 @@ def load_attention_weights(
         for name, parameter in module.named_parameters():
             if name in prepared:
                 parameter.copy_(prepared[name])
-        for name, scales in native_scales.items():
-            module.get_submodule(name).weight_scale.copy_(scales)
+        for name, (scales, rows) in native_scales.items():
+            linear = module.get_submodule(name)
+            linear.weight_scale.copy_(scales)
+            # The draft's captured small-M GEMMs use the unswizzled scales.
+            if linear._lowm_scale_lin is not None:
+                linear._lowm_scale_lin.copy_(rows)
         if native:
             if grouped_block128 and get_sm_version() == 120:
                 # The SM120 FP8 block-scaling BMM reads packed UE8M0 scales.

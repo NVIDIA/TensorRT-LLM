@@ -44,6 +44,7 @@ from tensorrt_llm._utils import (
     TensorWrapper,
     convert_to_torch_tensor,
     current_cuda_stream,
+    get_sm_version,
     is_blackwell_datacenter,
     maybe_pin_memory,
     nvtx_range,
@@ -85,6 +86,8 @@ from .quantization import (
 # Channels of CSA2's one latent KV head. An SWA row stores them as 528-byte UE8M0-scaled
 # records (``"swa"``) or 512-byte E4M3 rows (``"swa_fp8"``); see ``row_bytes``.
 _HEAD_DIM = 512
+# 256K int32 words (1 MiB): the most a one-row replay slot holds, and uploads on every replay.
+_ROW_REPLAY_MAX_WORDS = 256 * 1024
 # Serials must be unique across managers that can write to the same metadata bank.
 _table_write_serials = itertools.count(1)
 
@@ -184,6 +187,7 @@ if TYPE_CHECKING:
 
     from .....pyexecutor.llm_request import LlmRequest
     from ..dsa.throwaway_topk import ThrowawayPrefillTopK
+    from .single_row_replay import JoinTail, SingleRowReplay
 
 
 def _get_replay_capture_window(
@@ -303,6 +307,22 @@ def _cache_size_layer_components(
     return sizes, windows, scratch_groups
 
 
+def _sm100_family_tables() -> bool:
+    """Whether this device takes the page-table forms validated on SM100 / SM103 / SM107: rows converted up to their
+    column bound (past it both sides hold BAD_PAGE_INDEX) and, under attention TP, reuse for unchanged page storage."""
+    return is_blackwell_datacenter() or get_sm_version() == 107
+
+
+def _delta_tables(device: torch.device) -> bool:
+    """Whether ``device`` takes the incremental page-table forms (SM103, SM107; off with the SM103 CSA2 switch)."""
+    if sm103_support.is_sm103_device(device):
+        return True
+    return (
+        torch.cuda.get_device_capability(device) == (10, 7)
+        and not sm103_support.sm103_indexer_disabled()
+    )
+
+
 class CSA2CacheRole(Enum):
     SWA = "swa"
     GLOBAL = "global"
@@ -353,6 +373,12 @@ class CSA2CacheManager(KVCacheManagerV2):
     # Full layers on the model stream share one prewarmed workspace per cache.
     throwaway_topk: ThrowawayPrefillTopK | None = None
     _changed_uploader: HostUploader | None = None
+    _single_request_generation = False
+    _single_row_page_tables = False
+    _row_replay: SingleRowReplay | None = None
+    _lean_joins = False
+    # The native page-check plan of the last (swa_specs, owners) objects of a lean join.
+    _lean_join_plan: tuple | None = None
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
@@ -360,7 +386,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     _num_page_table_full_builds = 0
     _page_table_full_build_s = 0.0
 
-    # A list while a deferring context prepare runs: block-offset copies are recorded for it.
+    # A list while a deferring prepare runs: block-offset copies are recorded for it.
     _deferred_block_offsets: list | None = None
     # GPU tier quota of the pools, set while the base configuration is built.
     _gpu_tier_quota: int | None = None
@@ -389,11 +415,14 @@ class CSA2CacheManager(KVCacheManagerV2):
         indexer_logits_budget: int | None = None,
         bounded_replay_on_generation: bool = False,
         encoder_replay: bool | None = None,
+        single_request_generation: bool = False,
         num_kv_heads: int = 1,
         head_dim: int = _HEAD_DIM,
         **kwargs,
     ):
         _validate_context_swa_layer_limit(context_swa_layer_limit, num_layers)
+        # The model's load-time decision: a disaggregated generation server whose steps hold one request.
+        self._single_request_generation = single_request_generation
         # Set only after the model has actually removed its decoder weights.
         # Keep logical model-layer IDs; only the physical SWA groups are pruned.
         self.context_swa_layer_limit = context_swa_layer_limit
@@ -1255,6 +1284,32 @@ class CSA2CacheManager(KVCacheManagerV2):
         """The token of the open publication scope, or None."""
         return self._swa_publication_token
 
+    @property
+    def lean_joins(self) -> bool:
+        """Whether a request joining this one-request SM103 generation server takes the lean host prepare."""
+        return self._lean_joins
+
+    @property
+    def single_row_page_tables(self) -> bool:
+        """Whether this one-request SM103 generation server converts its one live row over a scalar bound."""
+        return self._single_row_page_tables
+
+    @property
+    def row_replay(self) -> SingleRowReplay | None:
+        """The replay of the one-row conversion from pinned staging, or None."""
+        return self._row_replay
+
+    @property
+    def batch_page_pool_count(self) -> int:
+        """The pools whose base rows a page-table conversion reads."""
+        return self._batch_page_pool_count
+
+    @property
+    def batch_swa_out(self) -> torch.Tensor | None:
+        """The SWA destination of the last conversion whose inputs a later call can reuse, or None."""
+        inputs = self._batch_conversion_inputs
+        return None if inputs is None else inputs[4]
+
     def open_swa_publication(self):
         """Open a publication scope in place of the current one and return its token."""
         token = object()
@@ -1318,8 +1373,45 @@ class CSA2CacheManager(KVCacheManagerV2):
             rows[i] = lookup(request_ids[i])
         return rows, replaced
 
+    def _replaced_single_row(self, request_ids, swa_out, page_versions):
+        """``(rows, caches, page versions, changed rows)`` of a one-row generation batch whose cache
+        replaced the one of the previous conversion into the same ``swa_out`` view, as the general
+        path derives them, or None."""
+        previous = self._batch_conversion_inputs
+        if (
+            swa_out is None
+            or previous is None
+            or not self._single_row_page_tables
+            or previous[3] is not None
+            or len(previous[1]) != 1
+        ):
+            return None
+        cache = self.kv_cache_map[request_ids[0]]
+        if cache is previous[1][0] or (self.enable_swa_scratch_reuse and cache.has_scratch_slots):
+            return None
+        destination = previous[4]
+        if (
+            destination is None
+            or destination.shape[1] != 1
+            or swa_out.data_ptr() != destination.data_ptr()
+            or swa_out.stride() != destination.stride()
+            or swa_out.shape != destination.shape
+        ):
+            return None
+        rows = np.empty(1, dtype=np.int32)
+        rows[0] = self.index_mapper.get_index(request_ids[0])
+        if page_versions is None:
+            page_versions = [cache.page_storage_version]
+        return rows, [cache], page_versions, np.zeros(1, dtype=np.intp)
+
     def compute_batch_page_tables(
-        self, request_ids, num_contexts, swa_out=None, page_versions=None, swa_live=None
+        self,
+        request_ids,
+        num_contexts,
+        swa_out=None,
+        page_versions=None,
+        swa_live=None,
+        join_tail: JoinTail | None = None,
     ) -> np.ndarray | None:
         """Convert every per-layer page table of the batch with one kernel.
 
@@ -1338,7 +1430,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         a page. ``swa_live`` (int64 ``[requests]``) is that bound before the call.
         When the bound is unknown, the destination is cleared on device first.
         ``page_versions`` are the requests' page-storage versions when the caller has
-        already read them.
+        already read them. The row replay of a one-row conversion may also do ``join_tail``.
         """
         count = len(request_ids)
         self._batch_caches = None
@@ -1356,8 +1448,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             swa_out.fill_(BAD_PAGE_INDEX)
             swa_live = np.zeros(count, dtype=np.int64)
             self._batch_conversion_inputs = None
+        replaced_row = (
+            self._replaced_single_row(request_ids, swa_out, page_versions)
+            if self._lean_joins and count == 1 and not num_contexts and not reset_swa
+            else None
+        )
         if (
-            self._unchanged_page_exit
+            replaced_row is None
+            and self._unchanged_page_exit
             and count
             and not num_contexts
             and swa_out is not None
@@ -1372,32 +1470,38 @@ class CSA2CacheManager(KVCacheManagerV2):
                 # copy_batch_block_offsets can still clear a destination with no live rows.
                 self._record_page_table_use(stream)
             return np.zeros(0, dtype=np.int64)
-        caches = [self.kv_cache_map[request_id] for request_id in request_ids]
-        replaced = None
-        if self._use_delta_tables and self.max_beam_width == 1 and not num_contexts:
-            self._batch_rows, replaced = self._fast_copy_index(request_ids, caches)
-        else:
-            rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
-            self._batch_rows = rows.numpy().copy()
-        scratch = self._scratch_descriptors(caches)
-        if scratch is not None:
-            self._batch_scratch = scratch[0]
-        if page_versions is None:
-            page_versions = [cache.page_storage_version for cache in caches]
-        batch_caches = (tuple(request_ids), caches, page_versions)
-        inputs = None
-        if not num_contexts:
+        if replaced_row is not None:
+            self._batch_rows, caches, page_versions, changed = replaced_row
+            scratch = None
+            batch_caches = (tuple(request_ids), caches, page_versions)
             inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
-            if _same_conversion_inputs(inputs, self._batch_conversion_inputs):
-                self._batch_caches = batch_caches
-                self._num_page_table_reuses += 1
-                return None
-        changed = _changed_rows(
-            inputs,
-            self._batch_conversion_inputs,
-            allow_length_change=self._use_delta_tables,
-            replaced=replaced,
-        )
+        else:
+            caches = [self.kv_cache_map[request_id] for request_id in request_ids]
+            replaced = None
+            if self._use_delta_tables and self.max_beam_width == 1 and not num_contexts:
+                self._batch_rows, replaced = self._fast_copy_index(request_ids, caches)
+            else:
+                rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
+                self._batch_rows = rows.numpy().copy()
+            scratch = self._scratch_descriptors(caches)
+            if scratch is not None:
+                self._batch_scratch = scratch[0]
+            if page_versions is None:
+                page_versions = [cache.page_storage_version for cache in caches]
+            batch_caches = (tuple(request_ids), caches, page_versions)
+            inputs = None
+            if not num_contexts:
+                inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
+                if _same_conversion_inputs(inputs, self._batch_conversion_inputs):
+                    self._batch_caches = batch_caches
+                    self._num_page_table_reuses += 1
+                    return None
+            changed = _changed_rows(
+                inputs,
+                self._batch_conversion_inputs,
+                allow_length_change=self._use_delta_tables,
+                replaced=replaced,
+            )
         limit = max(1, count // (4 if self._use_delta_tables else 8))
         if changed is not None and len(changed) > limit:
             changed = None
@@ -1418,7 +1522,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                 self._num_page_table_reuses += 1
             elif changed is not None:
                 # The other rows already hold this conversion; only the changed rows are converted.
-                self._convert_changed_rows(changed, bound[changed], swa_out, written)
+                self._convert_changed_rows(changed, bound[changed], swa_out, written, join_tail)
                 self._num_page_table_row_updates += 1
             else:
                 start = time.perf_counter()
@@ -1524,7 +1628,13 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     def _upload_changed_rows(self, host: torch.Tensor) -> torch.Tensor:
         """Upload the int32 base rows and bounds before the eager conversion reads them."""
-        site = _PageCopySite.CHANGED_ROWS
+        return self.upload_for_next_launch(host, _PageCopySite.CHANGED_ROWS)
+
+    def upload_for_next_launch(
+        self, host: torch.Tensor, site: device_copy.CopySiteEnum
+    ) -> torch.Tensor:
+        """Device copy of ``host`` for the next launch on this stream: merged by an active copier, else issued
+        off-stream (``HostUploader``); uploads of one ``site`` reuse two staging slots."""
         device = self._device_batch_rows.device
         if device_copy.current() is not None:
             staged = torch.empty_like(host, device=device)
@@ -1537,7 +1647,13 @@ class CSA2CacheManager(KVCacheManagerV2):
                 self._changed_uploader = HostUploader()
         return self._changed_uploader.upload(site.key, host)
 
+    def _release_row_replay(self) -> None:
+        if self._row_replay is not None:
+            self._row_replay.close()
+            self._row_replay = None
+
     def shutdown(self) -> None:
+        self._release_row_replay()
         if self._changed_uploader is not None:
             self._changed_uploader.synchronize()
             self._changed_rows_read.synchronize()
@@ -1580,7 +1696,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         )
         return device_base, rows_and_bounds
 
-    def _convert_changed_rows(self, changed, bound, swa_out, written) -> None:
+    def _convert_changed_rows(self, changed, bound, swa_out, written, join_tail=None) -> None:
         """Convert rows ``changed`` over their ``bound`` columns from a pinned base-row snapshot."""
         from . import kernel
 
@@ -1591,7 +1707,31 @@ class CSA2CacheManager(KVCacheManagerV2):
         stream = current_cuda_stream()
         # The previous partial conversion may still read its buffers on another stream.
         stream.wait_event(self._changed_rows_read)
-        device_base, rows_and_bounds = self._stage_changed_rows(changed, bound, width)
+        if (
+            self._single_row_page_tables
+            and count == self._batch_rows.size == 1
+            and changed[0] == 0
+            and swa_out is not None
+            and self._batch_scratch is None
+            and self._batch_page_tables.shape[1] == swa_out.shape[1] == 1
+            and (host := self._host_block_offsets_np()) is not None
+        ):
+            # The output has one row. Its width already gives the exact conversion bound.
+            # Keep a private snapshot because the allocator can reuse the host row after staging.
+            row = int(self._batch_rows[0])
+            replay = self._row_replay
+            if replay is not None and replay.replay(
+                self, swa_out, host, row, width, written, stream, join_tail
+            ):
+                self._changed_rows_read.record(stream)
+                return
+            snapshot = host[: self._batch_page_pool_count, row : row + 1, 0, :width].copy()
+            device_base = self._upload_changed_rows(torch.from_numpy(snapshot))
+            dst_rows = row_columns = None
+        else:
+            device_base, rows_and_bounds = self._stage_changed_rows(changed, bound, width)
+            dst_rows = rows_and_bounds[:count]
+            row_columns = rows_and_bounds[count:] if _sm100_family_tables() else None
         kernel.convert_page_tables(
             device_base,
             self._device_row_iota[:count],
@@ -1599,10 +1739,12 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._batch_page_tables[..., :width],
             BAD_PAGE_INDEX,
             low_out=None if swa_out is None else swa_out[..., : min(written, width)],
-            dst_rows=rows_and_bounds[:count],
-            row_columns=rows_and_bounds[count:] if is_blackwell_datacenter() else None,
+            dst_rows=dst_rows,
+            row_columns=row_columns,
         )
         self._changed_rows_read.record(stream)
+        if self._row_replay is not None and dst_rows is None and swa_out is not None:
+            self._row_replay.mark_warmed()
 
     def _convert_all_rows(self, count, width, bound, scratch, swa_out, written) -> None:
         """Convert every batch row over its ``bound`` columns from a device base-row snapshot."""
@@ -1668,7 +1810,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             scratch_ranges,
             scratch_slots,
             low_out=None if swa_out is None else swa_out[..., :written],
-            row_columns=device_rows[count:] if is_blackwell_datacenter() else None,
+            row_columns=device_rows[count:] if _sm100_family_tables() else None,
         )
 
     def _live_columns(self, caches, scratch) -> np.ndarray:
@@ -1774,6 +1916,8 @@ class CSA2CacheManager(KVCacheManagerV2):
         count = self._batch_page_tables.shape[1]
         if not count:
             return 0
+        if count == 1:
+            return max(int(self._table_live[0]), int(self._swa_table_live[0]))
         return int(max(self._table_live[:count].max(), self._swa_table_live[:count].max()))
 
     def batch_page_table_key(self, spec) -> tuple:
@@ -1866,6 +2010,42 @@ class CSA2CacheManager(KVCacheManagerV2):
         base = self._host_block_offsets_np()
         if base is None:
             return False
+        last = self._lean_join_plan
+        if last is not None and last[0] is swa_specs and last[1] is owners:
+            # The spec and owner sequences of the previous call (held here) keep its plan.
+            plan = last[2]
+        else:
+            plan = self._step_page_plan(swa_specs, owners)
+            if self._lean_joins:
+                self._lean_join_plan = (swa_specs, owners, plan)
+        ratios, group_pools, group_of = plan
+        selected_rows = (
+            self._batch_rows
+            if rows is None
+            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
+        )
+        return (
+            host_prep.page_check(
+                starts,
+                lengths,
+                floors,
+                allocated_until,
+                owner_starts,
+                owner_ends,
+                ratios,
+                group_pools,
+                group_of,
+                selected_rows,
+                base,
+                page_count,
+                self.tokens_per_block,
+                BAD_PAGE_INDEX,
+            )
+            == 1
+        )
+
+    def _step_page_plan(self, swa_specs, owners) -> tuple:
+        """``(ratios, group pools, group of each pool)`` of the native page check of these specs."""
         plans = self.__dict__.get("_batch_step_page_plans")
         if plans is None:
             plans = self._batch_step_page_plans = {}
@@ -1900,31 +2080,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                 np.ascontiguousarray(np.concatenate(pool_parts), dtype=np.int64),
                 np.ascontiguousarray(np.concatenate(group_parts), dtype=np.int64),
             )
-        ratios, group_pools, group_of = plan
-        selected_rows = (
-            self._batch_rows
-            if rows is None
-            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
-        )
-        return (
-            host_prep.page_check(
-                starts,
-                lengths,
-                floors,
-                allocated_until,
-                owner_starts,
-                owner_ends,
-                ratios,
-                group_pools,
-                group_of,
-                selected_rows,
-                base,
-                page_count,
-                self.tokens_per_block,
-                BAD_PAGE_INDEX,
-            )
-            == 1
-        )
+        return plan
 
     def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
         """Whether each batch ``(rows, columns)`` page of ``specs`` is mapped, as bool ``[specs, n]``.
@@ -2069,6 +2225,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         sliding block tables: local SWA layers first (``pp_layers`` order), then each KV
         owner's GLOBAL and compressor tables. Each params row is (pool, scale, layer
         offset, scratch pool, scratch pages per block)."""
+        self._release_row_replay()
         specs = [
             (layer, CSA2CacheRole.SWA) for layer in self.pp_layers if self.has_swa_cache(layer)
         ]
@@ -2122,7 +2279,36 @@ class CSA2CacheManager(KVCacheManagerV2):
         if -(-self.max_seq_len // self.tokens_per_block) > self.max_blocks_per_seq:
             raise ValueError("CSA2 page tables must cover max_seq_len")
         device = torch.device("cuda", torch.cuda.current_device())
-        self._use_delta_tables = sm103_support.is_sm103_device(device)
+        self._use_delta_tables = _delta_tables(device)
+        # A one-request SM103 generation server: lean host work for the first step of a request that joins its one row.
+        self._lean_joins = self._single_request_generation and sm103_support.is_sm103_device(device)
+        self._lean_join_plan = None
+        # A one-request generation server on SM103 converts its one live row over a scalar bound.
+        self._single_row_page_tables = (
+            self._single_request_generation
+            and sm103_support.is_sm103_device(device)
+            and self.max_beam_width == 1
+            and not self.mapping.enable_attention_dp
+        )
+        # A disaggregated TP-only server with draft layers also replays that row's conversion from pinned staging.
+        if (
+            self._single_row_page_tables
+            and self.is_disagg
+            and self._draft_page_table_index is not None
+            and self.mapping.cp_size == self.mapping.pp_size == 1
+            and self.mapping.world_size == self.mapping.tp_size
+            and self._batch_page_pool_count * self.max_blocks_per_seq <= _ROW_REPLAY_MAX_WORDS
+            and not device_copy.CHECK_MODE
+            and prefer_pinned()
+        ):
+            from .single_row_replay import SingleRowReplay
+
+            self._row_replay = SingleRowReplay(_PageCopySite.CHANGED_ROWS)
+        if self._single_row_page_tables:
+            logger.info_once(
+                "CSA2 single-row page conversion enabled for batches without scratch",
+                key="csa2_scalar_enabled",
+            )
         capacity = self.host_kv_cache_block_offsets.shape[1]
         self._batch_page_index = {spec: i for i, spec in enumerate(specs)}
         self._batch_page_params = params
@@ -2176,9 +2362,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._device_scratch = {}
         self._batch_conversion_inputs = None
         self._table_writes = np.zeros(capacity, dtype=np.int64)
-        # SM103 also checks attention-DP generation batches for unchanged page storage.
+        # SM103 and SM107 also check attention-DP generation batches for unchanged page storage.
         self._unchanged_page_exit = self._use_delta_tables or (
-            not self.mapping.enable_attention_dp and is_blackwell_datacenter()
+            not self.mapping.enable_attention_dp and _sm100_family_tables()
         )
         # Per table row, the columns that may differ from BAD_PAGE_INDEX: of the
         # tables every conversion writes, and of the SWA tables when they stay here.
@@ -2220,7 +2406,15 @@ class CSA2CacheManager(KVCacheManagerV2):
         return None
 
     def copy_batch_block_offsets(
-        self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs, max_blocks=None
+        self,
+        dst_tensor,
+        request_ids,
+        beam_width,
+        num_contexts,
+        num_seqs,
+        max_blocks=None,
+        *,
+        join_tail: JoinTail | None = None,
     ):
         if self._deferred_block_offsets is not None:
             self._deferred_block_offsets.append(
@@ -2267,6 +2461,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             num_contexts,
             swa_out=dst_tensor[:swa_layers, :count, 0, :width],
             swa_live=live,
+            join_tail=join_tail,
         )
         self._block_offsets_live.record(
             dst_tensor, live if written is None else np.minimum(written, width)

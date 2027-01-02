@@ -70,6 +70,8 @@ def test_every_field_defaults_to_off():
         value = getattr(DEFAULT_RUNTIME_HOOKS, field.name)
         if field.name == "first_content_emit_iters":
             assert value == 1
+        elif field.name == "scheduler_failure_vote_every":
+            assert value == 64
         elif dataclasses.is_dataclass(value):
             assert all(
                 getattr(value, item.name) in (False, None) for item in dataclasses.fields(value)
@@ -339,6 +341,7 @@ _SEAM_ATTRS = {
     "decode_prologue": None,
     "first_content_emit_iters": 1,
     "_late_compile_detect": False,
+    "_scheduler_failure_vote_every": 64,
 }
 # Locals the call sites hold a hook (or a decision on one) in.
 _SEAM_LOCALS = ("prologue",)
@@ -807,6 +810,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
         _executor_events=declared,
         _defer_generation_only_release=False,
         _overlap_ctx_finish_first=False,
+        _defer_context_only_release=False,
         enable_iter_perf_stats=False,
         _resource_governor_enabled=False,
         _is_kv_manager_v2=False,

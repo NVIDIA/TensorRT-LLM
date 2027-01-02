@@ -7,19 +7,27 @@
 `flashinfer_mxfp8_decode_graph_capture`, as the engine gates its small-M projections) run the engine's
 low-M warp-MMA kernel (`low_m_gemm.mxfp8_lowm_linear`: BF16 activations times the FP8 weights dequantized exactly in
 registers, FP32 accumulation; it can also split the output, rotate the RoPE channels of every head in its epilogue and
-RMS-normalise its input rows). Larger steps, context chunks and eager steps quantize the activation to MXFP8
-(`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8 GEMM
-(`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled weight scales `scale_sw`.
+RMS-normalise its input rows; on SM107, and in the SM103 one-request decode (`sm103_ll`) up to 8 rows, in
+`csa2_lowm_launch`'s form). Larger steps, context chunks and eager steps quantize the activation to MXFP8
+(`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8 GEMM (`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled
+weight scales `scale_sw`. On SM103 a six-row q_a | kv decode step can read a load-time copy of the weight in the
+low-M kernel's load order (`csa2_mxfp8_packs_n16_k64`).
 """
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_part
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.kernels.sm107_mxfp8_gemm import (
+    sm107_mxfp8_gemm,
+    sm107_mxfp8_gemm_prewarm,
+)
 
 from .csa2_rope import csa2_rope_tail
 from .csa2_store_rows import csa2_rope_inplace
@@ -64,11 +72,10 @@ def _dequant(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return weight.float() * s
 
 
-def _lowm_fits(m: int, n: int, k: int, weight: torch.Tensor) -> bool:
-    """Whether `m` rows of an `[N, K]` weight run the low-M kernel: only in a decode-graph step (warm-up or capture,
-    `flashinfer_mxfp8_decode_graph_capture_active`), as the engine's small-M projections (`_lowm_projects_qkv`,
-    `_lowm_projects`, `_lowm_o_a`); context chunks and eager steps of any row count quantize the activation, as stock's
-    prefill projection and its eager linears do."""
+def _lowm_fits(
+    m: int, n: int, k: int, weight: torch.Tensor, max_weight_bytes: int = _LOWM_MAX_WEIGHT_BYTES
+) -> bool:
+    """Whether `m` rows of a weight up to `max_weight_bytes` run the low-M kernel (decode-graph steps only)."""
     from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture_active
     from tensorrt_llm._torch.modules.low_m_gemm import lowm_fp8_mma_fits
 
@@ -76,8 +83,67 @@ def _lowm_fits(m: int, n: int, k: int, weight: torch.Tensor) -> bool:
         0 < m <= SMALL_M_ROWS
         and flashinfer_mxfp8_decode_graph_capture_active()
         and lowm_fp8_mma_fits(m, n, k)
-        and weight.numel() <= _LOWM_MAX_WEIGHT_BYTES
+        and weight.numel() <= max_weight_bytes
     )
+
+
+# SM107 low-M decode launches: two 8-column tiles per CTA with BF16 dequantization, the operand swap up to 8 rows, and
+# one tile for 9..16 rows with an epilogue RoPE; every form sums each output in the same K order (the one-tile bits).
+_SM107_SWAP_MAX_ROWS = 8  # the kernel swaps operands up to 8 rows (with an even tile count)
+
+
+@functools.lru_cache(maxsize=None)
+def _sm103(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
+@functools.lru_cache(maxsize=None)
+def _sm107(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (10, 7)
+
+
+def csa2_lowm_launch(
+    m: int,
+    n: int,
+    device: torch.device,
+    group_n: int = 0,
+    epilogue_rope: bool = False,
+    sm103_ll: bool = False,
+) -> Tuple[int, Optional[Tuple[bool, bool]]]:
+    """`(n_tiles, mma_options)` of a low-M launch of `m` rows over `n` columns (`group_n`: the grouped O-A's group
+    width): on SM107 up to `SMALL_M_ROWS` rows the form above, in the SM103 one-request decode (`sm103_ll`, fixed at
+    load) its swapped two-tile form up to 8 rows, else `(1, None)` (the engine's own launch)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if not (0 < m <= SMALL_M_ROWS and n % 16 == 0 and group_n % 16 == 0):
+        return 1, None
+    swap = m <= _SM107_SWAP_MAX_ROWS
+    if not (_sm107(index) or (sm103_ll and swap and _sm103(index))):
+        return 1, None
+    return (1 if epilogue_rope and not swap else 2), (True, swap)
+
+
+_PACKED_ROWS = 6  # the packed q_a | kv launch: one request's token and its five drafts
+# K chunks of each warp's q_a | kv weights that `early_qkv` converts before the dependency wait
+_EARLY_QKV_CHUNKS = 6
+
+
+def csa2_mxfp8_packs_n16_k64(weight: torch.Tensor, split_n: int) -> bool:
+    """Whether the SM103 six-row decode launch of the q_a | kv `weight` (split at `split_n`) can read its packed copy
+    (`csa2_mxfp8_pack_n16_k64`), passed as `weight_n16_k64`. A setup-free predicate."""
+    index = weight.device.index if weight.device.index is not None else torch.cuda.current_device()
+    return (
+        tuple(weight.shape) == (1792, 5120)
+        and split_n == 1280
+        and weight.dtype == torch.float8_e4m3fn
+        and _sm103(index)
+    )
+
+
+def csa2_mxfp8_pack_n16_k64(weight: torch.Tensor) -> torch.Tensor:
+    """`weight` with its bytes in `[N/16, K/64, 16, 64]` order, the low-M kernel's load order (a setup helper)."""
+    from tensorrt_llm._torch.modules.low_m_gemm import pack_n16_k64
+
+    return pack_n16_k64(weight)
 
 
 def csa2_mxfp8_epilogue_rope(m: int, weight: torch.Tensor, rms_norm: bool = False) -> bool:
@@ -85,6 +151,15 @@ def csa2_mxfp8_epilogue_rope(m: int, weight: torch.Tensor, rms_norm: bool = Fals
     caller that rotates the query elsewhere (the direct decode does it as it loads) must not rotate it twice. Never with
     a folded `rms_norm` (see `Csa2Mxfp8Linear.__call__`). A setup-free predicate."""
     return not rms_norm and _lowm_fits(m, weight.shape[0], weight.shape[1], weight)
+
+
+def csa2_mxfp8_folds_norm_and_rope(
+    m: int, weight: torch.Tensor, rope_head: int, sm107_ll: bool
+) -> bool:
+    """Whether `csa2_mxfp8_linear` of `m` rows folds a norm and the RoPE of `rope_head`-wide heads into one low-M launch
+    (the SM107 LL index q_b, whose epilogue scales a column and its RoPE partner by the same 1/rms). Shapes only."""
+    n, k = weight.shape
+    return lowm_decode_sm107_part(m, n, k, 0, (None, None, rope_head), True, sm107_ll) == "IDX_QB"
 
 
 _DENSE_MIN_ROWS = 1024  # the persistent CuTe DSL GEMM beats the autotuned CUTLASS one from here on (GB300, O-B shape)
@@ -312,6 +387,12 @@ def _quantized_gemm(data, a_scale, weight, scale_sw, alpha, out=None, native_eag
             data, a_scale, weight, scale_sw, alpha, torch.bfloat16
         )
         return y if out is None else out.copy_(y)
+    if not native_eager:
+        # SM107: the K64 GEMM's row bands (alpha is the checkpoint's unit alpha: the UE8M0 scales carry the
+        # whole scale); None outside them
+        y = sm107_mxfp8_gemm(data, a_scale, weight, scale_sw, out=out)
+        if y is not None:
+            return y
     if _dense(m, n, k, graph=graph) and (
         not capturing or dense_mxfp8_gemm_compiled(data.device, n, k, m)
     ):
@@ -339,6 +420,9 @@ def csa2_mxfp8_gemm_prewarm(device: torch.device, n: int = 1024, k: int = 1024) 
     key = device.index if device.index is not None else torch.cuda.current_device()
     if key in _prewarmed or torch.cuda.is_current_stream_capturing():
         return ()
+    sm107_mxfp8_gemm_prewarm(
+        device
+    )  # the SM107 decode-step and decoder-half tactics, before any capture
     weight = torch.zeros(n, k, dtype=torch.float8_e4m3fn, device=device)
     scale_sw = mxfp8_swizzled_scales(
         torch.full((n, k // _BLOCK), 127, dtype=torch.uint8, device=device)
@@ -361,23 +445,109 @@ class Csa2Mxfp8Linear(OpWrapper):
     `x` bf16 `[M, K]` (unit column stride), `weight` E4M3 `[N, K]`, `scale` uint8 `[N, K/32]`, `scale_sw` its swizzled
     form, `alpha` fp32 `[1]` ones. `rms_norm = (gamma bf16 [K], eps)` projects `rms_norm(x) * gamma`.
     `rope = (pos int32 [M], table fp32 [P, 2, 32], head_dim)` rotates (interleaved pairs, the engine's table) the last
-    64 columns of every `head_dim`-wide head of the output. Any M
-    works; the kernel is chosen by M (see the module docstring).
+    64 columns of every `head_dim`-wide head of the output (`rope_pdl`: a separate rotation runs as a PDL dependent).
+    Any M works; the kernel is chosen by M (see the module docstring). `sm107_ll` (fixed at load): tep8 one-request
+    decode on `lowm_decode_sm107` parts (another FP32 order); `sm103_ll` (fixed at load): the tep8 one-request decode
+    on SM103, its launches of up to 8 rows in the swapped two-tile form (the same bits); `release_at_exit` /
+    `rope_ready` change launch timing only. `weight_n16_k64` (fixed at load, `csa2_mxfp8_packs_n16_k64`): `weight`'s
+    packed copy, which the six-row low-M launch reads instead (the same bits); `early_qkv` (with it and PDL): that
+    launch converts its first weight chunks before its dependency wait.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: q_a | kv fused projection of six rows, split output",
             spec=dict(m=6, n=1792, k=5120, split_n=1280, graph=True),
         ),
         Cell(
+            why="tep8 decode, one row: q_a | kv, split output (SM103/SM107: the swapped two-tile launch, first row)",
+            spec=dict(m=1, n=1792, k=5120, split_n=1280, graph=True, sm103_ll=True),
+        ),
+        Cell(
+            why="tep8 SM103 LL decode: q_a | kv of six rows from the packed weight copy (`weight_n16_k64`)",
+            spec=dict(m=6, n=1792, k=5120, split_n=1280, graph=True, packed=True, arch=Arch.SM_103),
+        ),
+        Cell(
+            why="tep8 SM103 TP16 LL decode: the packed q_a | kv, first weight chunks converted early (`early_qkv`)",
+            spec=dict(
+                m=6,
+                n=1792,
+                k=5120,
+                split_n=1280,
+                graph=True,
+                packed=True,
+                early_qkv=True,
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="tep8 decode, eight rows: q_b with the norm folded in (SM103/SM107: the last swapped row count)",
+            spec=dict(m=8, n=4096, k=1280, rms=True, graph=True, sm103_ll=True),
+        ),
+        Cell(
+            why="tep8 LL decode: an index source's late q_b of six rows, norm folded in, launched with release_at_exit",
+            spec=dict(m=6, n=4096, k=1280, rms=True, graph=True, release_at_exit=True),
+        ),
+        Cell(
+            why="tep8 verify of two requests (12 rows): q_a | kv (SM107: two tiles, no swap)",
+            spec=dict(m=12, n=1792, k=5120, split_n=1280, graph=True),
+        ),
+        Cell(
+            why="tep8 decode, 16 rows: o_b (SM107: two tiles, no swap, the low-M kernel's last row tile)",
+            spec=dict(m=16, n=5120, k=1024, graph=True),
+        ),
+        Cell(
+            why="tep8 verify of two requests (12 rows): index q_b with its RoPE in the epilogue (SM107: one tile)",
+            spec=dict(m=12, n=4096, k=1280, rope=128, graph=True),
+        ),
+        Cell(
             why="tep8 decode: q_b of 8 heads with the q_norm folded in and the RoPE in the epilogue",
-            spec=dict(m=6, n=4096, k=1280, rope=512, rms=True, graph=True),
+            spec=dict(m=6, n=4096, k=1280, rope=512, rms=True, graph=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 decode: index q_b (32 heads of 128) with RoPE, norm folded in",
-            spec=dict(m=6, n=4096, k=1280, rope=128, rms=True, graph=True),
+            spec=dict(m=6, n=4096, k=1280, rope=128, rms=True, graph=True, sm103_ll=True),
+        ),
+        Cell(
+            why="tep8 LL decode on SM107 (`sm107_ll`), index q_b: an index source's six rows, RoPE in the epilogue",
+            spec=dict(m=6, n=4096, k=1280, rope=128, graph=True, ll=True, sm103_ll=True),
+        ),
+        Cell(
+            why="tep8 LL decode on SM107 (`sm107_ll`), index q_b over the raw latent: norm and RoPE both folded in",
+            spec=dict(m=6, n=4096, k=1280, rope=128, rms=True, graph=True, ll=True),
+        ),
+        Cell(
+            why="tep8 LL decode on SM107 (`sm107_ll`), q_a | kv: six rows, K over 20 warps",
+            spec=dict(m=6, n=1792, k=5120, split_n=1280, graph=True, ll=True),
+        ),
+        Cell(
+            why=(
+                "tep8 LL decode on SM107 (`sm107_ll`), late q_b: an index source's six rows over the normalized "
+                "latent, K over 10 warps, launched with release_at_exit"
+            ),
+            spec=dict(m=6, n=4096, k=1280, graph=True, ll=True, release_at_exit=True),
+        ),
+        Cell(
+            why=(
+                "tep8 LL index q_b on SM107 (`sm107_ll`) over the raw latent, `rope_ready`: its RoPE operands load "
+                "before its dependency wait"
+            ),
+            spec=dict(
+                m=6, n=4096, k=1280, rope=128, rms=True, graph=True, ll=True, rope_ready=True
+            ),
+        ),
+        Cell(
+            why="the DSpark draft's q_a | kv, five rows, split output (SM107: the `lowm_qkva_sm107` kernel)",
+            spec=dict(m=5, n=1792, k=5120, split_n=1280, graph=True),
+        ),
+        Cell(
+            why="the DSpark draft's main_proj slice, five rows (SM107: the `lowm_decode_sm107` MP part)",
+            spec=dict(m=5, n=5120, k=1920, graph=True),
+        ),
+        Cell(
+            why="the DSpark draft's main_proj slice, six rows (SM107: the `lowm_decode_sm107` MP part)",
+            spec=dict(m=6, n=5120, k=1920, graph=True),
         ),
         Cell(
             why="tep8 decode: o_b, a column slice of one group",
@@ -386,6 +556,10 @@ class Csa2Mxfp8Linear(OpWrapper):
         Cell(
             why="tep8 decode: the larger part (1664) of this rank's 3200 Engram WKV columns, six rows",
             spec=dict(m=6, n=1664, k=6144, graph=True),
+        ),
+        Cell(
+            why="TP16 LL decode: this rank's whole Engram WKV shard (3200 x 6144) in one low-M launch, six rows",
+            spec=dict(m=6, n=3200, k=6144, graph=True, lowm_max_weight_bytes=20 << 20),
         ),
         Cell(
             why="tep8 verify of four requests (24 rows): the quantized GEMM",
@@ -425,6 +599,34 @@ class Csa2Mxfp8Linear(OpWrapper):
             spec=dict(m=1280, n=1792, k=5120, split_n=1280),
         ),
         Cell(why="dep8 step of 1280 rows: o_b over 8 groups", spec=dict(m=1280, n=5120, k=8192)),
+        Cell(
+            why="SM107 dep decode graph step of 255 rows (DEP16, 51 requests x 5): q_a | kv on the K64 band",
+            spec=dict(m=255, n=1792, k=5120, split_n=1280, graph=True),
+        ),
+        Cell(
+            why="dep decode graph step of 255 rows: index q_b, its RoPE a programmatic dependent (`rope_pdl`)",
+            spec=dict(m=255, n=4096, k=1280, rope=128, graph=True, rope_pdl=True),
+        ),
+        Cell(
+            why="SM107 dep decode graph step of 960 rows (DEP16, 240 requests x 4): o_b on the K64 band",
+            spec=dict(m=960, n=5120, k=8192, graph=True),
+        ),
+        Cell(
+            why="SM107 dep2 decoder half of 2520 rows (eager): o_b and q_a | kv on the decoder-half bands",
+            spec=dict(m=2520, n=5120, k=8192),
+        ),
+        Cell(
+            why="dep2 boundary of 8192 rows: q_a | kv over the boundary's MXFP8 copy of its input (`x_mxfp8`)",
+            spec=dict(m=8192, n=1792, k=5120, split_n=1280, x_mxfp8=True),
+        ),
+        Cell(
+            why="SM107 dep2 context chunk of 12288 rows: o_b on the (512, 256) K64 tile",
+            spec=dict(m=12288, n=5120, k=8192),
+        ),
+        Cell(
+            why="SM107 dep2 context chunk of 49152 rows: q_a | kv on the (512, 256) K64 tile",
+            spec=dict(m=49152, n=1792, k=5120, split_n=1280),
+        ),
     )
     note = """
     Small decode-graph steps (cells with `graph`, run under `flashinfer_mxfp8_decode_graph_capture`) are exact
@@ -445,17 +647,49 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        release_at_exit: bool = False,
+        rope_pdl: bool = False,
+        sm107_ll: bool = False,
+        lowm_max_weight_bytes: int = _LOWM_MAX_WEIGHT_BYTES,
+        rope_ready: bool = False,
+        weight_n16_k64: Optional[torch.Tensor] = None,
+        early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         m, k = x.shape
         n = weight.shape[0]
-        if _lowm_fits(m, n, k, weight):
+        if _lowm_fits(m, n, k, weight, lowm_max_weight_bytes):
             x = x if x.is_contiguous() else x.contiguous()
             from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
-            # The kernel's epilogue RoPE rotates each column with its pair partner, and only the column itself carries
-            # the folded norm's per-row 1/rms: with both folded in, rows whose RMS is not ~1 come out wrong. As the
-            # engine's small-M query projection does, fold the norm only and rotate after the GEMM.
-            fold_rope = rope is not None and rms_norm is None
+            # the packed launch is the plain q_a | kv projection's: no RoPE, no norm, its early trigger
+            if (
+                weight_n16_k64 is not None
+                and m == _PACKED_ROWS
+                and rope is None
+                and rms_norm is None
+                and not release_at_exit
+            ):
+                return mxfp8_lowm_linear(
+                    x,
+                    weight_n16_k64,
+                    scale,
+                    split_n=split_n,
+                    n_tiles=2,
+                    mma_options=(True, True),
+                    packed_n16_k64=True,
+                    prefix_chunks=_EARLY_QKV_CHUNKS if early_qkv else 0,
+                )
+
+            # With the norm folded in, the RoPE runs after the GEMM as in the engine's small-M query projection, except
+            # where one launch folds both (`csa2_mxfp8_folds_norm_and_rope`).
+            fold_rope = rope is not None and (
+                rms_norm is None
+                or (not split_n and csa2_mxfp8_folds_norm_and_rope(m, weight, rope[2], sm107_ll))
+            )
+            n_tiles, mma_options = csa2_lowm_launch(
+                m, n, weight.device, epilogue_rope=fold_rope, sm103_ll=sm103_ll
+            )
             if rope is None or fold_rope:
                 return mxfp8_lowm_linear(
                     x,
@@ -464,11 +698,22 @@ class Csa2Mxfp8Linear(OpWrapper):
                     split_n=split_n,
                     rope=rope if fold_rope else None,
                     rms_norm=rms_norm,
+                    n_tiles=n_tiles,
+                    mma_options=mma_options,
+                    release_at_exit=release_at_exit,
+                    sm107_ll=sm107_ll,
+                    rope_ready=rope_ready,
                 )
             # a separate RoPE rotates the whole output, then it is split (as the eager path and the reference do)
-            y = mxfp8_lowm_linear(x, weight, scale, rms_norm=rms_norm)
+            y = mxfp8_lowm_linear(
+                x, weight, scale, rms_norm=rms_norm, n_tiles=n_tiles, mma_options=mma_options,
+                release_at_exit=release_at_exit, sm107_ll=sm107_ll,
+            )  # fmt: skip
             csa2_rope_inplace(
-                y.view(m, n // rope[2], rope[2]), rope[0], rope[1].reshape(rope[1].shape[0], -1)
+                y.view(m, n // rope[2], rope[2]),
+                rope[0],
+                rope[1].reshape(rope[1].shape[0], -1),
+                pdl=rope_pdl,
             )
             return (y[:, :split_n], y[:, split_n:]) if split_n else y
         if x_mxfp8 is not None and rms_norm is None:
@@ -494,7 +739,10 @@ class Csa2Mxfp8Linear(OpWrapper):
         y = _quantized_gemm(data, a_scale, weight, scale_sw, alpha, native_eager=native_eager)
         if rope is not None:
             csa2_rope_inplace(
-                y.view(m, n // rope[2], rope[2]), rope[0], rope[1].reshape(rope[1].shape[0], -1)
+                y.view(m, n // rope[2], rope[2]),
+                rope[0],
+                rope[1].reshape(rope[1].shape[0], -1),
+                pdl=rope_pdl,
             )
         return (y[:, :split_n], y[:, split_n:]) if split_n else y
 
@@ -510,9 +758,18 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        release_at_exit: bool = False,
+        rope_pdl: bool = False,
+        sm107_ll: bool = False,
+        lowm_max_weight_bytes: int = _LOWM_MAX_WEIGHT_BYTES,
+        rope_ready: bool = False,
+        weight_n16_k64: Optional[torch.Tensor] = None,
+        early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """fp32 product with the dequantized weight (activation unquantized),
-        then the RoPE of `csa2_rope_tail.reference`."""
+        """fp32 product with the dequantized weight, then `csa2_rope_tail.reference`'s RoPE; `release_at_exit`,
+        `sm107_ll`, `sm103_ll`, `lowm_max_weight_bytes`, `rope_ready`, `weight_n16_k64` and `early_qkv` pick launches
+        only: ignored here."""
         m, k = x.shape
         a = x.float()
         if rms_norm is not None:
@@ -540,6 +797,14 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        release_at_exit: bool = False,
+        rope_pdl: bool = False,
+        sm107_ll: bool = False,
+        lowm_max_weight_bytes: int = _LOWM_MAX_WEIGHT_BYTES,
+        rope_ready: bool = False,
+        weight_n16_k64: Optional[torch.Tensor] = None,
+        early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> None:
         m, k = x.shape
         n = weight.shape[0]
@@ -564,6 +829,15 @@ class Csa2Mxfp8Linear(OpWrapper):
             assert n % rope[2] == 0 and rope[2] > 64
         if rms_norm is not None:
             assert rms_norm[0].dtype == torch.bfloat16 and rms_norm[0].shape == (k,)
+        assert not release_at_exit or _lowm_fits(m, n, k, weight, lowm_max_weight_bytes), (
+            "release_at_exit is the low-M kernel's (its dependents launch only at its completion)"
+        )
+        if weight_n16_k64 is not None:
+            assert csa2_mxfp8_packs_n16_k64(weight, split_n), "the SM103 q_a | kv weight"
+            assert torch.equal(
+                weight_n16_k64.view(torch.uint8), csa2_mxfp8_pack_n16_k64(weight).view(torch.uint8)
+            ), "weight_n16_k64 is the packed copy of this weight"
+        assert not early_qkv or weight_n16_k64 is not None, "early_qkv is the packed launch's"
 
 
 csa2_mxfp8_linear = Csa2Mxfp8Linear()

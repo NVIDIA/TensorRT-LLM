@@ -1251,9 +1251,7 @@ def _run_fc2(
             k_valid=valid_intermediate_size,
         )
     if record:
-        state = _capture_state()
-        _LAST_FC2.ptr = out.data_ptr()
-        _LAST_FC2.node = (state[0], state[1][0]) if state and len(state[1]) == 1 else None
+        record_fc2(out)
     return [out, expert_weights, expanded_idx_to_permuted_idx]
 
 
@@ -1293,7 +1291,7 @@ class _Fc2Record:
     node: Optional[Tuple[int, int]] = None
 
 
-#: The last recorded CuTe FC2 (:func:`run_cute_fc2`).
+#: The last recorded CuTe FC2 (:func:`record_fc2`).
 _LAST_FC2 = _Fc2Record()
 
 
@@ -1319,6 +1317,14 @@ def _node_id(node: object) -> int:
         return int(node)
     except TypeError:
         return int(node.getPtr())
+
+
+def record_fc2(out: torch.Tensor) -> None:
+    """Record a CuTe FC2 launch's output and its CUDA graph dependency for the next fused reduction
+    (:func:`precedes`)."""
+    state = _capture_state()
+    _LAST_FC2.ptr = out.data_ptr()
+    _LAST_FC2.node = (state[0], state[1][0]) if state and len(state[1]) == 1 else None
 
 
 def precedes(fc2: torch.Tensor) -> Tuple[bool, str]:

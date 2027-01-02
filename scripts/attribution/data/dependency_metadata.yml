@@ -82,6 +82,10 @@ flashinfer/0.7.3:
   copyright: 970827161c4512d5d86e2adc767f90f8
   license: 01021924a2aebc83995d0bc3ab8ba893
   source: https://github.com/flashinfer-ai/flashinfer/tree/v0.7.3
+flashmla-csa2/15f13e5030374295491c5ce31b02d7e63a7772c6:
+  copyright: 4fa265b9ed5c3e33f2824de6a4676bfc
+  license: 452b3ef002dc6ec283fb723f0dd84997
+  source: https://github.com/deepseek-ai/FlashMLA/tree/15f13e5030374295491c5ce31b02d7e63a7772c6
 flashmla/15f13e5030374295491c5ce31b02d7e63a7772c6:
   license: 452b3ef002dc6ec283fb723f0dd84997
   source: https://github.com/deepseek-ai/FlashMLA/tree/15f13e5030374295491c5ce31b02d7e63a7772c6

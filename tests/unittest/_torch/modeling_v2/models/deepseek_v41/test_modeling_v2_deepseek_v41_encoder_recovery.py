@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Encoder recovery (stock's CED replay) on the dep and tep8 targets, as the dep2 target and stock apply it.
+"""Encoder recovery (stock's CED replay) on the dep, tep8 and dep16 targets, as the dep2 target and stock apply it.
 
 With block reuse a context request whose Encoder pages were not kept gets an `EncoderReplay`: its chunk starts at the
 replay start and its rows below the replay's Global end are historical. The core reads the plans of the engine's
@@ -30,12 +30,16 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="imports the target (CUDA build)"
 )
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
-TARGETS = ["dep", "tep8_moe_tp4_ep2"]
+TARGETS = {
+    "dep": "flash_nvfp4__sm_103__dep",
+    "tep8_moe_tp4_ep2": "flash_nvfp4__sm_103__tep8_moe_tp4_ep2",
+    "dep16": "flash_nvfp4__sm_107__dep16",
+}
 DEV = "cuda"
 
 
 def _modules(target):
-    base = f"{_PKG}.flash_nvfp4__sm_103__{target}"
+    base = f"{_PKG}.{TARGETS[target]}"
     return importlib.import_module(f"{base}.modeling"), importlib.import_module(f"{base}.attention")
 
 
@@ -97,12 +101,12 @@ def test_a_failed_forward_leaves_the_replay_pending(target):
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_the_context_step_reads_from_the_recovery_floor_and_knows_the_global_end(target):
-    """dep builds the floor per row in `PrefillTarget.forward`; tep8 per request in `_step_ctx`. Neither carries one
-    without a recovery, nor on a generation step."""
+    """dep and dep16 build the floor per row in `PrefillTarget.forward`; tep8 per request in `_step_ctx`. None carries
+    one without a recovery, nor on a generation step."""
     mod, att = _modules(target)
     pos = torch.tensor([8, 9, 10, 100, 101], dtype=torch.int32, device=DEV)
     rid = torch.tensor([0, 0, 0, 1, 1], device=DEV)
-    if target == "dep":
+    if target in ("dep", "dep16"):
         seen = []
         step = NS(capturing=False, positions=pos, bounds=[(0, 3), (3, 5)], tok_req=rid)
         core = NS(
@@ -210,6 +214,7 @@ def test_on_step_seeds_the_look_back_before_the_replay_start(target):
         engram_slots=EngramHistorySlots(mod._RING, -7, mod._MAX_REQS, DEV),
         cfg=NS(engram_max_ngram_size=3), _prev_reqs=0, _prev_ids=None, _staging={},
         engram_hash=NS(token_map=torch.arange(vocab, device=DEV, dtype=torch.int64) * 3),
+        _host_token_map=None,
     )  # fmt: skip
     tokens = [(7 * i + 1) % vocab for i in range(64)]
     ranges = []

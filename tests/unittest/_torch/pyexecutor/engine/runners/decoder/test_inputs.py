@@ -264,8 +264,9 @@ def _input_preparer(**config_changes: Any) -> DecoderInputPreparer:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("slab_args", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
+def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool, slab_args: bool) -> None:
     config = decoder_config(
         spec_config=MTPDecodingConfig(max_draft_len=1),
         max_batch_size=2,
@@ -273,7 +274,11 @@ def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
         steady_decode_prepare=True,
         enable_attention_dp=True,
     )
-    hooks = RuntimeHooks(numa_local_pinned_buffers=enabled, pack_spec_rng_uploads=True)
+    hooks = RuntimeHooks(
+        numa_local_pinned_buffers=enabled,
+        pack_spec_rng_uploads=True,
+        steady_stage_slab_args=slab_args,
+    )
     inputs = input_preparer(
         config,
         model=SimpleNamespace(runtime_hooks=hooks),
@@ -288,10 +293,15 @@ def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
         inputs.attach_cuda_graph_runners(Mock(enabled=True), None)
 
     assert inputs._steady_mtp is not None
+    # Only a model that opts in launches with its arguments in front of the staged words.
+    assert inputs._steady_mtp.packed_args is slab_args
     selected, unused = (numa, native) if enabled else (native, numa)
     unused.assert_not_called()
     options = {"enabled": True} if enabled else {}
-    slab = call(inputs._steady_mtp.slab_capacity, dtype=torch.int32, pin_memory=True, **options)
+    header = steady_spec_prepare.DECODE_HEADER_INT32 if slab_args else 0
+    slab = call(
+        header + inputs._steady_mtp.slab_capacity, dtype=torch.int32, pin_memory=True, **options
+    )
     rng = call(2 * config.max_batch_size, dtype=torch.int64, pin_memory=True, **options)
     depth = steady_spec_prepare._RING
     assert selected.call_args_list == [slab] * depth + [rng] * depth

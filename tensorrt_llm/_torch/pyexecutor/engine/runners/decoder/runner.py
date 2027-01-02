@@ -238,6 +238,9 @@ class DecoderRunner(ScheduledModelRunner):
     copy_plan: CopyPlan = CopyPlan()
     # This engine's copier (None: an empty plan), active only during its own forward.
     _copier: DeviceCopier | None = None
+    # Recorded where a forward's own work starts, for the warmup placement's live-row upload beside it
+    # (RuntimeHooks.warmup_placement_side_upload).
+    _placement_start: torch.cuda.Event | None = None
     # Whether a batch may keep the greedy tokens a forward sampled in place of the logits. False when the executor
     # runs a guided decoder, which reads the logits of every batch.
     keep_greedy_only_outputs = True
@@ -1010,6 +1013,17 @@ class DecoderRunner(ScheduledModelRunner):
                 and not self.cuda_graph_runner.needs_capture(key)
             ):
                 device_copy.begin()
+            placement_start = None
+            if (
+                self.runtime_hooks.warmup_placement_side_upload
+                and moe_warmup_placement.counting()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # The warmup expert placement's live-row inputs go up beside the input preparation.
+                if self._placement_start is None:
+                    self._placement_start = torch.cuda.Event()
+                placement_start = self._placement_start
+                placement_start.record()
             spec_worker = None
             try:
                 with self._cuda_graph_metadata_prepare_scope(
@@ -1053,7 +1067,9 @@ class DecoderRunner(ScheduledModelRunner):
                 if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
                     # The warmup expert placement counts only the live rows (no attention-DP
                     # dummies or graph padding) and, with min_pos, rows far into their response.
-                    moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
+                    moe_warmup_placement.set_live_rows(
+                        execution_requests, runtime_draft_len, placement_start
+                    )
                 # A drafter that keeps its context KV in the target's KV cache manager binds this step's
                 # requests to their draft pages from host state, so outside CUDA graphs.
                 if spec_metadata is not None:

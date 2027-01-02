@@ -2083,6 +2083,10 @@ def _varlen_cache_for(dtype: torch.dtype) -> dict:
 _WIDE_CTA_ROWS = (149, 296)
 _ADAPTIVE_SPLIT_MIN_N = 262144
 _ADAPTIVE_SPLIT_MAX_ROWS = 160
+# (rows, k, page rows, route tuple) of the SM103 deterministic folded launch whose owner scan has a shorter form
+_SHORT_SCAN_SHAPE = (6, 512, 64, (1024, 8, 1, 256, 8))
+_SHORT_SCAN_TUPLE = (1024, 2, 1, 256, 8)  # the shorter form: two vectors per thread
+_SHORT_SCAN_MIN_COLUMNS = 65536  # 64K: the shorter form is verified above this many columns
 
 
 def _remap_bs_shift(block_size: int) -> int:
@@ -2701,6 +2705,51 @@ def _sm103_fp32_clus_push_fused(
         and cluster_size >= 4
         and n_kernel > _SM103_FP32_CLUS_PUSH_FUSED_MIN_N
     )
+
+
+# Deterministic folded launches take PDL and, on SM107, the SM103 FP32 merge rule (the same picks and bits).
+_DET_FOLD_LOGGED: set = set()
+
+
+def _det_fold_options(
+    compile_kwargs: dict,
+    tpl: tuple,
+    n_kernel: int,
+    k: int,
+    num_rows: int,
+    sm_version: int,
+    pdl: bool,
+) -> dict:
+    """The ``get_compiled__clus`` options of a deterministic launch that folds the finalize (see above)."""
+    options = dict(compile_kwargs, pdl=bool(pdl))
+    cluster_size = int(tpl[4])
+    # (the SM103 FP32 shape rule, `_sm103_fp32_clus_push_fused`)
+    if (
+        sm_version == 107
+        and k <= 1024
+        and cluster_size >= 4
+        and n_kernel > _SM103_FP32_CLUS_PUSH_FUSED_MIN_N
+    ):
+        options["push_merge"] = True
+        options["fused_merge"] = True
+    form = (
+        cluster_size,
+        int(tpl[1]),
+        k,
+        num_rows,
+        bool(pdl),
+        bool(options.get("push_merge", False)),
+    )
+    if form not in _DET_FOLD_LOGGED:
+        _DET_FOLD_LOGGED.add(form)
+        from tensorrt_llm.logger import logger
+
+        logger.info(
+            f"GVR deterministic fold: {num_rows} rows, k {k}, {cluster_size} CTAs per row (U {int(tpl[1])}), "
+            f"PDL {'on' if pdl else 'off'}, push + fused merges {'on' if form[5] else 'off'}, "
+            "the paged finalize in the launch"
+        )
+    return options
 
 
 def _route_fp32_varlen(
@@ -4539,6 +4588,7 @@ def run_varlen(
     finalize: dict | None = None,
     remap: dict | None = None,
     adaptive_split: bool = False,
+    short_scan: bool = False,
 ) -> None:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
@@ -4548,7 +4598,12 @@ def run_varlen(
     ``wide_cta_rows=True`` opts non-split gvr_main plans of ``_WIDE_CTA_ROWS``-row batches into
     1,024-thread CTAs; Rubin retains the sampling slab for envelopes <= 16K at K <= 1,024.
     FP32 supports ``pdl``, ``r_cap`` and the CSA2 paged ``finalize`` descriptor.
-    The cluster kernel sets ``finalize["done"]`` when it runs this operation.
+    The cluster kernel sets ``finalize["done"]`` when it runs this operation. A
+    deterministic launch takes ``pdl`` only with the fold (``_det_fold_options``); under CUDA
+    graph capture its fold must already be compiled (it never falls back to the unfolded launch).
+    ``short_scan`` (with ``finalize``): an SM103 deterministic folded launch of
+    ``_SHORT_SCAN_SHAPE`` scans two vectors per thread with a fused histogram merge where that
+    form is compiled; the same picks.
 
     ``remap`` uses ``req_id``, ``block_table``, ``block_size``, ``stride_factor`` and ``layer_id``
     to convert local token indices to global KV-pool indices. It excludes ``values`` and
@@ -4737,6 +4792,7 @@ def run_varlen(
     fuse_remap = remap_parsed is not None
     remap_bs_shift = remap_parsed.bs_shift if remap_parsed is not None else 0
     remap_sort = bool(det and sorting == "ascending") if fuse_remap else False
+    fold_pdl = bool(pdl)  # a deterministic launch's PDL, taken with the fold
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
     adaptive_split_flag = bool(adaptive_split)
@@ -4795,9 +4851,19 @@ def run_varlen(
         # compiled ABI: (logits, pre_idx, kv_lens, out, n_env, npad, k,
         #                SCAP, CMP, dead DYN x5)
         fn = None
-        if finalize is not None and not det and k % 2 == 0 and k <= 1024:
+        if finalize is not None and k % 2 == 0 and k <= 1024:
             # Each row's rank-0 CTA also runs CSA2's paged finalize (not compiled in a capture).
             tpl, compile_kwargs = lc[3]
+            if det:
+                compile_kwargs = _det_fold_options(
+                    compile_kwargs,
+                    tpl,
+                    int(lc[2][0]),
+                    k,
+                    num_rows,
+                    _unpack_device_profile(profile)[1],
+                    fold_pdl,
+                )
             fn = _device().get_compiled__clus(
                 tpl,
                 **compile_kwargs,
@@ -4805,6 +4871,32 @@ def run_varlen(
                 fin_page=int(finalize["page"]),
                 cached_only=_is_capturing(),
             )
+            if (
+                fn is not None
+                and det
+                and fold_pdl
+                and short_scan
+                and nn == cr == 1
+                and n_env > _SHORT_SCAN_MIN_COLUMNS
+                and (num_rows, k, int(finalize["page"]), tpl) == _SHORT_SCAN_SHAPE
+                and _unpack_device_profile(profile)[1] == 103
+            ):
+                # The route cache serves other callers: its tuple and options stay unchanged.
+                short = _device().get_compiled__clus(
+                    _SHORT_SCAN_TUPLE,
+                    **dict(compile_kwargs, fused_merge=True),
+                    fin_k=k,
+                    fin_page=_SHORT_SCAN_SHAPE[2],
+                    cached_only=_is_capturing(),
+                )
+                if short is not None:
+                    fn = short
+            if fn is None and det:
+                # the deterministic fold never falls back to the unfolded launch + a separate finalize
+                raise RuntimeError(
+                    "run_varlen(deterministic=True, finalize=...): the folded launch is not compiled for this "
+                    "shape; warm up before CUDA graph capture"
+                )
         if fn is not None:
             valid = finalize["valid"].view(torch.uint8)
             fn(

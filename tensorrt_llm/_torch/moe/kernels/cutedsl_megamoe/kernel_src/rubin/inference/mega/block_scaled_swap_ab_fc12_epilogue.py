@@ -10,28 +10,31 @@ evaluated at runtime to drive metadata lookup and destination pointer math.
 """
 
 import dataclasses
-import math
 from typing import Any, Callable, ClassVar, List, Literal, Optional, Tuple, Type, Union
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int64, T
-from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cute.typing import AddressSpace
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
+import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
+from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.typing import AddressSpace
+from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 
+from .....api import (
+    ImplDesc,
+    KernelComponent,
+    OptionalRequirement,
+    ProblemDesc,
+    StaticOrRuntimeIntegerType,
+)
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
 from .....communication.token_protocol import TokenSrcMetadata
-from .....quant_def import CombineFormat, QuantKind
-from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from .....helpers.constants import Nvfp4E2M1RcpLimit, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max
+from .....helpers.constants import Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max, Nvfp4E2M1RcpLimit
 from .....helpers.cute_py_helpers import tcgen05_block_scaled_acc_dtype
-from .....helpers.dsl_helpers import ReadyFlag, wait_ready, mark_alignment
+from .....helpers.dsl_helpers import ReadyFlag, mark_alignment, wait_ready
 from .....helpers.flag_batch import make_flag_batch_tracker
 from .....helpers.iket_compat import iket
 from .....helpers.ptx_helpers import (
@@ -44,9 +47,10 @@ from .....helpers.ptx_helpers import (
     situ_pair_tanh_approx,
 )
 from .....helpers.smem_workspace import SmemRegion, SmemWorkspace
+from .....quant_def import CombineFormat, QuantKind
 from ....function_mapping import CoordinateSpace, FunctionMapping
-from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
 from ....schedulers.base import SchedulerConsumer
+from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
 from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
 
 
@@ -900,6 +904,8 @@ class SwapABGatedActEpilogue(KernelComponent):
     # Default for subclasses with their own __init__ (local_mega): the plain combine plane. The
     # gen-phase kernel opts into the bit-inverted, self-validating plane through impl_desc.
     combine_ll_encoded: bool = False
+    # The FC2 store pushes E2M1 codes plus BF16 per-16 maxima into the BF16-sized plane (TopkReduceNvfp4Wire reads it).
+    fc2_wire_nvfp4: bool = False
 
     _EpilogueSyncWaitBarId = 1  # Arrive and wait only
     _EpilogueAsyncBarIdBase = 4  # Some arrive, the others arrive and wait
@@ -923,6 +929,10 @@ class SwapABGatedActEpilogue(KernelComponent):
     epilogue_warpgroups = 1
     two_epilogue_warpgroups = False
     fc1_splits_token_halves = False
+    # Warpgroup 1's sync barrier; a kernel whose other roles use barrier 3 sets a free id on its instance.
+    warpgroup1_sync_barrier_id = 3
+    # Free the accumulator after the last valid subtile's last TMEM access (single warpgroup), overlapping the next MMAs.
+    early_accumulator_release: ClassVar[bool] = True
     use_tanh_sigmoid = False
 
     @classmethod
@@ -960,6 +970,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             "token_back_push_data": OptionalRequirement(bool),
             "token_back_ready_granularity": OptionalRequirement(str),
             "combine_ll_encoded": OptionalRequirement(bool),
+            "fc2_wire_nvfp4": OptionalRequirement(bool),
             "epilogue_warpgroups": OptionalRequirement(int),
             "fc2_output_ring_blocks": OptionalRequirement(int),
         }
@@ -993,6 +1004,8 @@ class SwapABGatedActEpilogue(KernelComponent):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        # Off unless the kernel opts in (the gen-phase kernel at >= 512-row buckets); the ClassVar is the master switch.
+        self.early_accumulator_release = False
 
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
         self.acc_dtype = tcgen05_block_scaled_acc_dtype
@@ -1080,6 +1093,9 @@ class SwapABGatedActEpilogue(KernelComponent):
             raise ValueError(
                 "combine_ll_encoded needs the plain bf16 UBLK combine store with a standalone top-k reduce."
             )
+        self.fc2_wire_nvfp4 = bool(impl_desc.get("fc2_wire_nvfp4", False))
+        if self.fc2_wire_nvfp4 and not self.combine_ll_encoded:
+            raise ValueError("The FC2 NVFP4 wire needs the polled BF16-sized plane.")
         if (
             not 1 <= self.fc1_epi_flag_batch <= self._EpilogueWarpCnt
             or not 1 <= self.fc2_epi_flag_batch <= self._EpilogueWarpCnt
@@ -1112,6 +1128,8 @@ class SwapABGatedActEpilogue(KernelComponent):
             self.fc2_hidden_needs_predicate: bool = False
         else:
             self.fc2_hidden_needs_predicate: bool = True
+        if self.fc2_wire_nvfp4 and self.fc2_hidden_needs_predicate:
+            raise ValueError("The FC2 NVFP4 wire needs whole 128-hidden tiles.")
 
         if isinstance(self.intermediate_gateup_size, int):
             self.intermediate_downproj: Optional[int] = self.intermediate_gateup_size // 2
@@ -1145,6 +1163,8 @@ class SwapABGatedActEpilogue(KernelComponent):
         if type(self.epilogue_warpgroups) is not int or self.epilogue_warpgroups not in (1, 2):
             raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {self.epilogue_warpgroups!r}.")
         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
+        if self.fc2_wire_nvfp4 and self.two_epilogue_warpgroups:
+            raise ValueError("The FC2 NVFP4 wire store runs on one epilogue warpgroup.")
         self.fc1_splits_token_halves = self.two_epilogue_warpgroups and self.subtile_cnt < 2
         if self.two_epilogue_warpgroups:
             # The shared expert's epilogue writes its BF16 FC2 output locally through the TMA store.
@@ -1191,14 +1211,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         return pipeline.NamedBarrier(barrier_id=cls._EpilogueSyncWaitBarId, num_threads=32 * cls._EpilogueWarpCnt)
 
     def _warpgroup_sync_barrier(self, warpgroup_idx) -> pipeline.NamedBarrier:
-        """epilogue_sync_barrier for the four warps of one warpgroup.
-
-        With two warpgroups each needs its own: barrier 1 for warpgroup 0 and 3 for warpgroup 1 (2 belongs to the
-        mainloop's TMEM allocation). With one warpgroup this is epilogue_sync_barrier itself.
-        """
+        """epilogue_sync_barrier for one warpgroup's four warps: barrier 1 for warpgroup 0, warpgroup1_sync_barrier_id
+        for warpgroup 1 (2 is the mainloop's TMEM allocation); with one warpgroup, epilogue_sync_barrier itself."""
         if self.two_epilogue_warpgroups:
             return pipeline.NamedBarrier(
-                barrier_id=cutlass.Int32(self._EpilogueSyncWaitBarId) + cutlass.Int32(2) * warpgroup_idx,
+                barrier_id=cutlass.Int32(self._EpilogueSyncWaitBarId)
+                + cutlass.Int32(self.warpgroup1_sync_barrier_id - self._EpilogueSyncWaitBarId) * warpgroup_idx,
                 num_threads=32 * self._EpilogueWarpCnt,
             )
         return self.epilogue_sync_barrier()
@@ -1299,6 +1317,17 @@ class SwapABGatedActEpilogue(KernelComponent):
                 byte_alignment=128,
             )
 
+        if self.fc2_wire_nvfp4:
+            # 80 B wire rows (bank-conflict free), then eight tail rows for the elected copies' 64 destination pointers.
+            return SmemRegion(
+                name="",
+                kind="tensor",
+                dtype=cutlass.Float4E2M1FN,
+                shape=(self._EpilogueTokenTileSize + 8, _FC2_WIRE_NVFP4_ROW_CODES),
+                stride=(_FC2_WIRE_NVFP4_ROW_CODES, 1),
+                swizzle=None,
+                byte_alignment=128,
+            )
         row_stride_elements = (
             self._Fc2UblkFp8RowStrideBytes
             if self.combine_format.act_dtype.width == 8
@@ -1736,6 +1765,16 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
         acc_pipeline.consumer_wait(acc_consumer_state)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        # Early release (single warpgroup): the last valid subtile frees the accumulator after its TMEM work.
+        early_release = self.early_accumulator_release and not (
+            self.fc1_splits_token_halves or self.two_epilogue_warpgroups
+        )
+        last_subtile = (valid_tokens + cutlass.Int32(self._EpilogueTokenTileSize - 1)) // cutlass.Int32(
+            self._EpilogueTokenTileSize
+        ) - cutlass.Int32(1)
+        if cutlass.const_expr(early_release):
+            if last_subtile < cutlass.Int32(0):
+                acc_pipeline.consumer_release(acc_consumer_state)
 
         for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
             if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
@@ -1759,12 +1798,21 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                             work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared, same_kind
                         )
                 else:
-                    self._whole_subtile(
-                        work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared, same_kind
-                    )
+                    if cutlass.const_expr(early_release):
+                        self._whole_subtile(
+                            work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared,
+                            same_kind, acc_pipeline=acc_pipeline, acc_consumer_state=acc_consumer_state,
+                            release_acc=subtile_idx == last_subtile,
+                        )  # fmt: skip
+                    else:
+                        self._whole_subtile(
+                            work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared,
+                            same_kind,
+                        )  # fmt: skip
 
-        cute.arch.fence_view_async_tmem_load()
-        acc_pipeline.consumer_release(acc_consumer_state)
+        if cutlass.const_expr(not early_release):
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def _whole_subtile(
@@ -1776,11 +1824,19 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         norm_const: Optional[cutlass.Float32],
         is_shared,
         same_kind: cutlass.Constexpr,
+        acc_pipeline=None,
+        acc_consumer_state=None,
+        release_acc=None,
     ):
         """Activate, quantize and store one 64-token subtile; a shared tile of another kind stores through the shared
-        target."""
+        target. With ``acc_pipeline`` (early release), ``release_acc`` frees the accumulator once this subtile's TMEM
+        loads and in-place transposes are done, before its quantize and store."""
         topk_scores = self._preload_topk_scores(work_tile_info, subtile_idx, is_shared)
         two_token = self._subtile_activation(tmem_subtile_tensor, alpha_val)
+        if cutlass.const_expr(acc_pipeline is not None):
+            if release_acc:
+                cute.arch.fence_view_async_tmem_load()
+                acc_pipeline.consumer_release(acc_consumer_state)
         if cutlass.const_expr(same_kind):
             self._subtile_store(work_tile_info, subtile_idx, two_token, topk_scores, norm_const, is_shared)
         else:
@@ -2536,6 +2592,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
                 split_token_halves=base.two_epilogue_warpgroups,
+                wire_nvfp4=base.fc2_wire_nvfp4,
             )
         else:
             self.smem_tensor = None
@@ -2657,21 +2714,34 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
     def __call__(
         self, work_tile_info: SwapAbFc12WorkTileInfo, tmem_acc_tensor: cute.Tensor, acc_pipeline, acc_consumer_state
     ):
+        # Early release (one warpgroup): the last valid subtile frees the accumulator after its TMEM load and reorder.
+        early_release = self.early_accumulator_release and not self.two_epilogue_warpgroups
+        if cutlass.const_expr(self.shared_target is not None):
+            early_release = early_release and not self.shared_target.two_epilogue_warpgroups
         if cutlass.const_expr(self.shared_target is None):
-            self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
+            self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, early_release)
         else:
             if work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear2):
-                self.shared_target._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
+                self.shared_target._run_tile(
+                    work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, early_release
+                )
             else:
-                self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
-        cute.arch.fence_view_async_tmem_load()
-        acc_pipeline.consumer_release(acc_consumer_state)
+                self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, early_release)
+        if cutlass.const_expr(not early_release):
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def _run_tile(
-        self, work_tile_info: SwapAbFc12WorkTileInfo, tmem_acc_tensor: cute.Tensor, acc_pipeline, acc_consumer_state
+        self,
+        work_tile_info: SwapAbFc12WorkTileInfo,
+        tmem_acc_tensor: cute.Tensor,
+        acc_pipeline,
+        acc_consumer_state,
+        early_release: cutlass.Constexpr = False,
     ):
-        """Store one accumulator tile through this target's router and process pipeline."""
+        """Store one accumulator tile through this target's router and process pipeline. With ``early_release`` the
+        last valid subtile frees the accumulator (see ``early_accumulator_release``); otherwise the caller does."""
         # subtile-irrelevant hoist: fc2 alpha scales raw fc2 accumulators before f2fp.
         if cutlass.const_expr(self.optional_epi_args.fc2_alpha is not None):
             alpha_val = self.optional_epi_args.fc2_alpha[work_tile_info.expert_idx]
@@ -2690,6 +2760,12 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         acc_pipeline.consumer_wait(acc_consumer_state, acc_ready)
         self._on_accumulator_complete(work_tile_info)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        last_subtile = (valid_tokens + cutlass.Int32(self._EpilogueTokenTileSize - 1)) // cutlass.Int32(
+            self._EpilogueTokenTileSize
+        ) - cutlass.Int32(1)
+        if cutlass.const_expr(early_release):
+            if last_subtile < cutlass.Int32(0):
+                acc_pipeline.consumer_release(acc_consumer_state)
 
         for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
             if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
@@ -2705,14 +2781,27 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
                             alpha_val=alpha_val,
                         )
                 else:
-                    self.run_subtile(
-                        work_tile_info=work_tile_info,
-                        epilogue_iter_idx=subtile_idx,
-                        subtile_idx=subtile_idx,
-                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
-                        fc2_output_router=fc2_output_router,
-                        alpha_val=alpha_val,
-                    )
+                    if cutlass.const_expr(early_release):
+                        self.run_subtile(
+                            work_tile_info=work_tile_info,
+                            epilogue_iter_idx=subtile_idx,
+                            subtile_idx=subtile_idx,
+                            tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
+                            fc2_output_router=fc2_output_router,
+                            alpha_val=alpha_val,
+                            acc_pipeline=acc_pipeline,
+                            acc_consumer_state=acc_consumer_state,
+                            release_acc=subtile_idx == last_subtile,
+                        )
+                    else:
+                        self.run_subtile(
+                            work_tile_info=work_tile_info,
+                            epilogue_iter_idx=subtile_idx,
+                            subtile_idx=subtile_idx,
+                            tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
+                            fc2_output_router=fc2_output_router,
+                            alpha_val=alpha_val,
+                        )
 
     @cute.jit
     def run_subtile(
@@ -2724,6 +2813,9 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         tmem_subtile_tensor: cute.Tensor,
         fc2_output_router: "Fc2OutputRouter",
         alpha_val: Optional[cutlass.Float32],
+        acc_pipeline=None,
+        acc_consumer_state=None,
+        release_acc=None,
     ):
         process_pipeline = self.process_pipeline
         iket.range_push("fc2.tmem_load")
@@ -2735,6 +2827,11 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         # reorder returns a bare RMEM fragment in the store's expected pre-store
         # distribution; reorder + store are paired 1:1 inside the pipeline.
         pre_store = process_pipeline.post_f2fp_reorder(casted=casted, tmem_subtile_view=tmem_subtile_tensor)
+        if cutlass.const_expr(acc_pipeline is not None):
+            # Early release: this subtile's TMEM work (load, reorder) is this thread's last for the tile.
+            if release_acc:
+                cute.arch.fence_view_async_tmem_load()
+                acc_pipeline.consumer_release(acc_consumer_state)
         iket.range_pop()
         iket.range_push("fc2.store")
         process_pipeline.store_function(
@@ -3451,6 +3548,236 @@ def fc2_ublk_store_function_impl(
     smem_read_write_bar.arrive_and_wait()
 
 
+@dsl_user_op
+def _quant16_bf16x2_to_e2m1_wire(
+    p0: cutlass.Int32,
+    p1: cutlass.Int32,
+    p2: cutlass.Int32,
+    p3: cutlass.Int32,
+    p4: cutlass.Int32,
+    p5: cutlass.Int32,
+    p6: cutlass.Int32,
+    p7: cutlass.Int32,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+):
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32()]),
+        [x.ir_value(loc=loc, ip=ip) for x in (p0, p1, p2, p3, p4, p5, p6, p7)],
+        """{
+            .reg .b32 m0, m1, m2, m3, m4, m5, m6, m7, am_b, am_hi;
+            .reg .f32 am_f, ds, enc, msk;
+            .reg .b32 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            .reg .b8  b0, b1, b2, b3, b4, b5, b6, b7;
+            .reg .b32 w0, w1, nz0, nz1;
+            max.xorsign.abs.bf16x2 m0, $3, $4;
+            max.xorsign.abs.bf16x2 m1, $5, $6;
+            max.xorsign.abs.bf16x2 m2, $7, $8;
+            max.xorsign.abs.bf16x2 m3, $9, $10;
+            max.xorsign.abs.bf16x2 m4, m0, m1;
+            max.xorsign.abs.bf16x2 m5, m2, m3;
+            max.xorsign.abs.bf16x2 m6, m4, m5;
+            shr.u32 m7, m6, 16;
+            max.xorsign.abs.bf16x2 am_b, m6, m7;
+            and.b32 $2, am_b, 0x7fff;
+            shl.b32 am_hi, $2, 16;
+            mov.b32 am_f, am_hi;
+            mul.rn.f32 ds, am_f, 0f3e2aaaab;
+            rcp.approx.ftz.f32 enc, ds;
+            min.f32 enc, enc, 0f7f7fffff;
+            mul.rn.f32 msk, ds, 0f7149f2ca;
+            min.f32 msk, msk, 0f3f800000;
+            mul.rn.f32 enc, enc, msk;
+            shl.b32 lo0, $3, 16; and.b32 hi0, $3, 0xffff0000;
+            shl.b32 lo1, $4, 16; and.b32 hi1, $4, 0xffff0000;
+            shl.b32 lo2, $5, 16; and.b32 hi2, $5, 0xffff0000;
+            shl.b32 lo3, $6, 16; and.b32 hi3, $6, 0xffff0000;
+            mul.rn.f32 f0, lo0, enc; mul.rn.f32 f1, hi0, enc;
+            mul.rn.f32 f2, lo1, enc; mul.rn.f32 f3, hi1, enc;
+            mul.rn.f32 f4, lo2, enc; mul.rn.f32 f5, hi2, enc;
+            mul.rn.f32 f6, lo3, enc; mul.rn.f32 f7, hi3, enc;
+            cvt.rn.satfinite.e2m1x2.f32 b0, f1, f0;
+            cvt.rn.satfinite.e2m1x2.f32 b1, f3, f2;
+            cvt.rn.satfinite.e2m1x2.f32 b2, f5, f4;
+            cvt.rn.satfinite.e2m1x2.f32 b3, f7, f6;
+            mov.b32 w0, {b0, b1, b2, b3};
+            shr.u32 nz0, w0, 1; or.b32 nz0, w0, nz0; not.b32 nz0, nz0;
+            shr.u32 m0, nz0, 2; and.b32 nz0, nz0, m0; and.b32 nz0, nz0, 0x11111111;
+            shl.b32 nz0, nz0, 3; or.b32 $0, w0, nz0;
+            shl.b32 lo0, $7, 16; and.b32 hi0, $7, 0xffff0000;
+            shl.b32 lo1, $8, 16; and.b32 hi1, $8, 0xffff0000;
+            shl.b32 lo2, $9, 16; and.b32 hi2, $9, 0xffff0000;
+            shl.b32 lo3, $10, 16; and.b32 hi3, $10, 0xffff0000;
+            mul.rn.f32 f0, lo0, enc; mul.rn.f32 f1, hi0, enc;
+            mul.rn.f32 f2, lo1, enc; mul.rn.f32 f3, hi1, enc;
+            mul.rn.f32 f4, lo2, enc; mul.rn.f32 f5, hi2, enc;
+            mul.rn.f32 f6, lo3, enc; mul.rn.f32 f7, hi3, enc;
+            cvt.rn.satfinite.e2m1x2.f32 b4, f1, f0;
+            cvt.rn.satfinite.e2m1x2.f32 b5, f3, f2;
+            cvt.rn.satfinite.e2m1x2.f32 b6, f5, f4;
+            cvt.rn.satfinite.e2m1x2.f32 b7, f7, f6;
+            mov.b32 w1, {b4, b5, b6, b7};
+            shr.u32 nz1, w1, 1; or.b32 nz1, w1, nz1; not.b32 nz1, nz1;
+            shr.u32 m1, nz1, 2; and.b32 nz1, nz1, m1; and.b32 nz1, nz1, 0x11111111;
+            shl.b32 nz1, nz1, 3; or.b32 $1, w1, nz1;
+        }""",
+        "=r,=r,=r,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(T.i32(), out, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), out, [1], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(T.i32(), out, [2], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _cp_async_bulk_s2g_raw(
+    dst_i64: Int64,
+    src_s32: cutlass.Int32,
+    nbytes: cutlass.Int32,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            dst_i64.ir_value(loc=loc, ip=ip),
+            src_s32.ir_value(loc=loc, ip=ip),
+            nbytes.ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+
+# NVFP4 wire: per row and 128-hidden segment, 64 B E2M1 codes (+0 sent as -0) and 8 sign-marked BF16 per-16 amax.
+_FC2_WIRE_NVFP4_ROW_CODES = 160  # one SMEM staging row = 80 B
+_FC2_WIRE_NVFP4_PUSH_BYTES = 80
+
+
+@cute.jit
+def fc2_ublk_store_function_nvfp4_wire(
+    *,
+    epi,
+    subtile: cute.Tensor,  # bf16, 2 tokens x 32 hidden of this thread (the quantized UBLK register layout)
+    epilogue_iter_idx: cutlass.Int32,
+    subtile_idx: cutlass.Int32,
+    fc2_output_router: Fc2OutputRouter,
+    work_tile_info,
+    **_,
+):
+    smem_tensor = epi.smem_tensor
+    if cutlass.const_expr(smem_tensor is None):
+        raise ValueError("The FC2 NVFP4 wire requires epi.smem_tensor.")
+    _in_p = cute.recast_tensor(subtile, cutlass.Int32)
+    code_words = cute.make_rmem_tensor((8,), cutlass.Int32)
+    _sf_pair_w = cute.make_rmem_tensor((2,), cutlass.Int32)
+    for _tg in cutlass.range_constexpr(2):
+        _b0 = _tg * 16
+        quantize = _quant16_bf16x2_to_e2m1_wire
+        _w0, _w1, _qs0 = quantize(
+            _in_p[_b0 + 0], _in_p[_b0 + 1], _in_p[_b0 + 2], _in_p[_b0 + 3],
+            _in_p[_b0 + 4], _in_p[_b0 + 5], _in_p[_b0 + 6], _in_p[_b0 + 7],
+        )
+        _w2, _w3, _qs1 = quantize(
+            _in_p[_b0 + 8], _in_p[_b0 + 9], _in_p[_b0 + 10], _in_p[_b0 + 11],
+            _in_p[_b0 + 12], _in_p[_b0 + 13], _in_p[_b0 + 14], _in_p[_b0 + 15],
+        )
+        code_words[_tg * 4 + 0] = _w0
+        code_words[_tg * 4 + 1] = _w1
+        code_words[_tg * 4 + 2] = _w2
+        code_words[_tg * 4 + 3] = _w3
+        _sf_pair_w[_tg] = _qs0 | (_qs1 << cutlass.Int32(16))
+    data_subtile = cute.recast_tensor(code_words, cutlass.Float4E2M1FN)
+    sf_regs = cute.recast_tensor(_sf_pair_w, cutlass.BFloat16)
+
+    smem_read_write_bar = SwapABGatedActEpilogue.epilogue_sync_barrier()
+    warp_idx = epi.warp_idx
+    lane_idx = epi.lane_idx
+    stage_idx = epilogue_iter_idx % cutlass.Int32(epi.fc2_tma_stages)
+    smem_stage = smem_tensor[None, None, stage_idx]  # (64 token rows, 160 codes) e2m1
+
+    # Codes: the quantized UBLK tiled store (one 128-bit store per token) into columns 0..127 of each row.
+    codes_view = cute.make_tensor(
+        smem_stage.iterator,
+        cute.make_layout(
+            (epi._EpilogueTokenTileSize, epi._EpilogueFc2HiddenTileSize), stride=(_FC2_WIRE_NVFP4_ROW_CODES, 1)
+        ),
+    )
+    store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), data_subtile.element_type, num_bits_per_copy=128)
+    tiler_mn = (64, 128)
+    layout_copy_tv = cute.make_layout(((32, 4), (32, 2)), stride=((1, 2048), (64, 32)))
+    tiled_store = cute.make_tiled_copy(store_atom, layout_copy_tv, tiler_mn)
+    thread_store = tiled_store.get_slice(epi.tidx)
+    smem_partition = thread_store.partition_D(codes_view)
+    register_partition = cute.composition(data_subtile, cute.make_layout(smem_partition.shape))
+    cute.copy(tiled_store, register_partition, smem_partition)
+
+    # This warp's two scale blocks: one sign-marked 32-bit word per token at byte 64 + 4w.
+    sf_words = cute.recast_tensor(sf_regs, cutlass.Int32)
+    stage_words = cute.make_tensor(
+        cute.recast_ptr(smem_stage.iterator, dtype=cutlass.Int32),
+        cute.make_layout(
+            (epi._EpilogueTokenTileSize, _FC2_WIRE_NVFP4_PUSH_BYTES // 4),
+            stride=(_FC2_WIRE_NVFP4_ROW_CODES // 8, 1),
+        ),
+    )
+    for token_group in cutlass.range_constexpr(2):
+        stage_words[lane_idx + cutlass.Int32(32 * token_group), cutlass.Int32(16) + warp_idx] = sf_words[
+            token_group
+        ] | cutlass.Int32(-0x7FFF8000)
+
+    cute.arch.fence_proxy("async.shared", space="cta")
+    smem_read_write_bar.arrive_and_wait()
+
+    # Same row ownership as the bf16 UBLK store: one 80 B bulk copy per (token row, 128-hidden segment).
+    copy_iters: cutlass.Constexpr[int] = fc2_output_router.data_mapping.domain.axis_size("iter_idx")
+    # The first 64 rows hold the wire packets; the tail holds four disjoint 16-pointer arrays filled by the row owners.
+    pointer_storage = cute.slice_(smem_stage, (64, None)).iterator
+    peer_rows = cute.make_tensor(
+        cute.recast_ptr(pointer_storage, dtype=Int64), cute.make_layout((4, 16), stride=(16, 1))
+    )
+    for ublk_iter_idx in cutlass.range_constexpr(copy_iters):
+        owned_subtile = cutlass.Int32(ublk_iter_idx * 2) + lane_idx // cutlass.Int32(16)
+        if owned_subtile == subtile_idx:
+            dst_ptr, pred = fc2_output_router.get_data_dst(ublk_iter_idx)
+            peer_rows[warp_idx, lane_idx % cutlass.Int32(16)] = (
+                dst_ptr.toint() if pred != cutlass.Int32(0) else Int64(0)
+            )
+    cute.arch.sync_warp()
+    row_base = warp_idx * cutlass.Int32(16)
+    remaining = work_tile_info.valid_tokens_in_cta_tile - (subtile_idx * cutlass.Int32(64) + row_base)
+    with cute.arch.elect_one():
+        if remaining >= cutlass.Int32(16):
+            # All 16 destinations are valid for this full warp of rows.
+            for j in cutlass.range_constexpr(16):
+                src = cute.slice_(smem_stage, (row_base + cutlass.Int32(j), None)).iterator
+                _cp_async_bulk_s2g_raw(peer_rows[warp_idx, j], src.toint(), cutlass.Int32(_FC2_WIRE_NVFP4_PUSH_BYTES))
+        elif remaining > cutlass.Int32(0):
+            for i in cutlass.range(cutlass.Int32(0), remaining, unroll=1):
+                dst = peer_rows[warp_idx, i]
+                if dst != Int64(0):
+                    src_i = cute.slice_(smem_stage, (row_base + i, None)).iterator
+                    _cp_async_bulk_s2g_raw(dst, src_i.toint(), cutlass.Int32(_FC2_WIRE_NVFP4_PUSH_BYTES))
+    cute.arch.cp_async_bulk_commit_group()
+    cute.arch.cp_async_bulk_wait_group(epi.fc2_tma_stages - 1, read=True)
+    smem_read_write_bar.arrive_and_wait()
+
+
 @cute.jit
 def fc2_redg_store_function(
     *,
@@ -3537,10 +3864,27 @@ def make_fc2_ublk_process_pipeline(
     cta_token_tile_size: int,
     cta_hidden_tile_size: int,
     split_token_halves: bool = False,
+    wire_nvfp4: bool = False,
 ) -> Fc2ProcessPipeline:
     store_out_mapping, sf_store_out_mapping, fundamental_mapping = make_fc2_ublk_store_out_mapping(
         combine_format, cta_token_tile_size, cta_hidden_tile_size, split_token_halves
     )
+    if wire_nvfp4:
+        # UBLK layout (2 tokens x 32 hidden per thread) and the bf16 plane's rows; scales travel inline (no SF map).
+        if combine_format.is_quantized or split_token_halves:
+            raise ValueError("The FC2 NVFP4 wire quantizes a bf16 combine.")
+        _, _, wire_fundamental_mapping = make_fc2_stg_cta_store_out_mapping(
+            combine_format, cta_token_tile_size, cta_hidden_tile_size
+        )
+        return Fc2ProcessPipeline(
+            tmem_acc_load=fc2_stg_tmem_acc_load,
+            f2fp=fc2_f2fp,
+            post_f2fp_reorder=fc2_stg_post_f2fp_reorder,
+            store_function=fc2_ublk_store_function_nvfp4_wire,
+            fc2_cta_tile_mapping=wire_fundamental_mapping,
+            store_out_mapping=store_out_mapping,
+            sf_store_out_mapping=None,
+        )
     if combine_format.is_quantized:
         if combine_format.act_dtype.width != 8:
             raise ValueError("FC2 UBLK quantization requires an FP8 combine payload.")

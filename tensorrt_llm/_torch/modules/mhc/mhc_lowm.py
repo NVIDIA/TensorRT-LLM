@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
 from tensorrt_llm.math_utils import pad_up
 
 from ...cute_dsl_utils import graph_safe_from_dlpack
@@ -33,6 +34,9 @@ from ...flashinfer_utils import get_env_enable_pdl
 
 if TYPE_CHECKING:
     from ...kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout
+
+# TRTLLM_ENABLE_PDL, read once at import: no per-call environment read on the forward path (P0.2).
+_ENABLE_PDL = get_env_enable_pdl()
 
 FoldMode = Literal["shared_add", "bf16", "bf16_two"]
 
@@ -134,6 +138,11 @@ def split_max_tokens(mega_mhc: bool = True) -> int:
     return MMA_SYNC_MAX_TOKENS if mega_mhc else _SPLIT_MAX_TOKENS
 
 
+@functools.lru_cache(maxsize=None)
+def _sm107() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+
+
 def force_mhc_deterministic() -> bool:
     """Return True when deterministic single-tactic mHC dispatch is enabled."""
     return (
@@ -142,16 +151,25 @@ def force_mhc_deterministic() -> bool:
     )
 
 
-def mhc_split_enabled(num_tokens: int, hidden_size: int, mult: int, mega_mhc: bool = True) -> bool:
+def mhc_split_enabled(
+    num_tokens: int,
+    hidden_size: int,
+    mult: int,
+    mega_mhc: bool = True,
+    sm107_max_rows: int = 0,
+) -> bool:
     """Whether a boundary of ``num_tokens`` rows can take the split (critical + coefficient) path
     (``mega_mhc``: see :func:`split_max_tokens`); above ``LOWM_MAX_TOKENS`` rows its coefficients
-    also need ``mHC.coefficient_kernel_ready``."""
+    also need ``mHC.coefficient_kernel_ready``. ``sm107_max_rows`` (0: none) raises the bound on SM107."""
     if not _device_supported():
         return False
     if mult != 4 or hidden_size % 256 or hidden_size // 8 > 1024:
         return False
+    top = split_max_tokens(mega_mhc)
+    if sm107_max_rows and _sm107():
+        top = max(top, sm107_max_rows)
     # Deterministic mHC keeps every boundary size on mhc_fused_hc's pinned tactic.
-    return 0 < num_tokens <= split_max_tokens(mega_mhc) and not force_mhc_deterministic()
+    return 0 < num_tokens <= top and not force_mhc_deterministic()
 
 
 @functools.lru_cache(maxsize=None)
@@ -180,6 +198,27 @@ def _vectors(m: int, hidden: int, *, allow_rms_reorder: bool = False) -> int:
     return 2 if m <= 2 * sms else 4
 
 
+def _staged4(m: int, hidden: int) -> bool:
+    """SM107 batches above three tokens per SM, whose critical half holds 4 vectors per thread (`_vectors`), may
+    stage the residual in shared memory (`_staged_ctas`), the same bits."""
+    return (
+        _sm107()
+        and m > 3 * _sm_count()
+        and 4 * hidden * 2 <= 46 * 1024
+        and hidden % (32 * 8 * 4) == 0
+        and hidden // 8 // 4 >= 32
+    )
+
+
+def _staged_ctas(m: int, hidden: int, pair: bool) -> int:
+    """CTAs per SM the staged critical half is bounded to for `m` rows of a plain input or an FFN's (routed, shared)
+    pair, or 0 to keep the residual in registers: per row band, the faster form and bound."""
+    sms = _sm_count()
+    if not _staged4(m, hidden) or (not pair and m > 5 * sms):
+        return 0
+    return 5 if 4 * sms < m <= 5 * sms else 4
+
+
 @functools.lru_cache(maxsize=None)
 def _compiled_post_collapse_norm(
     hidden: int,
@@ -199,6 +238,7 @@ def _compiled_post_collapse_norm(
     fold_shared_live_rows: bool = False,
     l2_residual: bool = True,
     streamk_layout: StreamKLayout | None = None,
+    staged_ctas: int = 0,
 ):
     if streamk_layout is not None and torch.cuda.is_current_stream_capturing():
         raise _UnwarmedStreamKBoundary("Warm up the Stream-K mHC boundary before capture")
@@ -226,6 +266,7 @@ def _compiled_post_collapse_norm(
         fold_idx_i32=fold_idx_i32,
         fold_shared_live_rows=fold_shared_live_rows,
         streamk_layout=streamk_layout,
+        staged_ctas=staged_ctas,
     )
     m = streamk_layout.rows if streamk_layout else cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
@@ -314,6 +355,7 @@ class LamportAllReduce:
     """
 
     mnnvl = False
+    sm103_six_rows = False
 
     def __init__(self, workspace: torch.Tensor, rank: int, nranks: int):
         if workspace.dtype != torch.int64 or workspace.numel() != 3 * nranks + 2:
@@ -327,16 +369,109 @@ class LamportAllReduce:
         return self.table
 
 
+_BOUNDARY_WORKSPACES: dict = {}
+_BOUNDARY_RETIRED_WORKSPACES: dict = {}
+_BOUNDARY_PENDING_COMMS: dict = {}
+
+
+def _boundary_mnnvl_workspace(mapping, nbytes: int):
+    """The split boundaries' own MNNVL Lamport workspace of ``mapping``'s group (made or grown like
+    ``MNNVLAllReduce``'s, in registries of its own; collective over the group)."""
+    from ...distributed import ops
+
+    registry = ops.MnnvlWorkspaceRegistry(
+        _BOUNDARY_WORKSPACES, _BOUNDARY_RETIRED_WORKSPACES, _BOUNDARY_PENDING_COMMS
+    )
+    return ops.get_or_scale_allreduce_mnnvl_workspace(
+        mapping, torch.bfloat16, nbytes or None, registry=registry
+    )
+
+
+_OBAR_RINGS: dict = {}
+_OBAR_PENDING_COMMS: dict = {}
+_OBAR_LOCK = threading.Lock()
+# The fused O-B boundary ring's unicast fill: -0.0 BF16 pairs (0x80008000), the "not yet written" word of its exchange.
+_OBAR_EMPTY = -2147450880
+
+
+def _obar_capable(nranks: int) -> bool:
+    """Whether a fabric group of ``nranks`` ranks gets the SM107 fused O-B boundary: SM107 and 2, 4 or 8 ranks."""
+    return get_sm_version() == 107 and nranks in (2, 4, 8)
+
+
+def _obar_ring(mapping) -> dict:
+    """The fused O-B boundary's own 4-slot MNNVL multicast ring of ``mapping``'s group, made once; collective (every
+    rank in the same order), never inside a capture."""
+    cached = _OBAR_RINGS.get(mapping)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "the fused O-B boundary ring is made at load, not during a CUDA graph capture"
+        )
+    from ...distributed.ops import (
+        _get_mnnvl_workspace_comm,
+        _make_mnnvl_mcast_buffer,
+        _mnnvl_workspace_all_succeeded,
+        use_mnnvl_fabric_handle,
+    )
+    from ...kernels.blackwell.mhc import obar_sm107
+
+    with _OBAR_LOCK:
+        cached = _OBAR_RINGS.get(mapping)
+        if cached is not None:
+            return cached
+        comm = _OBAR_PENDING_COMMS.get(mapping)
+        if comm is None:
+            comm = _OBAR_PENDING_COMMS[mapping] = _get_mnnvl_workspace_comm(mapping)
+        slot_bytes = obar_sm107.slot_bytes(mapping.tp_size)
+        mb2 = 2 * 1024 * 1024
+        total = ((4 * slot_bytes + mb2 - 1) // mb2) * mb2
+        handle = uc = mc = state = None
+        error = None
+        try:
+            handle = _make_mnnvl_mcast_buffer(
+                comm, total, mapping, use_mnnvl_fabric_handle(mapping)
+            )
+            uc = handle.get_uc_buffer(mapping.tp_rank, (total // 4,), torch.int32, 0)
+            mc = handle.get_mc_buffer((total // 4,), torch.int32, 0)
+            with torch.inference_mode():
+                uc.fill_(_OBAR_EMPTY)
+                state = torch.zeros((8,), dtype=torch.int32, device=uc.device)
+            obar_sm107.prime(mapping.tp_size)
+            torch.cuda.synchronize()
+        except Exception as err:  # noqa: BLE001
+            error = err
+        if not _mnnvl_workspace_all_succeeded(comm, error is None):
+            raise RuntimeError(
+                "fused O-B boundary: MNNVL ring construction failed on at least one rank"
+            ) from error
+        if error is not None:
+            raise error
+        _OBAR_PENDING_COMMS.pop(mapping, None)
+        ring = dict(handle=handle, comm=comm, uc=uc, mc=mc, slot_bytes=slot_bytes, state=state)
+        _OBAR_RINGS[mapping] = ring
+        from tensorrt_llm.logger import logger
+
+        logger.info(
+            f"mHC fused O-B boundary (SM{get_sm_version()}): MNNVL ring for {mapping.tp_size} ranks, "
+            f"4 x {slot_bytes} B"
+        )
+        return ring
+
+
 class MnnvlLamportAllReduce:
     """The MNNVL (fabric memory) Lamport workspace of a TP group spanning trays.
 
-    It is ``MNNVLAllReduce``'s workspace for the group, so this kernel and the library's MNNVL
-    all-reduce kernels advance the same triple buffer and flags. ``table`` holds the local
-    buffer, the multicast buffer and the flags; the kernel reads it at run time, so it stays
-    valid when the workspace is re-created at a larger size (between CUDA graph captures).
+    The split boundaries' own workspace (``MNNVLAllReduce``'s layout, never shared with library launches); the
+    kernel reads ``table`` at run time, so it stays valid when the workspace grows between captures.
     """
 
     mnnvl = True
+    # Set once at load by `enable_sm103_six_rows`.
+    sm103_six_rows = False
+    sm103_early_routes = False
+    sm103_ob_early_reads = False
 
     def __init__(self, mapping):
         self.mapping = mapping
@@ -346,14 +481,48 @@ class MnnvlLamportAllReduce:
         self._workspace = None
         self._views = None
         self.prepare(0)
+        # The SM107 fused O-B boundary's own ring (``_obar_ring``), made now: collectively, before any capture.
+        self.obar_ring = _obar_ring(mapping) if _obar_capable(self.nranks) else None
+
+    def enable_sm103_six_rows(
+        self, early_routes: bool = False, ob_early_reads: bool = False
+    ) -> None:
+        """Compile this SM103 group's six-row boundary on every rank before any capture: rsar on 16 ranks
+        (`early_routes`: behind a captured CuTe FC2), obar on 8 (`ob_early_reads`: peers read before slot clears)."""
+        from ...distributed.ops import _mnnvl_workspace_all_succeeded
+        from ...kernels.blackwell.mhc import obar_sm107, rsar
+
+        if self.nranks not in (8, 16) or get_sm_version() != 103:
+            raise ValueError("the six-row boundaries need SM103 and 8 or 16 ranks")
+        if early_routes and self.nranks != 16:
+            raise ValueError("the early routes need the sixteen-rank MoE-finalize boundary")
+        if ob_early_reads and self.nranks != 8:
+            raise ValueError("the early O-B reads need the eight-rank O-B boundary")
+        ring = _obar_ring(self.mapping) if self.nranks == 8 else None
+        comm = ring["comm"] if ring is not None else self._workspace["comm"]
+        early_routes = early_routes and _ENABLE_PDL
+        ob_early_reads = ob_early_reads and _ENABLE_PDL
+        error = None
+        try:
+            if self.nranks == 16:
+                for bf16 in (True, False):
+                    rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
+                if early_routes:
+                    rsar.prime(self.nranks, 6, True, True, early_routes=True, early_poll=True)
+            elif ob_early_reads:
+                obar_sm107.prime(self.nranks, early_reads=True)
+        except RuntimeError as exc:
+            error = exc
+        if not _mnnvl_workspace_all_succeeded(comm, error is None):
+            raise RuntimeError("a rank failed to compile the six-row boundaries") from error
+        self.obar_ring = ring
+        self.sm103_early_routes = early_routes
+        self.sm103_ob_early_reads = ob_early_reads
+        self.sm103_six_rows = True
 
     def prepare(self, nbytes: int) -> torch.Tensor:
         """The table for a launch writing ``nbytes`` per rank buffer (grows the workspace)."""
-        from ...distributed.ops import get_or_scale_allreduce_mnnvl_workspace
-
-        workspace = get_or_scale_allreduce_mnnvl_workspace(
-            self.mapping, torch.bfloat16, nbytes or None
-        )
+        workspace = _boundary_mnnvl_workspace(self.mapping, nbytes)
         if workspace is not self._workspace:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("the MNNVL workspace changed during CUDA graph capture")
@@ -372,6 +541,10 @@ class MnnvlLamportAllReduce:
         return self.table
 
 
+#: Group sizes of the split boundaries' Lamport all-reduce; 16 only across trays (no 16-peer IPC table).
+LAMPORT_TP_SIZES = (2, 4, 8, 16)
+
+
 def mhc_lamport_allreduce(mapping, strategy) -> "LamportAllReduce | MnnvlLamportAllReduce | None":
     """The workspace for split boundaries that all-reduce their sublayer output themselves.
 
@@ -385,7 +558,9 @@ def mhc_lamport_allreduce(mapping, strategy) -> "LamportAllReduce | MnnvlLamport
 
     if not _device_supported():
         return None
-    if mapping.enable_attention_dp or mapping.tp_size not in (2, 4, 8):
+    if mapping.enable_attention_dp or mapping.tp_size not in LAMPORT_TP_SIZES:
+        return None
+    if mapping.tp_size == 16 and not mapping.is_multi_node():
         return None
     if mapping.is_multi_node():
         mnnvl = strategy in (AllReduceStrategy.AUTO, AllReduceStrategy.MNNVL)
@@ -663,12 +838,15 @@ class MoeUnfinalized:
     ``fc2`` [P, H] holds the permuted expert rows, ``perm`` [M, top_k] int32 maps each
     (token, k) to its row (-1: not on this rank), ``scales`` [M, top_k] are the routing weights
     and ``shared`` [M, H] is the shared-expert output.
+
+    ``lamport``: ``fc2`` is a Lamport FC2 buffer the boundary polls and resets; ``shared`` is complete at its start.
     """
 
     shared: torch.Tensor
     fc2: torch.Tensor
     scales: torch.Tensor
     perm: torch.Tensor
+    lamport: bool = False
 
     @property
     def shape(self):
@@ -681,6 +859,146 @@ class MoeUnfinalized:
         rows = self.fc2[perm.clamp(min=0)].float() * valid
         routed = (rows * self.scales.float().unsqueeze(-1)).sum(1)
         return (routed + self.shared.float()).to(self.shared.dtype)
+
+
+# Rows up to which the attention's o_b runs inside the all-reduce boundary: one MMA row tile.
+_OB_BOUNDARY_MAX_ROWS = 16
+
+
+@dataclass
+class ObUnprojected:
+    """A TP rank's attention output before its row-parallel small-M MXFP8 ``o_b`` projection; the
+    all-reduce boundary that follows projects, all-reduces and finishes it in one launch."""
+
+    o_lat: torch.Tensor
+    weight: torch.Tensor
+    scale_lin: torch.Tensor
+    k_warps: int
+
+    @property
+    def shape(self):
+        return torch.Size((self.o_lat.shape[0], self.weight.shape[0]))
+
+
+def ob_boundary_enabled(rows: int) -> bool:
+    """Whether a decode boundary of ``rows`` rows takes the attention's ``o_b`` into its launch."""
+    return 0 < rows <= _OB_BOUNDARY_MAX_ROWS and is_sm_100f()
+
+
+def ob_projection_deferrable(
+    rows: int, weight: torch.Tensor, scale_lin: torch.Tensor | None
+) -> bool:
+    """Whether :func:`defer_ob_projection` defers a ``rows``-row BF16 projection by ``weight`` with
+    its linear [N, K/32] UE8M0 scales ``scale_lin``."""
+    if (
+        scale_lin is None
+        or weight.dtype != torch.float8_e4m3fn
+        or scale_lin.dtype != torch.uint8
+        or scale_lin.shape != (weight.shape[0], weight.shape[1] // 32)
+        or not scale_lin.is_contiguous()
+    ):
+        return False
+    return 0 < rows <= _OB_BOUNDARY_MAX_ROWS and ob_boundary_fits(weight)
+
+
+def defer_ob_projection(
+    o_lat: torch.Tensor, weight: torch.Tensor, scale_lin: torch.Tensor | None
+) -> ObUnprojected | None:
+    """``mxfp8_lowm_linear(o_lat, weight, scale)`` deferred to the boundary, or None where the fused launch
+    cannot reproduce it; ``scale_lin`` is the linear [N, K/32] UE8M0 layout."""
+    from ..low_m_gemm import default_k_warps
+
+    rows, k = o_lat.shape
+    if (
+        o_lat.dtype != torch.bfloat16
+        or weight.shape[1] != k
+        or not ob_projection_deferrable(rows, weight, scale_lin)
+    ):
+        return None
+    return ObUnprojected(o_lat.contiguous(), weight, scale_lin, default_k_warps(k))
+
+
+def ob_boundary_fits(weight: torch.Tensor) -> bool:
+    """Whether the fused launch tiles an ``o_b`` shard of ``weight``'s shape."""
+    from ..low_m_gemm import default_k_warps
+
+    n, k = weight.shape
+    k_warps = default_k_warps(k)
+    return k_warps in (2, 4) and _ob_tiles(n, k, k_warps)
+
+
+@functools.lru_cache(maxsize=None)
+def _ob_tiles(hidden: int, k: int, k_warps: int) -> bool:
+    from ...kernels.blackwell.mhc.mhc_ob_boundary import ob_boundary_tiles
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return ob_boundary_tiles(hidden, k, k_warps, props.shared_memory_per_block_optin)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_ob_boundary(
+    m: int,
+    hidden: int,
+    k: int,
+    k_warps: int,
+    norm_eps: float,
+    nranks: int,
+    use_pdl: bool,
+    mnnvl: bool,
+    quant: str | None,
+    mbar_exchange: bool,
+    bf16_dequant: bool,
+):
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+
+    from ...kernels.blackwell.mhc.mhc_ob_boundary import ObAllReduceBoundaryKernel
+
+    kernel = ObAllReduceBoundaryKernel(
+        hidden=hidden,
+        k_extent=k,
+        num_rows=m,
+        k_warps=k_warps,
+        norm_eps=norm_eps,
+        nranks=nranks,
+        use_pdl=use_pdl,
+        mnnvl=mnnvl,
+        quant=quant,
+        mbar_exchange=mbar_exchange,
+        bf16_dequant=bf16_dequant,
+    )
+    dev = torch.device("cuda")
+    a = torch.empty((m, k), dtype=torch.bfloat16, device=dev)
+    b = torch.empty((hidden, k), dtype=torch.uint8, device=dev)
+    s = torch.empty((hidden, k // 32), dtype=torch.uint8, device=dev)
+    res = torch.empty((m, 4 * hidden), dtype=torch.bfloat16, device=dev)
+    post = torch.empty((m, 4), dtype=torch.float32, device=dev)
+    comb = torch.empty((m, 16), dtype=torch.float32, device=dev)
+    pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
+    w = torch.empty((1, hidden), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
+    table = torch.empty((3 if mnnvl else nranks + 2,), dtype=torch.int64, device=dev)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(
+        kernel,
+        graph_safe_from_dlpack(a),
+        graph_safe_from_dlpack(b),
+        graph_safe_from_dlpack(s),
+        graph_safe_from_dlpack(res),
+        graph_safe_from_dlpack(post),
+        graph_safe_from_dlpack(comb),
+        graph_safe_from_dlpack(pre),
+        graph_safe_from_dlpack(w),
+        graph_safe_from_dlpack(res),
+        graph_safe_from_dlpack(out),
+        graph_safe_from_dlpack(table),
+        cutlass.Int32(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        stream,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -697,6 +1015,62 @@ def _placeholder_moe_operands(hidden: int, device_index: int):
 _EARLY_CLEAR_LOGGED: set = set()
 
 
+def _rsar_boundary(
+    fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, norm_eps, m, hidden,
+    allreduce, quant, l2_prefetch, use_pdl, fc2_lamport=False,
+) -> bool:  # fmt: skip
+    """The MoE-finalize boundary (rsar): SM107 (1..12 rows, 8 or 16 ranks), or six rows on a 16-rank SM103 workspace
+    with `sm103_six_rows`, within one BF16 ulp of the CuTe DSL boundary; False: not taken."""
+    from ...kernels.blackwell.mhc import rsar
+
+    topk = perm.shape[1]
+    if not (
+        allreduce.mnnvl
+        and (
+            m == 6 and hidden == rsar.HIDDEN and topk == 6 and allreduce.nranks == 16
+            if allreduce.sm103_six_rows
+            else rsar.rsar_fits(allreduce.nranks, hidden, topk)
+        )
+        and 0 < m <= rsar.MAX_ROWS
+        and quant is None
+        and not l2_prefetch
+        and scales.dtype in ((torch.bfloat16,) if fc2_lamport else (torch.bfloat16, torch.float32))
+    ):
+        return False
+    scale_bf16 = scales.dtype == torch.bfloat16
+    dev = (
+        res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
+    )
+    early_routes = (
+        allreduce.sm103_six_rows
+        and allreduce.sm103_early_routes
+        and scale_bf16
+        and use_pdl
+        and not fc2_lamport
+    )
+    if early_routes:
+        from ...moe.fused_moe.trtllm_gen import decode_moe
+
+        # A captured CuTe FC2 releases this launch after its own wait: the residual and routes are final.
+        early_routes, _ = decode_moe.precedes(fc2)
+    # The early routes are the 16-rank form, which also polls the peers before its clear.
+    early_poll = early_routes
+    if torch.cuda.is_current_stream_capturing() and not rsar.is_compiled(
+        dev, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll
+    ):
+        return False
+    rsar.rsar_forward(
+        fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, float(norm_eps), m,
+        allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll,
+    )  # fmt: skip
+    return True
+
+
+def _boundary_schedule_sm() -> bool:
+    """Whether the all-reduce boundary takes its SM100-family schedule (SM100, SM103, SM107); same arithmetic."""
+    return is_sm_100f()
+
+
 def _early_clear(x_partial, allreduce, use_pdl: bool, m: int) -> bool:
     """Whether the MNNVL MoE-finalize boundary clears before its wait: only right behind a captured
     CuTe FC2, which starts it after its own wait."""
@@ -704,7 +1078,7 @@ def _early_clear(x_partial, allreduce, use_pdl: bool, m: int) -> bool:
         use_pdl
         and allreduce.mnnvl
         and isinstance(x_partial, MoeUnfinalized)
-        and is_blackwell_datacenter()
+        and _boundary_schedule_sm()
     ):
         return False
     from ...moe.fused_moe.trtllm_gen import decode_moe
@@ -808,7 +1182,7 @@ def _compiled_allreduce_boundary(
 
 
 def mhc_allreduce_post_collapse_norm(
-    x_partial: "torch.Tensor | MoeUnfinalized",
+    x_partial: "torch.Tensor | MoeUnfinalized | ObUnprojected",
     residual_prev: torch.Tensor,
     post_mix_prev: torch.Tensor,
     comb_mix_prev: torch.Tensor,
@@ -827,7 +1201,8 @@ def mhc_allreduce_post_collapse_norm(
     The sum is the library one-shot all-reduce's (FP32 accumulation in rank order, BF16 result),
     so the outputs equal ``mhc_post_collapse_norm(allreduce(x_partial), ...)`` bit for bit. A
     :class:`MoeUnfinalized` partial is finalized in the same launch (``x_partial.finalize()``,
-    up to the FP32 summation order). ``mxfp8`` / ``nvfp4_scale`` add a quantized copy of the
+    up to the FP32 summation order). An :class:`ObUnprojected` partial (:func:`defer_ob_projection`) is
+    projected in the same launch. ``mxfp8`` / ``nvfp4_scale`` add a quantized copy of the
     normalized output as :func:`mhc_post_collapse_norm` does. Up to two contiguous
     ``l2_prefetch`` tensors (sizes multiples of 16 bytes) are read into L2 by the launch, for a
     later kernel.
@@ -840,6 +1215,20 @@ def mhc_allreduce_post_collapse_norm(
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
+    if isinstance(x_partial, ObUnprojected):
+        assert not l2_prefetch, "the fused o_b boundary takes no L2 prefetch"
+        return _ob_allreduce_post_collapse_norm(
+            x_partial,
+            res_flat,
+            post_mix_prev,
+            comb_mix_prev,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            allreduce,
+            mxfp8,
+            nvfp4_scale,
+        )
     moe_key = None
     if isinstance(x_partial, MoeUnfinalized):
         fc2 = x_partial.fc2
@@ -850,11 +1239,13 @@ def mhc_allreduce_post_collapse_norm(
         assert perm.dtype == torch.int32 and perm.shape[0] == m and perm.is_contiguous()
         assert scales.shape == perm.shape and scales.is_contiguous()
         assert shared.dtype == torch.bfloat16 and shared.is_contiguous()
+        assert not x_partial.lamport or fc2.data_ptr() % 16 == 0, "Lamport rows are polled in place"
         moe_key = (fc2.shape[0], perm.shape[1], scales.dtype)
         x = shared.view(m, hidden)
     else:
         x = x_partial.reshape(m, hidden).to(torch.bfloat16).contiguous()
         fc2, scales, perm, shared = _placeholder_moe_operands(hidden, x.device.index)
+    lamport = moe_key is not None and x_partial.lamport
     pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
     post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
     comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
@@ -871,6 +1262,11 @@ def mhc_allreduce_post_collapse_norm(
     # Unfinalized MoE uses shared as x too; keep the alias to avoid a second copy.
     x = shared.view(m, hidden) if moe_key is not None else (x.clone() if x.data_ptr() % 16 else x)
     use_pdl = get_env_enable_pdl()
+    if moe_key is not None and store_residual and _rsar_boundary(
+        fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, norm_eps, m, hidden,
+        allreduce, quant, l2_prefetch, use_pdl, lamport,
+    ):  # fmt: skip
+        return res_out.view(m, mult, hidden), out
     fn = _compiled_allreduce_boundary(
         m,
         hidden,
@@ -883,11 +1279,11 @@ def mhc_allreduce_post_collapse_norm(
         4 if m <= 12 and hidden % (4 * 32 * 8) == 0 else 1,
         mnnvl=allreduce.mnnvl,
         quant=quant,
-        mbar_exchange=is_blackwell_datacenter(),
-        early_moe_rows=is_blackwell_datacenter(),
+        mbar_exchange=_boundary_schedule_sm(),
+        early_moe_rows=_boundary_schedule_sm(),
         early_clear=_early_clear(x_partial, allreduce, use_pdl, m),
         own_slot=is_blackwell_datacenter(),
-        handover_warp=is_blackwell_datacenter(),
+        handover_warp=_boundary_schedule_sm(),
         l2_prefetch=bool(l2_prefetch),
         store_residual=store_residual,
     )
@@ -920,6 +1316,9 @@ def mhc_allreduce_post_collapse_norm(
         cutlass.Int64(regions[1][1]),
         stream,
     )
+    # this kernel read the Lamport rows after its wait: hand them back to the next FC2 behind it
+    if lamport:
+        fc2.view(torch.int16).fill_(-1)
     residual = res_out.view(m, mult, hidden)
     if not store_residual:
         residual = residual[:0]
@@ -928,18 +1327,161 @@ def mhc_allreduce_post_collapse_norm(
     return residual, out
 
 
+_OBAR_LOGGED: set = set()
+
+
+def _obar_boundary(
+    x_partial, m, hidden, k, res_flat, post, comb, pre, weight, res_out, out, quant, quantized, scale_addr,
+    norm_eps, allreduce,
+) -> bool:  # fmt: skip
+    """The deferred-O-B boundary (obar) on ``obar_ring``: SM107 (1..6 rows, 2, 4 or 8 ranks), or six rows with the NVFP4
+    copy on an SM103 workspace with `sm103_six_rows`, else False."""
+    from ...kernels.blackwell.mhc import obar_sm107 as obar
+
+    ring = allreduce.obar_ring if allreduce.mnnvl else None
+    if not (
+        ring is not None
+        and (
+            m == 6 and hidden == obar.HIDDEN and k == obar.K and quant == "nvfp4"
+            if allreduce.sm103_six_rows
+            else obar.obar_fits(allreduce.nranks, hidden, k)
+        )
+        and 1 <= m <= obar.MAX_ROWS
+        and res_flat.shape[1] == 4 * hidden
+        and quant in (None, "nvfp4")
+        and x_partial.weight.dtype == torch.float8_e4m3fn
+        and x_partial.scale_lin.dtype == torch.uint8
+        and tuple(x_partial.scale_lin.shape) == (hidden, k // 32)
+        and x_partial.weight.is_contiguous()
+        and x_partial.scale_lin.is_contiguous()
+        and x_partial.o_lat.data_ptr() % 32 == 0
+        and all(
+            t.data_ptr() % 16 == 0
+            for t in (x_partial.weight, res_flat, post, comb, pre, weight, res_out, out)
+        )
+    ):
+        return False
+    dev = (
+        res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
+    )
+    q_mode = 2 if quant == "nvfp4" else 0
+    early_reads = allreduce.sm103_six_rows and allreduce.sm103_ob_early_reads
+    if not obar.is_compiled(dev, allreduce.nranks, q_mode, early_reads):
+        return False
+    obar.obar_forward(
+        x_partial.o_lat, x_partial.weight.view(torch.uint8), x_partial.scale_lin, res_flat, post, comb, pre,
+        weight, res_out, out, quantized[0].data_ptr() if q_mode else 0, quantized[1].data_ptr() if q_mode else 0,
+        int(scale_addr), q_mode, ring["uc"].data_ptr(), ring["mc"].data_ptr(), ring["slot_bytes"], ring["state"],
+        float(norm_eps), int(allreduce.rank), int(allreduce.nranks), _ENABLE_PDL, early_reads,
+    )  # fmt: skip
+    key = (m, allreduce.nranks, quant)
+    if key not in _OBAR_LOGGED:
+        _OBAR_LOGGED.add(key)
+        from tensorrt_llm.logger import logger
+
+        logger.info(
+            f"mHC fused O-B boundary (SM{get_sm_version()}): {m} rows, {allreduce.nranks} ranks, "
+            f"quant {quant}: engaged"
+        )
+    return True
+
+
+def _ob_allreduce_post_collapse_norm(
+    x_partial: ObUnprojected,
+    res_flat: torch.Tensor,
+    post_mix_prev: torch.Tensor,
+    comb_mix_prev: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    allreduce: "LamportAllReduce | MnnvlLamportAllReduce",
+    mxfp8: bool,
+    nvfp4_scale: torch.Tensor | None,
+) -> tuple[torch.Tensor, ...]:
+    """``mhc_allreduce_post_collapse_norm`` of ``o_b(o_lat)``, the projection in the same launch."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+
+    from ..low_m_gemm import lowm_mma_options
+
+    m, k = x_partial.o_lat.shape
+    hidden = x_partial.weight.shape[0]
+    mult = res_flat.shape[1] // hidden
+    pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
+    post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
+    comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
+    weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
+    out = torch.empty((m, hidden), dtype=torch.bfloat16, device=res_flat.device)
+    res_out = torch.empty_like(res_flat)
+    quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
+    table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
+    if mult == 4 and _obar_boundary(
+        x_partial, m, hidden, k, res_flat, post, comb, pre, weight, res_out, out, quant, quantized, scale_addr,
+        norm_eps, allreduce,
+    ):  # fmt: skip
+        if quant:
+            return res_out.view(m, mult, hidden), out, quantized
+        return res_out.view(m, mult, hidden), out
+    fn = _compiled_ob_boundary(
+        m,
+        hidden,
+        k,
+        x_partial.k_warps,
+        float(norm_eps),
+        allreduce.nranks,
+        _ENABLE_PDL,
+        allreduce.mnnvl,
+        quant,
+        is_sm_100f(),
+        lowm_mma_options()[0],
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    fn(
+        graph_safe_from_dlpack(x_partial.o_lat),
+        graph_safe_from_dlpack(x_partial.weight.view(torch.uint8)),
+        graph_safe_from_dlpack(x_partial.scale_lin),
+        graph_safe_from_dlpack(res_flat),
+        graph_safe_from_dlpack(post),
+        graph_safe_from_dlpack(comb),
+        graph_safe_from_dlpack(pre),
+        graph_safe_from_dlpack(weight),
+        graph_safe_from_dlpack(res_out),
+        graph_safe_from_dlpack(out),
+        graph_safe_from_dlpack(table),
+        cutlass.Int32(allreduce.rank),
+        cutlass.Int64(quantized[0].data_ptr() if quant else 0),
+        cutlass.Int64(quantized[1].data_ptr() if quant else 0),
+        cutlass.Int64(scale_addr),
+        stream,
+    )
+    if quant:
+        return res_out.view(m, mult, hidden), out, quantized
+    return res_out.view(m, mult, hidden), out
+
+
 def mhc_post_update(
-    x: torch.Tensor,
+    x: torch.Tensor | MoeSharedAdd,
     residual_prev: torch.Tensor,
     post_mix: torch.Tensor,
     comb_mix: torch.Tensor,
 ) -> torch.Tensor:
     """``mhc_post_mapping_cuda`` (``post[j] * x + sum_k comb[k][j] * residual[k]``, BF16) as one
-    launch of the critical half without its collapse: the same bits, ``[M, 4, H]``."""
+    launch of the critical half without its collapse: the same bits, ``[M, 4, H]``. ``x`` may be a
+    :class:`MoeSharedAdd`: its BF16 ``shared + routed`` add (``torch.add``'s bits) runs in the same launch."""
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
+    fold_mode: FoldMode | None = None
+    rows_addr = 0
+    routed = None  # kept alive through the raw-pointer launch
+    if isinstance(x, MoeSharedAdd):
+        routed = x.routed.reshape(m, hidden).contiguous()
+        if routed.data_ptr() % 16:
+            routed = routed.clone()
+        rows_addr, fold_mode, x = routed.data_ptr(), "shared_add", x.shared
     x = x.reshape(m, hidden).contiguous()
+    if x.data_ptr() % 16:
+        x = x.clone()
     post = post_mix.reshape(m, mult).to(torch.float32).contiguous()
     comb = comb_mix.reshape(m, mult * mult).to(torch.float32).contiguous()
     res_out = torch.empty_like(res_flat)
@@ -951,9 +1493,11 @@ def mhc_post_update(
         None,
         collapse=False,
         vectors=_vectors(m, hidden),
+        fold_mode=fold_mode,
     )
     # pre / weight / out are unused without the collapse.
-    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, rows_addr, 0, 0, 0, 0, 0, 0, 0)
+    del routed
     return res_out.view(m, mult, hidden)
 
 
@@ -1231,22 +1775,32 @@ def mhc_post_collapse_norm(
             return res_out.view(m, mult, hidden), out, quantized
         return res_out.view(m, mult, hidden), out
 
+    vectors = _vectors(
+        m,
+        hidden,
+        allow_rms_reorder=(
+            allow_rms_reorder
+            and quant == "mxfp8"
+            and isinstance(x_prev, torch.Tensor)
+            and streamk_layout is None
+        ),
+    )
+    staged_ctas = 0
+    if (
+        vectors == 4
+        and post_update
+        and moe_rows == 0
+        and fold_mode in (None, "shared_add")
+        and streamk_layout is None
+    ):
+        staged_ctas = _staged_ctas(m, hidden, fold_mode == "shared_add")
     fn = _compiled_post_collapse_norm(
         hidden,
         float(norm_eps),
         post_update,
         get_env_enable_pdl(),
         quant,
-        vectors=_vectors(
-            m,
-            hidden,
-            allow_rms_reorder=(
-                allow_rms_reorder
-                and quant == "mxfp8"
-                and isinstance(x_prev, torch.Tensor)
-                and streamk_layout is None
-            ),
-        ),
+        vectors=vectors,
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
         fold_mode=fold_mode,
@@ -1257,6 +1811,7 @@ def mhc_post_collapse_norm(
         fold_shared_live_rows=fold_shared_live_rows,
         l2_residual=True,
         streamk_layout=streamk_layout,
+        staged_ctas=staged_ctas,
     )
     fn(
         x,

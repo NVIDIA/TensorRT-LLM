@@ -635,10 +635,10 @@ def test_fp8_lowm_rms_norm_matches_norm_then_gemm(m):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
-@pytest.mark.parametrize("m", [1, 5, 8])
+@pytest.mark.parametrize("m", [1, 5, 8, 16])
 def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
-    """The BF16 weight conversion and, at <= 8 rows, two tiles per CTA with swapped MMA operands give
-    the plain kernel's bits (MXFP8 with and without the RMS norm, and the grouped FP8 GEMM)."""
+    """The BF16 weight conversion, two tiles per CTA (swapped operands at <= 8 rows) and ``rope_smem`` give the plain
+    kernel's bits for the MXFP8 and grouped FP8 GEMMs."""
     g = torch.Generator(device="cuda").manual_seed(m)
 
     def run(options, fn):
@@ -660,7 +660,7 @@ def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
     )
     x = torch.randn(m, k, device="cuda", generator=g).to(torch.bfloat16)
     gamma = (torch.rand(k, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
-    tiles = 2 if m <= 8 else 1
+    tiles = 2
     for norm in (None, (gamma, 1e-6)):
         ref = run(plain, lambda: mxfp8_lowm_linear(x, w, s, rms_norm=norm))
         assert torch.isfinite(ref[:, edge:]).all()
@@ -686,11 +686,84 @@ def test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise(m, monkeypatch):
     positions = torch.randint(0, 4096, (m,), device="cuda", dtype=torch.int32, generator=g)
     cos_sin = torch.randn(4096, 2, 32, device="cuda", generator=g)
     rope = (positions, cos_sin, head_dim)
-    ref = run(plain, lambda: fp8_grouped_lowm(xa, wa, sa, rank, inverse_rope=rope))
-    swapped = run(
-        both, lambda: fp8_grouped_lowm(xa, wa, sa, rank, inverse_rope=rope, n_tiles=tiles)
+    # The K32 form: per-row UE8M0 codes of every 32 columns, the full byte range in the first rows.
+    sk = torch.randint(
+        112, 124, (groups * rank, depth // 32), device="cuda", dtype=torch.uint8, generator=g
     )
-    assert torch.equal(bits(swapped), bits(ref))
+    sk[: edge // 2] = torch.randint(
+        0, 256, (edge // 2, depth // 32), device="cuda", dtype=torch.uint8, generator=g
+    )
+    for scales in (sa, sk):
+        ref = run(plain, lambda: fp8_grouped_lowm(xa, wa, scales, rank, inverse_rope=rope))
+        for options, kw in (
+            (both, dict(n_tiles=tiles)),
+            (plain, dict(rope_smem=True)),
+            (both, dict(n_tiles=tiles, rope_smem=True)),
+        ):
+            got = run(
+                options, lambda: fp8_grouped_lowm(xa, wa, scales, rank, inverse_rope=rope, **kw)
+            )
+            assert torch.equal(bits(got), bits(ref)), (options, kw)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 low-M kernel",
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("swizzled", [False, True], ids=["linear_sf", "swizzled_sf"])
+@pytest.mark.parametrize("m", [5, 6])
+def test_sm107_draft_q_b_matches_the_cute_kernel(m, swizzled, monkeypatch):
+    """The DSpark draft's q_b on SM107 (norm and RoPE folded in) gives the CuTe low-M kernel's bits on rows whose
+    RMS spans 0.01 .. 100."""
+    from tensorrt_llm._torch.kernels.blackwell import lowm_decode_sm107
+
+    g = torch.Generator(device="cuda").manual_seed(1000 * m + 10 * swizzled + 8)
+    n, k = 4096, 1280
+    w, s = torch.ops.trtllm.mxfp8_quantize(
+        (torch.randn(n, k, device="cuda", generator=g) * 0.5).to(torch.bfloat16), swizzled
+    )
+    if not swizzled:
+        s = s.view(n, k // 32)  # the linear [N, K/32] scales mxfp8_linear_scale hands the draft
+    spread = torch.logspace(-2, 2, m, device="cuda").unsqueeze(1)
+    x = (torch.randn(m, k, device="cuda", generator=g) * spread).to(torch.bfloat16)
+    gamma = (torch.rand(k, device="cuda", generator=g) * 2 + 0.05).to(torch.bfloat16)
+    positions = torch.randint(0, 4096, (m,), device="cuda", dtype=torch.int32, generator=g)
+    rope = (positions, torch.randn(4096, 2, 32, device="cuda", generator=g), 512)
+    kw = dict(rope=rope, rms_norm=(gamma, 1e-6), n_tiles=lowm_tiles(n, m), scale_swizzled=swizzled)
+    got = lowm_decode_sm107.lowm_decode_sm107_linear(
+        x,
+        w,
+        s,
+        split_n=0,
+        rope=rope,
+        scale_swizzled=swizzled,
+        rms_norm=kw["rms_norm"],
+        use_pdl=False,
+    )
+    assert got is not None, "the SM107 kernel must take the draft's q_b"
+    monkeypatch.setattr(lowm_decode_sm107, "lowm_decode_sm107_linear", lambda *a, **k_: None)
+    want = mxfp8_lowm_linear(x, w, s, **kw)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@_skip_no_cuda
+@pytest.mark.parametrize("m", [5, 6])
+def test_sm107_qkva_refuses_short_swizzled_scales(m, monkeypatch):
+    """The q_a | kv kernel's last swizzled-scale read ends at byte 286,720: shorter storage is refused by both SM107
+    low-M parts, so neither launches on it."""
+    from tensorrt_llm._torch.kernels.blackwell import lowm_decode_sm107
+    from tensorrt_llm._torch.kernels.blackwell import lowm_qkva_sm107 as qkva
+
+    monkeypatch.setattr(qkva, "_sm107", lambda device_index: True)
+    n, k = qkva.N_TOTAL, qkva.K_EXTENT
+    x = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+    w = torch.empty(n, k, dtype=torch.float8_e4m3fn, device="cuda")
+    assert lowm_decode_sm107.swizzled_scale_bytes(n, k) == 286_720
+    for nbytes, fits in ((286_716, False), (286_720, True)):
+        s = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+        assert qkva.lowm_qkva_sm107_fits(x, w, s, qkva.SPLIT_N, True) == fits, nbytes
+        assert lowm_decode_sm107._operands_fit(x, w, s, True, 2, 8) == fits, nbytes
 
 
 @_skip_no_lowm_fp8

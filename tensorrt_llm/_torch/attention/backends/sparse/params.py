@@ -49,6 +49,14 @@ def mqa_logits_tile_rows(columns: int, budget: int, row_alignment: int) -> int:
     return max(1, budget // max(1, columns) // row_alignment * row_alignment)
 
 
+def csa2_prefill_logits_elems(max_num_tokens: int, max_positions: int, budget: int) -> int:
+    """FP32 elements of the largest MQA logits of a CSA2 context step's indexer: rows of up to ``max_num_tokens``
+    queries over up to ``max_positions`` keys tiled within ``budget``, each row padded as DeepGEMM allocates it."""
+    columns = -(-max_positions // 256) * 256
+    rows = -(-max_num_tokens // 16) * 16
+    return min(max(budget, 16 * columns), rows * columns) + 256 * rows
+
+
 def get_indexer_mqa_logits_workspace_bytes(
     max_num_tokens: Optional[int] = None, max_seq_len: Optional[int] = None
 ) -> int:

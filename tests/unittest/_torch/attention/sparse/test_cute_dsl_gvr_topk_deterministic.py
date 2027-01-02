@@ -194,3 +194,136 @@ def test_main_varlen_mtp_mixed_lengths(deterministic):
             assert torch.equal(out_host[row_index], expected)
         else:
             assert set(out_host[row_index].tolist()) == oracles[valid_length]
+
+
+# The LL owner step on the attention-TP chain: one request of six decode rows (visible lengths keys - 5 .. keys) of a
+# 204,800 / 409,600-column logits buffer, k 512, 3 % unmapped pages.
+_FOLD_SHAPES = [(204800, 4096), (204800, 60000), (204800, 173056), (409600, 315000)]
+# plus rows whose K-th score sits in a tie class of most of the row (unwritten KV pages score 0): the deterministic
+# build's tie paths
+_FOLD_PATTERNS = _PATTERNS + ["zero_prefix", "few_above"]
+
+
+def _fold_row(width: int, keys: int, k: int, pattern: str) -> torch.Tensor:
+    if pattern not in ("zero_prefix", "few_above"):
+        return _row(width, k, pattern)
+    gen = torch.Generator().manual_seed(20261217 + keys)
+    row = torch.zeros(width)
+    if pattern == "zero_prefix":  # scored keys only at the end of the rows
+        row[keys - 1500 : keys] = torch.randn(1500, generator=gen)
+    else:  # a third of the top-K above the tie class, anywhere
+        row[torch.randperm(keys - 5, generator=gen)[: k // 3]] = 1.0
+    return row
+
+
+@skip_not_supported
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("r_cap", [4, 8])
+@pytest.mark.parametrize("pattern", _FOLD_PATTERNS)
+@pytest.mark.parametrize("width,keys", _FOLD_SHAPES)
+def test_deterministic_fold_is_the_separate_finalize(width, keys, pattern, r_cap, masked):
+    """A deterministic launch folding CSA2's paged finalize writes the unfolded launch + ``finalize_selection_`` rows
+    bit for bit, eagerly and replayed."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import finalize_selection_
+
+    rows, k, page = 6, 512, 64
+    row = _fold_row(width, keys, k, pattern)
+    gen = torch.Generator().manual_seed(width + keys)
+    valid = torch.rand(rows, -(-width // page), generator=gen) >= 0.03
+    scores = row.unsqueeze(0).repeat(rows, 1)
+    if masked:
+        scores = scores.masked_fill(~valid.repeat_interleave(page, 1)[:, :width], float("-inf"))
+    scores, valid = scores.cuda(), valid.cuda()
+    vis = torch.arange(keys - rows + 1, keys + 1, dtype=torch.int32, device="cuda")
+
+    def fold(out):
+        fd = dict(valid=valid, visible=vis, width=width, page=page, done=False)
+        ss.run_varlen(scores, vis, out, max_seq_len=width, wide_cta_rows=True, deterministic=True, pdl=True,
+                      r_cap=r_cap, finalize=fd)  # fmt: skip
+        return fd["done"]
+
+    out = torch.zeros(rows, k, dtype=torch.int32, device="cuda")
+    assert fold(out), "the deterministic launch folds the finalize"
+    sep = torch.zeros(rows, k, dtype=torch.int32, device="cuda")
+    ss.run_varlen(
+        scores, vis, sep, max_seq_len=width, wide_cta_rows=True, deterministic=True, r_cap=4
+    )
+    finalize_selection_(sep, width, valid=valid, row_lengths=vis, shuffle=True)
+    torch.cuda.synchronize()
+    assert torch.equal(out, sep)
+    host, valid_host = scores.cpu(), valid.cpu()
+    for r in (0, rows - 1):
+        n = int(vis[r])
+        want = sorted(i for i in _oracle(host[r, :n], k) if bool(valid_host[r, i // page]))
+        assert out[r, : len(want)].tolist() == want and bool((out[r, len(want) :] == -1).all())
+    # two chained launches (each a programmatic dependent of the previous one) captured and replayed
+    outs = [torch.zeros(rows, k, dtype=torch.int32, device="cuda") for _ in range(2)]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for o in outs:
+            fold(o)
+    for _ in range(2):
+        for o in outs:
+            o.fill_(-7)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert all(torch.equal(o, out) for o in outs)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 103, reason="SM103 owner scan"
+)
+@pytest.mark.parametrize("width", [204800, 409600])
+def test_deterministic_six_row_owner_scan(monkeypatch, width):
+    """Check warm and cold owner launches on tied rows without changing the default route."""
+    keys, page, k = 173056, 64, 512
+    scores = _fold_row(width, keys, k, "few_above").repeat(6, 1).cuda()
+    valid = torch.ones((6, width // page), dtype=torch.bool, device="cuda")
+    valid[:, 2::19] = False
+    scores.masked_fill_(~valid.repeat_interleave(page, 1), float("-inf"))
+    visible = torch.arange(keys - 5, keys + 1, dtype=torch.int32, device="cuda")
+    reference = torch.empty((6, k), dtype=torch.int32, device="cuda")
+    candidate = torch.empty_like(reference)
+    cold = torch.empty_like(reference)
+    dev = ss._device()
+    compile_cluster = dev.get_compiled__clus
+    miss = False
+
+    def select(tpl, **kwargs):
+        # A cold capture: the short scan's two-CTA form is not compiled yet.
+        if miss and kwargs.get("fin_k") == k and tpl[1] == 2:
+            return None
+        return compile_cluster(tpl, **kwargs)
+
+    monkeypatch.setattr(dev, "get_compiled__clus", select)
+
+    def run(out, short):
+        fd = dict(valid=valid, visible=visible, width=width, page=page, done=False)
+        ss.run_varlen(
+            scores,
+            visible,
+            out,
+            max_seq_len=width,
+            wide_cta_rows=True,
+            deterministic=True,
+            pdl=True,
+            r_cap=8,
+            finalize=fd,
+            short_scan=short,
+        )
+        assert fd["done"]
+
+    run(reference, False)
+    run(candidate, True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        miss = True
+        run(cold, True)
+        miss = False
+        run(candidate, True)
+        run(reference, False)
+    for shift in (0, 113):
+        visible.sub_(shift)
+        graph.replay()
+        assert torch.equal(candidate, reference)
+        assert torch.equal(cold, reference)

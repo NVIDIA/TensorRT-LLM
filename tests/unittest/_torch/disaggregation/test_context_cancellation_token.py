@@ -10,6 +10,7 @@ import datetime
 import pickle
 import time
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -348,6 +349,61 @@ def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
     assert rid == 22 and response.client_id == 202
     assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
     assert engines[1]._enqueue_responses.call_args.args[0] == []
+    assert [name for name, _ in engines[0].dist.calls] == [
+        name for name, _ in engines[1].dist.calls
+    ]
+
+
+def _pipelined(engines: list[PyExecutor]) -> None:
+    """Arm the pipelined request-count probe over the checked transport (one probe per fetch)."""
+    for engine in engines:
+        dist = engine.dist
+        dist.supports_nonblocking_int64_broadcast = True
+        dist.supports_single_round_broadcast = False
+
+        def ibroadcast_int64(values: list[int], root: int = 0, dist=dist) -> SimpleNamespace:
+            count = dist.broadcast_int64(list(values), root)
+            return SimpleNamespace(wait=lambda: count)
+
+        dist.ibroadcast_int64 = ibroadcast_int64
+        assert engine.request_broadcaster.pipeline_count_probe()
+
+
+@pytest.mark.parametrize("behind", ["submit", "control"])
+def test_pipelined_probe_holds_work_fetched_behind_a_drain_control(behind: str) -> None:
+    """Work fetched after a drain control but announced before that control was delivered waits for it."""
+    group, engines = _engines()
+    _pipelined(engines)
+    queue = engines[0].executor_request_queue
+
+    def fetch(rank: int) -> None:
+        engine = engines[rank]
+        # A live request keeps the passes busy: an idle pass delivers what it fetches at once.
+        engine._fetch_and_enqueue_requests(engine.waiting_queue, 1)
+
+    queue.enqueue_control_request(control_id="drain")
+    group.run(fetch)  # announces the control
+    later = queue.enqueue_request(_raw_with_token("later")) if behind == "submit" else None
+    if behind == "control":
+        queue.enqueue_control_request(control_id="next")
+    group.run(fetch)  # delivers the control and announces the later item
+    group.run(fetch)  # a drain pass
+    for engine in engines:
+        assert [item.control_id for item in engine.control_requests] == ["drain"]
+        assert not engine.waiting_queue
+    held = engines[0].request_accumulated
+    assert len(held) == 1 and engines[1].request_accumulated == []
+    assert held[0].id == later if behind == "submit" else held[0].control_id == "next"
+
+    for engine in engines:
+        engine.control_requests.clear()  # the control completes
+    group.run(fetch)
+    group.run(fetch)
+    for engine in engines:
+        if behind == "submit":
+            assert [item.id for item in engine.waiting_queue] == [later]
+        else:
+            assert [item.control_id for item in engine.control_requests] == ["next"]
     assert [name for name, _ in engines[0].dist.calls] == [
         name for name, _ in engines[1].dist.calls
     ]

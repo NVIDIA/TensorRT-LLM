@@ -22,18 +22,22 @@ allocate device memory pools.
 """
 
 import gc
+import hashlib
+import random
+import tracemalloc
 from collections import defaultdict
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Iterator
 
+import numpy as np
 import pytest
 import torch
 
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
-from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests, prefix_wait_planner
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
@@ -76,9 +80,13 @@ class _CacheManager:
         self.reusable = reusable
         self.snapshot_ok = snapshot_ok
         self.requested = []
+        # (request id, max_depth) of every reuse probe.
+        self.probes = []
 
-    def probe_context_reuse(self, req):
-        return self.reusable
+    def probe_context_reuse(self, req, max_depth=None):
+        # A bounded walk returns the full walk's depth below the bound, at most the bound otherwise.
+        self.probes.append((req.py_request_id, max_depth))
+        return self.reusable if max_depth is None else min(self.reusable, max_depth)
 
     def context_reuse_claim_limit(self, req):
         return None
@@ -88,7 +96,7 @@ class _CacheManager:
         return self.snapshot_ok
 
 
-def _request(request_id, tokens, salt=None):
+def _request(request_id, tokens, salt=None, conversation=None, lora=None):
     return SimpleNamespace(
         py_request_id=request_id,
         get_tokens_view=lambda beam: tokens,
@@ -97,11 +105,29 @@ def _request(request_id, tokens, salt=None):
         context_remaining_length=len(tokens),
         is_first_context_chunk=True,
         is_dummy_request=False,
-        lora_task_id=None,
+        lora_task_id=lora,
         cache_salt=salt,
         multimodal_hashes=None,
         py_prompt_embeds=None,
+        py_conversation_params=(
+            None if conversation is None else SimpleNamespace(conversation_id=conversation)
+        ),
     )
+
+
+def _reference_fingerprints(tokens, lora=None, salt=None):
+    """The planner's prefix digests computed from the whole prompt: blake2b chained over full units of ``UNIT_TOKENS``
+    int32 token ids, seeded with the reuse scope, the last prompt token left out."""
+    num_units = max(len(tokens) - 1, 0) // UNIT_TOKENS
+    array = np.asarray(tokens[: num_units * UNIT_TOKENS], dtype=np.int32)
+    digest = hashlib.blake2b(repr((lora, salt)).encode(), digest_size=16).digest()
+    fingerprints = []
+    for start in range(0, num_units * UNIT_TOKENS, UNIT_TOKENS):
+        digest = hashlib.blake2b(
+            digest + array[start : start + UNIT_TOKENS].tobytes(), digest_size=16
+        ).digest()
+        fingerprints.append(digest)
+    return fingerprints
 
 
 def _prefilling_owner(manager, planner, tokens=None):
@@ -199,6 +225,105 @@ def test_requests_with_a_claim_or_a_later_chunk_never_wait():
     embeds.py_prompt_embeds = object()
 
     assert planner.plan([claimed, continuing, embeds]) == {}
+
+
+def _conversation_turns(rng, num_turns):
+    """Prompts of one conversation: each turn extends the last, sometimes editing its history or
+    shrinking, at unit and non-unit boundaries."""
+    tokens = [rng.randrange(1, 1000) for _ in range(rng.randrange(1, 12 * UNIT_TOKENS))]
+    turns = [list(tokens)]
+    for _ in range(num_turns - 1):
+        kind = rng.random()
+        if kind < 0.15 and len(tokens) > 2:
+            # A history edit at a random token.
+            position = rng.randrange(len(tokens))
+            tokens[position] = (tokens[position] + 1) % 1000 + 1
+        elif kind < 0.25:
+            tokens = tokens[: rng.randrange(1, len(tokens) + 1)]
+        tokens += [rng.randrange(1, 1000) for _ in range(rng.randrange(0, 4 * UNIT_TOKENS))]
+        turns.append(list(tokens))
+    return turns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("budget_units", [None, 32, 96])
+def test_incremental_fingerprints_equal_the_whole_prompt_digests(monkeypatch, seed, budget_units):
+    """Every digest list equals the whole prompt's, across edits, shrinking prompts, scope changes, requests without an
+    id, shared ids and LRU eviction."""
+    if budget_units is not None:
+        monkeypatch.setattr(
+            prefix_wait_planner, "CONVERSATION_PREFIX_BYTES", budget_units * UNIT_TOKENS * 4
+        )
+    rng = random.Random(seed)
+    manager = _CacheManager()
+    planner = PrefixWaitPlanner(manager)
+    conversations = {
+        f"c{index}": _conversation_turns(rng, rng.randrange(2, 8)) for index in range(6)
+    }
+    pending = [(cid, turn) for cid, turns in conversations.items() for turn in turns]
+    # Turns of one conversation stay in order; conversations interleave.
+    order, cursors = [], {cid: 0 for cid in conversations}
+    while any(cursors[cid] < len(conversations[cid]) for cid in conversations):
+        cid = rng.choice([c for c in conversations if cursors[c] < len(conversations[c])])
+        order.append((cid, conversations[cid][cursors[cid]]))
+        cursors[cid] += 1
+    assert len(order) == len(pending)
+    request_id = 0
+    for cid, tokens in order:
+        request_id += 1
+        salt = rng.choice([None, None, None, "s"])
+        lora = rng.choice([None, None, None, 7])
+        conversation = rng.choice([cid, cid, cid, None, "c0"])
+        req = _request(request_id, tokens, salt=salt, conversation=conversation, lora=lora)
+        planner.plan([req])
+        assert planner._fingerprints.get(request_id, []) == _reference_fingerprints(
+            tokens, lora=lora, salt=salt
+        ), (seed, request_id)
+        assert planner._conversation_prefix_bytes <= prefix_wait_planner.CONVERSATION_PREFIX_BYTES
+        assert planner._conversation_prefix_bytes == sum(
+            known.size for known in planner._conversation_prefixes.values()
+        )
+
+
+@pytest.mark.cpu_only
+def test_remembered_prompts_can_wait_and_stay_within_the_byte_budget(monkeypatch):
+    """Distinct conversations whose prompts are too short to wait leave no remembered prompt, and a short turn drops its
+    conversation's earlier one; the host memory the remembered prompts hold, measured, stays within the byte budget."""
+    least_units = MIN_GAIN_BLOCKS // PREFIX_UNIT_BLOCKS
+    # One full unit short of the least that can wait (the last prompt token never counts).
+    short = [7] * ((least_units - 1) * UNIT_TOKENS + 1)
+    manager = _CacheManager()
+    planner = PrefixWaitPlanner(manager)
+    for request_id in range(1, 1001):
+        planner.plan([_request(request_id, short, conversation=f"short{request_id}")])
+    assert not planner._conversation_prefixes
+    planner.plan([_request(2001, SHARED, conversation="long")])
+    assert planner._conversation_prefix_bytes > 0
+    planner.plan([_request(2002, short, conversation="long")])
+    assert not planner._conversation_prefixes
+    assert planner._conversation_prefix_bytes == 0
+
+    budget = 64 * 1024
+    monkeypatch.setattr(prefix_wait_planner, "CONVERSATION_PREFIX_BYTES", budget)
+    planner = PrefixWaitPlanner(manager)
+    least = [7] * (least_units * UNIT_TOKENS + 1)
+    requests = [_request(3000 + index, least, conversation=f"c{index}") for index in range(1000)]
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for req in requests:
+            planner.plan([req])
+        planner.plan([])
+        held = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    token_bytes = sum(known.tokens.nbytes for known in planner._conversation_prefixes.values())
+    # The entries, digests and containers hold more than the token ids alone, all counted against the budget.
+    assert token_bytes < held <= planner._conversation_prefix_bytes <= budget
 
 
 # ---------------------------------------------------------------------------
@@ -484,5 +609,50 @@ def test_sibling_waits_only_while_the_owner_can_end_a_chunk_at_the_shared_depth(
 
             admitted = executor.step([owner, sibling], inflight=inflight, run_forward=False)
             assert (2 in admitted) is (owner_state != "before")
+        finally:
+            executor.free_all()
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("config", "block_exact"),
+    [
+        (dict(max_attention_window=FULL_ONLY, policy="per_request"), True),
+        # Reuse resumes only where an SWA window was kept (chunk ends, branch points).
+        (SWA_SCRATCH_REUSE, False),
+        (
+            dict(
+                max_attention_window=SWA_AND_FULL, policy="per_request", enable_branch_snapshot=True
+            ),
+            False,
+        ),
+    ],
+    ids=["full-attention", "swa-scratch-reuse", "swa-per-request"],
+)
+def test_bounded_reuse_probe_matches_the_full_walk_below_its_bound(config, block_exact):
+    """``probe_context_reuse(max_depth=k)`` returns the full walk's depth when that is below k and
+    at most k otherwise; with every block reusable it is exactly min(full, k) at block bounds."""
+    with real_manager(**config) as manager:
+        executor = Executor(manager)
+        try:
+            first = make_request(1)
+            executor.prefill(first)
+            manager.free_resources(first)
+            probe = make_request(2)
+            full = manager.probe_context_reuse(probe)
+            assert full is not None
+            if block_exact:
+                assert full >= SHARED_LEN - TOKENS_PER_BLOCK
+            bounds = {0, 1, TOKENS_PER_BLOCK - 1, TOKENS_PER_BLOCK, CHUNK_BUDGET + 7}
+            bounds |= {full - TOKENS_PER_BLOCK, full - 1, full, full + 1, SHARED_LEN}
+            bounds |= {SHARED_LEN + TAIL_LEN, 10 * SHARED_LEN}
+            for bound in sorted(b for b in bounds if b >= 0):
+                capped = manager.probe_context_reuse(probe, max_depth=bound)
+                if full < bound:
+                    assert capped == full, (bound, capped, full)
+                else:
+                    assert capped <= bound, (bound, capped, full)
+                if block_exact and bound % TOKENS_PER_BLOCK == 0:
+                    assert capped == min(full, bound), (bound, capped, full)
         finally:
             executor.free_all()

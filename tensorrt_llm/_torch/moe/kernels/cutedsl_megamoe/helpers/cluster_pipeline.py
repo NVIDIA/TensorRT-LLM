@@ -20,7 +20,9 @@ scope by a thread of the publishing CTA. The pipeline's default ``consumer_wait`
 CTA scope, and its default ``consumer_release`` arrives on the publisher's empty barrier with
 a CTA-scope release that the publisher's default ``producer_acquire`` acquires at CTA scope.
 Under the PTX memory model a release and an acquire synchronize only when each scope includes
-the other thread, so neither half of such a handoff is ordered without cluster scope.
+the other thread, so neither half of such a handoff is ordered without cluster scope. The same
+holds where threads write their own CTA's shared memory for an operation another CTA issues,
+such as the leader of a 2-CTA MMA reading its peer's operands.
 
 The helpers here keep the pipeline object and its state and change only the scope: the full
 and empty barriers, stage index and phase are the pipeline's own. For a static single-CTA
@@ -32,15 +34,20 @@ observed release (memory consistency model, release and acquire patterns). The
 ``.acquire.cluster`` qualifier on the wait itself would give the same ordering, but the
 assembler then adds an L1 invalidation after every try of the wait loop; the restricted fence
 after the loop costs nothing in the generated code.
+
+The cluster-scope release is ``fence.release.sync_restrict::shared::cta.cluster`` and then a relaxed
+cluster-scope arrive: a published stage's consumer only touches this CTA's shared memory, and
+``.release.cluster`` on the arrive (ordering every prior memory operation) is slower.
 """
 
-from typing import Union
+import dataclasses
+from typing import Any, Union
 
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass._mlir.dialects import nvvm as _nvvm
-from cutlass.cutlass_dsl import Int32
+from cutlass.cutlass_dsl import Int32, dsl_user_op
 from cutlass.experimental import primitives as prims
 
 
@@ -66,6 +73,61 @@ def mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: Int32) -> None:
             mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
         )
     prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+@cute.jit
+def mbarrier_arrive_release_cluster(mbar_ptr: cute.Pointer, cta_rank: Int32) -> None:
+    """Arrive on CTA ``cta_rank``'s copy of ``mbar_ptr`` with the cluster-scope release pattern, for a consumer in
+    another CTA that reads shared memory this CTA's threads wrote before it (restricted fence, then a relaxed arrive)."""
+    prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+    cute.arch.mbarrier_arrive(mbar_ptr, cta_rank, relaxed=True, scope=_nvvm.MemScopeKind.CLUSTER)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ClusterAcquireMbarriers:
+    """A pipeline's mbarrier array whose ``try_wait`` and ``wait`` acquire at cluster scope; every other operation
+    is the array's own."""
+
+    barriers: Any
+
+    @property
+    def cg(self):
+        return self.barriers.cg
+
+    @property
+    def tx_count(self):
+        return self.barriers.tx_count
+
+    def get_barrier(self, *args, **kwargs):
+        return self.barriers.get_barrier(*args, **kwargs)
+
+    def arrive(self, *args, **kwargs):
+        self.barriers.arrive(*args, **kwargs)
+
+    def arrive_and_expect_tx(self, *args, **kwargs):
+        self.barriers.arrive_and_expect_tx(*args, **kwargs)
+
+    @dsl_user_op
+    def try_wait(self, index, phase, *, loc=None, ip=None):
+        # One try without a suspend-time hint, as the array's own try_wait (the MMA's look-ahead probe).
+        complete = prims.mbarrier_wait_parity(
+            self.barriers.get_barrier(index),
+            phase,
+            prims.MBarrierWait.TRY,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.RELAXED,
+        )
+        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+        return complete
+
+    @dsl_user_op
+    def wait(self, index, phase, *, loc=None, ip=None) -> None:
+        mbarrier_wait_acquire_cluster(self.barriers.get_barrier(index), phase)
+
+
+def with_cluster_acquire_full(pipe: pipeline.PipelineAsync) -> pipeline.PipelineAsync:
+    """``pipe`` whose consumer waits acquire at cluster scope: for stages a thread of another CTA also publishes."""
+    return dataclasses.replace(pipe, sync_object_full=_ClusterAcquireMbarriers(pipe.sync_object_full))
 
 
 @cute.jit
@@ -96,17 +158,19 @@ def consumer_release_cluster(
 ) -> None:
     """``consumer_release`` for a stage that the publishing CTA will overwrite.
 
-    Arrives on the publisher's empty barrier for ``state`` with ``.release.cluster``
-    semantics, so this CTA's read of the stage is ordered before the publisher's next
-    store into it. ``cluster_size`` may be passed to keep the default arrive for a static
-    single-CTA cluster.
+    Arrives on the publisher's empty barrier for ``state`` at cluster scope with the release
+    pattern (restricted fence, then a relaxed arrive), so this thread's read of the stage is
+    ordered before the publisher's next store into it. ``cluster_size`` may be passed to keep
+    the default arrive for a static single-CTA cluster.
     """
     if cutlass.const_expr(_is_static_single_cta(cluster_size)):
         pipe.sync_object_empty.arrive(state.index, Int32(publisher_cta_rank))
     else:
+        prims.fence_sync_restrict(prims.MemOrder.RELEASE)
         cute.arch.mbarrier_arrive(
             pipe.sync_object_empty.get_barrier(state.index),
             Int32(publisher_cta_rank),
+            relaxed=True,
             scope=_nvvm.MemScopeKind.CLUSTER,
         )
 
@@ -164,7 +228,9 @@ def producer_tail_cluster(
 __all__ = [
     "consumer_release_cluster",
     "consumer_wait_cluster",
+    "mbarrier_arrive_release_cluster",
     "mbarrier_wait_acquire_cluster",
     "producer_acquire_cluster",
     "producer_tail_cluster",
+    "with_cluster_acquire_full",
 ]

@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-rank test of `ops/moe/megamoe_placement`: the dep target's `_MegaMoe` layers under the engine's warmup
-expert placement controller. Four EP ranks build two target layers (one copy per expert, and a replicated cover with
-extra slots) plus a layer with a per-slot tensor the placement does not know, register them through the target's own
-constructor, feed the controller skewed expert counts and run one round. Then on every rank:
+"""Multi-rank test of `ops/moe/megamoe_placement`: the dep and dep16 targets' `_MegaMoe` layers under the engine's
+warmup expert placement controller. Four EP ranks build two target layers (one copy per expert, and a replicated
+cover with extra slots) plus a layer with a per-slot tensor the placement does not know, register them through the
+target's own constructor, feed the controller skewed expert counts and run one round. Then on every rank:
 
 * the moved layers' placement changed and the slowest rank's load dropped;
 * every local slot holds, in every per-slot tensor, the bytes of the expert its new assignment names (the copies of an
@@ -38,7 +38,14 @@ pytestmark = [
 ]
 
 WORLD, EXPERTS, TOP_K, HIDDEN, INTER = 4, 16, 2, 64, 32
-TARGETS = ("flash_nvfp4__sm_103__dep",)
+# target -> (the GPUs it runs on, the MegaMoE config fields only its config has)
+TARGETS = {
+    "flash_nvfp4__sm_103__dep": (
+        ((10, 0), (10, 3), (10, 7)),
+        dict(fused_shared=False, initial_assignments=None),
+    ),
+    "flash_nvfp4__sm_107__dep16": (((10, 7),), {}),
+}
 
 
 def _pattern(expert: int, shape, dtype) -> torch.Tensor:
@@ -64,10 +71,12 @@ def _expert_tensors(expert: int) -> dict:
     }
 
 
-def _layer(megamoe, rank: int, slots: int, layer_idx: int, extra_per_slot: bool = False):
+def _layer(
+    megamoe, target: str, rank: int, slots: int, layer_idx: int, extra_per_slot: bool = False
+):
     mc = megamoe.MegaMoeConfig(
         ep_size=WORLD, ep_rank=rank, num_experts=EXPERTS, num_slots=slots, top_k=TOP_K, hidden=HIDDEN, inter=INTER,
-        clamp=7.0, combine_format="bf16", fused_shared=False, max_tokens=64, initial_assignments=None,
+        clamp=7.0, combine_format="bf16", max_tokens=64, **TARGETS[target][1],
     )  # fmt: skip
     layer = megamoe._MegaMoe(SimpleNamespace(routed_scaling_factor=1.0), mc, layer_idx)
     local = layer.assignments[rank * mc.local_slots : (rank + 1) * mc.local_slots]
@@ -122,9 +131,9 @@ def _rank_body(world: int, target: str):
         megamoe_placement.megamoe_placement_controller = lambda: (
             controller
         )  # the engine's, in a real build
-        one = _layer(megamoe, rank, EXPERTS, 0)
-        rep = _layer(megamoe, rank, EXPERTS + WORLD, 1)
-        bad = _layer(megamoe, rank, EXPERTS, 2, extra_per_slot=True)
+        one = _layer(megamoe, target, rank, EXPERTS, 0)
+        rep = _layer(megamoe, target, rank, EXPERTS + WORLD, 1)
+        bad = _layer(megamoe, target, rank, EXPERTS, 2, extra_per_slot=True)
         layers = (one, rep, bad)
         assert all(layer.placement is not None for layer in layers)
         initial = [list(layer.assignments) for layer in layers]
@@ -167,9 +176,11 @@ def _rank_body(world: int, target: str):
     return True
 
 
-@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("target", sorted(TARGETS))
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_round_moves_slots_and_rewrites_the_table(mpi_pool_executor, target):
+    if torch.cuda.get_device_capability() not in TARGETS[target][0]:
+        pytest.skip(f"{target} does not run on this GPU")
     world = mpi_pool_executor.num_workers
     results = mpi_pool_executor.map(_rank_body, *zip(*[(world, target)] * world))
     for r in results:

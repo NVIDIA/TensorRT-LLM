@@ -18,8 +18,11 @@ with the encoder on. With ``disable_mm_encoder`` on, every target routes to its
 text class, which refuses a context request that carries image input
 (``image_input.py``).
 
-GB300 (sm103) runs the NVFP4 checkpoint. RTX PRO 6000 (sm120) runs the native
-release, whose routed experts are MXFP4, on one target: four ranks of one node,
+SM103 and SM107 run the NVFP4 checkpoint. TP16 as two TP8 attention replicas over MoE TP4 x EP4
+(four GPUs a tray, text input, speculative decoding only with an embedded DSpark draft) routes to
+``flash_nvfp4__sm_107__tep16_moe_tp4_ep4`` on SM107; on SM103 only the GB300 low-latency generation server
+(``limits.ll_tep16_unmet``: one request, embedded DSpark k5 with rejection sampling) routes, to ``tep8_moe_tp4_ep2``.
+RTX PRO 6000 (sm120) runs the native release, whose routed experts are MXFP4, on one target: four ranks of one node,
 tensor-parallel attention, the experts split moe_tp2 x moe_ep2.
 """
 
@@ -31,10 +34,13 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 from .limits import (
+    _is_megamoe,
+    bounded_replay_on_generation,
     cep2_refused,
     default_refused,
     dep2_refused,
     dep_refused,
+    ll_tep16_unmet,
     serves_images,
     sm120_tp4_refused,
     tep8_refused,
@@ -43,6 +49,7 @@ from .limits import (
 # sm is part of a target's identity, not a knob: each target's kernels and their
 # tactics are measured on its own GPU.
 _SM = (10, 3)
+_SM107 = (10, 7)
 _SM120 = (12, 0)
 
 # (num_hidden_layers, hidden_size, n_routed_experts, q_lora_rank) of
@@ -102,11 +109,12 @@ def route(
     mapping = model_config.mapping
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
 
-    if compute_capability not in (_SM, _SM120):
+    if compute_capability not in (_SM, _SM107, _SM120):
         raise NoTarget(
             f"compute capability {compute_capability}; the deepseek_v41 targets are written "
-            f"for sm{_SM[0]}{_SM[1]} (GB300) and sm{_SM120[0]}{_SM120[1]} (RTX PRO 6000)"
+            "for sm103, sm107 and sm120"
         )
+    sm107 = compute_capability == _SM107
     sm120 = compute_capability == _SM120
 
     shape = (
@@ -136,7 +144,7 @@ def route(
         wanted = (
             "MXFP4 routed experts (the native DeepSeek-V4.1-Flash release) on sm120"
             if sm120
-            else "NVFP4 routed experts (DeepSeek-V4.1-Flash-NVFP4) on sm103"
+            else "NVFP4 routed experts (DeepSeek-V4.1-Flash-NVFP4) on sm103 or sm107"
         )
         raise NoTarget(f"routed experts {found}; the deepseek_v41 targets load {wanted}")
 
@@ -199,7 +207,58 @@ def route(
     )
     # Which target the layout names; then that target's refusal list (``limits.py``) decides whether it runs this
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
-    if sm120:
+    # TP16 as two TP8 attention replicas over MoE TP4 x EP4: the tep16 target on SM107, and on SM103 the tep8 target
+    # for the low-latency generation server only
+    attention_replicas = (
+        not sm120
+        and not mapping.enable_attention_dp
+        and mapping.world_size == mapping.tp_size == 16
+        and mapping.moe_tp_size == mapping.moe_ep_size == 4
+        and mapping.gpus_per_node == 4
+    )
+    if sm107 or attention_replicas:
+        platform = "SM107" if sm107 else "SM103 TP16"
+        if sm107:
+            from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+            if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+                raise NoTarget("SM107 requires the Rubin CuTe DSL helpers")
+        if images or bounded_replay_on_generation(model_config, llm_args):
+            raise NoTarget(f"{platform} requires text input without remote-tail replay")
+        # The engine quantization policy normalizes block sizes. Use the checkpoint metadata here.
+        quant = text.to_dict().get("quantization_config") or {}
+        if (
+            not isinstance(quant, dict)
+            or quant.get("weight_block_size") not in (None, [32, 32], (32, 32))
+            or quant.get("scale_fmt") not in (None, "ue8m0")
+        ):
+            raise NoTarget(f"{platform} requires 32x32 UE8M0 checkpoint scales")
+        spec = model_config.spec_config
+        if spec is not None:
+            if not spec.spec_dec_mode.is_dspark() or not spec.draft_is_embedded_in_target:
+                raise NoTarget(f"{platform} requires an embedded DSpark draft")
+            if (
+                model_config.quant_config is None
+                or model_config.quant_config.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
+            ):
+                raise NoTarget(f"{platform} DSpark requires native FP8 block scales")
+        if adp and mapping.world_size == 2:
+            name, refused = "dep2", dep2_refused(model_config, llm_args, sm_version=107)
+        elif adp and mapping.world_size == 16 and _is_megamoe(model_config, llm_args):
+            if not _is_megamoe(model_config, None):
+                raise NoTarget("SM107 DEP16 requires a resolved MEGAMOE_CUTEDSL backend")
+            name, refused = "dep16", dep_refused(model_config, llm_args, sm_version=107)
+        elif attention_replicas:
+            from tensorrt_llm._utils import mpi_disabled
+
+            if mpi_disabled():
+                raise NoTarget(f"{platform} attention replicas require MPI")
+            name, refused = "sm107_tep16" if sm107 else "tep8", tep8_refused(model_config, llm_args)
+            if not sm107:
+                refused += ll_tep16_unmet(model_config, sm_version=103)
+        else:
+            raise NoTarget(f"Unsupported SM107 layout or MoE backend for {split}")
+    elif sm120:
         # sm120: four ranks of one node, tensor-parallel attention without attention DP, the experts split
         # moe_tp2 x moe_ep2 (two expert groups of 192, each expert's intermediate split two ways).
         if not (
@@ -253,6 +312,9 @@ def route(
         from .flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling import ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2
         return ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2
     if name == "dep2":
+        if sm107:
+            from .flash_nvfp4__sm_107__dep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm107Dep2
+            return ModelingV2DeepseekV41FlashNvfp4Sm107Dep2
         from .flash_nvfp4__sm_103__dep2.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Dep2,
             ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images,
@@ -271,6 +333,9 @@ def route(
         if images:
             return ModelingV2DeepseekV41FlashNvfp4Sm103DepImages
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep
+    if name == "dep16":
+        from .flash_nvfp4__sm_107__dep16.modeling import ModelingV2DeepseekV41FlashNvfp4Sm107Dep16
+        return ModelingV2DeepseekV41FlashNvfp4Sm107Dep16
     if name == "tep8":
         from .flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2,
@@ -279,6 +344,9 @@ def route(
         if images:
             return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images
         return ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
+    if name == "sm107_tep16":
+        from .flash_nvfp4__sm_107__tep16_moe_tp4_ep4.modeling import ModelingV2DeepseekV41FlashNvfp4Sm107Tep16MoeTp4Ep4
+        return ModelingV2DeepseekV41FlashNvfp4Sm107Tep16MoeTp4Ep4
     from .flash_nvfp4__sm_103__default.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Default
     return ModelingV2DeepseekV41FlashNvfp4Sm103Default
     # isort: on

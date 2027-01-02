@@ -1229,6 +1229,34 @@ COORDINATOR_UDS_SCHEME = "unix:"
 # so the CLIENT always closes an idle connection first; see
 # ``make_coordinator_session``. Mirrors ``openai_client``'s worker-facing pool.
 COORDINATOR_KEEPALIVE_TIMEOUT_S = 1
+# Accept queue of the fleet UNIX socket: a burst opens one connect per concurrent /select, and a
+# connect to a full queue fails (ENOTCONN); the kernel caps it at net.core.somaxconn.
+COORDINATOR_UDS_BACKLOG = 16384
+# Part of that queue the fleet's /select connects may fill; the rest stays free for
+# /finish, /renew and /cluster_info.
+COORDINATOR_SELECT_QUEUE_SHARE = 0.75
+COORDINATOR_MIN_INFLIGHT_SELECTS = 32
+
+
+def coordinator_uds_backlog() -> int:
+    """``COORDINATOR_UDS_BACKLOG`` as capped by net.core.somaxconn, where Linux exposes it."""
+    try:
+        with open("/proc/sys/net/core/somaxconn") as f:
+            return min(COORDINATOR_UDS_BACKLOG, int(f.read()))
+    except (OSError, ValueError):
+        return COORDINATOR_UDS_BACKLOG
+
+
+def coordinator_select_slots(remote_url: str, num_workers: int) -> int:
+    """The in-flight /select bound of one delegating router (0: unbounded).
+
+    A share of the fleet UNIX socket's accept queue, whose connects fail once it is
+    full; a TCP coordinator stays unbounded (a full backlog only delays a connect).
+    """
+    if not remote_url.startswith(COORDINATOR_UDS_SCHEME):
+        return 0
+    share = int(coordinator_uds_backlog() * COORDINATOR_SELECT_QUEUE_SHARE)
+    return max(COORDINATOR_MIN_INFLIGHT_SELECTS, share // (2 * max(1, num_workers)))
 
 
 def coordinator_base_url(remote_url: str) -> str:
@@ -1354,6 +1382,7 @@ class CoordinatorClient(DisaggCoordinator):
             require_context_cancellation=self._context_cancellation_enabled,
             context_auth_key=config.internal_request_auth_key,
         )
+        self._max_inflight_selects = coordinator_select_slots(remote_url, config.num_workers)
         self._ctx_router = self._maybe_delegate(ctx_router, "context")
         self._gen_router = self._maybe_delegate(gen_router, "generation")
 
@@ -1387,6 +1416,7 @@ class CoordinatorClient(DisaggCoordinator):
                 role,
                 self._request_timeout_s,
                 session_provider=lambda: self.session,
+                max_inflight_selects=self._max_inflight_selects,
             )
         return local_router
 

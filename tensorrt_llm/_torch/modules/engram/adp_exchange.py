@@ -58,6 +58,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 from . import functional as _engram_functional
@@ -74,6 +75,8 @@ _SM103_RLX_MAX_ROWS = 256
 
 _HASH_BLOCK = 512
 _RECV_BLOCK = 1024
+# SM107 receives with up to 8 programs per SM, so every 1024-word block of a wide step polls at once.
+_SM107_RECV_PROGRAMS_PER_SM = 8
 # Rows per push iteration; the push takes half the SMs, as the lookup it replaces, which shares the
 # GPU with the model stream's first layer.
 _PUSH_ROWS = 16
@@ -456,6 +459,9 @@ class EngramAdpExchange:
         self._hash_ticket = torch.zeros(1, dtype=torch.int32, device=device)
         num_sms = _multi_processor_count(device.index)
         self._max_programs = num_sms
+        self._recv_programs = num_sms * (
+            _SM107_RECV_PROGRAMS_PER_SM if get_sm_version() == 107 else 1
+        )
         self._push_programs = max(1, int(num_sms * _PUSH_SM_FRACTION))
         self._keepalive = keepalive
 
@@ -827,7 +833,7 @@ class EngramAdpExchange:
         num_words = round_.local_count * self.heads * (self.dim // 2)
         if num_words == 0:
             return out
-        grid = max(1, min(triton.cdiv(num_words, _RECV_BLOCK), self._max_programs))
+        grid = max(1, min(triton.cdiv(num_words, _RECV_BLOCK), self._recv_programs))
         _receive_kernel[(grid,)](
             out.view(torch.int32),
             self._state,

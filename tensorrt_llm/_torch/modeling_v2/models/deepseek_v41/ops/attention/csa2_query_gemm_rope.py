@@ -9,7 +9,7 @@ DSL). The norm is not folded into the GEMM: only the RoPE is (with both folded, 
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -130,7 +130,10 @@ class Csa2QueryGemmFp8(OpWrapper):
     Also stock's decode FP8 query (`_project_query_latent` with `fp8_query`, from 32 rows): `x_mxfp8` is the normalized
     latent already in MXFP8 (`csa2_rms_norm_mxfp8`'s output, shared with the index q_b), used instead of normalizing
     `x` again. `amax` (int32 `[1]`, zero on entry): the GEMM also raises it to the FP32 bits of `amax(|q|)`, the word
-    the `gen_fmha` staging caps its scale with (stock's `_FP8Query.word`)."""
+    the `gen_fmha` staging caps its scale with (stock's `_FP8Query.word`). `alpha` is the linear's immutable unit
+    MXFP8 alpha, so on SM107 context steps (from 1024 rows) take the TMEM-A Q-B kernel; `rope_rows`
+    (`query_projection.qb_rope_rows(pos, cos_sin)`, made once per step) is its RoPE operand, shared by the step's
+    layers (built per call otherwise). `early_release`: SM107 decode steps release early (every reader waits first)."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -162,7 +165,18 @@ class Csa2QueryGemmFp8(OpWrapper):
     """
 
     def __call__(
-        self, x, norm, weight, weight_sw, alpha, pos, cos_sin, x_mxfp8=None, amax=None
+        self,
+        x,
+        norm,
+        weight,
+        weight_sw,
+        alpha,
+        pos,
+        cos_sin,
+        x_mxfp8=None,
+        amax=None,
+        rope_rows=None,
+        early_release=False,
     ) -> tuple:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import rms_norm_mxfp8
         from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
@@ -174,7 +188,20 @@ class Csa2QueryGemmFp8(OpWrapper):
         else:
             data, scales = x_mxfp8
         q = torch.empty(x.shape[0], weight.shape[0], dtype=torch.float8_e4m3fn, device=x.device)
-        if not fp8_query_gemm(data, scales, weight, weight_sw, alpha, pos, cos_sin, q, amax):
+        if not fp8_query_gemm(
+            data,
+            scales,
+            weight,
+            weight_sw,
+            alpha,
+            pos,
+            cos_sin,
+            q,
+            amax,
+            rope_rows=rope_rows,
+            unit_alpha=True,
+            early_release=early_release,
+        ):
             raise RuntimeError(
                 "the FP8 query GEMM must be compiled by an eager step before a graph capture"
             )
@@ -192,6 +219,8 @@ class Csa2QueryGemmFp8(OpWrapper):
         weight_scale=None,
         x_mxfp8=None,
         amax=None,
+        rope_rows=None,
+        early_release=False,
     ) -> torch.Tensor:
         """fp32, as `csa2_query_gemm_rope.reference` (the test compares the dequantized E4M3 query); `x_mxfp8` is the
         MXFP8 form of the same normalized `x`, so the reference reads `x`; `amax` is ignored (the test checks the word
@@ -211,10 +240,21 @@ class Csa2QueryGemmFp8(OpWrapper):
         cos_sin,
         x_mxfp8=None,
         amax=None,
+        rope_rows=None,
+        early_release=False,
         *,
         weight_scale=None,
     ) -> None:
         csa2_query_gemm_rope.is_valid(x, norm, weight, weight_sw, alpha, pos, cos_sin, weight_scale)
+        assert float(alpha.float().item()) == 1.0, (
+            "alpha: the MXFP8 linear's immutable unit alpha (SM107's TMEM-A Q-B applies none)"
+        )
+        if rope_rows is not None:
+            assert (
+                rope_rows.dtype == torch.float32
+                and rope_rows.shape == (16, x.shape[0], 4)
+                and rope_rows.is_contiguous()
+            ), "rope_rows: query_projection.qb_rope_rows(pos, cos_sin)"
         if x_mxfp8 is not None:
             data, scales = x_mxfp8
             assert (
@@ -233,3 +273,21 @@ class Csa2QueryGemmFp8(OpWrapper):
 
 
 csa2_query_gemm_fp8 = Csa2QueryGemmFp8()
+
+
+def csa2_query_rope_rows(
+    step_cache: dict, pos, cos_sin, rows: int, weight
+) -> Optional[torch.Tensor]:
+    """`csa2_query_gemm_fp8`'s step-shared RoPE rows (SM107 TMEM-A Q-B from 768 rows), or None where it reads none."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        qb_rope_rows,
+        qb_rope_rows_used,
+    )
+
+    if not qb_rope_rows_used(rows, weight.shape[0], weight.shape[1]):
+        return None
+    key = ("qb_rope_rows", pos.data_ptr(), cos_sin.data_ptr(), rows)
+    out = step_cache.get(key)
+    if out is None:
+        out = step_cache[key] = qb_rope_rows(pos, cos_sin)
+    return out

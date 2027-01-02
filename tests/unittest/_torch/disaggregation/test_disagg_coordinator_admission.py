@@ -390,13 +390,16 @@ def test_admission_gate_matches_select(seed) -> None:
     assert len(candidates) - len(observed) == max(reference.deferred_request_count - 1, 0)
 
 
-@pytest.mark.parametrize("tp_size", [2, 8])
+@pytest.mark.parametrize("tp_size, compact", [(2, False), (8, False), (8, True)])
 @pytest.mark.parametrize("peer_admits", [False, True])
-def test_tp_admission_waits_for_every_non_adp_rank(tp_size: int, peer_admits: bool) -> None:
+def test_tp_admission_waits_for_every_non_adp_rank(
+    tp_size: int, compact: bool, peer_admits: bool
+) -> None:
     """A TP peer with no candidate must still join the admission vote."""
     group = FakeDistGroup(world_size=tp_size, tp_size=tp_size)
     ranks = [
-        CoordinatorHarness(dist=group.rank(rank), is_kv_manager_v2=True) for rank in range(tp_size)
+        CoordinatorHarness(dist=group.rank(rank), is_kv_manager_v2=True, compact_tp_votes=compact)
+        for rank in range(tp_size)
     ]
     candidates = [[_candidate(1), _candidate(2)] for _ in ranks]
     candidates[-1] = [_candidate(1)] if peer_admits else []
@@ -410,7 +413,8 @@ def test_tp_admission_waits_for_every_non_adp_rank(tp_size: int, peer_admits: bo
         expected for _ in ranks
     ]
     for rank, h in enumerate(ranks):
-        assert h.dist.calls == [("tp_allgather", [r.py_request_id for r in candidates[rank]])]
+        if not compact:
+            assert h.dist.calls == [("tp_allgather", [r.py_request_id for r in candidates[rank]])]
         dropped = [r for r in candidates[rank] if r.py_request_id not in expected]
         assert h.effects.reverted == ([dropped] if dropped else [])
 

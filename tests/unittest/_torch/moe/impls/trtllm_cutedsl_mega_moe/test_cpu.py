@@ -1187,6 +1187,7 @@ def test_a_fresh_workspace_pairing_votes_before_the_barrier_fence(monkeypatch, f
             num_topk=2,
             hidden_size=64,
             adaptive_route_experts=0,
+            weight_scale_codes=False,
             shared_intermediate_size=None,
             helper_expert_count=0,
             tactic_autotune=False,

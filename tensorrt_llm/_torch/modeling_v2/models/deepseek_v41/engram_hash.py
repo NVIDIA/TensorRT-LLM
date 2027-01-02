@@ -130,6 +130,8 @@ class EngramHash:
             # (`refuse_image_request`), so image tokens reach it only in a generation-only request of an image prompt.
             assert self.max_n - 1 < 4, "the look-back must stay inside the shortest image span"
             lookup[image] = self.pad_id
+        # Ids below config.vocab_size pass admission; those past the tokenizer read its last entry, as clamped reads do.
+        lookup += [lookup[-1]] * max(0, int(cfg.vocab_size) - len(lookup))
         self.token_map = torch.tensor(lookup, dtype=torch.int64, device=device)
 
         primes, flat = engram_buckets(cfg)

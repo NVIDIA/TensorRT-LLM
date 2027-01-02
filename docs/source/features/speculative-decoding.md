@@ -638,12 +638,13 @@ On SM103, the following paths run automatically for eligible draft steps.
 
 ### DSpark stage-0 token table
 
-Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
-token table. The default `0` computes the projections live. The table
-requires SM100 or SM103, attention TP, batch-one CUDA graphs, split mHC
-boundaries, and a fused all-reduce workspace at every draft stage. It supports
-the Vanilla Markov head and the mode without a Markov head. Use a quoted
-`"1"` or `"0"` when setting it through `env_overrides`.
+The optional DeepSeek-V4.1 stage-0 token table is on by default on SM107 and
+off elsewhere; set `TRTLLM_DSPARK_STAGE0_TABLE` to `1` or `0` to override the
+default. Without the table, stage 0 computes the projections live. The table
+requires an SM100-family GPU (SM100, SM103 or SM107), attention TP, batch-one
+CUDA graphs, split mHC boundaries, and a fused all-reduce workspace at every
+draft stage. It supports the Vanilla Markov head and the mode without a Markov
+head. Use a quoted `"1"` or `"0"` when setting it through `env_overrides`.
 
 For the 512-dimensional head with 64 RoPE dimensions and four residual
 streams, the table uses `(vocab_size + 1) * (1152 * local_heads + 1248)`
@@ -665,8 +666,35 @@ normalized output, which keeps the existing BF16 rounding order.
 
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
-run eagerly for the rest of the process. Leave the table disabled to retain
-batch-one graph replay across refits.
+run eagerly for the rest of the process. Leave this table and the Markov bias
+table below disabled to retain batch-one graph replay across refits; on SM107
+that takes `TRTLLM_DSPARK_STAGE0_TABLE=0`.
+
+### DSpark Markov bias table
+
+Set `TRTLLM_DSPARK_MARKOV_TABLE=1` to build the optional DeepSeek-V4.1 Markov
+bias table. It is off by default on every GPU. The variable takes the same
+values as `TRTLLM_DSPARK_STAGE0_TABLE`; set the same value on every rank. The
+table serves drafts that return their distributions (`use_rejection_sampling`)
+without `enable_confidence_scheduling`, with the Vanilla Markov head,
+attention TP, a batch-one CUDA graph and `max_batch_size` 1.
+
+The table holds the Markov bias of every anchor token:
+`(vocab_size + 1) * vocab_size` values in the dtype of the Markov weights,
+about 62 GiB per GPU for FP32 weights and a 129,280-token vocabulary. The
+drafter builds it after loading the weights and before sizing the KV cache,
+which shrinks by the table's size, and only when at least twice that size is
+free; otherwise it computes the biases live. At each draft position, one table
+row then replaces the projection of the anchor's Markov embedding through
+`markov_w2` (a GEMV over the whole vocabulary) and the gather of the next
+anchor's embedding. On SM103 with FP32 weights, each position's kernel also
+selects the previous position's token. The draft tokens and corrected logits
+are bitwise the same as those of the live computation. Look for the
+`Markov table ready` log line to confirm that the table is in use.
+
+The first RL weight refit drops the table and retires the same
+one-generation speculative CUDA graphs as the stage-0 table does, so
+batch-one graph replay survives refits only while both tables are off.
 
 ### DSpark Markov chain on SM103 (B300 and GB300)
 

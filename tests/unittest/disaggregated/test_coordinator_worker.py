@@ -1482,8 +1482,6 @@ def test_coordinator_session_gives_up_idle_connections_before_the_server():
 def test_coordinator_uds_backlog_is_capped_by_somaxconn(monkeypatch, somaxconn, expected):
     import io
 
-    from tensorrt_llm.serve import coordinator_server
-
     real_open = open
 
     def fake_open(path, *args, **kwargs):
@@ -1494,7 +1492,7 @@ def test_coordinator_uds_backlog_is_capped_by_somaxconn(monkeypatch, somaxconn, 
         return io.StringIO(somaxconn)
 
     monkeypatch.setattr("builtins.open", fake_open)
-    assert coordinator_server._effective_uds_backlog() == expected
+    assert coordinator_module.coordinator_uds_backlog() == expected
 
 
 @pytest.mark.asyncio

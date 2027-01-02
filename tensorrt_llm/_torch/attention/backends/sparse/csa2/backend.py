@@ -26,7 +26,7 @@ from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_1
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..params import csa2_indexer_logits_budget
+from ..params import csa2_indexer_logits_budget, csa2_prefill_logits_elems
 from . import gen_fmha
 from .compute import CSA2ComputeCapabilities
 from .indexer import CSA2Indexer, full_prefill_workspace_bytes
@@ -220,9 +220,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
             columns = -(-max_positions // 256) * 256
-            rows = -(-max_num_tokens // 16) * 16
-            prefill = min(
-                max(csa2_indexer_logits_budget(model_config), 16 * columns), rows * columns
+            prefill = csa2_prefill_logits_elems(
+                max_num_tokens, max_positions, csa2_indexer_logits_budget(model_config)
             )
             block = layout.candidate_block_size
             reserve += 4 * (prefill + -(-prefill // block))

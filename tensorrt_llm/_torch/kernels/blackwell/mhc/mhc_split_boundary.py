@@ -46,6 +46,11 @@ from .mhc_boundary import (
     ldg_v4_u32,
     ldg_v4_u32_l2,
     ldg_v4_u32_ordered,
+    lds_v4_u32,
+    mbar_expect_tx,
+    mbar_fence_init,
+    mbar_init,
+    mbar_wait,
     mxfp8_block,
     nvfp4_block,
     pack_bf16x2,
@@ -344,6 +349,27 @@ def _prefetch_l2_bulk(addr: Int64, nbytes: Int32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def _bulk_g2s_hint(
+    dst: Int32, src: Int64, size: Int32, bar: Int32, policy: Int64, *, loc=None, ip=None
+):
+    """``cp.async.bulk`` of ``size`` bytes into this CTA's shared memory with an L2 cache policy."""
+    _asm(
+        None,
+        [
+            Int32(dst).ir_value(loc=loc, ip=ip),
+            Int64(src).ir_value(loc=loc, ip=ip),
+            Int32(size).ir_value(loc=loc, ip=ip),
+            Int32(bar).ir_value(loc=loc, ip=ip),
+            Int64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [$0], [$1], $2, [$3], $4;",
+        "r,l,r,r,l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _ld_volatile_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
@@ -631,6 +657,7 @@ class MhcPostCollapseNormKernel:
     ``idx_row_elems`` elements, 4B/8B aligned according to ``fold_idx_i32``) lies outside
     ``[0, fold_num_experts)``.
     ``fold_idx_i32``: ``True`` for int32 indices at ``idx_addr``, ``False`` for int64.
+    ``staged_ctas``: 0 (residual in registers), or 4/5 CTAs per SM with the residual staged in shared memory; same bits.
 
     Launch fold operands:
       rows_addr        bf16 base address of combine plane (16B aligned) or shared_add routed
@@ -661,6 +688,7 @@ class MhcPostCollapseNormKernel:
         fold_idx_i32: bool = False,
         fold_shared_live_rows: bool = False,
         streamk_layout: StreamKLayout | None = None,
+        staged_ctas: int = 0,
     ):
         if not (post_update or collapse):
             raise ValueError("the kernel needs a post update or a collapse")
@@ -714,6 +742,22 @@ class MhcPostCollapseNormKernel:
         self.fold_shared_live_rows = bool(fold_shared_live_rows) and is_combine_fold
         # Cluster boundaries exchange the RMSNorm partials with st.async on an mbarrier per CTA.
         self.mbar_exchange = False
+        if staged_ctas not in (0, 4, 5):
+            raise ValueError(f"unsupported staged_ctas {staged_ctas}")
+        self.staged = staged_ctas > 0
+        self.staged_ctas = staged_ctas
+        if self.staged and (
+            vectors != 4
+            or not post_update
+            or not collapse
+            or moe_rows
+            or effective_fold_mode not in (None, "shared_add")
+            or streamk_layout
+            or HC * hidden * 2 > 46 * 1024
+        ):
+            raise ValueError(
+                "the staged critical half takes 4 vectors of a collapse with a plain or (routed, shared) input"
+            )
 
     @cute.jit
     def __call__(
@@ -781,10 +825,24 @@ class MhcPostCollapseNormKernel:
         ).launch(
             grid=[m, 1, 1],
             block=[self.threads, 1, 1],
-            smem=self.num_warps * 4,
+            smem=self._smem_bytes(),
             stream=stream,
             use_pdl=self.use_pdl,
+            **self._launch_bounds(),
         )
+
+    def _smem_bytes(self) -> int:
+        """Dynamic shared memory: the RMSNorm partials, and when staged the token's residual and its mbarrier, with the
+        alignment padding of both allocations."""
+        if not self.staged:
+            return self.num_warps * 4
+        return (HC * self.hidden * 2 + 16 + 128) + (self.num_warps * 4 + 16)
+
+    def _launch_bounds(self) -> dict:
+        """The staged kernel caps its registers so that ``staged_ctas`` CTAs share an SM."""
+        if not self.staged:
+            return {}
+        return {"max_number_threads": [self.threads, 1, 1], "min_blocks_per_mp": self.staged_ctas}
 
     @cute.kernel
     def kernel(
@@ -814,7 +872,7 @@ class MhcPostCollapseNormKernel:
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         tok, _, _ = cute.arch.block_idx()
-        if const_expr(self.vectors > 1):
+        if const_expr(self.vectors > 1 or self.staged):
             self._kernel_vectors(
                 tok,
                 tidx,
@@ -1038,11 +1096,26 @@ class MhcPostCollapseNormKernel:
                 return [ldg_v4_u32_l2(base + j * H * 2, policy) for j in range(HC)]
             return [ldg_v4_u32(base + j * H * 2) for j in range(HC)]
 
+        smem = SmemAllocator()
+        s_res = Int32(0)
+        bar = Int32(0)
+        if const_expr(self.staged):
+            # Thread 0 bulk-copies the token's residual, one stream per copy, completing on ``bar``.
+            s_res = smem.allocate(HC * H * 2 + 16, 128).toint()
+            bar = s_res + HC * H * 2
+            if tidx == 0:
+                mbar_init(bar, 1)
+                mbar_fence_init()
+            cute.arch.sync_threads()
+
         r = []
-        if const_expr(res_early):
+        if const_expr(res_early and self.staged):
+            if tidx == 0:
+                self._stage_residual(gRes.iterator.toint() + row * 2, s_res, bar)
+        elif const_expr(res_early):
             r = [load_residual(i) for i in range(V)]
         w = []
-        if const_expr(self.collapse):
+        if const_expr(self.collapse and not self.staged):
             w = [ldg_v4_u32(gW.iterator.toint() + Int64(tidx + i * T) * VEC * 2) for i in range(V)]
         gscale = Float32(0.0)
         if const_expr(self.quant == "nvfp4"):
@@ -1050,7 +1123,10 @@ class MhcPostCollapseNormKernel:
 
         if const_expr(self.use_pdl):
             griddepcontrol_wait()
-        if const_expr(not res_early):
+        if const_expr(not res_early and self.staged):
+            if tidx == 0:
+                self._stage_residual(gRes.iterator.toint() + row * 2, s_res, bar)
+        elif const_expr(not res_early):
             r = [load_residual(i) for i in range(V)]
         x = []
         if const_expr(self.post_update and self.fold_mode is not None):
@@ -1088,6 +1164,9 @@ class MhcPostCollapseNormKernel:
                 ldg_v4_f32(gComb.iterator.toint() + Int64(tok) * 64 + k * 16) for k in range(HC)
             ]
 
+        if const_expr(self.staged):
+            mbar_wait(bar, 0)
+
         # Per vector: new_r[j] = post[j] * x + sum_k comb[k][j] * r[k] (FP32, then BF16), stored
         # stream by stream; li = sum_j pre[j] * new_r[j] in the same order (FP32, then BF16).
         last = Int64(0)
@@ -1095,6 +1174,11 @@ class MhcPostCollapseNormKernel:
             last = l2_policy("evict_last")
         li = []
         for i in cutlass.range_constexpr(V):
+            if const_expr(self.staged):
+                # one vector's residual at a time from shared memory keeps the register count down
+                r.append(
+                    [lds_v4_u32(s_res + (k * H + (tidx + i * T) * VEC) * 2) for k in range(HC)]
+                )
             rf = [[bf16x2_lo(r[i][k][p]) for p in range(VEC // 2)] for k in range(HC)]
             rh = [[bf16x2_hi(r[i][k][p]) for p in range(VEC // 2)] for k in range(HC)]
             acc = [Float32(0.0)] * VEC
@@ -1138,7 +1222,6 @@ class MhcPostCollapseNormKernel:
                         lf = bf16x2_lo(li[i][p]) if h == 0 else bf16x2_hi(li[i][p])
                         sum_sq = _fma(lf, lf, sum_sq)
             sum_sq = cute.arch.warp_reduction_sum(sum_sq)
-            smem = SmemAllocator()
             red = smem.allocate_tensor(
                 Float32, cute.make_layout((self.num_warps,)), byte_alignment=16
             )
@@ -1149,6 +1232,11 @@ class MhcPostCollapseNormKernel:
             for wi in cutlass.range_constexpr(self.num_warps):
                 total = total + red[wi]
             rstd = cute.math.rsqrt(total / Float32(H) + Float32(self.norm_eps))
+            if const_expr(self.staged):
+                w = [
+                    ldg_v4_u32(gW.iterator.toint() + Int64(tidx + i * T) * VEC * 2)
+                    for i in range(V)
+                ]
             for i in cutlass.range_constexpr(V):
                 vi = tidx + i * T
                 out_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
@@ -1168,6 +1256,16 @@ class MhcPostCollapseNormKernel:
                     )
                 elif const_expr(self.quant == "nvfp4"):
                     self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
+
+    @cute.jit
+    def _stage_residual(self, src: Int64, s_res: Int32, bar: Int32) -> None:
+        """Bulk-copy the token's residual at ``src`` (one stream per copy) into ``s_res``, completing on ``bar``."""
+        hint = l2_policy("evict_first" if const_expr(self.l2_residual) else "evict_normal")
+        mbar_expect_tx(bar, HC * self.hidden * 2)
+        for j in cutlass.range_constexpr(HC):
+            _bulk_g2s_hint(
+                s_res + j * (self.hidden * 2), src + j * self.hidden * 2, self.hidden * 2, bar, hint
+            )
 
     @cute.jit
     def _load_fold_valid_mask(self, tok, lane, idx_addr: Int64, idx_row_elems: Int64) -> Int32:
@@ -1655,8 +1753,11 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
             hidden=hidden, norm_eps=norm_eps, use_pdl=use_pdl, post_update=True, quant=quant
         )
         self.mnnvl = mnnvl
-        if nranks not in (2, 4, 8):
+        if nranks not in (2, 4, 8, 16):
             raise ValueError(f"unsupported all-reduce group size {nranks}")
+        if nranks == 16 and not mnnvl:
+            # 16 ranks span 4 trays: only the MNNVL workspace serves them (no 16-peer IPC table)
+            raise ValueError("a 16-rank all-reduce boundary needs the MNNVL workspace")
         if ctas_per_token not in (1, 2, 4) or self.threads % (32 * ctas_per_token):
             raise ValueError(f"unsupported CTAs per token {ctas_per_token}")
         self.nranks = nranks

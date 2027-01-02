@@ -658,6 +658,7 @@ def test_pp_continuation_terminal_failure_is_not_dropped(monkeypatch):
             active_requests=[req],
             _pending_scheduler_failures=set(),
             _scheduler_failure_sync_tick=63,
+            _scheduler_failure_vote_every=64,
             _scheduler_progress_since_vote=False,
             _scheduler_stall_rounds=0,
             _handle_errors=lambda msg, *, requests, charge_budget: agreed_errors.append(

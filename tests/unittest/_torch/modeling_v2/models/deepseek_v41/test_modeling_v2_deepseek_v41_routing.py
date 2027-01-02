@@ -33,7 +33,7 @@ from tensorrt_llm.llmapi.llm_args import (
     MTPDecodingConfig,
     TorchLlmArgs,
 )
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -50,6 +50,10 @@ _CEP2_TARGET = (
     "ModelingV2DeepseekV41FlashNvfp4Sm103Cep2"
 )
 _DEP2_IMAGES = _DEP2_TARGET + "Images"
+_SM107_DEP2_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_107__dep2.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm107Dep2"
+)
 _TEP8_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2"
@@ -58,6 +62,10 @@ _SM120_TARGET = (
     "models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.modeling."
     "ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2"
 )
+_SM107_TEP16_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_107__tep16_moe_tp4_ep4.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm107Tep16MoeTp4Ep4"
+)
 _SM120 = (12, 0)
 _TEP8_IMAGES = _TEP8_TARGET + "Images"
 # One attention-DP generation target serves both worlds.
@@ -65,6 +73,10 @@ _DEP_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__dep.modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep"
 )
 _DEP_IMAGES = _DEP_TARGET + "Images"
+_SM107_DEP16_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_107__dep16.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm107Dep16"
+)
 _DEFAULT_TARGET = (
     "models.deepseek_v41.flash_nvfp4__sm_103__default.modeling."
     "ModelingV2DeepseekV41FlashNvfp4Sm103Default"
@@ -251,7 +263,81 @@ _GEN_B_BALANCER = {
     ),
 }  # fmt: skip
 
+_CTX_WARMUP = dict(num_slots=384, warmup_placement=dict(start_step=0, interval_steps=30))
+_SM107 = (10, 7)
+_DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, gpus_per_node=4)
+_TEP16 = dict(world_size=16, tp_size=16, moe_ep_size=4, gpus_per_node=4)
+_EMBEDDED = object()
+# An embedded DSpark draft of five tokens with rejection sampling
+_EMBEDDED_K5_RS = object()
+# The GB300 low-latency generation server, the one SM103 TP16 deployment the tep8 target serves
+_LL_TEP16 = dict(mapping=_TEP16, spec=_EMBEDDED_K5_RS, env={"TRTLLM_DISAGG_ROLE": "generation"},
+                 model=dict(max_batch_size=1, cuda_graph_batch_sizes=(1,)))  # fmt: skip
+
 CASES = [
+    _case("sm107-dep2", "dep2", target=_SM107_DEP2_TARGET, spec=_EMBEDDED, sm=_SM107,
+          model=dict(moe_backend="CUTEDSL"), args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("sm107-dep2-fc12", "dep2", target=_SM107_DEP2_TARGET, spec=_EMBEDDED, sm=_SM107,
+          model=dict(moe_backend="CUTEDSL_FC12"), args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm107-dep2-no-finalize", "dep2", "fused finalization", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL_FC12"),
+          args=dict(moe_config={"backend": "CUTEDSL_FC12", "disable_finalize_fusion": True})),
+    _case("sm107-dep2-backend-mismatch", "dep2", "requested CUTEDSL_FC12", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL"), args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm103-dep2-no-fc12", "dep2", "moe_config.backend CUTEDSL_FC12",
+          args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm107-dep2-warmup", "dep2", target=_SM107_DEP2_TARGET, spec=_EMBEDDED, sm=_SM107,
+          model=dict(moe_backend="CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(**_CTX_WARMUP)),
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": _CTX_WARMUP})),
+    _case("sm107-dep2-map", "dep2", "initial_global_assignments", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(
+              **_CTX_WARMUP, initial_global_assignments={0: list(range(384))}))),
+    _case("sm107-dep2-replicas", "dep2", "one slot per expert", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL",
+                     moe_load_balancer=MoeLoadBalancerConfig(**dict(_CTX_WARMUP, num_slots=386)))),
+    _case("sm107-dep2-decode-mask", "dep2", "min_pos=0", sm=_SM107, model=dict(moe_backend="CUTEDSL"),
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": dict(_GEN_B_BALANCER, num_slots=384)})),
+    _case("sm107-dep2-odd-engram-heads", "dep2", "3 Engram table heads", sm=_SM107, model=dict(moe_backend="CUTEDSL"),
+          pretrained=lambda: _config(dict(engram_max_ngram_size=2, engram_n_heads=3))),
+    _case("sm107-dep2-o-groups", "dep2", "o_groups 4", sm=_SM107, model=dict(moe_backend="CUTEDSL"),
+          pretrained=lambda: _config(dict(o_groups=4))),
+    _case("sm107-dep16", "dep8", spec=_EMBEDDED, mapping=_DEP16, sm=_SM107, target=_SM107_DEP16_TARGET,
+          model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe()),
+    _case("sm107-dep16-unresolved", "dep8", "resolved MEGAMOE_CUTEDSL", spec=None, mapping=_DEP16,
+          sm=_SM107, model=dict(moe_backend="TRTLLM"), args=_megamoe()),
+    _case("sm103-tep16", "tep8", **_LL_TEP16),
+    # each fact of the low-latency server unmet: SM103 TP16 keeps the built-in model
+    _case("sm103-tep16-aggregated", "tep8", "disaggregated generation server", **dict(_LL_TEP16, env={})),
+    _case("sm103-tep16-batch", "tep8", "max_batch_size 2",
+          **dict(_LL_TEP16, model=dict(max_batch_size=2, cuda_graph_batch_sizes=(1,)))),
+    _case("sm103-tep16-graphs", "tep8", "CUDA graph batch sizes",
+          **dict(_LL_TEP16, model=dict(max_batch_size=1, cuda_graph_batch_sizes=(1, 2)))),
+    _case("sm103-tep16-draft", "tep8", "max_draft_len 5 and use_rejection_sampling", **dict(_LL_TEP16, spec=_EMBEDDED)),
+    _case("sm103-tep16-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16),
+    _case("sm107-tep16", "tep8", target=_SM107_TEP16_TARGET, spec=_EMBEDDED, mapping=_TEP16, sm=_SM107),
+    # an instance on MPI ranks 4-19 of a shared communicator: the replica communicators would collide
+    _case("sm103-tep16-mpi-offset", "tep8", "shared MPI communicator",
+          **dict(_LL_TEP16, mapping=dict(_TEP16, rank=4, mpi_rank_offset=4))),
+    _case("sm107-tep16-mpi-offset", "tep8", "shared MPI communicator", spec=_EMBEDDED,
+          mapping=dict(_TEP16, rank=4, mpi_rank_offset=4), sm=_SM107),
+    _case("sm107-dep16-fused-shared", "dep8", "separate shared expert", spec=None,
+          mapping=_DEP16, sm=_SM107, model=dict(moe_backend="MEGAMOE_CUTEDSL"),
+          args=_megamoe(megamoe_fuse_shared_expert=True)),
+    _case("sm107-wrong-backend", "dep8", "Unsupported SM107", spec=None, mapping=_DEP16,
+          sm=_SM107, args=dict(moe_config={"backend": "TRTLLM"})),
+    _case("sm107-no-fallthrough", "dep8", "Unsupported SM107", spec=None, sm=_SM107),
+    _case("sm107-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16, sm=_SM107),
+    _case("sm107-dense-reblock", "dep2", "32x32 UE8M0", sm=_SM107,
+          pretrained=lambda: _config(dict(quantization_config={"weight_block_size": [128, 128]}))),
+    _case("sm107-scale-format", "dep2", "32x32 UE8M0", sm=_SM107,
+          pretrained=lambda: _config(dict(quantization_config={"scale_fmt": "float32"}))),
+    _case("sm107-gen-manual-map", "dep8", "initial_global_assignments", spec=None, mapping=_DEP16,
+          sm=_SM107, args=_megamoe(),
+          model=dict(moe_backend="MEGAMOE_CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(
+              num_slots=384, initial_global_assignments={0: list(range(384))}))),
+    _case("sm107-gen-combine", "dep8", "use_low_precision_moe_combine on SM107 MegaMoE", spec=None,
+          mapping=_DEP16, sm=_SM107,
+          model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe(use_low_precision_moe_combine=True)),
     # ---- the deployments each target serves --------------------------------------------------------------------
     _case("dep2", "dep2", modes=("unset", "auto", "require")),
     _case("empty-engram-config", "dep2", args=dict(engram_config={})),
@@ -499,7 +585,9 @@ def _model_config(case) -> ModelConfig:
     mapping, spec, _ = _LAYOUTS[case["layout"]]
     fields = dict(
         pretrained_config=case["pretrained"](),
-        mapping=Mapping(**{**mapping, **case["mapping"]}),
+        mapping=(MpiTopology if "mpi_rank_offset" in case["mapping"] else Mapping)(
+            **{**mapping, **case["mapping"]}
+        ),
         spec_config=spec if case["spec"] is _KEEP else case["spec"],
         sparse_attention_config=CSA2SparseAttentionConfig(),
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
@@ -510,7 +598,7 @@ def _model_config(case) -> ModelConfig:
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_routing(case, monkeypatch):
+def test_routing(case, monkeypatch, tmp_path):
     # route as if this were the case's GPU (a GB300 unless the case says otherwise), wherever the test actually runs
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: case["sm"])
@@ -519,8 +607,30 @@ def test_routing(case, monkeypatch):
 
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
     monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
+    if case["sm"] == _SM107 or _TEP16.items() <= case["mapping"].items():
+        monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: False)
+        monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+    if case["sm"] == _SM107:
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE", True
+        )
+    if case["spec"] is _EMBEDDED or case["spec"] is _EMBEDDED_K5_RS:
+        (tmp_path / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"mtp.0.norm.weight": "model.safetensors"}}'
+        )
+        draft = (
+            dict(max_draft_len=5, block_size=5, use_rejection_sampling=True)
+            if case["spec"] is _EMBEDDED_K5_RS
+            else dict(max_draft_len=4)
+        )
+        spec = DSparkDecodingConfig(**draft, speculative_model=str(tmp_path))
+        quant = QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES, kv_cache_quant_algo=QuantAlgo.FP8
+        )
+        case = dict(case, spec=spec, model=dict(case["model"], quant_config=quant))
     config = _model_config(case)
 
     def resolve(mode):
@@ -538,6 +648,17 @@ def test_routing(case, monkeypatch):
             assert got is None
         else:
             assert got is not None and _qualified(got) == want, mode
+
+
+def test_tp16_limits_without_mpi_name_the_mpi_refusal(monkeypatch):
+    """Without MPI the TP16 limits return the MPI refusal instead of raising from the replica split."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import tep8_refused
+
+    monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: True)
+    monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: True)
+    config = _model_config(_case("sm103-tep16-no-mpi", "tep8", mapping=_TEP16).values[0])
+    assert type(config.mapping).__name__ == "DeviceMeshTopology"
+    assert any("TLLM_DISABLE_MPI" in reason for reason in tep8_refused(config))
 
 
 def test_cep2_is_opt_in(monkeypatch):
