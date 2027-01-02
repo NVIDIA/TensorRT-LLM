@@ -246,3 +246,36 @@ def test_v3_adversarial_rows_bitwise(case, v) -> None:
                     ref,
                     f"{case} v={v} batch={batch} seed={seed} ctas={ctas}",
                 )
+
+
+@pytest.mark.parametrize("v3", [False, True], ids=["v2", "v3"])
+@pytest.mark.parametrize(
+    "draft,target,expected_tokens,expected_num",
+    [
+        ([0.5, 0.25, 0.25, 0.0], [0.5, 0.5, 0.0, 0.0], [[0, 1]], [2]),
+        ([1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [[0, 1]], [2]),
+        ([0.0, 0.5, 0.5, 0.0], [0.0, 0.5, 0.5, 0.0], [[1, -1]], [1]),
+    ],
+)
+def test_acceptance_probability_one_survives_uniform_endpoint(
+    draft, target, expected_tokens, expected_num, v3
+) -> None:
+    """Seed 6267487 makes the first curand_uniform draw 1.0f. Both v2 and v3 accept drafts whose
+    acceptance probability is 1, reject zero-probability drafts, keep the RNG stream aligned, and
+    match the stock op."""
+    _gpu()
+    draft_probs = torch.tensor([[draft]], dtype=torch.float32, device="cuda")
+    draft_tokens = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+    target_probs = torch.tensor(
+        [[target, [0.25, 0.25, 0.5, 0.0]]], dtype=torch.float32, device="cuda"
+    )
+    seed = torch.tensor([6267487], dtype=torch.int64, device="cuda")
+    offset = torch.tensor([0], dtype=torch.int64, device="cuda")
+    ref = _stock(draft_probs, draft_tokens, target_probs, seed, offset)
+    assert ref[0].tolist() == expected_tokens
+    assert ref[1].tolist() == expected_num
+    ws = entry.prebuild(draft_probs.device)
+    raw_op = entry.chain_spec_mc_op()
+    for ctas in (1, 4):
+        got = raw_op(draft_probs, draft_tokens, target_probs, seed, offset, ws, ctas, v3=v3)
+        _same(got, ref, f"v3={v3} ctas={ctas}")
