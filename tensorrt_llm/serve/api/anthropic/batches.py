@@ -397,11 +397,15 @@ class AnthropicBatchStore:
         """
 
         async def run_one(item: AnthropicBatchRequestItem) -> None:
+            if record.batch.processing_status == "ended":
+                return
             if record.cancel_requested or record.is_expired():
                 state = "canceled" if record.cancel_requested else "expired"
                 record.results.append(_ItemResult(item.custom_id, state, {}))
                 return
             async with self._semaphore:
+                if record.batch.processing_status == "ended":
+                    return
                 # Re-check after queueing: cancellation or expiry may have
                 # arrived while this item waited for a slot, and starting
                 # generation then would waste engine time on a dead batch.
@@ -424,6 +428,8 @@ class AnthropicBatchStore:
                             "message": "Internal server error",
                         },
                     )
+            if record.batch.processing_status == "ended":
+                return
             # Appended as each item lands rather than collected at the end, so
             # a cancelled task keeps the results it already earned; _finalize
             # pads only what never ran.
