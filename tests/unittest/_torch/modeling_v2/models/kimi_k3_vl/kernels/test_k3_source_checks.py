@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The source checkers of ``_k3_source_checks`` flag the patterns they look for and accept the fixed forms. The
-per-kernel ``test_*_source_checks.py`` files run them on the kernels; this file runs the mailbox check on the stock
-Kimi K3 router-logits kernel, which has no kernel directory here.
+per-kernel ``test_*_source_checks.py`` files run them on the kernels; this file also checks the stock Kimi K3
+router-logits kernel and ``k3r_moe/k3_router_exact.py``.
 
   pytest test_k3_source_checks.py
 """
+
+import ast
 
 import _k3_source_checks as sc
 import pytest
@@ -27,11 +29,17 @@ pytestmark = pytest.mark.cpu_only
 
 def test_mailbox_checker_catches_the_pattern():
     bad = ["    while not cute.arch.mbarrier_test_wait(mail_full.data_ptr(), 0):", "        pass"]
+    bad_blocking = ["    cute.arch.mbarrier_wait(mail_full, 0)"]
     good = ["    while not _test_wait_cluster(mail_full.data_ptr(), 0):", "        pass"]
+    good_acquire = ["    _mbar_wait_cluster_acquire(mail_full, 0)"]
     assert sc.cta_scope_mailbox_waits(bad, ("mail_full",)) == [1]
+    assert sc.cta_scope_mailbox_waits(bad_blocking, ("mail_full",)) == [1]
     assert sc.cta_scope_mailbox_waits(good, ("mail_full",)) == []
+    assert sc.cta_scope_mailbox_waits(good_acquire, ("mail_full",)) == []
     assert sc.waited_at_cluster_scope(good, "mail_full")
+    assert sc.waited_at_cluster_scope(good_acquire, "mail_full")
     assert not sc.waited_at_cluster_scope(bad, "mail_full")
+    assert not sc.waited_at_cluster_scope(bad_blocking, "mail_full")
     # Only the own-arrival block keeps CTA scope; the same wait before it or in its else branch is flagged.
     own = r"if cutlass\.const_expr\(no_cluster\):"
     branches = (
@@ -84,3 +92,21 @@ def test_router_logits_mailbox_waits_acquire_at_cluster_scope():
     sc.check_mailbox_waits(
         "tensorrt_llm._torch.moe.kernels.blackwell.kimi_k3_router_logits", ("mbox_full",)
     )
+
+
+def test_k3_router_exact_mailbox_waits_acquire_at_cluster_scope() -> None:
+    """The Kimi K3 VL exact router kernel acquires its cross-CTA mailbox at cluster scope."""
+    path = sc.FAMILY_SOURCE / "kernels/k3r_moe/k3_router_exact.py"
+    sc.check_mailbox_waits(path, ("mbox_full",))
+    (helper,) = (
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_mbar_wait_cluster_acquire"
+    )
+    wait, fence = helper.body[-2:]
+    assert isinstance(wait, ast.While)
+    assert ast.unparse(wait.test) == (
+        "not prims.mbarrier_try_wait_parity(mbar_ptr, phase, "
+        "scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED)"
+    )
+    assert ast.unparse(fence) == "prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)"
