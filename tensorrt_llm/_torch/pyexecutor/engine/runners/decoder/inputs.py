@@ -3819,8 +3819,15 @@ class DecoderInputPreparer:
 
         for fmha_cls in step_planning_fmha_lib_classes():
             fmha_cls.plan_step(attn_metadata)
-        # The draft layers of a linear chain read a second set of metadata.
-        if spec is not None and spec.runtime_draft_len > 0:
+        # The draft layers of a linear chain read a second set of metadata. The Eagle3
+        # drafter also runs on the steps that a draft length schedule leaves without drafts.
+        if spec is not None and (
+            spec.runtime_draft_len > 0
+            or (
+                spec.spec_dec_mode.is_eagle3_one_model()
+                and spec_config.draft_len_schedule is not None
+            )
+        ):
             draft_metadata = getattr(attn_metadata, "draft_metadata", None)
             if draft_metadata is not None:
                 draft_metadata.prepare_all(inputs)

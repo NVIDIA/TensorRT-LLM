@@ -75,6 +75,7 @@ from tensorrt_llm.inputs.multimodal import (
     strip_mm_data_for_generation,
 )
 from tensorrt_llm.llmapi import (
+    Eagle3DecodingConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
@@ -1319,6 +1320,55 @@ def test_metadata_v2_prepare_and_preprocess_overlap_offsets(
         )
         assert step_inputs_dict["position_ids"][0].tolist() == [8, 19]
         assert attn_metadata.kv_lens_cuda_runtime.tolist() == [9, 20]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "draft_len_schedule, runtime_draft_len, drafter_runs",
+    [
+        pytest.param(None, 3, True, id="drafts"),
+        pytest.param({2: 3}, 0, True, id="schedule_without_drafts"),
+        pytest.param(None, 0, False, id="speculation_disabled"),
+    ],
+)
+def test_metadata_v2_is_prepared_for_each_eagle3_drafter_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    draft_len_schedule: dict[int, int] | None,
+    runtime_draft_len: int,
+    drafter_runs: bool,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
+
+    monkeypatch.setattr(inputs_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(fmha_registry, "step_planning_fmha_lib_classes", lambda: ())
+    spec_config = Eagle3DecodingConfig(
+        max_draft_len=3, speculative_model="unused", draft_len_schedule=draft_len_schedule
+    )
+    preparer = object.__new__(DecoderInputPreparer)
+    preparer._config = decoder_config(spec_config=spec_config)
+    preparer.get_runtime_tokens_per_gen_step = spec_config.get_runtime_tokens_per_gen_step
+    preparer._backend_step_inputs = lambda *args: None
+    host = HostInputs(
+        use_mrope=False,
+        mrope_dummy_seq_slot=0,
+        extra_inputs=_NO_EXTRA_INPUTS,
+        context_prompt_lookahead=None,
+    )
+    host.runtime_draft_len = runtime_draft_len
+    target = SimpleNamespace(prepare_all=Mock(), draft_metadata=Mock())
+
+    preparer._prepare_metadata_v2(
+        host,
+        ScheduledRequests(),
+        target,
+        spec_config,
+        enable_spec_decode=True,
+        trtllm_gen_jit_warmup=False,
+    )
+
+    prepares = target.prepare_all.call_args_list
+    assert len(prepares) == 1
+    assert target.draft_metadata.prepare_all.call_args_list == (prepares if drafter_runs else [])
 
 
 class DecoderInputPreparerTestCase(unittest.TestCase):

@@ -788,9 +788,11 @@ class Eagle3DecoderLayer(DecoderLayer):
         attn_metadata: AttentionMetadata,
         spec_metadata: SpecMetadata,
         pick_rows: Optional[torch.Tensor] = None,
+        kv_only: bool = False,
     ) -> torch.Tensor:
         """With ``pick_rows`` the attention runs on every input row and the
-        rest of the layer on ``pick_rows`` only."""
+        rest of the layer on ``pick_rows`` only. With ``kv_only`` the layer
+        stops after the attention, which writes the KV of every input row."""
         residual = hidden_states
 
         hidden_states = self.hidden_norm(hidden_states)
@@ -803,6 +805,8 @@ class Eagle3DecoderLayer(DecoderLayer):
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
         )
+        if kv_only:
+            return hidden_states, residual
         if pick_rows is not None:
             hidden_states = hidden_states[pick_rows]
             residual = residual[pick_rows]
@@ -910,6 +914,8 @@ class Eagle3DraftModel(DecoderModel):
         # draft_layer_picks_rows) with one decoder layer: a later layer's
         # attention would need every row.
         self.supports_pick_rows = self.num_layers == 1
+        # forward takes ``kv_only``.
+        self.supports_kv_only = True
 
         self.norm = RMSNorm(
             hidden_size=config.hidden_size,
@@ -967,11 +973,16 @@ class Eagle3DraftModel(DecoderModel):
         hidden_states: Optional[torch.Tensor] = None,
         all_rank_num_tokens: Optional[List[int]] = None,
         pick_rows: Optional[torch.Tensor] = None,
+        kv_only: bool = False,
     ) -> torch.Tensor:
         """``pick_rows`` (single decoder layer only, see
         ``supports_pick_rows``): the layer's attention runs on every input row,
         everything after it on ``pick_rows`` only, so both outputs have
-        ``len(pick_rows)`` rows."""
+        ``len(pick_rows)`` rows.
+
+        ``kv_only``: write the KV of every input row in every layer and compute
+        nothing else, so the last layer stops after its attention. The outputs
+        have no meaning."""
         # The worker passes pick_rows only when supports_pick_rows: a second
         # decoder layer's attention would need every row.
         assert pick_rows is None or self.supports_pick_rows, (
@@ -1006,6 +1017,7 @@ class Eagle3DraftModel(DecoderModel):
 
             residual = None
             if self.num_layers > 1:
+                last_layer = self.midlayer[-1]
                 for layer in self.midlayer:
                     if residual is not None:
                         hidden_states = hidden_states + residual
@@ -1015,6 +1027,7 @@ class Eagle3DraftModel(DecoderModel):
                         hidden_states=hidden_states,
                         attn_metadata=attn_metadata,
                         spec_metadata=spec_metadata,
+                        kv_only=kv_only and layer is last_layer,
                     )
             else:
                 hidden_states, residual = self.midlayer(
@@ -1024,7 +1037,10 @@ class Eagle3DraftModel(DecoderModel):
                     attn_metadata=attn_metadata,
                     spec_metadata=spec_metadata,
                     pick_rows=pick_rows,
+                    kv_only=kv_only,
                 )
+            if kv_only:
+                return hidden_states, residual
 
             hidden_states, hidden_states_to_save = self.norm(
                 hidden_states, residual)

@@ -17,6 +17,7 @@ import json
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -151,7 +152,7 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         raise _StopAtDraftLoop
 
     worker = SimpleNamespace(
-        skip_drafting=lambda *args: "skipped",
+        _forward_without_drafting=lambda *args: "skipped",
         _execute_guided_decoder_if_present=lambda logits: None,
         sample_and_accept_draft_tokens=lambda *args: (None, None),
         _promotion_stream=None,
@@ -180,6 +181,89 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         else:
             assert Eagle3OneModelWorker._forward_impl(*args) == "skipped"
         assert spec_metadata.prompt_embeds_draft_rows is None
+
+
+def _allocate_on_cpu(factory, *args, **kwargs) -> torch.Tensor:
+    return factory(*args, **{**kwargs, "device": "cpu"})
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("draft_len_schedule,use_dynamic_tree,drafter_runs", [
+    pytest.param({2: 4}, False, True, id="schedule"),
+    pytest.param(None, False, False, id="no_schedule"),
+    pytest.param({2: 4}, True, False, id="dynamic_tree"),
+])
+def test_eagle3_step_without_drafts_writes_the_drafter_kv(
+        monkeypatch: pytest.MonkeyPatch,
+        draft_len_schedule: dict[int, int] | None, use_dynamic_tree: bool,
+        drafter_runs: bool) -> None:
+    """The drafter's attention runs on each token that the target ran on.
+
+    The drafter does not run without a schedule, because no later step drafts.
+    It does not run with a dynamic tree, which does not support a schedule.
+    """
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+
+    # The input preparation allocates on the GPU.
+    for name in ("empty", "empty_like"):
+        monkeypatch.setattr(torch, name,
+                            partial(_allocate_on_cpu, getattr(torch, name)))
+
+    # One context request of three tokens and two generation requests.
+    input_ids = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int32)
+    position_ids = torch.tensor([[0, 1, 2, 30, 40]], dtype=torch.int32)
+    outputs = {
+        "new_tokens": torch.tensor([[100], [101], [102]], dtype=torch.int32),
+        "new_tokens_lens": torch.ones(3, dtype=torch.int32),
+    }
+    hidden_size = 2
+    captured = torch.arange(24, dtype=torch.float32).view(6, 2 * hidden_size)
+    spec_metadata = SimpleNamespace(runtime_draft_len=0,
+                                    hidden_size=hidden_size,
+                                    layers_to_capture=(0, 1),
+                                    hidden_states=captured,
+                                    gather_ids=torch.tensor([2, 3, 4]),
+                                    context_prompt_lookahead_tokens=None,
+                                    all_rank_num_tokens=None)
+    attn_metadata = SimpleNamespace(num_seqs=3,
+                                    num_contexts=1,
+                                    num_ctx_tokens=3)
+    draft_metadata = SimpleNamespace()
+    draft_manager = object()
+
+    @contextmanager
+    def draft_context(metadata, manager, **kwargs):
+        assert metadata is attn_metadata
+        assert manager is draft_manager
+        yield draft_metadata
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    worker.spec_config = SimpleNamespace(draft_len_schedule=draft_len_schedule)
+    worker.use_dynamic_tree = use_dynamic_tree
+    worker.is_mtp_eagle = False
+    worker.spec_decode_fast_paths = False
+    worker.skip_drafting = lambda *args: outputs
+    worker.get_draft_kv_cache_manager = lambda resource_manager: draft_manager
+    worker.draft_kv_cache_context = draft_context
+    drafter = MagicMock(return_value=(None, None))
+    draft_model = SimpleNamespace(
+        model=drafter, apply_eagle3_fc=lambda hidden: hidden[:, :hidden_size])
+
+    assert worker._forward_impl(input_ids, position_ids, None, None,
+                                attn_metadata, spec_metadata,
+                                draft_model) is outputs
+
+    if not drafter_runs:
+        drafter.assert_not_called()
+        return
+    drafter.assert_called_once()
+    inputs = drafter.call_args.kwargs
+    assert inputs["kv_only"]
+    assert inputs["attn_metadata"] is draft_metadata
+    # Each row holds the hidden state of a token and the token that follows it.
+    assert inputs["input_ids"].tolist() == [6, 7, 100, 101, 102]
+    assert inputs["position_ids"].tolist() == position_ids[0].tolist()
+    assert torch.equal(inputs["hidden_states"], captured[:5, :hidden_size])
 
 
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:

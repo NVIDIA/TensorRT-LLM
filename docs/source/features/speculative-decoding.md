@@ -446,6 +446,8 @@ speculative_config:
 
 This uses three draft tokens at batch sizes 1–4, two at batch sizes 5–8, and disables speculation at batch size 9 and above. Speculation can resume when the batch size decreases.
 
+While speculation is disabled, one-model EAGLE 3 continues to run the attention of the drafter on the new tokens. This keeps the KV cache of the drafter complete, so the acceptance rate does not decrease when speculation resumes. It makes each step a few percent longer. The other modes in the table do not update the state of the drafter on these steps. The Mistral Large 3 drafter and the Modeling V2 targets of MiniMax-M3 do not update it either. In these cases, requests that were active on such steps can accept fewer draft tokens later.
+
 Specify an explicit `max_draft_len` and a nonempty schedule. Keys must be positive integers, values must be nonnegative integers no greater than `max_draft_len`, and the smallest key must map exactly to `max_draft_len`. For example, `max_draft_len: 4` with `{8: 2, 32: 1}` is rejected. With CUDA graphs enabled (`cuda_graph_config` is not `None`), setting a schedule automatically enables `cuda_graph_config.enable_padding` and merges its keys into `cuda_graph_config.batch_sizes` for graph coverage.
 
 `max_concurrency=N` is a shortcut for a cutoff: for the supported modes above, it is translated to `draft_len_schedule: {N: max_draft_len}`. There are current limitations to this shortcut:
