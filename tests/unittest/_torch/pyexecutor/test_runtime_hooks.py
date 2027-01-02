@@ -806,6 +806,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
         kv_connector_manager=None,
         _executor_events=declared,
         _defer_generation_only_release=False,
+        _overlap_ctx_finish_first=False,
         enable_iter_perf_stats=False,
         _resource_governor_enabled=False,
         _is_kv_manager_v2=False,
@@ -824,6 +825,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
+    executor._maybe_retire_ready_context_batch.return_value = False
     batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
     if policy is not None:
         executor._admit_multistep_batch = types.MethodType(

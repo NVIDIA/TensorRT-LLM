@@ -608,30 +608,39 @@ def prepare_prims_ts_metadata(
         raise ValueError(
             "CSA2 PrimTS INT32 MAIN selections need a pool below 2^31 - page_size rows"
         )
-    key = (
-        (
-            inputs.swa_indices.dtype,
-            main.dtype,
-            pages.dtype,
-            requests.dtype,
-            visible.dtype,
-            offsets.dtype,
-            owners.dtype,
-        ),
-        inputs.swa_indices.shape[1],
-        swa_capacity,
-        main.shape[1] if reads_main else 0,
-        main_capacity,
-        reads_main,
-        not swa_only,
-        mapped,
-        mapped and main_bank is not None,
-        page_size if mapped else 1,
-        marked,
-        claimed,
-        get_env_enable_pdl(),
-    )
-    _compiled(key)(
+
+    def _key_for(is_marked: bool) -> tuple:
+        return (
+            (
+                inputs.swa_indices.dtype,
+                main.dtype,
+                pages.dtype,
+                requests.dtype,
+                visible.dtype,
+                offsets.dtype,
+                owners.dtype,
+            ),
+            inputs.swa_indices.shape[1],
+            swa_capacity,
+            main.shape[1] if reads_main else 0,
+            main_capacity,
+            reads_main,
+            not swa_only,
+            mapped,
+            mapped and main_bank is not None,
+            page_size if mapped else 1,
+            is_marked,
+            claimed,
+            get_env_enable_pdl(),
+        )
+
+    if mapped and main_bank is not None:
+        from ...fmha import prims_ts_precompile
+
+        if prims_ts_precompile.in_warmup() and not torch.cuda.is_current_stream_capturing():
+            # Warmup context steps may hit only one bank-marking mode; precompile the sibling.
+            _compiled(_key_for(not marked))
+    _compiled(_key_for(marked))(
         inputs.swa_indices,
         main,
         pages,

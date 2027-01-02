@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,7 +33,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobMode
 
-from ..._utils import get_sm_version, maybe_pin_memory, prefer_pinned
+from ..._utils import (env_switch, get_sm_version, maybe_pin_memory,
+                       prefer_pinned)
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import (AttentionBackend, TrtllmAttention,
                                          TrtllmAttentionMetadata)
@@ -458,6 +459,37 @@ def restore_attn_metadata_after_draft_replay(attn_metadata, saved_state):
         saved_state.get('saved_backend_state'))
 
 
+def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
+    """Advance the host KV lengths of the first ``num_rows`` rows by one token.
+
+    A draft loop advances the device lengths (``kv_lens_cuda``) after each draft
+    step. The single-token decode kernels size their shared memory from the
+    largest host length (``kv_lens_runtime``) and index it with the device
+    lengths, so the host lengths have to move with them and stay an upper bound.
+
+    After the verification step a generation row's device length can also grow
+    by one, when all its draft tokens and the bonus token were accepted, so the
+    first draft step advances every row, not only the context rows.
+
+    The lengths stay within ``max_seq_len``, the longest sequence the KV cache holds, which also
+    bounds the device lengths. The host lengths are preset to that bound for the draft layers that
+    attend over a window, and advancing them past it would make a CUDA graph capture bake a bound
+    longer than the window.
+
+    This advance is in place. The attention metadata caches the host maximum for each forward as
+    ``generation_max_kv_len``. The cache key is the identity of the tensor, so the cache does not
+    see this change. Call ``attn_metadata.update_for_spec_dec()`` after this function to refresh it.
+    """
+    runtime = getattr(attn_metadata, "kv_lens_runtime", None)
+    if runtime is None:
+        return
+    rows = runtime[:num_rows]
+    rows += 1
+    max_seq_len = getattr(attn_metadata, "max_seq_len", None)
+    if isinstance(max_seq_len, int):
+        rows.clamp_(max=max_seq_len)
+
+
 def get_force_num_accepted_tokens() -> int:
     """
     Read and parse the TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS environment
@@ -509,6 +541,11 @@ def get_force_num_accepted_tokens_float() -> float:
 DISABLE_DRAFT_ROW_PICK_ENV_VAR = "TLLM_SPEC_DISABLE_DRAFT_ROW_PICK"
 
 
+def draft_row_pick_enabled() -> bool:
+    """Return whether the environment permits draft row selection."""
+    return env_switch(DISABLE_DRAFT_ROW_PICK_ENV_VAR) is not True
+
+
 def draft_layer_picks_rows(layer: nn.Module | None,
                            mapping: Mapping | None = None) -> bool:
     """Whether ``layer`` is fed the rows to keep after its attention.
@@ -523,6 +560,10 @@ def draft_layer_picks_rows(layer: nn.Module | None,
     passes the per-rank picked row counts as ``all_rank_num_tokens``, which a
     supporting layer uses only after the pick.
 
+    A layer can set ``pick_rows_context_only = True`` to reserve
+    ``pick_rows`` for MTP-Eagle batches with context requests. Its compact
+    rows also support the step-0 epilogue. The layer must decline vanilla MTP.
+
     Declined: context parallelism (sharded attention outputs) and layers
     without the attribute. A subclass of a supporting layer that overrides
     ``forward`` without ``pick_rows``, or keeps its own row selection, sets
@@ -533,7 +574,7 @@ def draft_layer_picks_rows(layer: nn.Module | None,
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
-    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+    return draft_row_pick_enabled()
 
 
 class DraftRowPick:
@@ -542,6 +583,8 @@ class DraftRowPick:
     change: a model may re-class its draft layers after the worker is built."""
 
     def __init__(self, layers_name: str) -> None:
+        # Validate the switch before the first draft step.
+        draft_row_pick_enabled()
         self._layers_name = layers_name
         self._key: tuple[tuple[type, ...], str | None] | None = None
         self._picks_rows = False
@@ -553,15 +596,15 @@ class DraftRowPick:
         """``decline``: the reason this worker cannot pick (None: it can)."""
         layer_classes = tuple(type(layer) for layer in layers)
         if (layer_classes, decline) != self._key:
-            self._key = (layer_classes, decline)
-            self._picks_rows = (decline is None and len(layers) > 0 and all(
+            picks = (decline is None and len(layers) > 0 and all(
                 draft_layer_picks_rows(layer, mapping) for layer in layers))
+            self._key = (layer_classes, decline)
+            self._picks_rows = picks
             names = ", ".join(sorted({c.__name__
                                       for c in layer_classes})) or "none"
-            logger.info(
-                f"{self._layers_name} ({names}) run after attention on " +
-                ("one row per request" if self._picks_rows else "every row") +
-                (f" ({decline})" if decline is not None else ""))
+            logger.info(f"{self._layers_name} ({names}) pick_rows: " +
+                        ("enabled" if self._picks_rows else "disabled") +
+                        (f" ({decline})" if decline is not None else ""))
         return self._picks_rows
 
 
@@ -2543,6 +2586,12 @@ class SpecWorkerBase(nn.Module, ABC):
     # four-draws Gumbel noise bumps the seed, samples and accepts in one launch
     # (fused_accept.sample_and_strict_accept; same outputs).
     fused_sample_accept: bool = False
+    # A worker that drafts during prefill declares this capability at load.
+    supports_context_draft: bool = False
+    # A verifier can decline a step by returning None.
+    _slot_verifier: Optional[Callable[
+        [torch.Tensor, torch.Tensor, SpecMetadata, torch.Tensor, torch.Tensor],
+        Optional[tuple[torch.Tensor, torch.Tensor]]]] = None
 
     #: Whether the target logits may stay in the LM head's dtype (no fp32
     #: copy). The acceptance helpers compute in fp32 either way; a worker opts
@@ -3601,6 +3650,14 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        return self._shift_edited_logits(edited, edit_state, row_slots)
+
+    @staticmethod
+    def _shift_edited_logits(
+        edited: torch.Tensor,
+        edit_state: Optional[logit_edits.LogitEditState],
+        row_slots: torch.Tensor,
+    ) -> torch.Tensor:
         # The samplers divide by the temperature before normalizing. Below 1, that
         # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
         # sampled below 1, greedy ones included, are shifted by their maximum. The shift
@@ -3639,6 +3696,7 @@ class SpecWorkerBase(nn.Module, ABC):
         than correctness. A draft token the edits ban has target probability zero
         and is never accepted.
         """
+        raw_logits = logits
         logits = self._edit_target_logits(logits, draft_tokens, num_contexts,
                                           batch_size, spec_metadata)
         num_gens = batch_size - num_contexts
@@ -3653,6 +3711,39 @@ class SpecWorkerBase(nn.Module, ABC):
             if self._rejection_buffers_valid(draft_tokens, draft_len,
                                              stored_vocab, num_contexts,
                                              batch_size, logits, spec_metadata):
+                # Padding can write in place only on the private edited copy.
+                if (self._slot_verifier is not None and num_contexts == 0
+                        and logits is not raw_logits and logits.is_cuda
+                        and logits.ndim == 2 and stored_vocab == logits.shape[1]
+                        and self._d2t is None
+                        and spec_metadata.advanced_sampling_mode.is_fused
+                        and spec_metadata.rejection_sample_method == "block"
+                        and not spec_metadata.is_ragged_verify
+                        and not spec_metadata.is_spec_dec_tree
+                        and not spec_metadata.is_spec_dec_dynamic_tree
+                        and not _watermark_active(spec_metadata)
+                        and _PADDING_FILL_OVERRIDE is None
+                        and not _CHEAP_PADDING_ROWS):
+                    seed, offset = self._rng_state_per_request(
+                        spec_metadata,
+                        slot=spec_metadata.rng_accept_slot,
+                        end=batch_size)
+                    result = self._slot_verifier(logits, draft_tokens,
+                                                 spec_metadata, seed, offset)
+                    if result is not None:
+                        # The verifier owns both outputs. No context rows
+                        # require separate result buffers.
+                        tokens, counts = result
+                        self._fill_forced_drafts(tokens, draft_tokens,
+                                                 spec_metadata)
+                        counts = self._apply_force_accepted_tokens(
+                            counts,
+                            num_contexts,
+                            draft_len,
+                            spec_metadata=spec_metadata)
+                        return self._commit_accepted_tokens(
+                            (tokens, counts), batch_size, spec_metadata)
+
                 # Gather the gen subset's slot rows, filled at the previous draft
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
@@ -4463,18 +4554,8 @@ class SpecWorkerBase(nn.Module, ABC):
                                               generation_plan.seeds_secondary,
                                               generation_plan.active)
 
-            if getattr(self, "force_num_accepted_tokens", None):
-                # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
-                # so that when _apply_force_accepted_tokens inflates num_accepted_tokens
-                # the decoder reads valid draft tokens instead of zeros.
-                # Slice bounds are Python ints (static at CUDA-graph capture time).
-                # Rows it does not force keep the kernel's tokens.
-                fill = full_draft_tokens
-                real_rows = _real_draft_rows(spec_metadata, num_gens)
-                if real_rows is not None:
-                    fill = torch.where(real_rows.unsqueeze(1), fill,
-                                       gen_accepted[:, 1:runtime_draft_len + 1])
-                gen_accepted[:, 1:runtime_draft_len + 1].copy_(fill)
+            self._fill_forced_drafts(gen_accepted, full_draft_tokens,
+                                     spec_metadata)
 
             if defer_outputs and self._tail_bookkeep_takes_outputs(
                     gen_accepted, gen_num_accepted, batch_size,
@@ -4522,6 +4603,19 @@ class SpecWorkerBase(nn.Module, ABC):
                                    has_drafts=True)
         return accepted_tokens, num_accepted_tokens
 
+    def _fill_forced_drafts(self, accepted: torch.Tensor, drafts: torch.Tensor,
+                            spec_metadata: SpecMetadata) -> None:
+        """Fill the draft suffix only on rows eligible for forced acceptance."""
+        if not getattr(self, "force_num_accepted_tokens", None):
+            return
+        # The decoder can read beyond the accepted prefix when the forced
+        # count grows. The slice bounds are static during CUDA graph capture.
+        suffix = accepted[:, 1:drafts.shape[1] + 1]
+        real_rows = _real_draft_rows(spec_metadata, drafts.shape[0])
+        if real_rows is not None:
+            drafts = torch.where(real_rows.unsqueeze(1), drafts, suffix)
+        suffix.copy_(drafts)
+
     @staticmethod
     def _tail_bookkeep_takes_outputs(gen_accepted, gen_num_accepted,
                                      batch_size: int, runtime_draft_len: int,
@@ -4541,19 +4635,10 @@ class SpecWorkerBase(nn.Module, ABC):
                 return False
         return True
 
-    def _block_verify(
-            self, spec_metadata: SpecMetadata, draft_tokens: torch.Tensor,
-            draft_probs: torch.Tensor, target_probs: torch.Tensor,
-            seed: torch.Tensor,
-            offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Block verification of the gen subset (``rejection_sampling_one_model`` contract).
-
-        The acceptance uniforms (``counter_uniforms``) and the emitted token
-        (seeded sampler on the residual) are both keyed by the request's
-        acceptance-slot RNG state, identical on every rank.
-        """
-        num_drafts = draft_tokens.shape[1]
-        uniforms = counter_uniforms(seed, offset, num_drafts)
+    def _block_emission_sampler(
+            self, spec_metadata: SpecMetadata, seed: torch.Tensor,
+            offset: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Sample the residual using the request's acceptance-slot RNG state."""
 
         def sample_emitted(weights: torch.Tensor) -> torch.Tensor:
             mode = spec_metadata.advanced_sampling_mode
@@ -4568,6 +4653,24 @@ class SpecWorkerBase(nn.Module, ABC):
                                             seed=seed,
                                             offset=offset)
 
+        return sample_emitted
+
+    def _block_verify(
+            self, spec_metadata: SpecMetadata, draft_tokens: torch.Tensor,
+            draft_probs: torch.Tensor, target_probs: torch.Tensor,
+            seed: torch.Tensor,
+            offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Block verification of the gen subset (``rejection_sampling_one_model`` contract).
+
+        The acceptance uniforms (``counter_uniforms``) and the emitted token
+        (seeded sampler on the residual) are both keyed by the request's
+        acceptance-slot RNG state, identical on every rank.
+        """
+        num_drafts = draft_tokens.shape[1]
+        uniforms = counter_uniforms(seed, offset, num_drafts)
+
+        sample_emitted = SpecWorkerBase._block_emission_sampler(
+            self, spec_metadata, seed, offset)
         return block_verify(draft_tokens,
                             draft_probs,
                             target_probs,

@@ -95,9 +95,9 @@ the exact `Phi3ForCausalLM` / `phi3` pair; Phi-4 is the qualified canary.
 Phi-4-reasoning-plus, Phi-3-mini-4k-instruct, and Phi-3-medium-4k-instruct
 declare the same identity with BF16 weights, default RoPE, and untied
 embeddings, so they match the profile under the same runtime constraints. The
-Phi-3 4k configurations set `sliding_window`, but the Phi3 root does not apply
-it: every Phi3 checkpoint runs full attention in TensorRT LLM, so this profile
-does not constrain the sliding window. The 128k-context Phi-3 checkpoints and
+Phi-3 4k configurations use the same sliding window in every attention layer.
+The profile accepts both uniform sliding windows and full attention.
+The 128k-context Phi-3 checkpoints and
 Phi-3.5-mini-instruct use LongRoPE scaling, and Phi-4-mini-instruct also ties
 its embeddings, so these checkpoints do not match the profile. Phi-3-small
 (`Phi3SmallForCausalLM`), the Phi-3 and Phi-3.5 vision models
@@ -125,9 +125,9 @@ Qwen3.5-0.8B, 2B, and 4B, quantized checkpoints such as the FP8 and NVFP4
 variants, the Qwen3.5 MoE vision-language root (which has its own profile
 below), the text-only `Qwen3_5ForCausalLM` root, and the Qwen3-VL roots do not
 match this profile.
-The root sizes its M-RoPE buffers by `max_num_tokens` (and the PP size), and
-`SourceIdentity` hashes every realized buffer shape, so a donor and a receiver
-must use the same `max_num_tokens` to share weights. The vision configuration
+The registered M-RoPE rotary workspace is sized by `max_num_tokens`. Since
+`SourceIdentity` hashes its shape, donor and receiver need the same token limit.
+Each engine owns its per-request M-RoPE deltas. The vision configuration
 is bound by the checkpoint artifact identity and the realized vision parameter
 shapes rather than by the model fingerprint, which hashes the text
 configuration.

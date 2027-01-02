@@ -43,6 +43,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 HEADS = 32
 HEAD_DIM = 128
 #: Query rows per UMMA tile: 4 rows x 32 heads = N 128.
@@ -373,8 +375,8 @@ class Fp8MqaLogitsPrefillKernel:
         )
 
         # TMEM: math warp 0 allocates and frees after all math warps finish; UMMA warps retrieve.
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=32 * mw + 64)
-        tmem_free_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=32 * mw)
+        tmem_alloc_barrier = SubsetNamedBarrier(barrier_id=1, num_threads=32 * mw + 64)
+        tmem_free_barrier = SubsetNamedBarrier(barrier_id=2, num_threads=32 * mw)
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -465,7 +467,7 @@ class Fp8MqaLogitsPrefillKernel:
         if is_math_warp:
             cute.arch.warpgroup_reg_alloc(self.math_regs)
             tmem.allocate(cols_per_group * 2)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             q_cons = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_q_stages
@@ -561,7 +563,7 @@ class Fp8MqaLogitsPrefillKernel:
 
             elif warp_idx == mw + 2 or warp_idx == mw + 3:
                 group = warp_idx - (mw + 2)
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 q_cons = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Consumer, self.num_q_stages

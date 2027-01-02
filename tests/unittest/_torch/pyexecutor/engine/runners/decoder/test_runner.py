@@ -383,7 +383,7 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
 @pytest.mark.cpu_only
 def test_full_context_logits_mixed_with_decode() -> None:
     """Only B requests prompt scores. A and B both occupy their full token spans."""
-    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine, _, resources, _, forward_outputs = _make_decoder_runner(None)
     engine._model.returns_full_context_logits = True
     a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
     for request in (a, b):
@@ -400,7 +400,7 @@ def test_full_context_logits_mixed_with_decode() -> None:
     raw = torch.tensor(
         [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
     )
-    engine._forward_step.return_value = {"logits": raw}
+    forward_outputs["logits"] = raw
     with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
         outputs = engine.forward(
             ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources
@@ -452,6 +452,9 @@ class DecoderGraphForwardTestCase(unittest.TestCase):
             ),
         )
         graph_attn_metadata = runner.maybe_get_cuda_graph.return_value[0]
+        graph_rows = torch.tensor([1, 0], dtype=torch.int32)
+        graph_attn_metadata.sparse_offload_state = SimpleNamespace(batch_rows=graph_rows)
+        outputs["new_tokens_lens"] = torch.ones(2, dtype=torch.int32)
         runner.maybe_get_cuda_graph.return_value = (
             graph_attn_metadata,
             engine._metadata.spec_metadata,
@@ -472,7 +475,11 @@ class DecoderGraphForwardTestCase(unittest.TestCase):
                 resource_manager=resource_manager,
             )
 
-        self.assertEqual(actual_outputs, {**outputs, "runtime_draft_len": 0})
+        self.assertIs(actual_outputs["sparse_batch_rows"], graph_rows)
+        self.assertNotIn("sparse_batch_rows", outputs)
+        self.assertEqual(
+            actual_outputs, {**outputs, "sparse_batch_rows": graph_rows, "runtime_draft_len": 0}
+        )
         self.assertIsNot(actual_outputs, outputs)
         graph_batch = runner.maybe_get_cuda_graph.call_args.args[0]
         self.assertEqual(graph_batch.generation_requests, [context, generation])
@@ -1066,6 +1073,7 @@ class TestDecodeGraphMetadataPreparation(unittest.TestCase):
         observed = []
 
         def prepare(*args: object, **kwargs: object) -> PreparedInputs:
+            self.assertIs(kwargs["trtllm_gen_jit_warmup"], metadata.trtllm_gen_jit_warmup)
             observed.append(metadata.trtllm_gen_jit_warmup)
             return prepared
 

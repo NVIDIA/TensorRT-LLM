@@ -1103,7 +1103,9 @@ class H3PipelineBase(BasePipeline):
         else:
             prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
         position_ids = layout.position_ids.to(self.device)
-        token_tags = layout.token_tags.to(self.device)
+        # Keep a version counter so DeCo row-order and key-order caches reuse across blocks.
+        with torch.inference_mode(False):
+            token_tags = layout.token_tags.to(self.device, copy=True)
         video_indices = layout.video_indices.to(self.device)
         audio_indices = layout.audio_indices.to(self.device)
         text_indices = layout.text_indices.to(self.device)

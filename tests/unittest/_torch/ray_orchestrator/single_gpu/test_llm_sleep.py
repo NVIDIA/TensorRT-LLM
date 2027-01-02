@@ -115,6 +115,7 @@ def test_llm_sleep(process_gpu_memory_info_available, sleep_tags, restore_mode):
         assert before == after, "Generated result mismatch before and after sleep"
 
 
+@pytest.mark.post_merge
 def test_llm_sleep_kv_cache_prefix_reuse():
     """Destructive KV-cache release invalidates reusable prefixes in V1."""
     llama_model_path = str(llm_models_root() / "Qwen3/Qwen3-0.6B")

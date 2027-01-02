@@ -28,6 +28,9 @@ TRTLLM_NAMESPACE_BEGIN
 namespace kernels::engram::detail
 {
 
+//! Default upper bound (300 s) on cross-GPU spin waits before trapping with a diagnosable CUDA error.
+constexpr uint64_t kEngramSpinTimeoutNs = 300ULL * 1000ULL * 1000ULL * 1000ULL;
+
 struct alignas(32) U32x8
 {
     uint32_t v[8];
@@ -293,9 +296,6 @@ __device__ __forceinline__ uint64_t globalTimerNs()
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
     return ns;
 }
-
-//! Upper bound (300 s) on cross-GPU spin waits before trapping with a diagnosable CUDA error.
-constexpr uint64_t kEngramSpinTimeoutNs = 300ULL * 1000ULL * 1000ULL * 1000ULL;
 
 __device__ __forceinline__ float2 bf2U32ToF2(uint32_t raw)
 {

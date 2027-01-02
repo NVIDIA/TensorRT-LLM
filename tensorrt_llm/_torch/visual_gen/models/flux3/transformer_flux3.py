@@ -597,6 +597,7 @@ class Flux3Attention(Attention):
         timestep: Optional[Tensor] = None,
         grouped_lengths: Optional[Tuple[int, ...]] = None,
         quantized: Optional[Union[Fp4QuantizedTensor, Fp8PerTokenQuantizedTensor]] = None,
+        token_tags: Optional[Tuple[Union[Modality, Tensor], ...]] = None,
     ) -> Tensor:
         """Attention before the output projection: [B, S, hidden] to [B, S, local heads * head_dim].
 
@@ -610,7 +611,9 @@ class Flux3Attention(Attention):
         cos, sin = image_rotary_emb
         if self.prims_ts_qkv is not None and self.prims_ts_qkv.can_run(hidden_states, cos):
             q, k, v = self.prims_ts_qkv(hidden_states, cos, sin, quantized)
-            return self.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths)
+            return self.attend_projected(
+                q, k, v, sample_bounds, timestep, grouped_lengths, token_tags=token_tags
+            )
         # Projections of the FP8 quantization are [B * S, ...]; the views below restore [B, S].
         projection_input = (
             quantized if isinstance(quantized, Fp8PerTokenQuantizedTensor) else hidden_states
@@ -624,7 +627,9 @@ class Flux3Attention(Attention):
                 sin.reshape(-1, self.head_dim).contiguous(),
             )
             q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)
-            return self.attend_projected(q, k, v, sample_bounds, timestep, grouped_lengths)
+            return self.attend_projected(
+                q, k, v, sample_bounds, timestep, grouped_lengths, token_tags=token_tags
+            )
 
         q, k, v = self.get_qkv(projection_input)
         q = q.view(b, -1, self.local_num_attention_heads, self.head_dim)
@@ -634,7 +639,13 @@ class Flux3Attention(Attention):
         q = apply_rotary_emb(q, cos, sin).to(v.dtype)
         k = apply_rotary_emb(k, cos, sin).to(v.dtype)
         return self.attend_projected(
-            q.flatten(2), k.flatten(2), v.flatten(2), sample_bounds, timestep, grouped_lengths
+            q.flatten(2),
+            k.flatten(2),
+            v.flatten(2),
+            sample_bounds,
+            timestep,
+            grouped_lengths,
+            token_tags=token_tags,
         )
 
     def attend_projected(
@@ -645,6 +656,7 @@ class Flux3Attention(Attention):
         sample_bounds: Optional[Bounds],
         timestep: Optional[Tensor] = None,
         grouped_lengths: Optional[Tuple[int, ...]] = None,
+        token_tags: Optional[Tuple[Union[Modality, Tensor], ...]] = None,
     ) -> Tensor:
         """Attention of projected, normalized and rotated Q/K/V [B, S, local heads * head_dim]."""
 
@@ -656,6 +668,8 @@ class Flux3Attention(Attention):
             return 0, grouped_lengths[sample]
 
         def tags(sample: int, length: int) -> Union[Modality, Tensor]:
+            if token_tags is not None:
+                return token_tags[sample]
             # Ulysses gathers the [image | text] shards of all ranks in rank order.
             if grouped_lengths is not None and grouped_lengths[sample] == 0:
                 return Modality.TEXT
@@ -795,6 +809,7 @@ class _Flux3Block(nn.Module):
         sample_bounds: Optional[Bounds],
         timestep: Optional[Tensor],
         grouped_lengths: Optional[Tuple[int, ...]] = None,
+        token_tags: Optional[Tuple[Union[Modality, Tensor], ...]] = None,
     ) -> Tensor:
         shift, scale, gate = mod
         if (
@@ -826,7 +841,12 @@ class _Flux3Block(nn.Module):
                     f"table that matches the packed tokens; got {report}."
                 )
             output = fused(
-                norm_hidden_states, image_rotary_emb, sample_bounds, timestep, grouped_lengths
+                norm_hidden_states,
+                image_rotary_emb,
+                sample_bounds,
+                timestep,
+                grouped_lengths,
+                token_tags=token_tags,
             )
         else:
             quantized = None
@@ -849,6 +869,7 @@ class _Flux3Block(nn.Module):
                 timestep=timestep,
                 grouped_lengths=grouped_lengths,
                 quantized=quantized,
+                token_tags=token_tags,
             )
             mlp_in = (
                 quantized
@@ -893,9 +914,16 @@ class Flux3SingleTransformerBlock(_Flux3Block):
         sample_bounds: Optional[Bounds] = None,
         timestep: Optional[Tensor] = None,
         grouped_lengths: Optional[Tuple[int, ...]] = None,
+        token_tags: Optional[Tuple[Union[Modality, Tensor], ...]] = None,
     ) -> Tensor:
         return self._update(
-            hidden_states, image_rotary_emb, mod, sample_bounds, timestep, grouped_lengths
+            hidden_states,
+            image_rotary_emb,
+            mod,
+            sample_bounds,
+            timestep,
+            grouped_lengths,
+            token_tags=token_tags,
         )
 
 
@@ -1352,6 +1380,20 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
         combined = joint("tokens")
         mod = tuple(joint("single_" + field) for field in ("shift", "scale", "gate"))
         rotary_emb = prepared["_flux3_joint_cos"], prepared["_flux3_joint_sin"]
+        # Build shared modality tags once outside compiled blocks so attention caches reuse them.
+        sample_tags: Tuple[Union[Modality, Tensor], ...] = tuple(
+            Modality.TEXT
+            if g == 0
+            else (
+                Modality.VISUAL
+                if not 0 < g < (end - start)
+                else modality_tags(
+                    *[(Modality.VISUAL, g), (Modality.TEXT, (end - start) - g)] * self.sharder.size,
+                    device=combined.device,
+                )
+            )
+            for (start, end), g in zip(sample_bounds, grouped_lengths)
+        )
         for block in self.single_transformer_blocks:
             combined = block(
                 combined,
@@ -1360,6 +1402,7 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
                 sample_bounds=sample_bounds,
                 timestep=timestep,
                 grouped_lengths=grouped_lengths,
+                token_tags=sample_tags,
             )
 
         vec = streams[OUTPUT_MODALITY]["vec"]

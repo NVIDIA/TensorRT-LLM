@@ -30,10 +30,11 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager impo
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -44,7 +45,6 @@ _SHARED_DRAFT_KV_ENV = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
 
 @pytest.fixture(autouse=True)
 def _shared_draft_kv_allowed(monkeypatch):
-    # Tests of the layout rules assume a launcher that allows sharing.
     monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1")
 
 
@@ -122,6 +122,31 @@ def _creator(*, is_disagg, target, draft, tp_size=1, draft_windows=None):
     return creator
 
 
+def test_beam_fp8_target_and_bf16_draft_share_one_manager():
+    target = _model_config(kv_heads=8, head_dim=128, kv_quant_algo=QuantAlgo.FP8)
+    draft = _model_config(kv_heads=8, head_dim=128)
+    creator = _creator(is_disagg=False, target=target, draft=draft)
+    target.pretrained_config.num_hidden_layers = 52
+    draft.pretrained_config.num_hidden_layers = 5
+    creator._mapping.tp_size = 4
+    creator._max_seq_len = creator._unification_max_seq_len = 8192
+    draft.pretrained_config.layer_types = ["sliding_attention"] * 5
+    draft.pretrained_config.sliding_window = 4096
+    draft.quant_config = QuantConfig()
+    creator._get_effective_draft_config = lambda: draft
+    del creator._get_draft_kv_model_config, creator._get_draft_max_attention_window
+    creator._sparse_attention_config = None
+    creator._speculative_config._use_shared_kv_cache = False
+    creator._speculative_config.spec_dec_mode.use_one_engine = lambda: True
+    creator._speculative_config.spec_dec_mode.is_sa = lambda: False
+    assert creator._should_unify_dflash_kv_cache()
+    assert not creator._should_create_separate_draft_kv_cache()
+    specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
+    assert [spec.global_layer_id for spec in specs] == list(range(57))
+    assert [spec.sliding_window_size for spec in specs[52:]] == [4096] * 5
+    assert [spec.dtype for spec in specs] == [DataType.FP8] * 52 + [DataType.BF16] * 5
+
+
 @pytest.mark.parametrize("is_disagg", [False, True])
 def test_matching_draft_layout_unifies(is_disagg):
     target = _model_config(kv_heads=8, head_dim=128)
@@ -133,6 +158,125 @@ def test_matching_draft_layout_unifies(is_disagg):
     specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
     assert [spec.global_layer_id for spec in specs] == [0, 1, 2, 3]
     assert [spec.dtype for spec in specs] == [DataType.BF16] * 4
+
+
+def test_aggregated_nvfp4_target_builds_native_buffers_with_bf16_draft() -> None:
+    creator = _creator(
+        is_disagg=False,
+        target=_model_config(kv_heads=8, head_dim=128, kv_quant_algo=QuantAlgo.NVFP4),
+        draft=_model_config(kv_heads=8, head_dim=128),
+    )
+    specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
+    assert [spec.dtype for spec in specs] == [DataType.NVFP4] * 2 + [DataType.BF16] * 2
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager.max_attention_window_vec = [creator._max_seq_len] * len(specs)
+    groups = []
+    for i, spec in enumerate(specs):
+        layer = manager._explicit_layer_config(i, spec, creator._tokens_per_block)
+        groups.append({buffer.role: buffer.coalescing_group for buffer in layer.buffers})
+    target_groups = {Role.KEY: 1, Role.VALUE: 1, Role.KEY_BLOCK_SCALE: 2, Role.VALUE_BLOCK_SCALE: 2}
+    draft_groups = {Role.KEY: 0, Role.VALUE: 0}
+    assert groups == [target_groups, target_groups, draft_groups, draft_groups]
+
+
+@pytest.mark.parametrize("is_disagg", [False, True])
+def test_swa_scratch_does_not_block_hosted_draft_kv(
+    monkeypatch: pytest.MonkeyPatch, is_disagg: bool
+) -> None:
+    monkeypatch.delenv(_SHARED_DRAFT_KV_ENV, raising=False)
+    target = _model_config(kv_heads=8, head_dim=128)
+    draft = _model_config(kv_heads=8, head_dim=128)
+    draft.pretrained_config.sliding_window = 128
+    creator = _creator(is_disagg=is_disagg, target=target, draft=draft, draft_windows=[128])
+    creator._kv_cache_manager_cls = MiniMaxM3KVCacheManagerV2
+    creator._sparse_attention_config = SimpleNamespace(implementation="msa")
+    creator._kv_cache_config = KvCacheConfig(enable_swa_scratch_reuse=True)
+    assert creator._should_unify_dflash_kv_cache()
+    assert not creator._should_create_separate_draft_kv_cache()
+    creator._max_seq_len = 128
+    specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
+    assert [s.sliding_window_size for s in specs] == [None, None, 128, 128]
+
+
+def test_swa_scratch_stays_off_a_separate_draft_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0")
+    layout = _model_config(kv_heads=8, head_dim=128)
+    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    config = KvCacheConfig(enable_swa_scratch_reuse=True)
+    creator._kv_cache_config = config
+    assert not creator._should_unify_dflash_kv_cache()
+    draft_config = creator._get_one_model_draft_kv_cache_config(config, creator._max_seq_len)
+    assert not draft_config.enable_swa_scratch_reuse
+    assert config.enable_swa_scratch_reuse
+
+
+@pytest.mark.parametrize(
+    "ratio,draft_window,expected",
+    [
+        ([1.0], 69632, [None] * 4),  # Configured single full-window pool.
+        ([0.25, 0.75], 4096, []),  # Beam target only: 512 and full.
+        ([0.25, 0.75], 512, [512, None, 512, 512]),  # Draft joins the existing 512 group.
+        ([0.25, 0.5, 0.25], 4096, [512, None, 4096, 4096]),  # All three groups have a share.
+    ],
+)
+def test_beam_draft_pool_ratio_across_estimation_and_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    ratio: list[float],
+    draft_window: int,
+    expected: list[int | None],
+) -> None:
+    target = _model_config(kv_heads=8, head_dim=128)
+    target.pretrained_config.layer_types = ["sliding_attention", "full_attention"]
+    target.pretrained_config.sliding_window = 512
+    creator = _creator(
+        is_disagg=False,
+        target=target,
+        draft=_model_config(kv_heads=8, head_dim=128),
+        draft_windows=[draft_window],
+    )
+    creator._max_seq_len = creator._unification_max_seq_len = 69632
+    creator._pool_ratio_in = ratio
+    config = creator._kv_cache_config
+    for length, live_ratio in ((512, None), (69632, ratio)):
+        creator._max_seq_len = length
+        config.pool_ratio = live_ratio
+        assert creator._should_unify_dflash_kv_cache() is bool(expected)
+        specs = creator._build_unified_dflash_layer_specs(config)
+        assert [spec.sliding_window_size for spec in specs] == expected
+        assert config.pool_ratio == live_ratio
+
+    if not expected:
+        creator = _creator(
+            is_disagg=True,
+            target=target,
+            draft=_model_config(kv_heads=8, head_dim=128),
+            draft_windows=[draft_window],
+        )
+        creator._max_seq_len = creator._unification_max_seq_len = 69632
+        creator._pool_ratio_in = ratio
+        creator._kv_cache_config.pool_ratio = ratio
+        monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "auto")
+        with pytest.raises(ValueError, match=r"pool_ratio has 2 entries.*3.*draft"):
+            creator._should_unify_dflash_kv_cache()
+        monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0")
+        assert not creator._should_unify_dflash_kv_cache()
+
+
+def _configure_manager_creation(creator, monkeypatch):
+    creator._kv_cache_config = KvCacheConfig()
+    creator._tokens_per_block = 32
+    creator._max_batch_size = 4
+    creator._max_num_tokens = 4096
+    creator._max_beam_width = 1
+    creator._sparse_attention_config = None
+    creator._kv_connector_manager = None
+    creator._execution_stream = None
+    creator._disable_overlap_scheduler = True
+    creator._skip_est = True
+    creator._llm_args.kv_cache_config = creator._kv_cache_config
+    monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *args: KVCacheManagerV2)
+    monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
 
 
 @pytest.mark.parametrize("is_disagg", [False, True])
@@ -153,19 +297,7 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
     creator._model_engine.model.draft_model = SimpleNamespace(
         shift_label=shift_label, reads_managed_ctx_pages=lambda tokens_per_block: True
     )
-    creator._kv_cache_config = KvCacheConfig()
-    creator._tokens_per_block = 32
-    creator._max_batch_size = 4
-    creator._max_num_tokens = 4096
-    creator._max_beam_width = 1
-    creator._sparse_attention_config = None
-    creator._kv_connector_manager = None
-    creator._execution_stream = None
-    creator._disable_overlap_scheduler = True
-    creator._skip_est = True
-    creator._llm_args.kv_cache_config = creator._kv_cache_config
-    monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *args: KVCacheManagerV2)
-    monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
+    _configure_manager_creation(creator, monkeypatch)
 
     class RecordingManager(KVCacheManagerV2):
         get_cache_size_per_token = Mock(return_value=(1, 0))
@@ -174,7 +306,9 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
 
     assert creator._should_unify_dflash_kv_cache()
     assert not creator._should_create_separate_draft_kv_cache()
+    creator._max_seq_len = 512
     creator._per_manager_cache_cost(RecordingManager, layout, include_request_cost=True)
+    creator._max_seq_len = creator._unification_max_seq_len
     create_manager = Mock(return_value=SimpleNamespace(max_seq_len=4096))
     monkeypatch.setattr(_util, "_create_kv_cache_manager", create_manager)
     creator._create_kv_cache_manager()
@@ -187,6 +321,7 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
         create_manager,
     ):
         assert call.call_count == 1
+        assert call.call_args.kwargs["max_seq_len"] == 4096
         assert call.call_args.kwargs["shared_draft_block_width"] == expected_width
         assert call.call_args.kwargs["layer_specs"] == runtime_specs
 
@@ -880,3 +1015,100 @@ def test_dflash_drafter_reads_managed_pages_only_at_trtllm_gen_page_sizes(
     # GQA DSpark drafters inherit this; at 128-token pages they keep their own pool.
     drafter = SimpleNamespace(dflash_attention_backend=backend)
     assert DFlashForCausalLM.reads_managed_ctx_pages(drafter, tokens_per_block) is reads
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["target_only", "dedicated", "shared", "shared_view", "backend_view", "registered_target"],
+)
+def test_draft_request_cleanup_and_forward_view(layout):
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import (
+        DummyRequestFactory,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType as Kind
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+    from tensorrt_llm._torch.speculative.utils import get_draft_kv_for_metadata
+
+    target = object.__new__(KVCacheManagerV2)
+    target.layer_specs = None
+    target.free_resources = Mock()
+    if layout in ("shared", "shared_view", "registered_target"):
+        target._appended_draft_layer_specs = {0: Mock()}
+    private = SimpleNamespace(free_resources=Mock()) if layout == "dedicated" else None
+    # A distinct view needs its own offsets even if it delegates cleanup to the target.
+    view = SimpleNamespace(free_resources=target.free_resources)
+    if layout in ("shared_view", "backend_view"):
+        target.get_draft_kv_cache_view = lambda: view
+    managers = {
+        Kind.KV_CACHE_MANAGER: target,
+        Kind.DRAFT_KV_CACHE_MANAGER: target if layout == "registered_target" else private,
+    }
+    registry = SimpleNamespace(get_resource_manager=managers.get)
+    spec = SimpleNamespace(spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
+    worker = object.__new__(DFlashWorker)
+    worker.use_separate_draft_kv_cache = True
+    forward = worker.get_draft_kv_cache_manager(registry)
+    uses_target = layout in ("shared", "registered_target")
+    expected = view if layout in ("shared_view", "backend_view") else private
+    assert forward is (target if uses_target else expected)
+    assert get_draft_kv_for_metadata(spec, registry) is expected
+    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=expected)
+    assert worker._reads_shared_manager_offsets(forward, metadata) is uses_target
+
+    factory = object.__new__(DummyRequestFactory)
+    factory._config = SimpleNamespace(spec_config=spec)
+    factory._release_request_state = None
+    request = object()
+    factory._free_requests([request], registry)
+    target.free_resources.assert_called_once_with(request)
+    if private is not None:
+        private.free_resources.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_dflash_sizing_and_build_use_one_ownership_decision(monkeypatch, shared):
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "1" if shared else "0")
+    layout = _model_config(kv_heads=8, head_dim=128)
+    layout.is_generation = True
+    creator = _creator(is_disagg=True, target=layout, draft=layout, draft_windows=[512])
+    _configure_manager_creation(creator, monkeypatch)
+    spec = creator._speculative_config
+    spec.max_draft_len = 2
+    spec._use_shared_kv_cache = False
+    spec.spec_dec_mode.use_one_engine = lambda: True
+    spec.spec_dec_mode.is_sa = lambda: False
+
+    class RecordingManager(KVCacheManagerV2):
+        get_cache_size_per_token = Mock(return_value=(1, 0))
+
+    # Profiling can cap the live length at the draft window. Final construction
+    # restores the configured limit and must see exactly the layout we costed.
+    creator._max_seq_len = 512
+    creator._per_manager_cache_cost(RecordingManager, layout)
+    creator._max_seq_len = creator._unification_max_seq_len
+    sizing = RecordingManager.get_cache_size_per_token.call_args.kwargs
+    assert creator._should_create_separate_draft_kv_cache() is (not shared)
+    # An already sized deployment must keep its ownership decision through construction.
+    monkeypatch.setenv(_SHARED_DRAFT_KV_ENV, "0" if shared else "auto")
+    create_manager = Mock(return_value=SimpleNamespace(max_seq_len=4096))
+    monkeypatch.setattr(_util, "_create_kv_cache_manager", create_manager)
+    creator._create_kv_cache_manager()
+    allocated = create_manager.call_args.kwargs
+    assert sizing.get("layer_specs") == allocated["layer_specs"]
+    assert sizing.get("shared_draft_block_width") == allocated["shared_draft_block_width"]
+    if shared:
+        assert sizing["max_seq_len"] == allocated["max_seq_len"] == 4096
+        assert [s.sliding_window_size for s in allocated["layer_specs"]] == [None, None, 512, 512]
+        assert [s.owner.name for s in allocated["layer_specs"]] == [
+            "TARGET",
+            "TARGET",
+            "DRAFT",
+            "DRAFT",
+        ]
+        assert allocated["layer_mask"] is None
+    else:
+        assert sizing["max_seq_len"] == 512
+        assert allocated["layer_specs"] is None
+        assert allocated["layer_mask"] == [True, True]
