@@ -827,9 +827,12 @@ because it never leaves the instance that computed it.
 The Python bindings it needs come from `mooncake-transfer-engine-cuda13`, pinned in
 `requirements.txt` and installed with TensorRT-LLM.
 
-Stored keys carry a key format version (`/k2/` after the model key). Pages written by an older
-version, which could publish uncomputed pages, keep the unversioned keys, so this version never
-reads them: the pool starts cold after the upgrade and the old pages age out under eviction.
+Stored keys and eviction groups carry a format version after the model key. When neither the
+namespace nor the model key contains `/`, the format stays `/k2/`. If either contains `/`, the
+connector percent-encodes both names separately and uses `/k2-escaped/`. This distinguishes
+`prod/team` with model `m` from `prod` with model `team/m`, even if the pool also contains a
+literal `prod%2Fteam` namespace. After an upgrade, names containing slashes start cold.
+Unversioned pages, which older builds could publish before computation, remain unreachable.
 
 ### Starting the pool
 
@@ -925,9 +928,9 @@ kv_connector_config:
   which the server logs once; and the master must allow evicting soft-pinned objects, which is
   Mooncake's default.
 * `group_blocks` puts every page a hit on a block needs (all its layer groups and tensor-parallel
-  shards) into one eviction group, `<namespace>/<model_key>/w<world>/<block hash>`, so the master
-  evicts a block whole and never keeps a shard that holds space but can no longer hit. It matters
-  most under tensor parallelism, where a block has one page per rank.
+  shards) into one eviction group, `<namespace>/<model_key>/<version>/w<world>/<block hash>`.
+  The master evicts a block whole and never keeps a shard that holds space but can no longer hit.
+  This matters most under tensor parallelism, where a block has one page per rank.
 
 Both are per-server settings like `transfer_batch_size`, rendered into the client config and read
 back from an inherited `MOONCAKE_CONFIG_PATH`. Servers sharing a pool should agree on

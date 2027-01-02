@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,7 +37,9 @@ eviction group named by `KeyNamespace.group`.
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import numpy as np
 
@@ -234,12 +236,21 @@ class KeyNamespace:
     #: keys carry no encoding component.
     encoding: Optional[str] = None
 
+    @cached_property
+    def _model_prefix(self) -> str:
+        """Keep the boundary between the pool namespace and the model key unambiguous."""
+        if "/" not in self.namespace and "/" not in self.model_key:
+            return f"{self.namespace}/{self.model_key}/k{KEY_FORMAT_VERSION}"
+        # A separate tag keeps escaped names distinct from old names containing literal %2F.
+        namespace = quote(self.namespace, safe="")
+        model = quote(self.model_key, safe="")
+        return f"{namespace}/{model}/k{KEY_FORMAT_VERSION}-escaped"
+
     @property
     def prefix(self) -> str:
         """The literal string every key in this namespace starts with."""
         prefix = (
-            f"{self.namespace}/{self.model_key}/k{KEY_FORMAT_VERSION}"
-            f"/w{self.world_size}r{self.rank}"
+            f"{self._model_prefix}/w{self.world_size}r{self.rank}"
             f"/lg{self.layer_group_id}"
             f"/t{self.tokens_per_block}b{self.bytes_per_page}"
         )
@@ -266,7 +277,4 @@ class KeyNamespace:
         Returns:
             The group id to put the block's pages under.
         """
-        return (
-            f"{self.namespace}/{self.model_key}/k{KEY_FORMAT_VERSION}"
-            f"/w{self.world_size}/{block_hash.hex()}"
-        )
+        return f"{self._model_prefix}/w{self.world_size}/{block_hash.hex()}"
