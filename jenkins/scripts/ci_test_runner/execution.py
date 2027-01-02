@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import test_rerun
+import timeout_snapshot
 
 from . import SetupError
 from .commands import append_target_files, build_isolated_command, build_rerun_command
@@ -953,6 +954,10 @@ def check_and_rerun(
         rerun_file = os.path.join(rerun_dir, f"rerun_{times}.txt")
         if os.path.exists(rerun_file):
             print(f"Found {_count_lines(rerun_file)} {rerun_tag} tests to rerun {times} time(s)")
+    # The lists are written, so this run's unfinished tests can be snapshotted and cleared
+    # before a rerun starts: a passing rerun would delete them, and leftovers (such as a
+    # crashed test in rerun_0.txt) would otherwise show up as unfinished in the rerun.
+    end_step(output_dir, timeout_snapshot.step_phase(rerun_tag, rerun=False))
     if os.path.exists(os.path.join(rerun_dir, "rerun_0.txt")):
         outcome.not_rerun = True
         print(
@@ -975,7 +980,10 @@ def check_and_rerun(
         csv_file = os.path.join(rerun_dir, f"rerun_report_{times}.csv")
         rerun_cmd = build_rerun_command(base_cmd, rerun_list, xml_file, csv_file, times - 1)
         rerun_log = os.path.join(rerun_dir, f"rerun_output_{times}.log")
+        rerun_phase = timeout_snapshot.step_phase(rerun_tag, rerun=True)
+        timeout_snapshot.begin_step(output_dir, rerun_phase)
         rc, _, _ = run_pytest(rerun_cmd, working_dir, log_path=rerun_log)
+        end_step(output_dir, rerun_phase)
 
         if os.path.exists(xml_file):
             outcome.rerun_xmls.append(xml_file)
@@ -994,6 +1002,11 @@ def check_and_rerun(
         outcome.not_rerun = True
 
     return outcome
+
+
+def end_step(output_dir, phase):
+    """Snapshot a finished step's unfinished nodeids into ``timeout_snapshots/``, then clear them."""
+    timeout_snapshot.end_step(output_dir, phase)
 
 
 def run_regular_tests(
@@ -1023,10 +1036,13 @@ def run_regular_tests(
 
     result_xml = os.path.join(output_dir, "results.xml")
     first_run_log = os.path.join(output_dir, "rerun", "regular", "first_run_output.log")
+    regular_phase = timeout_snapshot.step_phase("regular", rerun=False)
+    timeout_snapshot.begin_step(output_dir, regular_phase)
     rc, elapsed, _ = run_pytest(pytest_cmd, working_dir, log_path=first_run_log)
     passed, failed = count_xml_results(result_xml)
     print_phase_summary("REGULAR TESTS", passed, failed, elapsed, phase_failed=rc != 0)
     if rc == 0:
+        end_step(output_dir, regular_phase)
         return RunOutcome(result_xml)
 
     print_banner(f"RERUN — checking failed regular tests for stage [{stage_name}]", char="-")
@@ -1091,11 +1107,14 @@ def run_isolated_tests(
             working_dir,
         )
         first_run_log = os.path.join(output_dir, "rerun", f"isolated_{i}", "first_run_output.log")
+        iso_phase = timeout_snapshot.step_phase("isolated", rerun=False)
+        timeout_snapshot.begin_step(output_dir, iso_phase)
         rc, elapsed, pytest_tail = run_pytest(
             isolated_cmd, working_dir, tail_lines=200, log_path=first_run_log
         )
 
         if rc == 0:
+            end_step(output_dir, iso_phase)
             outcome = RunOutcome(xml_path)
         else:
             if elapsed < _FAST_FAILURE_THRESHOLD_SECS:

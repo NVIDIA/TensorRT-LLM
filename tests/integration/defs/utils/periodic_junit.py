@@ -47,11 +47,12 @@ if TYPE_CHECKING:
 
 try:
     from _pytest.config import Config
-    from _pytest.junitxml import LogXML
+    from _pytest.junitxml import LogXML, mangle_test_address
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
     LogXML = None  # type: ignore
+    mangle_test_address = None  # type: ignore
 
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
@@ -888,6 +889,7 @@ class PeriodicJUnitXML:
         self.logxml: Optional[LogXML] = None
         self.config = None
         self.finished_nodeids: set[str] = set()
+        self._active_nodeids: set[str] = set()
         self.session_complete = False
 
         # Seconds spent on per-test report files, summarized at session end.
@@ -961,7 +963,9 @@ class PeriodicJUnitXML:
         if not self.save_unfinished_test:
             return
         # A new attempt of the same nodeid must remain tracked until it finishes.
+        is_retry = nodeid in self._active_nodeids or nodeid in self.finished_nodeids
         self._completed_unfinished_tests.discard(nodeid)
+        self._active_nodeids.add(nodeid)
         unfinished_test_path = self.unfinished_test_path or os.path.join(
             os.path.dirname(self.xmlpath), "unfinished_test.txt")
         start = time.perf_counter()
@@ -989,6 +993,45 @@ class PeriodicJUnitXML:
             self._file_io_seconds["unfinished_start"] += (time.perf_counter() -
                                                           start)
 
+        if is_retry:
+            # Publish the active attempt before setup can terminate the process.
+            try:
+                self._generate_report()
+            except Exception as e:
+                self._log_warning(f"Error generating retry report: {e}")
+                self._mark_published_retry_unfinished(nodeid)
+
+    def _mark_published_retry_unfinished(self, nodeid: str) -> None:
+        """Invalidate the retry's previous result when full report generation fails."""
+        if mangle_test_address is None:
+            return
+        temp_path = self.xmlpath + ".retry.tmp"
+        try:
+            tree = ET.parse(self.xmlpath)
+            names = mangle_test_address(nodeid)
+            if not names:
+                return
+            key = (".".join(names[:-1]), names[-1])
+            changed = False
+            for testcase in tree.iter("testcase"):
+                if (testcase.get("classname", ""), testcase.get("name",
+                                                                "")) == key:
+                    testcase.set("unfinished_test", "1")
+                    changed = True
+            if not changed:
+                return
+            tree.write(temp_path, encoding="utf-8", xml_declaration=True)
+            os.replace(temp_path, self.xmlpath)
+        except FileNotFoundError:
+            pass
+        except (OSError, ET.ParseError, ValueError) as e:
+            self._log_warning(f"Error marking retry result unfinished: {e}")
+        finally:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
     def pytest_runtest_logreport(self, report: "TestReport") -> None:
         """Handle test reports and trigger periodic saving."""
         # The teardown report lands after every fixture finalizer, so the item is
@@ -1002,6 +1045,7 @@ class PeriodicJUnitXML:
 
         # Only increment counter and check for save on teardown phase
         if report.when == "teardown":
+            self._active_nodeids.discard(report.nodeid)
             self.finished_nodeids.add(report.nodeid)
             self.completed_tests += 1
             current_time = time.time()
@@ -1148,8 +1192,19 @@ class PeriodicJUnitXML:
                                       "property",
                                       name=name,
                                       value=value)
+                active_keys = set()
+                for nodeid in self._active_nodeids:
+                    names = mangle_test_address(nodeid)
+                    active_keys.add((".".join(names[:-1]), names[-1]))
                 for node_reporter in self.logxml.node_reporters_ordered:
-                    suite_node.append(node_reporter.to_xml())
+                    testcase = node_reporter.to_xml()
+                    classname = testcase.get("classname", "")
+                    name = testcase.get("name", "")
+                    if (classname, name) in active_keys:
+                        testcase.set("unfinished_test", "1")
+                    else:
+                        testcase.attrib.pop("unfinished_test", None)
+                    suite_node.append(testcase)
 
                 testsuites = ET.Element("testsuites")
                 testsuites.append(suite_node)

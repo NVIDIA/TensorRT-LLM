@@ -71,7 +71,6 @@ _DROPPED_VARIABLES = {
     "FINAL_SNAPSHOT",
     "TIMEOUT_XML_SCRIPT",
     "TIMEOUT_EVIDENCE_FILE",
-    "TIMEOUT_INPUT_FINAL",
     "ART_USER",
     "ART_PASS",
     "BASH_ENV",
@@ -388,6 +387,44 @@ def test_final_snapshot_writes_timeout_results_for_the_unfinished_tests(runner: 
     assert f'<testsuite name="{STAGE}" errors="2"'.encode() in timeout_xml
     assert b'name="test_auto_dtype"' in timeout_xml
     assert b'name="test_unittests_v2[unittest/llmapi/test_llm.py]"' in timeout_xml
+    assert _read_tarball(runner.tarball)[f"{STAGE}/results-timeout.xml"] == timeout_xml
+
+
+def test_final_snapshot_reconciles_step_timeout_snapshots_with_evidence(
+    runner: Runner, tmp_path: Path
+) -> None:
+    _write_xml(runner.stage_dir / "results.xml")
+    recovered = f"{STAGE}/examples/test_a.py::test_recovered"
+    unresolved = f"{STAGE}/examples/test_b.py::test_iso"
+    snap_dir = runner.stage_dir / "timeout_snapshots"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "regular-run.txt").write_text(recovered + "\n")
+    (snap_dir / "isolated-run.txt").write_text(unresolved + "\n")
+    rerun_xml = runner.stage_dir / "rerun" / "regular" / "rerun_results_1.xml"
+    rerun_xml.parent.mkdir(parents=True)
+    rerun_xml.write_text(
+        f'<testsuites><testsuite name="{STAGE}">'
+        f'<testcase classname="{STAGE}.examples.test_a" name="test_recovered"/>'
+        "</testsuite></testsuites>\n"
+    )
+    evidence = tmp_path / "timeout-evidence.txt"
+    evidence.write_text(
+        f'TRTLLM_PYTEST_TIMEOUT {{"nodeid":"{unresolved}","attempt":1,"timeout":180.0}}\n'
+    )
+
+    result = runner.snapshot(
+        FINAL_SNAPSHOT="1",
+        TIMEOUT_XML_SCRIPT=str(TIMEOUT_XML_SCRIPT),
+        TIMEOUT_EVIDENCE_FILE=str(evidence),
+        LABEL="final snapshot",
+    )
+
+    assert result.returncode == 0, result.output
+    timeout_xml = (runner.stage_dir / "results-timeout.xml").read_bytes()
+    assert b'name="test_iso"' in timeout_xml
+    assert b'timeout="1"' in timeout_xml
+    assert b'time="180.00"' in timeout_xml
+    assert b"test_recovered" not in timeout_xml
     assert _read_tarball(runner.tarball)[f"{STAGE}/results-timeout.xml"] == timeout_xml
 
 

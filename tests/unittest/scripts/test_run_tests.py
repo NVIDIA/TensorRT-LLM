@@ -1696,6 +1696,69 @@ class RunExitCodeTest(unittest.TestCase):
         )
         self.assertEqual(self._run(RunOutcome("results.xml"), output_dir=output_dir), 0)
 
+    def test_finalize_timeouts_runs_before_merge_results_deletes_isolated_xml(self) -> None:
+        output_dir = _tmp_dir(self)
+        stage_name = "DGX_H100-PyTorch-1"
+        iso_xml = output_dir / "results_isolated_0.xml"
+        iso_xml.write_text(
+            f'<testsuites><testsuite name="{stage_name}">'
+            f'<testcase classname="{stage_name}.examples.test_iso" name="test_ok"/>'
+            "</testsuite></testsuites>"
+        )
+        snap_dir = output_dir / "timeout_snapshots"
+        snap_dir.mkdir()
+        (snap_dir / "isolated-run.txt").write_text(f"{stage_name}/examples/test_iso.py::test_ok\n")
+        evidence_file = output_dir / "evidence.txt"
+        evidence_file.write_text("")
+
+        call_order = []
+        real_finalize = run_tests.finalize_timeouts
+
+        def wrapped_finalize(stage_dir, stage, evidence=None, *, prune_results=True):
+            self.assertFalse(prune_results)
+            call_order.append(("finalize", iso_xml.exists(), evidence))
+            return real_finalize(stage_dir, stage, evidence, prune_results=prune_results)
+
+        def fake_merge(out_dir, stage, outcomes):
+            call_order.append(("merge", iso_xml.exists(), None))
+            iso_xml.unlink()
+
+        argv = [
+            "--test-db-list",
+            str(output_dir / "l0.txt"),
+            "--pytest-base-cmd",
+            "pytest",
+            "--stage-name",
+            stage_name,
+            "--output-dir",
+            str(output_dir),
+        ]
+        rendered = ("regular.txt", "isolate.txt", 1, 1, False)
+        with (
+            mock.patch.dict(os.environ, {"TIMEOUT_EVIDENCE_FILE": str(evidence_file)}),
+            mock.patch.object(run_tests, "render_test_list", return_value=rendered),
+            mock.patch.object(
+                run_tests, "run_regular_tests", return_value=RunOutcome("results.xml")
+            ),
+            mock.patch.object(
+                run_tests, "run_isolated_tests", return_value=[RunOutcome(str(iso_xml))]
+            ),
+            mock.patch.object(run_tests, "finalize_timeouts", side_effect=wrapped_finalize),
+            mock.patch.object(run_tests, "merge_results", side_effect=fake_merge),
+        ):
+            rc = run_tests.main(argv)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            call_order,
+            [
+                ("finalize", True, str(evidence_file)),
+                ("merge", True, None),
+            ],
+        )
+        self.assertFalse(iso_xml.exists())
+        self.assertFalse((output_dir / "results-timeout.xml").exists())
+
     def test_stage_rerun_policy_reaches_the_runs(self) -> None:
         output_dir = _tmp_dir(self)
         argv = [

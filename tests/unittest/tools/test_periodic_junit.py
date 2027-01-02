@@ -497,8 +497,12 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     nodeid = "test_example.py::test_retry"
     reporter.pytest_runtest_logstart(nodeid, None)
     _complete_test(reporter, nodeid)
+    reporter._generate_report()
     reporter.pytest_runtest_logstart(nodeid, None)
 
+    # A retry must invalidate the published result before setup can crash.
+    cases = list(ET.parse(reporter.xmlpath).getroot().iter("testcase"))
+    assert cases and all(case.get("unfinished_test") == "1" for case in cases)
     reporter._generate_report()
 
     unfinished = tmp_path / "unfinished_test.txt"
@@ -506,6 +510,78 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     _complete_test(reporter, nodeid)
     reporter._generate_report()
     assert unfinished.read_text() == ""
+    cases = list(ET.parse(reporter.xmlpath).getroot().iter("testcase"))
+    assert [(case.get("classname"), case.get("name")) for case in cases] == [
+        ("test_example", "test_retry"),
+        ("test_example", "test_retry"),
+    ]
+    assert all(case.get("unfinished_test") is None for case in cases)
+
+
+@pytest.mark.parametrize("error", [None, OSError("XML write failed"), RuntimeError("XML failed")])
+def test_retry_report_failure_keeps_tracking_and_separate_timing(
+    unfinished_reporter: PeriodicJUnitXML,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception | None,
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_retry"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+    reporter._generate_report()
+    previous = reporter._file_io_seconds["unfinished_start"]
+    warnings = []
+    reporter.logger["warning"] = warnings.append
+    clock = [0.0]
+    generate = reporter._generate_report
+
+    def report():
+        clock[0] += 7.0
+        if error is not None:
+            raise error
+        generate()
+
+    monkeypatch.setattr(periodic_junit.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(reporter, "_generate_report", report)
+    reporter.pytest_runtest_logstart(nodeid, None)
+
+    assert reporter._file_io_seconds["unfinished_start"] == previous
+    assert nodeid in (tmp_path / "unfinished_test.txt").read_text().splitlines()
+    assert nodeid in reporter._active_nodeids
+    cases = list(ET.parse(reporter.xmlpath).iter("testcase"))
+    assert cases and all(tc.get("unfinished_test") == "1" for tc in cases)
+    assert not list(tmp_path.glob("*.tmp"))
+    if error is None:
+        assert warnings == []
+    else:
+        assert warnings == [f"Error generating retry report: {error}"]
+
+
+@pytest.mark.parametrize("mangler", [None, lambda nodeid: []], ids=["unavailable", "empty"])
+def test_retry_report_fallback_handles_unavailable_test_address(
+    unfinished_reporter: PeriodicJUnitXML,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mangler: Callable[[str], list[str]] | None,
+) -> None:
+    reporter = unfinished_reporter
+    nodeid = "test_example.py::test_retry"
+    reporter.pytest_runtest_logstart(nodeid, None)
+    _complete_test(reporter, nodeid)
+    reporter._generate_report()
+    previous = Path(reporter.xmlpath).read_bytes()
+    warnings = []
+    reporter.logger["warning"] = warnings.append
+    monkeypatch.setattr(periodic_junit, "mangle_test_address", mangler)
+
+    reporter.pytest_runtest_logstart(nodeid, None)
+
+    assert Path(reporter.xmlpath).read_bytes() == previous
+    assert nodeid in (tmp_path / "unfinished_test.txt").read_text().splitlines()
+    assert nodeid in reporter._active_nodeids
+    assert not list(tmp_path.glob("*.tmp"))
+    assert any("Error generating retry report:" in message for message in warnings)
 
 
 def _make_dummy_config(

@@ -27,8 +27,9 @@
 #   POST_TAG            the attempt's suffix; renames results*.xml inside the tar, not on disk
 #   FINAL_SNAPSHOT      non-empty for the snapshot taken when the tests end
 #   TIMEOUT_XML_SCRIPT  path to generate_timeout_xml.py; regenerates results-timeout.xml
-#                       from unfinished_test.txt when the input belongs to a finished run
-#   TIMEOUT_INPUT_FINAL 1 during reruns: the stage-level unfinished_test.txt is already final
+#                       when FINAL_SNAPSHOT is set: through timeout_snapshot.py next to it
+#                       when available (falling back to generate_timeout_xml.py on older
+#                       checkouts)
 #   TIMEOUT_EVIDENCE_FILE  pytest timeout and attempt records for the report, outside the stage
 #   PROGRESS_HASH_FILE  path that holds the content hash every upload target last received
 #                       (default: ${WORKSPACE}/${PROGRESS_TAR}.last_hash).
@@ -51,16 +52,25 @@ for _var in WORKSPACE STAGE_NAME PROGRESS_TAR LABEL; do
     fi
 done
 
-# The stage-level unfinished list is final once the run ends, including throughout its reruns.
-# Ordinary running checkpoints must not report their still-running tests as failures.
+# Only the final snapshot reports unfinished tests as failures.
+# On FINAL_SNAPSHOT, timeout_snapshot.py snapshots remaining unfinished tests and reconciles
+# per-step timeout_snapshots/*.txt against real JUnit results into results-timeout.xml.
 timeout_xml="${WORKSPACE}/${STAGE_NAME}/results-timeout.xml"
+snapshot_script="$(dirname "${TIMEOUT_XML_SCRIPT:-.}")/timeout_snapshot.py"
 include_timeout_xml=0
-if { [ -n "$FINAL_SNAPSHOT" ] || [ "$TIMEOUT_INPUT_FINAL" = 1 ]; } && [ -n "$TIMEOUT_XML_SCRIPT" ]; then
-    ( cd "$WORKSPACE" && python3 "$TIMEOUT_XML_SCRIPT" \
-        --stage-name "$STAGE_NAME" \
-        --test-file-path "unfinished_test.txt" \
-        --timeout-evidence-file "$TIMEOUT_EVIDENCE_FILE" \
-        --output-file "$timeout_xml" ) && include_timeout_xml=1
+if [ -n "$FINAL_SNAPSHOT" ] && [ -n "$TIMEOUT_XML_SCRIPT" ]; then
+    if [ -f "$snapshot_script" ]; then
+        python3 "$snapshot_script" finalize \
+            --stage-dir "${WORKSPACE}/${STAGE_NAME}" \
+            --stage-name "$STAGE_NAME" \
+            --timeout-evidence-file "$TIMEOUT_EVIDENCE_FILE" && include_timeout_xml=1
+    else
+        ( cd "$WORKSPACE" && python3 "$TIMEOUT_XML_SCRIPT" \
+            --stage-name "$STAGE_NAME" \
+            --test-file-path "unfinished_test.txt" \
+            --timeout-evidence-file "$TIMEOUT_EVIDENCE_FILE" \
+            --output-file "$timeout_xml" ) && include_timeout_xml=1
+    fi
 fi
 
 # Running checkpoints must not publish a previous invocation's synthetic failures.

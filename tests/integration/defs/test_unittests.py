@@ -107,6 +107,85 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
     os.remove(extra_file)
 
 
+def _unfinished_testcase_keys(
+        unfinished_test_path: str,
+        test_prefix: Optional[str]) -> set[tuple[str, str]]:
+    """Convert unfinished nodeids to JUnit ``(classname, name)`` keys."""
+    try:
+        with open(unfinished_test_path, encoding="utf-8") as f:
+            nodeids = [line.strip() for line in f if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        return set()
+    keys = set()
+    prefix = test_prefix or ""
+    prefix_dot = prefix.replace("/", ".")
+    for nodeid in nodeids:
+        if prefix and nodeid.startswith(prefix + "/"):
+            nodeid = nodeid[len(prefix) + 1:]
+        node_path, bracket, parameters = nodeid.partition("[")
+        parts = node_path.split("::")
+        if len(parts) < 2:
+            continue
+        name = parts[-1] + bracket + parameters
+        module = parts[0].replace(".py", "").replace("/", ".")
+        cls_parts = [module, *parts[1:-1]]
+        if prefix_dot:
+            cls_parts.insert(0, prefix_dot)
+        keys.add((".".join(cls_parts), name))
+    return keys
+
+
+def _drop_unfinished_testcases(xml_path: str, unfinished_test_path: str,
+                               test_prefix: Optional[str]) -> None:
+    """Remove stale results for tests still in flight after a killed retry.
+
+    Prevents an earlier parallel failure from resolving the killed retry's
+    timeout record in ``results-timeout.xml``.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    keys = _unfinished_testcase_keys(unfinished_test_path, test_prefix)
+    if not keys:
+        return
+    try:
+        tree = ElementTree.parse(xml_path)
+    except (OSError, ElementTree.ParseError):
+        return
+    suite = tree.getroot().find("testsuite")
+    if suite is None:
+        return
+
+    kept = []
+    removed = False
+    for elem in list(suite):
+        if elem.tag == "testcase" and (elem.attrib.get(
+                "classname", ""), elem.attrib.get("name", "")) in keys:
+            removed = True
+            continue
+        kept.append(elem)
+    if not removed:
+        return
+
+    suite[:] = kept
+    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for elem in kept:
+        if elem.tag != "testcase" or "name" not in elem.attrib:
+            continue
+        counts["tests"] += 1
+        if elem.find("failure") is not None:
+            counts["failures"] += 1
+        elif elem.find("error") is not None:
+            counts["errors"] += 1
+        elif elem.find("skipped") is not None:
+            counts["skipped"] += 1
+    for attr, value in counts.items():
+        suite.attrib[attr] = str(value)
+
+    temp_file = f"{xml_path}.tmp"
+    tree.write(temp_file, encoding="UTF-8", xml_declaration=True)
+    os.replace(temp_file, xml_path)
+
+
 def _junit_all_tests_skipped(
     xml_path: str,
     expected: Optional[tuple[str, str]] = None,
@@ -390,11 +469,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     # for MoE by prefixing with "moe-" (CI only collects files starting
     # with "results" for JUnit reporting). Their unfinished tests go to a
     # separate file too, so the stage does not report them as terminated
-    # unexpectedly from the shared unfinished_test.txt. Otherwise, MoE sub-test
-    # history can contain only terminated unexpectedly errors without corresponding
-    # passing results, skewing the test quality metrics.
+    # unexpectedly. Otherwise, MoE sub-test history can contain only
+    # terminated unexpectedly errors without corresponding passing results,
+    # skewing the test quality metrics.
     case_path = case.rstrip("/")
-    unfinished_test_path = None
     if case_path == "unittest/_torch/moe" or case_path.startswith(
             "unittest/_torch/moe/"):
         output_xml = os.path.join(output_dir,
@@ -404,6 +482,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
+        # Keep the inner pytest's unfinished tests separate from the outer
+        # unfinished_test.txt so timeout_snapshot.py can snapshot and clear each.
+        unfinished_test_path = os.path.join(
+            output_dir, f'unfinished-sub-unittests-{case_fn}.txt')
     report_id = str(uuid.uuid4())
     request.node.user_properties.extend([
         ("unittest_report", os.path.basename(output_xml)),
@@ -422,10 +504,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         "--periodic-junit",
         "--periodic-batch-size=1",
         "--periodic-save-unfinished-test",
+        f"--periodic-unfinished-test-path={unfinished_test_path}",
         "--periodic-hang-traceback",
     ]
-    if unfinished_test_path:
-        command += [f"--periodic-unfinished-test-path={unfinished_test_path}"]
 
     if test_prefix:
         command += [f"--test-prefix={test_prefix}"]
@@ -624,10 +705,15 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
             passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
+                # Remove old results before the retry adds its completed results.
+                _drop_unfinished_testcases(parallel_output_xml,
+                                           unfinished_test_path, test_prefix)
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
                              True)
             else:
                 os.rename(parallel_output_xml, output_xml)
+                _drop_unfinished_testcases(output_xml, unfinished_test_path,
+                                           test_prefix)
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (retry phase)",
                     output_xml, output_dir, case, unfinished_test_path)

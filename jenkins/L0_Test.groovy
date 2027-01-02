@@ -3593,9 +3593,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // Written only when the final copy of the result XMLs succeeds.
                 def finalXmlMarker = "${stageName}/.final-xml-copied"
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
+                // Unfinished sub-tests of the non-MoE unittest cases, for the final timeout snapshot.
+                def scpSubUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished-sub-unittests-*.txt", "${stageName}/")
+                // Active step phase from run_tests.py, so the final timeout snapshot attributes a killed step accurately.
+                def scpCurrentPhaseCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/current_phase.txt", "${stageName}/") : ":"
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
                 def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
+                // Per-step timeout snapshots and rerun XMLs from run_tests.py.
+                def scpTimeoutSnapshotsCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/timeout_snapshots", "${stageName}/") : ":"
+                def scpRerunDirCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun", "${stageName}/") : ":"
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
                 def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' -o -name 'model_express*' \\) -print 2>/dev/null || true\"")
@@ -3661,24 +3668,74 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 watcher_ended=1
                             fi
                             mkdir -p '${WORKSPACE}/${stageName}'
-                            # Discard isolation XMLs already merged by run_tests.py; fetch any unmerged ones below.
-                            rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
+                            # Discard isolation XMLs already merged by run_tests.py and stale timeout snapshot inputs from earlier attempts.
+                            rm -rf '${WORKSPACE}/${stageName}/timeout_snapshots' \
+                                '${WORKSPACE}/${stageName}/rerun'
+                            rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml \
+                                '${WORKSPACE}/${stageName}'/results-timeout.xml \
+                                '${WORKSPACE}/${stageName}'/unfinished_test.txt \
+                                '${WORKSPACE}/${stageName}'/unfinished-sub-unittests-*.txt \
+                                '${WORKSPACE}/${stageName}'/current_phase.txt
+                            _scp_retry_if_present() {
+                                local _label="\$1" _rm_before_retry="\$2" _err="" _rc=0
+                                shift 2
+                                for _attempt in 1 2 3; do
+                                    [ "\$_attempt" -gt 1 ] && [ -n "\$_rm_before_retry" ] && rm -rf "\$_rm_before_retry"
+                                    _err=\$("\$@" 2>&1)
+                                    _rc=\$?
+                                    [ "\$_rc" -eq 0 ] && return 0
+                                    if printf '%s' "\$_err" | grep -qiE 'No such file or directory|not found'; then
+                                        echo "[PROGRESS-UPLOAD] ${stageName}: no \$_label to fetch"
+                                        return 0
+                                    fi
+                                    echo "[PROGRESS-UPLOAD] ${stageName}: scp \$_label failed (attempt \$_attempt/3): \$_err"
+                                    [ "\$_attempt" -lt 3 ] && sleep 10
+                                done
+                                return 1
+                            }
                             ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
                             ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
+                            # Fetch timeout state before results XMLs (and in reverse order of end_step:
+                            # snapshot -> clear -> remove phase) so a still-running job cannot pair stale
+                            # results with a newer step's timeout snapshot or hide a record during clear.
+                            _timeout_state_ok=0
+                            for _state_attempt in 1 2 3; do
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                _scp_retry_if_present "current phase marker" "" ${scpCurrentPhaseCmd}
+                                _phase_before=\$(cat '${WORKSPACE}/${stageName}/current_phase.txt' 2>/dev/null || true)
+                                rm -f '${WORKSPACE}/${stageName}/unfinished_test.txt' \
+                                    '${WORKSPACE}/${stageName}'/unfinished-sub-unittests-*.txt
+                                _unfinished_ok=0
+                                for _attempt in 1 2 3; do
+                                    ${scpUnfinishedCmd} && { _unfinished_ok=1; break; }
+                                    echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished failed (attempt \$_attempt/3)"
+                                    [ \$_attempt -lt 3 ] && sleep 10
+                                done
+                                [ "\$_unfinished_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished not available, skipping"
+                                _scp_retry_if_present "sub-test unfinished lists" "" ${scpSubUnfinishedCmd}
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                _scp_retry_if_present "current phase marker" "" ${scpCurrentPhaseCmd}
+                                _phase_after=\$(cat '${WORKSPACE}/${stageName}/current_phase.txt' 2>/dev/null || true)
+                                if [ "\$_phase_before" = "\$_phase_after" ]; then
+                                    _timeout_state_ok=1
+                                    break
+                                fi
+                                echo "[PROGRESS-UPLOAD] ${stageName}: phase changed while copying timeout state, retry \$_state_attempt/3"
+                            done
+                            if [ "\$_timeout_state_ok" -eq 0 ]; then
+                                # An unknown phase keeps unfinished tests unresolved during finalization.
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                echo "[PROGRESS-UPLOAD] ${stageName}: timeout state changed during all copy attempts; using final phase"
+                            fi
+                            _scp_retry_if_present "timeout snapshots" '${WORKSPACE}/${stageName}/timeout_snapshots' ${scpTimeoutSnapshotsCmd}
                             rm -f '${finalXmlMarker}'
                             for _attempt in 1 2 3; do
                                 ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
                                 [ \$_attempt -lt 3 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp xml failed, retry \$_attempt/3" && sleep 10
                             done || true
-                            _unfinished_ok=0
-                            for _attempt in 1 2 3; do
-                                ${scpUnfinishedCmd} && { _unfinished_ok=1; break; }
-                                echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished failed (attempt \$_attempt/3)"
-                                [ \$_attempt -lt 3 ] && sleep 10
-                            done
-                            [ "\$_unfinished_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished not available, skipping"
+                            _scp_retry_if_present "rerun results" '${WORKSPACE}/${stageName}/rerun' ${scpRerunDirCmd}
                             SCP_PERF_TMPL='${scpPerfTemplate}'
                             while IFS= read -r perf_folder; do
                                 [ -z "\$perf_folder" ] && continue
@@ -5417,7 +5474,21 @@ def runLLMAgentFlowTest(pipeline, stageName)
     """
 }
 
+// Writes ${stageName}/results-timeout.xml and returns whether it exists. When timeout_snapshot.py
+// is available, it snapshots any remaining unfinished tests (under current_phase.txt when a step
+// was killed mid-run, or 'final' otherwise) and keeps only the tests that never got a real result.
+// Falls back to generate_timeout_xml.py when running against an older checkout without it.
 def generateTimeoutTestResultXml(pipeline, stageName) {
+    def snapshotScript = sh(
+        script: "find -L . -name timeout_snapshot.py | head -n 1 | xargs --no-run-if-empty realpath",
+        returnStdout: true
+    ).trim()
+    if (snapshotScript) {
+        def curPath = sh(script: "realpath .", returnStdout: true).trim()
+        def stageDir = "${curPath}/${stageName}"
+        sh """python3 '${snapshotScript}' finalize --stage-dir '${stageDir}' --stage-name '${stageName}' --timeout-evidence-file '${timeoutEvidenceFile(stageName)}'"""
+        return fileExists("${stageName}/results-timeout.xml")
+    }
     def scriptPath = sh(
         script: "find -L . -name generate_timeout_xml.py | head -n 1 | xargs --no-run-if-empty realpath",
         returnStdout: true
