@@ -78,9 +78,8 @@ class DepLamportReducescatterRaggedRmsnorm(OpWrapper):
         *,
         wire_bf16: bool = False,
     ) -> None:
-        del wire_bf16
         assert mixed.is_cuda and mixed.ndim == 2 and mixed.dtype == torch.float32
-        assert lam.rs is not None and lam.fits_rs_sizes(sizes)
+        assert lam.rs is not None and lam.fits_rs_sizes(sizes, wire_bf16=wire_bf16)
         assert mixed.shape == (sum(sizes), lam.latent) and lam.latent % 64 == 0
         assert norm_weight.dtype == torch.bfloat16 and norm_weight.shape == (lam.latent,)
         assert eps > 0

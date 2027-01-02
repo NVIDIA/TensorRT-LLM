@@ -18,6 +18,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
+from cutlass.experimental import primitives as prims
 from cutlass.utils.smem_allocator import SmemAllocator
 
 """
@@ -83,7 +84,7 @@ def block_prefix_sum_kernel(
     # Step 2: Store warp prefix sums
     if lane_id == 31:  # Last thread in warp stores warp sum
         warp_sums[warp_id] = val
-    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+    prims.barrier_cta_sync(barrier_id, thread_count=num_threads)
 
     # Step 3: Prefix sum across warps
     if warp_id == 0:
@@ -92,7 +93,7 @@ def block_prefix_sum_kernel(
             # call warp-level prefix sum
             warp_val = warp_scan(warp_val, tidx, lane_id, num_threads_per_warp=num_warps)
             warp_sums[lane_id] = warp_val
-    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=num_threads)
+    prims.barrier_cta_sync(barrier_id, thread_count=num_threads)
 
     # Step 4: Add warp-level prefix
     if warp_id > 0:

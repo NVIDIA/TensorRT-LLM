@@ -154,7 +154,7 @@ def _counters():
     )
 
 
-def _route_client(env, server_kind, result):
+def _route_client(env, server_kind, result, *, protected_context=False):
     """A client over the real app of one server, its chat pipeline stubbed to answer ``result``.
 
     Returns the client and the stub; the stub's first positional argument is
@@ -167,7 +167,9 @@ def _route_client(env, server_kind, result):
         return env.client(server.app), core
     server = env.build_disagg_server(DisaggConfig())
     server._perf_metrics_collector = _counters()
-    server._service = SimpleNamespace(openai_chat_completion=core)
+    server._service = SimpleNamespace(
+        openai_chat_completion=core, context_cancellation_enabled=protected_context
+    )
     # The disaggregated lifespan connects to workers; these tests never run it.
     return env.client(server.app, lifespan=False), core
 
@@ -421,8 +423,14 @@ def test_nonstream_message_takes_the_id_the_real_chat_route_notes(tmp_path):
 
 
 @pytest.mark.parametrize("disagg_request_ids", [[17], [16, 17]], ids=["once", "ctx_retried"])
-@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
-def test_disagg_message_is_named_after_the_disagg_request(stream, disagg_request_ids, tmp_path):
+@pytest.mark.parametrize(
+    ("stream", "protected_context"),
+    [(False, False), (True, False), (True, True)],
+    ids=["nonstream", "stream", "protected_stream"],
+)
+def test_disagg_message_is_named_after_the_disagg_request(
+    stream, protected_context, disagg_request_ids, tmp_path
+):
     """Not after the generation worker's id for it: each worker numbers its own.
 
     The worker names its chat stream ``chatcmpl-<its id for the request>``, and a
@@ -439,7 +447,7 @@ def test_disagg_message_is_named_after_the_disagg_request(stream, disagg_request
         return _chat_response()
 
     with isolated_serve_env(tmp_path) as env:
-        client, core = _route_client(env, "disagg", None)
+        client, core = _route_client(env, "disagg", None, protected_context=protected_context)
         core.side_effect = answer
         response = client.post("/v1/messages", json=_request(stream=stream))
 

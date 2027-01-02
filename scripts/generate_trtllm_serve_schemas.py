@@ -298,6 +298,82 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
+            "if": _is_set_to(
+                "sparse_attention_config",
+                {
+                    "type": "object",
+                    **_is_set_to(
+                        "kv_cache_offload_config",
+                        _is_set_to("gpu_cache_factor", {"type": "number", "exclusiveMaximum": 1}),
+                    ),
+                },
+            ),
+            # A worker can inherit speculative_config from the disaggregated launch.
+            "then": {
+                "properties": {
+                    "speculative_config": {
+                        "type": "object",
+                        "properties": {"decoding_type": {"enum": ["MTP", "AUTO"]}},
+                        "if": _is_set_to("decoding_type", {"const": "MTP"}),
+                        "then": {"properties": {"max_draft_len": {"minimum": 1}}},
+                    }
+                }
+            },
+        },
+        {
+            "if": {
+                "allOf": [
+                    _is_set_to(
+                        "sparse_attention_config",
+                        {
+                            "type": "object",
+                            **_is_set_to("enable_kv_cache_offload", {"const": True}),
+                        },
+                    ),
+                    _is_set_to(
+                        "speculative_config",
+                        {
+                            "type": "object",
+                            **_is_set_to("decoding_type", {"not": {"const": "AUTO"}}),
+                        },
+                    ),
+                ]
+            },
+            "then": {
+                "properties": {
+                    "speculative_config": {
+                        "properties": {
+                            "decoding_type": {"const": "MTP"},
+                            "use_mtp_vanilla": {"const": False},
+                            "use_dynamic_tree": {"const": False},
+                            "draft_len_schedule": {"type": "null"},
+                        },
+                        # The deprecated launch key supplies the draft length only when
+                        # max_draft_len is absent. The checkpoint supplies the head count.
+                        "if": {"required": ["max_draft_len"]},
+                        "then": {"properties": {"max_draft_len": {"minimum": 1}}},
+                        "else": {"properties": {"num_nextn_predict_layers": {"minimum": 1}}},
+                        "not": {
+                            "type": "object",
+                            "allOf": [
+                                _is_set_to(
+                                    "acceptance_rate_window_size", {"type": "integer", "minimum": 1}
+                                ),
+                                _is_set_to(
+                                    "acceptance_rate_threshold",
+                                    {"type": "number", "exclusiveMinimum": 0},
+                                ),
+                            ],
+                        },
+                    }
+                },
+                "if": _is_set_to(
+                    "sparse_attention_config", _is_set_to("algorithm", {"const": "minimax_m3"})
+                ),
+                "then": {"properties": {"speculative_config": {"type": "null"}}},
+            },
+        },
+        {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
                 "properties": {
@@ -422,6 +498,7 @@ def _cross_field_rules(definitions: dict) -> None:
             "startup_size_per_node": 0,
             "late_size_per_node": 0,
             "local_buffer_size": 1,
+            "hbm_lend_size_per_gpu": 0,
         },
         "StoreHostDonorLateAutoConfig": {
             "host_budget_per_gpu": 1,
@@ -438,6 +515,41 @@ def _cross_field_rules(definitions: dict) -> None:
             for branch in definitions[model]["properties"][name]["anyOf"]:
                 if branch.get("type") == "integer":
                     branch["minimum"] = minimum
+    # String sizes of the lent amounts, as parse_size(strict_units=True)
+    # reads them: a magnitude and a binary unit, or "auto" for the late size.
+    units = "|".join(_any_case(unit) for unit in ("b", "kib", "mib", "gib", "tib"))
+    size = rf"\s*[0-9]+(?:\.[0-9]+)?\s*(?:{units})?\s*"
+    lent = ("startup_size_per_node", "late_size_per_node", "hbm_lend_size_per_gpu")
+    for name in lent:
+        alternatives = f"auto|{size}" if name == "late_size_per_node" else size
+        for branch in donor["properties"][name]["anyOf"]:
+            if branch.get("type") == "string":
+                # Not "$", which also matches before a final newline.
+                branch["pattern"] = rf"^(?:{alternatives})(?![\s\S])"
+    # StoreHostDonorConfig._check_lends_something(): without an AUTO late size,
+    # one lent amount is nonzero. A string is nonzero, as far as a pattern can
+    # tell, when its integer part is, or its fraction is under a KiB or larger.
+    large = "|".join(_any_case(unit) for unit in ("kib", "mib", "gib", "tib"))
+    nonzero = {
+        "anyOf": [
+            {"type": "integer", "minimum": 1},
+            {
+                "type": "string",
+                "pattern": (
+                    rf"^\s*(?:0*[1-9][0-9]*(?:\.[0-9]+)?\s*(?:{units})?"
+                    rf"|[0-9]+\.0*[1-9][0-9]*\s*(?:{large}))\s*$"
+                ),
+            },
+        ]
+    }
+    donor["allOf"].append(
+        {
+            "anyOf": [
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                *(_is_set_to(name, nonzero) for name in lent),
+            ]
+        }
+    )
     # StoreHostDonorLateAutoConfig._check_head_hosts().
     late_auto = definitions["StoreHostDonorLateAutoConfig"]
     for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
@@ -718,6 +830,7 @@ def _serve_schema() -> dict:
             "then": {
                 "properties": {
                     "implementation": {"const": "msa"},
+                    "kv_cache_offload_config": {"properties": {"gpu_cache_factor": {"minimum": 1}}},
                     "sparse_disable_index_value": {"const": True},
                     "sparse_block_size": {"const": 128},
                     "sparse_topk_blocks": {"const": 16},
@@ -727,6 +840,8 @@ def _serve_schema() -> dict:
         }
     ]
     # Offload sizing requires enablement on every backend that exposes the pair.
+    inactive_sizing = {name: {"const": field["default"]} for name, field in sizing.items()}
+    inactive_sizing["gpu_cache_factor"] = {"enum": [None, 2.0]}
     for config in schema["$defs"].values():
         config_properties = config.get("properties", {})
         if {"enable_kv_cache_offload", "kv_cache_offload_config"} <= config_properties.keys():
@@ -739,10 +854,7 @@ def _serve_schema() -> dict:
                     "else": {
                         "properties": {
                             "kv_cache_offload_config": {
-                                "properties": {
-                                    name: {"const": field["default"]}
-                                    for name, field in sizing.items()
-                                },
+                                "properties": inactive_sizing,
                             },
                         },
                     },

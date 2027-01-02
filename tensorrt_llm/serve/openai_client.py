@@ -46,8 +46,11 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.conversation_id import get_request_conversation_id
 from tensorrt_llm.serve.disagg_auth import (
+    build_context_cancellation_headers,
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
+    context_cancellation_reservation_payload,
+    context_cancellation_submission_payload,
     request_requires_internal_disagg_auth,
     sanitize_opaque_state_text,
 )
@@ -80,7 +83,7 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router
+from tensorrt_llm.serve.router import ReservationNotFoundError, Router, UnreservedGenerationServer
 
 # yapf: enable
 
@@ -238,6 +241,14 @@ class RelayedChatCompletionResponse(ChatCompletionResponse):
 
 
 class OpenAIClient(ABC):
+    async def reserve_context_cancellation(self, server: str, request_id: int) -> str:
+        """Reserve one CTX submission identity on the selected worker."""
+        raise NotImplementedError("Context cancellation requires the native HTTP client")
+
+    async def cancel_context_cancellation(self, server: str, token: str) -> str:
+        """Close a reservation or queue cancellation; never report physical retirement."""
+        raise NotImplementedError("Context cancellation requires the native HTTP client")
+
     async def send_request(
         self,
         request: UCompletionRequest,
@@ -585,7 +596,109 @@ class OpenAIHttpClient(OpenAIClient):
             headers.update(
                 build_internal_disagg_auth_headers(self._internal_disagg_auth_key, request)
             )
+        payload = context_cancellation_submission_payload(request)
+        if payload is not None:
+            if self._role != ServerRole.CONTEXT or not self._no_retry:
+                raise ValueError("Context cancellation requires a no-retry context client")
+            headers.update(
+                build_context_cancellation_headers(
+                    self._internal_disagg_auth_key, "submit", payload
+                )
+            )
         return headers
+
+    async def _context_cancellation_control(
+        self, server: str, action: str, payload: dict[str, str | int]
+    ) -> dict:
+        """Send one authenticated control message outside routing/load accounting.
+
+        Args:
+            server: Selected context worker's shared HTTP address.
+            action: Reserve or cancel endpoint suffix.
+            payload: Exact identity fields to authenticate and send.
+
+        Returns:
+            The worker's JSON control response, without interpreting retirement.
+        """
+        if self._role != ServerRole.CONTEXT or not self._no_retry:
+            raise ValueError("Context cancellation requires a no-retry context client")
+        headers = build_context_cancellation_headers(
+            self._internal_disagg_auth_key, action, payload
+        )
+        url = f"{_server_base_url(server)}/internal/context-cancellation/{action}"
+        async with self._session.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=10),
+            allow_redirects=False,
+        ) as response:
+            if response.status >= 300:
+                raise aiohttp.ClientResponseError(
+                    response.request_info,
+                    response.history,
+                    status=response.status,
+                    message=f"Context cancellation {action} failed: {response.reason}",
+                    headers=response.headers,
+                )
+            result = await response.json()
+            if not isinstance(result, dict):
+                raise ValueError("Context worker returned a non-object control response")
+            return result
+
+    async def reserve_context_cancellation(self, server: str, request_id: int) -> str:
+        """Reserve an exact worker identity without admitting model work.
+
+        Args:
+            server: Already selected context worker, shared across its HTTP frontends.
+            request_id: The request's context-first pairing identity.
+
+        Returns:
+            Opaque, single-use submission and cancellation token.
+        """
+        payload = context_cancellation_reservation_payload(request_id)
+        # Redelivery addresses a lost control reply, never model submission.
+        # Both attempts retain one signed identity and the original worker.
+        deadline = asyncio.get_running_loop().time() + 10.0
+
+        async def reserve_once() -> dict:
+            return await asyncio.wait_for(
+                self._context_cancellation_control(server, "reserve", payload),
+                timeout=min(5.0, max(0.0, deadline - asyncio.get_running_loop().time())),
+            )
+
+        try:
+            result = await reserve_once()
+        except (
+            aiohttp.ClientConnectionError,
+            aiohttp.ClientPayloadError,
+            asyncio.TimeoutError,
+            aiohttp.ClientResponseError,
+        ) as error:
+            if isinstance(error, aiohttp.ClientResponseError) and error.status != 503:
+                raise
+            result = await reserve_once()
+        token = result.get("token")
+        if not isinstance(token, str) or not token:
+            raise ValueError("Context worker returned no cancellation reservation")
+        return token
+
+    async def cancel_context_cancellation(self, server: str, token: str) -> str:
+        """Submit idempotent cancellation without retrying a generation request.
+
+        Args:
+            server: Worker that issued the token.
+            token: Opaque identity retained across context HTTP completion.
+
+        Returns:
+            ``not_submitted`` if pending admission was removed, otherwise ``queued``.
+            Neither result reports physical quiescence.
+        """
+        result = await self._context_cancellation_control(server, "cancel", {"token": token})
+        status = result.get("status")
+        if status not in ("not_submitted", "queued"):
+            raise ValueError("Context worker returned an invalid cancellation status")
+        return status
 
     async def post_json(
         self,
@@ -639,6 +752,8 @@ class OpenAIHttpClient(OpenAIClient):
         data: bytes,
         headers: dict[str, str],
         timeout: aiohttp.ClientTimeout,
+        *,
+        allow_redirects: bool,
     ) -> _ResponseStartBound:
         """POST to a worker, failing if its response has not started within timeout_secs.
 
@@ -647,7 +762,9 @@ class OpenAIHttpClient(OpenAIClient):
         on a worker that stops reading a large request.
         """
         return _ResponseStartBound(
-            self._session.post(url, data=data, headers=headers, timeout=timeout),
+            self._session.post(
+                url, data=data, headers=headers, timeout=timeout, allow_redirects=allow_redirects
+            ),
             self._response_start_timeout_secs,
         )
 
@@ -684,22 +801,28 @@ class OpenAIHttpClient(OpenAIClient):
             pinned_dp = request.disaggregated_params
             if pinned_dp is not None:
                 req_id = pinned_dp.disagg_request_id
-        if self._closing:
-            pending_renew = self._pending_renewals.pop(req_id, None) if req_id is not None else None
-            try:
-                await self._stop_reservation_renewal(pending_renew)
-            finally:
-                await self._finish_request(request, success=False, req_id=req_id)
-            raise RuntimeError("OpenAIHttpClient is shutting down")
-        url_server = self._url_server(server, request)
-        url = f"{_server_base_url(url_server)}/{endpoint}"
-        # The routed server's shared port, used if the affinity port refuses.
-        fallback_url = f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
-        # disaggregated_params is None when conditional_disagg bypasses ctx.
-        _dp = request.disaggregated_params
-        _ctx_rid = _dp.ctx_request_id if _dp is not None else None
-        logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
-        self._metrics_collector.total_requests.inc()
+        reserved = not isinstance(server, UnreservedGenerationServer)
+        try:
+            if self._closing:
+                raise RuntimeError("OpenAIHttpClient is shutting down")
+            url_server = self._url_server(server, request)
+            url = f"{_server_base_url(url_server)}/{endpoint}"
+            # The routed server's shared port, used if the affinity port refuses.
+            fallback_url = (
+                f"{_server_base_url(server)}/{endpoint}" if url_server != server else None
+            )
+            # disaggregated_params is None when conditional_disagg bypasses ctx.
+            _dp = request.disaggregated_params
+            _ctx_rid = _dp.ctx_request_id if _dp is not None else None
+            logger.debug(f"Sending {self._role} request {_ctx_rid} to {url}")
+            self._metrics_collector.total_requests.inc()
+        except BaseException:
+            if reserved:
+                try:
+                    await self.stop_reservation_renewal(req_id)
+                finally:
+                    await self._finish_request(request, success=False, req_id=req_id)
+            raise
         if request.stream:
             resp_generator = self._stream_with_cleanup(
                 server,
@@ -716,7 +839,9 @@ class OpenAIHttpClient(OpenAIClient):
             return resp_generator
         success = False
         response = None
-        renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
+        renew_task = (
+            self._pending_renewals.pop(req_id, None) if reserved and req_id is not None else None
+        )
         try:
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
@@ -741,7 +866,11 @@ class OpenAIHttpClient(OpenAIClient):
                 if not success:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(
-                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
                 )
 
     def _sizes_turns(self) -> bool:
@@ -899,10 +1028,12 @@ class OpenAIHttpClient(OpenAIClient):
         keep = len(_SSE_DONE_TAIL) - 1
         # Only a router that sizes turns reads how the turn ended.
         turn_scan = _TurnEndScan() if self._sizes_turns() else None
+        reserved = not isinstance(server, UnreservedGenerationServer)
         try:
-            renew_task = self._take_or_start_reservation_renewal(
-                request, req_id, started_at=placement_started_at
-            )
+            if reserved:
+                renew_task = self._take_or_start_reservation_renewal(
+                    request, req_id, started_at=placement_started_at
+                )
             # Consumed by _send_request, before the caller sees this generator.
             yield None
             async with aclosing(
@@ -929,7 +1060,11 @@ class OpenAIHttpClient(OpenAIClient):
                 if not success:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(
-                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                    request,
+                    success=success,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
+                    reserved=reserved,
                 )
 
     async def _post_with_retry(
@@ -980,6 +1115,7 @@ class OpenAIHttpClient(OpenAIClient):
         # attempt that reaches self._max_retries.
         _TRANSIENT_TCP_BUDGET = 0 if self._no_retry or is_remote_tail_handoff else 5
         loop_max = max(max_retries, _TRANSIENT_TCP_BUDGET) + 1
+        reserved = not isinstance(server, UnreservedGenerationServer)
         # A generation leg takes its prompt KV cache from the context server's
         # send session named by disagg_request_id.
         is_generation_leg = (
@@ -990,7 +1126,7 @@ class OpenAIHttpClient(OpenAIClient):
         affinity_refusals = 0
         for attempt in range(loop_max + (fallback_url is not None)):
             retry = attempt - affinity_refusals
-            if retry > 0:
+            if retry > 0 and reserved:
                 await self._router.renew_request(request, req_id=req_id)
             # A retried request gets a new disagg_request_id so it cannot collide
             # with the abandoned attempt on the worker. A generation leg keeps its
@@ -1008,9 +1144,10 @@ class OpenAIHttpClient(OpenAIClient):
             headers = dict(MSGPACK_HEADERS)
             if self._request_perf_metrics:
                 headers[RETURN_METRICS_HEADER] = "1"
-            headers.update(self._get_request_headers(request))
+            internal_headers = self._get_request_headers(request)
+            headers.update(internal_headers)
             response_started = False
-            streaming_status_rejected = False
+            terminal_status_rejected = False
             lines_yielded = 0
             try:
                 start_time = get_steady_clock_now_in_seconds()
@@ -1019,6 +1156,7 @@ class OpenAIHttpClient(OpenAIClient):
                     data=body,
                     headers=headers,
                     timeout=self._stream_timeout if is_stream else self._non_stream_timeout,
+                    allow_redirects=not internal_headers,
                 ) as http_response:
                     response_started = True
                     response_clock = AdjustedSteadyClock()
@@ -1052,11 +1190,13 @@ class OpenAIHttpClient(OpenAIClient):
                                 role,
                                 response_metrics,
                             )
-                    if http_response.status >= 400:
+                    if http_response.status >= 300:
+                        # Redirect rejection is terminal even if reading its
+                        # diagnostics fails. Never replay it at another worker.
+                        terminal_status_rejected = is_stream or http_response.status < 400
                         if is_stream:
                             # Preserve no-replay semantics even if reading the
                             # rejected response's diagnostics fails.
-                            streaming_status_rejected = True
                             # Error diagnostics must not buffer an unbounded worker response.
                             error_prefix = bytearray()
                             while len(error_prefix) < 2048:
@@ -1116,7 +1256,7 @@ class OpenAIHttpClient(OpenAIClient):
                     url, fallback_url = fallback_url, None
                     affinity_refusals = 1
                     continue
-                if streaming_status_rejected:
+                if terminal_status_rejected:
                     raise
                 # A 4xx from the worker is the request's own fault (malformed
                 # body, context length exceeded, ...) and will fail the same way
@@ -1181,7 +1321,8 @@ class OpenAIHttpClient(OpenAIClient):
                     f"{self._role} client error to {url}: {safe_error} - retry {retry} of {effective_max}",
                     safe_tb,
                 )
-                await self._router.renew_request(request, req_id=req_id)
+                if reserved:
+                    await self._router.renew_request(request, req_id=req_id)
                 await asyncio.sleep(self._retry_interval_sec)
                 self._metrics_collector.retry_requests.inc()
             except Exception as e:
@@ -1315,8 +1456,12 @@ class OpenAIHttpClient(OpenAIClient):
         success: bool = True,
         req_id: Optional[int] = None,
         turn_completed: Optional[bool] = None,
+        *,
+        reserved: bool = True,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        if not reserved:
+            return
         # Only a router that sizes turns takes turn_completed.
         extra = {} if turn_completed is None else {"turn_completed": turn_completed}
         if req_id is None:

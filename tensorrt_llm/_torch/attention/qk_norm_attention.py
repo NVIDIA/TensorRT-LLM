@@ -49,7 +49,9 @@ def compute_yarn_parameters(
     [original paper](https://huggingface.co/papers/2309.00071)
     Args:
         config ([`~transformers.PretrainedConfig`]):
-            The model configuration.
+            The original context length comes from
+            ``rope_scaling["original_max_position_embeddings"]`` and defaults
+            to ``config.max_position_embeddings`` when that key is absent.
     Returns:
         factor: float, the scaling factor for the RoPE embeddings
         low: float, the lower bound of the dimension range
@@ -68,17 +70,15 @@ def compute_yarn_parameters(
     head_dim = getattr(config, "head_dim",
                        config.hidden_size // config.num_attention_heads)
     dim = int(head_dim * partial_rotary_factor)
-    factor = rope_scaling.get("factor", 1.0)
+    factor = rope_scaling.get("factor")
     attention_factor = rope_scaling.get("attention_factor")
     mscale = rope_scaling.get("mscale")
     mscale_all_dim = rope_scaling.get("mscale_all_dim")
 
-    if "original_max_position_embeddings" in rope_scaling:
-        original_max_position_embeddings = rope_scaling[
-            "original_max_position_embeddings"]
+    original_max_position_embeddings = rope_scaling.get(
+        "original_max_position_embeddings", config.max_position_embeddings)
+    if factor is None:
         factor = config.max_position_embeddings / original_max_position_embeddings
-    else:
-        original_max_position_embeddings = config.max_position_embeddings
 
     def get_mscale(scale, mscale=1):
         if scale <= 1:

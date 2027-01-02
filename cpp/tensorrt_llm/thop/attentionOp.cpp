@@ -900,9 +900,14 @@ MHA::MHA(AttentionBase const& key)
 {
     // Derived op state.
     mPagedKVCache = use_kv_cache;
-    // Only the FP8 context FMHA kernels read an NVFP4 KV cache, whatever the output type; they do so on SM100-family
-    // GPUs only, so elsewhere an NVFP4 KV cache still fails the FP4 KV check.
-    mFP8ContextFMHA = is_fp8_out || is_fp4_out || (quant_mode.hasFp8KvCache() && paged_context_fmha)
+    // Separate-KV context reads K and V from the cache or cross-KV buffer.
+    // FP8 context FMHA therefore requires an FP8 or (on SM100-family) NVFP4 KV cache.
+    // NVFP4 output keeps BF16/FP16 Q/K/V math when the KV cache is unquantized.
+    bool const readsSeparateKv = cross_attention || (mPagedKVCache && paged_context_fmha);
+    bool const hasFp8ContextKvCache
+        = quant_mode.hasFp8KvCache() || (quant_mode.hasFp4KvCache() && tensorrt_llm::common::isSM100Family(mSM));
+    mFP8ContextFMHA = (is_fp8_out && (!readsSeparateKv || hasFp8ContextKvCache)) || (is_fp4_out && hasFp8ContextKvCache)
+        || (quant_mode.hasFp8KvCache() && paged_context_fmha)
         || (quant_mode.hasFp4KvCache() && tensorrt_llm::common::isSM100Family(mSM)) || sageAttnRequested();
     if (uses_spcompress)
     {

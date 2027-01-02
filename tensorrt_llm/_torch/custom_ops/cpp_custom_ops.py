@@ -336,6 +336,10 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    @torch.library.register_fake("trtllm::low_m_router_sm103")
+    def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
     if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
 
         @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
@@ -493,7 +497,8 @@ def _register_fake():
           output: torch.Tensor,
           output_scale: Optional[torch.Tensor] = None,
           positions: Optional[torch.Tensor] = None,
-          rope_cos_sin: Optional[torch.Tensor] = None) -> None:
+          rope_cos_sin: Optional[torch.Tensor] = None,
+          full_swa_window: bool = False) -> None:
         # Writes ``output`` (and ``output_scale``) in place.
         return None
 
@@ -665,7 +670,9 @@ def _register_fake():
           state: torch.Tensor,
           push_ctas: int = 128,
           spin_ns: int = 16,
-          use_pdl: bool = True) -> None:
+          use_pdl: bool = True,
+          timeout_ns: int = 0) -> None:
+        torch._check(timeout_ns >= 0)
         return None
 
     @torch.library.register_fake("trtllm::ep2_p2p_wait")

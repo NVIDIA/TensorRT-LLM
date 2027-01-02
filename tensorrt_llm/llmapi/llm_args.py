@@ -1056,17 +1056,22 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
     host memory, and each request keeps a GPU cache of the units its selections
     name.
     """
-    gpu_cache_factor: float = Field(
-        default=2.0,
-        ge=1.0,
+    gpu_cache_factor: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
         status="prototype",
         description=
-        "Size of each request's GPU cache for offloaded attention history, in "
-        "selections: the cache holds this many times the units one decode step "
-        "selects, plus the unit being written, rounded up to whole pages. A "
-        "larger cache keeps more history on the GPU between decode steps, so "
-        "fewer units are fetched from host memory, at the cost of GPU memory per "
-        "request.")
+        "GPU cache size per request in multiples of the units selected by all query "
+        "tokens in one decode step. A factor of 1 holds their selections and the units "
+        "being written, rounded up to whole pages. With MTP, startup rejects a cache "
+        "that cannot hold every query's selections and in-flight writes even when the "
+        "selections are disjoint. A factor below 1 can fit if page rounding supplies "
+        "the remaining entries. "
+        "Larger values retain more history between steps. When unset, single-query "
+        "decode retains two selections and multi-query decode retains one per query "
+        "token. Multi-query decode caps "
+        "retention at the device resolve limit.")
     host_history_size: Optional[NonNegativeInt] = Field(
         default=None,
         status="prototype",
@@ -1139,9 +1144,9 @@ class _SparseKvCacheOffloadConfigMixin(StrictBaseModel):
         "attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse "
         "layers' main K/V for MiniMax-M3. Each decode step fetches the units the "
         "indexer selects into a per-request GPU cache; index keys, sliding-window "
-        "and other resident caches remain on GPU. Requires single-token decode on "
-        "a decode-only worker, such as the generation worker of a disaggregated "
-        "deployment.",
+        "and other resident caches remain on GPU. Requires single-beam decode on "
+        "a generation-only worker. DSA and DeepSeek-V4 also support fixed-length "
+        "one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
         status="prototype",
     )
     kv_cache_offload_config: SparseKvCacheOffloadConfig = Field(
@@ -1153,8 +1158,11 @@ class _SparseKvCacheOffloadConfigMixin(StrictBaseModel):
 
     @model_validator(mode="after")
     def _validate_offload_sizing(self) -> "_SparseKvCacheOffloadConfigMixin":
-        if not self.enable_kv_cache_offload and self.kv_cache_offload_config != SparseKvCacheOffloadConfig(
-        ):
+        sizing = self.kv_cache_offload_config
+        # Serialized single-query configurations can carry their default factor of two.
+        if not self.enable_kv_cache_offload and (
+                sizing.gpu_cache_factor not in (None, 2.0)
+                or sizing.host_history_size is not None):
             raise ValueError(
                 "kv_cache_offload_config requires enable_kv_cache_offload=True."
             )
@@ -1412,6 +1420,11 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
     @model_validator(mode="after")
     def _validate_msa_configuration(self):
         if self.enable_kv_cache_offload:
+            factor = self.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
             if self.implementation != "msa":
                 raise ValueError(
                     "MiniMax-M3 KV cache offload requires implementation='msa'."
@@ -2827,9 +2840,11 @@ class MoeConfig(StrictBaseModel):
         default=False,
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
-        "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
-        "ignored otherwise.",
+        "the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and "
+        "moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 "
+        "combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 "
+        'to "off" to select the built-in implementation. Fusion can increase latency at some '
+        "batch sizes. See the MoE performance guide for other restrictions.",
         status="prototype",
     )
 
@@ -3964,12 +3979,23 @@ class MooncakeStoreConfig(StrictBaseModel):
         False,
         telemetry=False,
         description="With host_tier_chain, keep each block in one tier: a "
-        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
-        "the load, retried until 16.5 s. A server that finds a block relies on "
-        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
-        "10 s by default) to keep the block until it loads, and a removal the "
-        "lease still refuses keeps the copy, so the lease must outlast that "
-        "lookup-to-load gap and stay below 16.5 s.")
+        "pool hit a synchronous load brought into GPU pages has its pool copy "
+        "removed exclusive_delete_delay_s after the load, retried for 4.5 s "
+        "more; an asynchronous load keeps it. A "
+        "server that finds a block relies on the read lease its lookup takes "
+        "(the master's --default_kv_lease_ttl, 10 s by default) to keep the "
+        "block until it loads, and a removal the lease still refuses keeps the "
+        "copy, so the lease must outlast that lookup-to-load gap and stay "
+        "below exclusive_delete_delay_s.")
+    exclusive_delete_delay_s: float = Field(
+        12.0,
+        gt=0,
+        allow_inf_nan=False,
+        telemetry=False,
+        description="With exclusive_pool, seconds from a load to the first "
+        "try at removing the loaded blocks' pool copies. Must exceed the "
+        "master's --default_kv_lease_ttl, which refuses an earlier removal. "
+        "A shorter delay keeps fewer blocks in two tiers at once.")
 
     local_reuse_backoff: Literal["off", "align"] = Field(
         "off",
@@ -4255,7 +4281,7 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
 
 
 class StoreHostDonorConfig(StrictBaseModel):
-    """Plain host memory this server lends to a Mooncake store pool.
+    """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
     The worker itself registers the memory with the pool's master, so no KV
     connector and no helper process is needed; a server that also runs the
@@ -4266,6 +4292,10 @@ class StoreHostDonorConfig(StrictBaseModel):
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
     TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+
+    With protocol 'nvlink' the pool is an NVLink pool: every share is EGM
+    (host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a
+    Mooncake client of its own.
     """
     master: Optional[str] = Field(
         None,
@@ -4274,13 +4304,15 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="The pool: a master's 'host:port', or the "
         "'file://<manifest>' a master published (as mooncake_store.pool). "
         "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
-    protocol: Literal["rdma"] = Field(
+    protocol: Literal["rdma", "nvlink"] = Field(
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma: "
-        "a tcp segment is committed only when the pool writes it, so the "
-        "room checks before registration could not hold.")
+        description="Transport the pool reaches this memory over; it must "
+        "match the pool's. 'nvlink' lends EGM segments to an NVLink pool, "
+        "each on a client of its own, and needs a Mooncake wheel with the EGM "
+        "store pool. Not tcp: the pool commits a tcp segment only when it "
+        "writes it, so room checks could not hold.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -4350,10 +4382,31 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Budget the late size is computed from when "
         "late_size_per_node is 'auto'.")
+    hbm_lend_size_per_gpu: Union[StrictInt, str] = Field(
+        0,
+        status="prototype",
+        telemetry=False,
+        description="GPU memory each rank lends to the pool, as a binary size "
+        "('64GiB') or a byte count. The rank allocates it after CUDA graph "
+        "capture, from memory the KV cache leaves free. It needs a Mooncake "
+        "binding whose mount_segment takes caller memory, or "
+        "hbm_lend_bridge_path; startup refuses the setting otherwise.")
+    hbm_lend_bridge_path: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="A native bridge that mounts the GPU memory lend through "
+        "the Mooncake client, for a Mooncake binding whose mount_segment "
+        "cannot take caller memory. Build it for the Mooncake release this "
+        "process imports with "
+        "examples/disaggregated/mooncake_gpu_lend/build_bridge.sh; its build "
+        "record (<path>.mooncake_store.sha256) must name the Mooncake store "
+        "library this process loads.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",
                      "local_buffer_size",
+                     "hbm_lend_size_per_gpu",
                      mode="after")
     @classmethod
     def _check_size(cls, value, info: ValidationInfo):
@@ -4391,11 +4444,14 @@ class StoreHostDonorConfig(StrictBaseModel):
                 "together; set both or neither.")
         if auto:
             return self
-        if (parse_size(self.startup_size_per_node, strict_units=True) == 0 and
-                parse_size(self.late_size_per_node, strict_units=True) == 0):
+        if (parse_size(self.startup_size_per_node, strict_units=True) == 0
+                and parse_size(self.late_size_per_node, strict_units=True) == 0
+                and parse_size(self.hbm_lend_size_per_gpu,
+                               strict_units=True) == 0):
             raise ValueError(
-                "store_host_donor lends nothing: set startup_size_per_node "
-                "and/or late_size_per_node, or drop store_host_donor.")
+                "store_host_donor lends nothing: set startup_size_per_node, "
+                "late_size_per_node and/or hbm_lend_size_per_gpu, or drop "
+                "store_host_donor.")
         return self
 
 
@@ -4951,6 +5007,38 @@ class MTPDecodingConfig(DecodingBaseConfig):
         if n == 1 and not self.use_mtp_vanilla:
             return TorchSpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL
         return TorchSpeculativeDecodingMode.MTP
+
+
+def sparse_offload_speculation_error(
+        spec_config: DecodingBaseConfig, *, allow_speculation: bool,
+        max_batch_size: Optional[int]) -> Optional[str]:
+    """Explain an unsupported speculative configuration before sizing offload buffers."""
+    if not allow_speculation:
+        return (
+            "This sparse attention backend does not support speculative decoding with KV "
+            "cache offload. Remove speculative_config or disable "
+            "sparse_attention_config.enable_kv_cache_offload.")
+    if not (isinstance(spec_config, MTPDecodingConfig)
+            and spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+            and spec_config.max_total_draft_tokens == spec_config.max_draft_len
+            and not spec_config.use_dynamic_tree):
+        return (
+            "Sparse KV cache offload is validated only with one-model MTP-Eagle drafting a linear chain. "
+            "Use speculative_config.decoding_type MTP without use_mtp_vanilla or use_dynamic_tree, "
+            "or disable sparse_attention_config.enable_kv_cache_offload.")
+    if spec_config.draft_len_schedule and not (
+            spec_config._translated_from_max_concurrency and max_batch_size
+            is not None and spec_config.max_concurrency is not None
+            and spec_config.max_concurrency >= max_batch_size):
+        field = "max_concurrency" if spec_config._translated_from_max_concurrency else "draft_len_schedule"
+    elif (spec_config.acceptance_rate_window_size
+          or 0) > 0 and (spec_config.acceptance_rate_threshold or 0) > 0:
+        field = "the acceptance-rate fallback"
+    else:
+        return None
+    return (
+        "Sparse KV cache offload does not support speculative decoding with a variable draft length. "
+        f"Disable {field} or sparse_attention_config.enable_kv_cache_offload.")
 
 
 class PARDDecodingConfig(DecodingBaseConfig):
@@ -11484,7 +11572,27 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_speculative_config(self):
+        sparse = self.sparse_attention_config
+        if isinstance(sparse, _SparseKvCacheOffloadConfigMixin
+                      ) and self.speculative_config is None:
+            factor = sparse.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
         if self.speculative_config:
+            # AUTO resolves after the checkpoint is loaded. The cache manager validates
+            # that resolved mode before allocating any offload buffers.
+            if (isinstance(sparse, _SparseKvCacheOffloadConfigMixin)
+                    and sparse.enable_kv_cache_offload and not isinstance(
+                        self.speculative_config, AutoDecodingConfig)):
+                error = sparse_offload_speculation_error(
+                    self.speculative_config,
+                    allow_speculation=isinstance(sparse,
+                                                 DeepSeekSparseAttentionConfig),
+                    max_batch_size=self.max_batch_size)
+                if error:
+                    raise ValueError(error)
             if not self.speculative_config.supports_backend(self.backend):
                 raise ValueError(
                     f"Speculation type {self.speculative_config.decoding_type} does not "
@@ -11900,15 +12008,13 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
-        beam_loader = self.checkpoint_format == "beam_nvfp4"
-        if self.checkpoint_loader is not None:
-            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
-                BeamNvfp4CheckpointLoader
-            beam_loader = isinstance(self.checkpoint_loader,
-                                     BeamNvfp4CheckpointLoader)
-        if beam_loader and self.modeling_v2 != "require":
-            raise ValueError(
-                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
+        # Older Beam recipes named the former checkpoint loader explicitly.
+        if self.checkpoint_format == "beam_nvfp4":
+            if self.modeling_v2 != "require":
+                raise ValueError(
+                    "Beam NVFP4 checkpoint loading requires modeling_v2='require'"
+                )
+            self.checkpoint_format = CheckpointFormat.HF
         return self
 
     # NOTE: `validate_checkpoint_format()` must be placed before this function, as this

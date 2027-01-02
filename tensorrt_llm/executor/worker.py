@@ -1320,12 +1320,13 @@ def worker_main(
             # Classify here: the cause chain and traceback are lost once the
             # exception is pickled to the proxy.
             info = _classify_and_log_startup_error(e)
+            startup_error = wrap_worker_startup_error(
+                "Executor worker returned error", info)
             if not is_leader:
                 # Only the leader has a status queue. The proxy sees a non-leader's
                 # failure through the rank's MPI future, or through the launcher,
                 # which forwards only the type and message of a raised exception.
-                raise wrap_worker_startup_error(
-                    "Executor worker returned error", info) from None
+                raise startup_error from None
             # Send error message with confirmation
             error_msg = (e, traceback.format_exc(), info)
             try:
@@ -1339,7 +1340,7 @@ def worker_main(
                     logger.error("Failed to deliver error message to proxy")
             finally:
                 close_supervised_queues(publisher_stopped=True)
-            return
+            raise startup_error from None
 
         # The leader sends responses straight to the proxy unless it post-processes
         # them, routes them to frontends, or encodes them as serve_engine.v1 frames,

@@ -248,6 +248,14 @@ The same flag can select the existing no-retry FP4 MLA generation-first bridge w
 
 The sender and receiver retain resources until access is proven safe. An unresolved failure, cancellation or timeout starts the existing non-resettable quiescence grace (also `kv_transfer_timeout_ms`); expiry retains those resources and fail-stops the executor, potentially the entire shared MPI launcher job. This does not provide automatic replacement or generalized in-flight cancellation delivery.
 
+For the protected native context-first HTTP path, configure the same `internal_request_auth_key` on the coordinator, serving frontends, and CTX workers, and keep their UTC clocks synchronized. Before it accepts a CTX endpoint, each signing process sends an authenticated, read-only probe; this does not reserve a request ID, allocate KV, or dispatch GEN. Each actual reservation is still authenticated and checked against the worker's clock. A frontend signs an expiry 60 seconds ahead; when the worker receives it, that expiry must be in the future and no more than 120 seconds away. This UTC window protects **admission**; it is not the transfer timeout or the physical-quiescence grace period. A cancellation receipt means admission was closed or cancellation was queued, not that the worker has already released KV.
+
+If a metadata poll fails or the etcd autoscaling watch reports a disconnect, the coordinator stops placing new protected CTX requests. For an etcd watch, reconnecting is not enough: the coordinator must read the current registrations and verify each worker again before routing to it, even if its address and registration did not change. Fleet frontends that use local round-robin routing can still select a cached CTX address until their next coordinator refresh. The receiving worker still checks each reservation. Requests already accepted keep their original owners for cancellation and retirement.
+
+On the classic executor IPC path, `TLLM_ENGINE_PROTO_MODE=auto` sends a CTX request that carries a cancellation token through the existing pickle transport. The protobuf frame cannot carry the token. A `strict` proxy therefore does not advertise protected CTX cancellation and rejects a token-bearing request before sending it. Requests without a token keep their existing transport selection.
+
+Configure the final worker URL when sending internally signed HTTP requests. The frontend does not follow redirects for these requests, including signed GEN handoffs when lifecycle enforcement is off. An unexpected redirect returns `502` to the client. Unsigned worker requests retain their existing redirect behavior.
+
 #### Basic serving example
 
 The following example illustrates general serving setup, not the ownership-enabled profile above. You could launch two context servers and one generation server as follows:
@@ -353,7 +361,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 The two roles split as follows:
 
 - **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
-- **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
+- **Fleet workers** — Each worker runs a disaggregated server and shares the public port through `SO_REUSEPORT`. The kernel distributes connections across workers. Each worker computes routing keys locally and delegates shared placement decisions to the coordinator over HTTP. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
 
@@ -369,7 +377,16 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` remains local to each worker and does not make a coordinator round-trip.
+The coordinator handles `load_balancing`, `kv_cache_aware`, and `conversation` placement across workers. Each worker handles `round_robin` locally.
+
+By default, every `load_balancing` placement goes through the coordinator.
+To skip generation reservations for context-first requests, set `TRTLLM_DISAGG_LOCAL_GENERATION=1` on the implicit fleet launcher.
+This requires the launcher's private Unix socket and one static, unweighted generation server.
+Discovery, seat limits, output length prediction, and requests that exclude the server keep delegated placement.
+TCP fleets, external coordinators, direct router calls, and generation-first requests also keep delegated placement.
+
+Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do not appear in coordinator reservation counts.
+A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
 #### Generation admission by predicted output length
@@ -378,7 +395,7 @@ With `output_length_prediction: {}` (predictor `ridge`, the default) or `{predic
 
 This priority queue and main's GEN admission by original arrival (`TLLM_GEN_ADMISSION_TTFT_PERCENTILE` > 0, see [generation slot preemption](#generation-slot-preemption-prototype)) are alternatives. With `waiting_queue_max_wait_s` set, a generation server that also has `TLLM_GEN_ADMISSION_TTFT_PERCENTILE` > 0 refuses to start; without the cap, the admission by arrival replaces the priority queue and the predicted priorities are ignored (a warning says so). GEN slot preemption needs the admission by arrival in its auto mode (`0 < TLLM_GEN_ADMISSION_TTFT_PERCENTILE < 99`), so it is not available with the priority queue. Use the priority queue with output-length prediction to run short predicted replies first; use the admission by arrival, optionally with preemption, to order by arrival at the orchestrator toward a TTFT percentile.
 
-`generation_servers.router: {type: load_balancing, max_requests_per_server: 64, max_queue_wait_s: 60}` additionally holds generation requests in the orchestrator until a server has a free seat (fewer than `max_requests_per_server` active requests), in the same order, with the cap also counted from the arrival at the orchestrator. Set `max_requests_per_server` to the number of requests a generation server runs at once: its `max_batch_size` × `pipeline_parallel_size`, times `tensor_parallel_size` with `enable_attention_dp` (a seat counts requests per server URL, and an attention-DP server spreads them over its ranks). A smaller value leaves decode batch slots unused; with attention DP, `max_batch_size` alone caps the server at one rank's share. `max_queue_wait_s` requires `max_requests_per_server`. A request held there longer than the context servers' `cache_transceiver_config.kv_transfer_timeout_ms`, less a 5% margin, fails with HTTP 503. A context server with the C++ transceiver (`transceiver_runtime: CPP`) counts that timeout from its KV send, a little before the request joins the queue, and has dropped the transfer by then (the margin covers that gap); the Python transceiver (the default) holds a send that its generation peer has not asked for up to three timeouts from the send, so there the bound is conservative (with `schedule_style: generation_first` the context server waits as long for the generation side); keep `max_queue_wait_s` at or below it. The orchestrator takes the smallest value the context servers report in `/server_info` (their own `--config`), and waits without a bound when they report `null` (no timeout); until a context server reports the key, it uses `context_servers.cache_transceiver_config.kv_transfer_timeout_ms` from the disaggregated config (`null` included), default 60000, and logs a warning. A seat is released when its request finishes. In a fleet, the worker sends that release to the coordinator in the background and retries it, with backoff of up to 5 s, until the coordinator accepts it: a full release queue or an unreachable coordinator delays it but does not drop it. The coordinator reclaims a seat by itself only after 6 hours (or `TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT`, if longer; that variable cannot shorten it, since a shorter expiry would hand on the seat of a generation still streaming). A seat waits for that expiry only when its release never arrives: the orchestrator worker died or was stopped before sending it (on shutdown a worker waits 5 s for pending releases), or the coordinator rejected it as malformed. A worker that gets no reply to a `/select` sends that release too, and a `/select` still waiting for a seat when its worker's connection closes leaves the queue. The Slurm benchmark launcher (`examples/disaggregated/slurm/benchmark/submit.py`) copies its `router_config` to both roles without the generation-only keys for the context servers, and copies the context workers' `kv_transfer_timeout_ms` (`null` included) into `context_servers`.
+`generation_servers.router: {type: load_balancing, max_requests_per_server: 64, max_queue_wait_s: 60}` additionally holds generation requests in the orchestrator until a server has a free seat (fewer than `max_requests_per_server` active requests), in the same order, with the cap also counted from the arrival at the orchestrator. Set `max_requests_per_server` to the number of requests a generation server runs at once: its `max_batch_size` × `pipeline_parallel_size`, times `tensor_parallel_size` with `enable_attention_dp` (a seat counts requests per server URL, and an attention-DP server spreads them over its ranks). If the generation server uses KV prefetch, add its prefetch slots to this limit. For attention DP, add the slots for all ranks. For example, a batch of four with four prefetch slots on one non-attention-DP server needs a limit of at least eight. Otherwise the router can hold the requests that the server could prefetch. A smaller value leaves decode batch slots unused; with attention DP, `max_batch_size` alone caps the server at one rank's share. `max_queue_wait_s` requires `max_requests_per_server`. A request held there longer than the context servers' `cache_transceiver_config.kv_transfer_timeout_ms`, less a 5% margin, fails with HTTP 503. A context server with the C++ transceiver (`transceiver_runtime: CPP`) counts that timeout from its KV send, a little before the request joins the queue, and has dropped the transfer by then (the margin covers that gap); the Python transceiver (the default) holds a send that its generation peer has not asked for up to three timeouts from the send, so there the bound is conservative (with `schedule_style: generation_first` the context server waits as long for the generation side); keep `max_queue_wait_s` at or below it. The orchestrator takes the smallest value the context servers report in `/server_info` (their own `--config`), and waits without a bound when they report `null` (no timeout); until a context server reports the key, it uses `context_servers.cache_transceiver_config.kv_transfer_timeout_ms` from the disaggregated config (`null` included), default 60000, and logs a warning. A seat is released when its request finishes. In a fleet, the worker sends that release to the coordinator in the background and retries it, with backoff of up to 5 s, until the coordinator accepts it: a full release queue or an unreachable coordinator delays it but does not drop it. The coordinator reclaims a seat by itself only after 6 hours (or `TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT`, if longer; that variable cannot shorten it, since a shorter expiry would hand on the seat of a generation still streaming). A seat waits for that expiry only when its release never arrives: the orchestrator worker died or was stopped before sending it (on shutdown a worker waits 5 s for pending releases), or the coordinator rejected it as malformed. A worker that gets no reply to a `/select` sends that release too, and a `/select` still waiting for a seat when its worker's connection closes leaves the queue. The Slurm benchmark launcher (`examples/disaggregated/slurm/benchmark/submit.py`) copies its `router_config` to both roles without the generation-only keys for the context servers, and copies the context workers' `kv_transfer_timeout_ms` (`null` included) into `context_servers`.
 
 `generation_servers.router.queue_order` picks which waiting request gets a freed seat:
 
@@ -683,10 +700,19 @@ then reuse KV from the other decode. The handoff does not compare how the two
 servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
 deployment that cannot accept this.
 
-Servers started with `--grpc` and the servers that
-`trtllm-serve disaggregated_mpi_worker` launches do not apply
-`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
-every server of a deployment that includes them.
+OpenEngine servers apply `--media_io_kwargs`.
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
+
+OpenEngine rejects nonempty processor options in `extra["mm_processor_kwargs"]` on prefill, including text-only requests.
+Decode with `kv.session` ignores these options even if it reloads the media.
+
+The SMG gRPC route decodes images without options and does not load video or audio.
+It logs a startup warning and ignores nonempty `--media_io_kwargs` settings.
+Servers that `trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
+Keep `enable_fast_seek` off on every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 
@@ -803,6 +829,11 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT`: Set to `1` to request [PACT protection](#kv-transfer-lifecycle-enforcement-pact) for a supported Python/NIXL profile. Unset or `0` leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.
 
+* `TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS` sets how many additional generation-only requests can receive KV while the batch decodes. Set it to `0` to disable prefetch. Leave it unset for the model default.
+  * DeepSeek-V4 and V4.1 reuse existing overlap slots. They no longer allocate dedicated slots for this setting. By default they prefetch four requests only on GPU-only workers with attention TP8, MoE EP2, attention DP off and `max_batch_size: 4`. A host or other lower cache tier disables this default.
+  * A positive value opts in other DeepSeek configurations, including attention DP. The limit per rank is the smaller of four and the batch size. Attention DP reserves one batch slot for padding before applying this limit.
+  * DeepSeek prefetch requires KV cache V2, overlap scheduling with headroom, asynchronous Python transfers, single-beam decoding, PP1 and CP1. First-token priority, benchmark fill, GEN preemption and `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1` disable it. Rank zero warns when a generation worker reduces an explicit count.
+  * MiniMax-M3.1 keeps its dedicated prefetch slot on eligible workers without attention DP. The legacy switch `TRTLLM_M31_DISABLE_KVPREFETCH_N1=1` disables both prefetch policies.
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 
 * `TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC` defaults to `0`. Only `1` enables it.
@@ -820,6 +851,21 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
   If you already use top-level `env_overrides`, move the shared settings into both server sections.
   Leave this switch off for workers that serve both request types.
+
+Two optional settings let context workers overlap host work with GPU execution.
+Both default to off. Set them consistently across ranks. Use `1` to enable a setting or `0` to disable it.
+The worker must have the context role, a cache transceiver, KV cache manager V2, and pipeline parallel size 1.
+Attention DP, external KV connectors, and pipelined KV transfer use the default schedule.
+Chunked prefill is supported. Workers check switch agreement at startup.
+Inconsistent choices disable the optimization. Invalid boolean values cause a startup error.
+
+* `TLLM_EARLY_HOST_WORK` applies when `disable_overlap_scheduler: true`.
+  The worker commits context KV before waiting for sampling. It also queues incoming requests without waiting for a full batch.
+  A positive batch wait timeout disables early intake. Cancellation and control messages stay in order for the next scheduling pass.
+* `TLLM_OVERLAP_CTX_FINISH_FIRST` applies when `disable_overlap_scheduler: false`.
+  The worker finishes the previous context batch before it launches the next one.
+  Both batches must contain only context requests and must have disjoint logical request IDs.
+  Pending cancellations and multistep decode use the default order.
 
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their

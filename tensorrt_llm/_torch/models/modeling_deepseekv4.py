@@ -99,7 +99,7 @@ from ..moe.fused_moe import (
 from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
 from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
 from ..peft.lora.layer import LoraLayer
-from ..pyexecutor.runtime_hooks import RuntimeHooks
+from ..pyexecutor.runtime_hooks import OverlapPrefetch, RuntimeHooks
 from ..speculative import SpecMetadata, get_num_extra_kv_tokens
 from ..utils import (
     AuxStreamType,
@@ -1921,6 +1921,7 @@ class DeepseekV4Gate(nn.Module):
         moe_backend: str = "CUTLASS",
         has_vl_bias: bool = False,
         small_m_logit_partials: bool = False,
+        use_sm103_low_m: bool = False,
     ):
         super().__init__()
         self.weight = nn.Parameter(
@@ -1928,6 +1929,7 @@ class DeepseekV4Gate(nn.Module):
         )
         # The model opted into partials from ``router_logit_partials.SMALL_M_MIN_ROWS`` rows.
         self.small_m_logit_partials = small_m_logit_partials
+        self.use_sm103_low_m = use_sm103_low_m
         self.moe_backend = moe_backend
         bias_dtype = torch.float32
 
@@ -2024,7 +2026,9 @@ class DeepseekV4Gate(nn.Module):
 
                 if supports_fused_router_quant(hidden_states, self.weight):
                     return DeferredRouterGemm(hidden_states, self.weight)
-        return router_gemm_autotuned(hidden_states, self.weight)
+        return router_gemm_autotuned(
+            hidden_states, self.weight, use_sm103_low_m=self.use_sm103_low_m
+        )
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
         assert len(weights) == 1
@@ -2171,15 +2175,17 @@ def full_tp_shared_expert_forward(
     return mxfp8_lowm_linear(swiglu(gate_up, swiglu_limit=swiglu_limit), w2, s2)
 
 
-def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> Optional[bool]:
-    """Hand the layers' shared experts to their MegaMoE CuteDSL backends, all of them or none.
+def fuse_megamoe_shared_experts(
+    layers, *, required: Optional[dict[str, bool]] = None
+) -> dict[str, bool]:
+    """Decide shared-expert fusion per combine format before the Linear transforms.
 
-    A launch bucket's workspace cannot switch between the fused and the unfused kernel inside a
-    CUDA graph, so pass every such MoE of a process (target, MTP and draft) before the Linear
-    transforms; ``required`` is an earlier call's decision for MoEs sharing those workspaces.
-    Returns the decision, or None when no layer asks for fusion.
+    Layers sharing a launch bucket's workspace must use the same kernel throughout a CUDA graph.
+    Different combine formats have separate workspaces. Pass the DSpark draft's earlier decisions
+    as ``required`` to constrain only the corresponding formats. Return a mapping from each requested
+    combine format to whether all its layers fused. Omit formats with no requests.
     """
-    mlps = []
+    groups: dict[str, list] = {}
     for layer in layers:
         # Other backends' fused shared experts need routing this model does not do.
         mlp = getattr(layer, "mlp", None)
@@ -2188,9 +2194,14 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
             and isinstance(getattr(mlp.experts, "backend", None), MegaMoECuteDsl)
             and mlp.experts.num_fused_shared_expert > 0
         ):
-            mlps.append(mlp)
-    if not mlps:
-        return None
+            groups.setdefault(mlp.experts.backend.combine_format, []).append(mlp)
+    return {
+        fmt: _fuse_megamoe_shared_expert_group(fmt, mlps, required.get(fmt) if required else None)
+        for fmt, mlps in groups.items()
+    }
+
+
+def _fuse_megamoe_shared_expert_group(fmt: str, mlps, required: Optional[bool]) -> bool:
     unfusable = [
         mlp.experts.layer_idx
         for mlp in mlps
@@ -2198,15 +2209,16 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
     ]
     if required and unfusable:
         raise ValueError(
-            f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-            "fusable FP8 block-scale MLPs, but MegaMoE layers sharing their workspaces already "
-            "fused theirs; turn megamoe_fuse_shared_expert off."
+            f"MegaMoE cannot fuse the shared experts of layers {unfusable} with {fmt} combine. "
+            "Layers sharing their workspaces already fused their shared experts. "
+            "Set moe_config.megamoe_fuse_shared_expert=False."
         )
     if required is False or unfusable:
         if unfusable:
             logger.warning(
-                f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-                "fusable FP8 block-scale MLPs, so every layer keeps its shared expert separate."
+                f"MegaMoE cannot fuse the shared experts of layers {unfusable}. "
+                "Fusion requires a supported FP8 block-scale MLP. "
+                f"All layers with {fmt} combine keep their shared experts separate."
             )
         for mlp in mlps:
             mlp.experts.backend.decline_shared_expert()
@@ -2255,6 +2267,8 @@ class DeepseekV4MoE(nn.Module):
             apply_routing=False,
             moe_backend=model_config.moe_backend,
             has_vl_bias=bool(getattr(config, "use_vision_bias", False)),
+            use_sm103_low_m=getattr(config, "model_type", None)
+            in ("deepseek_v41", "deepseek_v41_text"),
             small_m_logit_partials=bool(
                 model_config.extra_attrs.get("moe_router_partials_small_m", False)
             ),
@@ -4189,11 +4203,17 @@ class DeepseekV4Model(DecoderModel):
 
 # The step-loop hooks validated on DeepSeek-V4 and V4.1.
 _DEEPSEEK_V4_RUNTIME_HOOKS = RuntimeHooks(
-    stage_decode_inputs=True, prioritize_decode_graphs=True, prompts_to_owners=True
+    stage_decode_inputs=True,
+    prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
+    prompts_to_owners=True,
 )
 _DEEPSEEK_V4_SPEC_RUNTIME_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
     prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
     loop_on_execution_stream=True,
     prompts_to_owners=True,
     skip_adp_count_gather=True,
@@ -4506,8 +4526,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
-        # decided for its stages at its own load, which comes first; the target follows it.
+        # DSpark loads first. Reuse its decisions for matching MegaMoE combine formats.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []
         dspark = getattr(draft, "dspark_model", None)

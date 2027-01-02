@@ -11,22 +11,34 @@ import pytest
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
+from profiler_test_utils import (
+    decode_profiler_metadata,
+    mock_kv_transport,
+    mock_profiler,
+    select_kv,
+)
+from test_context_cancellation_executor import _request as _native_request
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
+from test_request_lifecycle import _executor
 from test_transfer_ownership_regressions import _sole_piece
 
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
-from tensorrt_llm._torch.disaggregation.native.extent import Cancelled, Failed
+from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Cancelled, Failed
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_mod
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm.bindings import LlmRequestState
@@ -49,7 +61,7 @@ def _context_request() -> SimpleNamespace:
 
 def _harness(
     worker: transfer_mod.TransferWorker,
-    request: SimpleNamespace,
+    request: SimpleNamespace | LlmRequest,
     session: transfer_mod.TxSession | None,
     *,
     dist: FakeDistRank | None = None,
@@ -58,6 +70,7 @@ def _harness(
     """Run real coordinator/transfer-manager/reaper code with controlled engine effects."""
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
+    transceiver._enable_pipelined_transfer = False
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None
     transceiver._send_sessions = {} if session is None else {401: session}
@@ -302,10 +315,24 @@ def test_context_cancel_without_gen_retires_once_and_fences_late_receiver(
 
 
 def _assert_transfer_only_progress(
-    harness: SimpleNamespace, dist: FakeDistRank, monkeypatch: pytest.MonkeyPatch
+    harness: SimpleNamespace,
+    dist: FakeDistRank,
+    monkeypatch: pytest.MonkeyPatch,
+    executor: PyExecutor | None = None,
 ) -> PyExecutor:
-    """Exercise real idle and shutdown predicates against each rank's lifecycle state."""
-    executor = object.__new__(PyExecutor)
+    """Check that idle and shutdown paths keep the transfer progressing.
+
+    Args:
+        harness: Native transfer state for this rank.
+        dist: Rank that owns the request.
+        monkeypatch: Check that the idle queue read does not block.
+        executor: Existing executor to keep its response channel, or None for a new one.
+
+    Returns:
+        The executor with the transfer still active.
+    """
+    if executor is None:
+        executor = object.__new__(PyExecutor)
     executor.dist = dist
     executor._disagg_coordinator = harness.coordinator
     executor.kv_cache_transceiver = harness.transceiver
@@ -340,6 +367,96 @@ def _assert_transfer_only_progress(
     executor._fetch_and_enqueue_requests(executor.waiting_queue, len(harness.active))
     executor.request_broadcaster.broadcast.assert_called_once_with([], prefer_cpu=False)
     return executor
+
+
+def test_tp_token_cancel_after_ctx_reply_without_gen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both ranks must retire the send after the CTX reply without further traffic."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = []
+    for rank in range(2):
+        request = _native_request(401)
+        request.py_disaggregated_params.context_cancellation_token = "target"
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([42])
+        harness = _harness(_worker(), request, None, dist=group.rank(rank))
+        harness.transceiver._context_first_ownership_logged = True
+        harness.transceiver._dp_rank = 0
+        harness.transceiver._context_info_endpoint = "ctx-info"
+        extent = CacheExtent(name=401, local=_sole_piece(tokens=request.prompt_len))
+        harness.transceiver._create_cache_extent = Mock(return_value=extent)
+        harness.active.append(request)
+        harness.coordinator.send_completed_context([request])
+        executor, mocks = _executor()
+        _assert_transfer_only_progress(harness, group.rank(rank), monkeypatch, executor)
+        executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+        harness.coordinator._effects = PyExecutorEffects(executor)
+        executor.perf_manager = Mock(enabled=False)
+        executor.force_terminate_ctx_for_partial_reuse = False
+        mocks.kv_cache_manager.has_pending_preemption.return_value = False
+        if rank == 0:
+            mocks.enqueue_responses.side_effect = executor._response_channel.publish
+        executor._handle_responses()
+        assert not executor.active_requests
+        assert not harness.transceiver._transfer_worker._sender._peer_requests
+        ranks.append((executor, request, harness, mocks))
+
+    root = ranks[0][0]
+    (reply,) = root._await_any_response(timeout=0)
+    assert not reply.has_error() and reply.result.is_final
+
+    def fetch(rank: int) -> None:
+        engine = ranks[rank][0]
+        engine._fetch_and_enqueue_requests(engine.waiting_queue, 0)
+        assert engine._progress_context_cancellations([]) == []
+
+    for _ in range(2):
+        root.cancel_context_request("target")
+    group.run(fetch)
+    for executor, request, harness, mocks in ranks:
+        assert not executor.canceled_req_ids
+        assert harness.transceiver._send_sessions[401].status == SessionStatus.CANCELLED
+        assert harness.transfers.requests_in_transfer()[401] is request
+        harness.manager.unpin_blocks_by_id.assert_not_called()
+        mocks.resource_manager.free_resources.assert_not_called()
+
+    group.run(fetch)
+    for _ in range(2):
+        group.run(lambda rank: ranks[rank][0].disagg.poll_progress_when_idle(batch_is_empty=True))
+        for executor, request, harness, mocks in ranks:
+            assert request.py_kv_send_session_retired and request.py_request_terminated
+            assert not request.is_finished_due_to_cancellation
+            assert not harness.transceiver._send_sessions and not harness.transceiver._send_reqs
+            assert not harness.transfers.requests_in_transfer()
+            harness.manager.unpin_blocks_by_id.assert_called_once_with(91)
+            mocks.resource_manager.free_resources.assert_called_once_with(request)
+            mocks.enqueue_responses.assert_called_once()
+            assert not executor._pending_transfer_responses
+    assert not root._await_any_response(timeout=0)
+    assert reply.result.get_result().context_phase_params.first_gen_tokens == [42]
+
+
+def _profile_context_sends(
+    monkeypatch: pytest.MonkeyPatch, ranks: list[SimpleNamespace], requests: list[SimpleNamespace]
+) -> list[list[str]]:
+    """Observe the already-submitted sends across the fake ranks' polling threads."""
+    events: list[list[str]] = [[] for _ in ranks]
+
+    def record(name: str, args: str) -> None:
+        if name.startswith("trtllm::kv_transfer_"):
+            _, fields = decode_profiler_metadata(args)
+            rank = fields["kv.rank"]
+            assert isinstance(rank, int)
+            events[rank].append(name)
+
+    select_kv(monkeypatch)
+    mock_profiler(monkeypatch, record)
+    for rank, (harness, request) in enumerate(zip(ranks, requests)):
+        request.request_id = request.py_request_id
+        owner = harness.transceiver
+        mock_kv_transport(monkeypatch, owner, "respond_and_send_async", lambda req: None)
+        owner._kv_profiler = KvTransferProfiler(owner, "NIXL", rank)
+        owner.respond_and_send_async(request)
+    return events
 
 
 @pytest.mark.parametrize("connector_pending", [False, True], ids=["send-only", "connector-save"])
@@ -388,8 +505,10 @@ def test_send_poll_counts_one_rank_observed_deadline_on_every_rank(
     assert [request.py_kv_transfer_timed_out for request in requests] == [False, True]
     assert [harness.coordinator.transfer_outcomes for harness in ranks] == [(0, 0, 0), (0, 0, 1)]
 
+    events = _profile_context_sends(monkeypatch, ranks, requests)
     for _ in range(2):
         group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
+        assert events == [["trtllm::kv_transfer_submit", "trtllm::kv_transfer_complete"]] * 2
         for rank, (harness, request) in enumerate(zip(ranks, requests)):
             assert harness.coordinator.transfer_outcomes == (0, 0, 1)
             assert request.py_kv_transfer_committed_cause == "timeout"
@@ -523,6 +642,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
         ranks.append(harness)
         requests.append(request)
 
+    events = _profile_context_sends(monkeypatch, ranks, requests)
     group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
     assert [request.py_kv_transfer_timed_out for request in requests] == [True, False]
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
@@ -543,6 +663,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
     group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
     assert all(harness.transfers.requests_in_transfer() for harness in ranks)
+    assert events == [["trtllm::kv_transfer_submit"]] * 2
     if pending is not None:
         group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
         worker, tx, rx, backend_request, status = pending
@@ -552,6 +673,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
             assert 401 in harness.transceiver._send_sessions
             assert harness.transfers.requests_in_transfer()
             harness.manager.unpin_blocks_by_id.assert_not_called()
+        assert events == [["trtllm::kv_transfer_submit"]] * 2
         status.is_completed.return_value = True
         worker._sender._poll_in_doubt_transfers(0)
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
@@ -578,6 +700,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
             )
             harness.effects.terminate_request.assert_not_called()
 
+    assert events == [["trtllm::kv_transfer_submit", "trtllm::kv_transfer_failed"]] * 2
     for executor in executors:
         assert not executor._has_pending_context_retirement()
         executor.is_shutdown = True

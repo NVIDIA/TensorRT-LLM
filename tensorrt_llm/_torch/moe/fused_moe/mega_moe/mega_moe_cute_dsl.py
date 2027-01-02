@@ -782,12 +782,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.
         self.num_fused_shared_expert = type(self).fused_shared_expert_count(model_config)
         if self.num_fused_shared_expert and not (
-            combine_format == "bf16"
+            combine_format in ("bf16", "16e2m1xbf16")
             and self.activation_type is ActivationType.Swiglu
             and self.act_alpha is None
             and self.act_beta is None
         ):
-            _warn_shared_expert_fusion_ignored("needs the bf16 combine and a plain SwiGLU")
+            _warn_shared_expert_fusion_ignored(
+                "needs bf16 or 16e2m1xbf16 combine and a plain SwiGLU"
+            )
             self.num_fused_shared_expert = 0
         self._shared_expert: Optional[dict] = None
         # (launch bucket, live tokens) of the last MXFP8 quantization of the shared expert's input.
@@ -1566,6 +1568,20 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         elif n_shared_experts != 1:
             reason = "needs exactly one shared expert"
         else:
+            # A parent MoE graph captures the overlap scope of the separate shared expert.
+            balancer = model_config.moe_load_balancer
+            per_layer_dynamic = getattr(balancer, "mode", None) == "per_layer_dynamic"
+            if per_layer_dynamic and model_config.extra_attrs.get(
+                "breakable_prefill_cuda_graph", False
+            ):
+                from ..per_layer_dynamic_eplb.registry import PER_LAYER_DYNAMIC_PLANNERS
+
+                planner = PER_LAYER_DYNAMIC_PLANNERS[getattr(balancer, "planner", "halo_q")]
+                if planner.uses_parent_moe_graph:
+                    _warn_shared_expert_fusion_ignored(
+                        "the breakable prefill parent graph needs a separate shared expert"
+                    )
+                    return 0
             return 1
         _warn_shared_expert_fusion_ignored(reason)
         return 0
