@@ -107,7 +107,7 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
         "unittest/_torch/modeling_v2",
     ),
     "tests/unittest/_torch/visual_gen/multi_gpu/_worker_pool.py": (
-        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/"
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/multi_gpu/"
         "test_distributed_transformer_and_vae.py",
         "unittest/_torch/visual_gen/test_wino_vae_kernels.py",
     ),

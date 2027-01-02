@@ -886,7 +886,7 @@ def test_shared_test_module_selects_b200_tp1_importer(
 def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
     vg = "unittest/_torch/visual_gen"
     components = f"{vg}/modeling_v2/models/minimax_h3/components"
-    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    h3 = f"{vg}/modeling_v2/models/minimax_h3/multi_gpu/test_distributed_transformer_and_vae.py"
     consumers = {
         f"{vg}/multi_gpu/test_ring_attention.py",
         f'{h3} -k "test_h3_ulysses_and_parallel_vae"',

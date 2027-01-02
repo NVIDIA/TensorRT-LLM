@@ -8,7 +8,7 @@ while its last head attends; the store kernel carries the last head, the rank's 
 first heads and the separately computed last query rows. These tests execute the planned copies
 byte for byte and the store kernel's own program text, and compare every receive buffer with
 what the plain output store leaves there. The cases on real ranks are in
-``test_ulysses_peer_write_multi_gpu.py``.
+``multi_gpu/test_ulysses_peer_write.py``.
 """
 
 import ctypes

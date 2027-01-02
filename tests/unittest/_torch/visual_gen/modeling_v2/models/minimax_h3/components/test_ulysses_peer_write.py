@@ -6,7 +6,7 @@
 The kernel tests run the Triton kernels' own program text against a pure-torch stand-in for
 ``triton.language`` and compare every stored word with what the all-to-all exchange computes
 (``ulysses_qkv_all_to_all`` for Q/K/V, ``exchange_shards`` for the attention output). The cases
-on real ranks are in ``test_ulysses_peer_write_multi_gpu.py``.
+on real ranks are in ``multi_gpu/test_ulysses_peer_write.py``.
 """
 
 import ctypes
@@ -1299,13 +1299,15 @@ def test_ce_output_skip_asks_for_cuda_before_the_gpu(monkeypatch) -> None:
 def test_every_admitted_group_size_runs_on_real_ranks_in_ci() -> None:
     """Every group size ``prepare`` admits has a CI stage that runs its cases on real ranks.
 
-    The cases of ``test_ulysses_peer_write_multi_gpu.py`` start their id with ``<ranks>gpu`` and
+    The cases of ``multi_gpu/test_ulysses_peer_write.py`` start their id with ``<ranks>gpu`` and
     the multi-GPU test list selects them by it. A size without an entry, or with one on a stage
     of fewer GPUs, where the launcher skips, is a size the rule selects and no CI run checks.
     """
     here = Path(__file__).resolve()
     tests = here.parents[7]
-    cases = here.with_name("test_ulysses_peer_write_multi_gpu.py").relative_to(tests).as_posix()
+    cases = (
+        (here.parents[1] / "multi_gpu" / "test_ulysses_peer_write.py").relative_to(tests).as_posix()
+    )
     listed = yaml.safe_load((tests / "integration/test_lists/test-db/l0_dgx_b200.yml").read_text())
     for size in peer_write_module._SUPPORTED_SIZES:
         stages = [

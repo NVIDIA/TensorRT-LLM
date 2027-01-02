@@ -468,7 +468,7 @@ def test_visualgen_v2_selects_consumers(tmp_path, changed, expected):
             "minimax_h3_quality_cases.py",
             {
                 "h3_pipeline/test_loading.py",
-                "h3_pipeline/test_parallel_quality.py",
+                "h3_pipeline/multi_gpu/test_parallel_quality.py",
                 "h3_pipeline/test_quality.py",
             },
         ),
@@ -517,7 +517,11 @@ def test_visualgen_ops_select_only_importing_families(module):
     scope, op = module.rsplit("/", 1)
     selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/modeling_v2/{module}.py")
     unit = "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3"
-    mirror = f"unittest/_torch/visual_gen/modeling_v2/{scope}/test_{op}.py"
+    mirror = (
+        f"{unit}/multi_gpu/test_{op}.py"
+        if op == "ulysses_qkv"
+        else f"unittest/_torch/visual_gen/modeling_v2/{scope}/test_{op}.py"
+    )
     contracts = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
     assert {
         mirror,
@@ -697,8 +701,8 @@ def test_shared_ulysses_ce_source_selects_legacy_and_v2_consumers(
         "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py",
     } <= selected
     if source != "parallel/ulysses_head_plan.py":
-        assert unit + "modeling_v2/catalog/comm/test_ulysses_ce_exchange.py" in selected
-    quality = "visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py"
+        assert unit + "modeling_v2/catalog/comm/multi_gpu/test_ulysses_ce_exchange.py" in selected
+    quality = "visual_gen/modeling_v2/minimax_h3/h3_pipeline/multi_gpu/test_parallel_quality.py"
     assert any(entry.startswith(quality) for entry in selected)
     assert (
         "examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden"
@@ -765,7 +769,9 @@ def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_check
 def test_generic_ce_source_keeps_broad_visualgen_selection(source: str) -> None:
     selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/parallel/{source}")
     assert "unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py" in selected
-    catalog = "unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py"
+    catalog = (
+        "unittest/_torch/visual_gen/modeling_v2/catalog/comm/multi_gpu/test_ulysses_ce_exchange.py"
+    )
     assert catalog in selected
     assert "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py" in selected
 
